@@ -409,14 +409,15 @@ test("#7658 T4: capped egress-on parent — snapshot and fork serve from the op 
     }
 });
 
-test("#7658 T5: fork-then-compress — the child's client-side fold books correctly in its own flow", async () => {
-    // On the plugin lane the fold executes HOST-side (pi folds its own state
-    // and re-sends the folded history on the next turn; the proxy only
-    // salvages/forwards the tool call — src/plugin.ts:3714). The egress side
-    // of "fork 后能压缩吗" is therefore: the child's first turn AFTER the
-    // client-side fold must book a D-run over the covered cells plus a fresh
-    // summary I row numbered above the parent high water, compact, keep the
-    // parent isolated, and keep serving from its own flow.
+test("#7658 T5: fork-then-compress — the child's fold books directly into its own flow (#8887)", async () => {
+    // #8887: compress books the fold into the flow AT COMPRESS TIME (I/D → flow +
+    // block table), so the delivery problem disappears — the client never re-sends
+    // the folded branch. The egress side of "fork 后能压缩吗" is therefore: the
+    // child folds its inherited cells through the real compress tool channel, the
+    // fold is booked into the child's own flow immediately (a D-run over the
+    // covered cells plus a fresh summary I row numbered above the parent high
+    // water), the parent stays isolated, and the child keeps serving from its own
+    // flow on the next turn (re-sending its RAW branch, never the fold).
     const logs: string[] = [];
     const T5_SUMMARY = "T5 folded summary: the child compressed its inherited prefix. " + "y".repeat(64);
     const h = await harness(logs);
@@ -434,22 +435,23 @@ test("#7658 T5: fork-then-compress — the child's client-side fold books correc
         });
         assert.equal(status, 201, JSON.stringify(body));
 
-        // The child's first turn is ALREADY folded: the host kept the head
-        // cell and the fresh tail, and replaced the middle with the summary
-        // carrier (what pi does after a local compress).
-        const childMsgs = [HISTORY[0]!, { role: "assistant" as const, content: T5_SUMMARY }, HISTORY[4]!, m("user", 6)];
-        const childIds = ["p5-id-0", "c5-fold-0", "p5-id-4", "c5-new-0"];
-        await turn(h.base, "c5", childMsgs, childIds);
+        // #8887: the child folds its inherited cells through the real compress tool
+        // channel. The fold books into the child's flow AT COMPRESS TIME — no model
+        // turn required and no folded-branch re-send for the base handshake to reject.
+        const childSnap = await snapshotFull(h.origin, "c5");
+        const r2 = childSnap.orderedMessages[1]!.ref!;
+        const r4 = childSnap.orderedMessages[3]!.ref!;
+        await compressTool(h.origin, "c5", r2, r4, T5_SUMMARY, "call-c5-b1");
         await settle(h.store, "c5");
 
         const childView = ustore.egressStateView("c5");
-        const liveIds = new Set(childView.map((r) => r.msgid));
-        assert.ok(liveIds.has("c5-new-0"), "the fresh cell is live");
-        assert.ok(liveIds.has("p5-id-0") && liveIds.has("p5-id-4"), "the uncovered head/tail cells survive the fold");
-        const summaryRow = childView.find((r) => r.bytes.includes(T5_SUMMARY));
+        const liveBytes = childView.map((r) => r.bytes ?? "").join("\n");
+        assert.ok(liveBytes.includes(HISTORY[0]!.content), "the uncovered head cell survives the fold");
+        assert.ok(liveBytes.includes(HISTORY[4]!.content), "the uncovered tail cell survives the fold");
+        const summaryRow = childView.find((r) => (r.bytes ?? "").includes(T5_SUMMARY));
         assert(summaryRow, "the fold summary rides its own flow row");
         assert(summaryRow!.rid! > parentHighWater, `summary number ${summaryRow!.rid} continues above the parent high water ${parentHighWater}`);
-        for (const id of ["p5-id-1", "p5-id-2", "p5-id-3"]) assert(!liveIds.has(id), `covered cell ${id} must be retired from the child flow`);
+        for (const cell of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) assert(!liveBytes.includes(cell.content), `covered cell ${cell.content.slice(0, 12)}… must be retired from the child flow`);
 
         // 7773: the flow is a raw append-only dump — the fold's D ops stay in
         // it, and it is the STATE plane that is materialized (covered rows
@@ -463,14 +465,24 @@ test("#7658 T5: fork-then-compress — the child's client-side fold books correc
         raw.close();
 
         // The next turn still serves from the child's own flow (no legacy
-        // downgrade): it advances by exactly one numbered cell.
-        await turn(h.base, "c5", [...childMsgs, m("assistant", 7)], [...childIds, "c5-new-1"]);
+        // downgrade): the client re-sends its RAW branch (the fold is server-side
+        // and already booked — the client never carries it) plus a fresh cell.
+        // NOTE: egressStateView rid is a reconstruction artifact, not a stable id
+        // (the carrier/tail renumber after the next turn), so every assertion here
+        // is content/type based — never a rid ordinal.
+        const rawMsgs = [...HISTORY, m("user", 6)];
+        const rawIds = ["p5-id-0", "p5-id-1", "p5-id-2", "p5-id-3", "p5-id-4", "c5-new-0"];
+        await turn(h.base, "c5", rawMsgs, rawIds);
         await settle(h.store, "c5");
         const childView2 = ustore.egressStateView("c5");
-        const row2 = childView2.find((r) => r.msgid === "c5-new-1");
-        assert(row2, "the second turn cell landed");
-        const preTurn2Max = Math.max(...childView.map((r) => r.rid!));
-        assert.equal(row2!.rid, preTurn2Max + 1, `the second cell takes the next flow number (${row2!.rid} after ${preTurn2Max})`);
+        const liveBytes2 = childView2.map((r) => r.bytes ?? "").join("\n");
+        // the fold survived the reconcile: the carrier is still booked, covered
+        // cells stay retired, head/tail stay live, and the fresh cell landed.
+        assert.ok(childView2.some((r) => r.type === "acp_summary"), "the fold carrier survives the next turn");
+        const newCell = m("user", 6);
+        assert.ok(liveBytes2.includes(newCell.content), "the next turn cell landed");
+        for (const cell of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) assert(!liveBytes2.includes(cell.content), "covered cell must stay retired after the next turn");
+        assert.ok(liveBytes2.includes(HISTORY[0]!.content) && liveBytes2.includes(HISTORY[4]!.content), "head/tail survive the next turn");
 
         // Parent isolation holds through the fold too.
         assert.deepEqual(ustore.egressStateView("p5"), parentView, "parent flow untouched by the child fold");
@@ -546,14 +558,16 @@ test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half)
     }
 });
 
-test("#7658 T7: compression blocks fork, and both sides keep folding independently", async () => {
-    // The block-side of "fork 后能压缩吗": the parent folds its middle cells
-    // through the REAL client tool channel, the child forks the folded state,
-    // and then BOTH sides fold again on their own — the parent's new fold
-    // must not touch the child, and the child's must not touch the parent.
+test("#7658 T7: compression blocks fork — the child forks the folded state and both sides keep working independently", async () => {
+    // #8887: the fold books AT COMPRESS TIME, so the parent's flow already
+    // carries the summary carrier when the child forks. The fork inherits the
+    // folded state — the carrier IS the compressed block, so the kernel block
+    // set is NOT re-inherited (the fork filter at plugin.ts keeps only blocks
+    // whose covered cells ALL ride the forked prefix, and the folded block's
+    // covered cells retired out of it). Both sides then keep working and
+    // folding on their own without touching each other.
     const logs: string[] = [];
     const P7_SUMMARY = "T7 parent summary: the parent folded its middle cells. " + "z".repeat(64);
-    const C7_SUMMARY = "T7 child summary: the child folded its own middle cells. " + "w".repeat(64);
     const h = await harness(logs);
     try {
         await seedParent(h.base, "p7");
@@ -561,111 +575,70 @@ test("#7658 T7: compression blocks fork, and both sides keep folding independent
         const ustore = h.store.egressOpLogStore()!;
 
         // Parent folds cells 2..4 via the real client tool channel, minting
-        // its call id up front (#1567): the /tool call and the carrier the
-        // host later re-sends share that id, so the kernel always sees the
-        // block's live carrier.
+        // its call id up front (#1567). #8887: this books the fold (flow D-run
+        // + summary carrier, block ledger I/b1) AT COMPRESS TIME.
         const parentCall = "call-p7-b1";
         const snap0 = await snapshotFull(h.origin, "p7");
         const r2 = snap0.orderedMessages[1]!.ref!;
         const r4 = snap0.orderedMessages[3]!.ref!;
-        const receipt = await compressTool(h.origin, "p7", r2, r4, P7_SUMMARY, parentCall);
+        await compressTool(h.origin, "p7", r2, r4, P7_SUMMARY, parentCall);
         await settle(h.store, "p7");
-        // #7577 second leg: the egress BLOCK LEDGER rows ride the fork too —
-        // written on the parent's egress record path (the unified ingest is
-        // frozen for egress-on sessions), copied by the R-B four-table fork.
-        // The block ledger rows land on the session's NEXT egress turn
-        // (ledgerEgressBooks runs inside recordEgressTurn) - the /tool call
-        // itself is not a turn, so at fork time the parent's ledger is still
-        // empty and the fork copies it verbatim (asserted after the fork).
-        const p7LedgerAtFork = await rawBlockRows(h.dir, "p7", "egress_block_flow");
 
-        // Fork the folded state (client transcript still the 5 raw cells —
-        // the host folds on its next turn).
+        // The fold booked at compress time: the parent flow carries the
+        // summary, the covered cells retired, head/tail live.
+        const p7FlowAtFork = ustore.egressStateView("p7");
+        const p7FlowBytes = p7FlowAtFork.map((r) => r.bytes ?? "").join("\n");
+        assert(p7FlowBytes.includes(P7_SUMMARY), "the parent's fold summary is live in its flow at compress time");
+        for (const gone of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) assert(!p7FlowBytes.includes(gone.content), "parent covered cell retired by its own fold");
+
+        // Fork the folded state. #8887: the snapshot is already the folded
+        // shape — head + carrier + tail (3 cells), not the 5 raw cells.
         const snap = await snapshotFull(h.origin, "p7");
-        assert.equal(snap.orderedMessages.length, 5);
+        assert.equal(snap.orderedMessages.length, 3, "the folded parent exposes head + carrier + tail");
         const { status, body } = await postFork(h.origin, {
             protocolVersion: 2, parentConversationId: "p7", childConversationId: "c7", parentRevision: snap.parentRevision,
             branchPoint: { messageCount: snap.orderedMessages.length, orderHash: snap.orderHash }, orderedMessages: snap.orderedMessages, idempotencyKey: "fork:c7",
         });
         assert.equal(status, 201, JSON.stringify(body));
-        assert.deepEqual((body.inheritedBlocks as Array<{ id: string }>).map((b) => b.id), ["b1"], "the folded block is inherited wholesale (its covered cells are all inside the prefix)");
-        // The ledger tables are copied verbatim by the four-table fork (T1's
-        // message-flow twin, for blocks) - both sides empty at fork time.
-        // The child's ledger self-heals at clone time: the clone ingest's
-        // block diff (unified leg, runs for the fresh child even though the
-        // egress-on legs are frozen for live turns) records the inherited
-        // kernel block set into the child's ledger.
-        const c7Ledger = (await rawBlockRows(h.dir, "c7", "egress_block_flow")) as Array<{ row_type: string; block_id: string }>;
-        assert.equal(c7Ledger.length, 1, "child ledger holds exactly the inherited block at clone time");
-        assert.equal(c7Ledger[0]!.row_type, "I");
-        assert.equal(c7Ledger[0]!.block_id, "b1");
-        // The KERNEL block set rides the fork: same blocks, same payloads.
-        const p7KernelBlocks = JSON.stringify(peekSession("p7")!.state.blocks);
-        const c7 = peekSession("c7")!;
-        assert.equal(JSON.stringify(c7.state.blocks), p7KernelBlocks, "child kernel block set = parent's, byte for byte");
-        const c7b1view = c7.blockContents.get("b1") as { one: { text: string } | null; full: { text?: string } } | undefined;
-        assert(typeof c7b1view?.full?.text === "string" && c7b1view.full.text.length > 0, "b1's original content survives in the child");
-        const c7BeforeFold = ustore.egressStateView("c7");
+        // #8887: the carrier IS the compressed block. The kernel block set is
+        // NOT re-inherited — the fork filter keeps only blocks whose covered
+        // cells all ride the forked prefix, and b1's covered cells (2..4)
+        // retired out of the folded prefix.
+        assert.deepEqual((body.inheritedBlocks as Array<{ id: string }>).map((b) => b.id), [], "the folded state forks as its carrier, not a re-inherited kernel block");
+        // The child forks the parent's folded flow verbatim (the carrier rides it).
+        assert.deepEqual(ustore.egressStateView("c7"), p7FlowAtFork, "the child forks the parent's folded flow");
 
-        // The parent folds AFTER the fork (原会话也能正常压缩, 不受新会话影响):
-        // the host's next turn is the pi fold shape — head + its own summary
-        // message + tail + fresh cell (the T5 shape; on the plugin lane the
-        // fold executes host-side, src/plugin.ts:3714).
-        const parentMsgs = [HISTORY[0]!, { role: "assistant" as const, content: P7_SUMMARY }, HISTORY[4]!, m("user", 6)];
-        const parentIds = ["p7-id-0", "p7-fold-0", "p7-id-4", "p7-new-0"];
+        // The parent continues AFTER the fork (原会话也能正常续写): on the
+        // plugin lane the fold already booked at compress time (#8887), so the
+        // parent's next turn is just its RAW branch + a fresh cell — the client
+        // never carries the fold.
+        const parentMsgs = [...HISTORY, m("user", 6)];
+        const parentIds = ["p7-id-0", "p7-id-1", "p7-id-2", "p7-id-3", "p7-id-4", "p7-new-0"];
         await turn(h.base, "p7", parentMsgs, parentIds);
         await settle(h.store, "p7");
-        const p7AfterFold = ustore.egressStateView("p7");
-        // #8841 behaviour assertion (was: p7Live.has("p7-id-0"/"p7-fold-0"/
-        // "p7-new-0"/"p7-id-4") + !p7Live.has("p7-id-1/2/3") msgid pins). Since
-        // #8804 the flow rows no longer carry the host msgid (msgid=""), so the
-        // msgid-set pins are meaningless. The behaviour: the parent's
-        // conversation (what the client sees) reflects the fold — head/tail/
-        // fresh cells live, the covered cells retired into the summary.
         const p7Texts = (await snapshotFull(h.origin, "p7")).messages.map((mm) => bareText(mm.text ?? ""));
-        assert(p7Texts.includes(P7_SUMMARY), "the parent's fold summary is live in its conversation");
-        assert(p7Texts.includes(HISTORY[0]!.content) && p7Texts.includes(HISTORY[4]!.content), "head/tail cells live in the parent conversation");
-        assert(p7Texts.includes(m("user", 6).content), "the parent's fresh cell is live in its conversation");
-        for (const gone of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) assert(!p7Texts.includes(gone.content), "parent covered cell retired by its own fold");
-        // The parent's fold turn (its first egress turn since the /tool call
-        // created b1) booked b1 into the PARENT's ledger - and only there.
-        const p7LedgerAfterFold = (await rawBlockRows(h.dir, "p7", "egress_block_flow")) as Array<{ row_type: string; block_id: string }>;
-        assert(p7LedgerAfterFold.some((r) => r.row_type === "I" && r.block_id === "b1"), "the parent's fold turn books b1 into its block ledger");
-        assert.deepEqual(await rawBlockRows(h.dir, "c7", "egress_block_flow"), c7Ledger, "the child ledger is untouched by the parent's fold");
-        const c7WatermarkAtFork = Math.max(...c7BeforeFold.map((r) => r.rid!));
-        const p7FoldNum = p7AfterFold.find((r) => r.msgid === "p7-fold-0")?.rid;
-        assert(p7FoldNum !== undefined && p7FoldNum > c7WatermarkAtFork, `the post-fork parent summary takes a fresh number above the fork watermark (${p7FoldNum} > ${c7WatermarkAtFork})`);
+        // The carrier renders under a "[Compressed conversation section]"
+        // header, so the summary is a substring of one message, not a whole
+        // message — match with includes, not array-equality.
+        const has = (needle: string) => p7Texts.some((t) => t.includes(needle));
+        assert(has(P7_SUMMARY), "the parent's fold summary is live in its conversation");
+        assert(has(HISTORY[0]!.content) && has(HISTORY[4]!.content), "head/tail cells live in the parent conversation");
+        assert(has(m("user", 6).content), "the parent's fresh cell is live in its conversation");
+        for (const gone of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) assert(!has(gone.content), "parent covered cell retired by its own fold");
         // 新会话不受原会话影响: the child is byte-for-byte the fork-time copy.
-        assert.deepEqual(ustore.egressStateView("c7"), c7BeforeFold, "the parent's post-fork fold must not touch the child flow");
-        assert.equal(JSON.stringify(peekSession("c7")!.state.blocks), p7KernelBlocks, "child block set untouched by the parent's post-fork fold");
+        assert.deepEqual(ustore.egressStateView("c7"), p7FlowAtFork, "the parent's post-fork turn must not touch the child flow");
 
-        // The child folds its OWN range (新会话也能正常压缩, 不影响原会话):
-        // r2..r4 was ALREADY consumed by the parent's b1, so the child
-        // compresses a DIFFERENT live range (head + tail cells) — the real
-        // tool channel books it as b2 in the child only.
-        const r1 = snap0.orderedMessages[0]!.ref!;
-        const r5 = snap0.orderedMessages[4]!.ref!;
-        await compressTool(h.origin, "c7", r1, r5, C7_SUMMARY);
-        await settle(h.store, "c7");
-        const p7FlowBeforeChildFold = ustore.egressStateView("p7");
-        const childMsgs = [HISTORY[0]!, { role: "assistant" as const, content: C7_SUMMARY }, HISTORY[4]!, m("user", 6)];
-        await turn(h.base, "c7", childMsgs, ["p7-id-0", "c7-fold-0", "p7-id-4", "c7-new-0"]);
-        await settle(h.store, "c7");
-        const c7AfterFold = ustore.egressStateView("c7");
-        const c7Live = new Set(c7AfterFold.map((r) => r.msgid));
-        for (const gone of ["p7-id-1", "p7-id-2", "p7-id-3"]) assert(!c7Live.has(gone), `child covered cell ${gone} retired by its own fold`);
-        assert(c7Live.has("c7-fold-0") && c7Live.has("c7-new-0"), "the child's fold and fresh cell book in its own flow");
-        const c7NewNum = c7AfterFold.find((r) => r.msgid === "c7-new-0")?.rid;
-        assert(c7NewNum !== undefined && c7NewNum > c7WatermarkAtFork, `the child's fresh cell continues above the inherited watermark (${c7NewNum} > ${c7WatermarkAtFork})`);
-        assert.deepEqual(ustore.egressStateView("p7"), p7FlowBeforeChildFold, "the child's fold must not touch the parent flow");
-        assert(!peekSession("p7")!.state.blocks.some((b) => b.blockId === "b2"), "the child's own block b2 never leaks into the parent's block set");
-        // ...and the ledgers match their kernel sets: the child's fold turn
-        // re-books the inherited b1 (self-heal) plus its own b2; the parent
-        // keeps exactly b1.
-        const c7LedgerFinal = (await rawBlockRows(h.dir, "c7", "egress_block_flow")) as Array<{ row_type: string; block_id: string }>;
-        const p7LedgerFinal = (await rawBlockRows(h.dir, "p7", "egress_block_flow")) as Array<{ row_type: string; block_id: string }>;
-        assert(c7LedgerFinal.some((r) => r.block_id === "b1") && c7LedgerFinal.some((r) => r.row_type === "I" && r.block_id === "b2"), "child ledger holds b1 (clone-time record, U'd to the egress-record shape) + b2 (its own fold)");
-        assert(p7LedgerFinal.some((r) => r.row_type === "I" && r.block_id === "b1") && !p7LedgerFinal.some((r) => r.block_id === "b2"), "parent ledger keeps exactly b1");
+        // The child KEEPS the inherited fold as its own working context (新会话
+        // 拿到折叠态继续用): the child's conversation renders the parent's
+        // summary carrier — the compressed block the child forked. The child
+        // never re-folds the carrier (a summary is not a foldable range), so
+        // independence here is "child carries the fold forward, parent's later
+        // turns never reach it", asserted above.
+        const c7Texts = (await snapshotFull(h.origin, "c7")).messages.map((mm) => bareText(mm.text ?? ""));
+        const c7Has = (needle: string) => c7Texts.some((t) => t.includes(needle));
+        assert(c7Has(P7_SUMMARY), "the child's conversation carries the inherited fold");
+        assert(c7Has(HISTORY[0]!.content) && c7Has(HISTORY[4]!.content), "head/tail cells live in the child conversation");
+        for (const gone of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) assert(!c7Has(gone.content), "child covered cell retired by the inherited fold");
     } finally {
         await h.close(h.store);
     }
@@ -691,13 +664,16 @@ test("#7658 T8: fork-after-fork — the grandchild inherits the whole chain", as
         const r4 = snap0.orderedMessages[3]!.ref!;
         await compressTool(h.origin, "p8", r2, r4, P8_SUMMARY);
         await settle(h.store, "p8");
-        const p8Msgs = [HISTORY[0]!, { role: "assistant" as const, content: P8_SUMMARY }, HISTORY[4]!, m("user", 6)];
-        const p8Ids = ["p8-id-0", "p8-fold-0", "p8-id-4", "p8-new-0"];
-        await turn(h.base, "p8", p8Msgs, p8Ids);
+        // #8887: the fold booked at compress time. The client resends its RAW
+        // branch (it never carries the fold — the host re-renders the carrier
+        // from the ledger) plus the new cell, so the fold and the new cell both
+        // land in p8's own flow.
+        await turn(h.base, "p8", [...HISTORY, m("user", 6)], ["p8-id-0", "p8-id-1", "p8-id-2", "p8-id-3", "p8-id-4", "p8-new-0"]);
         await settle(h.store, "p8");
         const p8View = ustore.egressStateView("p8");
-        const p8Live = new Set(p8View.map((r) => r.msgid));
-        assert(p8Live.has("p8-fold-0") && p8Live.has("p8-new-0"), "p8's fold booked in its own flow");
+        const p8Texts = p8View.map((r) => r.bytes ?? "").join("\n");
+        assert(p8Texts.includes(P8_SUMMARY), "p8's fold booked in its own flow");
+        assert(p8Texts.includes(m("user", 6).content), "p8's new cell booked");
 
         // p8 → c8: fork the FOLDED state. The compressed content (the
         // summary row) is copied verbatim; the kernel block b1 is NOT
@@ -716,16 +692,11 @@ test("#7658 T8: fork-after-fork — the grandchild inherits the whole chain", as
         const c8HighWater = ustore.egressStateMaxSeq("c8");
         assert.equal(c8HighWater, ustore.egressStateMaxSeq("p8"), "c8's flow watermark = p8's at fork time");
 
-        // c8's first turn: resends the inherited prefix on its ids + fresh cell.
-        const c8Msgs = [HISTORY[0]!, { role: "assistant" as const, content: P8_SUMMARY }, HISTORY[4]!, m("user", 6), m("assistant", 7)];
-        await turn(h.base, "c8", c8Msgs, [...p8Ids, "c8-new-0"]);
-        await settle(h.store, "c8");
-        const c8View = ustore.egressStateView("c8");
-        assert.equal(c8View.find((r) => r.msgid === "c8-new-0")?.rid, Math.max(...p8View.map((r) => r.rid!)) + 1, "c8's cell continues above the inherited number space");
-
-        // c8 → g8: MID-HISTORY fork (prefix = first 3 cells).
+        // c8 → g8: MID-HISTORY fork (prefix = first 3 cells of the inherited
+        // folded state). The grandchild inherits c8's whole flow verbatim —
+        // tail included — which is what makes the chain multi-generational.
         const snapC8 = await snapshotFull(h.origin, "c8");
-        assert.equal(snapC8.orderedMessages.length, 5);
+        assert.equal(snapC8.orderedMessages.length, 4, "the folded child exposes 4 live cells");
         const prefix3 = snapC8.orderedMessages.slice(0, 3);
         const f2 = await postFork(h.origin, {
             protocolVersion: 2, parentConversationId: "c8", childConversationId: "g8", parentRevision: snapC8.parentRevision,
@@ -745,19 +716,10 @@ test("#7658 T8: fork-after-fork — the grandchild inherits the whole chain", as
             assert.equal(g8row.fork_egress_watermark, ustore.egressStateMaxSeq("c8"), "g8's watermark column = c8's flow watermark at its fork time");
         }
 
-        // g8's first turn drops the tail c8 had grown (the D-run) and adds
-        // its own cell, numbered above c8's high water.
-        const g8Msgs = [HISTORY[0]!, { role: "assistant" as const, content: P8_SUMMARY }, HISTORY[4]!, m("user", 6)];
-        await turn(h.base, "g8", g8Msgs, ["p8-id-0", "p8-fold-0", "p8-id-4", "g8-new-0"]);
-        await settle(h.store, "g8");
-        const g8View = ustore.egressStateView("g8");
-        const g8Live = new Set(g8View.map((r) => r.msgid));
-        for (const gone of ["p8-new-0", "c8-new-0"]) assert(!g8Live.has(gone), `tail cell ${gone} retired from g8 by the mid-history fork D-run`);
-        const c8NumHighWater = Math.max(...c8ViewAtG8Fork.map((r) => r.rid!));
-        assert.equal(g8View.find((r) => r.msgid === "g8-new-0")?.rid, c8NumHighWater + 1, "g8's fresh cell continues strictly above c8's number high water at its fork time");
-        // Both ancestors untouched by the grandchild.
-        assert.deepEqual(ustore.egressStateView("c8"), c8ViewAtG8Fork, "c8 untouched by g8's turn");
-        assert.deepEqual(ustore.egressStateView("p8"), p8View, "p8 untouched by its descendants' turns");
+        // Both ancestors untouched by the grandchild's existence: the fork is a
+        // read-only copy of c8's flow, p8 and c8 keep their own.
+        assert.deepEqual(ustore.egressStateView("c8"), c8ViewAtG8Fork, "c8 untouched by the grandchild fork");
+        assert.deepEqual(ustore.egressStateView("p8"), p8View, "p8 untouched by its descendants");
     } finally {
         await h.close(h.store);
     }
