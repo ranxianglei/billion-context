@@ -78,6 +78,35 @@ test("string override replaces the whole section including its framing", () => {
   assert.ok(!emergency.text.includes("⚠️ Context limit reached"));
 });
 
+test("tier header sections follow the selected voice (#8870)", () => {
+  for (const tier of [2, 3] as const) {
+    const emergency = renderNudgeText(
+      decision({ emergency: true, tier }),
+      undefined,
+      { efficiencyNote: "ROUTINE", emergencyHeader: "EMERGENCY" },
+    );
+    assert.equal(emergency.voice, "emergency");
+    assert.ok(emergency.text.startsWith("EMERGENCY"));
+    assert.ok(!emergency.text.includes("ROUTINE"));
+
+    const gentle = renderNudgeText(decision({ tier }), undefined, {
+      efficiencyNote: "ROUTINE",
+      emergencyHeader: "EMERGENCY",
+    });
+    assert.equal(gentle.voice, "gentle");
+    assert.ok(gentle.text.startsWith("ROUTINE"));
+    assert.ok(!gentle.text.includes("EMERGENCY"));
+  }
+
+  const removed = renderNudgeText(
+    decision({ emergency: true, tier: 2 }),
+    undefined,
+    { emergencyHeader: null },
+  );
+  assert.ok(!removed.text.includes("⚠️ Context limit reached"));
+  assert.ok(!removed.text.includes("\n\n\n"));
+});
+
 test("null override removes the section without leaving blank-line artifacts", () => {
   const t2 = renderNudgeText(decision({ tier: 2 }), undefined, {
     t2Guidance: null,

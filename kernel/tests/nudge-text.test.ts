@@ -176,6 +176,42 @@ test("emergency + tier 3: emergency voice with condensation guidance", () => {
   assert.ok(result.text.includes("TIER 3"), "should still name the tier");
 });
 
+test("tier 2/3 headers match the selected voice (#8870)", () => {
+  for (const tier of [2, 3] as const) {
+    const emergency = renderNudgeText(
+      makeDecision({ tier, breakdown: { emergencyOverride: 1 } }),
+    );
+    assert.equal(emergency.voice, "emergency");
+    assert.ok(
+      emergency.text.startsWith("⚠️ Context limit reached — compress now."),
+      `tier ${tier} emergency should open with the emergency header`,
+    );
+    assert.ok(
+      !emergency.text.includes("not an overflow warning"),
+      `tier ${tier} emergency should not carry the routine disclaimer`,
+    );
+    assert.ok(
+      emergency.text.includes("distill NOW"),
+      `tier ${tier} emergency should keep its immediate directive`,
+    );
+
+    const gentle = renderNudgeText(makeDecision({ tier }));
+    assert.equal(gentle.voice, "gentle");
+    assert.ok(
+      gentle.text.startsWith("This is an efficiency nudge"),
+      `tier ${tier} gentle should keep the routine header`,
+    );
+    assert.ok(
+      gentle.text.includes("not an overflow warning"),
+      `tier ${tier} gentle should keep the routine disclaimer`,
+    );
+    assert.ok(
+      !gentle.text.includes("Context limit reached"),
+      `tier ${tier} gentle should not carry emergency language`,
+    );
+  }
+});
+
 test("both modes include compressible ranges", () => {
   const gentle = renderNudgeText(makeDecision({ contextUsage: 0.5 }));
   const emergency = renderNudgeText(

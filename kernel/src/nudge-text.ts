@@ -317,7 +317,9 @@ export function renderNudgeText(
       ? `[EMERGENCY — TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"}] Context limit reached — distill NOW into a denser summary to reclaim tokens.`
       : `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} TRIGGER]`;
     const guidance = tierGuidance(isT2 ? 2 : 3, sections);
-    const head = efficiencyNote(prompts, sections);
+    const head = isEmergency
+      ? emergencyHeader(prompts, sections)
+      : efficiencyNote(prompts, sections);
     return {
       voice,
       text: compact([
