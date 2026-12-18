@@ -41,12 +41,10 @@
 //      ORDER MATTERS: record BEFORE any serve-from-log — the served view
 //      must contain THIS turn's row; serving before recording hands back
 //      last turn's view and the flow freezes on a zero-op diff, review
-//      7439-deviations P1-1). recordAuthorityTurn is the same record step
-//      in a helper shape — since #8312 no production lane calls it (the
-//      lanes record their kernel output inline); its tests do. legacy and
-//      surgery turns differ in the record: legacy skips the record
-//      entirely (never advance the flow with untrusted bytes), surgery
-//      records the client's view as the new anchor.
+//      7439-deviations P1-1). Legacy and surgery turns differ in the
+//      record: legacy skips the record entirely (never advance the flow
+//      with untrusted bytes), surgery records the client's view as the
+//      new anchor.
 //
 // The system row lives INSIDE the recorded view (type "system") but is
 // excluded from the served core — each lane builds its own system block
@@ -142,7 +140,7 @@ export function egressAuthorityProbe(
 
 export interface EgressAuthorityOutcome {
     /** This turn's flow point (possibly empty = bootstrap) — passed to
-     * recordAuthorityTurn as the diff `prev`. */
+     * the lane's record call as the diff `prev`. */
     base: EgressViewRow[];
     /** op_seq the base was read at. recordEgressTurn refuses to append when
      * the log has moved past it since (two requests on one session). */
@@ -153,7 +151,7 @@ export interface EgressAuthorityOutcome {
     /** Flow-swapped core the lane must serve, or null = the lane keeps its
      * own core. */
     swappedCore: BiliMessage[] | null;
-    /** The core recordAuthorityTurn writes this turn, or null = the flow is
+    /** The core the lane's record call writes this turn, or null = the flow is
      * NOT advanced (legacy turn, or a record-only turn whose log is
      * unreadable). A SURGERY turn records the client's core (its view is the
      * new anchor — see below). */
@@ -365,8 +363,8 @@ export function egressTinyBudget(parsed: unknown): boolean {
 }
 
 /** #7664 (PR-A): the in-memory kernel block set for the egress block ledger.
- *  The lane passes it to recordAuthorityTurn / the inline recordEgressTurn
- *  call so the block tables get their per-turn diff (the unified-leg recorder
+ *  The lane passes it to the inline recordEgressTurnSafely call so the block
+ *  tables get their per-turn diff (the unified-leg recorder
  *  never runs for these sessions).
  *
  *  #8453: record-only egress sessions — proxy-mode clients with no pluginMode
@@ -600,7 +598,7 @@ export function resolveEgressAuthority(args: {
     }
     if (base0.view.length === 0) {
         // Turn-1 cold start (ruling 7439-5): the client bytes are the
-        // content source EXACTLY ONCE — recordAuthorityTurn puts them in
+        // content source EXACTLY ONCE — the turn-1 record puts them in
         // the flow; from turn 2 this branch never runs again for a
         // healthy session.
         log("info", `[${sessionId}] egress-authority: bootstrap — empty flow, client bytes recorded once (turn 1 of the op-log)`);
@@ -688,92 +686,16 @@ export function resolveEgressAuthority(args: {
     return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, surgery: false };
 }
 
-/** Record THIS turn per the outcome (see the ORDER MATTERS note above):
- * swapped → the swapped core (flow bytes + new client rows),
- * bootstrapping → the client core exactly once, legacy / unreadable
- * record-only turn → skip (the flow must not advance with untrusted or
- * unverifiable bytes). A corrupt log point or a concurrent writer skips
- * this turn (warn); the next turn re-derives from the stored view. Returns
- * the core the lane should serve (the swapped core, or the client core on a
- * bootstrap turn), or null = keep the lane's own core. */
-export function recordAuthorityTurn(
-    st: EgressOpLogStore,
-    sessionId: string,
-    outcome: EgressAuthorityOutcome,
-    systemText: string,
-    log: LaneLog,
-    blockLedger?: EgressBlockLedgerInput,
-    armed = false,
-    // #8349 review (Finding A): the envelope `create` command is the
-    // client's fresh truth — the D gate's designed reanchor exemption
-    // (assertEgressOpsInvariants' `if (reanchor) return`). The openai lane
-    // passes `reanchor: envDebug?.cmd === "create"` on its two direct
-    // recordEgressTurn calls; without the same passthrough here, an armed
-    // anthropic/google/responses session whose create view structurally
-    // diverges from the ledger (rows retiring with no fold carrier) hits
-    // EgressInvariantFaultError → 500 WITHOUT x-bili-env-fault → the client
-    // drops its ack → the next create replays the SAME diff → a permanent,
-    // deterministic 500 loop on exactly the recovery path the protocol
-    // exists for. (Since the 2026-12-15 create fence a mid-session create
-    // never reaches the recorder at all — this passthrough is defense in
-    // depth for the first-message create and for concurrent-create races.)
-    reanchor = false,
-    /** #8854 review P0-1: surgery turn — force-retire the log and re-anchor
-     *  it on this turn's conversation (the client's edited view IS the new
-     *  truth). Lanes pass `retireAll: egressSurgery` on their record calls. */
-    retireAll = false,
-): BiliMessage[] | null {
-    if (outcome.recordCore === null) return null;
-    try {
-        recordEgressTurn({
-            store: st,
-            sessionId,
-            prev: outcome.base.length > 0 ? outcome.base : undefined,
-            baseSeq: outcome.baseSeq,
-            conversation: outcome.recordCore,
-            systemText,
-            nowMs: Date.now(),
-            blockLedger,
-            armed,
-            reanchor,
-            retireAll,
-        });
-    } catch (err) {
-        // #8098: the hard-assertion faults must NOT be swallowed. An identity
-        // fault is the client's fault (it lost its ids) → 400 + x-bili-env-fault
-        // so the envelope client keeps its ack and the fault recurs visibly
-        // (#8738 — no silent re-anchor; a create on a live ledger is fenced). An
-        // invariant fault is a server-side regression → loud 500.
-        if (err instanceof EgressIdentityFaultError) {
-            throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
-        }
-        if (err instanceof EgressInvariantFaultError) {
-            throw err;
-        }
-        if (err instanceof EgressConcurrentWriteError) {
-            log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
-        } else {
-            log("warn", `[${sessionId}] egress op-log recording skipped this turn (record failed — the log will not advance until the corruption is resolved; this turn serves the memory-swapped core from the last healthy base, NOT the raw client resend): ${String(err)}`);
-        }
-    }
-    if (outcome.bootstrapping) return outcome.recordCore;
-    return outcome.swappedCore;
-}
-
 /** #8312 (the table-as-input-domain flip): the RECORD half of the seam in
  *  its post-flip shape. The flipped lanes swap PRE-kernel (resolveEgress
  * Authority above), so what gets recorded is the KERNEL'S OUTPUT — and the
  * return is the stamped view the tables now hold (the lane serves it back
- * through rebuildCoreFromLog), not a core. Same ladder as recordAuthority
- * Turn: identity fault → 400 envelope reject (the client lost its ids);
+ * through rebuildCoreFromLog), not a core. The ladder: identity fault → 400
+ * envelope reject (the client lost its ids);
  * invariant fault → loud 500 (server-side regression); concurrent write /
  * corrupt point → warn + skip this turn (null = the lane keeps its own
  * core; the flow does not advance). ORDER MATTERS: record BEFORE any
- * serve-from-log — the served view must contain THIS turn's row.
- *
- *  recordAuthorityTurn has no production caller since #8312 (the lanes
- *  record their kernel output inline through this function's ladder); its
- *  tests call it directly. */
+ * serve-from-log — the served view must contain THIS turn's row. */
 export function recordEgressTurnSafely(
     st: EgressOpLogStore,
     sessionId: string,
@@ -791,7 +713,7 @@ export function recordEgressTurnSafely(
         armed?: boolean;
         /** #8349 review (Finding A): envelope cmd=create is the client's fresh
           *  truth — forward it so the D gate's reanchor exemption applies (the
-          *  openai lane passes the same; recordAuthorityTurn forwards it too). */
+          *  openai lane passes the same). */
         reanchor?: boolean;
         /** #8854 review P0-1: surgery turn — the client's resend diverged from
           *  the served view (verified per-slot at the swap layer); forward so

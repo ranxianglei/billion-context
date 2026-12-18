@@ -22,7 +22,7 @@ import {
     egressStateAt,
     egressStateRead,
 } from "../src/storage/egress-state.ts";
-import { recordAuthorityTurn, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import { recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
 
 const quiet = () => {};
@@ -51,6 +51,26 @@ function message(id: string, role: BiliMessage["role"], contentType: string, tex
     return { id, role, contentType, text } as BiliMessage;
 }
 
+// The record step in the shape the LANES use it (post-#8312: the lanes call
+// recordEgressTurnSafely inline with the kernel's output). The old
+// recordAuthorityTurn wrapper was test-only dead code and was removed; these
+// tests pin the same contract through the production call itself: the
+// outcome's recordCore IS the conversation, an empty base means undefined
+// prev, recordCore null means the lane skips the record entirely.
+function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean; retireAll?: boolean } = {}) {
+    if (outcome.recordCore === null) return null;
+    return recordEgressTurnSafely(store, sessionId, {
+        prev: outcome.base.length > 0 ? outcome.base : undefined,
+        baseSeq: outcome.baseSeq,
+        conversation: outcome.recordCore,
+        systemText: "sys",
+        log: quiet,
+        armed: true,
+        ...flags,
+    });
+}
+
+
 test("window surgery: the retained window rides the LEDGER rows, the fresh tail the client's (review A-P2-2)", () => {
     const H = open();
     const sessionId = "window-bytes";
@@ -67,7 +87,7 @@ test("window surgery: the retained window rides the LEDGER rows, the fresh tail 
             message("r2", "assistant", "text", "ok"),
             message("r3", "user", "text", "BBB-second"),
         ], log, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null, "bootstrap records");
+        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null, "bootstrap records");
 
         // The client slides — drops AAA-first, keeps the rest under its OWN
         // h-root identities, appends a fresh tail. Same texts, different ids:
@@ -94,8 +114,7 @@ test("window surgery: the retained window rides the LEDGER rows, the fresh tail 
         assert.equal(served[2]!.text, "CCC-third");
 
         // The record re-anchors without faulting: the windowed core lands.
-        const recorded = recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true, true, true);
-        assert.ok(recorded !== null, "the window turn records (reanchor + retireAll)");
+        assert.ok(recordOutcome(H.store, sessionId, next, { reanchor: true, retireAll: true }) !== null, "the window turn records (reanchor + retireAll)");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });

@@ -28,10 +28,29 @@ import {
     egressStateRead,
     type EgressViewRow,
 } from "../src/storage/egress-state.ts";
-import { recordAuthorityTurn, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import { recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
 
 const quiet = () => {};
+// The record step in the shape the LANES use it (post-#8312: the lanes call
+// recordEgressTurnSafely inline with the kernel's output). The old
+// recordAuthorityTurn wrapper was test-only dead code and was removed; these
+// tests pin the same contract through the production call itself: the
+// outcome's recordCore IS the conversation, an empty base means undefined
+// prev, recordCore null means the lane skips the record entirely.
+function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean; retireAll?: boolean } = {}) {
+    if (outcome.recordCore === null) return null;
+    return recordEgressTurnSafely(store, sessionId, {
+        prev: outcome.base.length > 0 ? outcome.base : undefined,
+        baseSeq: outcome.baseSeq,
+        conversation: outcome.recordCore,
+        systemText: "sys",
+        log: quiet,
+        armed: true,
+        ...flags,
+    });
+}
+
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
 
 function open() {
@@ -96,7 +115,7 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
     try {
         // Bootstrap: record the split element once (client bytes are the source).
         const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, head, sibling], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null, "bootstrap records the split element");
+        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null, "bootstrap records the split element");
 
         // Turn 2: the client resends the SAME split element. The swap must pair
         // by arrival order — head→HEAD, sibling→SIB — not collapse the sibling
@@ -114,7 +133,7 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
         // The record must NOT throw the egress_identity 400 (the reshape the
         // collapse produced — split→single landing on the live (msgid,0) row —
         // is exactly what bricked the session).
-        assert.ok(recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true) !== null, "the append turn records without an identity fault");
+        assert.ok(recordOutcome(H.store, sessionId, next) !== null, "the append turn records without an identity fault");
 
         // Both parts remain distinct live rows; neither is retired by a D op.
         const rows = readState(H.db, sessionId);
@@ -140,7 +159,7 @@ test("a drifted client copy of a split element re-anchors to its OWN ledger row,
     const sibling = message("asst-1#p1", "assistant", "text", "SIB");
     try {
         const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, head, sibling], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null);
+        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null);
 
         // Turn 2: the client's copy of BOTH parts drifted. Under #8854 review
         // P0-1 an edited echo is a surgery turn — the swap no longer "freezes"
@@ -161,7 +180,7 @@ test("a drifted client copy of a split element re-anchors to its OWN ledger row,
         // reanchor + retireAll: the D gate stands down for the bulk retire and
         // the diff force-retires every row. No identity fault may fire on a
         // drifted split element (real ids, no h_ root).
-        recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true, true, true);
+        recordOutcome(H.store, sessionId, next, { reanchor: true, retireAll: true });
 
         const rows = readState(H.db, sessionId);
         const asstRows = rows.filter((r) => r.msgid === "asst-1");

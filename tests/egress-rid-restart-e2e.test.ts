@@ -254,7 +254,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // The client lost its in-memory state and resends the FULL
         // conversation (no pf headers), now with a fresh message at the
         // tail. The prepare layer reads `prev` from the store — exactly
-        // like recordAuthorityTurn does.
+        // like the lane's record call does.
         const t3 = [...t2, M("u3", "after the client restarted")];
         let { rendered: r3 } = kernelTurn(st2, k2, t3);
         view = recordEgressTurn({
