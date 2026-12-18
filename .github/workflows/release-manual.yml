@@ -272,7 +272,7 @@ jobs:
             fs.writeFileSync(process.argv[1], JSON.stringify({
               title: "chore: sync package.json to v" + process.env.VER + " after emergency raw publish (#5430)",
               head: process.env.SYNC_BRANCH, base: "master",
-              body: "Emergency raw publish put v" + process.env.VER + " on npm WITHOUT touching master (one-click \u0060raw_publish\u0060 checkbox). This tiny PR converges master (version bump + changelog/manifests only) so the next one-click release passes the drift guard. Merging it runs the normal CI lanes like any other PR and triggers NO second publish: release.yml gates on the \u0060*_release-v*\u0060 branch shape plus a \u0060release vX\u0060 commit subject, and this branch/title matches neither.\n\n## What shipped\n" + (process.env.NOTES || "(no changes recorded)"),
+              body: "Emergency raw publish put v" + process.env.VER + " on npm WITHOUT touching master (one-click \u0060raw_publish\u0060 checkbox). This tiny PR converges master (version bump + changelog/manifests only) so the next one-click release passes the drift guard. Merging it runs the normal CI lanes like any other PR and triggers NO second publish: release.yml gates on the \u0060*_release-v*\u0060 branch shape plus a \u0060release vX\u0060 commit subject, and this branch/title matches neither.\n\nmodel: human\n\n## What shipped\n" + (process.env.NOTES || "(no changes recorded)"),
             }));' "$PR_PAYLOAD"
           RESP_FILE="$(mktemp)"
           HTTP_CODE=$(curl -sS -o "$RESP_FILE" -w '%{http_code}' -X POST \
