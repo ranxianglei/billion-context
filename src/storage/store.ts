@@ -3290,6 +3290,13 @@ export class UnifiedStore {
      *  later element) would sit inside `op_seq <= anchor` and desync the
      *  count. Hence the explicit GLOB exclusion. Rows after the anchor (a
      *  later carrier, a later turn) stay excluded by op_seq.
+     *  "acp_turn_sep_" is the SAME class of artifact: the responses ordering
+     *  repair mints `acp_turn_sep_N` markers that are OUTBOUND-ONLY — no
+     *  client history ever contains one (responses-ordering.ts:121-123), yet
+     *  they record as direction='req' rows with that literal msgid. Counting
+     *  them inflates the prefix by one per separator and fences the next base
+     *  handshake with a too-long cut (the separator element then 400s against
+     *  the client's own id). Exclude them exactly like the carriers.
      *  DIRECTION: only the client's OWN sends ({@code direction='req'}) are
      *  counted. The server's reply captures ({@code direction='res'} — the
      *  empty-msgid orphan rows #8756 records at generation) are NOT part of
@@ -3310,7 +3317,7 @@ export class UnifiedStore {
             .get(sessionId, rid) as { op_seq: number } | undefined;
         if (!anchor) return null;
         const rows = this.db
-            .prepare(`SELECT msgid, part_num FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND direction = 'req' AND op_seq <= ? AND COALESCE(msgid, '') NOT GLOB 'acp_summary_*' ORDER BY op_seq`)
+            .prepare(`SELECT msgid, part_num FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND direction = 'req' AND op_seq <= ? AND COALESCE(msgid, '') NOT GLOB 'acp_summary_*' AND COALESCE(msgid, '') NOT GLOB 'acp_turn_sep_*' ORDER BY op_seq`)
             .all(sessionId, Number(anchor.op_seq)) as { msgid: string | null; part_num: number | null }[];
         return rows
             .filter((r) => r.msgid !== "egress-system")

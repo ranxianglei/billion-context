@@ -475,3 +475,66 @@ test("#8804 the positional branch still surfaces a fork — a recorded prefix LO
         rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });
+
+test("#8804/F1: an ordering-repair separator (acp_turn_sep_*) recorded in the ledger does NOT kill the NEXT base handshake — egressFlowRowsUpToRid excludes it from the prefix count (master: 400 'diverges at element 2')", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-8804-sep-"));
+    const store = openStore(dir);
+    installStore(store);
+    try {
+        const S = "s8804-sep";
+        seedSession(dir, S);
+        // rv1 (process 1): an idless conversation — r<rid> ids demote to msgid="".
+        record(store, S, [
+            M("r1", "hello", "user"),
+            M("r2", "answer one", "assistant"),
+        ]);
+        store.setEgressBaseRid(S, ackedBaseRid(store, S));
+        // rv2 (process 1, later turn): the ordering repair FIRES — the RECORDED
+        // conversation now carries the separator marker (acp_turn_sep_1) between
+        // the old messages and the new tail (prepare-responses.ts:712 repairs
+        // BEFORE :753 records). The separator is OUTBOUND-ONLY — no client history
+        // ever contains one (responses-ordering.ts:121-123) — yet it records as a
+        // direction='req' row with that literal msgid.
+        record(store, S, [
+            M("r1", "hello", "user"),
+            M("r2", "answer one", "assistant"),
+            M("acp_turn_sep_1", "\n\n", "user"),
+            M("r3", "follow-up question", "user"),
+            M("r4", "answer two", "assistant"),
+        ]);
+        const base2 = ackedBaseRid(store, S);
+        store.setEgressBaseRid(S, base2);
+        // F1 fix (store.ts egressFlowRowsUpToRid): the prefix count EXCLUDES the
+        // separator — 4 client-facing req rows (r1,r2,r3,r4), not 5. Before the
+        // fix the separator inflated the prefix, the `every(idless)` guard failed,
+        // and the old id-alignment 400'd at the separator element.
+        const prefix = store.egressFlowRowsUpToRid(S, base2);
+        assert.ok(prefix !== null, "the prefix up to the acked base resolves");
+        assert.equal(prefix.length, 4, "the ordering-repair separator is excluded from the prefix count");
+        assert.ok(
+            prefix.every((r) => r.msgid === "" && r.partNum === null),
+            "the prefix stays fully idless (the positional branch's precondition)",
+        );
+        // rv3 (FRESH CLI process): its branch is what IT knows — same conversation
+        // plus a new user message, and NEVER the separator. Before the F1 fix this
+        // 400'd ("branch diverges from the recorded prefix at element 2"); now the
+        // positional branch reconciles it.
+        const rv3 = parseEnvelopeForLane({
+            v: 1, cmd: "base",
+            entries: [
+                USER("u1", "hello"),
+                MSG("mA", "answer one"),
+                USER("u2", "follow-up question"),
+                MSG("mB", "answer two"),
+                USER("u3", "and again"),
+            ],
+        }, "responses", S);
+        assert.equal(rv3.cmd, "append", "a ledger separator does not kill the next handshake");
+        assert.equal(rv3.anchorRid, base2, "the anchor is the acked base rid");
+        assert.deepEqual(rv3.ids, ["u3"], "the cut lands after the 4 recorded rows; the new entry is the tail");
+    } finally {
+        _resetStoreForTest();
+        store.close();
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
