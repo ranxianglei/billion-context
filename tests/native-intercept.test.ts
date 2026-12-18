@@ -145,6 +145,134 @@ test("install: rewrites model URLs once ready", async () => {
     assert.deepEqual(sink, ["http://127.0.0.1:40001/bili/http://127.0.0.1:8199/v1/messages"]);
 });
 
+test("install: bypassFor OFF sends the raw model request untouched, gate/headers never consulted (M-1019)", async () => {
+    let gateCalls = 0;
+    let headerCalls = 0;
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:40001",
+        ready: Promise.resolve("http://127.0.0.1:40001"),
+        bypassFor: () => true,
+        takeoverGate: () => {
+            gateCalls++;
+            return true;
+        },
+        headersFor: () => {
+            headerCalls++;
+            return { "x-bili-plugin": "dsh" };
+        },
+    };
+    const { sink } = await withPatchRecording(state, async (fetch) => {
+        const res = await fetch("http://127.0.0.1:8199/v1/messages", { method: "POST", headers: { "x-keep": "1" } });
+        assert.equal(res.status, 200);
+    });
+    assert.equal(gateCalls, 0);
+    assert.equal(headerCalls, 0);
+    assert.equal(sink.length, 1);
+    assert.equal(sink[0]!.url, "http://127.0.0.1:8199/v1/messages");
+    assert.equal(sink[0]!.headers["x-bili-plugin"], undefined);
+    assert.equal(sink[0]!.headers["x-keep"], "1");
+});
+
+test("install: bypassFor OFF de-routes an already-routed /bili/ URL to its embedded upstream (M-1019)", async () => {
+    let headerCalls = 0;
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:40001",
+        ready: Promise.resolve("http://127.0.0.1:40001"),
+        bypassFor: () => true,
+        headersFor: () => {
+            headerCalls++;
+            return { "x-bili-plugin": "dsh" };
+        },
+    };
+    const { sink } = await withPatchRecording(state, async (fetch) => {
+        const res = await fetch("http://127.0.0.1:40001/bili/http://127.0.0.1:8199/v1/messages", { method: "POST" });
+        assert.equal(res.status, 200);
+    });
+    assert.equal(headerCalls, 0);
+    assert.equal(sink.length, 1);
+    assert.equal(sink[0]!.url, "http://127.0.0.1:8199/v1/messages");
+    assert.equal(sink[0]!.headers["x-bili-plugin"], undefined);
+});
+
+test("install: bypassFor false keeps the routed proxy path with plugin headers (M-1019)", async () => {
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:40001",
+        ready: Promise.resolve("http://127.0.0.1:40001"),
+        bypassFor: () => false,
+        headersFor: () => ({ "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "session-on" }),
+    };
+    const { sink } = await withPatchRecording(state, async (fetch) => {
+        const res = await fetch("http://127.0.0.1:8199/v1/messages", { method: "POST" });
+        assert.equal(res.status, 200);
+    });
+    assert.equal(sink.length, 1);
+    assert.equal(sink[0]!.url, "http://127.0.0.1:40001/bili/http://127.0.0.1:8199/v1/messages");
+    assert.equal(sink[0]!.headers["x-bili-plugin"], "dsh");
+});
+
+test("install: a throwing bypassFor hook fails open to the routed path (M-1019)", async () => {
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:40001",
+        ready: Promise.resolve("http://127.0.0.1:40001"),
+        bypassFor: () => {
+            throw new Error("bypass boom");
+        },
+        headersFor: () => ({ "x-bili-plugin": "dsh" }),
+    };
+    const { sink } = await withPatchRecording(state, async (fetch) => {
+        const res = await fetch("http://127.0.0.1:8199/v1/messages", { method: "POST" });
+        assert.equal(res.status, 200);
+    });
+    assert.equal(sink.length, 1);
+    assert.equal(sink[0]!.url, "http://127.0.0.1:40001/bili/http://127.0.0.1:8199/v1/messages");
+});
+
+test("install: bypassFor is never consulted for non-model URLs (M-1019)", async () => {
+    let bypassCalls = 0;
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:40001",
+        ready: Promise.resolve("http://127.0.0.1:40001"),
+        bypassFor: () => {
+            bypassCalls++;
+            return true;
+        },
+    };
+    const { sink } = await withPatchRecording(state, async (fetch) => {
+        const res = await fetch("http://127.0.0.1:8199/__bili/sessions", { method: "GET" });
+        assert.equal(res.status, 200);
+    });
+    assert.equal(bypassCalls, 0);
+    assert.equal(sink.length, 1);
+    assert.equal(sink[0]!.url, "http://127.0.0.1:8199/__bili/sessions");
+});
+
+test("install: bypassFor OFF sends a dsh native-compaction call direct, no local 422 (M-1019)", async () => {
+    const state: NativeInterceptState = {
+        origin: undefined,
+        ready: Promise.resolve(undefined),
+        bypassFor: () => true,
+        takeoverGate: () => false,
+    };
+    const { sink } = await withPatch(state, async (fetch) => {
+        const res = await fetch("https://api.deepseek.com/v1/chat/completions", { method: "POST", body: dshCompactionEnvelope() });
+        assert.equal(res.status, 200, "opted-out session's native compaction reaches the provider");
+    });
+    assert.deepEqual(sink, ["https://api.deepseek.com/v1/chat/completions"]);
+});
+
+test("install: without bypass the same native-compaction call still takes the local 422 (M-1019 contrast)", async () => {
+    const state: NativeInterceptState = {
+        origin: undefined,
+        ready: Promise.resolve(undefined),
+        takeoverGate: () => false,
+    };
+    const { sink } = await withPatch(state, async (fetch) => {
+        const res = await fetch("https://api.deepseek.com/v1/chat/completions", { method: "POST", body: dshCompactionEnvelope() });
+        assert.equal(res.status, 422, "compactionDirectRefusal still guards non-opted-out sessions");
+    });
+    assert.deepEqual(sink, []);
+});
+
 test("install: rewrites Google-wire model URLs through the proxy (#2493)", async () => {
     const state: NativeInterceptState = { origin: "http://127.0.0.1:40006", ready: Promise.resolve("http://127.0.0.1:40006") };
     const { sink } = await withPatch(state, async (fetch) => {
