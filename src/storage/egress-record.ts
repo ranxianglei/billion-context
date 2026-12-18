@@ -84,11 +84,6 @@ export class EgressInvariantFaultError extends Error {
     }
 }
 
-// One warn per (session, rid) for the U drop (a drifted resend whose PASS-2
-// binding produced a non-system U) — round-4 review F4: a session-keyed warn
-// hid a recurrence (run3: 17 divergences collapsed into ONE line); per-rid
-// keys keep repeats visible while still bounding the log.
-const EGRESS_U_DROP_LOGGED = new Set<string>();
 // One warn per (session, element) for the D-gate's part-trim exemption
 // (T1 review finding 9).
 const EGRESS_PARTTRIM_LOGGED = new Set<string>();
@@ -365,9 +360,19 @@ function assertEgressOpsInvariants(
      *  retirement then faults, loud rather than silent). */
     compressResidue?: (msgid: string) => boolean,
 ): void {
-    // #8767 (owner ruling 2026-12-17): the U check is GONE. recordEgressTurn's
-    // no-U drop (now unconditional after the freeze retirement) removes every
-    // non-system U before this gate runs, so there is nothing left to assert.
+    // Ruling 2026-12-18 (egress rid-only): a U row is an ERROR on armed lanes —
+    // accepted rows are frozen; the only legitimate U is the system row (rid 0,
+    // the designed cache-anchor refresh). recordEgressTurn now WRITES
+    // diff-produced U ops (the unconditional drop is gone), so this gate rejects
+    // a non-system U before anything is written. Record-only lanes skip this gate
+    // and record the U. Restores the check #8767 removed.
+    for (const op of ops) {
+        if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID) {
+            throw new EgressInvariantFaultError(
+                `unauthorized update on ledger row rid ${op.rid} (msgid ${op.msgid}) — accepted bytes are frozen; the only U is the system row`,
+            );
+        }
+    }
     // #8804: the #8098 twin check (a content-derived id re-minted over a ledger
     // row → 400) is retired with the pin. It guarded the re-base-under-hash-ids
     // scenario of the dual-identity system; row identity is now the server-issued
@@ -1035,41 +1040,16 @@ export function recordEgressTurn(args: {
             `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,
         );
     }
-    // Non-system U handling (2026-12-16 owner ruling: a U row in the egress
-    // table is an error — accepted rows are frozen, drift is dropped; throwing
-    // instead of dropping once killed the whole record batch, run3). #8767
-    // (owner ruling 2026-12-17): the freeze is retired AND this drop is now
-    // UNCONDITIONAL (armed lanes included) — the freeze's byte-normalization
-    // used to absorb per-request sidecar drift before the diff; without it a
-    // drifted resend reaches the diff raw and the PASS-2 structural pairing
-    // binds it onto its ledger occurrence, emitting a non-system U. Under the
-    // no-U contract a surviving non-system U is spurious by definition (the
-    // ledger's bytes win), so DROP the U ops, keep the rest of the batch, and
-    // warn per (session, rid). The armed gate's U-throw is gone with the
-    // freeze — a non-system U can no longer reach it. The system row is
-    // exempt: its U is the designed cache-anchor refresh.
-    const isStrayU = (op: EgressOp): op is Extract<EgressOp, { type: "U" }> =>
-        op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID;
-    const strayUs = ops.filter(isStrayU);
-    if (strayUs.length > 0) {
-        const nD = ops.filter((op) => op.type === "D").length;
-        const nI = ops.filter((op) => op.type === "I").length;
-        ops.splice(0, ops.length, ...ops.filter((op) => !isStrayU(op)));
-        for (const u of strayUs) {
-            const key = `${sessionId}\u0000${u.rid}`;
-            if (EGRESS_U_DROP_LOGGED.has(key)) continue;
-            if (EGRESS_U_DROP_LOGGED.size >= 4096) EGRESS_U_DROP_LOGGED.clear();
-            EGRESS_U_DROP_LOGGED.add(key);
-            loggerLog(
-                "warn",
-                `[storage] egress session=${sessionId}: diff produced a non-system U op (rid ${u.rid}) — a drifted resend reached the diff and the PASS-2 structural pairing bound it onto its ledger occurrence; batch was nD=${nD}/nI=${nI}/nU=${strayUs.length} before the drop; U was DROPPED (no-U contract, 2026-12-16 ruling: the ledger's bytes win) and the rest of the batch was recorded`,
-            );
-        }
-    }
+    // Non-system U handling (ruling 2026-12-18, egress rid-only): the
+    // unconditional drop is GONE — a diff-produced U is WRITTEN like any other
+    // op. Armed lanes reject a non-system U upstream (assertEgressOpsInvariants
+    // throws EgressInvariantFaultError: accepted bytes are frozen); record-only
+    // lanes record it. The system row (rid 0) is the designed cache-anchor
+    // refresh and is never an error.
     // #8098: armed turns hard-assert the op batch BEFORE anything is written
-    // (D only fold-or-reanchor / h_ never into a host-id session; non-system
-    // U is already dropped upstream — #8767). A fault throws here and
-    // egressAppendTurn never runs.
+    // (a non-system U is rejected — the restored U check at the top of
+    // assertEgressOpsInvariants; D only fold-or-reanchor / h_ never into a
+    // host-id session). A fault throws here and egressAppendTurn never runs.
     if (args.armed) {
         // #8439: memoized lazy probe for the D-gate's residue exemption —
         // only built when the store can answer; the flow is static during
