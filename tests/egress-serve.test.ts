@@ -64,6 +64,30 @@ function legacyChain(msgs: BiliMessage[]): unknown {
     return hardenOpenaiAssistantContent(coreToOpenai(systemToUser(msgs, (m) => isRenderedSummaryMessage(m))));
 }
 
+// #8856: recorded bytes now carry the record-time citation tag (every
+// addressable, non-tool-call row), so the rebuilt elements show
+// `<tag>\n<text>` where the legacy chain shows `<text>`. This file's claim is
+// the REBUILD pipeline's identity (re-voicing, hardening, ordering) — the tag
+// layer itself is pinned in tests/egress-acp-tag-8856.test.ts and the B-P1-1
+// proxy-surgery test. Strip the leading tag run off the rebuilt side; the
+// legacy fixtures carry no tags, so the comparison stays honest.
+function stripLeadingTags(x: unknown): unknown {
+    const TAG = /^\x3cacp\b[^>]*>[^\x3c]*\x3c\/acp>\n?/;
+    if (typeof x === "string") {
+        let s = x;
+        for (;;) {
+            const m = TAG.exec(s);
+            if (m === null) return s;
+            s = s.slice(m[0].length);
+        }
+    }
+    if (Array.isArray(x)) return x.map(stripLeadingTags);
+    if (x !== null && typeof x === "object") {
+        return Object.fromEntries(Object.entries(x as Record<string, unknown>).map(([k, v]) => [k, stripLeadingTags(v)]));
+    }
+    return x;
+}
+
 test("byte identity: plain text conversation rebuilds EXACTLY the legacy elements", () => {
     const H = open();
     try {
@@ -72,13 +96,13 @@ test("byte identity: plain text conversation rebuilds EXACTLY the legacy element
         let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: "SYS", nowMs: 1000 });
         const reb = rebuildOutboundFromLog(view);
         assert.ok(reb !== null);
-        assert.equal(JSON.stringify(reb!.elements), JSON.stringify(legacyChain(msgs)), "rebuilt elements are byte-identical to the legacy chain");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(msgs)), "rebuilt elements are byte-identical to the legacy chain (modulo the record-time tag layer, #8856)");
         // steady turn: tail append keeps identity on the replayed (table) view
         view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [...msgs, M("d", "fourth", "assistant")], systemText: "SYS", nowMs: 2000 });
         const fromTable = egressStateView(H.db, S);
         const reb2 = rebuildOutboundFromLog(fromTable);
         assert.ok(reb2 !== null);
-        assert.equal(JSON.stringify(reb2!.elements), JSON.stringify(legacyChain([...msgs, M("d", "fourth", "assistant")])), "table-replayed view stays byte-identical");
+        assert.equal(JSON.stringify(stripLeadingTags(reb2!.elements)), JSON.stringify(legacyChain([...msgs, M("d", "fourth", "assistant")])), "table-replayed view stays byte-identical");
     } finally {
         close(H);
     }
@@ -92,7 +116,7 @@ test("byte identity: acp_summary rows re-voice to user exactly like the legacy c
         const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
         const reb = rebuildOutboundFromLog(view);
         assert.ok(reb !== null);
-        assert.equal(JSON.stringify(reb!.elements), JSON.stringify(legacyChain(msgs)), "summary re-voicing is byte-identical");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(msgs)), "summary re-voicing is byte-identical");
     } finally {
         close(H);
     }
@@ -137,7 +161,7 @@ test("byte identity: tool rows rebuild (the CAS body carries the sidecars)", () 
         const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
         const reb = rebuildOutboundFromLog(view);
         assert.ok(reb !== null, "tool rows rebuild — the recorded CAS bytes are the full core message (toolCallId/toolName included)");
-        assert.equal(JSON.stringify(reb!.elements), JSON.stringify(legacyChain(msgs)), "tool-heavy conversation is byte-identical to the legacy chain");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(msgs)), "tool-heavy conversation is byte-identical to the legacy chain");
     } finally {
         close(H);
     }
@@ -155,7 +179,7 @@ test("byte identity survives compaction: fold shape → base row → still ident
         assert.equal(fromTable.length, 3, "view is the folded shape (a + summary + e)");
         const reb = rebuildOutboundFromLog(fromTable);
         assert.ok(reb !== null);
-        assert.equal(JSON.stringify(reb!.elements), JSON.stringify(legacyChain(folded)), "post-compaction rebuild is byte-identical");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(folded)), "post-compaction rebuild is byte-identical");
     } finally {
         close(H);
     }

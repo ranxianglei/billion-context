@@ -884,6 +884,15 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // a D outside fold/reanchor) — a loud 500, never the generic
             // forward-on-client-bytes degrade.
             if (err instanceof EgressInvariantFaultError) {
+                // #8856: the owner's citation-tag assertion is a hard invariant — a
+                // breach means a flow row's bytes carry no acp tag (or one whose rid
+                // != the row's rid). This branch returns BEFORE the generic error log
+                // below, so without this line a systematic assertion regression would
+                // 500 every turn with zero server trace (the client sees a clean 500,
+                // but there is nothing to diagnose). Mirrors the EnvelopeReject
+                // observability gate above (#8117); err.message already carries the
+                // session id (egress-record.ts assert/stamp throw sites).
+                loggerLog("error", `[egress] citation-tag invariant breach: ${err.message}${err.stack ? `\n${err.stack}` : ""}`);
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "invariant" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_invariant_fault" } }));
