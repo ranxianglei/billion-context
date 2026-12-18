@@ -12,7 +12,10 @@ import {
   parseBoundary,
 } from "./boundaries.js";
 import type { ResolvedRange } from "./boundaries.js";
-import { truncateLargeToolOutputs } from "./truncate-tools.js";
+import {
+  isEmergencyClipOf,
+  truncateLargeToolOutputs,
+} from "./truncate-tools.js";
 import { scrubLoneSurrogates } from "./truncate.js";
 import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
@@ -198,8 +201,9 @@ type RangeResolution =
   | { status: "invalid"; error: Error };
 
 /** #3939 ③: bound on persisted emergency-truncate latch entries. Each entry
- *  carries a clipped text (≤ keepPrefix+marker+keepSuffix ≈ 4KiB); a fold
- *  clears the latch, so normal sessions hold a handful at most. Oldest drop. */
+ *  carries a clipped text (≤ keepPrefix+marker+keepSuffix ≈ 4KiB); entries
+ *  retire with their message, so normal sessions hold a handful at most.
+ *  Oldest drop. */
 const MAX_TRUNCATE_LATCH = 64;
 
 /** #5698: a tier-1 fold answering the fire that offered `pending` tokens must
@@ -1024,11 +1028,29 @@ export function createCore(ports: Ports = {}): CompressionCore {
       // the terminal-floor streak so the escape signal can only fire again
       // after N fresh stuck events (#300).
       state.terminalStreak = 0;
-      // #3939 ③/#3691: the fold reset the truncation landscape — clipped
-      // originals under the fold are gone from the view and the watermark
-      // re-evaluates from the new (lower) count, so the latch retires with it.
-      // Holding it would replay stale clips onto a view the fold rewrote.
-      state.emergencyTruncateLatch = undefined;
+      // #8873: retire only the clips this fold actually covers. Clearing
+      // the whole latch restored unrelated, still-visible clipped messages
+      // in full on the next below-threshold pass — a one-request input
+      // spike right after a successful fold, repeating on every disjoint
+      // fold. Uncovered entries stay latched; the emergency node retires
+      // entries whose message leaves the view or whose text changed.
+      if (state.emergencyTruncateLatch?.length) {
+        const coveredIds = new Set(
+          state.blocks
+            .filter((b) => b.active)
+            .flatMap((b) => b.effectiveMessageIds),
+        );
+        const keptLatch = state.emergencyTruncateLatch.filter((entry) => {
+          const rawId = state.messageRefs.byRef[entry.ref];
+          return (
+            entry.ref !== BLOCKED_REF &&
+            rawId !== undefined &&
+            !coveredIds.has(rawId)
+          );
+        });
+        state.emergencyTruncateLatch =
+          keptLatch.length > 0 ? keptLatch : undefined;
+      }
       // #3939 ②/#3805: the fold rewrote history — the migration deferral
       // rides it. Any surviving carrier may render its tag from here on; the
       // rewrite is attributed to the fold, not to a quiet turn.
@@ -1662,19 +1684,32 @@ const emergencyTruncateNode: PipelineNode = {
     // #3939 ③/#3691: replay latched clips BEFORE the watermark check. The
     // decision to clip was made once at the watermark; re-evaluating it every
     // turn against a fluctuating estimate flips the same bytes full↔clipped —
-    // a mid-history rewrite on every request (prefix-cache breaker). Refs are
-    // content-bound, so an edited message misses its entry and re-judges from
-    // scratch; entries whose messages left the view retire; the whole latch
-    // resets on the next successful fold (applyCompression).
+    // a mid-history rewrite on every request (prefix-cache breaker). Entries
+    // whose messages left the view retire. A ref can outlive the text behind
+    // it (same id, edited bytes), so an entry also retires unless its clip
+    // still proves it was cut from the current text (#8873); that message
+    // re-judges from scratch. A fold retires only the clips it covers
+    // (applyCompression), never unrelated ones.
     const storedLatch = io.state.emergencyTruncateLatch ?? [];
     // BLOCKED is shared by protected messages, not a message identity (#5101).
-    const latch = storedLatch.filter((entry) => entry.ref !== BLOCKED_REF);
-    const liveRefs = new Set<string>();
+    const liveTextsByRef = new Map<string, string[]>();
     for (const m of io.messages) {
       const ref = io.state.messageRefs.byRaw[m.id];
-      if (ref !== undefined && ref !== BLOCKED_REF) liveRefs.add(ref);
+      if (ref === undefined || ref === BLOCKED_REF) continue;
+      const texts = liveTextsByRef.get(ref);
+      if (texts) texts.push(m.text ?? "");
+      else liveTextsByRef.set(ref, [m.text ?? ""]);
     }
-    const latchLive = latch.filter((e) => liveRefs.has(e.ref));
+    const latch = storedLatch.filter((entry) => {
+      const texts = liveTextsByRef.get(entry.ref);
+      return (
+        texts !== undefined &&
+        texts.every(
+          (text) => text === entry.text || isEmergencyClipOf(text, entry.text),
+        )
+      );
+    });
+    const latchLive = latch;
     let messages = io.messages;
     let replaySaved = 0;
     if (latch.length > 0) {
@@ -2838,6 +2873,12 @@ function cloneState(state: CompressionState): CompressionState {
       ? [...state.sweptOrphanCallIds]
       : undefined,
     pendingOrphanSweepMinRef: state.pendingOrphanSweepMinRef,
+    // #8873: the truncation latch must survive the fold clone — dropping it
+    // here restored every unrelated clip after any successful fold, before
+    // the covered-only retirement in applyCompression could even see it.
+    emergencyTruncateLatch: state.emergencyTruncateLatch
+      ? state.emergencyTruncateLatch.map((e) => ({ ref: e.ref, text: e.text }))
+      : undefined,
     deadRefs: state.deadRefs ? [...state.deadRefs] : undefined,
     lastPassIds: state.lastPassIds ? [...state.lastPassIds] : undefined,
     // #4797: the one-time ledger-alignment gate must survive the fold clone

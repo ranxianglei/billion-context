@@ -3,8 +3,9 @@
 // every turn against the resent FULL history, so a fluctuating token estimate
 // (95%+ one turn, below the next) flipped the same user text between its full
 // and clipped forms every turn — a mid-history rewrite on every request and a
-// prefix-cache breaker. The latch pins the clipped bytes until a fold resets
-// them (#3939 contract: 水位触发 clip 后保持 clip 直到折叠事件重置).
+// prefix-cache breaker. The latch pins the clipped bytes until the message
+// leaves, changes, or a fold covers it (#8873: a disjoint fold must not
+// restore an unrelated clip).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore, defaultConfig } from "../src/index.js";
@@ -67,7 +68,7 @@ test("pin: a clip fires at 96% and the latch replays it on the next under-waterm
   assert.ok(t2.state.emergencyTruncateLatch?.some((e) => e.text === clipped1), "latch self-perpetuates while the message stays live");
 });
 
-test("pin: a successful fold resets the latch and the clip retires with the fold", () => {
+test("pin: a fold covering the clipped message retires its clip", () => {
   const core = createCore(cfg());
   const t1 = core.processTurn({
     messages: hist(),
@@ -90,11 +91,11 @@ test("pin: a successful fold resets the latch and the clip retires with the fold
     ranges: [{ startRef, endRef, summary: "a long enough summary for the fold gate to accept this range, over fifty chars", topic: "t" }],
   });
   assert.equal(fold.result.blocksCreated, 1, "fold lands");
-  assert.equal(fold.state.emergencyTruncateLatch, undefined, "fold resets the latch");
+  assert.equal(fold.state.emergencyTruncateLatch, undefined, "covered clip retires with the fold");
 
   // Post-fold: a NEW oversized message under the watermark must NOT be
-  // clipped — the latch retired with the fold and the watermark re-evaluates
-  // from scratch (the original raw-big left the view inside the fold).
+  // clipped — it has no latch entry of its own (the original raw-big left
+  // the view inside the fold).
   const post = [
     ...hist().filter((m) => m.id !== "raw-big"),
     { id: "raw-big2", role: "user" as const, contentType: "text" as const, text: BIG },
