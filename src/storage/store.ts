@@ -17,7 +17,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, readSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
@@ -642,13 +642,21 @@ export class StorageSecondWriterError extends Error {
 /**
  * #2195 release-gate fix (e2e-fake-codex failure, 2026-11-13_release-v0.1.214):
  * true when the SQLite file header already declares WAL (header bytes 18-19
- * == 0x02). A plain file read — no database lock, so it is always safe,
- * unlike asking the engine via `PRAGMA journal_mode`.
+ * == 0x02). Reads only the 100-byte header (#8899: a whole-file read of a
+ * multi-GB index.db blocked every startup for seconds and spiked RSS).
+ * A plain file read — no database lock, so it is always safe, unlike
+ * asking the engine via `PRAGMA journal_mode`.
  */
-function dbFileIsAlreadyWal(dbPath: string): boolean {
+export function dbFileIsAlreadyWal(dbPath: string): boolean {
     try {
-        const head = readFileSync(dbPath);
-        return head.length >= 100 && head[18] === 0x00 && head[19] === 0x02;
+        const fd = openSync(dbPath, "r");
+        try {
+            const head = Buffer.alloc(100);
+            const bytesRead = readSync(fd, head, 0, 100, 0);
+            return bytesRead >= 100 && head[18] === 0x00 && head[19] === 0x02;
+        } finally {
+            closeSync(fd);
+        }
     } catch {
         return false; // file absent/unreadable → not WAL → let the pragma decide
     }
