@@ -215,3 +215,31 @@ test("#8781 stampEgressRids: an end-to-end placeholder conversation is rewritten
     assert.equal(again[0].id, out[0].id);
     assert.equal(again[1].id, out[1].id);
 });
+
+test("#8781 migration backstop: a placeholder-era ledger row does not brick an armed session (placeholder→r<rid> U is exempt like h_→r<rid>)", () => {
+    const st = openStore();
+    const sid = "s-8781-migration-backstop";
+    // Turn 1 lands the conversation while its ids are still the transient
+    // placeholder — the shape the pre-fix openai fallback (or any other leak
+    // path) would persist: ledger rows with bytes.id = acp_flow*, msgid = "".
+    turn(st, sid, [M("acp_flow", "q"), M("acp_flow_1", "a", "assistant")], { systemText: "" });
+    const rowsBefore = dbOf(st)
+        .prepare("SELECT rid, msgid, bytes FROM egress_state WHERE session_id = ? AND rid > 0 ORDER BY rid")
+        .all(sid) as Array<{ rid: number; msgid: string; bytes: string }>;
+    assert.equal(rowsBefore.length, 2, "setup: two placeholder-era rows landed");
+    for (const r of rowsBefore) {
+        assert.equal(r.msgid, "", "setup: a placeholder row's msgid demotes to the \"\" sentinel");
+        assert.match((JSON.parse(r.bytes) as { id: string }).id, FLOW_PLACEHOLDER_RE, "setup: bytes.id is the placeholder");
+    }
+    // Turn 2 resends the SAME content with the server-issued r<rid> ids on an
+    // ARMED session. The diff pairs each row structurally (msgid "" both sides)
+    // and the id-only change is a U op: old bytes.id = placeholder, new = r<rid>.
+    // isServerIdMigrationU must exempt it — a placeholder→rid rewrite is the
+    // SAME identity unification #8781 mandates as h_→rid. Without the exemption
+    // the armed fault gate 500s this turn AND every later one (permanent brick,
+    // no self-heal). With it, the no-U contract drops the U and the ledger stands.
+    assert.doesNotThrow(
+        () => turn(st, sid, [M("r1", "q"), M("r2", "a", "assistant")], { systemText: "", armed: true }),
+        "a placeholder→r<rid> id-only migration must be exempt, not fault an armed session",
+    );
+});

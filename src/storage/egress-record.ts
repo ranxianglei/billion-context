@@ -905,6 +905,12 @@ export function sanitizeEgressIdentityMetadata(metadata: Record<string, unknown>
 // migration is not exempted and the armed U check faults 500 on every resend.
 const MIGRATION_H_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?(?:#p\d+)?$/;
 const MIGRATION_R_ID_RE = /^r[1-9]\d*(?:#p\d+)?$/;
+// #8781: on the egress plane the kernel mints the transient flow placeholder
+// (`acp_flow`) instead of an h_ content hash, and that placeholder migrates to
+// the flow row id r<rid> exactly like a legacy h_ row. Accept the `#pN` part
+// suffix here (same reason as MIGRATION_H_ID_RE above) so a multi-part
+// placeholder row is exempt too; the base FLOW_PLACEHOLDER_RE has no #pN arm.
+const MIGRATION_PLACEHOLDER_ID_RE = /^acp_flow(?:_\d+)?(?:#p\d+)?$/;
 
 function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
     if (op.type !== "U") return false;
@@ -921,7 +927,13 @@ function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boo
     if (typeof oldObj !== "object" || oldObj === null || typeof newObj !== "object" || newObj === null) return false;
     const oldId = (oldObj as { id?: unknown }).id;
     const newId = (newObj as { id?: unknown }).id;
-    if (typeof oldId !== "string" || !MIGRATION_H_ID_RE.test(oldId)) return false;
+    // #8781: the old id may be a kernel h_ content hash (legacy rows) OR a
+    // transient flow placeholder (`acp_flow*`) recorded before the rewrite —
+    // BOTH are server-minted identities migrating to the flow row id r<rid>.
+    // A placeholder→rid rewrite is the same identity unification #8781 mandates,
+    // so it must be exempt exactly like h_→rid; otherwise a placeholder-era row
+    // faults every armed turn after it (permanent 500, no self-heal).
+    if (typeof oldId !== "string" || (!MIGRATION_H_ID_RE.test(oldId) && !MIGRATION_PLACEHOLDER_ID_RE.test(oldId))) return false;
     if (typeof newId !== "string" || !MIGRATION_R_ID_RE.test(newId)) return false;
     const oldRest = { ...(oldObj as Record<string, unknown>) };
     const newRest = { ...(newObj as Record<string, unknown>) };
