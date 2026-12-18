@@ -135,7 +135,7 @@ export type EgressBlockLedgerInput = {
  *  resolve against `retiredView` (the pre-turn live view — their rids are
  *  one-shot and immutable, so the union never disagrees); only coverage
  *  absent from BOTH views keeps the 0/0 "unknown bounds" shape (ingest uses
- *  it for unresolvable coverage). Idless (record-only) rows resolve through
+ *  it for unresolvable coverage). Idless rows resolve through
  *  their citation-space core id (bytes.id) as well — an idless session's
  *  coverage keys ARE those ids (2026-12-16 audit F8/R3b fix; without it the
  *  msgid-keyed index missed every covered id and coords collapsed to 0/0).
@@ -197,15 +197,17 @@ export function buildEgressBlockSnapshots(
                 if (r.rid < agg.lo) agg.lo = r.rid;
                 if (r.rid > agg.hi) agg.hi = r.rid;
             }
-            // Audit F8/R3b (2026-12-16): idless (record-only) rows ALSO key
+            // Audit F8/R3b (2026-12-16): idless rows ALSO key
             // by their citation-space core id (bytes.id) — an idless session's
             // fold coverage IS those keys (the self-contained msgid bounds of
             // ruling 7439-2), so without this every covered id missed the
             // msgid-keyed index (msgid "" for every row) and the coords
-            // collapsed to the 0/0 unknown-bounds shape: the record-only
+            // collapsed to the 0/0 unknown-bounds shape: the idless
             // variant of the #8098 lost-join class ("the block plane lost its
-            // join to the flow clock"). Additive — armed rows carry real
-            // msgids and never take this path.
+            // join to the flow clock"). Additive — rows with a client
+            // identity channel carry real msgids and never take this path
+            // (armed idless proxy rows — full resends post the 2026-12-18
+            // #8821 flip — still key by bytes.id exactly like before).
             if (r.msgid === "" && typeof r.bytes === "string" && r.bytes.length > 0) {
                 let coreId: unknown;
                 try { coreId = (JSON.parse(r.bytes) as { id?: unknown }).id; } catch { coreId = undefined; }
@@ -455,6 +457,27 @@ export function rebuildEgressKstateOverlay(
         byRef[ref] = wireId;
         if (row.partNum !== undefined) {
             byRaw[wireId] = ref;
+        }
+        // #8781/#8832 follow-up — legacy idless restart re-tag. Since the
+        // h_→r<rid> rewrite (#8781), the LIVE kernel id of an idless row is the
+        // server-issued r<rid>: stampEgressRids rewrites the content hash, and
+        // rows born after the rewrite carry it natively. But a row recorded
+        // BEFORE the rewrite still has bytes.id = h_, and this overlay keyed the
+        // ref map by bytes.id — so the cold kernel MISSED byRaw for the live
+        // r<rid>, fell through assignRefs' ledgerSeq stamp (byRef[m<rid>] was
+        // occupied by the h_ wire id) to allocateFreeRef, and RE-TAGGED the row
+        // on every restart (m00001 → m00003) — violating the 2026-11-29 owner
+        // ruling (live numbering == cold rebuild; "bytes and numbers never
+        // move", pinned by egress-rid-restart-e2e). Seed the server-issued key
+        // too (the bytes.id seed above stays, so pre-rewrite fingerprints still
+        // resolve) and point byRef at the LIVE id, so compress-detect's ref→id
+        // lookup (findIndex(cm.id === byRef[ref])) finds the row instead of the
+        // dead content hash. A NEW session (bytes.id already r<rid>) is a no-op:
+        // serverId === wireId === idKey, byRaw already holds it.
+        if (row.msgid === "" && row.rid !== undefined && row.rid >= 1) {
+            const serverId = row.partNum !== undefined ? `r${row.rid}#p${row.partNum}` : `r${row.rid}`;
+            if (!(serverId in byRaw)) byRaw[serverId] = ref;
+            byRef[ref] = serverId;
         }
         if (row.ts !== undefined) {
             if (!(idKey in tsStamps)) tsStamps[idKey] = row.ts;

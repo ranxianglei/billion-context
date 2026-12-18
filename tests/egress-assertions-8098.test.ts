@@ -78,14 +78,6 @@ const dbOf = (st: EgressOpLogStore) => (st as unknown as { db: ReturnType<typeof
 
 const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user", contentType = "text") =>
     ({ id, role, contentType, text }) as EgressSourceMsg;
-/** The production acp tag: a row that declares its rid. #8822 retired the
- *  byte/structure pin — the declared rid (the ACP citation number) is the ONLY
- *  identity diffEgressView pairs a resend onto its ledger occurrence, so a
- *  faithful fixture carries the tag exactly like a stamped lane row does. */
-const TAG = (rid: number, text: string) =>
-    `<acp tokens="4" type="text">m${String(rid).padStart(5, "0")}</acp>\n${text}`;
-const ST = (rid: number, id: string, text: string, role: "user" | "assistant" | "tool" = "user", contentType = "text", extra: object = {}) =>
-    ({ id, role, contentType, text: TAG(rid, text), ...extra }) as EgressSourceMsg;
 let now = 1_000;
 function turn(
     st: EgressOpLogStore,
@@ -125,14 +117,17 @@ const fold = (blockId: string, ids: string[]): EgressBlockLedgerInput =>
 test("#8098-1: freeze — msgid stable, client bytes drift: the ledger wins, NO U, drift never recorded", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-freeze";
-    turn(st, sid, [ST(1, "a1", "alpha"), ST(2, "b1", "bravo")]);
-    turn(st, sid, [ST(1, "a1", "ALPHA rewritten by the client"), ST(2, "b1", "bravo"), ST(3, "c1", "charlie")], { systemText: "SYS" });
+    turn(st, sid, [M("a1", "alpha"), M("b1", "bravo")]);
+    turn(st, sid, [M("a1", "ALPHA rewritten by the client"), M("b1", "bravo"), M("c1", "charlie")], { systemText: "SYS" });
     const db = dbOf(st);
     // zero U ops: the drift was dropped, not updated in place
     assert.equal(uRows(db, sid).length, 0, "no U op for a drifted resend (the owner model: U only via an explicit client update — v1 has none)");
     // the FROZEN bytes: the ledger's original content, not the client's rewrite
+    // (#8856: the frozen bytes carry the record-time citation tag — content is
+    // checked on the parsed text field, tagged with the row's own rid)
     const a = st.egressStateView(sid).find((r) => r.msgid === "a1")!;
-    assert.ok(a.bytes.includes("alpha"), `the frozen row keeps the accepted bytes (got: ${a.bytes.slice(0, 120)})`);
+    const aText = (JSON.parse(a.bytes) as { text?: string }).text ?? "";
+    assert.ok(aText.endsWith("alpha") && /^<acp [^>]*>m00001<\/acp>\n/.test(aText), `the frozen row keeps the accepted bytes, tagged with its own rid (got: ${a.bytes.slice(0, 120)})`);
     assert.ok(!a.bytes.includes("ALPHA rewritten"), "the client's drifted bytes never entered the ledger");
     // the rest of the turn recorded normally (the freeze is per-row)
     assert.ok(st.egressStateView(sid).some((r) => r.msgid === "c1"), "the fresh message still recorded");
@@ -146,11 +141,11 @@ test("#8098-1: freeze — msgid stable, client bytes drift: the ledger wins, NO 
 test("#8098-5: a ledger row vanishing without a fold or reanchor → 500-class invariant fault", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-drop";
-    turn(st, sid, [ST(1, "a1", "alpha"), ST(2, "b1", "bravo"), ST(3, "c1", "charlie")]);
+    turn(st, sid, [M("a1", "alpha"), M("b1", "bravo"), M("c1", "charlie")]);
     const before = flowCount(dbOf(st), sid);
     // the client dropped b1 from the view (history it was told to keep)
     assert.throws(
-        () => turn(st, sid, [ST(1, "a1", "alpha"), ST(3, "c1", "charlie")]),
+        () => turn(st, sid, [M("a1", "alpha"), M("c1", "charlie")]),
         (err: unknown) => err instanceof EgressInvariantFaultError && /disappeared from the view/.test(err.message),
     );
     assert.equal(flowCount(dbOf(st), sid), before, "nothing recorded — the flow refuses to advance past a deletion");
@@ -179,10 +174,10 @@ test("#8098-6b: fork/branch shape — the client re-points at a branch point: th
 test("#8098-6c: client-side fold shape — the host folded its own state: a middle D-run flanked by the summary carrier (legitimate, #7658 T5)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-cfold";
-    turn(st, sid, [ST(1, "a1", "alpha"), ST(2, "b1", "bravo"), ST(3, "c1", "charlie"), ST(4, "d1", "delta"), ST(5, "e1", "echo")]);
+    turn(st, sid, [M("a1", "alpha"), M("b1", "bravo"), M("c1", "charlie"), M("d1", "delta"), M("e1", "echo")]);
     // pi's own compaction: the middle is replaced by the summary carrier,
     // the tail survives — the carrier is inserted EXACTLY where the run retired
-    const view = turn(st, sid, [ST(1, "a1", "alpha"), M("s1", "fold summary of b1 c1"), ST(4, "d1", "delta"), ST(5, "e1", "echo")]);
+    const view = turn(st, sid, [M("a1", "alpha"), M("s1", "fold summary of b1 c1"), M("d1", "delta"), M("e1", "echo")]);
     assert.ok(view.some((r) => r.msgid === "s1"), "the carrier recorded");
     assert.ok(!view.some((r) => r.msgid === "b1" || r.msgid === "c1"), "the folded middle retired");
     assert.ok(view.some((r) => r.msgid === "d1") && view.some((r) => r.msgid === "e1"), "the uncovered tail survived");
@@ -190,9 +185,9 @@ test("#8098-6c: client-side fold shape — the host folded its own state: a midd
     // silently deleted history and appended at the tail) is still a 500 fault
     const st2 = openStore();
     const sid2 = "s-cfold-bad";
-    turn(st2, sid2, [ST(1, "a1", "alpha"), ST(2, "b1", "bravo"), ST(3, "c1", "charlie"), ST(4, "d1", "delta"), ST(5, "e1", "echo")]);
+    turn(st2, sid2, [M("a1", "alpha"), M("b1", "bravo"), M("c1", "charlie"), M("d1", "delta"), M("e1", "echo")]);
     assert.throws(
-        () => turn(st2, sid2, [ST(1, "a1", "alpha"), ST(4, "d1", "delta"), ST(5, "e1", "echo"), M("n1", "niner")]),
+        () => turn(st2, sid2, [M("a1", "alpha"), M("d1", "delta"), M("e1", "echo"), M("n1", "niner")]),
         (err: unknown) => err instanceof EgressInvariantFaultError && /disappeared from the view/.test(err.message),
     );
 });
@@ -213,9 +208,9 @@ test("#8098-6d: part-trim — a volatile PART of a message drops while the eleme
     // element's parts → the head D's, its element msgid still has live siblings
     const before = flowCount(dbOf(st), sid);
     const view = turn(st, sid, [
-        ST(2, "c1#p1", "text", "assistant", "text"),
-        ST(3, "c1#p2", "tool-call", "assistant", "tool-call"),
-        ST(4, "t1", "tool result", "tool", "tool-result"),
+        M("c1#p1", "text", "assistant", "text"),
+        M("c1#p2", "tool-call", "assistant", "tool-call"),
+        M("t1", "tool result", "tool", "tool-result"),
     ]);
     assert.ok(view.some((r) => r.msgid === "c1" && r.partNum === 1), "the element's surviving part stayed live");
     assert.ok(!view.some((r) => r.msgid === "c1" && r.partNum === undefined), "the volatile head row retired from the LIVE view");
@@ -227,9 +222,9 @@ test("#8098-6d: part-trim — a volatile PART of a message drops while the eleme
     // surviving sibling → still a 500-class invariant fault
     const st2 = openStore();
     const sid2 = "s-parttrim-bad";
-    turn(st2, sid2, [M("c1", "head", "assistant", "reasoning"), M("c1#p1", "text", "assistant", "text"), ST(3, "y1", "tail")]);
+    turn(st2, sid2, [M("c1", "head", "assistant", "reasoning"), M("c1#p1", "text", "assistant", "text"), M("y1", "tail")]);
     assert.throws(
-        () => turn(st2, sid2, [ST(3, "y1", "tail")]),
+        () => turn(st2, sid2, [M("y1", "tail")]),
         (err: unknown) => err instanceof EgressInvariantFaultError && /disappeared from the view/.test(err.message),
     );
 });
@@ -348,17 +343,17 @@ test("#8098-11: end-to-end fold through the DB — the block plane rows carry re
 // --- T1 review findings (regression) -------------------------------------
 
 test("#8098-12: sidecar-only drift (wireIndex restamped, content identical) — frozen silently, no U op, no fault (T1 review finding 3 + the U-gate interplay)", { timeout: 60_000 }, () => {
-    const MS = (rid: number, id: string, text: string, role: "user" | "assistant" | "tool", wireIndex: number) =>
-        ({ id, role, text: TAG(rid, text), wireIndex }) as EgressSourceMsg;
+    const MS = (id: string, text: string, role: "user" | "assistant" | "tool", wireIndex: number) =>
+        ({ id, role, text, wireIndex }) as EgressSourceMsg;
     const st = openStore();
     const sid = "s-sidecar";
-    turn(st, sid, [MS(1, "a1", "alpha", "user", 0), MS(2, "b1", "bravo", "assistant", 1)]);
+    turn(st, sid, [MS("a1", "alpha", "user", 0), MS("b1", "bravo", "assistant", 1)]);
     // the kernel re-stamps wireIndex on every request (wirePinGroups) — the
     // content is identical, only the sidecar moved. Before the F3 fix this
     // either froze-with-warn-spam (finding 3) or, worse, adopted the fresh
     // bytes → a U op → the U-gate 500'd the whole session.
     const before = flowCount(dbOf(st), sid);
-    const view = turn(st, sid, [MS(1, "a1", "alpha", "user", 9), MS(2, "b1", "bravo", "assistant", 10), ST(3, "c1", "charlie")]);
+    const view = turn(st, sid, [MS("a1", "alpha", "user", 9), MS("b1", "bravo", "assistant", 10), M("c1", "charlie")]);
     assert.ok(view.length > 0, "the turn recorded (no invariant fault on a sidecar drift)");
     const db = dbOf(st);
     assert.equal(uRows(db, sid).length, 0, "no U op: the sidecar drift froze to the ledger bytes");
@@ -419,18 +414,17 @@ test("#8098-6f-contrast: a PLAIN tool call+result disappearing from the MIDDLE (
     const st = openStore();
     const sid = "s-plain-tool-gone";
     turn(st, sid, [
-        ST(1, "u1", "u"),
+        M("u1", "u"),
         { id: "c1", role: "assistant", contentType: "tool-call", text: "run it", toolCallId: "call_99", toolName: "bash" } as never,
         { id: "t1", role: "tool", contentType: "tool-result", toolCallId: "call_99", text: "ok done" } as never,
-        ST(4, "y1", "tail"),
+        M("y1", "tail"),
     ]);
     // The client drops a plain bash call + result from the MIDDLE of the
     // history (a suffix run would be a legitimate fork/branch/truncate): no
     // fold covers them, no reanchor, not a suffix, no flank, no compress
-    // exchange → loud 500. u1/y1 carry their declared rids so they bind; the
-    // dropped tool call+result form a MID D-run (not a suffix) → hard 500.
+    // exchange → loud 500.
     assert.throws(
-        () => turn(st, sid, [ST(1, "u1", "u"), ST(4, "y1", "tail")]),
+        () => turn(st, sid, [M("u1", "u"), M("y1", "tail")]),
         /disappeared from the view with its whole element/,
     );
 });
@@ -457,12 +451,12 @@ test("#8098-6h: a kernel summary carrier re-rendered away is a designed D, not a
 test("#8098-6h-contrast: the carrier exemption is prefix-specific — a client-minted lookalike id vanishing from the middle is still a hard 500", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-carrier-lookalike";
-    turn(st, sid, [ST(1, "u1", "u"), M("acpsummary_b1", "not a carrier (no reserved prefix)"), ST(3, "m2", "m")]);
+    turn(st, sid, [M("u1", "u"), M("acpsummary_b1", "not a carrier (no reserved prefix)"), M("m2", "m")]);
     // Same shape as 6h but the id misses the reserved prefix by one
     // underscore → it is client-minted, its disappearance from the middle
     // of the history is a deletion → loud 500.
     assert.throws(
-        () => turn(st, sid, [ST(1, "u1", "u"), ST(3, "m2", "m")]),
+        () => turn(st, sid, [M("u1", "u"), M("m2", "m")]),
         /disappeared from the view with its whole element/,
     );
 });
@@ -544,13 +538,13 @@ test("#8152-contrast: the element-granular exemption is element-specific — an 
     const sid = "s-mid-element-fold-contrast";
     const asst = (id: string, text: string) => ({ id, role: "assistant", text }) as EgressSourceMsg;
     turn(st, sid, [
-        ST(1, "u1", "task"),
+        M("u1", "task"),
         asst("a1", "head reasoning"),
         asst("a1#p1", "t1"), asst("a1#p2", "t2"), asst("a1#p3", "t3"),
         // z1: a sibling multi-part element the fold did NOT cover.
         asst("z1", "z head"), asst("z1#p1", "z1 part"),
         M("n1", "filler"),
-        ST(9, "w1", "survivor after the fold span"),
+        M("w1", "survivor after the fold span"),
     ]);
     // Same fold as the #8152 test (a1 from p2 + n1) — but the client ALSO
     // drops z1 in full: no covered row of z1 exists, so the bare-id
@@ -561,8 +555,8 @@ test("#8152-contrast: the element-granular exemption is element-specific — an 
     // actually the one that runs.
     assert.throws(
         () => turn(st, sid, [
-            ST(1, "u1", "task"),
-            ST(9, "w1", "survivor after the fold span"),
+            M("u1", "task"),
+            M("w1", "survivor after the fold span"),
             M("k1", "tail"),
         ], {
             blockLedger: fold("b2", ["a1#p2", "a1#p3", "n1"]),

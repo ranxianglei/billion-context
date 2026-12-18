@@ -260,8 +260,8 @@ export interface EgressViewRow {
      *  it to "req"); rows coming from the store always carry it. */
     direction?: "req" | "res";
     /** #8774: TRANSIENT (never persisted) — the rid the row's OWN leading
-     *  acp tag declares (the tag stampEgressCitations mints from the row's
-     *  rid, #8759). diffEgressView's rid-first pass reads it: a declared rid
+     *  acp tag declares (the tag stampEgressOpCitations mints from the row's
+     *  rid at record time — #8759, #8856). diffEgressView's rid-first pass reads it: a declared rid
      *  that hits a live prev row IS that row (identity first, change
      *  detection second); a miss or the absence of a tag falls through to
      *  the structural match. Set by buildEgressViewRows; rows read from the
@@ -495,8 +495,9 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  *
  * The rules now, all derived from rid + operation semantics:
  *  - A next row whose text carries a server-issued rid in its leading acp tag
- *    (stampEgressCitations, or the kernel's ledgerSeq stamp path, mints it
- *    from the row's rid) IS the live prev row with that rid: it binds
+ *    (stampEgressOpCitations mints it from the row's rid at record time, and
+ *    the kernel's ledgerSeq stamp path rides the same number) IS the live prev
+ *    row with that rid: it binds
  *    (rid-first), keeps its rid, and compares bytes. Changed bytes emit +U —
  *    reachable only for a re-created / re-anchored truth; append-only messages
  *    never change, so a steady serve emits no U.
@@ -515,7 +516,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  *
  * egressReplay(prev, diff) always reproduces `next` exactly.
  */
-export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean }): EgressOp[] {
+export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; retireAll?: boolean }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
     // log gets a fresh rid — dense from 1 over ADDRESSABLE messages, strictly
@@ -540,15 +541,16 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     }
     // RID-FIRST IDENTITY (#8774; #8822: now the ONLY identity mechanism — the
     // structural passes that used to back it up are retired). A next row whose
-    // text carries the server-issued rid in its own leading acp tag IS the live
-    // prev row with that rid — a rid hit means "same row, compare the bytes",
-    // never "retire + re-insert". Two guards keep a foreign tag from binding
-    // the wrong row: the binding stays monotonic within the pass (a tag that
-    // would bind at or below the previous binding describes a row that moved —
-    // it falls through to D+I), and a tag never binds across the req/res
-    // direction boundary (a 'req' row is not an edited 'res' row). Untagged
-    // rows (a fresh tail cell, a captured reply echoed back, an idless lane)
-    // are NEW and enter as +I on a frontier rid.
+    // text carries the server-issued rid in its own leading acp tag (the tag
+    // stampEgressOpCitations mints from the row's rid at record time — #8759,
+    // #8856) IS the live prev row with that rid — a rid hit means "same row,
+    // compare the bytes", never "retire + re-insert". Two guards keep a
+    // foreign tag from binding the wrong row: the binding stays monotonic
+    // within the pass (a tag that would bind at or below the previous binding
+    // describes a row that moved — it falls through to D+I), and a tag never
+    // binds across the req/res direction boundary (a 'req' row is not an
+    // edited 'res' row). Untagged rows (a fresh tail cell, a captured reply
+    // echoed back, an idless lane) are NEW and enter as +I on a frontier rid.
     //
     // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
     // that declares NO row identities (no next row carries a rid tag) retires
@@ -558,8 +560,17 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // the armed gate allows for rid 0). A create WITH rid tags takes the
     // rid-first pass: tagged rows keep their identity ("create 有 rid→更新
     // rid"); old rows the create does not cite retire via the D-run.
-    const forceRetire = opts?.reanchor === true
-        && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
+    // retireAll (#8854 review P0-1): the surgery turn's client bytes ARE the
+    // new truth. The reanchor form above cannot express that for an idless
+    // client whose kernel output carries ref tags (renderTags stamps every
+    // row, tagged or not) — `next.some(declaredRid)` is then always true and
+    // the structural pass "matches" the edited rows onto shifted prev rows,
+    // emits U, and the no-U contract drops it: the log never re-anchors and
+    // the divergence recurs every turn. An explicit retireAll (recorded only
+    // for a verified per-slot divergence) retires every row unconditionally.
+    const forceRetire = opts?.retireAll === true
+        || (opts?.reanchor === true
+            && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined));
     const spinePrev = new Map<number, number>();
     const consumed = new Set<number>();
     if (forceRetire) {
@@ -1052,52 +1063,6 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             db.prepare(`UPDATE egress_state SET ${sets.join(", ")} WHERE session_id = ? AND rid = ?`).run(...params, sessionId, op.rid);
         }
     }
-}
-
-/** Append a batch of ops to BOTH planes (flow append + state apply) in ONE
- * transaction. #7574: the batch is replayed against the live view as it is
- * inside that transaction BEFORE anything is written — an op whose anchor
- * or target is not there is refused (EgressStateCorruptError) instead of
- * being stored as the row that breaks every later read. After the apply,
- * the state's row count is asserted to equal the stamped view's length
- * (7773 §6 invariant 2, enforced at every write). Returns the assigned
- * op_seqs in input order.
- *
- * 2026-11-28 owner ruling (discussions/7903): rids are ONE-SHOT. Besides
- * the replay's live-duplicate check, this boundary refuses an I whose rid
- * sits at or below the flow's rid frontier — the flow is append-only and
- * never deletes, so MAX(rid) over it sees every rid the session has ever
- * issued, retired rows included. Re-using a spent number (the 2026-11-28
- * incident class) is a hard error here, nothing written. */
-export function egressStateAppend(
-    db: SqliteDatabase,
-    sessionId: string,
-    ops: EgressOp[],
-    nowMs: number,
-): number[] {
-    if (ops.length === 0) return [];
-    return db.transaction(() => {
-        const seqs = nextSeqs(db, sessionId);
-        const frontier = egressRowHighWater(db, sessionId);
-        for (const op of ops) {
-            if (op.type === "I" && op.msgid !== EGRESS_SYSTEM_MSGID && op.rid <= frontier) {
-                throw new EgressStateCorruptError(
-                    sessionId,
-                    `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,
-                );
-            }
-        }
-        const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
-        writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
-        applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
-        const n = db
-            .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")
-            .get(sessionId) as { c: number };
-        if (Number(n.c) !== stamped.length) {
-            throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
-        }
-        return Array.from({ length: ops.length }, (_, i) => seqs.opSeq + i);
-    });
 }
 
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that

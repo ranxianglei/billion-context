@@ -19,6 +19,10 @@
  *       and the next turn's diff re-I's the missing block (self-heal).
  *   D4  record-only (unarmed) turns never swap: the table is write-only for
  *       them — the lane serves the client bytes (the OFF-side contract).
+ *   D5  plugin lane (surgeryEligible=false) + a window-shaped divergence:
+ *       the TABLE wins and NO surgery/re-anchor happens — the window branch
+ *       and the surgery branch both live behind the `surgeryEligible` gate
+ *       (review round 3, B-P1-1 regression pin).
  */
 
 import { test } from "node:test";
@@ -126,7 +130,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // Baseline: serve from the table.
         const base0 = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(base0 !== null);
-        assert.equal(textOf(base0[0]), "hello world");
+        assert.equal(textOf(base0[0]), `<acp tokens="3" type="text">m00001</acp>\nhello world`, "#8856: the recorded bytes carry the record-time tag");
 
         // ── 手动破坏: raw SQL. Structure intact, bytes changed. ──
         const row = H.db.prepare("SELECT bytes FROM egress_state WHERE session_id = ? AND rid = 1").get(S) as { bytes: string };
@@ -141,7 +145,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // The table beat the client: existing rows are the TABLE's bytes;
         // the fresh tail is the client's.
         assert.equal(textOf(outcome.swappedCore[0]), "TAMPERED-BY-SQL");
-        assert.equal(textOf(outcome.swappedCore[1]), "hi there");
+        assert.equal(textOf(outcome.swappedCore[1]), `<acp tokens="2" type="text">m00002</acp>\nhi there`, "the untouched row serves the ledger's tagged bytes");
         assert.equal(textOf(outcome.swappedCore[2]), "second question");
 
         // The kernel's output is recorded; the SERVE follows the table.
@@ -158,6 +162,66 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // The append-only flow keeps the history: the original I bytes intact.
         const flowRow = H.db.prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = 1 AND row_type = 'I'").get(S) as { bytes: string };
         assert.ok(flowRow.bytes.includes("hello world"), "the flow's I row keeps the original bytes (append-only history)");
+        // The divergence was warned (server bytes win — ruling 7439-5).
+        assert.ok(logLines.some((l) => l.startsWith("warn")), "the client/table divergence was warned");
+    } finally {
+        close(H);
+    }
+});
+
+test("#8312-D5: plugin lane + window-shaped divergence → TABLE wins, no surgery (#8854 review round 3, B-P1-1)", () => {
+    const H = open();
+    try {
+        const S = "s-destructive-window-plugin";
+        const logLines: string[] = [];
+        const log = (level: string, msg: string) => { logLines.push(`${level}: ${msg}`); };
+        // Turn 1 — bootstrap: three user rows land exactly once.
+        const v1 = recordEgressTurn({
+            store: H.store, sessionId: S,
+            prev: undefined,
+            conversation: [M("u1", "AAA-first"), M("u2", "BBB-second"), M("u3", "CCC-third")],
+            systemText: "", nowMs: 1_000, armed: true,
+        });
+        assert.equal(v1.length, 3);
+
+        // Turn 2 — the client resends a FRONT-SHIFTED history (every kept row
+        // carries the NEXT slot's served text — exactly the shape
+        // findFrontWindowOffset detects, k=1) plus a fresh tail. On the
+        // idless lane this is the sliding-window surgery (pinned by
+        // tests/proxy-surgery-degrade.test.ts + tests/egress-window-bytes.test.ts).
+        // On the PLUGIN lane the same shape must NOT surgery: the window and
+        // surgery branches both live behind `if (surgeryEligible)` — a plugin
+        // client's resend is the host echoing the server's conversation, so a
+        // divergent slot is server-side drift (ruling 7439-5, D1): the table
+        // wins and only the fresh tail rides. If the gate ever moves (or the
+        // window check is hoisted above it), `surgery` flips true and the
+        // served texts below change to the windowed view — this test fails.
+        const clientCore = [
+            M("u1", "BBB-second"), M("u2", "CCC-third"), M("u3", "DDD-fourth"), M("u4", "EEE-fifth"),
+        ] as unknown as BiliMessage[];
+        const outcome = resolveEgressAuthority({
+            session: fakeSession(), st: H.store, sessionId: S, core: clientCore, log,
+            armed: true, surgeryEligible: false,
+        });
+        assert.equal(outcome.surgery, false, "the plugin lane never takes the surgery/window path");
+        assert.ok(outcome.swappedCore !== null, "the swap happened (healthy table)");
+        // The table beat the client at every paired slot; only the fresh tail rides.
+        assert.deepEqual(
+            (outcome.swappedCore as unknown as { text?: string }[]).map(textOf),
+            [`<acp tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp tokens="3" type="text">m00003</acp>\nCCC-third`, "EEE-fifth"],
+        );
+
+        // The record keeps the table bytes (no re-anchor): the next faithful
+        // echo of the TABLE view must serve it unchanged.
+        const recorded = recordEgressTurn({
+            store: H.store, sessionId: S,
+            prev: outcome.base, baseSeq: outcome.baseSeq,
+            conversation: outcome.swappedCore as BiliMessage[],
+            systemText: "", nowMs: 2_000, blockLedger: emptyLedger, armed: true,
+        });
+        const served = rebuildCoreFromLog(recorded);
+        assert.ok(served !== null);
+        assert.deepEqual((served as unknown as { text?: string }[]).map(textOf), [`<acp tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp tokens="3" type="text">m00003</acp>\nCCC-third`, `<acp tokens="3" type="text">m00004</acp>\nEEE-fifth`], "the next faithful echo serves the recorded bytes — the fresh tail is stamped with its own rid on record (#8856)");
         // The divergence was warned (server bytes win — ruling 7439-5).
         assert.ok(logLines.some((l) => l.startsWith("warn")), "the client/table divergence was warned");
     } finally {
@@ -183,8 +247,8 @@ test("#8312-D2: wipe the materialized view → egressStateRead rebuilds from the
         assert.equal(view.length, 2, "the view was rebuilt from the flow");
         const core = rebuildCoreFromLog(view);
         assert.ok(core !== null);
-        assert.equal(textOf(core[0]), "hello world", "the ORIGINAL bytes came back (the flow is the permanent authority)");
-        assert.equal(textOf(core[1]), "hi there");
+        assert.equal(textOf(core[0]), `<acp tokens="3" type="text">m00001</acp>\nhello world`, "the ORIGINAL bytes came back (the flow is the permanent authority) — tags included, they ARE the recorded bytes");
+        assert.equal(textOf(core[1]), `<acp tokens="2" type="text">m00002</acp>\nhi there`);
         // And the session keeps working: the next turn records on top of the
         // rebuilt view (numbering continues above the flow frontier).
         const v2 = recordEgressTurn({
