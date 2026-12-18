@@ -234,7 +234,8 @@ test("egress-lane-io: a NEW '' row beyond the recorded count swaps; echoed '' ro
         const t2 = recordAuthorityTurn(H.store, S, a2, "sys", quiet);
         assert.ok(t2 !== null, "turn 2 serves");
         assert.ok(t2.some((m) => m.text === "toolC"), "the new '' row keeps its client bytes (no base counterpart to swap onto)");
-        assert.ok(t2.some((m) => m.text === "toolB"), "the echoed '' row serves the op-log bytes, not the client's edit");
+        // #8856: the echoed row serves its recorded op-log bytes — citation tag included.
+        assert.ok(t2.some((m) => typeof m.text === "string" && /^<acp tokens="\d+" type="tool">m00003<\/acp>\ntoolB$/.test(m.text)), "the echoed '' row serves the op-log bytes (citation tag included, #8856), not the client's edit");
         assert.ok(!t2.some((m) => m.text === "toolB-EDITED"), "the client's edited text does not stick (server bytes win)");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.ok(rowsAfter.n > rowsBefore.n, `the flow advanced past the bootstrap rows (before: ${rowsBefore.n}, after: ${rowsAfter.n})`);

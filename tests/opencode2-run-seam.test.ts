@@ -231,7 +231,7 @@ test("#8732 a run-free tail takes the byte-identical legacy positional path (#88
 
 // ── 3. citation stamper (R5) ────────────────────────────────────────────────
 
-test("stampEgressCitations: tags reasoning/tool-call cores the kernel strategies skip; idless rows stay byte-identical", () => {
+test("stampEgressCitations: tags reasoning cores the kernel strategies skip; tool-call/idless rows stay byte-identical", () => {
     const reasoning = { id: "A1", role: "assistant", contentType: "reasoning", text: "hmm…", ledgerSeq: 5 } as unknown as BiliMessage;
     const call = { id: "A1#p2", role: "assistant", contentType: "tool-call", text: '{"x":1}', toolCallId: "tc1", toolName: "read", ledgerSeq: 7 } as unknown as BiliMessage;
     const tagged = { id: "A1#p1", role: "assistant", contentType: "text", text: '<acp tokens="3" type="text">m00006</acp>\nanswer', ledgerSeq: 6 } as unknown as BiliMessage;
@@ -241,8 +241,9 @@ test("stampEgressCitations: tags reasoning/tool-call cores the kernel strategies
     const out = stampEgressCitations([reasoning, call, tagged, idless, minted, noSeq]);
     // reasoning core: ref = m00005 (indexToRef(ledgerSeq)), type = contentType
     assert.match(out[0]!.text!, /^<acp tokens="\d+" type="reasoning">m00005<\/acp>\nhmm…$/);
-    // tool-call core: type = toolName, ordinal-aware element keeps its own seq
-    assert.match(out[1]!.text!, /^<acp tokens="\d+" type="read">m00007<\/acp>\n/);
+    // tool-call core: NEVER tagged (#8856) — its text is the function_call wire
+    // args (kernel wire/openai.ts:463), a citation prefix would corrupt them.
+    assert.equal(out[1], call);
     // already tagged with this row's ref → untouched (same object)
     assert.equal(out[2], tagged);
     // "" and h_ elements → untouched (idless/proxy lanes golden-pin bytes)

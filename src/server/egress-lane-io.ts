@@ -849,14 +849,22 @@ export function stampEgressCitations(msgs: readonly BiliMessage[]): BiliMessage[
 function stampEgressCitation(m: BiliMessage): BiliMessage {
     const seq = m.ledgerSeq;
     if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1) return m;
+    // tool-call rows are NEVER tagged (#8856): their text IS the function_call
+    // arguments the kernel renders onto the wire (kernel wire/openai.ts:463,
+    // responses.ts arguments: m.text), so a citation prefix would corrupt the tool
+    // call into invalid JSON — and the system prompt promises tool-call arguments
+    // are never tagged (kernel/src/packs.ts:290). A tool-call's ref rides its
+    // call_id; citing the sibling text/reasoning ref covers the whole unit.
+    if (m.contentType === "tool-call") return m;
     const element = elementOfCore(m.id).element;
-    // #8781: idless rows stay byte-identical — the "" sentinel, the kernel
-    // content hash (h_, legacy rows not yet rewritten) AND the server-issued
-    // row id (r<rid>, the rewrite stampEgressRids applies) are all exempt.
-    // The proxy/idless lanes golden-pin their bytes (R5-proxy checks bytes.id,
-    // not tags); minting a citation tag for an idless row is a separate,
-    // model-facing change and is NOT part of #8781.
-    if (element === "" || EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element)) return m;
+    // #8856: the "" sentinel (true idless / orphan) and the legacy kernel content
+    // hash (h_) stay byte-identical — the proxy/idless lanes golden-pin those
+    // (R5-proxy checks bytes.id, not tags). The server-issued row id (r<rid>) is
+    // NO LONGER exempt: #8804 moved row identity to r<rid>, so excluding it made
+    // this stamper a total no-op for every host row. Host rows are stamped here
+    // (conversation-level, feeding rid-first identity) and re-stamped from the
+    // ACTUAL rid at record time (stampCitationsOnOps — the authoritative tag).
+    if (element === "" || EGRESS_H_ROOT_RE.test(element)) return m;
     const ref = indexToRef(seq);
     const text = m.text ?? "";
     // Already tagged with this row's ref (the kernel tagged it, or an earlier

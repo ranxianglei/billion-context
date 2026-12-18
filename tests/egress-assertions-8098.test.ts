@@ -122,9 +122,14 @@ test("#8098-1: freeze — msgid stable, client bytes drift: the ledger wins, NO 
     const db = dbOf(st);
     // zero U ops: the drift was dropped, not updated in place
     assert.equal(uRows(db, sid).length, 0, "no U op for a drifted resend (the owner model: U only via an explicit client update — v1 has none)");
-    // the FROZEN bytes: the ledger's original content, not the client's rewrite
+    // the FROZEN bytes: the ledger's original content (with its #8856 citation
+    // tag minted from the row's rid), not the client's rewrite
     const a = st.egressStateView(sid).find((r) => r.msgid === "a1")!;
-    assert.ok(a.bytes.includes('"alpha"'), `the frozen row keeps the accepted bytes (got: ${a.bytes.slice(0, 120)})`);
+    assert.match(
+        JSON.parse(a.bytes).text,
+        /^<acp tokens="\d+" type="text">m00001<\/acp>\nalpha$/,
+        `the frozen row keeps the accepted bytes (got: ${a.bytes.slice(0, 120)})`,
+    );
     assert.ok(!a.bytes.includes("ALPHA rewritten"), "the client's drifted bytes never entered the ledger");
     // the rest of the turn recorded normally (the freeze is per-row)
     assert.ok(st.egressStateView(sid).some((r) => r.msgid === "c1"), "the fresh message still recorded");

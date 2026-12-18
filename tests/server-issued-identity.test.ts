@@ -180,7 +180,12 @@ test("6: a server restart preserves every rid and seeds the citation space from 
     };
     assert.equal(overlay.messageRefs?.byRaw[H(1)], "m00001", "the cold seed keys the recorded bytes id at its issued number");
     assert.equal(overlay.messageRefs?.byRaw[H(2)], "m00002", "second row, second number");
-    assert.equal(overlay.messageRefs?.byRef["m00001"], H(1), "byRef maps the number back to the wire id");
+    // #8781: byRef now points at the LIVE server-issued id (r<rid>), not the
+    // dead h_ bytes-id fingerprint — so the cold seed and the live stamp agree
+    // (see egress-idless-restart.test.ts:133). The bytes.id (h_) seed stays in
+    // byRaw for pre-rewrite fingerprint resolution (:181 above).
+    assert.equal(overlay.messageRefs?.byRaw["r1"], "m00001", "the #8781 fix seeds the live server-issued r<rid> key");
+    assert.equal(overlay.messageRefs?.byRef["m00001"], "r1", "byRef maps the number to the LIVE id, not the dead h_ fingerprint (#8781)");
 
     // the live stamp after the restart: every row is now IN the view, so the
     // positional stamp re-issues the same numbers (no tag drift).

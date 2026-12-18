@@ -108,8 +108,9 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
         const servedSibling = swapped.find((m) => m.id === "asst-1#p1");
         assert.ok(servedHead, "the head part survives the swap");
         assert.ok(servedSibling, "the sibling part survives the swap (first-wins would drop it onto the head)");
-        assert.equal(servedHead!.text, "HEAD", "the head keeps its own ledger bytes");
-        assert.equal(servedSibling!.text, "SIB", "the sibling keeps its OWN ledger bytes, not the head's");
+        // #8856: the swap serves the recorded ledger bytes — citation tag included.
+        assert.match(servedHead!.text ?? "", /^<acp tokens="\d+" type="text">m00002<\/acp>\nHEAD$/, "the head keeps its own ledger bytes (citation tag included, #8856)");
+        assert.match(servedSibling!.text ?? "", /^<acp tokens="\d+" type="text">m00003<\/acp>\nSIB$/, "the sibling keeps its OWN ledger bytes, not the head's (citation tag included, #8856)");
 
         // The record must NOT throw the egress_identity 400 (the reshape the
         // collapse produced — split→single landing on the live (msgid,0) row —
@@ -151,8 +152,9 @@ test("a drifted client copy of a split element is frozen to its OWN ledger row, 
         const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, driftedHead, driftedSibling], log: quiet, armed: true });
         assert.ok(next.swappedCore !== null);
         const swapped = next.swappedCore;
-        assert.equal(swapped.find((m) => m.id === "asst-1")!.text, "HEAD", "the head freezes to the ledger HEAD");
-        assert.equal(swapped.find((m) => m.id === "asst-1#p1")!.text, "SIB", "the sibling freezes to the ledger SIB, not the head's bytes");
+        // #8856: the frozen ledger bytes carry the citation tag.
+        assert.match(swapped.find((m) => m.id === "asst-1")!.text ?? "", /^<acp tokens="\d+" type="text">m00002<\/acp>\nHEAD$/, "the head freezes to the ledger HEAD (citation tag included, #8856)");
+        assert.match(swapped.find((m) => m.id === "asst-1#p1")!.text ?? "", /^<acp tokens="\d+" type="text">m00003<\/acp>\nSIB$/, "the sibling freezes to the ledger SIB, not the head's bytes (citation tag included, #8856)");
         assert.ok(recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true) !== null, "no identity fault on a drifted split element");
 
         const rows = readState(H.db, sessionId);

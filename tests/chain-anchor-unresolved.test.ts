@@ -100,6 +100,16 @@ const flowCount = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string)
     (db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n;
 const viewShape = (view: EgressViewRow[]) => view.map((r) => [r.msgid, r.rid, r.bytes]);
 
+/** #8856: reconstruct the conversation the ledger actually holds — the
+ *  recorded (citation-tagged) bytes. The real prepare path swaps the ledger's
+ *  cores back into the client's messages before recording, so a declared
+ *  resend echoes exactly what the server served, tag included. An untagged
+ *  resend now looks like content drift (the tag is part of the recorded row). */
+const ledgerEcho = (st: EgressOpLogStore, sid: string): EgressSourceMsg[] =>
+    st.egressStateView(sid)
+        .filter((r) => r.rid !== undefined && r.rid! > 0)
+        .map((r) => JSON.parse(r.bytes) as EgressSourceMsg);
+
 test("1: idless ledger + declared tail-only chain turn → EgressChainAnchorError, flow untouched", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-1";
@@ -124,7 +134,9 @@ test("2: declared FULL resend with an addition (clean I-only diff) → records",
     const st = openStore();
     const sid = "s-chain-2";
     turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
-    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant"), M(H(3), "next question")], { chainDeclared: true });
+    // #8856: the declared resend echoes the ledger's recorded (tagged) bytes +
+    // the addition — a clean I-only diff, exactly what the swap path produces.
+    const view = turn(st, sid, [...ledgerEcho(st, sid), M(H(3), "next question")], { chainDeclared: true });
     assert.deepEqual(
         view.map((r) => [r.msgid, r.rid]),
         [[EGRESS_SYSTEM_MSGID, 0], ["", 1], ["", 2], ["", 3]],
@@ -136,10 +148,14 @@ test("3: declared turn whose only U is the system row → records (system churn 
     const st = openStore();
     const sid = "s-chain-3";
     turn(st, sid, [M(H(1), "hello")]);
-    const view = turn(st, sid, [M(H(1), "hello")], { chainDeclared: true, systemText: "SYS2" });
+    // #8856: the message row's recorded bytes carry the citation tag minted at
+    // record time; the echo re-sends them verbatim, so the message row pins and
+    // the ONLY U is the system row's controlled refresh.
+    const row1Bytes = st.egressStateView(sid).find((r) => r.rid === 1)!.bytes;
+    const view = turn(st, sid, ledgerEcho(st, sid), { chainDeclared: true, systemText: "SYS2" });
     assert.deepEqual(
         view.map((r) => [r.msgid, r.rid, r.bytes]),
-        [[EGRESS_SYSTEM_MSGID, 0, "SYS2"], ["", 1, JSON.stringify(M(H(1), "hello"))]],
+        [[EGRESS_SYSTEM_MSGID, 0, "SYS2"], ["", 1, row1Bytes]],
         "the system row updates, the message row pins — no fault",
     );
 });
@@ -149,7 +165,8 @@ test("4: declared identical resend (zero-op diff) → no fault, nothing new", { 
     const sid = "s-chain-4";
     turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
     const countBefore = flowCount(dbOf(st), sid);
-    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")], { chainDeclared: true });
+    // #8856: the identical resend echoes the ledger's tagged bytes — zero ops.
+    const view = turn(st, sid, ledgerEcho(st, sid), { chainDeclared: true });
     assert.equal(view.length, 3, "the view is unchanged");
     assert.equal(flowCount(dbOf(st), sid), countBefore, "a zero-op diff appends nothing");
 });

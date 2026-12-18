@@ -123,10 +123,11 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
             systemText: "", nowMs: 1_000, armed: true,
         });
         assert.equal(v1.length, 2);
-        // Baseline: serve from the table.
+        // Baseline: serve from the table. #8856: the recorded bytes carry the
+        // citation tag minted from the row's rid — the table IS the tagged bytes.
         const base0 = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(base0 !== null);
-        assert.equal(textOf(base0[0]), "hello world");
+        assert.match(textOf(base0[0]) ?? "", /^<acp tokens="\d+" type="text">m00001<\/acp>\nhello world$/);
 
         // ── 手动破坏: raw SQL. Structure intact, bytes changed. ──
         const row = H.db.prepare("SELECT bytes FROM egress_state WHERE session_id = ? AND rid = 1").get(S) as { bytes: string };
@@ -141,7 +142,8 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // The table beat the client: existing rows are the TABLE's bytes;
         // the fresh tail is the client's.
         assert.equal(textOf(outcome.swappedCore[0]), "TAMPERED-BY-SQL");
-        assert.equal(textOf(outcome.swappedCore[1]), "hi there");
+        // #8856: the echoed ledger row serves its recorded bytes — citation tag included.
+        assert.match(textOf(outcome.swappedCore[1]) ?? "", /^<acp tokens="\d+" type="text">m00002<\/acp>\nhi there$/, "the echoed row serves the ledger bytes (citation tag included, #8856), not the client's copy");
         assert.equal(textOf(outcome.swappedCore[2]), "second question");
 
         // The kernel's output is recorded; the SERVE follows the table.
@@ -183,8 +185,8 @@ test("#8312-D2: wipe the materialized view → egressStateRead rebuilds from the
         assert.equal(view.length, 2, "the view was rebuilt from the flow");
         const core = rebuildCoreFromLog(view);
         assert.ok(core !== null);
-        assert.equal(textOf(core[0]), "hello world", "the ORIGINAL bytes came back (the flow is the permanent authority)");
-        assert.equal(textOf(core[1]), "hi there");
+        assert.match(textOf(core[0]) ?? "", /^<acp tokens="\d+" type="text">m00001<\/acp>\nhello world$/, "the ORIGINAL bytes came back (the flow is the permanent authority; #8856: original = ledger bytes, citation tag included)");
+        assert.match(textOf(core[1]) ?? "", /^<acp tokens="\d+" type="text">m00002<\/acp>\nhi there$/, "the second row's original bytes came back (citation tag included, #8856)");
         // And the session keeps working: the next turn records on top of the
         // rebuilt view (numbering continues above the flow frontier).
         const v2 = recordEgressTurn({

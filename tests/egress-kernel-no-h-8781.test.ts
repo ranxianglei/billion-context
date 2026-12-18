@@ -165,12 +165,17 @@ test("#8781 chain guard: a pure h_→r<rid> id migration (bytes identical but fo
     // id (what stampEgressRids now rewrites to): a pure id migration. Pre-fix
     // the diff's PASS-2 structural pairing emits a non-system U on the legacy
     // row and the chain guard faulted 400 on an idless chain client.
+    // #8856: the echo carries the row's RECORDED (stamped) text — the real
+    // prepare path swaps the ledger's cores back into the conversation, so the
+    // client re-sends exactly what the server served, tag included. Echoing
+    // untagged text would look like content drift to the chain guard.
+    const stampedText = JSON.parse(legacy!.bytes).text as string;
     recordEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
         baseSeq: st.egressStateMaxSeq(sid),
-        conversation: [M("r1", "q")],
+        conversation: [M("r1", stampedText)],
         systemText: "SYS",
         nowMs: (now += 1_000),
         armed: false,
@@ -202,17 +207,29 @@ test("#8781 chain guard: a pure h_→r<rid> id migration (bytes identical but fo
     );
 });
 
-// --- 4. stampEgressCitations leaves an r<rid> row byte-identical ---
+// --- 4. stampEgressCitations mints the citation on an r<rid> row (#8856 P2) ---
 
-test("#8781 stampEgressCitations: an r<rid> row stays byte-identical (the server-issued id is exempt exactly like \"\"/h_ — idless lanes golden-pin their bytes)", () => {
+test("#8856 P2 stampEgressCitations: an r<rid> row GETS its citation (the #8781 exemption made this stamper a total no-op after #8804 moved every row to r<rid>); \"\"/h_ stay byte-identical", () => {
     const rrow = { id: "r5", role: "assistant", contentType: "text", text: "answer", ledgerSeq: 5 } as unknown as BiliMessage;
     const out = stampEgressCitations([rrow]);
-    assert.equal(out[0], rrow, "the r<rid> row is untouched (same object — no tag is minted)");
-    // A client-id row with a ledgerSeq still gets its citation (the exemption
-    // is specific to the ""/h_/r<rid> sentinels, not a blanket skip).
+    assert.notEqual(out[0], rrow, "the r<rid> row is stamped — #8804 made every host row r<rid>, exempting it disabled the stamper entirely");
+    assert.match(out[0]!.text!, /^<acp tokens="\d+" type="text">m00005<\/acp>\nanswer$/, "the tag carries the row's own ledgerSeq as its ref");
+    // A client-id row with a ledgerSeq still gets its citation.
     const client = { id: "A1", role: "assistant", contentType: "text", text: "answer", ledgerSeq: 6 } as unknown as BiliMessage;
     const outC = stampEgressCitations([client]);
     assert.match(outC[0]!.text!, /^<acp tokens="\d+" type="text">m00006<\/acp>\n/);
+    // The true-idless sentinels stay byte-identical (same object — untouched).
+    const idless = { id: "", role: "assistant", contentType: "text", text: "answer", ledgerSeq: 7 } as unknown as BiliMessage;
+    assert.equal(stampEgressCitations([idless])[0], idless, "the \"\" sentinel stays untouched");
+    const hRow = { id: "h_0123456789abcdef", role: "assistant", contentType: "text", text: "answer", ledgerSeq: 8 } as unknown as BiliMessage;
+    assert.equal(stampEgressCitations([hRow])[0], hRow, "the legacy h_ fingerprint stays untouched");
+    // #8856: tool-call rows are NEVER tagged — their `text` IS the
+    // function_call.arguments the kernel renders onto the wire (openai.ts:463),
+    // so a citation prefix would corrupt the tool call into invalid JSON.
+    const call = { id: "r9", role: "assistant", contentType: "tool-call", text: "{\"q\":1}", ledgerSeq: 9 } as unknown as BiliMessage;
+    assert.equal(stampEgressCitations([call])[0], call, "the tool-call row stays byte-identical (its text is the wire args)");
+    const named = { id: "r10", role: "assistant", contentType: "tool-call", text: "{}", toolName: "read", ledgerSeq: 10 } as unknown as BiliMessage;
+    assert.equal(stampEgressCitations([named])[0], named, "a named tool-call row also stays byte-identical");
 });
 
 // --- 5. the r<rid> root shape ---

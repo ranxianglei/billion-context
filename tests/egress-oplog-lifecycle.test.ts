@@ -57,7 +57,11 @@ test("recording is content-table-free: rows carry bytes, content stays empty, re
         assert.ok(view.every((r) => typeof r.bytes === "string" && r.bytes.length > 0), "every row carries its bytes inline");
         const rebuilt = rebuildCoreFromLog(view);
         assert.ok(rebuilt !== null, "the in-turn view rebuilds");
-        assert.equal(JSON.stringify(rebuilt), JSON.stringify([M("m1", "alpha"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }]), "rebuilt core equals the FROZEN conversation — the turn-3 edit never overwrote the accepted bytes");
+        // #8856: recorded bytes carry a leading citation tag; the FROZEN-conversation
+        // claim is about CONTENT, so compare with the citation tag stripped.
+        const CITE_LINE_RE = /^\x3cacp\b[^>]*>[^\x3c]*\x3c\/acp\x3e\n?/;
+        const strippedRebuilt = rebuilt.map((m) => (typeof m.text === "string" ? { ...m, text: m.text.replace(CITE_LINE_RE, "") } : m));
+        assert.equal(JSON.stringify(strippedRebuilt), JSON.stringify([M("m1", "alpha"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }]), "rebuilt core equals the FROZEN conversation — the turn-3 edit never overwrote the accepted bytes");
         const uRows = (db.prepare("SELECT count(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(sid) as { n: number }).n;
         assert.equal(uRows, 0, "no U row exists — the no-U contract holds (2026-12-16 owner ruling)");
 

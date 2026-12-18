@@ -47,7 +47,8 @@ import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, Egres
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
-import { refToIndex } from "../../kernel/src/refs.js";
+import { refToIndex, indexToRef } from "../../kernel/src/refs.js";
+import { acpTag, defaultCountTokens, thinkingTokenValue } from "acp-kernel";
 import { isDeepStrictEqual } from "node:util";
 
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
@@ -604,6 +605,13 @@ export interface EgressSourceMsg {
  *  escapes per the repo rule (XML tags never appear literally in source). */
 export const LEADING_ACP_TAG_RE = /^\x3cacp\b[^>]*>([^\x3c]*)\x3c\/acp\x3e/;
 
+/** #8856: the same leading-tag matcher, but it ALSO consumes the newline that
+ *  separates the tag from the content (stampCitationsOnOps writes
+ *  `tag + "\n" + text`). Use this when STRIPPING a recorded row back to its
+ *  content — comparing with LEADING_ACP_TAG_RE alone would leave a stray
+ *  "\n" and make an identical row look drifted (duplicate-orphan bug). */
+const LEADING_CITATION_TAG_LINE_RE = /^\x3cacp\b[^>]*>[^\x3c]*\x3c\/acp\x3e\n?/;
+
 /** #8774: the rid a message's text DECLARES in its own leading acp tag —
  *  undefined when untagged or the tag carries no parseable ref. The declared
  *  rid is the row's identity claim: diffEgressView's rid-first pass binds it
@@ -616,6 +624,105 @@ function egressDeclaredRid(text: string): number | undefined {
     if (m === null) return undefined;
     const rid = refToIndex(m[1]);
     return typeof rid === "number" && Number.isInteger(rid) && rid >= 1 ? rid : undefined;
+}
+
+/** #8856: a recorded row's citation tag is missing, unparseable, or does not
+ *  equal the row's own rid. The tag and the rid are ONE identity (#8774), so a
+ *  mismatch is a corrupt ledger — thrown at the record chokepoint, never warned. */
+export class EgressCitationInvariantError extends Error {
+    constructor(sessionId: string, rid: number, msgid: string, detail: string) {
+        super(`egress citation invariant violated [session=${sessionId} rid=${rid} msgid=${msgid || "(idless)"}]: ${detail}`);
+        this.name = "EgressCitationInvariantError";
+    }
+}
+
+/** #8856: the row content types that carry a citation tag. `tool-call` is
+ *  DELIBERATELY EXEMPT: its `text` IS the `function_call.arguments` the kernel
+ *  renders onto the wire (kernel/src/wire/responses.ts:718/1079, openai.ts:463
+ *  `arguments: m.text`), so prefixing a citation tag would corrupt the tool
+ *  arguments into invalid JSON — and the model-facing system prompt promises
+ *  "tool-call arguments ... are never tagged" (kernel/src/packs.ts:290). A
+ *  tool-call's ref is carried by its call_id, and citing a sibling text/reasoning
+ *  ref covers the whole call+result unit (packs.ts:290). Separator rows (msgid
+ *  `acp_turn_sep_*`) and the system row (rid 0) are structural and exempt;
+ *  unknown content types stay byte-identical. */
+const CITATION_TAG_CONTENT_TYPES: ReadonlySet<string> = new Set(["text", "tool-result", "reasoning"]);
+
+/** #8856: mint the leading acp citation tag on every citable I row FROM ITS
+ *  ACTUAL RID — the rid diffEgressView just assigned — so the tag on the wire
+ *  and in the ledger always equals the row's identity. The prospective stamp in
+ *  stampEgressRids mints from a PREDICTED rid that drifts by the turn separator
+ *  inserted after it (off-by-one, #8856 problem 3); re-stamping here from the
+ *  real rid is what makes minted == recorded. Then ASSERT (owner requirement):
+ *  every citable row's bytes carry a leading tag whose ref == the row's rid;
+ *  any violation throws EgressCitationInvariantError. Mutates op.bytes in place
+ *  (the ops are this call's own batch, not yet written). */
+function stampCitationsOnOps(ops: readonly EgressOp[], sessionId: string): void {
+    for (const op of ops) {
+        if (op.type !== "I") continue;
+        const rid = op.rid;
+        const msgid = op.msgid;
+        if (rid < 1) continue;                                  // system row (rid 0)
+        if (msgid.startsWith("acp_turn_sep_")) continue;        // turn separator (structural)
+        let core: { contentType?: unknown; text?: unknown; toolName?: unknown; thinkingTokens?: unknown };
+        try {
+            core = JSON.parse(op.bytes) as typeof core;
+        } catch {
+            throw new EgressCitationInvariantError(sessionId, rid, msgid, "row bytes are not valid JSON");
+        }
+        const contentType = typeof core.contentType === "string" ? core.contentType : "";
+        if (!CITATION_TAG_CONTENT_TYPES.has(contentType)) continue; // unknown type — leave byte-identical
+        const text = typeof core.text === "string" ? core.text : "";
+        const stripped = text.replace(LEADING_CITATION_TAG_LINE_RE, ""); // drop any predicted-rid / prior tag (and its newline)
+        const ref = indexToRef(rid);
+        const thinking = typeof core.thinkingTokens === "number" ? core.thinkingTokens : undefined;
+        const tokens = defaultCountTokens(stripped) + thinkingTokenValue(thinking);
+        // tool-result tags with the TOOL NAME (the classifyType shape,
+        // render-refs.ts:54 — the same the conversation stamper mints); other
+        // citable types (text, reasoning) tag with their contentType. tool-call
+        // is excluded from CITATION_TAG_CONTENT_TYPES (its text is wire args).
+        const tagType = contentType === "tool-result"
+            ? ((typeof core.toolName === "string" && core.toolName !== "") ? core.toolName : "tool")
+            : contentType;
+        const tagged = `${acpTag(ref, tokens, tagType)}\n${stripped}`;
+        // OWNER ASSERTION (#8856): the tag just minted MUST parse back to this
+        // row's own rid — present AND equal, else the ledger identity is broken.
+        const back = LEADING_ACP_TAG_RE.exec(tagged);
+        const backRid = back === null ? undefined : refToIndex(back[1]);
+        if (backRid !== rid) {
+            throw new EgressCitationInvariantError(sessionId, rid, msgid, `minted tag ref ${back === null ? "(none)" : back[1]} != row rid ${rid}`);
+        }
+        op.bytes = JSON.stringify({ ...core, text: tagged });
+    }
+}
+
+/** #8856: two recorded row byte blobs are "the same content" when their JSON
+ *  cores match after stripping the leading citation tag from every text field.
+ *  The tag is a record-time artifact derived from the row's rid, so it must not
+ *  defeat content identity (a save() retry rebuilds the row UNTAGGED and has to
+ *  recognize the already-recorded, tagged twin). Non-JSON bytes fall back to
+ *  raw string equality. */
+function egressRowBytesEqual(a: string, b: string): boolean {
+    if (a === b) return true;
+    let pa: unknown;
+    let pb: unknown;
+    try {
+        pa = JSON.parse(a);
+        pb = JSON.parse(b);
+    } catch {
+        return false;
+    }
+    const stripTags = (v: unknown): unknown => {
+        if (typeof v === "string") return v.replace(LEADING_CITATION_TAG_LINE_RE, "");
+        if (Array.isArray(v)) return v.map(stripTags);
+        if (v !== null && typeof v === "object") {
+            const out: Record<string, unknown> = {};
+            for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = stripTags(val);
+            return out;
+        }
+        return v;
+    };
+    return JSON.stringify(stripTags(pa)) === JSON.stringify(stripTags(pb));
 }
 
 /** Build this turn's view rows: [system?] + one row per conversation
@@ -1071,6 +1178,11 @@ export function recordEgressTurn(args: {
             : undefined;
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, compressResidue);
     }
+    // #8856: mint each citable row's citation tag from its ACTUAL rid (the rid
+    // the diff just assigned), then assert tag-present + tag-rid==rid. Done here
+    // — after the structural invariant gate, before the write — so the tag can
+    // never drift from the row identity the diff produced (off-by-one fix).
+    stampCitationsOnOps(ops, sessionId);
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
     // inserted exactly once (kernel ids are one-shot), so the I row IS the
@@ -1171,12 +1283,17 @@ export function recordEgressGenerationOrphan(args: {
     if (orphanRow === undefined) return null;
     // Idempotent: a retry of save() must not duplicate the row. If this exact
     // orphan (same canonical id + content bytes) is already in the flow, skip.
-    if (prev.some((r) => r.bytes === orphanRow.bytes)) return null;
+    // #8856: recorded rows carry the citation tag minted from their rid, while
+    // this fresh build is untagged — compare content modulo the tag.
+    if (prev.some((r) => egressRowBytesEqual(r.bytes, orphanRow.bytes))) return null;
     const ops = diffEgressView(prev, prev.concat(orphanRow), args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
     if (ops.length === 0) return null;
     for (const op of ops) {
         if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
     }
+    // #8856: the generated reply's row gets its citation tag from its ACTUAL rid
+    // (this writer appends directly, bypassing recordEgressTurn's stamp).
+    stampCitationsOnOps(ops, args.sessionId);
     args.store.egressAppendTurn(args.sessionId, ops, args.store.egressStateMaxSeq(args.sessionId), args.nowMs);
     // #8759: the rid this capture mints into the flow-table row (the row's
     // op-log identity). The wire reply stays clean — #8751's serve-time tag stamp

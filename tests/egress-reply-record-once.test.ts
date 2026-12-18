@@ -88,7 +88,12 @@ test("folded session: save() records the reply once (capture orphan only, no _1 
 
     const rows = emptyRows(st, sid);
     assert.equal(rows.length, 1, `expected exactly ONE '' reply row, got ${rows.length}: ids=${JSON.stringify(rows.map((r) => JSON.parse(r.bytes).id))}`);
-    assert.deepEqual(rows.map((r) => JSON.parse(r.bytes).text), ["the answer"]);
+    // #8856: the res/orphan reply row now carries its citation tag (fix #1 —
+    // #8759 restoration: the server-generated reply is tagged from its own rid).
+    // Strip the leading tag to pin the reply CONTENT, which is what this test is
+    // about (recorded once, no _1 duplicate).
+    const stripCitationTag = (t: string) => t.replace(/^\x3cacp\b[^>]*>[^\x3c]*\x3c\/acp\x3e\n?/, "");
+    assert.deepEqual(rows.map((r) => JSON.parse(r.bytes).text).map(stripCitationTag), ["the answer"]);
     assert.equal(rows[0]!.rid, captureRid, "the single row carries the rid save() returned");
 });
 
