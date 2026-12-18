@@ -1,5 +1,6 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
 import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
+import { EgressInvariantFaultError } from "../storage/egress-record.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
@@ -2974,7 +2975,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // so the client reads the rid from the flow table, not the wire.
                 reply?.save();
                 res.end(JSON.stringify(json));
-            } catch {
+            } catch (err) {
+                // #8856 (review P2-3): the owner's citation-tag assertion is a hard
+                // fault — rethrow so the dispatch funnel answers it loudly instead of
+                // downgrading to the raw upstream dump below. Every other error keeps
+                // the pre-#8856 best-effort behavior.
+                if (err instanceof EgressInvariantFaultError) throw err;
                 res.end(text);
             }
         } finally {

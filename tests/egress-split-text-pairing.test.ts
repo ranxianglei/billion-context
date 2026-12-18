@@ -38,7 +38,7 @@ const quiet = () => {};
 // tests pin the same contract through the production call itself: the
 // outcome's recordCore IS the conversation, an empty base means undefined
 // prev, recordCore null means the lane skips the record entirely.
-function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean; retireAll?: boolean } = {}) {
+function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome) {
     if (outcome.recordCore === null) return null;
     return recordEgressTurnSafely(store, sessionId, {
         prev: outcome.base.length > 0 ? outcome.base : undefined,
@@ -47,7 +47,6 @@ function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: Egre
         systemText: "sys",
         log: quiet,
         armed: true,
-        ...flags,
     });
 }
 
@@ -127,8 +126,8 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
         const servedSibling = swapped.find((m) => m.id === "asst-1#p1");
         assert.ok(servedHead, "the head part survives the swap");
         assert.ok(servedSibling, "the sibling part survives the swap (first-wins would drop it onto the head)");
-        assert.equal(servedHead!.text, "HEAD", "the head keeps its own ledger bytes");
-        assert.equal(servedSibling!.text, "SIB", "the sibling keeps its OWN ledger bytes, not the head's");
+        assert.equal(servedHead!.text, `<acp tokens="1" type="text">m00002</acp>\nHEAD`, "the head keeps its own ledger bytes (with the #8856 record-time tag layer)");
+        assert.equal(servedSibling!.text, `<acp tokens="1" type="text">m00003</acp>\nSIB`, "the sibling keeps its OWN ledger bytes, not the head's");
 
         // The record must NOT throw the egress_identity 400 (the reshape the
         // collapse produced — split→single landing on the live (msgid,0) row —
@@ -144,51 +143,6 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
         const sibRow = asstRows.find((r) => (r.partNum ?? 0) === 1)!;
         assert.deepEqual(deletesCovering(readFlow(H.db, sessionId), headRow.rid!), [], "the head is never deleted");
         assert.deepEqual(deletesCovering(readFlow(H.db, sessionId), sibRow.rid!), [], "the sibling is never deleted");
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
-test("a drifted client copy of a split element re-anchors to its OWN ledger row, not the head's (#8854 review P0-1)", () => {
-    const H = open();
-    const sessionId = "split-pairing-drift";
-    const session = { metadata: {} } as unknown as Session;
-    const user = message("m1", "user", "text", "hello");
-    const head = message("asst-1", "assistant", "text", "HEAD");
-    const sibling = message("asst-1#p1", "assistant", "text", "SIB");
-    try {
-        const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, head, sibling], log: quiet, armed: true });
-        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null);
-
-        // Turn 2: the client's copy of BOTH parts drifted. Under #8854 review
-        // P0-1 an edited echo is a surgery turn — the swap no longer "freezes"
-        // the client onto the ledger's bytes (that silently discarded the
-        // client's edit); the client's bytes ride outbound and the record
-        // re-anchors the log to them. Each part must still land on its OWN
-        // row: the head's edit on the head's row, the sibling's edit on the
-        // sibling's row — first-wins would collapse the sibling onto the
-        // head's bytes.
-        const driftedHead = message("asst-1", "assistant", "text", "HEAD-EDIT");
-        const driftedSibling = message("asst-1#p1", "assistant", "text", "SIB-EDIT");
-        // surgeryEligible: the surgery contract is the idless (anonymous
-        // proxy) lane's — a plugin lane keeps ruling 7439-5 (server bytes
-        // win). This drift scenario is the lane the review cared about.
-        const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, driftedHead, driftedSibling], log: quiet, armed: true, surgeryEligible: true });
-        assert.equal(next.surgery, true, "a drifted split element is a surgery turn — the client's bytes ride, the log re-anchors");
-        assert.equal(next.swappedCore, null);
-        // reanchor + retireAll: the D gate stands down for the bulk retire and
-        // the diff force-retires every row. No identity fault may fire on a
-        // drifted split element (real ids, no h_ root).
-        recordOutcome(H.store, sessionId, next, { reanchor: true, retireAll: true });
-
-        const rows = readState(H.db, sessionId);
-        const asstRows = rows.filter((r) => r.msgid === "asst-1");
-        assert.equal(asstRows.length, 2);
-        const headRow = asstRows.find((r) => (r.partNum ?? 0) === 0)!;
-        const sibRow = asstRows.find((r) => (r.partNum ?? 0) === 1)!;
-        assert.match(headRow.bytes, /HEAD-EDIT/, "the head row holds the client's edited head");
-        assert.match(sibRow.bytes, /SIB-EDIT/, "the sibling row holds the client's edited sibling (not collapsed onto the head's bytes)");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
