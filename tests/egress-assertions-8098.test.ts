@@ -594,3 +594,23 @@ test("a PURE h_→r<rid> id migration U on an armed lane is exempt — no perman
     const u = uRows(dbOf(st), sid);
     assert.ok(u.some((r) => r.rid === 1), "the migration U is WRITTEN on rid 1 (ruling ①), not faulted, not dropped");
 });
+
+test("a PURE h_…#p1 → r<rid>#p1 PART id migration U on an armed lane is exempt — no permanent 500 loop (fix-2 HIGH-#2)", () => {
+    const st = openStore();
+    const sid = "s-id-migration-part-exempt";
+    // Turn 1: a legacy multi-part split row recorded with the kernel h_ PART id
+    // (h_<hex>#p1) — the PRE-#8781 shape for a part element. bytes.id carries the
+    // #p1 part suffix that the base-shape EGRESS_H_ROOT_RE alone does not match
+    // (store.ts EGRESS_MINTED_PIN_ID_RE is the shape that does).
+    const t1 = turn(st, sid, [M(H(1) + "#p1", TAG(1) + "legacy part body", "assistant")], { armed: true });
+    assert.ok(t1.length >= 1, "turn 1 records the legacy h_ part row");
+    // Turn 2: the SAME part row after stampEgressRids rewrote h_<hex>#p1 to the
+    // server-issued r<rid>#p1 — bytes identical apart from the id field. The
+    // migration exemption must accept the #p1 part suffix (MIGRATION_H_ID_RE /
+    // MIGRATION_R_ID_RE), else the armed U check faults 500 on every resend of a
+    // faithful legacy client that can never converge.
+    const t2 = turn(st, sid, [M("r1#p1", TAG(1) + "legacy part body", "assistant")], { armed: true });
+    assert.ok(t2.length >= 1, "turn 2 records without faulting — the part migration U is exempted by isServerIdMigrationU");
+    const u = uRows(dbOf(st), sid);
+    assert.ok(u.some((r) => r.rid === 1), "the part migration U is WRITTEN on rid 1 (ruling ①), not faulted");
+});

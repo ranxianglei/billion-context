@@ -889,6 +889,16 @@ export function sanitizeEgressIdentityMetadata(metadata: Record<string, unknown>
  *  carries its record-time tag while the client's resend rides the clean
  *  wire, so a leading-tag asymmetry is server metadata, never drift (same
  *  rule the swap layer's egressRowsEquivalent applies). */
+// fix-2 (#8856 dual-review, HIGH-#2): a migration id may carry the `#pN`
+// part suffix of a multi-part split element — store.ts persists that form
+// (EGRESS_MINTED_PIN_ID_RE accepts `#p\d+`). The shared EGRESS_H_ROOT_RE /
+// EGRESS_R_ROOT_RE are base-shape only and are relied on with that narrower
+// meaning at six other call sites, so accept the part form here instead of
+// widening the shared regexes. Without this a legitimate h_…#p1 → r<rid>#p1
+// migration is not exempted and the armed U check faults 500 on every resend.
+const MIGRATION_H_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?(?:#p\d+)?$/;
+const MIGRATION_R_ID_RE = /^r[1-9]\d*(?:#p\d+)?$/;
+
 function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
     if (op.type !== "U") return false;
     const prevRow = prev.find((r) => r.rid === op.rid);
@@ -904,8 +914,8 @@ function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boo
     if (typeof oldObj !== "object" || oldObj === null || typeof newObj !== "object" || newObj === null) return false;
     const oldId = (oldObj as { id?: unknown }).id;
     const newId = (newObj as { id?: unknown }).id;
-    if (typeof oldId !== "string" || !EGRESS_H_ROOT_RE.test(oldId)) return false;
-    if (typeof newId !== "string" || !EGRESS_R_ROOT_RE.test(newId)) return false;
+    if (typeof oldId !== "string" || !MIGRATION_H_ID_RE.test(oldId)) return false;
+    if (typeof newId !== "string" || !MIGRATION_R_ID_RE.test(newId)) return false;
     const oldRest = { ...(oldObj as Record<string, unknown>) };
     const newRest = { ...(newObj as Record<string, unknown>) };
     delete oldRest.id;
