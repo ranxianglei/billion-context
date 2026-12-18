@@ -234,6 +234,7 @@ export function disableBasicCompaction(rows: readonly unknown[]): unknown[] {
 // #7190: registered symbol so the wrap marker survives the bundle/host realm
 // split and a re-apply never double-wraps the same registry instance.
 const PRESET_REGISTER_WRAP_MARK = Symbol.for("bili.dshPresetRegisterWrapped");
+const PRESET_REGISTER_CONFIG = Symbol.for("bili.dshPresetRegisterConfig");
 
 type PresetRegistry = { register?: (definition: unknown) => Promise<unknown> } & Record<string, unknown>;
 
@@ -260,16 +261,19 @@ function presetRegistryOf(ctx: CompactionDisableHost): PresetRegistry | undefine
 
 /** Retaining native hooks can run two compactors at once and destroy the fold base.
  * Only opt in presets whose compaction lifecycle is coordinated with bili. */
-export type CompactionGateConfig = { retainCompactionHookPresets?: readonly string[] };
+type CompactionGateConfig = { retainCompactionHookPresets?: readonly string[] };
 
-function retainPreset(id: unknown, config: CompactionGateConfig): boolean {
-    return typeof id === "string" && Array.isArray(config.retainCompactionHookPresets)
-        && config.retainCompactionHookPresets.includes(id);
+function retainPreset(id: unknown, config: unknown): boolean {
+    if (config === null || typeof config !== "object") return false;
+    const prototype = Object.getPrototypeOf(config);
+    if (prototype !== Object.prototype && prototype !== null) return false;
+    const presets = (config as CompactionGateConfig).retainCompactionHookPresets;
+    return typeof id === "string" && Array.isArray(presets) && presets.includes(id);
 }
 
 /** #7190: rewrite runtime preset definitions only while bili owns the lane.
  * Retained presets and definitions without compaction rows pass through unchanged. */
-export function disableRuntimePresetCompaction(definition: unknown, config: CompactionGateConfig = {}): unknown {
+export function disableRuntimePresetCompaction(definition: unknown, config: unknown = {}): unknown {
     if (definition === null || typeof definition !== "object") return definition;
     const def = definition as { id?: unknown; plugins?: unknown };
     if (typeof def.id !== "string" || !Array.isArray(def.plugins)) return definition;
@@ -287,13 +291,15 @@ export function disableRuntimePresetCompaction(definition: unknown, config: Comp
  * (Symbol-for mark); degrades silently when the host exposes no registry —
  * a host without it cannot runtime-register presets, so nothing is uncovered.
  */
-export function installRuntimePresetCoverage(ctx: CompactionDisableHost, config: CompactionGateConfig = {}): void {
+export function installRuntimePresetCoverage(ctx: CompactionDisableHost, config: unknown = {}): void {
     const registry = presetRegistryOf(ctx);
     if (registry === undefined || typeof registry.register !== "function") return;
-    if ((registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] === true) return;
+    const state = registry as Record<PropertyKey, unknown>;
+    state[PRESET_REGISTER_CONFIG] = config;
+    if (state[PRESET_REGISTER_WRAP_MARK] === true) return;
     const original = registry.register;
-    registry.register = (definition: unknown) => original.call(registry, disableRuntimePresetCompaction(definition, config));
-    (registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] = true;
+    registry.register = (definition: unknown) => original.call(registry, disableRuntimePresetCompaction(definition, state[PRESET_REGISTER_CONFIG]));
+    state[PRESET_REGISTER_WRAP_MARK] = true;
     noteRuntimeWrapped();
 }
 
@@ -328,7 +334,7 @@ export function entryNameOf(fiber: unknown): string | undefined {
  *  fail-safe: no `on` → the host predates the internal/config hook, the
  *  wire-level refusal guard (#1729) stays the backstop; no `reflect.provide`
  *  → the presets simply never see the gate and boot as they did pre-#3354. */
-export function registerCompactionDisable(ctx: CompactionDisableHost, gateConfig: CompactionGateConfig = {}): void {
+export function registerCompactionDisable(ctx: CompactionDisableHost, gateConfig: unknown = {}): void {
     if (typeof ctx.on === "function") {
         // Preset entries must carry the gate: sibling imports may finish out of order.
         ctx.on("internal/config", function (fiber: unknown, next: () => unknown): unknown {

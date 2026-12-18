@@ -34,3 +34,32 @@ test("#8777: selected presets retain their original hooks on both paths", async 
         _resetDshCompactionVerdictForTest();
     }
 });
+
+test("#8777: invalid gate configs fall back and registry config updates both ways", async () => {
+    let received: unknown;
+    let transform: ((fiber: unknown, next: () => unknown) => unknown) | undefined;
+    const registry = { register: async (definition: unknown) => { received = definition; } };
+    const host = { on: (_event: string, listener: (fiber: unknown, next: () => unknown) => unknown) => { transform = listener; }, agentPresets: registry };
+    const input = { id: "custom", plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] };
+    declareDshCompactionActive();
+    try {
+        for (const config of [null, 42, [], new Date()]) {
+            apply(host, config);
+            assert.ok(transform);
+            assert.notEqual(transform({}, () => input), input);
+            await registry.register(input);
+            assert.notEqual(received, input);
+        }
+        apply(host, { retainCompactionHookPresets: ["custom"] });
+        await registry.register(input);
+        assert.equal(received, input);
+        apply(host, null);
+        await registry.register(input);
+        assert.notEqual(received, input);
+        apply(host, { retainCompactionHookPresets: ["custom"] });
+        await registry.register(input);
+        assert.equal(received, input);
+    } finally {
+        _resetDshCompactionVerdictForTest();
+    }
+});

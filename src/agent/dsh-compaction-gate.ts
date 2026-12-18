@@ -13,7 +13,6 @@ import {
     hostPlaneRowsMissingAutoFalse,
     registerCompactionDisable,
     type CompactionDisableHost,
-    type CompactionGateConfig,
 } from "./dsh-compaction-disable.js";
 import { logHostEvent } from "./host-log.js";
 
@@ -39,7 +38,7 @@ export function hostPlaneWarningFor(inner: LoaderFace): string | null {
     return lost.length === 0 ? null : hostPlaneOverrideLostWarning(lost);
 }
 
-export function apply(ctx: GateContext, config: CompactionGateConfig = {}): void {
+export function apply(ctx: GateContext, config: unknown = {}): void {
     registerCompactionDisable(ctx, config);
     ctx.inject?.(["loader"], (inner) => {
         const warning = hostPlaneWarningFor(inner);
