@@ -16,9 +16,9 @@
  *     identical but for the id): an idless chain turn over a legacy `h_` row
  *     no longer faults 400; genuine content drift under the same anchor still
  *     faults.
- *  4. stampEgressCitations leaves an `r<rid>` row byte-identical (the
- *     server-issued id is exempt exactly like ""/`h_` — idless lanes
- *     golden-pin their bytes).
+ *  4. #8856: an idless row's recorded bytes carry a citation tag declaring
+ *     its own rid — the record-time stamper has no idless exemption (the
+ *     retired serve-time stamper's #8781 exemption made its stamping dead).
  */
 
 import { test } from "node:test";
@@ -36,9 +36,8 @@ import {
     type EgressOpLogStore,
     type EgressSourceMsg,
 } from "../src/storage/egress-record.ts";
-import { stampEgressRids, stampEgressCitations } from "../src/server/egress-lane-io.ts";
+import { stampEgressRids } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
-import type { BiliMessage } from "acp-kernel/wire";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-no-h-8781-"));
@@ -202,17 +201,26 @@ test("#8781 chain guard: a pure h_→r<rid> id migration (bytes identical but fo
     );
 });
 
-// --- 4. stampEgressCitations leaves an r<rid> row byte-identical ---
+// --- 4. #8856: idless rows are tagged at record time ---
 
-test("#8781 stampEgressCitations: an r<rid> row stays byte-identical (the server-issued id is exempt exactly like \"\"/h_ — idless lanes golden-pin their bytes)", () => {
-    const rrow = { id: "r5", role: "assistant", contentType: "text", text: "answer", ledgerSeq: 5 } as unknown as BiliMessage;
-    const out = stampEgressCitations([rrow]);
-    assert.equal(out[0], rrow, "the r<rid> row is untouched (same object — no tag is minted)");
-    // A client-id row with a ledgerSeq still gets its citation (the exemption
-    // is specific to the ""/h_/r<rid> sentinels, not a blanket skip).
-    const client = { id: "A1", role: "assistant", contentType: "text", text: "answer", ledgerSeq: 6 } as unknown as BiliMessage;
-    const outC = stampEgressCitations([client]);
-    assert.match(outC[0]!.text!, /^<acp tokens="\d+" type="text">m00006<\/acp>\n/);
+test("#8856 record-time stamping: an idless row's bytes carry a tag declaring its own rid — the #8781 serve-time exemption is dead (issue 2)", () => {
+    const st = openStore();
+    const sid = "s-idless-tag";
+    // An idless client's rows arrive under kernel h_ ids; buildEgressViewRows
+    // demotes them to the "" msgid sentinel. At record time the citation tag
+    // is minted from the row's OWN rid — the record layer has no idless
+    // exemption (the serve-time stamper's #8781 exemption covered every row
+    // after #8804 removed the pin, which is why the stamping was dead).
+    turn(st, sid, [M("h_0123456789abcdef", "q"), M("h_0123456789abcffe", "answer", "assistant")], { systemText: "" });
+    const rows = stateRows(st, sid).filter((r) => r.rid > 0);
+    assert.ok(rows.length === 2, `expected 2 rows, got ${rows.length}`);
+    for (const r of rows) {
+        assert.equal(r.msgid, "", "the h_ id is demoted to the \"\" sentinel");
+        const text = JSON.parse(r.bytes).text as string;
+        const m = /^\x3cacp\b[^>]*\x3e([^\x3c]*)\x3c\/acp\x3e/.exec(text);
+        assert.ok(m !== null, `idless row rid ${r.rid} must carry a leading tag: ${text.slice(0, 120)}`);
+        assert.equal(m[1], `m${String(r.rid).padStart(5, "0")}`, "the tag declares the row's own rid");
+    }
 });
 
 // --- 5. the r<rid> root shape ---
