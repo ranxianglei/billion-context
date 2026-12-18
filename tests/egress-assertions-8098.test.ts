@@ -568,3 +568,29 @@ test("#8152-contrast: the element-granular exemption is element-specific — an 
         (err: unknown) => err instanceof EgressInvariantFaultError && /disappeared from the view with its whole element/.test(err.message),
     );
 });
+
+// ---- #8781 id-migration exemption (dual-agent review fix, 2026-12-18) -----
+test("a PURE h_→r<rid> id migration U on an armed lane is exempt — no permanent 500 loop", () => {
+    const st = openStore();
+    const sid = "s-id-migration-exempt";
+    // Turn 1: a legacy row recorded with the kernel h_ fingerprint id and
+    // tagged with its rid (the stampEgressCitations shape for a non-idless
+    // row) — the PRE-#8781 shape: bytes.id is the h_ hash, msgid demoted "".
+    // (the default systemText "SYS" also records a rid-0 system row, so turn 1
+    // emits the system I + the message I.)
+    const t1 = turn(st, sid, [M(H(1), TAG(1) + "legacy body", "assistant")], { armed: true });
+    assert.ok(t1.length >= 1, "turn 1 records the legacy h_ row");
+    // Turn 2: the SAME row after stampEgressRids rewrote the kernel h_ id to
+    // the server-issued r<rid> — bytes identical apart from the id field. This
+    // is a PURE id migration (#8781 owner ruling), not content drift.
+    //
+    // The armed U check must exempt it (isServerIdMigrationU — the SAME
+    // exemption the chain guard below uses). Without it, the client's faithful
+    // resend re-mints this migration U every turn and the gate rejects it
+    // before anything is written: a permanent 500 loop on a legacy idless row
+    // that can never converge. Ruling ① still WRITES the migration U.
+    const t2 = turn(st, sid, [M("r1", TAG(1) + "legacy body", "assistant")], { armed: true });
+    assert.ok(t2.length >= 1, "turn 2 records without faulting — the migration U is exempted by isServerIdMigrationU");
+    const u = uRows(dbOf(st), sid);
+    assert.ok(u.some((r) => r.rid === 1), "the migration U is WRITTEN on rid 1 (ruling ①), not faulted, not dropped");
+});

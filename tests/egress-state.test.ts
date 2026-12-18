@@ -435,6 +435,27 @@ test("diff: collision pair — editing the surviving row is a +U on its own rid"
     assert.equal(replayed[0].bytes, "h_xA2");
 });
 
+// ---- msgid agreement (dual-agent review fix, 2026-12-18) -----------------
+test("diff: a row whose rid points at a DIFFERENT msgid does not bind — no self-contradictory U", () => {
+    // prev = [a(rid1,"h_a"), b(rid2,"h_b")]; a survives, a forged/stale row
+    // carries rid 2 (b's number) but msgid "x". rid and msgid are two identity
+    // fields: binding this row would emit U{rid:2, msgid:"x"}, and egressReplay
+    // resolves rid 2 to row "b" and rejects the msgid mismatch
+    // (EgressStateCorruptError) — the session ledger would wedge (record
+    // skipped every turn). The msgid-agreement check skips the bind: the forged
+    // row enters fresh (I), b retires (D), replay stays legal.
+    const prev = stamped([V("a", "h_a"), V("b", "h_b")]);
+    const next = [prev[0], { ...V("x", "h_x"), rid: 2 }];
+    const ops = diffEgressView(prev, next);
+    assert.deepEqual(ops, [
+        { type: "D", start: 2, end: 2 },
+        { type: "I", direction: "req", rid: 3, msgid: "x", after: 1, tokens: 3, typeTag: "text", bytes: "h_x" },
+    ]);
+    const replayed = egressReplay(prev, ops); // must NOT throw EgressStateCorruptError
+    assert.equal(replayed.length, 2);
+    assert.equal(replayed[1].msgid, "x", "the forged row enters fresh instead of corrupting the ledger");
+});
+
 // ---- Path A shape (discussions/7836): a message's parts are N rows sharing
 // the element msgid (distinct rids, distinct bytes). The occurrence-aware diff
 // must handle the general N case (not just #7851's 2-row adversarial pair).
