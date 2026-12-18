@@ -26,6 +26,7 @@ import type { CompressionBlock } from "../../kernel/src/types.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { hydrateSlimCcrStore } from "./slim.js";
+import { HANDOFF_STASH_FIELDS, hydrateHandoffJson, splitHandoffStashes, type HandoffStashRow, type HandoffStashSplit } from "./handoff-stashes.js";
 import {
     egressAppendTurn,
     egressStateAt,
@@ -407,6 +408,8 @@ export interface SessionStorageStats {
         l1Entries: number;
         /** #6785 step 8: the row-backed CompressionState fields (state_fields). */
         stateFields: number;
+        /** Turn-final handoff reply roots stored off the hot sessions row. */
+        handoffStashes: number;
     };
     /** Logical bytes of inline session, extension, block and egress payloads. */
     inlineBytes: number;
@@ -459,6 +462,11 @@ export interface IngestSessionInput {
      *  keeps only the bounded fields; rows are upserted on change and a row
      *  for a field that becomes undefined is dropped (bounded ≤ 9). */
     stateFields?: Record<string, string>;
+    /** Optional planner-provided split of `session.metadataJson` for the
+     *  SQLite off-row handoff stash representation. `session.metadataJson`
+     *  itself stays the canonical full JSON for every other backend/caller;
+     *  omitting this makes the store split the serialized text itself. */
+    handoffSplit?: HandoffStashSplit;
 }
 
 /** Extension-namespace guards (#3069): keys/namespaces are non-empty
@@ -1371,6 +1379,104 @@ export class UnifiedStore {
         this.stateFieldCache.set(sessionId, { ...fields });
     }
 
+    /**
+     * Persist the two replacement-only handoff reply roots off the sessions
+     * row. A missing root deletes its row; an unchanged root is a no-op
+     * (SQLite reports zero changes, so its overflow pages are not rewritten).
+     */
+    private applyHandoffStashes(sessionId: string, rows: readonly HandoffStashRow[]): void {
+        // Most sessions carry neither root: clear in one statement without
+        // paying for a cache lookup/read or two DELETE statements.
+        if (rows.length === 0) {
+            this.db.prepare("DELETE FROM handoff_stashes WHERE session_id = ?").run(sessionId);
+            this.handoffStashCache.delete(sessionId);
+            return;
+        }
+        const existing = this.handoffStashCacheSnapshot(sessionId).values;
+        const upsert = this.db.prepare(
+            "INSERT INTO handoff_stashes (session_id, field, value_json) VALUES (?, ?, ?) " +
+            "ON CONFLICT(session_id, field) DO UPDATE SET value_json = excluded.value_json " +
+            "WHERE handoff_stashes.value_json IS NOT excluded.value_json",
+        );
+        const del = this.db.prepare("DELETE FROM handoff_stashes WHERE session_id = ? AND field = ?");
+        const next: Record<string, string> = {};
+        for (const field of HANDOFF_STASH_FIELDS) {
+            const row = rows.find((r) => r.field === field);
+            if (row === undefined) {
+                if (existing[field] !== undefined) del.run(sessionId, field);
+            } else {
+                // Skipping the bind is the point: even a zero-change upsert
+                // copies the multi-megabyte value across the V8/SQLite bridge.
+                if (existing[field] !== row.valueJson) upsert.run(sessionId, field, row.valueJson);
+                next[field] = row.valueJson;
+            }
+        }
+        this.rememberHandoffStashes(sessionId, next);
+    }
+
+    /** The off-row handoff reply roots, reader order; empty when none. */
+    getHandoffStashes(sessionId: string): HandoffStashRow[] {
+        if (!this.legacyTablesPresent) return [];
+        const snapshot = this.handoffStashCacheSnapshot(sessionId);
+        if (!snapshot.hit && Object.keys(snapshot.values).length > 0) this.rememberHandoffStashes(sessionId, snapshot.values);
+        const out: HandoffStashRow[] = [];
+        for (const field of HANDOFF_STASH_FIELDS) {
+            const valueJson = snapshot.values[field];
+            if (valueJson !== undefined) out.push({ field, valueJson });
+        }
+        return out;
+    }
+
+    private readHandoffStashRows(sessionId: string): Record<string, string> {
+        const out: Record<string, string> = {};
+        for (const r of this.db
+            .prepare("SELECT field, value_json FROM handoff_stashes WHERE session_id = ? ORDER BY field")
+            .all(sessionId) as { field: string; value_json: string }[]) {
+            if ((HANDOFF_STASH_FIELDS as readonly string[]).includes(r.field)) out[r.field] = r.value_json;
+        }
+        return out;
+    }
+
+    /** Last handoff values this connection wrote or observed, bounded to a
+     *  few sessions because each entry can retain megabytes of reply text.
+     *  PRAGMA data_version invalidates the whole cache when another
+     *  connection commits, so an external writer is never overwritten from a
+     *  stale snapshot. */
+    private handoffStashCacheSnapshot(sessionId: string): { values: Record<string, string>; hit: boolean } {
+        let version: number;
+        try {
+            const row = this.db.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined;
+            version = Number(row?.data_version);
+            if (!Number.isFinite(version)) throw new Error("missing data_version");
+        } catch {
+            this.handoffStashCache.clear();
+            this.handoffStashCacheVersion = undefined;
+            return { values: this.readHandoffStashRows(sessionId), hit: false };
+        }
+        if (this.handoffStashCacheVersion !== version) {
+            this.handoffStashCache.clear();
+            this.handoffStashCacheVersion = version;
+        }
+        const hit = this.handoffStashCache.get(sessionId);
+        if (hit === undefined) return { values: this.readHandoffStashRows(sessionId), hit: false };
+        // Refresh LRU position.
+        this.handoffStashCache.delete(sessionId);
+        this.handoffStashCache.set(sessionId, hit);
+        return { values: hit, hit: true };
+    }
+
+    private rememberHandoffStashes(sessionId: string, values: Record<string, string>): void {
+        this.handoffStashCache.delete(sessionId);
+        if (Object.keys(values).length === 0) return;
+        this.handoffStashCache.set(sessionId, values);
+        const limit = 8;
+        while (this.handoffStashCache.size > limit) {
+            const oldest = this.handoffStashCache.keys().next().value;
+            if (oldest === undefined) break;
+            this.handoffStashCache.delete(oldest);
+        }
+    }
+
     private readStateFieldRows(sessionId: string): Record<string, string> {
         if (!this.legacyTablesPresent) return {}; // KDD #25: missing legacy group = no data
         const rows = this.db
@@ -1464,6 +1570,8 @@ export class UnifiedStore {
         opts?: { completeLog?: boolean; envelopeImport?: boolean },
     ): boolean {
         this.db.transaction((): void => {
+            // The fresh egress shape is identity-only: no legacy tables exist
+            // here, and handoff reply roots stay inline in metadata_json.
             // stored-column ∪ incoming — the applyOrphanBlocks merge minus
             // the legacy table rows (which cannot exist here).
             let orphansJson = s.orphansJson ?? null;
@@ -1625,6 +1733,10 @@ export class UnifiedStore {
      *  committed. */
     private stateFieldCache = new Map<string, Record<string, string>>();
 
+    /** Bounded write/read-through memo for the two off-row handoff roots. */
+    private handoffStashCache = new Map<string, Record<string, string>>();
+    private handoffStashCacheVersion: number | undefined;
+
     /** Retired-row count per session, recorded by the last ingest —
      *  a change means a covered id's live span may have moved, so the
      *  steady-state shortcut must not apply. */
@@ -1656,6 +1768,8 @@ export class UnifiedStore {
             return this.ingestCoreSessionOnly(s, input, opts);
         }
         const runIngest = (): boolean => this.db.transaction((): boolean => {
+            const handoff = input.handoffSplit ?? splitHandoffStashes(s.metadataJson);
+            const metadataJson = handoff.parsed ? handoff.metadataJson : s.metadataJson;
             let messages: MessageRow[];
             let watermark: number | null;
             if (reanchor) {
@@ -1932,7 +2046,7 @@ export class UnifiedStore {
                     nextRunId: s.nextRunId,
                     metaJson: s.metaJson,
                     statsJson: s.statsJson,
-                    metadataJson: s.metadataJson,
+                    metadataJson,
                     kstateJson: s.kstateJson,
                     tailJson: s.tailJson,
                     ccrJson: s.ccrJson,
@@ -1947,6 +2061,7 @@ export class UnifiedStore {
             // #6785 step 8: row-backed kstate fields ride the same tx (the
             // column keeps only the bounded fields — see splitKstate).
             this.applyStateFields(s.sessionId, input.stateFields ?? {});
+            if (handoff.parsed) this.applyHandoffStashes(s.sessionId, handoff.stashes);
 
             // Identity index (#2960 R2.1): claim (namespace, conversation_id)
             // → session_id. ON CONFLICT DO NOTHING — first claimant wins; while
@@ -2061,7 +2176,11 @@ export class UnifiedStore {
             // #4608 CASE guard honest (unknown < 0 → preserve stored bounds).
             let egressOn = false;
             try {
-                egressOn = (JSON.parse(s.metadataJson) as Record<string, unknown>)["egressAuthority"] === true;
+                // `metadataJson` is the stripped root when the handoff roots
+                // were split off above: `egressAuthority` is a sibling root,
+                // so checking it must not re-serialize and parse the
+                // multi-megabyte handoff payloads on every ingest.
+                egressOn = (JSON.parse(metadataJson) as Record<string, unknown>)["egressAuthority"] === true;
             } catch { /* metadataJson parse failure → not egress-on */ }
             // Steady-state detection — every incoming block is the
             // stored row, byte for byte. Then nothing below can produce a
@@ -2626,7 +2745,10 @@ export class UnifiedStore {
             // `ok === false` cleanup, leaving the cache holding values the
             // database no longer has; the next successful save would then
             // skip writing them.
-            if (!ok) this.stateFieldCache.delete(s.sessionId);
+            if (!ok) {
+                this.stateFieldCache.delete(s.sessionId);
+                this.handoffStashCache.delete(s.sessionId);
+            }
         }
         if (ok) this.maybeCheckpointWal();
         return ok;
@@ -4036,7 +4158,9 @@ export class UnifiedStore {
                 this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM handoff_stashes WHERE session_id = ?").run(sessionId);
                 this.stateFieldCache.delete(sessionId);
+                this.handoffStashCache.delete(sessionId);
                 this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
                 this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
@@ -4058,7 +4182,10 @@ export class UnifiedStore {
     /** #3928: per-session logical footprint for ls/rm. Inline payloads and
      *  exclusive CAS blobs are disjoint. eg_debug survives session deletion. */
     sessionStorageStats(sessionId: string): SessionStorageStats {
-        const coreRows = { sessions: 0, sessionExt: 0, egressState: 0, egressFlow: 0, egressBlockState: 0, egressBlockFlow: 0, egressUsage: 0 };
+        const coreRows = { sessions: 0, sessionExt: 0, handoffStashes: 0, egressState: 0, egressFlow: 0, egressBlockState: 0, egressBlockFlow: 0, egressUsage: 0 };
+        const stashQuery = this.legacyTablesPresent
+            ? "UNION ALL SELECT 'handoffStashes', COUNT(*), SUM(LENGTH(CAST(value_json AS BLOB))) FROM handoff_stashes WHERE session_id = ?"
+            : "";
         const totals = this.db.prepare(`
             SELECT 'sessions' AS kind, COUNT(*) AS n, SUM(
                 LENGTH(CAST(meta_json AS BLOB)) + LENGTH(CAST(stats_json AS BLOB)) + LENGTH(CAST(metadata_json AS BLOB)) +
@@ -4066,6 +4193,7 @@ export class UnifiedStore {
                 COALESCE(LENGTH(CAST(ccr_json AS BLOB)), 0) + COALESCE(LENGTH(CAST(orphans_json AS BLOB)), 0)
             ) AS bytes FROM sessions WHERE session_id = ?
             UNION ALL SELECT 'sessionExt', COUNT(*), SUM(LENGTH(CAST(value_json AS BLOB))) FROM session_ext WHERE session_id = ?
+            ${stashQuery}
             UNION ALL SELECT 'egressState', COUNT(*), SUM(LENGTH(CAST(bytes AS BLOB)) + COALESCE(LENGTH(CAST(sys_in AS BLOB)), 0))
                 FROM egress_state WHERE session_id = ?
             UNION ALL SELECT 'egressFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(bytes AS BLOB)), 0))
@@ -4074,7 +4202,7 @@ export class UnifiedStore {
             UNION ALL SELECT 'egressBlockFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0))
                 FROM egress_block_flow WHERE session_id = ?
             UNION ALL SELECT 'egressUsage', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_usage WHERE session_id = ?
-        `).all(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as { kind: keyof typeof coreRows; n: number; bytes: number | null }[];
+        `).all(...Array.from({ length: this.legacyTablesPresent ? 8 : 7 }, () => sessionId)) as { kind: keyof typeof coreRows; n: number; bytes: number | null }[];
         let inlineBytes = 0;
         for (const row of totals) {
             coreRows[row.kind] = row.n;
@@ -4327,12 +4455,17 @@ export class UnifiedStore {
             this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
             this.stateFieldCache.delete(sessionId);
+            this.db.prepare("DELETE FROM handoff_stashes WHERE session_id = ?").run(sessionId);
+            this.handoffStashCache.delete(sessionId);
             this.deleteEgressOps(sessionId);
             this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
-            this.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId);
+            // Keep the tombstone's reader-facing shape self-contained (the
+            // archive format has always carried the complete metadata bag).
+            // getSessionRow above already overlaid the stash rows onto it.
+            this.db.prepare("UPDATE sessions SET status = 'archived', metadata_json = ? WHERE session_id = ?").run(row.metadataJson, sessionId);
             for (const hash of rel) this.releaseContent(hash);
             // #4796 follow-up: scoped collection (see collectZeroRefIn) —
             // the reported count is what THIS archive collected.
@@ -5227,7 +5360,7 @@ export class UnifiedStore {
                 status: r.status,
                 updatedAt: r.updatedAt,
                 statsJson: r.statsJson,
-                metadataJson: r.metadataJson,
+                metadataJson: hydrateHandoffJson(r.metadataJson, this.getHandoffStashes(r.sessionId)),
                 blocks: 0,
                 firstTopic: null,
                 firstSummary: null,
@@ -5291,7 +5424,7 @@ export class UnifiedStore {
             status: r.status,
             updatedAt: r.updatedAt,
             statsJson: r.statsJson,
-            metadataJson: r.metadataJson,
+            metadataJson: hydrateHandoffJson(r.metadataJson, this.getHandoffStashes(r.sessionId)),
             blocks: r.blocks,
             firstTopic: r.firstTopic,
             firstSummary: r.firstSummary,
@@ -5343,7 +5476,8 @@ export class UnifiedStore {
     getMetadataJson(sessionId: string): string | null {
         const row = this.db.prepare("SELECT metadata_json FROM sessions WHERE session_id = ?")
             .get(sessionId) as { metadata_json: string } | undefined;
-        return row?.metadata_json ?? null;
+        if (!row) return null;
+        return hydrateHandoffJson(row.metadata_json, this.getHandoffStashes(sessionId));
     }
 
     getOrphansJson(sessionId: string): string | null {
@@ -5379,7 +5513,7 @@ export class UnifiedStore {
             )
             .get(sessionId) as Record<string, unknown> | undefined;
         if (!row) return null;
-        return {
+        const session: SessionRow = {
             sessionId: row.session_id as string,
             parentSessionId: (row.parent_session_id as string | null) ?? null,
             forkPointSeq: (row.fork_point_seq as number | null) ?? null,
@@ -5405,6 +5539,8 @@ export class UnifiedStore {
             lastIngestedSeq: (row.last_ingested_seq as number | null | undefined) ?? null,
             orphansJson: (row.orphans_json as string | null | null | undefined) ?? null,
         };
+        session.metadataJson = hydrateHandoffJson(session.metadataJson, this.getHandoffStashes(sessionId));
+        return session;
     }
 
     /** #4316 PR3/3: raw id → canonical seq for the ledger re-stamp. Only

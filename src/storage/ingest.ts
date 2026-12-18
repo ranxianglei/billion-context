@@ -31,6 +31,7 @@ import { refToIndex } from "../../kernel/src/refs.js";
 import { sha256Hex, type BlockRow, type CcrEntryRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store.js";
 import { CcrLedgerRow, hydrateSlimCcrStore, isEmptyStateValue, slimCcrEnvelope, splitKstate } from "./slim.js";
 import { log as loggerLog } from "../logger.js";
+import { prepareHandoffMetadata } from "./handoff-stashes.js";
 import { splitMediaContent, identityOfStoredContent } from "./identity.js";
 
 /**
@@ -642,6 +643,12 @@ function finishPlan(
     // each in state_fields (see splitKstate).
     const { column: kstateColumn, rows: stateFields } = splitKstate(MERGE_STATE_FIELDS, kstateRaw);
 
+    // Serialize metadata once: the full JSON stays on the row contract for
+    // MySQL/egress callers, while SQLite uses the pre-split small bag + stash
+    // roots without re-parsing the multi-MB text on every ingest. The full
+    // string is lazy so SQLite ingests never assemble it.
+    const prepared = prepareHandoffMetadata(session.metadata);
+    let handoffOverridden = false;
     const sessionRow: SessionRow = {
         sessionId: session.id,
         // #4390: fork lineage into the unified row — the envelope's
@@ -670,16 +677,29 @@ function finishPlan(
         nextRunId: session.state.nextRunId,
         metaJson: JSON.stringify(session.meta),
         statsJson: JSON.stringify(session.stats),
-        metadataJson: JSON.stringify(session.metadata),
         kstateJson: JSON.stringify(kstateColumn),
         tailJson: JSON.stringify({ pluginSnapshotSeqs, tailSeqs, tailFolded: session.lastMessagesFolded === true }),
         // #6785 step 6: slim envelope — the column keeps key→hash only; the
         // original bytes live in the CAS behind ccr_entries and are re-fetched
         // on read (byte-identical by construction).
         ccrJson: session.contentStore ? JSON.stringify(slimCcrEnvelope(session.contentStore)) : null,
-    };
+    } as SessionRow;
+    Object.defineProperty(sessionRow, "metadataJson", {
+        enumerable: true,
+        configurable: true,
+        get: prepared.getFullMetadataJson,
+        set: (value: string) => {
+            // A caller that rewrites metadataJson after planning invalidates
+            // the pre-split; the store then splits the replacement text itself.
+            handoffOverridden = true;
+            prepared.setFullMetadataJson(value);
+        },
+    });
 
-    return { session: sessionRow, messages, blocks, deadRefs, refs, ccrEntries, stateFields, pluginSnapshotSeqs, tailSeqs };
+    return {
+        session: sessionRow, messages, blocks, deadRefs, refs, ccrEntries, stateFields, pluginSnapshotSeqs, tailSeqs,
+        get handoffSplit() { return handoffOverridden ? undefined : prepared.handoffSplit; },
+    };
 }
 
 /** Rebuilds the legacy load view from unified rows alone. */

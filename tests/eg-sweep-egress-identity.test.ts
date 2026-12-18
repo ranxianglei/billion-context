@@ -65,13 +65,13 @@ function tablesOf(db: Db): string[] {
 }
 
 const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_usage", "kv_store", "session_ext", "sessions"];
-const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
+const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "handoff_stashes", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
 
 // ---------------------------------------------------------------------------
-// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 20)
+// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 21)
 // ---------------------------------------------------------------------------
 
-test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 12 back in", () => {
+test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 13 back in", () => {
     // The egress plane is DEFAULT-ON since the 2026-12-09 owner ruling, and
     // the gate-ON DDL adds the egress_debug table — pin the gate OFF here so
     // this test keeps testing the table gate itself, not the new default.
@@ -83,11 +83,11 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
         migrateSchema(db, { legacyTables: false });
         assert.deepEqual(tablesOf(db), EG_CORE_TABLES, `fresh eg db tables (got ${tablesOf(db).join(", ")})`);
         // Convergence: the same file reopened with the gate ON (egressPlane
-        // flipped off) must get the 12 legacy tables back in one probe pass.
+        // flipped off) must get the 13 legacy tables back in one probe pass.
         migrateSchema(db); // default: legacyTables = true
         const all = tablesOf(db);
         for (const t of [...EG_CORE_TABLES, ...LEGACY_TABLES]) assert.ok(all.includes(t), `converged db carries ${t}`);
-        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 20 tables after convergence (got ${all.length})`);
+        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 21 tables after convergence (got ${all.length})`);
     } finally {
         db.close();
         rmBestEffort(dir);
@@ -95,7 +95,7 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
     }
 });
 
-test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this change)", () => {
+test("A1b: a fresh LEGACY database carries the handoff_stashes table too (all 21 tables)", () => {
     // Gate pinned OFF (see A1): the default-ON egress plane adds egress_debug
     // to a fresh migrate; this test pins the pre-change 20-table shape.
     const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
@@ -104,7 +104,7 @@ test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this c
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db);
-        assert.equal(tablesOf(db).length, 20, `legacy fresh db keeps all 20 tables (got ${tablesOf(db).join(", ")})`);
+        assert.equal(tablesOf(db).length, 21, `legacy fresh db carries all 21 tables (got ${tablesOf(db).join(", ")})`);
     } finally {
         db.close();
         rmBestEffort(dir);
