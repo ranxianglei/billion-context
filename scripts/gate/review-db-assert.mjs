@@ -538,7 +538,11 @@ if (proxy || identity) {
     }
     return s;
   };
-  const tagRe = /<acp\b[^>]*>\s*([^<]*?)\s*<\/acp>/;
+  // #8856 F3: anchor at ^ so the gate checks the LEADING tag — the same
+  // invariant the runtime assertion enforces (LEADING_ACP_TAG_RE is ^-anchored).
+  // An unanchored match would accept a foreign tag anywhere in the row and call
+  // it "leading", weaker than the invariant it claims to verify.
+  const tagRe = /^<acp\b[^>]*>\s*([^<]*?)\s*<\/acp>/;
   // Post-#8804 the msgid column is "" for every row, so the old `msgid !== ""`
   // filter selected NOTHING (R5 was vacuous, checked=0). #8856 mints the acp
   // citation tag from the ACTUAL rid at record time (stampCitationsOnOps), so
