@@ -8,14 +8,14 @@
 // missed the whole input (production sawtooth: cached pinned to the
 // instructions-only residual).
 //
-// Fix under test (src/server.ts prepareResponses): in plugin mode the
-// non-head system/developer items are marked with an unknown type for the
-// duration of responsesToCore, so they land in the projection layout as
-// coreId-less slots; patchResponsesInput re-emits such slots verbatim in
-// their original position. The head run keeps the hoist (stable system
-// prompt), the front developer block stays byte-identical across turns,
-// and the notifications ride in place — the position-preserved semantics
-// the openai-chat wire already has (kernel head-only hoist).
+// Fix under test (src/server.ts prepareResponses): non-head system/developer
+// items decode as POSITION-PRESERVED sidecar cores (#4166: role:"system" +
+// originalRole + rawResponsesItem, never hoisted), and the kernel-view
+// rebuild (#8888: coreToResponses) re-emits such sidecars verbatim in their
+// original position. The head run keeps the hoist (stable system prompt),
+// the front developer block stays byte-identical across turns, and the
+// notifications ride in place — the position-preserved semantics the
+// openai-chat wire already has (kernel head-only hoist).
 //
 // Pins:
 //   T1 plugin main: front block byte-stable across notification appends;

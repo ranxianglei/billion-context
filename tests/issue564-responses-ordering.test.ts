@@ -12,7 +12,7 @@ import { isSeparatorCarrier, RESPONSES_TURN_SEPARATOR } from "../src/server/resp
 import { stampOutbound } from "../src/chain-checkpoint.ts";
 import { applyCompatRolesJson } from "../src/compat-roles.ts";
 import { dropCompatFieldsJson } from "../src/compat-drop.ts";
-import { patchResponsesInputWithToolImages as patchResponsesInput } from "../src/responses-tool-output.ts";
+import { rebuildResponsesInput } from "../src/responses-tool-output.ts";
 import { RESPONSES_TURN_SEPARATOR_ID_PREFIX } from "../src/turn-separator.ts";
 import { _setInvariantJudgeForTest, maybeRunInvariantJudge, type JudgeVerdict } from "../src/invariant-judge.ts";
 
@@ -382,7 +382,7 @@ test("#2627 provenance: multipart and opaque layout items survive with a marker"
     const folded = original.filter((message) => message.text !== "turn removed by folding");
     const ordered = repairResponsesAssistantOrdering(folded, original);
     assert.equal(ordered.slots.length, 1, "folding joined two reasoning-bearing assistant turns");
-    const rebuilt = patchResponsesInput(parsed, ordered.messages) as Item[];
+    const rebuilt = rebuildResponsesInput(parsed, ordered.messages) as Item[];
     assert.deepEqual(rebuilt.find((item) => item["type"] === "item_reference"), opaque);
     assert.deepEqual(rebuilt.find((item) => item["role"] === "user"), multipart);
     assert.deepEqual(rebuilt.filter((item) => item["type"] === "reasoning"), originalWire.filter((item) => item["type"] === "reasoning"));

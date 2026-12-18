@@ -2,7 +2,7 @@ import type { CoreMessage } from "acp-kernel";
 import { injectResponsesDeveloperMessage, type ResponseInputItem, type ResponsesProjection } from "acp-kernel/wire";
 import { keepResponseId as knobKeepResponseId } from "../knobs.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
-import { coreToResponsesWithToolImages as coreToResponses, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "../responses-tool-output.js";
+import { coreToResponsesWithToolImages as coreToResponses, rebuildResponsesInput, mergeAdjacentConfigurationUpdates } from "../responses-tool-output.js";
 import { buildVisibilityMarker } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { hashId, strippedResponseIdWarning } from "../util.js";
@@ -353,7 +353,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             }
             let inputItems: ResponseInputItem[];
             if (projection) {
-                const rebuiltInput = patchResponsesInput(projection, coreMessages);
+                // #8888: rebuild straight from the kernel view — the draft
+                // (patchResponsesInput) is retired; preamble declarations and
+                // the string-input contract are preserved inside.
+                const rebuiltInput = rebuildResponsesInput(projection, coreMessages);
                 inputItems = typeof rebuiltInput === "string"
                     ? [{ type: "message", role: "user", content: rebuiltInput }]
                     : rebuiltInput;

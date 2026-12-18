@@ -6,7 +6,7 @@ import type { Session } from "../src/session.ts";
 import { runCompressLoop, createResponsesAdapter } from "../src/loop/index.ts";
 import type { ParsedStreamEvent } from "../src/loop/core.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
-import { responsesToCore, patchResponsesInput, injectResponsesDeveloperMessage, type ResponseInputItem } from "acp-kernel/wire";
+import { responsesToCore, coreToResponses, injectResponsesDeveloperMessage, type ResponseInputItem } from "acp-kernel/wire";
 
 function makeCtx(messages: CoreMessage[] = []): {
     core: ReturnType<typeof createCore>;
@@ -142,11 +142,13 @@ for (const textProtocol of [false, true]) {
     });
 }
 
-test("namespaced tool declaration survives responsesToCore -> patchResponsesInput -> injectResponsesDeveloperMessage", () => {
+test("namespaced tool declaration survives responsesToCore -> coreToResponses -> injectResponsesDeveloperMessage", () => {
     const spawnTool = { type: "function", name: NS_NAME, description: "spawn sub-agent", parameters: { type: "object", properties: {} } };
     const input: ResponseInputItem[] = [{ type: "message", role: "user", content: "spawn a sub-agent to review auth" }];
     const projection = responsesToCore({ model: "gpt-test", input, tools: [spawnTool] });
-    const rebuilt = patchResponsesInput(projection, projection.msgs);
+    // #8888: the outbound rebuild is the kernel-output codec directly — no
+    // draft-patch leg. Decode, rebuild, re-inject the developer message.
+    const rebuilt = coreToResponses(projection.msgs, projection.customToolCallIds);
     const finalInput = injectResponsesDeveloperMessage(rebuilt, "system-prompt");
     assert.ok(Array.isArray(finalInput), "rebuilt input is an array");
     assert.ok(finalInput.some((i) => (i as { type: string }).type === "message"), "user message survives rebuild");

@@ -1,5 +1,5 @@
 import type { CoreMessage } from "acp-kernel";
-import { coreToResponses, patchResponsesInput, responsesToCore, type BiliMessage, type ResponseContentPart, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
+import { coreToResponses, responsesToCore, type BiliMessage, type ResponseContentPart, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import { isRenderedSummaryMessage } from "acp-kernel";
 import { systemToUser } from "./util.js";
 
@@ -75,19 +75,33 @@ const INJECTED_LEADING_TAG_RE = /^\x3cacp\s[^\x3e]*\x3em\d+\x3c\/acp\x3e\n?/;
 function rebuildToolImages(message: CoreMessage): ResponseInputItem | undefined {
     if (message.role !== "tool" || message.contentType !== "tool-result") return undefined;
     const raw = (message as BiliMessage).rawResponsesItem as ResponseInputItem | undefined;
-    const parts = responsesToolImageParts(raw);
-    if (!raw || !parts) return undefined;
+    if (!raw) return undefined;
     const text = (message.text ?? "").replace(INJECTED_LEADING_TAG_RE, "");
-    if (text === outputText(parts) && message.toolCallId === raw.call_id) return raw;
-    let written = false;
-    const output = parts.map((part) => {
-        if (part.type !== "input_text") return part;
-        const next = { ...part, text: written ? "" : text };
-        written = true;
-        return next;
-    });
-    if (!written && text) output.unshift({ type: "input_text", text });
-    return { ...raw, call_id: message.toolCallId ?? raw.call_id, output };
+    const parts = responsesToolImageParts(raw);
+    if (parts) {
+        if (text === outputText(parts) && message.toolCallId === raw.call_id) return raw;
+        let written = false;
+        const output = parts.map((part) => {
+            if (part.type !== "input_text") return part;
+            const next = { ...part, text: written ? "" : text };
+            written = true;
+            return next;
+        });
+        if (!written && text) output.unshift({ type: "input_text", text });
+        return { ...raw, call_id: message.toolCallId ?? raw.call_id, output };
+    }
+    // #8888: raw-first for EVERY other structured (non-string) output. The
+    // kernel text view can only carry such an output as JSON.stringify — lossy
+    // for wire fidelity (and a JSON payload with an injected tag line is not
+    // valid JSON at all). Untouched text view → re-emit the client's original
+    // bytes; genuinely changed text (fold/truncate/edit) → the new text, raw
+    // identity preserved.
+    const rawOutput = (raw as { output?: unknown }).output;
+    if (rawOutput !== undefined && typeof rawOutput !== "string") {
+        if (text === JSON.stringify(rawOutput) && message.toolCallId === raw.call_id) return raw;
+        return { ...raw, call_id: message.toolCallId ?? raw.call_id, output: text } as ResponseInputItem;
+    }
+    return undefined;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -152,80 +166,81 @@ function boundCarrier(messages: PartBoundMessage[]): ResponseInputItem {
     return unchanged ? source : { type: "message", role: "user", content: parts };
 }
 
-function boundProjection(projection: ResponsesProjection, messages: CoreMessage[]): ResponsesProjection {
-    const runs = new Map<ResponseInputItem, PartBoundMessage[][]>();
-    let previous: PartBoundMessage | undefined;
-    for (const message of messages) {
-        const bound = message as PartBoundMessage;
-        const binding = bound[responsesPartBinding];
-        if (!binding || message.role !== "user" || isRenderedSummaryMessage(message)) {
-            previous = undefined;
-            continue;
-        }
-        const groups = runs.get(binding.source) ?? [];
-        if (previous?.[responsesPartBinding]?.source === binding.source) groups.at(-1)!.push(bound);
-        else groups.push([bound]);
-        runs.set(binding.source, groups);
-        previous = bound;
+// #8888: the responses wire input is rebuilt DIRECTLY from the server-side
+// kernel view — no client "draft" is patched into place. This puts the
+// responses lane on the same rule as the other three protocols (openai /
+// anthropic / google all rebuild via coreTo<Protocol>): untouched messages
+// ride byte-identical through the codec's rawResponsesItem sidecar, changed
+// ones rebuild from the text view. The draft's id-keyed patch layer (h_ vs
+// r<rid> split, #8847) and its swap-regression surface (#8858) are retired
+// with it: the kernel view is the one id space and the one source of truth.
+//
+// Preamble contract (kernel codec docs): opaque protocol declarations
+// (additional_tools / mcp_list_tools, and untracked trailing markers like
+// compaction_trigger that land in the codec's preamble bucket) are
+// re-prepended at input[0..] — they are protocol-level declarations, not
+// conversation history, so their position inside history is intentionally
+// not modeled. String input stays a string: a single user text core
+// unchanged from the decoded original rides as the original string (#8354
+// contract); changed text rides as the new text.
+export function rebuildResponsesInput(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
+    const si = projection.stringInput;
+    if (si && messages.length === 1 && messages[0]!.role === "user" && messages[0]!.contentType === "text") {
+        const text = messages[0]!.text ?? "";
+        return text === si.original ? si.original : text;
     }
-    const sources = new Map(projection.msgs.map(message => [message.id, message]));
-    const replaced = new Set<string>();
-    const rebound: BiliMessage[] = [];
-    const layout = projection.layout.flatMap(slot => {
-        const groups = runs.get(slot.original);
-        if (!groups) return [slot];
-        for (const id of slot.coreIds ?? (slot.coreId ? [slot.coreId] : [])) replaced.add(id);
-        return groups.map(group => {
-            for (const message of group) {
-                const source = sources.get(message[responsesPartBinding]!.sourceId);
-                if (source) rebound.push({ ...source, id: message.id, text: message.text });
-            }
-            const ids = group.map(message => message.id);
-            return { original: boundCarrier(group), coreId: ids[0], ...(ids.length > 1 ? { coreIds: ids } : {}) };
-        });
-    });
-    // The virtual layout retains untracked wire items, but gives each surviving
-    // part its actual current ID. Separate runs leave an insertion anchor for
-    // a block summary between parts from the same original carrier.
-    return { ...projection, layout, msgs: [...projection.msgs.filter(message => !replaced.has(message.id)), ...rebound] };
+    const rebuilt = coreToResponsesWithToolImages(messages, projection.customToolCallIds);
+    return projection.preamble.length > 0 ? [...projection.preamble, ...rebuilt] : rebuilt;
 }
 
-export function patchResponsesInputWithToolImages(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
-    const voiced = systemToUser(messages, (m) => isRenderedSummaryMessage(m));
-    const input = patchResponsesInput(boundProjection(projection, voiced), voiced);
-    if (typeof input === "string") return input;
-    const byOriginal = new Map<unknown, ResponseInputItem>();
-    const byCall = new Map<string, ResponseInputItem>();
-    for (const message of voiced) {
-        const rebuilt = rebuildToolImages(message);
-        if (!rebuilt) continue;
-        byOriginal.set((message as BiliMessage).rawResponsesItem, rebuilt);
-        byCall.set(`${rebuilt.type}:${message.toolCallId ?? ""}`, rebuilt);
-    }
-    return mergeAdjacentConfigurationUpdates(input.map((item) => byOriginal.get(item) ?? byCall.get(`${item.type}:${item.call_id ?? ""}`) ?? item));
-}
-
-// #1999: same pre-codec re-voicing as patchResponsesInputWithToolImages above.
-// #4166: carriers only — client-origin mid system/developer stays verbatim.
+// #1999: pre-codec re-voicing of bili's own summary carriers (systemToUser)
+// so mid-history fold summaries ride as user items, never as a second system
+// head; #4166: carriers only — client-origin mid system/developer stays
+// verbatim through its rawResponsesItem sidecar. #7824: part-bound multipart
+// carriers rebuild through their exact source parts.
+// #8888: consecutive unbound cores are handed to the codec AS ONE RUN —
+// multipart items decode to several cores (text parts carry no sidecar, the
+// image part carries the source item) and must re-merge into a single wire
+// item, exactly like the whole-array coreTo<Protocol> rebuild the other three
+// lanes use. One-at-a-time decoding flattened every split item (and dropped
+// the source id/status on the text-only core). Cores whose structured tool
+// output carries images still ride rebuildToolImages (#8523) — they are never
+// user-run members, so batching cannot change their output.
 export function coreToResponsesWithToolImages(messages: CoreMessage[], customToolCallIds: Set<string> = new Set()): ResponseInputItem[] {
     const out: ResponseInputItem[] = [];
     let pending: PartBoundMessage[] = [];
+    let run: CoreMessage[] = [];
     const flush = (): void => {
         if (pending.length === 0) return;
         out.push(boundCarrier(pending));
         pending = [];
     };
+    const flushRun = (): void => {
+        if (run.length === 0) return;
+        // #8888: push one at a time — a long history makes `run` huge (the
+        // #5220 250k-message pin), and spreading it into a call blows the
+        // argument limit (RangeError: Maximum call stack size exceeded).
+        for (const item of coreToResponses(run, customToolCallIds)) out.push(item);
+        run = [];
+    };
     for (const message of systemToUser(messages, (m) => isRenderedSummaryMessage(m))) {
         const bound = message as PartBoundMessage;
         if (bound[responsesPartBinding] && message.role === "user" && !isRenderedSummaryMessage(message)) {
+            flushRun();
             if (pending.length && pending[0]![responsesPartBinding]!.source !== bound[responsesPartBinding].source) flush();
             pending.push(bound);
             continue;
         }
-        flush();
+        if (pending.length) flush();
         const rebuilt = rebuildToolImages(message);
-        out.push(...(rebuilt ? [rebuilt] : coreToResponses([message], customToolCallIds)));
+        if (rebuilt) {
+            flushRun();
+            out.push(rebuilt);
+            continue;
+        }
+        run.push(message);
     }
     flush();
+    flushRun();
     return out;
 }
