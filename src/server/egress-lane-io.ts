@@ -26,6 +26,12 @@
 //                        the content source EXACTLY ONCE;
 //        swapped       — existing rows carry flow bytes, fresh rows stay
 //                        client bytes;
+//        surgery       — the resend diverges from the served view at a
+//                        paired slot (edit / insert / delete / full
+//                        replacement): the client's bytes ride outbound
+//                        AND the log re-anchors to them (the client's view
+//                        is truth from this turn; the swap resumes on the
+//                        next faithful echo);
 //        legacy        — probe failed (client did not echo the server
 //                        conversation) or the view did not rebuild: the
 //                        flow is NOT advanced this turn, client bytes
@@ -35,10 +41,12 @@
 //      ORDER MATTERS: record BEFORE any serve-from-log — the served view
 //      must contain THIS turn's row; serving before recording hands back
 //      last turn's view and the flow freezes on a zero-op diff, review
-//      7439-deviations P1-1). recordAuthorityTurn stays for the
-//      record-only callers (the responses fast path in handle.ts: never
-//      swaps, only lands the fresh tail, armed=false). legacy skips the
-//      record entirely (never advance the flow with untrusted bytes).
+//      7439-deviations P1-1). recordAuthorityTurn is the same record step
+//      in a helper shape — since #8312 no production lane calls it (the
+//      lanes record their kernel output inline); its tests do. legacy and
+//      surgery turns differ in the record: legacy skips the record
+//      entirely (never advance the flow with untrusted bytes), surgery
+//      records the client's view as the new anchor.
 //
 // The system row lives INSIDE the recorded view (type "system") but is
 // excluded from the served core — each lane builds its own system block
@@ -49,7 +57,7 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressProxyLaneOfflineError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
@@ -72,9 +80,10 @@ type LaneLog = (level: string, msg: string) => void;
  * reorder means the client is not echoing the server's conversation → the
  * turn degrades to legacy). Part 2 DIVERGENCE: up to 8 sampled rows compare
  * contentType + text length + (short, ≤32KB) exact text. A mismatch does NOT
- * fail the probe — the seam keeps server bytes regardless of what the client
- * sent; sampling only LOGS the divergence event (ruling: 记日志 + 警告,
- * 内容跟服务端, 出站自然收敛). */
+ * fail the probe — the swap below runs the FULL per-slot equivalence check
+ * (egressRowsEquivalent), and any divergence there is a surgery turn (the
+ * client's bytes ride outbound, the log re-anchors to them). Sampling here
+ * only logs an early heads-up; the authoritative verdict is the swap's. */
 export function egressAuthorityProbe(
     base: readonly BiliMessage[],
     client: readonly BiliMessage[],
@@ -126,7 +135,7 @@ export function egressAuthorityProbe(
         if (diverged >= 4) break;
     }
     if (diverged > 0) {
-        log("warn", `[${sessionId}] egress-authority divergence: ${diverged} sampled row(s) differ client-vs-server — server bytes win (client edits do not stick until the egress update API exists; discussions/7439 ruling 5)`);
+        log("warn", `[${sessionId}] egress-authority divergence: ${diverged} sampled row(s) differ client-vs-server — the swap's per-slot check decides next: on the idless proxy lane a divergent slot is a surgery turn (client bytes ride outbound, the log re-anchors; PR #8854 review P0-1), on the plugin lane server bytes win (ruling 7439-5)`);
     }
     return true;
 }
@@ -146,48 +155,57 @@ export interface EgressAuthorityOutcome {
     swappedCore: BiliMessage[] | null;
     /** The core recordAuthorityTurn writes this turn, or null = the flow is
      * NOT advanced (legacy turn, or a record-only turn whose log is
-     * unreadable). */
+     * unreadable). A SURGERY turn records the client's core (its view is the
+     * new anchor — see below). */
     recordCore: BiliMessage[] | null;
+    /** SURGERY (#8854 review P0-1): the client's resend diverged from the
+     * served view at a paired slot — an edit, a mid-history insert/delete, a
+     * reorder survivors, or a full replacement (client-side compaction).
+     * swappedCore stays null (the turn honestly serves the CLIENT's bytes —
+     * serving the log's bytes over a divergent row would silently discard
+     * the client's new rows or replay deleted ones) and recordCore is the
+     * client's core: the lane records it with reanchor, the log retires and
+     * re-inserts as the client's view, and the swap resumes on the next
+     * faithful echo.
+     *
+     * WINDOW variant (#8854 review P1-2): a sliding-context-window front
+     * truncation also sets surgery — but swappedCore is the WINDOWED core
+     * (the ledger's bytes for the retained window + the client's fresh rows),
+     * so the kernel keeps eating the delta view; only the RECORD re-anchors
+     * (retire-all + re-insert), because the diff's occurrence pairing cannot
+     * represent a dropped front for idless rows. */
+    surgery: boolean;
 }
 
-/** #7574: the ONE arming rule of the authority seam. The server log may
- * replace the conversation only when (a) the plane is on for this install,
- * (b) the request is a plugin-lane turn and (c) the request is not a side
- * request (title generation and the other small utility calls share the
- * session's history but are not the conversation). #8804 removed the pin
- * rule this function used to enforce (that lane's msgid pin succeeded):
- * row identity is the server-issued rid, so "same id = same row" is no
- * longer an arming precondition.
- * The OpenAI lane always used this rule; the anthropic / responses /
- * google lanes armed on (a) alone, so an unpinned turn or a plain-proxy
- * session could have its conversation replaced by the log. A turn that is
- * not armed is still recorded (the log stays the record of the turn). */
-export function egressAuthorityArmed(input: { pluginMode: boolean; sideRequest: boolean }): boolean {
-    return egressPlaneGateOn() && input.pluginMode && !input.sideRequest;
-}
-
-/** #8821 follow-up (owner decision 2026-12-18): retire the permissive
- * record-only PROXY lane. With the egress plane on, every RECORDED client
- * turn must be armed (the plugin lane). An ANONYMOUS turn — no plugin
- * identity resolved (wire header / affinity / pending register / sticky
- * session.metadata.pluginAgent all absent), not a memory or qoder sidecar,
- * not an explicit compression-proxy request — resends the full context with
- * no plugin handshake and is now a hard reject (EgressProxyLaneOfflineError,
- * 403-class) instead of being recorded permissively, forcing the proxy lane
- * onto the plugin channel (the full→incremental unification #8821 started on
- * the record side). A turn that keeps a plugin identity stays served — that
- * includes the internal fallbacks that are record-only by design but are NOT
- * anonymous clients (pi subagent compression channel #2268, the degraded
- * zombie lane #2155, the compression-proxy channel #4855). Side requests
- * (title-gen / compaction / tiny-budget) never enter the egress record path
- * and stay exempt; with the plane off there is no egress lane to reject.
- * Called PRE-kernel in all four lanes, right where `egressArmed` is decided,
- * so the reject lands before any kernel/record side effect. */
-export function assertEgressProxyLaneOffline(args: { anonymousProxy: boolean; sideRequest: boolean; sessionId: string }): void {
-    if (!egressPlaneGateOn() || args.sideRequest || !args.anonymousProxy) return;
-    throw new EgressProxyLaneOfflineError(
-        `session ${args.sessionId}: the proxy lane is offline — a full-context resend with no plugin handshake (x-bili-plugin) is no longer recorded. With the egress plane on every client turn must run on the plugin channel; migrate by sending x-bili-plugin.`,
-    );
+/** #8821 (the full→incremental unification, owner decision 2026-12-18):
+ * the ONE arming rule of the authority seam — the plane is on for this
+ * install, the request is not a side request (title generation and the
+ * other small utility calls share the session's history but are not the
+ * conversation), and the turn belongs to a lane whose payload IS the
+ * session's conversation: the plugin lane (pluginMode) OR the bare
+ * proxy/idless lane (anonymousProxy — no plugin identity resolved at all,
+ * no memory/qoder sidecar, no compression-proxy request; see handle.ts's
+ * anonymousProxyLane). The proxy request entering bili therefore runs the
+ * plugin channel's full→incremental machinery (PRE-kernel authority seam —
+ * the log view is the kernel's input domain, the client's resend is demoted
+ * to identity/order channel + fresh-tail bytes), so on a faithful echo the
+ * kernel never eats a raw full resend. #8804 removed the pin precondition
+ * (row identity is the server-issued rid); #8852 retired the permissive
+ * record-only proxy lane with a 403 hard reject to force the migration;
+ * this flip REPLACES that reject with the armed channel.
+ *
+ * The INTERNAL fallback lanes are deliberately NOT armed: the pi subagent
+ * compression channel (#2268), the degraded zombie lane (#2155), the
+ * compression-proxy channel (#4855) and the memory worker all fail
+ * pluginMode AND anonymousProxy — their payloads are not the session's
+ * echoed conversation (a subagent's own history, a synthetic compression
+ * payload), and position-pairing them against the session's log would feed
+ * the wrong bytes to the model (PR #8854 review P0-2/P1-1). They keep the
+ * pre-flip record-only behavior: kernel input = their own bytes, record =
+ * the permissive diff. A side request or a plane-off install is likewise
+ * unarmed (recorded when the log exists). */
+export function egressAuthorityArmed(input: { sideRequest: boolean; pluginMode: boolean; anonymousProxy: boolean }): boolean {
+    return egressPlaneGateOn() && !input.sideRequest && (input.pluginMode || input.anonymousProxy);
 }
 
 /** #8781 (owner task — server-issued row identity): the structural element a
@@ -239,6 +257,100 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         const shape = shapeByElement.get(element) ?? "single";
         return `${element}\u0000${shape}\u0000ct:${contentType}`;
     });
+}
+
+/** The swap pairs a client row against the op-log row occupying the same
+ * structural slot. Before the log's bytes win the slot, the two rows must
+ * MEAN the same thing: role, contentType and text all equal. A faithful
+ * echo (the append-only contract every proxy client runs) matches; a client
+ * that edited, deleted, inserted or replaced mid-conversation does not —
+ * and serving the log's bytes over a divergent row would silently discard
+ * the client's new messages or replay deleted ones (PR #8854 review P0-1:
+ * three adversarial cases, all silent 200s). Any divergence at a paired
+ * slot is SURGERY: resolveEgressAuthority serves the client's bytes for
+ * this turn and records them as the new anchor, so the client's view is
+ * truth from this turn and the swap resumes on the next faithful echo.
+ * Comparison granularity = the probe's Part 2 (contentType + text), plus
+ * role — text is an exact JSON string field and round-trips the wire
+ * byte-for-byte, so a faithful echo can never false-positive here. One
+ * server-side exception: a recorded row's text may carry a LEADING ref tag
+ * (`<acp …>mNNNNN</acp>` — the kernel's renderTags pass mints it when the row
+ * is recorded; stampEgressCitations exempts idless rows, but the kernel's own
+ * tag pass does not). A leading ref tag is server metadata, never a client
+ * edit — comparison strips leading tags from each side first.
+ *
+ * Stripping LOOPS, not once (PR #8854 review round 2 P1-1): client content can
+ * itself start with a well-formed acp tag (the model mimics one, the client
+ * pastes tagged content), and the kernel then PREPENDS its own ref tag on top
+ * at record time — the logged row carries TWO leading tags (kernel's + the
+ * client's foreign one) while the client's echo carries only its own. A
+ * single strip per side would leave base = `<foreign>` + text vs client = text:
+ * permanently asymmetric, so every echo of such a row is a surgery turn with
+ * no exit (the warn's "the swap resumes on the next faithful echo" would never
+ * be redeemed). Stripping the full run of consecutive well-formed leading tags
+ * from BOTH sides makes the comparison symmetric again. Known edge (accepted):
+ * two rows whose text differs only by a leading tag compare equal — only
+ * reachable when they pair into the SAME slot, where the bytes are what the
+ * swap serves anyway. */
+function stripLeadingRefTag(text: string): string {
+    let rest = text;
+    for (;;) {
+        const m = LEADING_ACP_TAG_RE.exec(rest);
+        if (m === null) return rest;
+        const after = m.index + m[0].length;
+        rest = rest[after] === "\n" ? rest.slice(after + 1) : rest.slice(after);
+    }
+}
+
+/** Slot equivalence for the swap (review P0-1): role + contentType + text
+ * (leading ref tags stripped from both sides). KNOWN NARROW FACE (review F1,
+ * explicitly accepted + documented): image/sidecar BYTES are out of scope —
+ * an image row's text is the constant CANONICAL_IMAGE_TEXT ("[image]"), so an
+ * idless client that swaps an image's bytes (same role/shape/text) pairs as
+ * equal and the ledger's image rides instead of the client's new one. The
+ * content-addressed image id (#3751) cannot arbitrate from here: the log
+ * row's `id` is a volatile re-stamp, and the kernel's rescale pass rewrites
+ * image bytes between client send and record — comparing raw provider blocks
+ * client-vs-log would false-fire on every rescaled image. The text channel —
+ * the one the model actually reads — stays authoritative. */
+function egressRowsEquivalent(a: BiliMessage, b: BiliMessage): boolean {
+    if (a.role !== b.role) return false;
+    if ((a.contentType ?? "text") !== (b.contentType ?? "text")) return false;
+    const at = typeof a.text === "string" ? stripLeadingRefTag(a.text) : "";
+    const bt = typeof b.text === "string" ? stripLeadingRefTag(b.text) : "";
+    return at === bt;
+}
+
+/**
+ * #8854 review P1-2: recognize a sliding-context-window client — it dropped
+ * the OLDEST rows of the served view and kept EVERY row from some offset k on
+ * (possibly appending fresh rows after them): client[i] === base[k+i] for the
+ * whole kept span. That shape is a legitimate client choice, NOT surgery:
+ * serving the ledger bytes for the retained window keeps the kernel on the
+ * delta view instead of degrading a window-sliding session to client-byte
+ * turns forever (the busiest anonymous shape). The record re-anchors through
+ * the surgery mechanism (retire-all + re-insert of the windowed core): the
+ * diff's occurrence pairing cannot represent a dropped front for idless rows
+ * (their kernel-minted refs are not declared rids — pairing shifts by k, the
+ * U ops get dropped and the stale view would persist). The re-anchor
+ * short-circuits both record gates — the D-gate (`if (reanchor) return`) and
+ * the chain-anchor exemption — so the bulk retire trips neither; dropping
+ * reanchor/retireAll here would fault 500. Ascending k =
+ * the smallest honest truncation; a wrong k dies on its first kept slot.
+ * A client that dropped the front AND the tail is not a window (kept span
+ * must be fully covered) — that shape stays surgery. Called only when the
+ * arrival pairing already diverged, so faithful echoes never pay for it. */
+function findFrontWindowOffset(client: BiliMessage[], base: BiliMessage[]): number | null {
+    for (let k = 1; k < base.length; k++) {
+        const kept = base.length - k;
+        if (client.length < kept) continue;
+        let ok = true;
+        for (let i = 0; i < kept; i++) {
+            if (!egressRowsEquivalent(client[i]!, base[k + i]!)) { ok = false; break; }
+        }
+        if (ok) return k;
+    }
+    return null;
 }
 
 /** The side-request signal the seam understands on every wire: an output
@@ -305,16 +417,22 @@ export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput |
  *  it, which is what lets the ack fire for proxy (the plugin turn's marker is
  *  the inbound envelope itself).
  *
- *  SCOPE (ruling, this PR): the proxy stays on the PERMISSIVE record
- *  (armed=false). The D-gate hard assertion (assertEgressOpsInvariants) is
- *  the pinned plugin lane's contract; generic proxy clients may edit their
- *  own history and the install-global rollout gate must not brick them
- *  (egress-record.ts recordEgressTurn: "Record-only turns keep the permissive
- *  diff"). The kernel INPUT also stays the client's raw resend — the proxy
- *  gets ruling 5 on the EGRESS side (outbound served from the log), not the
- *  pre-kernel swap the plugin lane does (see prepare-openai.ts kernel-input
- *  note: a post-fold replay view would double-fold, trips #1001/#2432/#4521).
- *  Flipping the proxy to armed=true is a deliberate follow-up decision. */
+ *  SCOPE (#8821 unification, owner decision 2026-12-18): the proxy lane is
+ *  ARMED like the plugin lane — the client's full resend runs the plugin
+ *  channel's PRE-kernel authority seam (the log view is the kernel's input
+ *  domain; the resend is demoted to identity/order + fresh-tail bytes).
+ *  The record is the strict plugin-lane diff, but the D-gate is NOT what
+ *  guards an idless client's edits: the swap runs BEFORE the diff, so the
+ *  diff only ever sees log bytes and a mid-history rewrite is structurally
+ *  invisible to it (PR #8854 review P1-2 — the earlier claim here that a
+ *  proxy client "trips the D-gate exactly like a plugin host does" was
+ *  false). The real guard is the swap's per-slot equivalence check
+ *  (egressRowsEquivalent): a divergent slot is a SURGERY turn — the
+ *  client's bytes ride outbound and the log re-anchors to them, loudly
+ *  (warn), never silently replaced. The egress update API (discussions/7439
+ *  ruling 5) remains the legitimate edit path for identity-carrying
+ *  clients. #8852's 403 hard reject forced this migration; this flip IS the
+ *  migrated channel. */
 export function planProxyCreateAppend(args: {
     store: EgressOpLogStore;
     sessionId: string;
@@ -388,8 +506,25 @@ export function resolveEgressAuthority(args: {
     core: BiliMessage[];
     log: LaneLog;
     armed: boolean;
+    /** #8854 review P0-1 + ruling 7439-5 (D1): WHO the divergence surgery is
+     *  for. The anonymous proxy lane (idless — no declared identity on any
+     *  row) gets the surgery contract: a divergent resend carries the
+     *  client's bytes and re-anchors the log (the client IS the only truth
+     *  available; serving the log would silently discard edits or replay
+     *  deleted rows). The plugin lane (declared ids) keeps ruling 7439-5:
+     *  server bytes win, the divergence sampler only warns — a plugin
+     *  client's resend is the host echoing the server's conversation, and a
+     *  divergent slot is treated as server-side drift (the view was tampered
+     *  with or fell behind — D1): the ruling serves the table and warns. A
+     *  plugin client that EDITED its own history is indistinguishable from
+     *  that drift at this seam, and re-anchoring would silently revert
+     *  operator changes.
+     *  Lanes pass `anonymousProxyLane` (mutually exclusive with pluginMode).
+     *  Default false = the table always wins, so a direct seam call without
+     *  the flag gets the 7439-5 behavior. */
+    surgeryEligible?: boolean;
 }): EgressAuthorityOutcome {
-    const { session, st, sessionId, core, log, armed } = args;
+    const { session, st, sessionId, core, log, armed, surgeryEligible = false } = args;
     // #7574: a session latched as unreadable stays failed until an operator
     // resets its log (admin route). Retrying the 17 replay scans on every
     // request would add seconds to each attempt and still end here.
@@ -409,7 +544,7 @@ export function resolveEgressAuthority(args: {
         } else {
             log("warn", `[${sessionId}] egress: session is latched egressFlowUnreadable — turn not recorded (the log is not this session's authority); reset the log to record again`);
         }
-        if (!wasReset) return { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null };
+        if (!wasReset) return { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null, surgery: false };
         // wasReset: fall through — the (now empty) log bootstraps from this turn.
     }
     // The walk-back (and the truncation it performs) is for authority
@@ -418,7 +553,7 @@ export function resolveEgressAuthority(args: {
     if (base0 === null) {
         if (!armed) {
             log("error", `[${sessionId}] egress: the op log is damaged — turn not recorded (the log is not this session's authority; POST /__bili/egress/reset { sessionId } drops it)`);
-            return { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null };
+            return { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null, surgery: false };
         }
         log("error", `[${sessionId}] egress-authority: no healthy flow point — refusing to run on client bytes (ruling 7439-5); latching egressFlowUnreadable, session-level recovery required`);
         session.metadata["egressFlowUnreadable"] = true;
@@ -461,7 +596,7 @@ export function resolveEgressAuthority(args: {
     if (!armed) {
         // Record-only turn: the lane's own core is written as-is and served
         // as-is.
-        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: core };
+        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: core, surgery: false };
     }
     if (base0.view.length === 0) {
         // Turn-1 cold start (ruling 7439-5): the client bytes are the
@@ -469,14 +604,14 @@ export function resolveEgressAuthority(args: {
         // the flow; from turn 2 this branch never runs again for a
         // healthy session.
         log("info", `[${sessionId}] egress-authority: bootstrap — empty flow, client bytes recorded once (turn 1 of the op-log)`);
-        return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core };
+        return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core, surgery: false };
     }
     const base = rebuildCoreFromLog(base0.view) ?? [];
     if (base.length === 0 || !egressAuthorityProbe(base, core, sessionId, log)) {
         if (base.length > 0) {
             log("warn", `[${sessionId}] egress-authority: probe failed — flow NOT advanced this turn; legacy bytes served (re-attempts next turn)`);
         }
-        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: null };
+        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: null, surgery: false };
     }
     // #8351: match on STRUCTURAL identity, not the positional wire id. Key both
     // sides on toolCallId / element shape + contentType and serve the op-log
@@ -499,17 +634,58 @@ export function resolveEgressAuthority(args: {
         else baseByKey.set(k, [base[i]]);
     }
     const baseCursor = new Map<string, number>();
-    const swapped = core.map((c, i) => {
-        const k = coreKeys[i];
+    const swapped: BiliMessage[] = [];
+    for (let i = 0; i < core.length; i++) {
+        const c = core[i]!;
+        const k = coreKeys[i]!;
         const group = baseByKey.get(k);
-        if (!group) return c;
+        if (!group) { swapped.push(c); continue; }
         const occ = baseCursor.get(k) ?? 0;
-        if (occ >= group.length) return c;
+        if (occ >= group.length) { swapped.push(c); continue; }
         baseCursor.set(k, occ + 1);
-        return group[occ]!;
-    });
+        const b = group[occ]!;
+        if (!egressRowsEquivalent(c, b)) {
+            if (surgeryEligible) {
+                // #8854 review P1-2: before declaring surgery, check whether the
+                // divergence is a sliding-context-window front truncation — the
+                // client dropped the OLDEST rows and kept every row from an offset
+                // on. The served view stays the ledger (the kernel keeps eating the
+                // delta view — the red line), but the RECORD re-anchors: the diff's
+                // occurrence pairing cannot represent a dropped front for idless
+                // rows (their kernel-minted refs are not declared rids — pairing
+                // shifts by k, every row mispairs, the U ops get dropped and the
+                // stale view would persist), so this turn records like a surgery
+                // (retire-all + re-insert the windowed core). The churn is bounded
+                // per slide; a targeted head-retire is the follow-up optimization.
+                const windowK = findFrontWindowOffset(core, base);
+                if (windowK !== null) {
+                    const windowed = core.map((cc, j) => (windowK + j < base.length ? base[windowK + j]! : cc));
+                    log("info", `[${sessionId}] egress-authority: the client's resend is the served view with its first ${windowK} row(s) dropped (a sliding context window) — this turn serves the ledger bytes for the retained window${core.length > base.length - windowK ? " plus the client's fresh rows" : ""} and re-anchors the log to it`);
+                    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: windowed, recordCore: windowed, surgery: true };
+                }
+                // SURGERY (#8854 review P0-1): the client's resend diverges from
+                // the served view at a paired slot. Serving the log's bytes here
+                // would silently discard the client's new rows or replay deleted
+                // ones — instead the turn honestly runs on the client's bytes and
+                // the record re-anchors the log to them (the lane passes
+                // reanchor for a surgery outcome). The D-gate cannot see this:
+                // the swap runs BEFORE the diff, so an idless client's edits are
+                // structurally invisible to it — this comparison is the only
+                // place the divergence exists.
+                log("warn", `[${sessionId}] egress-authority: the client's resend diverges from the served view at slot ${i}/${core.length} (edit/insert/delete/replacement) — this turn serves the client's bytes and re-anchors the log to them; the swap resumes on the next faithful echo`);
+                return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: core, surgery: true };
+            }
+            // NOT eligible (plugin lane — declared ids): ruling 7439-5 (D1,
+            // egress-destructive-verify) — the served bytes follow the TABLE;
+            // the divergence sampler above already warned. A plugin client's
+            // resend is the host echoing the server's conversation, so a
+            // divergent slot is server-side drift (a tampered view), not a
+            // client edit — re-anchoring would silently revert it.
+        }
+        swapped.push(b);
+    }
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
-    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
+    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, surgery: false };
 }
 
 /** Record THIS turn per the outcome (see the ORDER MATTERS note above):
@@ -542,6 +718,10 @@ export function recordAuthorityTurn(
     // never reaches the recorder at all — this passthrough is defense in
     // depth for the first-message create and for concurrent-create races.)
     reanchor = false,
+    /** #8854 review P0-1: surgery turn — force-retire the log and re-anchor
+     *  it on this turn's conversation (the client's edited view IS the new
+     *  truth). Lanes pass `retireAll: egressSurgery` on their record calls. */
+    retireAll = false,
 ): BiliMessage[] | null {
     if (outcome.recordCore === null) return null;
     try {
@@ -556,6 +736,7 @@ export function recordAuthorityTurn(
             blockLedger,
             armed,
             reanchor,
+            retireAll,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -590,9 +771,9 @@ export function recordAuthorityTurn(
  * core; the flow does not advance). ORDER MATTERS: record BEFORE any
  * serve-from-log — the served view must contain THIS turn's row.
  *
- *  recordAuthorityTurn stays for the record-only callers (the responses
- *  fast path in handle.ts, which never swaps and only lands the fresh
- *  tail) and its tests. */
+ *  recordAuthorityTurn has no production caller since #8312 (the lanes
+ *  record their kernel output inline through this function's ladder); its
+ *  tests call it directly. */
 export function recordEgressTurnSafely(
     st: EgressOpLogStore,
     sessionId: string,
@@ -612,6 +793,11 @@ export function recordEgressTurnSafely(
           *  truth — forward it so the D gate's reanchor exemption applies (the
           *  openai lane passes the same; recordAuthorityTurn forwards it too). */
         reanchor?: boolean;
+        /** #8854 review P0-1: surgery turn — the client's resend diverged from
+          *  the served view (verified per-slot at the swap layer); forward so
+          *  the record force-retires the log and re-anchors on this turn's
+          *  conversation (the client's edited view IS the new truth). */
+        retireAll?: boolean;
         /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
           *  caller's chain declaration (the responses lane passes it when the body
           *  carries a non-empty previous_response_id) — see recordEgressTurn
@@ -640,6 +826,7 @@ export function recordEgressTurnSafely(
             blockLedger: args.blockLedger,
             armed: args.armed,
             reanchor: args.reanchor,
+            retireAll: args.retireAll,
             chainDeclared: args.chainDeclared,
         });
     } catch (err) {
@@ -769,6 +956,12 @@ export function stampEgressSeqs(
  * (#8774 review F2: without the flag here, a re-prepare round would stamp
  * the OLD rids into the response while the record force-retires them —
  * every citation the client echoes back would anchor on a retired row).
+ * The surgery outcome needs the same forwarding (PR #8854 review round 3
+ * B-P1-1): a divergent idless resend re-anchors the log too (retireAll), so
+ * the stamp's prospective diff must retire-all as well — otherwise the turn
+ * stamps the OLD generation's rids into the outbound while the record mints
+ * fresh ones: the same one-generation drift #8774-F2 was fixed for, on the
+ * PR's own headline path.
  *
  * Same reference returned whenever nothing changed (reference-inequality
  * discriminators, like stampEgressSeqs). Returns the input untouched when
@@ -779,7 +972,7 @@ export function stampEgressRids(
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
-    opts?: { reanchor?: boolean },
+    opts?: { reanchor?: boolean; retireAll?: boolean },
 ): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
     let view: EgressViewRow[];
@@ -792,7 +985,7 @@ export function stampEgressRids(
     // on the FRESH `next` rows only — never on `view` (which holds the
     // stored rows' rids) — so this read path writes nothing.
     const next = buildEgressViewRows(msgs, systemText);
-    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true });
+    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true, retireAll: opts?.retireAll === true });
     const sysOffset = next.length - msgs.length;
     let touched = false;
     const out = msgs.map((m, i) => {

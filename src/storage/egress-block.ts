@@ -135,7 +135,7 @@ export type EgressBlockLedgerInput = {
  *  resolve against `retiredView` (the pre-turn live view — their rids are
  *  one-shot and immutable, so the union never disagrees); only coverage
  *  absent from BOTH views keeps the 0/0 "unknown bounds" shape (ingest uses
- *  it for unresolvable coverage). Idless (record-only) rows resolve through
+ *  it for unresolvable coverage). Idless rows resolve through
  *  their citation-space core id (bytes.id) as well — an idless session's
  *  coverage keys ARE those ids (2026-12-16 audit F8/R3b fix; without it the
  *  msgid-keyed index missed every covered id and coords collapsed to 0/0).
@@ -197,15 +197,17 @@ export function buildEgressBlockSnapshots(
                 if (r.rid < agg.lo) agg.lo = r.rid;
                 if (r.rid > agg.hi) agg.hi = r.rid;
             }
-            // Audit F8/R3b (2026-12-16): idless (record-only) rows ALSO key
+            // Audit F8/R3b (2026-12-16): idless rows ALSO key
             // by their citation-space core id (bytes.id) — an idless session's
             // fold coverage IS those keys (the self-contained msgid bounds of
             // ruling 7439-2), so without this every covered id missed the
             // msgid-keyed index (msgid "" for every row) and the coords
-            // collapsed to the 0/0 unknown-bounds shape: the record-only
+            // collapsed to the 0/0 unknown-bounds shape: the idless
             // variant of the #8098 lost-join class ("the block plane lost its
-            // join to the flow clock"). Additive — armed rows carry real
-            // msgids and never take this path.
+            // join to the flow clock"). Additive — rows with a client
+            // identity channel carry real msgids and never take this path
+            // (armed idless proxy rows — full resends post the 2026-12-18
+            // #8821 flip — still key by bytes.id exactly like before).
             if (r.msgid === "" && typeof r.bytes === "string" && r.bytes.length > 0) {
                 let coreId: unknown;
                 try { coreId = (JSON.parse(r.bytes) as { id?: unknown }).id; } catch { coreId = undefined; }

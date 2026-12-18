@@ -84,23 +84,6 @@ export class EgressInvariantFaultError extends Error {
     }
 }
 
-/** #8821 follow-up (owner decision 2026-12-18): the permissive record-only
- * PROXY mode is retired. Thrown by the lanes' pre-kernel guard when a turn
- * would run UNARMED — a plain proxy client resending the full context with
- * no plugin handshake (x-bili-plugin) — while the egress plane is on. The
- * full→incremental unification #8821 started on the record side now reaches
- * the lane itself: there is no unarmed record-only lane to fall back to.
- * Rethrown into the server funnel by the lane catch (like
- * EgressAuthorityRejectError) so the generic "forwarding unchanged" path —
- * which would serve the CLIENT's bytes — can never swallow it. 403-class:
- * the client must migrate to the plugin channel, not retry. */
-export class EgressProxyLaneOfflineError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = "EgressProxyLaneOfflineError";
-    }
-}
-
 // One warn per (session, rid) for the U drop (a drifted resend whose PASS-2
 // binding produced a non-system U) — round-4 review F4: a session-keyed warn
 // hid a recurrence (run3: 17 divergences collapsed into ONE line); per-rid
@@ -938,14 +921,23 @@ export function recordEgressTurn(args: {
      *  sessions never run (their unified ingest is frozen). */
     blockLedger?: EgressBlockLedgerInput;
     /** #8098 (owner ruling 2026-12-02): the HARD gates (the U/D/I invariants)
-     *  run ONLY for armed turns — the pinned plugin lanes that promised the
-     *  identity contract. Record-only turns keep the permissive diff (generic
-     *  clients may edit their own history; the rollout gate is install-global
-     *  and must not brick them). */
+     *  run ONLY for armed turns. Since the 2026-12-18 #8821 flip the plugin
+     *  and anonymous-proxy lanes arm (plane on, not a side request, not an
+     *  internal fallback), so the permissive diff remains for side requests,
+     *  the internal fallback lanes and degrade fallbacks — the rollout gate is
+     *  install-global and must not brick them. */
     armed?: boolean;
     /** #8098: this turn is a REANCHOR (envelope cmd=create — the client's
      *  fresh truth after a reanchor/retry); the D gate's reanchor branch. */
     reanchor?: boolean;
+    /** #8854 review P0-1: the client's resend structurally diverged from the
+     *  served view (verified per-slot at the swap layer — a surgery turn:
+     *  edit/insert/delete/replacement). This turn's conversation IS the new
+     *  truth: diffEgressView force-retires every row and enters the
+     *  conversation fresh. Explicit, so it does not depend on the reanchor
+     *  form's "no row declares a rid" test — the kernel's renderTags stamps
+     *  ref tags on idless rows too, so that test never fires for them. */
+    retireAll?: boolean;
     /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
      *  caller declares this turn a CHAIN turn — the responses lane passes it
      *  when the body carries a non-empty previous_response_id, i.e. the client
@@ -991,7 +983,7 @@ export function recordEgressTurn(args: {
     // identities retires every existing row and enters the create's rows fresh;
     // a turn whose rows carry rid tags keeps their identity (tagged rows keep
     // their rid, rows the create does not cite retire via the D-run).
-    const ops = diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: args.reanchor === true });
+    const ops = diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: args.reanchor === true, retireAll: args.retireAll === true });
     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
     // anchor guard. A declared chain turn whose record diff would rewrite or
     // retire existing rows fails HERE — atomically, before any write, nothing
@@ -1002,9 +994,9 @@ export function recordEgressTurn(args: {
     // Precedes the armed gate: this precise 400-class fault supersedes the
     // invariant assertion's 500 for the chain-declaration case.
     // #8774 (review B Minor-1): a REANCHOR turn is exempt. reanchor=true
-    // means the diff is the server-driven create bootstrap, not a
-    // client-driven tail-only chain record: the only reanchor turns that
-    // reach record with a non-empty prev are the internal re-prepare rounds
+    // means the diff is a server-side re-anchor, not a client-driven
+    // tail-only chain record. TWO reanchor kinds reach record with a
+    // non-empty prev: (1) the create bootstrap's internal re-prepare rounds
     // (the create fence serializes genuine creates under the session lock,
     // and a mid-session create faults envelope_create_not_first before
     // record). Round 1 of such a turn was never served, so retiring its
@@ -1021,6 +1013,16 @@ export function recordEgressTurn(args: {
     // envelope so record sees the client id channel — pre-fix the re-run ran
     // envelope-less and faulted envelope_required at record (the create fence
     // was never the blocker; with env undefined the fence block is skipped).
+    // (2) The client-driven SURGERY re-anchor (#8854 review round 2 P0-1): a
+    // divergent idless resend retires the whole log and re-anchors to the
+    // client's bytes. The exemption is behaviorally REQUIRED for this kind:
+    // without it a chain-declaring client that edits history gets a 400, the
+    // record never lands, the log stays on the stale view, and every resend
+    // re-diverges — a 400 loop with no exit. A surgery turn's client IS the
+    // truth the record must follow (that is the contract), so retiring the
+    // old rows is the point, not corruption. Pinned by
+    // tests/proxy-surgery-degrade.test.ts (chain-declared + divergent
+    // resend records successfully).
     // Client-driven chain
     // turns (reanchor=false) still fault exactly as the 2026-12-10 ruling
     // demands.
