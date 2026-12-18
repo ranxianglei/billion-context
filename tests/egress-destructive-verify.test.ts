@@ -23,6 +23,10 @@
  *       every paired slot and only the fresh tail rides — the surgery/window
  *       path is gone (single egress channel), so a divergent slot is server-
  *       side drift (ruling 7439-5) and the probe logs a warn.
+ *   D6  record-only (anonymous, #8880) edits: an in-place edit is DROPPED by
+ *       the no-U contract (the ledger's bytes win — the stale view is served)
+ *       while a mid-list delete IS served (the D op retires the row); the
+ *       lane is not uniformly lossy.
  */
 
 import { test } from "node:test";
@@ -332,6 +336,53 @@ test("#8312-D4: record-only (unarmed) never swaps — the table is write-only fo
         assert.equal(outcome.swappedCore, null, "record-only turns never swap — no table read on the serve path");
         assert.ok(outcome.recordCore !== null);
         assert.equal(textOf(outcome.recordCore[0]), "hello world", "the client's original bytes go into the log");
+    } finally {
+        close(H);
+    }
+});
+
+test("#8880-D6: record-only (anonymous) edits — an in-place edit is DROPPED by the no-U contract (stale view served) while a mid-list delete IS served (single egress channel)", () => {
+    const H = open();
+    try {
+        const S = "s-destructive-anon-edit";
+        // Turn 1 — bootstrap (record-only, armed:false): three rows land once.
+        recordEgressTurn({
+            store: H.store, sessionId: S, prev: undefined,
+            conversation: [M("u1", "AAA-original"), M("a1", "BBB-reply", "assistant"), M("u2", "CCC-third")],
+            systemText: "", nowMs: 1_000, armed: false,
+        });
+        let served = rebuildCoreFromLog(egressStateRead(H.db, S));
+        assert.ok(served !== null);
+        assert.deepEqual(served.map(textOf), ["AAA-original", "BBB-reply", "CCC-third"]);
+
+        // Turn 2 — the anonymous client resends with slot0 EDITED in place
+        // (AAA-original → AAA-EDITED) plus a fresh tail. Record-only turns
+        // never swap (D4): the kernel ate the client's edited bytes. The RECORD
+        // diff binds the edit onto its ledger occurrence and emits a non-system
+        // U — the no-U contract DROPS it (the ledger's bytes win). The log keeps
+        // AAA-original; the served view is the stale log bytes, NOT the edit.
+        // The fresh tail (an I op) still rides.
+        recordEgressTurn({
+            store: H.store, sessionId: S, prev: undefined,
+            conversation: [M("u1", "AAA-EDITED"), M("a1", "BBB-reply", "assistant"), M("u2", "CCC-third"), M("u3", "DDD-fresh")],
+            systemText: "", nowMs: 2_000, armed: false,
+        });
+        served = rebuildCoreFromLog(egressStateRead(H.db, S));
+        assert.ok(served !== null);
+        assert.equal(textOf(served[0]), "AAA-original", "the in-place edit was DROPPED (no-U contract) — the ledger's bytes win");
+        assert.ok(!JSON.stringify(served).includes("AAA-EDITED"), "the edited bytes never reached the ledger");
+        assert.equal(textOf(served[3]), "DDD-fresh", "the fresh tail rides (I ops are not dropped)");
+
+        // Turn 3 — the anonymous client drops the middle row (BBB-reply). A D
+        // op retires it — deletes ARE served (the lane is not uniformly lossy).
+        recordEgressTurn({
+            store: H.store, sessionId: S, prev: undefined,
+            conversation: [M("u1", "AAA-original"), M("u2", "CCC-third"), M("u3", "DDD-fresh")],
+            systemText: "", nowMs: 3_000, armed: false,
+        });
+        served = rebuildCoreFromLog(egressStateRead(H.db, S));
+        assert.ok(served !== null);
+        assert.ok(!served.some((m) => textOf(m) === "BBB-reply"), "the mid-list delete IS served (the D op retired the row)");
     } finally {
         close(H);
     }

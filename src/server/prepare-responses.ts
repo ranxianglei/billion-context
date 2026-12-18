@@ -475,12 +475,10 @@ export async function prepareResponses(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (!egressSide && egressPlaneGateOn()) {
-            // #8821 unification: the ANONYMOUS proxy/idless lane arms like the
-            // plugin lane — a faithful echo runs the kernel on the log view +
-            // the fresh tail (never the raw resend); internal fallback lanes
-            // carrying a plugin identity (pi subagent / degraded zombie /
-            // compression proxy) stay unarmed record-only (PR #8854 review
-            // P0-2/P1-1). #8852's 403 forced this flip.
+            // Single egress channel (#8880): only the PLUGIN lane arms the
+            // authority seam. Anonymous proxy/idless turns are unarmed
+            // record-only (the kernel runs on their bytes, the permissive diff
+            // still records).
             egressArmed = egressAuthorityArmed({ sideRequest: egressSide, pluginMode });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,

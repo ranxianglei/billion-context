@@ -929,11 +929,11 @@ export function recordEgressTurn(args: {
      *  sessions never run (their unified ingest is frozen). */
     blockLedger?: EgressBlockLedgerInput;
     /** #8098 (owner ruling 2026-12-02): the HARD gates (the U/D/I invariants)
-     *  run ONLY for armed turns. Since the 2026-12-18 #8821 flip the plugin
-     *  and anonymous-proxy lanes arm (plane on, not a side request, not an
-     *  internal fallback), so the permissive diff remains for side requests,
-     *  the internal fallback lanes and degrade fallbacks — the rollout gate is
-     *  install-global and must not brick them. */
+     *  run ONLY for armed turns. Since the #8880 single-channel flip only the
+     *  plugin lane arms (plane on, not a side request), so the permissive diff
+     *  remains for side requests, the anonymous proxy/idless lane and the
+     *  internal fallback lanes — the rollout gate is install-global and must
+     *  not brick them. */
     armed?: boolean;
     /** #8098: this turn is a REANCHOR (envelope cmd=create — the client's
      *  fresh truth after a reanchor/retry); the D gate's reanchor branch. */
