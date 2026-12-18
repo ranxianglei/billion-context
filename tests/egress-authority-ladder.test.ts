@@ -253,7 +253,10 @@ test("egress-lane-io: a NEW '' row beyond the recorded count swaps; echoed '' ro
         assert.ok(a2.swappedCore !== null, "an echo plus one fresh '' row swaps");
         assert.ok(recordOutcome(H.store, S, a2) !== null, "turn 2 records");
         assert.ok(a2.swappedCore!.some((m) => m.text === "toolC"), "the new '' row keeps its client bytes (no base counterpart to swap onto)");
-        assert.ok(a2.swappedCore!.some((m) => m.text === "toolB"), "the echoed '' row serves the op-log bytes");
+        // #8856: the op-log bytes carry the record-time citation tag — the
+        // echoed row serves the tagged ledger bytes (toolB = rid 3,
+        // contentType tool-result → classifyType "tool", "toolB" → 2 tokens).
+        assert.ok(a2.swappedCore!.some((m) => m.text === `<acp tokens="2" type="tool">m00003</acp>\ntoolB`), "the echoed '' row serves the op-log bytes");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.ok(rowsAfter.n > rowsBefore.n, `the flow advanced past the bootstrap rows (before: ${rowsBefore.n}, after: ${rowsAfter.n})`);
     } finally {

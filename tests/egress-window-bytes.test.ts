@@ -109,9 +109,9 @@ test("window surgery: the retained window rides the LEDGER rows, the fresh tail 
         assert.equal(served[0]!.id, "r2", "the retained assistant row IS the ledger's row — not the client's content-equal copy");
         assert.equal(served[1]!.id, "r3", "the retained user row IS the ledger's row");
         assert.equal(served[2]!.id, "h_00000000000000c3", "the fresh tail is the client's own new row");
-        assert.equal(served[0]!.text, "ok");
-        assert.equal(served[1]!.text, "BBB-second");
-        assert.equal(served[2]!.text, "CCC-third");
+        assert.equal(served[0]!.text, `<acp tokens="1" type="text">m00002</acp>\nok`, "the retained row rides the LEDGER bytes (with the #8856 tag layer)");
+        assert.equal(served[1]!.text, `<acp tokens="3" type="text">m00003</acp>\nBBB-second`);
+        assert.equal(served[2]!.text, "CCC-third", "the fresh tail is the client's own bytes (no tag — not yet recorded)");
 
         // The record re-anchors without faulting: the windowed core lands.
         assert.ok(recordOutcome(H.store, sessionId, next, { reanchor: true, retireAll: true }) !== null, "the window turn records (reanchor + retireAll)");

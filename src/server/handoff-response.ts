@@ -134,9 +134,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // host (plugin/envelope) AND idless (proxy/MCP/no-msgid). The reply is
             // minted into the flow with the server-issued "" msgid and an issued
             // rid the moment the server returns it, so the flow table holds the
-            // reply's rid before any client echo (the recorded bytes stay raw —
-            // #8759 retires the serve-time tag; echoes are matched by req/res
-            // structure, not a client-reported {rid, msgid}). The old host-skip is
+            // reply's rid before any client echo (#8856: the recorded bytes carry
+            // the record-time citation tag like every addressable row — the wire
+            // reply stays clean; echoes are matched by req/res structure, not a
+            // client-reported {rid, msgid}). The old host-skip is
             // gone: a host session no longer relies on its own re-send as the
             // first durable record. When the host re-sends the conversation the
             // captured "" row retires via the suffix-run D exemption and the echo
