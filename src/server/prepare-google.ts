@@ -46,8 +46,8 @@ import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectGoogleTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { egressAuthorityArmed, assertEgressProxyLaneOffline, egressBlockLedgerFor, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { EgressAuthorityRejectError, EgressProxyLaneOfflineError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
@@ -88,6 +88,7 @@ export async function prepareGoogle(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
+    anonymousProxyLane: boolean,
     nativeWindow: number,
     model: string | undefined,
     stream: boolean,
@@ -306,6 +307,7 @@ export async function prepareGoogle(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (!isTitleGen && egressPlaneGateOn()) {
+            assertEgressProxyLaneOffline({ anonymousProxy: anonymousProxyLane, sideRequest: isTitleGen, sessionId });
             egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: isTitleGen })
                 || (pluginMode && session.metadata["egressAuthority"] === true);
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
@@ -669,6 +671,9 @@ export async function prepareGoogle(
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
+        // #8821 follow-up: the proxy lane is retired — an unarmed (plain-proxy)
+        // turn is a hard reject, never the generic forward-on-client-bytes.
+        if (err instanceof EgressProxyLaneOfflineError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }
