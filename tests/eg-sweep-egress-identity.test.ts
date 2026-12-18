@@ -730,7 +730,7 @@ test("C5: a latched record-only turn still refreshes the identity row (title lan
         let row = db.prepare(`SELECT title, metadata_json FROM sessions WHERE session_id = ?`).get(sid) as { title: string | null; metadata_json: string };
         assert.equal(row.title, null, "title not derived yet on turn 1");
         assert.equal(JSON.parse(row.metadata_json).egressAuthority, true, "the latch PERSISTS in the row (load restores it from metadata_json)");
-        // The turn-1 record (what recordAuthorityTurn appends for the lane).
+        // The turn-1 record (what the lane's record call appends).
         store.egressAppendTurn(sid, [{ type: "I", rid: 1, msgid: "m1", after: null, tokens: 5, typeTag: "text", bytes: "hello" }], 0, Date.now());
         // Turn 2 — the pin FAILED this turn (host declared no ids): the lane
         // calls the seam with armed=false. The record-only path must STILL

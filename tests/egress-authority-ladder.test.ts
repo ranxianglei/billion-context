@@ -8,7 +8,7 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressFlowWalkBack, egressMaterializeState, egressStateAt, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { EgressAuthorityRejectError } from "../src/storage/egress-record.ts";
-import { egressAuthorityProbe, recordAuthorityTurn, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import { egressAuthorityProbe, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 
@@ -108,6 +108,23 @@ test("recoverEgressBase: no healthy point at all returns null (hard fail, ruling
 });
 
 const quiet = () => {};
+// The record step in the shape the LANES use it (post-#8312: the lanes call
+// recordEgressTurnSafely inline with the kernel's output). The old
+// recordAuthorityTurn wrapper was test-only dead code and was removed; these
+// tests pin the same contract through the production call itself: the
+// outcome's recordCore IS the conversation, an empty base means undefined
+// prev, recordCore null means the lane skips the record entirely.
+function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome) {
+    if (outcome.recordCore === null) return null;
+    return recordEgressTurnSafely(store, sessionId, {
+        prev: outcome.base.length > 0 ? outcome.base : undefined,
+        baseSeq: outcome.baseSeq,
+        conversation: outcome.recordCore,
+        systemText: "sys",
+        log: quiet,
+    });
+}
+
 
 test("egressAuthorityProbe: identity + order + sampled-byte rows (#3617 both directions)", () => {
     const base = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")];
@@ -190,7 +207,7 @@ test("egress-lane-io: a flow with duplicate server-issued ids keeps advancing (#
         const c1 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")];
         const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
         assert.equal(a1.bootstrapping, true);
-        recordAuthorityTurn(H.store, S, a1, "sys", quiet);
+        recordOutcome(H.store, S, a1);
         // turn 2: the client echoes the two "" tool rows IN ORDER and adds one new
         // message. The probe must pass, the seam must swap, and the flow must keep
         // appending. Pre-fix the probe misread the in-order echo as a reorder,
@@ -198,9 +215,8 @@ test("egress-lane-io: a flow with duplicate server-issued ids keeps advancing (#
         const c2 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), M("m2", "beta")];
         const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
         assert.ok(a2.swappedCore !== null, "an in-order echo of duplicate server-issued ids swaps");
-        const t2 = recordAuthorityTurn(H.store, S, a2, "sys", quiet);
-        assert.ok(t2 !== null, "turn 2 serves");
-        assert.ok(t2.some((m) => m.id === "m2"), "the served core contains this turn's new message");
+        assert.ok(recordOutcome(H.store, S, a2) !== null, "turn 2 records");
+        assert.ok(a2.swappedCore!.some((m) => m.id === "m2"), "the served core contains this turn's new message");
         const rows = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.ok(rows.n > 4, `the flow advanced past the bootstrap rows (rows: ${rows.n})`);
     } finally {
@@ -223,19 +239,21 @@ test("egress-lane-io: a NEW '' row beyond the recorded count swaps; echoed '' ro
         const c1 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")];
         const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
         assert.equal(a1.bootstrapping, true);
-        recordAuthorityTurn(H.store, S, a1, "sys", quiet);
+        recordOutcome(H.store, S, a1);
         const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
-        // turn 2: echo both "" rows in order (one with edited text) and append a
-        // THIRD idless tool result — one occurrence beyond the base count.
-        const c2 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB-EDITED"), toolMsg("", "toolC")];
+        // turn 2: echo both "" rows IN ORDER and append a THIRD idless tool
+        // result — one occurrence beyond the base count. (An EDITED echo is a
+        // surgery turn now — #8854 review P0-1: a divergent slot serves the
+        // client's bytes and re-anchors the log to them instead of silently
+        // discarding the edit; pinned in proxy-surgery-degrade.test.ts.)
+        const c2 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), toolMsg("", "toolC")];
         const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
         assert.equal(a2.bootstrapping, false, "a non-empty flow is never bootstrap again");
+        assert.equal(a2.surgery, false, "a faithful echo is never surgery");
         assert.ok(a2.swappedCore !== null, "an echo plus one fresh '' row swaps");
-        const t2 = recordAuthorityTurn(H.store, S, a2, "sys", quiet);
-        assert.ok(t2 !== null, "turn 2 serves");
-        assert.ok(t2.some((m) => m.text === "toolC"), "the new '' row keeps its client bytes (no base counterpart to swap onto)");
-        assert.ok(t2.some((m) => m.text === "toolB"), "the echoed '' row serves the op-log bytes, not the client's edit");
-        assert.ok(!t2.some((m) => m.text === "toolB-EDITED"), "the client's edited text does not stick (server bytes win)");
+        assert.ok(recordOutcome(H.store, S, a2) !== null, "turn 2 records");
+        assert.ok(a2.swappedCore!.some((m) => m.text === "toolC"), "the new '' row keeps its client bytes (no base counterpart to swap onto)");
+        assert.ok(a2.swappedCore!.some((m) => m.text === "toolB"), "the echoed '' row serves the op-log bytes");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.ok(rowsAfter.n > rowsBefore.n, `the flow advanced past the bootstrap rows (before: ${rowsBefore.n}, after: ${rowsAfter.n})`);
     } finally {
@@ -253,10 +271,9 @@ test("egress-lane-io: authority seam records first, then serves the written view
         const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
         assert.equal(a1.bootstrapping, true, "row-less session is the turn-1 bootstrap");
         assert.equal(a1.swappedCore, null);
-        const t1 = recordAuthorityTurn(H.store, S, a1, "sys", quiet);
-        assert.ok(t1 !== null, "a bootstrap turn serves the client core");
-        assert.deepEqual(t1.map((m) => m.id), ["m1", "m2"], "core rows only — the system row stays out");
-        assert.equal(t1[0].text, "alpha");
+        assert.ok(recordOutcome(H.store, S, a1) !== null, "a bootstrap turn records the client core");
+        assert.deepEqual(a1.recordCore!.map((m) => m.id), ["m1", "m2"], "core rows only — the system row stays out");
+        assert.equal(a1.recordCore![0].text, "alpha");
         assert.equal(session.metadata["egressAuthority"], true, "the KDD#23 latch is set on the first armed turn");
         const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         // turn 2 (swapped): unchanged echo + ONE new message — the served
@@ -267,9 +284,8 @@ test("egress-lane-io: authority seam records first, then serves the written view
         const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
         assert.equal(a2.bootstrapping, false, "a non-empty flow is never bootstrap again");
         assert.ok(a2.swappedCore !== null, "a healthy flow with a passing probe swaps");
-        const t2 = recordAuthorityTurn(H.store, S, a2, "sys", quiet);
-        assert.ok(t2 !== null, "turn 2 serves");
-        assert.deepEqual(t2.map((m) => m.id), ["m1", "m2", "m3"], "the served core contains THIS turn's new message");
+        assert.ok(recordOutcome(H.store, S, a2) !== null, "turn 2 records");
+        assert.deepEqual(a2.swappedCore!.map((m) => m.id), ["m1", "m2", "m3"], "the served core contains THIS turn's new message");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.ok(rowsAfter.n > rowsBefore.n, `the flow keeps appending — it is not frozen (before: ${rowsBefore.n}, after: ${rowsAfter.n})`);
     } finally {
@@ -289,7 +305,7 @@ test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (#3
         const a = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m2", "beta"), M("m1", "alpha")], log: quiet, armed: true });
         assert.equal(a.bootstrapping, false);
         assert.equal(a.swappedCore, null, "probe failure keeps the client core");
-        assert.equal(recordAuthorityTurn(H.store, S, a, "sys", quiet), null, "legacy serves nothing from the seam");
+        assert.equal(a.recordCore, null, "legacy — nothing to record from the seam");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.equal(rowsAfter.n, rowsBefore.n, "the flow did NOT advance on untrusted bytes");
         // ...and the re-attempt with a well-formed echo DOES swap (gate opens again)

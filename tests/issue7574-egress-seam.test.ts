@@ -19,7 +19,32 @@ import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { EgressConcurrentWriteError, EgressStateCorruptError, egressReplay, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, type EgressOpLogStore } from "../src/storage/egress-record.ts";
-import { egressAuthorityArmed, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import { egressAuthorityArmed, egressTinyBudget, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
+
+// The record step in the shape the LANES use it (post-#8312: the lanes call
+// recordEgressTurnSafely inline with the kernel's output). The old
+// recordAuthorityTurn wrapper was test-only dead code and was removed; these
+// tests pin the same contract through the production call itself: the
+// outcome's recordCore IS the conversation, an empty base means undefined
+// prev, recordCore null means the lane skips the record entirely.
+function recordOutcome(
+    st: EgressOpLogStore,
+    sessionId: string,
+    outcome: EgressAuthorityOutcome,
+    log: (level: string, msg: string) => void,
+    flags: { armed?: boolean; reanchor?: boolean; retireAll?: boolean } = {},
+): EgressViewRow[] | null {
+    if (outcome.recordCore === null) return null;
+    return recordEgressTurnSafely(st, sessionId, {
+        prev: outcome.base.length > 0 ? outcome.base : undefined,
+        baseSeq: outcome.baseSeq,
+        conversation: outcome.recordCore,
+        systemText: "sys",
+        log,
+        ...flags,
+    });
+}
+
 
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 
@@ -89,12 +114,11 @@ test("an authority session with an unreadable log fails at once, is remembered, 
     // 3. the operator resets the log: the latch clears and the session bootstraps again
     st.unreadable = false;
     const out = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: true });
-    assert.deepEqual(out, { base: [], baseSeq: 0, bootstrapping: true, swappedCore: null, recordCore: CORE });
+    assert.deepEqual(out, { base: [], baseSeq: 0, bootstrapping: true, swappedCore: null, recordCore: CORE, surgery: false });
     assert.equal(session.metadata["egressFlowUnreadable"], undefined, "latch cleared");
     assert.ok(lines.some((l) => l.includes("op log was reset")), `the reset is logged (log: ${lines.slice(-3).join(" | ")})`);
-    const served = recordAuthorityTurn(st, "s", out, "sys", log);
-    assert.deepEqual(served, CORE, "the bootstrap turn serves the client's conversation");
-    assert.ok(st.rows.length > 0 && st.seq > 0, "and records it");
+    recordOutcome(st, "s", out, log);
+    assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"], "the bootstrap turn records the client's conversation");
     assert.equal(session.metadata["egressAuthority"], true, "the session is the authority from its first healthy point on");
 });
 
@@ -105,13 +129,12 @@ test("a session that is not on the log keeps working when the log is unreadable"
     const lines: string[] = [];
     const log = (_lvl: string, m: string) => { lines.push(m); };
     const out = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: false });
-    assert.deepEqual(out, { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null });
+    assert.deepEqual(out, { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null, surgery: false });
     assert.equal(session.metadata["egressFlowUnreadable"], undefined, "a record-only session is never latched");
     assert.equal(st.reads, 1, "the damaged log is opened exactly once — enough to know it cannot be used");
     assert.equal(st.scans, 0, "no per-point scans");
     assert.equal(st.walks, 0, "no walk-back: a mirror log is never repaired by deleting rows");
     assert.equal(st.truncations, 0, "nothing was deleted");
-    assert.equal(recordAuthorityTurn(st, "s", out, "sys", log), null, "nothing to record — the lane keeps its own outbound");
     assert.ok(lines.some((l) => l.includes("turn not recorded")), `the skip is logged (log: ${lines.slice(-3).join(" | ")})`);
 });
 
@@ -125,7 +148,7 @@ test("a healthy log + a session that is not on it: the turn is recorded, the out
     assert.equal(session.metadata["egressFlowUnreadable"], undefined, "a latch without a log is stale");
     assert.equal(out.swappedCore, null, "no swap — the client's bytes stay the lane's input");
     assert.deepEqual(out.recordCore, CORE, "but the turn is recorded");
-    assert.equal(recordAuthorityTurn(st, "s", out, "sys", quiet), null, "the lane keeps its own outbound");
+    recordOutcome(st, "s", out, quiet);
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
 });
 
@@ -133,7 +156,7 @@ test("another request on the same session recorded first: this turn is served, n
     const st = new MemStore();
     const session = { metadata: {} } as Session;
     const quiet = () => undefined;
-    recordAuthorityTurn(st, "s", resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true }), "sys", quiet);
+    recordOutcome(st, "s", resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true }), quiet);
     const lines: string[] = [];
     const log = (_lvl: string, m: string) => { lines.push(m); };
     // turn 2 started from turn 1's view, but another request wrote in between
@@ -142,23 +165,33 @@ test("another request on the same session recorded first: this turn is served, n
     const out = resolveEgressAuthority({ session, st, sessionId: "s", core: next, log, armed: true });
     assert.deepEqual(out.swappedCore?.map((m) => m.id), ["a", "b", "c", "d"], "the three known rows come from the log, the new one from the client");
     assert.equal(out.swappedCore?.[3], next[3], "the new message is the client's object, untouched");
-    const served = recordAuthorityTurn(st, "s", out, "sys", log);
-    assert.deepEqual(served?.map((m) => m.id), ["a", "b", "c", "d"], "the turn is served with the new message");
+    recordOutcome(st, "s", out, log);
     assert.ok(lines.some((l) => l.includes("recorded first")), `the race is named in the log (log: ${lines.slice(-3).join(" | ")})`);
     assert.equal(st.rows.length, 4, "nothing was written on top of the other request's turn");
 });
 
-test("one arming rule for the four lanes: plane on, plugin lane, not a side request", () => {
-    // #8804: the pin precondition is gone — row identity is the server-issued
-    // rid, so arming no longer waits on "that lane's msgid pin succeeded".
-    const armed = (pluginMode: boolean, sideRequest: boolean) => egressAuthorityArmed({ pluginMode, sideRequest });
-    assert.equal(armed(true, false), true);
-    assert.equal(armed(false, false), false, "a plain proxy session is never on the log");
-    assert.equal(armed(true, true), false, "a title request (or any side request) never touches the log");
+test("one arming rule for the plugin + anonymous-proxy lanes: plane on, not a side request, not an internal fallback", () => {
+    // #8821 unification (the flip #8852's 403 forced) + #8854 review fixes:
+    // a turn arms when the plane is on, it is not a side request, and the
+    // session carries a plugin identity OR is an anonymous proxy (the bare
+    // full-context resend — the target population: the server converts it
+    // to full→delta itself, PRE-kernel swap + strict record, and the swap's
+    // per-slot equivalence check downgrades a divergent resend to a surgery
+    // turn instead of silently swapping). Internal fallback lanes that carry
+    // a plugin identity but are NOT the session's echoed conversation (pi
+    // subagent #2268, degraded zombie #2155, compression proxy #4855,
+    // memory workers) stay unarmed record-only (review P0-2/P1-1).
+    // #8804 had already removed the pin precondition.
+    const armed = (input: { sideRequest: boolean; pluginMode: boolean; anonymousProxy: boolean }) => egressAuthorityArmed(input);
+    assert.equal(armed({ sideRequest: false, pluginMode: false, anonymousProxy: true }), true, "a plain proxy (anonymous) session arms — full→delta happens server-side");
+    assert.equal(armed({ sideRequest: false, pluginMode: true, anonymousProxy: false }), true, "a plugin session arms");
+    assert.equal(armed({ sideRequest: true, pluginMode: true, anonymousProxy: false }), false, "a title request (or any side request) never touches the log");
+    assert.equal(armed({ sideRequest: false, pluginMode: false, anonymousProxy: false }), false, "an internal fallback lane (subagent / zombie / compression proxy) stays record-only");
     // "plane off" must be forced, not "unset": unset resolves against the
     // code default (0) AND any local config file — env "0" wins over both.
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
-    assert.equal(armed(true, false), false, "plane off: nothing arms");
+    assert.equal(armed({ sideRequest: false, pluginMode: false, anonymousProxy: true }), false, "plane off: nothing arms");
+    assert.equal(armed({ sideRequest: false, pluginMode: true, anonymousProxy: false }), false, "plane off: nothing arms");
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 });
 
@@ -180,13 +213,13 @@ test("the side-request budget test for lanes without a title flag", () => {
 // permanent 500 loop on the protocol's own recovery path. (The 2026-12-15
 // create fence removes that mid-session recovery; the seam stays as defense
 // in depth for first-message creates and concurrent-create races.)
-test("recordAuthorityTurn forwards reanchor: an armed create turn retires diverging rows instead of bricking the session", () => {
+test("the record ladder forwards reanchor: an armed create turn retires diverging rows instead of bricking the session", () => {
     const st = new MemStore();
     const session = { metadata: {} } as Session;
     const quiet = () => undefined;
     // turn 1: the authority records [a, b, c].
     const out1 = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true });
-    recordAuthorityTurn(st, "s", out1, "sys", quiet);
+    recordOutcome(st, "s", out1, quiet);
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
     // turn 2: the client re-anchors (create) with a structurally diverged
     // view — "b" is gone with no fold carrier, no suffix run, no flank:
@@ -195,14 +228,13 @@ test("recordAuthorityTurn forwards reanchor: an armed create turn retires diverg
     // Without the passthrough (the pre-fix default): the armed D gate fires —
     // and the fault is atomic (nothing recorded), so a retry replays it.
     assert.throws(
-        () => recordAuthorityTurn(st, "s", diverged, "sys", quiet, undefined, true),
+        () => recordOutcome(st, "s", diverged, quiet, { armed: true }),
         (e: unknown) => e instanceof EgressInvariantFaultError,
         "a diverging create without the reanchor exemption must still fault (the gate itself is not weakened)",
     );
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"], "the fault recorded nothing");
     // With the passthrough: the create turn converges — the diverging row
     // retires by diff, the flow advances, the session serves the new view.
-    const served = recordAuthorityTurn(st, "s", diverged, "sys", quiet, undefined, true, true);
-    assert.deepEqual(served?.map((m) => m.id), ["a", "c"], "the turn serves the converged core");
+    recordOutcome(st, "s", diverged, quiet, { armed: true, reanchor: true });
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "c"], "the diverging row retired (create = the client's fresh truth)");
 });
