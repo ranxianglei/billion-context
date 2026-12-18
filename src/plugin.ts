@@ -8,6 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
+import { EgressInvariantFaultError } from "./storage/egress-record.js";
 import { stampEgressSeqs } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
@@ -629,7 +630,27 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown):
     try {
         if (parsedWire !== null && typeof parsedWire === "object") {
             const wire = parsedWire as Record<string, unknown>;
-            textComparable = comparableHistory(wire.messages ?? wire.input ?? wire.contents);
+            // #8841: the x_bili_env envelope carries the conversation in
+            // `entries[].msg` (plus system blocks on `x_bili_system`) and has NO
+            // vendor `messages`/`input`/`contents` array — reading those yielded
+            // `comparableHistory(undefined)` = false, so EVERY envelope session was
+            // judged non-text-comparable and fork refused with 409 "multimodal or
+            // opaque content cannot be compared by text". Read the envelope's own
+            // payload instead; fall back to the legacy fields for non-envelope bodies.
+            const env = wire.x_bili_env;
+            const entries = env !== null && typeof env === "object"
+                ? (env as Record<string, unknown>).entries
+                : undefined;
+            if (Array.isArray(entries)) {
+                const sys = wire.x_bili_system;
+                const sysMsgs = Array.isArray(sys) ? sys : sys !== undefined && sys !== null ? [sys] : [];
+                textComparable = comparableHistory([
+                    ...sysMsgs,
+                    ...entries.map((e) => (e !== null && typeof e === "object" ? (e as Record<string, unknown>).msg : undefined)),
+                ]);
+            } else {
+                textComparable = comparableHistory(wire.messages ?? wire.input ?? wire.contents);
+            }
         }
     } catch {
         textComparable = false;
@@ -1586,37 +1607,32 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
         return null;
     }
-    // #8751: capture-time reply rows (msgid="") are server replies recorded at
-    // generation time. They are NOT part of the client's conversation and carry
-    // no kernel ref (never presented to the kernel — refs are minted only for
-    // request messages during prepare), so forkSnapshot's ref check would 409
-    // the whole snapshot route on them. NOT every "" row is a capture row,
-    // though: tool-continuation "" rows (tool-call / tool-result, the 2026-12-10
-    // stale-harvest exemption) ARE presented request messages and carry kernel
-    // refs — #8751 review MINOR-5: keep them, or this source desyncs from
-    // pluginSnapshot (which includes them) and a degenerate fork silently drops
-    // tool history. So only the un-echoed capture reply rows stay out, told
-    // apart by content shape (the same isToolForm the record path and the
-    // citation overlay use). This keeps the op-log source consistent with the
-    // in-memory pluginSnapshot, which deliberately never appends the reply
-    // (handoff-response save()). The client's conversation is the host-msgid
-    // rows plus tool continuations; only the trailing un-echoed capture row
-    // stays out of the fork identity source.
-    const conversation = view.filter((r) => {
-        if (r.msgid !== "") return true;
-        try {
-            const m = JSON.parse(r.bytes) as { contentType?: string; role?: string; tool_calls?: unknown[] };
-            return (
-                m.contentType === "tool-call" ||
-                m.contentType === "tool-result" ||
-                m.role === "tool" ||
-                (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
-            );
-        } catch {
-            return false; // not core JSON — not a tool continuation either
-        }
+    // #8841: the fork source must be the kernel's DENSE conversation, aligned to
+    // the kernel's live ref map — not a direction-filtered subset. The kernel
+    // numbers EVERY conversation message by r<rid> (messageRefs: m0000N <-> rN),
+    // INCLUDING assistant replies the client echoed back (each occupies its own
+    // ref). The flow stores request rows with those stamped r<rid> ids, but
+    // capture rows (server replies recorded at generation time, #8452/#8751)
+    // store a content-hash id (h_...) instead, and an UN-echoed capture was never
+    // presented to the kernel so it has no r<rid> ref at all.
+    //
+    // The previous attempt dropped every 'res' row to dodge the byRaw 409 -- but
+    // an echoed assistant reply IS a kernel conversation message, so dropping it
+    // punched a hole in the ref sequence (m00001, m00003, m00005 ...) and every
+    // compress range spanning the hole died on "refs no longer back any visible
+    // message". Align instead of exclude: keep a flow row iff the kernel knows its
+    // r<rid> id, and re-key the row's id to that r<rid>. Un-echoed captures (no
+    // r<rid> ref) drop out; echoed replies stay as the dense conversation messages
+    // they are, so the ref sequence has no gaps.
+    const byRaw = session.state.messageRefs.byRaw;
+    const conversation = view.filter((r) => r.type !== "system" && byRaw[`r${r.rid}`] !== undefined);
+    if (conversation.length === 0) return null;
+    const rebuilt = rebuildCoreFromLog(conversation);
+    if (!rebuilt) return null;
+    return rebuilt.map((m, i) => {
+        const kernelId = `r${conversation[i]!.rid}`;
+        return m.id === kernelId ? m : { ...m, id: kernelId };
     });
-    return conversation.length > 0 ? rebuildCoreFromLog(conversation) : null;
 }
 
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
@@ -1624,7 +1640,23 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
  *  this helper (the fork route used to compute the first two links on its
  *  own and null-slice when only the op-log fallback had a source). */
 function forkSourceOf(session: Session, source?: CoreMessage[] | null): CoreMessage[] | null {
-    return source ?? session.pluginSnapshot ?? reconstructRawTailForFork(session) ?? egressOpLogSource(session);
+    if (source != null) return source;
+    if (session.metadata.egressAuthority === true) {
+        // #8841: on the egress plane the op-log IS the normative fork identity —
+        // it is the only source whose ids agree with the kernel's live byRaw
+        // map (the flow stores stamped r<rid> ids; the in-memory pluginSnapshot
+        // is a MIX of r<rid> swap-hit ids and h_ new-message ids that never got
+        // stamped, so forkSnapshot's byRaw[m.id] check 409s on the h_ rows).
+        // The op-log source is the replicated flow/state tables rebuilt verbatim
+        // (issue spec #2: "fork 完全走复制 oplog ... 从表重建"), with the
+        // in-memory snapshot and the raw-tail reconstruction kept only as
+        // fallbacks for the cases where the op-log is legitimately unavailable:
+        // a child whose flow has not been copied yet (childRevision read in
+        // handlePluginFork before publishForkSession) and a corrupted/capped
+        // parent whose op-log read throws or is empty.
+        return egressOpLogSource(session) ?? session.pluginSnapshot ?? reconstructRawTailForFork(session);
+    }
+    return session.pluginSnapshot ?? reconstructRawTailForFork(session) ?? egressOpLogSource(session);
 }
 
 function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
@@ -2083,6 +2115,40 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
             await publishForkSession(child, parent.id);
+            // #8841: the child's envelope base is the FORK POINT, not the end of
+            // the copied parent flow. publishForkSession replicates the parent's
+            // WHOLE flow verbatim (ruling 7439), so without this the child's
+            // sessions.egress_base_rid stays NULL and its first `base` handshake
+            // falls back to currentBaseRid = the last copied row = the parent's
+            // TAIL. A mid-history fork's branch (fork prefix + new) is then
+            // shorter than the rebuilt prefix -> 400 envelope_base_mismatch
+            // ("prefix has N element(s) but branch has only M id-run(s)"). Seed
+            // the child's stored base at the last forked row so the handshake
+            // rebuilds exactly the fork prefix (egressFlowRowsUpToRid returns the
+            // 'req' rows up to it) and the child's first turn retires the dropped
+            // tail — the self-heal the fork e2e describes. The fork point rid is
+            // read off the aligned source id (r<rid>, the kernel-numbered flow rid);
+            // a non-aligned fallback source (h_/host id) simply does not match and
+            // the base stays NULL (non-egress sessions never read it).
+            if (prefix.length > 0) {
+                const forkPointRawId = prefix[prefix.length - 1]!.rawId;
+                const ridMatch = typeof forkPointRawId === "string" ? /^r(\d+)$/.exec(forkPointRawId) : null;
+                if (ridMatch) {
+                    try {
+                        // The egress op-log store is keyed by CONVERSATION id
+                        // (the x-bili-plugin-conversation header / the id the
+                        // envelope handshake and egressStateView read), NOT the
+                        // child Session's internal UUID (child.id). recordPluginSession
+                        // maps childConversationId -> child.id; the sessions table
+                        // row (and its egress_base_rid) lives under the conversation
+                        // id. Seeding child.id would UPDATE 0 rows and the handshake
+                        // would fall back to currentBaseRid (the parent tail).
+                        getStore()?.egressOpLogStore()?.setEgressBaseRid(request.childConversationId, Number(ridMatch[1]));
+                    } catch (err) {
+                        loggerLog("warn", `fork ${request.childConversationId}: seeding child egress_base_rid at the fork point failed: ${err instanceof Error ? err.message : String(err)} — the child's first envelope handshake will fall back to the live view walk`);
+                    }
+                }
+            }
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the
@@ -2728,7 +2794,28 @@ export async function handlePluginTool(
                 // registered into new blocks' coverage and read back as
                 // permanent drift against the client's unchanged history
                 // (same split as the relay loop ctx).
-                compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, mem.original) : undefined,
+                compressMessages: (() => {
+                    // #8841: on an egress session the remembered raw window
+                    // (mem.original = the swap result) carries PRE-RECORD ids for
+                    // the messages that joined the conversation after the last
+                    // snapshot — the flow stores them as r<rid>, but the window
+                    // still holds their content-hash id, so stampEgressSeqs cannot
+                    // match them and the kernel treats those refs as dangling
+                    // ("no longer back any visible message") and refuses any range
+                    // spanning them. Read the normative post-record flow instead:
+                    // the same dense, kernel-aligned conversation (r<rid> ids, no
+                    // un-echoed capture rows) the fork identity source uses, so the
+                    // compress visible set agrees with the kernel's live ref map.
+                    // Non-egress sessions keep the raw window (the #2627 split:
+                    // never fold against the processed outbound view, which on the
+                    // Responses wire carries synthetic acp_turn_sep_* separators).
+                    const egressSource = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
+                    const src = egressSource && egressSource.length > 0
+                        ? egressSource
+                        : (mem && mem.original.length > 0 ? mem.original : undefined);
+                    if (!src || src.length === 0) return undefined;
+                    return stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, src);
+                })(),
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);
@@ -4356,6 +4443,11 @@ export async function pipePluginChatWithStrip(
         maybeWarnNamelessToolCalls();
         maybeSummarizeStrips();
         settleWitnesses();
+        // #8856 (review P1-1): the owner's citation-tag assertion is a hard fault —
+        // rethrow it before the misattribution branches below (which read any throw
+        // as "upstream read failed" and would send an in-band truncation signal).
+        // The top-level handler answers the fault loudly instead.
+        if (e instanceof EgressInvariantFaultError) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
@@ -5455,6 +5547,9 @@ export async function pipePluginResponsesWithStrip(
         settleUsage();
         maybeSummarizeStrips();
         settleWitnesses();
+        // #8856 (review P1-1): same rule as the chat pipe — the owner's
+        // citation-tag assertion is a hard fault, never an upstream-read failure.
+        if (e instanceof EgressInvariantFaultError) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.

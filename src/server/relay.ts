@@ -1,5 +1,6 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
 import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
+import { EgressInvariantFaultError } from "../storage/egress-record.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
@@ -909,7 +910,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // field (count only — it is stripped before forwarding), x-bili-pf-tail-ids
     // / x-bili-branch-
     // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
-    // in prepare so it arrives via Prepared.envDebug (cmd/anchorId/entry
+    // in prepare so it arrives via Prepared.envDebug (cmd/anchorRid/entry
     // count) plus its x-bili-ack reply header. Never folded into the header
     // JSON. Evidence table: never pruned, and this must NEVER break the
     // request path.
@@ -939,7 +940,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // Envelope (discussions/7978): x_bili_env is a BODY field stripped
             // during prepare (never forwarded upstream), so the regex above
             // can never see it — the prepare lane hands its identity over via
-            // Prepared.envDebug. Identity only: cmd + anchorId + entry count.
+            // Prepared.envDebug. Identity only: cmd + anchorRid + entry count.
             if (prepared?.envDebug !== undefined) idsObj["body.x_bili_env"] = prepared.envDebug;
             // The matching ack (x-bili-ack, bili→client) is built at prepare
             // time and rides responseExtraHeaders — the upstream reply never
@@ -2974,7 +2975,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // so the client reads the rid from the flow table, not the wire.
                 reply?.save();
                 res.end(JSON.stringify(json));
-            } catch {
+            } catch (err) {
+                // #8856 (review P2-3): the owner's citation-tag assertion is a hard
+                // fault — rethrow so the dispatch funnel answers it loudly instead of
+                // downgrading to the raw upstream dump below. Every other error keeps
+                // the pre-#8856 best-effort behavior.
+                if (err instanceof EgressInvariantFaultError) throw err;
                 res.end(text);
             }
         } finally {

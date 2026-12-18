@@ -123,7 +123,8 @@ test("ack gating: a swallowed op-log record carries NO x-bili-ack, and the next 
         assert.equal(r1.status, 200, `create turn must succeed (got ${r1.status}: ${r1.body.slice(0, 200)})`);
         assert.match(r1.header("x-bili-ack") ?? "", /^\d+$/, `a healthy turn acks its record (got ${String(r1.header("x-bili-ack"))})`);
         await settle();
-        assert.ok(stateMsgids().includes("u1"), `the healthy turn records u1 (got ${JSON.stringify(stateMsgids())})`);
+        const rowsAfterCreate = stateMsgids().length;
+        assert.ok(rowsAfterCreate >= 2, `the healthy turn records ledger rows (got ${rowsAfterCreate})`);
 
         // 2. SEAM — make the op-log store's append throw EgressConcurrentWriteError
         //    (the exact fault recordEgressTurnSafely swallows). Reads still work, so
@@ -148,15 +149,16 @@ test("ack gating: a swallowed op-log record carries NO x-bili-ack, and the next 
         //    protocol fault), but it must NOT carry x-bili-ack — the record did not
         //    land, so the client's boundary must not advance past unrecorded elements.
         const r2 = await post(
-            mbody({ v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] }),
+            mbody({ v: 1, cmd: "append", anchorRid: Number(r1.header("x-bili-ack")), entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again")] }),
         );
         assert.equal(r2.status, 200, `the swallowed-record turn still serves (got ${r2.status}: ${r1.body.slice(0, 200)})`);
         assert.equal(r2.header("x-bili-env-fault"), null, "a swallowed record is not a protocol fault (no 4xx)");
         assert.equal(r2.header("x-bili-ack"), null, `a swallowed record must NOT stamp the ack (got ${String(r2.header("x-bili-ack"))}) — this is the #8718 gate`);
         await settle();
-        assert.ok(
-            !stateMsgids().includes("a1") && !stateMsgids().includes("u2"),
-            `the swallowed turn records nothing (got ${JSON.stringify(stateMsgids())})`,
+        assert.equal(
+            stateMsgids().length,
+            rowsAfterCreate,
+            `the swallowed turn records nothing (got ${stateMsgids().length} rows, baseline ${rowsAfterCreate})`,
         );
 
         // 4. RESTORE + FENCE — with the store healthy again, the OLD recovery
@@ -172,19 +174,17 @@ test("ack gating: a swallowed op-log record carries NO x-bili-ack, and the next 
         assert.equal(r3.status, 400, `a create on the live ledger must be fenced (got ${r3.status}: ${r3.body.slice(0, 200)})`);
         assert.equal(r3.header("x-bili-env-fault"), "envelope_create_not_first");
         await settle();
-        const afterFence = stateMsgids();
-        assert.ok(afterFence.includes("u1") && !afterFence.includes("a1") && !afterFence.includes("u2") && !afterFence.includes("u3"),
-            `the fenced create records nothing and retires nothing (got ${JSON.stringify(afterFence)})`);
+        assert.equal(stateMsgids().length, rowsAfterCreate,
+            `the fenced create records nothing and retires nothing (got ${stateMsgids().length} rows, baseline ${rowsAfterCreate})`);
 
         const r4 = await post(
-            mbody({ v: 1, cmd: "append", anchorId: "u1", entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again"), entry("u3", "user", "third")] }),
+            mbody({ v: 1, cmd: "append", anchorRid: Number(r1.header("x-bili-ack")), entries: [entry("a1", "assistant", "hi there"), entry("u2", "user", "again"), entry("u3", "user", "third")] }),
         );
         assert.equal(r4.status, 200, `the tail append must succeed (got ${r4.status}: ${r4.body.slice(0, 200)})`);
         assert.match(r4.header("x-bili-ack") ?? "", /^\d+$/, `the tail append acks the converged branch (got ${String(r4.header("x-bili-ack"))})`);
         await settle();
-        for (const id of ["u1", "a1", "u2", "u3"]) {
-            assert.ok(stateMsgids().includes(id), `the append converges — ledger holds ${id} (got ${JSON.stringify(stateMsgids())})`);
-        }
+        assert.ok(stateMsgids().length > rowsAfterCreate,
+            `the append converges — the ledger grew past the swallowed turn (got ${stateMsgids().length} rows, baseline ${rowsAfterCreate})`);
         // The swallow was logged (proves the failure path ran, not a silent skip).
         assert.ok(
             logs.some((l) => l.includes(SID) && /recording skipped this turn|legacy kept|rebuild failed/.test(l)),

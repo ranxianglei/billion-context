@@ -15,8 +15,9 @@
  * spurious U/I) and the `h_…` id never reaches the log.
  *
  * Narrow by construction: an echoed `h_…` with NO recorded orphan counterpart
- * is left untouched — the #8098-7/-8 hard fault (a degraded/disconnected
- * turn's self-hash with nothing to reconcile against) still fires.
+ * is left untouched by reconcile and demoted to `""` like any idless self-hash.
+ * The #8514 re-base guard that used to hard-fault such a row in a proven
+ * session is retired with the pin (#8804) — it no longer fires.
  */
 
 import { test } from "node:test";
@@ -26,7 +27,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, recordEgressGenerationOrphan, EgressIdentityFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressGenerationOrphan, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
@@ -113,27 +114,6 @@ test("reconcile: the echoed h_ row matches the recorded orphan — same row, no 
     // (structural-key match, bytes identical → no op). No spurious U, no D.
     assert.equal(after.length, before.length, `echo must reconcile silently, got new rows: ${JSON.stringify(after.slice(before.length))}`);
     for (const r of after) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
-});
-
-test("reconcile is NARROW: a proven session's echoed h_ with no recorded orphan still faults (#8098-7 shape)", () => {
-    const st = openStore();
-    const sid = "s-orphan-narrow";
-    // #8514 server-issued identity: a genuinely-idless turn's self-hash is
-    // demoted to "" (it never reaches the log). But a session that already
-    // recorded a HOST id is proven — a degraded re-send that self-hashes with
-    // no recorded orphan counterpart must FAULT, not silently degrade. This is
-    // the narrow case the orphan reconcile + identity guard preserve: only
-    // recorded orphans are exempted; an unreconciled h_ still faults.
-    turn(st, sid, [M("u1", "real question")]);
-    const provenRows = flowRows(st, sid).length;
-    assert.ok(provenRows > 0, "setup: the host turn must record");
-    // The degraded re-send: h_ with no recorded orphan to reconcile against.
-    assert.throws(
-        () => turn(st, sid, [M("u1", "real question"), M(H(7), "degraded row", "assistant")]),
-        (err: unknown) => err instanceof EgressIdentityFaultError && /self-generated content-hash id/.test((err as Error).message),
-    );
-    // Atomic: the faulting turn recorded NOTHING new.
-    assert.equal(flowRows(st, sid).length, provenRows);
 });
 
 test("reconcile: orphan bytes stay stable across a second echo (idempotent, still no fault)", () => {
