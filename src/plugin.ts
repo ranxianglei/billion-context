@@ -2874,16 +2874,21 @@ export async function handlePluginTool(
                     });
                     session.state = turn.state;
                     const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
-                    // armed is intentionally omitted (record-only). assertEgressOpsInvariants' D-gate
-                    // matches coverage exemptions by msgid, which misses msgid="" flow rows (the #8804
-                    // h_-root demotion); arming here would fault on those. The op shape — summary I
-                    // flanked after a surviving row, retired-reply D at the tail — would pass the
-                    // flanked/suffix-run exemptions, but that is not proven end-to-end, so we book
-                    // unarmed rather than risk a spurious invariant fault.
-                    // No try/catch here: a booking failure propagates to the handler's outer catch and
-                    // surfaces as a 500. Degrading to the old deferred booking would hide a broken
-                    // receipt behind a warn — the fold is already committed in session.state, so the
-                    // error must be loud, not swallowed (owner ruling 2026-12-19, AGENTS.md rule 0).
+                    // armed: the booking is guarded by the D-gate, not record-only — an unguarded
+                    // write path defeats the gate's whole purpose (owner ruling 2026-12-19: a write
+                    // path that skips the invariant check is no write path). The booking's op shape
+                    // passes the D-gate's PER-OP exemptions that fire BEFORE any msgid matching: a
+                    // middle D-run with the carrier I inserted exactly where the run retired is
+                    // exempt (b) flanked-by-carrier, and a tail fold is exempt (a) suffix-run. The
+                    // #8804 msgid="" demoted-row concern (h_-root demotion blanks the msgid, and the
+                    // coverage exemption matches by msgid) never reaches those rows here — (a)/(b)
+                    // continue the op before the per-row msgid loop. End-to-end proof: the fork e2e
+                    // suite (T12 + the passing T's) runs armed and stays green.
+                    // No try/catch here: a booking failure (including a genuine D-gate fault) propagates
+                    // to the handler's outer catch and surfaces as a 500. Degrading to the old deferred
+                    // booking would hide a broken receipt behind a warn — the fold is already committed
+                    // in session.state, so the error must be loud, not swallowed (owner ruling
+                    // 2026-12-19, AGENTS.md rule 0).
                     recordEgressTurn({
                         store: foldStore,
                         sessionId: session.id,
@@ -2891,6 +2896,7 @@ export async function handlePluginTool(
                         conversation: turn.messages as unknown as EgressSourceMsg[],
                         systemText,
                         nowMs: Date.now(),
+                        armed: true,
                         blockLedger: egressBlockLedgerFor(session),
                     });
                 }
