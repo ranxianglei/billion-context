@@ -42,12 +42,13 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { refToIndex } from "../../kernel/src/refs.js";
+import { isDeepStrictEqual } from "node:util";
 
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
  * has NO healthy point must FAIL the turn — never run on client bytes, never
@@ -624,7 +625,12 @@ export function buildEgressViewRows(
         // pass through unchanged. #8804 retired the recordEgressTurn pre-check
         // that used to 400 a degraded turn on a host-id ledger: row identity
         // is the rid alone, so there is no second identity left to re-base.
-        const msgid = EGRESS_H_ROOT_RE.test(elementId) ? "" : elementId;
+        // #8781: the r<rid> element is the SAME demotion from the identity
+        // side — stampEgressRids rewrites a kernel h_ id to r<rid> (the flow
+        // message number) so the kernel never dispatches an h_ when the plane
+        // is on, and that server-issued id is never a client msgid either: it
+        // demotes to "" exactly like the h_ it replaced.
+        const msgid = EGRESS_H_ROOT_RE.test(elementId) || EGRESS_R_ROOT_RE.test(elementId) ? "" : elementId;
         rows.push({
             // Record-at-generation orphans carry NO msgid (the client has not
             // echoed them yet; the `h_…` self-hash is forbidden on the log by
@@ -782,6 +788,42 @@ export function sanitizeEgressIdentityMetadata(metadata: Record<string, unknown>
     return out;
 }
 
+/** #8781 (owner task — server-issued row identity): a U op that is a PURE
+ *  h_→r<rid> id migration is NOT a chain-anchor corruption. The chain guard
+ *  (recordEgressTurn, below) faults when a declared chain turn's record would
+ *  "rewrite or retire existing ledger rows" — the client's view diverged from
+ *  the ledger under an anchor the server cannot verify. An id migration is the
+ *  opposite case: the row's CONTENT is byte-identical and only the
+ *  server-managed id field changed (stampEgressRids rewrote the kernel's
+ *  content hash h_ to the flow row id r<rid> — the very identity unification
+ *  #8781 mandates). Exempting it keeps an idless chain client working across
+ *  the upgrade instead of faulting 400 on every legacy row. Genuine content
+ *  drift (bytes differ beyond the id) and client-id changes (the old bytes.id
+ *  is not an h_ root) still fault exactly as the 2026-12-10 ruling demands. */
+function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
+    if (op.type !== "U") return false;
+    const prevRow = prev.find((r) => r.rid === op.rid);
+    if (prevRow === undefined) return false;
+    let oldObj: unknown;
+    let newObj: unknown;
+    try {
+        oldObj = JSON.parse(prevRow.bytes);
+        newObj = JSON.parse(op.bytes);
+    } catch {
+        return false;
+    }
+    if (typeof oldObj !== "object" || oldObj === null || typeof newObj !== "object" || newObj === null) return false;
+    const oldId = (oldObj as { id?: unknown }).id;
+    const newId = (newObj as { id?: unknown }).id;
+    if (typeof oldId !== "string" || !EGRESS_H_ROOT_RE.test(oldId)) return false;
+    if (typeof newId !== "string" || !EGRESS_R_ROOT_RE.test(newId)) return false;
+    const oldRest = { ...(oldObj as Record<string, unknown>) };
+    const newRest = { ...(newObj as Record<string, unknown>) };
+    delete oldRest.id;
+    delete newRest.id;
+    return isDeepStrictEqual(oldRest, newRest);
+}
+
 /** Record this turn's outbound conversation view as sparse ops. `prev` is
  * this turn's starting point — the previous turn's view when present,
  * otherwise a one-shot hydrate from the tables (owner ruling 7439-3: the
@@ -901,7 +943,7 @@ export function recordEgressTurn(args: {
     if (
         args.chainDeclared === true
         && args.reanchor !== true
-        && ops.some((op) => op.type === "D" || (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID))
+        && ops.some((op) => op.type === "D" || (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID && !isServerIdMigrationU(op, prev)))
     ) {
         throw new EgressChainAnchorError(
             `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,
