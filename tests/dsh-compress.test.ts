@@ -120,6 +120,20 @@ test("/compress replaces only old complete steps; originals and recent/user mess
     assert.deepEqual(session.messages(), current);
 });
 
+test("/compress keeps both ends of an excerpt on Unicode code point boundaries", async () => {
+    const { session, invocation, ctx } = fixture();
+    // A 1,200-unit excerpt keeps up to 598 units per side, cutting both emoji in half if sliced raw.
+    const head = "🚀" + "a".repeat(595), tail = "z".repeat(595) + "🌍";
+    const original = head + "📊" + "m".repeat(100) + "📊" + tail;
+    session.events[3]!.data.message!.content.unshift(text(original));
+    const result = await executeCompress(ctx, invocation);
+    assert.equal(result.kind, "success", result.text);
+    const checkpoint = session.messages().find(m => m?.source?.kind === "compact-checkpoint");
+    const quote = checkpoint?.content[1]?.text?.split("\n").at(-1);
+    assert.equal(quote, `Assistant excerpt #3 "${head} … ${tail}"`);
+    assert.equal(session.events[3]!.data.message!.content[0]?.text, original);
+});
+
 test("/compress offloads only old tool images and preserves the latest ten and user images", async () => {
     const { session, invocation, ctx } = fixture({ images: true });
     const original = structuredClone(session.messages());

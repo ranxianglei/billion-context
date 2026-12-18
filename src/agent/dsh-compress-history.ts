@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { safePrefix, safeSuffix } from "../text-safe.js";
 import type { Checkpoint, CompressPlan, HistoryRow, HostEvent, HostSession, HostTokenMeter, HostMessage } from "./dsh-compress-types.js";
 
 const RECENT_IMAGES = 10;
@@ -65,7 +66,7 @@ function excerpt(text: string, limit: number): string {
     const plain = text.trim().replace(/\s+/gu, " ");
     if (plain.length <= limit) return plain;
     const edge = Math.floor((limit - 3) / 2);
-    return plain.slice(0, edge) + " … " + plain.slice(-edge);
+    return safePrefix(plain, edge) + " … " + safeSuffix(plain, edge);
 }
 
 /** Quotes assistant text only. Tool output, arguments and reasoning stay archived. */
@@ -95,7 +96,10 @@ function digest(rows: HistoryRow[], budget: number): string {
         `First and last DSH event seq in replay order: ${start}, ${end}. These are not bili refs. Use session_event_read by seq if needed.`,
         `${rows.length} records, ${calls} tool calls.` + (counts ? ` ${counts}` : ""),
     ];
-    if (failures.length) lines.push(`${failures.length} tool errors; latest result seqs: ${failures.slice(-8).join(", ")}.`);
+    if (failures.length) {
+        const recent = failures.slice(Math.max(0, failures.length - 8));
+        lines.push(`${failures.length} tool errors; latest result seqs: ${recent.join(", ")}.`);
+    }
     const selected: string[] = [];
     let left = budget;
     for (let i = quotes.length - 1; i >= 0 && left >= 100; --i) {
@@ -185,8 +189,9 @@ export function prepare(session: HostSession, events: readonly HostEvent[], mete
         if (event?.seq !== seq || !price || price.seq !== seq || !Number.isFinite(price.tokens) || price.tokens < 0) throw new Error("History and token accounting disagree.");
         return { event, price, message: session.deriveEventMessage(event) };
     });
-    const groups = steps(rows), latest = groups.filter(g => g.assistant).slice(-2);
-    const boundary = Math.min(nodes.length - 4, latest[0]?.first ?? 0);
+    const groups = steps(rows), assistants = groups.filter(g => g.assistant);
+    const recent = assistants.at(-2) ?? assistants[0];
+    const boundary = Math.min(nodes.length - 4, recent?.first ?? 0);
     const cutoff = groups.find(group => group.last >= boundary)?.first ?? 0;
     const plan: CompressPlan = { before, rows, batch: [], replacements: new Map(), images: new Map(), folded: 0, offloaded: 0, imageBytes: 0 };
     for (const span of spans(groups, cutoff)) {
