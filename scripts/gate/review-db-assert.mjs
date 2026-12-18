@@ -6,20 +6,18 @@
 // multi-turn code-review session on opencode2 (target: PR #8728) and
 // reconciles the HOST's own message store against bili's egress op-log plane:
 //
-//   R1  opencode.db messages <-> egress_flow msgids: post-#8751 shape
-//       (#8778) — the flow side (deduped, first occurrence, real host
-//       msgids only) must be an exact PREFIX of the host ledger: every
-//       converged message echoed in order, nothing extra. The pending tail
-//       (the current turn's replies — recorded idless at generation time,
-//       echoed only by the NEXT request) must be assistant messages, and
-//       the idless capture rows after every real row must cover EVERY
-//       pending message by assistant-role count (a tool-result row cannot
-//       masquerade as a reply capture — review round 1, A#2/B F2). The
-//       system sentinel (msgid='egress-system') is excluded from the flow
-//       side; '' (transient pre-echo, #8751) and acp_summary_* /
-//       acp_turn_sep_* (ordering-repair carriers, review round 1, A#5/B
-//       F1) rows are non-host kernel artifacts — excluded and reported by
-//       count.
+//   R1  opencode.db messages <-> egress_flow msgids: post-#8804 ("row
+//       identity is the server rid") every flow row is idless (msgid '' —
+//       buildEgressViewRows demotes h_/r<rid> roots to the empty sentinel),
+//       so the pre-#8804 host-msgid prefix reconciliation (#8778's post-
+//       #8751 shape) is obsolete — the flow msgid set is empty by
+//       construction. What remains is the identity-discipline tooth: a real
+//       host msgid on any non-sentinel, non-carrier row is a leak (FAIL). A
+//       fully idless flow reconciles VACUOUSLY with a loud note — identity
+//       is validated by R4 (rid density), R5 (acp tag == m+rid), R2 (state
+//       replay) and R7 (no-U). The system sentinel (msgid='egress-system')
+//       and acp_summary_* / acp_turn_sep_* (ordering-repair carriers) rows
+//       are non-host kernel artifacts — excluded and reported by count.
 //   R2  egress_flow <-> egress_state: faithful applyOpsToState replay
 //       (I splices after payload.after, D removes the pos span
 //       payload.{start,end}, U rewrites the write clock) compared row-for-
@@ -33,17 +31,19 @@
 //       added 2026-12-16; vacuous-with-note when the session never folded).
 //   R4  no holes in the autoincrement ids: flow rids dense from 0, flow
 //       op_seq dense from 1, and the plane actually recorded rows.
-//   R5  every real flow message carries its acp tag: bytes text contains
-//       <acp ...>m<rid padded to 5></acp> (kernel ref derivation,
-//       src/storage/egress-block.ts:375). Measured as-is — the owner
-//       expects gaps today; the check reports which rids lack a tag.
-//   R6  reply-write timing (final turn): the LAST opencode assistant message
-//       is in egress_flow with a rid assigned after the server responded —
-//       converged as an echo row (msgid lookup) or, the normal post-#8751
-//       final-turn shape (#8778), pending as idless generation-time capture
-//       row(s) after every real row (owner spec: flow must write the reply
-//       before the client's next request; per-turn intermediates are
-//       checked live by the lane).
+//   R5  every STAMPED flow row carries its acp tag: rows whose core bytes
+//       contentType is text/tool-result/reasoning (rid>=1, non-sentinel,
+//       non-carrier) must carry a LEADING <acp ...>m<rid padded to 5></acp>
+//       (#8856 F3: ^-anchored — the same invariant the runtime assertion
+//       enforces); a ref belonging to another rid is a mismatch. An empty
+//       stamped set (checked=0) FAILS — the vacuity tooth. tool-call rows
+//       are intentionally UNTAGGED (their text IS the function_call wire
+//       args — tagging would corrupt the model's tool call).
+//   R6  reply-write timing (final turn): the LAST recorded ASSISTANT row
+//       (role from its core bytes) must carry a server-issued rid — the
+//       post-#8804 identity shape (mirrors the proxy branch). A NULL rid or
+//       no assistant row at all is the honest failure (per-turn
+//       intermediates are checked live by the lane).
 //   R7  the no-U contract (2026-12-16 owner ruling: a U row in the egress
 //       table is an error). Accepted rows are frozen — the ledger's bytes
 //       win and drift is dropped, never recorded as an update (the product
