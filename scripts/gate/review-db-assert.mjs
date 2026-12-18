@@ -332,19 +332,22 @@ if (identity) {
     `flowRows=${nonSentinel.length} hostMessages=${ocIds.length} idless=${nonSentinel.filter((r) => r.msgid === "").length} carriers=${carriers.length} leaked=${leaked.length}${leaked.length ? " [" + leaked.slice(0, 4).map((r) => `rid=${r.rid} msgid=${String(r.msgid).slice(0, 24)}`).join(", ") + "]" : ""}`,
   );
 } else {
-  // Post-#8751 reconciliation (#8778) — shared computation in nativeRecon above
-  // (review round 1: carrier exclusion A#5/B F1, count+role coverage A#2/B F2).
-  // Teeth kept in both directions: a missing middle message still fails (the
-  // prefix diverges); a pending tail whose capture coverage is short (by count
-  // of assistant-role rows) still fails.
-  const { flowAll, firstDiv, prefixOk, pending, pendingNonAsst, captureTail, tailAsst, captureTailOk } = nativeRecon;
+  // Post-#8804 ("row identity is the server rid") every flow row's msgid is ""
+  // (buildEgressViewRows demotes h_/r<rid> roots to the empty sentinel), so the
+  // original host-msgid prefix reconciliation is OBSOLETE: flowAll is empty by
+  // construction and `pending` degenerates to the whole host ledger —
+  // pendingNonAsst > 0 is NOT a regression. Row identity is validated by R4
+  // (rid density), R5 (acp tag == m+rid, #8856), R2 (state==flow replay) and
+  // R7 (no-U freeze). Keep only the identity-discipline teeth (a real host
+  // msgid on any row is a leak) and record VACUOUS-with-loud-note (mirror R1b).
   const emptyRows = flowI.filter((r) => r.msgid === "").length;
   const carrierRows = flowI.filter((r) => isCarrierId(r.msgid)).length;
-  const ok = prefixOk && pendingNonAsst.length === 0 && captureTailOk;
+  const leakedHost = flowI.filter((r) => !sysSentinel(r) && r.msgid !== "" && !isCarrierId(r.msgid)).length;
+  const ok = leakedHost === 0;
   record(
-    "R1 opencode.db messages ⊆ egress_flow msgids (exact prefix + pending tail covered by capture rows)",
+    "R1 host/egress ledger reconciliation (msgid prefix) — VACUOUS post-#8804; identity = rid (R4/R5/R2/R7)",
     ok,
-    `opencode=${ocIds.length} flow=${flowAll.length} (''-rows=${emptyRows} carriers=${carrierRows})${firstDiv < 0 ? "" : ` first divergence at position ${firstDiv}: opencode=${ocIds[firstDiv] ?? "(end)"} flow=${flowAll[firstDiv] ?? "(end)"}`} | pending=${pending.length} (non-assistant=${pendingNonAsst.length}) capture-tail=${captureTail.length}(${tailAsst.length}-asst)${prefixOk ? "" : " PREFIX DIVERGED"}${pendingNonAsst.length ? " [pending tail must be assistant replies]" : ""}${pending.length > 0 && tailAsst.length < pending.length ? ` [capture tail covers ${tailAsst.length} of ${pending.length} pending — assistant-role rows]` : ""}`,
+    `VACUOUS — post-#8804 flow rows are idless by design: hostMessages=${ocIds.length} ''-rows=${emptyRows} carriers=${carrierRows} leakedHostMsgids=${leakedHost}. msgid-prefix recon skipped; identity validated by R4 (rid density) + R5 (tag==rid) + R2 (state replay) + R7 (no-U).`,
   );
 }
 
@@ -536,10 +539,22 @@ if (proxy || identity) {
     return s;
   };
   const tagRe = /<acp\b[^>]*>\s*([^<]*?)\s*<\/acp>/;
-  // Carriers (kernel-minted ordering markers, isCarrierId) are not conversation
-  // messages — excluded symmetrically with R1's flowAll (review round 1, B F1:
-  // stampEgressCitation may not tag them, and they carry no host-ledger seq).
-  const realRows = flowI.filter((r) => !sysSentinel(r) && r.msgid !== "" && !isCarrierId(r.msgid));
+  // Post-#8804 the msgid column is "" for every row, so the old `msgid !== ""`
+  // filter selected NOTHING (R5 was vacuous, checked=0). #8856 mints the acp
+  // citation tag from the ACTUAL rid at record time (stampCitationsOnOps), so
+  // the real invariant: every row #8856 STAMPS carries a leading tag whose ref
+  // === m+pad5(rid). Stamped types = text / tool-result / reasoning. tool-call
+  // rows are intentionally UNTAGGED (their text IS the function_call wire args
+  // — tagging would corrupt the model's tool call); carriers/separators and the
+  // system sentinel are excluded. Validate exactly the stamped set.
+  const STAMPED_TYPES = new Set(["text", "tool-result", "reasoning"]);
+  const realRows = flowI.filter((r) => {
+    if (sysSentinel(r)) return false;
+    if ((r.rid ?? -1) < 1) return false;
+    if (isCarrierId(r.msgid)) return false;
+    const j = bytesJson(r.bytes);
+    return !!j && STAMPED_TYPES.has(typeof j.contentType === "string" ? j.contentType : "");
+  });
   const missing = [];
   const mismatched = [];
   for (const r of realRows) {
@@ -548,8 +563,8 @@ if (proxy || identity) {
     if (m[1] !== pad5(r.rid)) { if (mismatched.length < 6) mismatched.push(`rid=${r.rid} tag=${m[1]}`); }
   }
   record(
-    "R5 every real flow message carries acp tag == m+rid (pad5)",
-    missing.length === 0 && mismatched.length === 0,
+    "R5 every stamped flow row carries acp tag == m+rid (pad5)",
+    realRows.length > 0 && missing.length === 0 && mismatched.length === 0,
     `checked=${realRows.length} missingTag=${missing.length}${missing.length ? " [" + missing.join(",") + "]" : ""} wrongTag=${mismatched.length}${mismatched.length ? " [" + mismatched.join(",") + "]" : ""}`,
   );
 }
@@ -579,37 +594,23 @@ if (proxy || identity) {
       : `NO assistant row in egress_flow (host assistant messages=${hostAsst}) — replies are not being recorded`,
   );
 } else {
-  const asst = ocMsgs.filter((r) => r.type === "assistant");
-  const last = asst.length ? asst[asst.length - 1] : null;
-  if (!last) {
-    record("R6 last opencode assistant reply in egress_flow with rid (final turn)", false, "no assistant messages in opencode.db for this session");
-  } else {
-    const row = flowI.find((r) => r.msgid === last.id);
-    const ridOk = Boolean(row) && row.rid !== null && row.rid !== undefined;
-    // Post-#8751 final-turn shape (#8778): the last reply is NORMALLY still
-    // PENDING — recorded idless at generation time (msgid=""), echoed only by
-    // the next request, which never comes after the final response. Accept the
-    // capture tail as "written at response time" ONLY when it is tethered to
-    // the ledger (review round 1, A#3/B F2): prefix intact, the last message
-    // IN the pending set, and the tail covers EVERY pending message by
-    // assistant-role count — otherwise a capture for an EARLIER pending
-    // message, or an idless tool-result row sitting after the last real row,
-    // could wave through a last reply that was never recorded. A reply with
-    // neither an echo row nor tethered coverage (e.g. a terminal error reply)
-    // is the honest failure — kept.
-    const tailTethered = nativeRecon.prefixOk && nativeRecon.pending.includes(last.id) && nativeRecon.captureTailOk;
-    record(
-      "R6 last opencode assistant reply in egress_flow with rid (final turn)",
-      ridOk || tailTethered,
-      ridOk
-        ? `reply ${last.id} at rid=${row.rid}`
-        : tailTethered
-          ? `reply ${last.id} (seq ${last.seq}) pending echo (no next request after the final response) — recorded at generation time: ${nativeRecon.captureTail.length} idless capture row(s) after op_seq ${nativeRecon.lastRealOpSeq}, pending=${nativeRecon.pending.length}`
-          : row
-            ? `reply ${last.id} in flow but rid is NULL${nativeRecon.prefixOk ? "" : " (prefix diverged — see R1)"}`
-            : `reply ${last.id} (seq ${last.seq}) NOT in egress_flow after the final server response — no idless capture tail coverage${nativeRecon.prefixOk ? (nativeRecon.pending.includes(last.id) ? ` (tail ${nativeRecon.tailAsst.length}-asst vs pending=${nativeRecon.pending.length})` : " (last message not in the pending set)") : " (prefix diverged — see R1)"}`,
-    );
-  }
+  // Post-#8804 ("row identity is the server rid") flow rows are idless, so the
+  // host-msgid lookup can never match and the tailTethered heuristic degenerates.
+  // Identity = rid: the last recorded ASSISTANT row (role from the core bytes)
+  // must carry a server-issued rid. Mirrors the proxy branch above.
+  const asstRows = flowI.filter((r) => !sysSentinel(r) && coreRole(r) === "assistant");
+  const last = asstRows.length ? asstRows[asstRows.length - 1] : null;
+  const hostAsst = ocMsgs.filter((r) => r.type === "assistant").length;
+  const ridOk = Boolean(last) && last.rid !== null && last.rid !== undefined;
+  record(
+    "R6 last assistant reply in egress_flow with rid (idless, native)",
+    ridOk,
+    last
+      ? (ridOk
+        ? `reply at rid=${last.rid} (op_seq ${last.op_seq}); flow assistant rows=${asstRows.length} host assistant messages=${hostAsst}`
+        : `last assistant row (op_seq ${last.op_seq}) in flow but rid is NULL`)
+      : `NO assistant row in egress_flow (host assistant messages=${hostAsst}) — replies are not being recorded`,
+  );
 }
 
 // ---- R7: the no-U contract (2026-12-16 owner ruling) --------------------------
