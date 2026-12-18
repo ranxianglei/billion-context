@@ -521,12 +521,13 @@ export async function applyImageRescalePass(messages: BiliMessage[], ctx: Rescal
 }
 
 // ---------------------------------------------------------------------------
-// Responses-API item-level walker (steady path only). patchResponsesInput
-// rebuilds wire items from the RAW parsed input (input_image parts always come
-// from slot.original), so the BiliMessage-level pass cannot reach the steady
-// responses egress — this walker applies the same engine to the final
-// ResponseInputItem[] instead. Annotations ride an input_text part directly
-// after each shrunk input_image part in the same item's content/output array.
+// Responses-API item-level walker (steady path only). The wire rebuild (#8888)
+// re-emits untouched items through their rawResponsesItem sidecar
+// (input_image parts always come from the source item), so the
+// BiliMessage-level pass cannot reach the steady responses egress — this
+// walker applies the same engine to the final ResponseInputItem[] instead.
+// Annotations ride an input_text part directly after each shrunk input_image
+// part in the same item's content/output array.
 // ---------------------------------------------------------------------------
 
 /** Resolve the mNNNNN ref of an image by matching its bytes against the

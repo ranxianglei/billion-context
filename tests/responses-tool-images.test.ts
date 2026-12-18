@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { responsesToCore as kernelResponsesToCore, type ResponseInputItem } from "acp-kernel/wire";
-import { responsesToCoreWithToolImages as responsesToCore, patchResponsesInputWithToolImages as patchResponsesInput, coreToResponsesWithToolImages as coreToResponses } from "../src/responses-tool-output.ts";
+import { responsesToCoreWithToolImages as responsesToCore, rebuildResponsesInput, coreToResponsesWithToolImages as coreToResponses } from "../src/responses-tool-output.ts";
 import { imageTokensInParsedBody } from "../src/image-tokens.ts";
 import { imagePlaceholders } from "../src/image-note.ts";
 import { createResponsesAdapter } from "../src/loop/adapter-responses.ts";
@@ -146,7 +146,7 @@ test("Responses tool projection excludes image encodings while retaining images 
         const projected = responsesToCore(body);
         assert.equal(projected.msgs[0].text, "The screenshot shows a failure.");
         assert.deepEqual(imagePlaceholders(projected.msgs[0]), ["[image: png 2048x1152]"]);
-        assert.deepEqual(patchResponsesInput(projected, projected.msgs), body.input);
+        assert.deepEqual(rebuildResponsesInput(projected, projected.msgs), body.input);
         assert.deepEqual(coreToResponses(projected.msgs, projected.customToolCallIds), body.input);
         const imageOnly = responsesToCore(toolBody(type, [parts[1]]));
         assert.equal(imageOnly.msgs.length, 1);
@@ -178,17 +178,17 @@ test("Responses rebuild patches tool text without losing images, metadata, or fo
         const projection = responsesToCore(body);
         const updated = [{ ...projection.msgs[0], text: "updated screenshot explanation" }];
         const expected = [{ ...body.input[0], output: [{ ...output[0], text: updated[0].text }, output[1], { ...output[2], text: "" }, output[3]] }];
-        assert.deepEqual(patchResponsesInput(projection, updated), expected);
+        assert.deepEqual(rebuildResponsesInput(projection, updated), expected);
         assert.deepEqual(coreToResponses(updated, projection.customToolCallIds), expected);
         for (const layout of [projection, undefined]) {
             const request = createResponsesAdapter(false, layout).buildRequest(updated, "instructions", body);
             const rebuilt = (request.input as ResponseInputItem[]).filter((item) => item.type === type);
             assert.deepEqual(rebuilt, expected);
         }
-        assert.deepEqual(patchResponsesInput(projection, []), [], "folded outputs must not be resurrected");
+        assert.deepEqual(rebuildResponsesInput(projection, []), [], "folded outputs must not be resurrected");
         const imageOnly = responsesToCore(toolBody(type, [parts[1]]));
         const tagged = [{ ...imageOnly.msgs[0], text: "screenshot note" }];
-        const restored = patchResponsesInput(imageOnly, tagged) as ResponseInputItem[];
+        const restored = rebuildResponsesInput(imageOnly, tagged) as ResponseInputItem[];
         assert.deepEqual(restored[0].output, [{ type: "input_text", text: "screenshot note" }, parts[1]]);
     }
 });
@@ -203,7 +203,7 @@ test("ordinary JSON tool outputs retain their existing projection and are not ch
         const body = toolBody("function_call_output", output);
         assert.deepEqual(responsesToCore(body), kernelResponsesToCore(body));
         assert.equal(imageTokensInParsedBody("responses", body, "pixels"), 0);
-        assert.deepEqual(patchResponsesInput(responsesToCore(body), responsesToCore(body).msgs), body.input);
+        assert.deepEqual(rebuildResponsesInput(responsesToCore(body), responsesToCore(body).msgs), body.input);
     }
 });
 

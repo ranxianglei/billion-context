@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap, prune, isRenderedSummaryMessage } from "acp-kernel";
 import type { ResponseInputItem } from "acp-kernel/wire";
-import { responsesToCoreWithToolImages, patchResponsesInputWithToolImages, mergeAdjacentConfigurationUpdates } from "../src/responses-tool-output.ts";
+import { responsesToCoreWithToolImages, rebuildResponsesInput, mergeAdjacentConfigurationUpdates } from "../src/responses-tool-output.ts";
 import { hoistTrappedToolItems } from "../src/tool-pair-order.js";
 import { validateResponsesBody } from "./wire-contract-fakes.ts";
 
@@ -90,9 +90,12 @@ test("#1733 repro: pruning messages between two configuration_updates yields one
     }
     assert.equal(dropCoreIds.size, 4, "all four middle messages are tracked");
     const pruned = projection.msgs.filter((m) => !dropCoreIds.has(m.id));
-    const rebuilt = patchResponsesInputWithToolImages(projection, pruned);
+    // #8888: rebuild straight from the kernel view, then the same call-site
+    // composition production uses (merge after hoist — hoist can trap two
+    // updates adjacent; merge closes the run).
+    const rebuilt = rebuildResponsesInput(projection, pruned);
     assert.notEqual(typeof rebuilt, "string");
-    const items = rebuilt as ResponseInputItem[];
+    const items = mergeAdjacentConfigurationUpdates(rebuilt as ResponseInputItem[]);
     assert.deepEqual(adjacentConfigUpdateIndices(items), []);
     const updates = items.filter((it) => it.type === "configuration_update");
     assert.equal(updates.length, 1);
@@ -138,9 +141,9 @@ test("#1733 end-to-end: kernel applyCompression + prune + patch yields protocol-
     const fold = core.applyCompression({ ranges: [{ startRef, endRef, summary: "middle history summarized" }], messages: projection.msgs, state, config, protectedMessageIds: new Set() });
     assert.equal(fold.result.blocksCreated, 1, fold.result.errors.join("; "));
     const visible = prune(projection.msgs, fold.state).filter((m) => !isRenderedSummaryMessage(m));
-    const rebuilt = patchResponsesInputWithToolImages(projection, visible);
+    const rebuilt = rebuildResponsesInput(projection, visible);
     assert.notEqual(typeof rebuilt, "string");
-    const items = rebuilt as ResponseInputItem[];
+    const items = mergeAdjacentConfigurationUpdates(rebuilt as ResponseInputItem[]);
     assert.deepEqual(adjacentConfigUpdateIndices(items), []);
     const updates = items.filter((it) => it.type === "configuration_update");
     assert.equal(updates.length, 1);

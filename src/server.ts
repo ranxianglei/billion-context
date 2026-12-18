@@ -47,7 +47,7 @@ import {
     conversationIdentityResponses,
     conversationSignalResponses,
 } from "acp-kernel/wire";
-import { responsesToCoreWithToolImages as responsesToCore, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "./responses-tool-output.js";
+import { responsesToCoreWithToolImages as responsesToCore, rebuildResponsesInput, mergeAdjacentConfigurationUpdates } from "./responses-tool-output.js";
 import { prepareAnthropic } from "./server/prepare-anthropic.js";
 import { prepareOpenai } from "./server/prepare-openai.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google.js";
@@ -4078,7 +4078,7 @@ function responsesPreflightMeter(prepared: Prepared, limit: number) {
         fuseWindow,
         measure: (view: CoreMessage[]): number => estimateRawBodyTokens({
             ...body,
-            input: patchResponsesInput(projection, view),
+            input: rebuildResponsesInput(projection, view),
         }),
     };
 }
@@ -4737,7 +4737,7 @@ export async function preflightCompressIfNeeded(
         log,
         imageReserve: imageTokens,
         measureImageReserve: prepared.protocol === "responses" && responsesProjection
-            ? (view) => imageReserveFor(session, "responses", { input: patchResponsesInput(responsesProjection, view) }, opts, upstreamUrl)
+            ? (view) => imageReserveFor(session, "responses", { input: rebuildResponsesInput(responsesProjection, view) }, opts, upstreamUrl)
             : undefined,
         wireOverhead: overheadEstimate,
         measureWireTokens: wireMeter?.measure,

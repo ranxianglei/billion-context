@@ -23,10 +23,11 @@
  *     canonical wire item (`{type:"message",role:"user",content:<text>}`) and
  *     hangs it on the marker core's existing `rawResponsesItem` sidecar.
  *     `coreToResponses`' single-user-run branch pushes that sidecar object
- *     UNCHANGED when its display text matches the core text, and
- *     `patchResponsesInput`'s new-core insertion reaches the same code path, so
- *     the exact object the producer minted is the exact object on the wire. The
- *     body is built normally, ONCE; this module never renders it again.
+ *     UNCHANGED when its display text matches the core text, so the exact
+ *     object the producer minted is the exact object on the wire (#8888:
+ *     the kernel view is the only wire source — there is no second patch
+ *     path that could diverge from it). The body is built normally, ONCE;
+ *     this module never renders it again.
  *  3. ONE LINEAR WALK MAPS IDENTITY TO INDEX. At the last index-mutating boundary
  *     before serialization, `resolveSeparatorIndexes` walks the FINAL array once,
  *     looks each item up in a `Map` keyed by carrier object identity, and records
@@ -158,8 +159,8 @@ export function repairResponsesAssistantOrdering(
         // and not a later reader — is the sole author of this object. It rides
         // the core's existing `rawResponsesItem` sidecar, which `coreToResponses`
         // (single-user-run branch) pushes unchanged once its display text matches
-        // the core text, and which `patchResponsesInput` reaches through the same
-        // code path for newly inserted cores.
+        // the core text — the wire rebuild reaches every kernel core through that
+        // one path (#8888).
         const carrier: ResponseInputItem = {
             type: "message",
             role: "user",

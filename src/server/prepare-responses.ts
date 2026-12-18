@@ -14,7 +14,7 @@ import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
-import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
+import { mergeAdjacentConfigurationUpdates, rebuildResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
 import { dropWhitespaceResponsesMessageIndices, normalizeResponsesMessageItems, sanitizeResponsesInputIds, shrinkParallelMsgIds } from "../loop/adapter-responses.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
@@ -257,22 +257,16 @@ export async function prepareResponses(
     let msgidModeHeaders: Record<string, string> | undefined;
     let envDebug: { cmd: "create" | "append"; anchorRid?: number; entries: number } | undefined;
     try {
-        // [#1638] Position-preserve mid-history system/developer items for
-        // plugin agents and native Codex. Both append developer
-        // notifications mid-history and re-send them every turn; the kernel
-        // hoists system/developer content from ANY position into
-        // projection.systemParts, so the merged developer block injected at
-        // the front of the rebuilt input churns every turn and breaks the
-        // upstream prefix cache (sawtooth down to the instructions-only
-        // residual). Marking the non-head items with an unknown type just for
-        // the duration of responsesToCore keeps them out of systemParts and
-        // puts them in the projection layout as coreId-less slots, which
-        // patchResponsesInput re-emits verbatim in their original position —
-        // the position-preserved semantics the openai-chat wire already has
-        // (head-only hoist, kernel src/wire/openai.ts). Other proxy clients
-        // retain their existing hoist behavior for strict upstreams (#377).
-        // #2867: canonical incoming system/developer view — computed BEFORE the
-        // in-place marking below re-types the mid items, and independent of
+        // [#1638, retired by #4166] Mid-history system/developer items used
+        // to be re-typed for the duration of responsesToCore so they escaped
+        // the systemParts hoist and rode as coreId-less layout slots. The
+        // trick is gone: position preservation is codec-native —
+        // responsesToCore turns mid-history sys/dev items into positioned
+        // sidecar cores, and the wire rebuild re-emits them verbatim through
+        // their rawResponsesItem (kernel src/wire/responses.ts system
+        // branch). The head prefix still hoists into systemParts for strict
+        // single-system upstreams (#377).
+        // #2867: canonical incoming system/developer view — independent of
         // pluginMode by construction (kernel systemParts order mirrored:
         // instructions first, then every sys/dev item in wire order). This is
         // what the host SENT; the ledger pairs it with the forwarded-projection
@@ -717,7 +711,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
-        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), originalMessages);
+        // #8888: repair against the view the kernel ACTUALLY consumed
+        // (renderMsgs, post-stamp r<rid>), not the pre-stamp originalMessages
+        // (h_). The id-keyed reasoning-drop lookup only lines up when both
+        // sides share the kernel's id space — the old pairing silently
+        // disabled the folded-away-reasoning drop whenever stampEgressRids
+        // rewrote ids mid-pipeline (#8847's second consumer).
+        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), renderMsgs);
         processedMessages = ordered.messages;
         separatorSlots = ordered.slots;
         // #3477: consume the announced native-compaction boundary (pi session_compact
@@ -793,11 +793,12 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 }
             }
         }
-        rebuiltInput = patchResponsesInput(projection, laneCore);
+        rebuiltInput = rebuildResponsesInput(projection, laneCore);
         if (Array.isArray(rebuiltInput)) rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
-        // #3400: the Responses steady path rebuilds items from the RAW parsed
-        // input (patchOriginalItem), so BiliMessage-level modifications never
-        // reach it — rescale at item level instead. Outbound copies only.
+        // #3400: the Responses steady path re-emits untouched items through the
+        // codec's rawResponsesItem sidecar (byte-identical), so BiliMessage-level
+        // modifications never reach them — rescale at item level instead.
+        // Outbound copies only.
         if (Array.isArray(rebuiltInput)) rebuiltInput = (await applyImageRescaleItems(rebuiltInput as unknown[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) })) as ResponseInputItem[];
         // Fallback path: when the echo did NOT come back this turn (client
         // dropped it / restarted), the history-borne handoff is absent and the
@@ -1208,13 +1209,13 @@ export function prepareResponsesCompact(
         // r<rid> identity, not the codec's h_ content hash, before the ARMED kernel
         // (egressPlaneOn) tripwire sees it. Stamp the projection's messages so processTurn
         // and the ordering repair share the r<rid> space (repair matches by id).
-        // patchResponsesInput is ID-keyed (it matches projection.msgs against the processed
-        // messages by core id), so the h_ projection vs r<rid> processed messages mismatch
-        // is real — items rebuild via coreToResponses and no-coreId slots (compaction_trigger)
-        // reorder. That mismatch is deliberate and main-lane-consistent (the main lane has
-        // patched the h_ projection against r<rid> laneCore the same way since #8774), and
-        // the snapshot stays on the projection (h_) for the same reason; both are left as-is.
-        // The forged-shape consequences are tracked in a follow-up. No-op when the plane is off.
+        // #8888: the draft is retired — the forged wire is rebuilt DIRECTLY from the
+        // processed kernel view (rebuildResponsesInput), never patched against the h_
+        // projection, so the h_ vs r<rid> split no longer affects the rebuilt shape.
+        // Head declarations ride re-prepended at input[0..]; the trailing
+        // compaction_trigger is re-appended LAST (upstream final-item contract,
+        // #280) — same as the old patch path kept it; the snapshot stays on
+        // the projection (h_) as before. No-op when the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
         session.state = turn.state;
@@ -1228,7 +1229,7 @@ export function prepareResponsesCompact(
         }
         const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
         const processed = repairResponsesAssistantOrdering(stripKernelSummaries(viewed, turn.state), stampedMsgs).messages;
-        let output = patchResponsesInput(projection, processed);
+        let output = rebuildResponsesInput(projection, processed);
         if (typeof output === "string") {
             session.state = prevState;
             session.contentStore = prevStore;

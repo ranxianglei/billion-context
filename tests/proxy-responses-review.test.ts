@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { responsesToCore, coreToResponses, patchResponsesInput, injectResponsesDeveloperMessage } from "acp-kernel/wire";
+import { responsesToCore, coreToResponses, injectResponsesDeveloperMessage } from "acp-kernel/wire";
 import { compressLoopResponsesJson } from "../src/compress-loop-responses.ts";
+import { rebuildResponsesInput } from "../src/responses-tool-output.ts";
 import type { ApplyCompressionInput, ApplyCompressionResult, CompressionCore, Config, CoreMessage } from "acp-kernel";
 import { createCore, createInitialState } from "acp-kernel";
 import type { Session } from "../src/session.ts";
@@ -41,7 +42,9 @@ test("responses: preserves standard and custom tool-call item types", () => {
     const getWeatherOut = rebuilt.find((i) => i.type === "function_call_output");
     assert.ok(getWeatherOut, "standard function tool output is function_call_output");
     assert.equal(rebuilt.some((i) => i.type === "custom_tool_call"), true, "custom calls ARE projected into tracked CoreMessages (PR#75)");
-    assert.deepEqual(patchResponsesInput(responsesToCore(body as never), msgs), body.input);
+    // #8888: the kernel view IS the wire — a no-op round trip through the
+    // codec must reproduce the input byte-for-byte (sidecar re-emit).
+    assert.deepEqual(rebuilt, body.input);
 });
 
 // Review #4: unknown / future item type is preserved (not dropped).
@@ -59,7 +62,7 @@ test("responses: unknown item type is preserved in preamble", () => {
     assert.equal(msgs.length, 1, "only the real message enters compression");
 });
 
-test("responses: no-op projection is byte-structure lossless", () => {
+test("responses: no-op rebuild is byte-structure lossless (#8888)", () => {
     const input = [
         { type: "additional_tools", tools: [{ type: "custom", name: "exec", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } }] },
         { type: "message", id: "msg_u1", status: "completed", role: "user", content: [
@@ -74,11 +77,15 @@ test("responses: no-op projection is byte-structure lossless", () => {
         { type: "program", id: "future_1", code: "print(1)", vendor: { untouched: true } },
     ];
     const projection = responsesToCore({ model: "gpt-5", input } as never);
-    const patched = patchResponsesInput(projection, projection.msgs);
-    assert.deepEqual(patched, input);
+    // #8888: rebuilt straight from the kernel view. Untouched items ride
+    // byte-identical through the rawResponsesItem sidecar; preamble carriers
+    // (additional_tools here, the untracked `program` item) re-prepend at
+    // input[0..] per the codec's preamble contract.
+    const rebuilt = rebuildResponsesInput(projection, projection.msgs);
+    assert.deepEqual(rebuilt, [input[0], input[7], ...input.slice(1, 7)]);
 });
 
-test("responses: text patch preserves images, ids, status, opaque items and order", () => {
+test("responses: text rewrite preserves images, ids, status, opaque items and order (#8888)", () => {
     const input = [
         { type: "reasoning", id: "r1", encrypted_content: "secret" },
         { type: "message", id: "m1", status: "completed", role: "user", content: [
@@ -89,13 +96,16 @@ test("responses: text patch preserves images, ids, status, opaque items and orde
     ];
     const projection = responsesToCore({ input } as never);
     const changed = projection.msgs.map((message) => ({ ...message, text: "tagged hello" }));
-    const patched = patchResponsesInput(projection, changed) as typeof input;
-    assert.equal(patched[0], input[0]);
-    assert.equal(patched[2], input[2]);
-    assert.equal(patched[1].id, "m1");
-    assert.equal(patched[1].status, "completed");
-    assert.deepEqual((patched[1].content as Array<Record<string, unknown>>)[1], (input[1] as { content: Array<Record<string, unknown>> }).content[1]);
-    assert.equal((patched[1].content as Array<Record<string, unknown>>)[0].text, "tagged hello");
+    const rebuilt = rebuildResponsesInput(projection, changed) as typeof input;
+    // preamble first, then the untouched reasoning verbatim (same reference),
+    // then the rewritten user item — identity fields survive, the bound image
+    // part rides byte-identical, only the changed text part is re-laid.
+    assert.equal(rebuilt[0], input[2]);
+    assert.equal(rebuilt[1], input[0]);
+    assert.equal(rebuilt[2].id, "m1");
+    assert.equal(rebuilt[2].status, "completed");
+    assert.deepEqual((rebuilt[2].content as Array<Record<string, unknown>>)[1], (input[1] as { content: Array<Record<string, unknown>> }).content[1]);
+    assert.equal((rebuilt[2].content as Array<Record<string, unknown>>)[0].text, "tagged hello");
 });
 
 test("responses: ACP developer prompt is inserted after leading additional_tools only", () => {

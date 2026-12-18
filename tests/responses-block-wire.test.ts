@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createCore, createInitialState, defaultConfig } from "acp-kernel";
 import type { ResponseInputItem } from "acp-kernel/wire";
-import { responsesToCoreWithToolImages as project, patchResponsesInputWithToolImages as patch, coreToResponsesWithToolImages as encode } from "../src/responses-tool-output.ts";
+import { responsesToCoreWithToolImages as project, rebuildResponsesInput as rebuild, coreToResponsesWithToolImages as encode } from "../src/responses-tool-output.ts";
 
 function images(input: unknown): unknown[] {
     if (Array.isArray(input)) return input.flatMap(images);
@@ -18,10 +18,10 @@ for (const n of [1, 2, 12, 17, 26]) {
             { type: "input_image", image_url: `https://example.invalid/${i}.png`, detail: i % 2 ? "low" : "high" },
         ]).flat() }];
         const projection = project({ input });
-        assert.deepEqual(patch(projection, projection.msgs), input);
+        assert.deepEqual(rebuild(projection, projection.msgs), input);
         assert.deepEqual(encode(projection.msgs), input);
         const remapped = projection.msgs.map(message => ({ ...message, id: `fresh_${message.id}` }));
-        assert.deepEqual(images(patch(projection, remapped)), images(input), "each surviving part must be emitted exactly once");
+        assert.deepEqual(images(rebuild(projection, remapped)), images(input), "each surviving part must be emitted exactly once");
     });
 }
 
@@ -31,10 +31,10 @@ test("partial block view keeps B, its detail and caption metadata, without resur
     const caption = { type: "input_text", text: "retained B caption", annotations: ["keep"] };
     const projection = project({ input: [{ type: "message", role: "user", content: [a, caption, b] }] });
     const partial = projection.msgs.slice(1);
-    assert.deepEqual(images(patch(projection, partial)), [b]);
-    assert.deepEqual((patch(projection, partial) as ResponseInputItem[])[0]!.content, [caption, b]);
+    assert.deepEqual(images(rebuild(projection, partial)), [b]);
+    assert.deepEqual((rebuild(projection, partial) as ResponseInputItem[])[0]!.content, [caption, b]);
     const between = { id: "inserted-summary", role: "user" as const, contentType: "text" as const, text: "Retained block summary at its original position." };
-    const separated = patch(projection, [projection.msgs[0]!, between, projection.msgs[2]!]) as ResponseInputItem[];
+    const separated = rebuild(projection, [projection.msgs[0]!, between, projection.msgs[2]!]) as ResponseInputItem[];
     assert.deepEqual(images(separated[0]), [a]);
     assert.ok(JSON.stringify(separated[1]).includes(between.text), "the summary stays between retained source parts");
     assert.deepEqual(images(separated[2]), [b]);
@@ -62,7 +62,7 @@ test("a real block replaces its originals on resends and preserves genuinely new
     assert.equal(folded.result.blocksCreated, 1, JSON.stringify(folded.result));
     for (const prior of [initial.state.lastPassIds ?? [], []]) {
         const turn = core.processTurn({ messages: projection.msgs, state: { ...structuredClone(folded.state), lastPassIds: prior }, config, tokenCount: 3000, renderTags: "none" });
-        const wire = patch(projection, turn.messages);
+        const wire = rebuild(projection, turn.messages);
         if (prior.length > 0) {
             assert.ok(turn.state.blocks.some(block => block.active), "the compression block remains active");
             assert.ok(JSON.stringify(wire).includes(summary), "the block summary replaces the original facts");
