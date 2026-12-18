@@ -78,7 +78,35 @@
 //       at the wire level (R1 covers the flow side).
 //
 //   node review-db-assert.mjs --oc-db <opencode.db> --bili-db <index.db>
-//                             --session <ses_...> [--proxy] [--json <out>]
+//                             --session <ses_...> [--proxy] [--identity]
+//                             [--rollout <rollout.jsonl>] [--json <out>]
+//
+// --identity (WIRE-NATIVE lane — codexreview): codex lifts its /v1/responses
+// input[] element ids (self-minted msg_/fco_ uuidv7, provider-echoed rs_/fc_
+// verbatim) into the ledger (identity-codex.ts, #8276/#8279; responsesWireIds
+// default-on — and NOT pluginMode-gated, so a pure proxy codex turn lifts
+// too). The flow CARRIES host ids, which is the OPPOSITE premise of --proxy,
+// so the two flags are mutually exclusive:
+//   R1  wire-native identity: lifted wire ids must RIDE egress_flow.msgid —
+//       at least one row carrying a known wire prefix (msg_/fco_/rs_/fc_),
+//       ZERO h_ content-hash msgids (the 2026-12-09 ruling: h_ is never
+//       recordable — writeFlowOps throws EgressIdentityFaultError, and the
+//       generation-time demotion records reply rows idless instead), and a
+//       non-empty non-sentinel flow. Idless rows are expected (reply rows are
+//       recorded idless by design, #8514) and counted, not failed.
+//   R1b rollout reconciliation (optional --rollout <codex rollout JSONL>):
+//       every wire msgid on the flow must be an item id the host itself
+//       persisted (payload.id on any line). A rollout without any payload.id
+//       (shape drift) reconciles VACUOUSLY with a loud note — "if ids are
+//       available there" per the lane's design decision.
+//   R2/R3/R3b/R4 are plane-internal (mode-generic) and reused as-is; R5's
+//       citation-space key, R6's reply-lands-idless-with-rid, R7's zero-U and
+//       R8's no-plugin-headers all hold for the wire-native lane too (reply
+//       rows are idless there exactly as in proxy mode — the lift carries
+//       REQUEST ids; server replies are not host-minted).
+//   The host store is opencode-only: in --proxy/--identity an absent --oc-db
+//       degrades to ocIds=[] (host-side counts reported as 0) instead of the
+//       native mode's exit 2.
 //
 // exit 0 = all PASS · 1 = at least one FAIL · 2 = a database/session is
 // absent (nothing to assert; the lane records the failure with the exit
@@ -99,13 +127,28 @@ const jsonOut = argOf("--json", null);
 // --proxy: the record-only non-plugin lane (host carries no message identity;
 // every flow row is idless msgid ''). See the header block for what changes.
 const proxy = argv.includes("--proxy");
+// --identity: the WIRE-NATIVE lane (codexreview) — codex's lifted input[] ids
+// ride egress_flow.msgid, so R1 inverts (wire ids MUST ride; h_ must not).
+// --rollout <file> optionally reconciles them against the codex rollout JSONL.
+// The two modes are opposite premises — mutually exclusive.
+const identity = argv.includes("--identity");
+const rolloutPath = argOf("--rollout", null);
+if (proxy && identity) { console.error("FAIL args — --proxy and --identity are mutually exclusive (opposite R1 premises)"); process.exit(1); }
+if (rolloutPath && !identity) { console.error("FAIL args — --rollout requires --identity"); process.exit(1); }
+const mode = identity ? "identity" : proxy ? "proxy" : "native";
 
-if (!ocPath || !fs.existsSync(ocPath)) { console.error(`SKIP oc-db absent — ${ocPath || "<no path>"}`); process.exit(2); }
 if (!biliPath || !fs.existsSync(biliPath)) { console.error(`SKIP bili-db absent — ${biliPath || "<no path>"}`); process.exit(2); }
 if (!sess) { console.error("FAIL session — --session <ses_...> is required"); process.exit(1); }
 
 const openRo = (p) => new DatabaseSync(`file:${p}?mode=ro`, { readOnly: true });
-const oc = openRo(ocPath);
+// The host store is opencode-only (session_message). Native mode hard-requires
+// it; the proxy/identity lanes (claude/codex) have no opencode.db at all —
+// their R1 reads only the plane, so an absent host store degrades to ocIds=[]
+// (host-side counts report 0) instead of exit 2.
+let oc = null;
+if (ocPath && fs.existsSync(ocPath)) oc = openRo(ocPath);
+else if (mode === "native") { console.error(`SKIP oc-db absent — ${ocPath || "<no path>"}`); process.exit(2); }
+else console.error(`# note: oc-db absent — ${ocPath || "<no path>"} (${mode} mode: host store optional, host reconciliation skipped)`);
 const bili = openRo(biliPath);
 
 const results = [];
@@ -126,10 +169,12 @@ const bytesJson = (b) => {
 };
 const coreRole = (r) => { const j = bytesJson(r.bytes); return j && typeof j.role === "string" ? j.role : undefined; };
 
-// ---- host message store -----------------------------------------------------
-const ocMsgs = oc.prepare(
-  "SELECT id, type, seq FROM session_message WHERE session_id = ? AND type IN ('user','assistant') ORDER BY seq ASC",
-).all(sess);
+// ---- host message store (opencode only; proxy/identity lanes run without) ----
+const ocMsgs = oc
+  ? oc.prepare(
+    "SELECT id, type, seq FROM session_message WHERE session_id = ? AND type IN ('user','assistant') ORDER BY seq ASC",
+  ).all(sess)
+  : [];
 const ocIds = dedup(ocMsgs.map((r) => r.id));
 
 // ---- egress plane -----------------------------------------------------------
@@ -199,7 +244,74 @@ const nativeRecon = proxy ? null : (() => {
 })();
 
 // ---- R1: opencode.db <-> egress_flow msgid reconciliation -------------------
-if (proxy) {
+if (identity) {
+  // WIRE-NATIVE identity (codexreview): codex's input[] element ids are lifted
+  // by bili and ride VERBATIM into egress_flow.msgid (identity-codex.ts,
+  // #8276/#8279; responsesWireIds default-on, rollout.ts — NOT pluginMode-
+  // gated, so the pure-proxy codex lane lifts too). The premise is the
+  // OPPOSITE of --proxy: host ids MUST ride. Fail conditions:
+  //   - zero wire ids on any row (the lift never fired — a degraded turn, or
+  //     an upstream whose request shape the lift cannot key),
+  //   - ANY h_ content-hash msgid in the flow (the 2026-12-09 ruling: h_ is
+  //     never recordable — writeFlowOps throws EgressIdentityFaultError, and
+  //     the generation-time demotion records reply rows idless instead),
+  //   - wire ids present but NONE in the known wire space (msg_/fco_ codex-
+  //     self-minted, rs_/fc_ provider-echoed): a foreign id space means the
+  //     lift carried something that is not codex's wire identity.
+  // Idless rows are NOT failures here: reply rows are recorded idless by
+  // design (#8514 generation-time capture, h_ demotion) with their citation
+  // key in bytes (R5). Carriers (acp_summary_/acp_turn_sep_) are kernel-minted
+  // and excluded like everywhere else.
+  const nonSentinel = flowI.filter((r) => !sysSentinel(r));
+  const isCarrier = (r) => typeof r.msgid === "string" && (r.msgid.startsWith("acp_summary_") || r.msgid.startsWith("acp_turn_sep_"));
+  const wireRows = nonSentinel.filter((r) => typeof r.msgid === "string" && r.msgid !== "" && !/^h_/.test(r.msgid) && !isCarrier(r));
+  const strictWire = wireRows.filter((r) => /^(msg_|fco_|rs_|fc_)[0-9A-Za-z]/.test(r.msgid));
+  const degraded = nonSentinel.filter((r) => typeof r.msgid === "string" && /^h_/.test(r.msgid));
+  const idless = nonSentinel.filter((r) => r.msgid === "").length;
+  record(
+    "R1 wire-native identity: lifted wire ids ride egress_flow.msgid (no h_ hash, no idless-only ledger)",
+    nonSentinel.length > 0 && wireRows.length > 0 && strictWire.length > 0 && degraded.length === 0,
+    `flowRows=${nonSentinel.length} wire=${wireRows.length} knownWire=${strictWire.length} idless=${idless} degraded(h_)=${degraded.length}${degraded.length ? " [" + degraded.slice(0, 4).map((r) => `rid=${r.rid} msgid=${String(r.msgid).slice(0, 24)}`).join(", ") + "]" : ""}${wireRows.length > 0 && strictWire.length === 0 ? " — wire ids present but NONE in the msg_/fco_/rs_/fc_ space: " + wireRows.slice(0, 4).map((r) => String(r.msgid).slice(0, 24)).join(", ") : ""}`,
+  );
+  // R1b: reconcile the lifted ids against the codex rollout JSONL host store
+  // (optional --rollout). Every wire msgid on the flow must be an item id the
+  // host itself persisted — the lift may only carry ids that exist host-side.
+  if (rolloutPath) {
+    // Lenient id collection: every line's payload.id that is a string. The
+    // line-TYPE filter would hard-code codex's record shape; payload.id is
+    // the field the lift itself reads (identity-codex.ts keys on it), so any
+    // record carrying an id counts toward the reconciliation. Exception:
+    // session_meta — its payload.id is the THREAD UUID (the session id the
+    // plane rows are keyed under), not an item id; counting it would also
+    // defeat the no-ids vacuous detection below.
+    let rollIds = null;
+    try {
+      rollIds = [];
+      for (const line of fs.readFileSync(rolloutPath, "utf8").split("\n")) {
+        if (!line.trim()) continue;
+        let o; try { o = JSON.parse(line); } catch { continue; }
+        if (o && o.type === "session_meta") continue;
+        const id = o && o.payload && typeof o.payload.id === "string" ? o.payload.id : null;
+        if (id) rollIds.push(id);
+      }
+    } catch { rollIds = null; }
+    const wireMsgids = dedup(wireRows.map((r) => r.msgid));
+    if (rollIds === null) {
+      record("R1b rollout reconciliation (wire ids ⊆ rollout item ids)", false, `rollout unreadable: ${rolloutPath}`);
+    } else if (!rollIds.length) {
+      // vacuous with a loud note — the rollout parsed but carried no item ids
+      // (shape drift): nothing to reconcile against. The lane design says
+      // "reconcile ... if ids are available there"; absent ids, say so.
+      record("R1b rollout reconciliation (wire ids ⊆ rollout item ids)", true,
+        `VACUOUS — ${rolloutPath} carried no payload.id values (rollout shape drift?); host-side reconciliation skipped`);
+    } else {
+      const rollSet = new Set(rollIds);
+      const missing = wireMsgids.filter((m) => !rollSet.has(m));
+      record("R1b rollout reconciliation (wire ids ⊆ rollout item ids)", missing.length === 0,
+        `wire=${wireMsgids.length} rolloutItems=${rollIds.length} missing=${missing.length}${missing.length ? " [" + missing.slice(0, 4).join(", ") + "]" : ""}`);
+    }
+  }
+} else if (proxy) {
   // PROXY identity discipline: the host carries no message identity, so the
   // plane must record every non-sentinel row idless (msgid '') — a real msgid
   // on any row means host identity leaked into the plane (self-minted h_
@@ -394,13 +506,15 @@ if (proxy) {
 }
 
 // ---- R5: every real flow message carries its acp tag == m+rid ----------------
-if (proxy) {
-  // PROXY mode: the lane is never armed — no acp ref tags are stamped into
-  // the recorded bytes (that is the armed plugin render). The proxy
-  // invariant is the CITATION-SPACE KEY instead: an idless row is keyed for
-  // cold-restart citations by the core `id` inside its bytes
+if (proxy || identity) {
+  // PROXY/IDENTITY mode: the lane is never armed — no acp ref tags are stamped
+  // into the recorded bytes (that is the armed plugin render). The invariant is
+  // the CITATION-SPACE KEY instead: an idless row is keyed for cold-restart
+  // citations by the core `id` inside its bytes
   // (src/storage/egress-block.ts:358-373); a row without one silently drops
-  // out of the citation space on restart.
+  // out of the citation space on restart. The wire-native lane shares the
+  // premise: its REPLY rows are idless exactly like the proxy lane's (the lift
+  // carries REQUEST ids; server replies are not host-minted).
   const idlessRows = flowI.filter((r) => !sysSentinel(r) && r.msgid === "");
   const unkeyed = [];
   for (const r of idlessRows) {
@@ -409,7 +523,7 @@ if (proxy) {
     if (typeof id !== "string" || id.length === 0) { if (unkeyed.length < 6) unkeyed.push(`rid=${r.rid}`); }
   }
   record(
-    "R5 every idless flow row carries its core id in bytes (citation-space key, proxy)",
+    `R5 every idless flow row carries its core id in bytes (citation-space key, ${mode})`,
     idlessRows.length > 0 && unkeyed.length === 0,
     `checked=${idlessRows.length} unkeyed=${unkeyed.length}${unkeyed.length ? " [" + unkeyed.join(", ") + "]" : ""}`,
   );
@@ -441,18 +555,22 @@ if (proxy) {
 }
 
 // ---- R6: final-turn reply write timing ---------------------------------------
-if (proxy) {
-  // PROXY mode: replies are recorded idless (msgid '') by recordEgressReply
-  // (src/server/egress-lane-io.ts:733) — the host's own msgid never reaches
-  // the plane. The last recorded ASSISTANT row (role from its core bytes)
-  // must carry a server-issued rid; per-turn intermediates are checked live
-  // by the lane's proxy branch.
+if (proxy || identity) {
+  // PROXY/IDENTITY mode: the last recorded ASSISTANT row (role from its core
+  // bytes) must carry a server-issued rid; per-turn intermediates are checked
+  // live by the lane's proxy branch. Replies land idless (msgid '') — server
+  // replies are never host-minted — but by different paths: proxy records via
+  // recordEgressReply (egress-lane-io.ts:795); identity's ledger already
+  // carries host msgids (the codex lift rides REQUEST rows), so
+  // recordEgressReply's ledgerIsHost guard (egress-lane-io.ts:830-832) skips
+  // and the generation-time orphan capture records it instead
+  // (handoff-response.ts:158, runs for EVERY mode since #8751).
   const asstRows = flowI.filter((r) => !sysSentinel(r) && coreRole(r) === "assistant");
   const last = asstRows.length ? asstRows[asstRows.length - 1] : null;
   const hostAsst = ocMsgs.filter((r) => r.type === "assistant").length;
   const ridOk = Boolean(last) && last.rid !== null && last.rid !== undefined;
   record(
-    "R6 last assistant reply in egress_flow with rid (idless, proxy)",
+    `R6 last assistant reply in egress_flow with rid (idless, ${mode})`,
     ridOk,
     last
       ? (ridOk
@@ -509,7 +627,7 @@ if (proxy) {
   const uSystem = uRowsAll.filter(sysSentinel);
   const uNonSystem = uRowsAll.filter((r) => !sysSentinel(r));
   const uDetail = (rows) => rows.slice(0, 6).map((r) => `op_seq=${r.op_seq} rid=${r.rid} msgid=${String(r.msgid).slice(0, 16)}`).join(", ");
-  if (proxy) {
+  if (proxy || identity) {
     const parts = [];
     if (uNonSystem.length) parts.push(`non-system [${uDetail(uNonSystem)}] — generation/echo drift leaked into the op log`);
     if (uSystem.length) parts.push(`system [${uDetail(uSystem)}] — standing prompt refreshed mid-run: workload precondition violated (a system-U is the product's designed cache-anchor exception, but the proxy review workload must never refresh it — gate-strict red by the 2026-12-16 ruling, not a drift bug)`);
@@ -536,7 +654,7 @@ if (proxy) {
 // identity header. R1 covers the flow side (no msgid leaks); this covers the
 // wire side — a host that secretly loaded the plugin (or leaked a carrier
 // header) fails here even when the flow rows look clean.
-if (proxy) {
+if (proxy || identity) {
   let debugRows = null;
   try { debugRows = bili.prepare("SELECT url, status, inc_headers FROM egress_debug WHERE session_id = ?").all(sess); } catch { debugRows = null; }
   const pluginHeaderRe = /x-bili-plugin|x-bili-env|x-bili-msg-ids/i;
@@ -550,13 +668,13 @@ if (proxy) {
   );
 }
 
-oc.close();
+if (oc) oc.close();
 bili.close();
 const fails = results.filter((r) => !r.ok).length;
 console.log(`# ${fails === 0 ? "ALL PASS" : `${fails}/${results.length} FAILED`} (${results.length} assertions)`);
 if (jsonOut) {
   try {
-    fs.writeFileSync(jsonOut, JSON.stringify({ session: sess, ocDb: ocPath, biliDb: biliPath, results }, null, 2));
+    fs.writeFileSync(jsonOut, JSON.stringify({ session: sess, ocDb: ocPath, biliDb: biliPath, mode, rollout: rolloutPath, results }, null, 2));
     console.log(`# json written: ${jsonOut}`);
   } catch (e) { console.log(`# json write failed: ${e}`); }
 }
