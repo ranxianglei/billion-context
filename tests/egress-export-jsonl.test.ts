@@ -131,10 +131,13 @@ test("#8453: an egress-only session exports its conversation from the op log (no
         assert.equal(msgs.length, 2, "both conversation messages export (pre-fix: header-only, 0 messages)");
         assert.equal(msgs[0]!.rawId, "u0");
         assert.equal(msgs[0]!.role, "user");
-        assert.equal((msgs[0]!.message as { text?: string }).text, "hello");
+        // #8856: the export reflects the recorded bytes — which carry the
+        // record-time citation tag (u0 = rid 1 "hello" → 2 tokens; a0 = rid 2
+        // "hi" → 1 token).
+        assert.equal((msgs[0]!.message as { text?: string }).text, `<acp tokens="2" type="text">m00001</acp>\nhello`);
         assert.equal(msgs[1]!.rawId, "a0");
         assert.equal(msgs[1]!.role, "assistant");
-        assert.equal((msgs[1]!.message as { text?: string }).text, "hi");
+        assert.equal((msgs[1]!.message as { text?: string }).text, `<acp tokens="1" type="text">m00002</acp>\nhi`);
         // The message number (rid) rides as seq.
         assert.equal(typeof msgs[0]!.seq, "number", "seq carries the op-log message number");
     } finally {
