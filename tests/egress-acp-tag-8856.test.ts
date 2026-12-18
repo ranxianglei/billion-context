@@ -24,7 +24,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
+import { setLogCapture } from "../src/logger.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import {
     recordEgressTurn,
@@ -403,5 +404,46 @@ test("#8856-16: a NON-assertion append failure still degrades to warn + false (b
     assert.ok(
         lines.some(([level, msg]) => level === "warn" && msg.includes("reply record skipped")),
         `a warn line explains the skip: ${JSON.stringify(lines)}`,
+    );
+});
+
+test("#8856-17: capture-path (reply.save()) invariant fault is error-logged and rethrown — never a silent skip (review A P1-1)", () => {
+    const st = openStore();
+    const sid = "s-8856-capture-fault";
+    const session = createSession(sid);
+    session.stats.requests = 1;
+    // Baseline turn so the flow table is non-empty — the capture path
+    // (record-at-generation) only runs when the session already has a ledger,
+    // exactly like the #13 happy path.
+    turn(st, sid, [M(H(5), "q")]);
+    // Spy store: same shape as #15 — every method inherited from the real store,
+    // but the append throws the owner's fault, standing in for an assertion trip
+    // inside the capture recording path. save() reaches the store through
+    // getStore().egressOpLogStore(), so patch the SessionStore to hand back the spy.
+    const sPatch = getStore() as unknown as { egressOpLogStore?: () => EgressOpLogStore | null };
+    const spy = Object.create(st) as EgressOpLogStore;
+    spy.egressAppendTurn = () => {
+        throw new EgressInvariantFaultError("simulated: a flow row's bytes carry no acp tag");
+    };
+    sPatch.egressOpLogStore = () => spy;
+    // save() logs with loggerLog (not an injected fn), so collect the server log
+    // through the logger's test sink.
+    const lines: Array<[string, string]> = [];
+    setLogCapture((level, msg) => { lines.push([level, msg]); });
+    try {
+        const reply = createHandoffReply(session);
+        reply.append("0", "text", "the answer");
+        assert.throws(
+            () => reply.save(),
+            EgressInvariantFaultError,
+            "save() must rethrow the capture-path invariant fault — the owner's assertion is never a silent skip (issue #8856: 任何一个不成立直接报错)",
+        );
+    } finally {
+        delete sPatch.egressOpLogStore;
+        setLogCapture(null);
+    }
+    assert.ok(
+        lines.some(([level, msg]) => level === "error" && msg.includes("citation-tag assertion")),
+        `an error line names the fault before it flies — the capture path is the mainline (every turn after the first) and its downstream rethrows are all silent (review A P1-1): ${JSON.stringify(lines)}`,
     );
 });

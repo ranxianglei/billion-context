@@ -180,7 +180,17 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // #8856 (review P1): EXCEPT the owner's citation-tag assertion —
                 // a contract violation is a loud fault, never a silent skip
                 // (same rule as recordEgressReply / recordEgressTurnSafely).
-                if (err instanceof EgressInvariantFaultError) throw err;
+                // Log BEFORE rethrowing: every downstream hop (the plugin pipe's
+                // rethrow, relay's header-less catch, the server funnel) only
+                // rethrows, and once the reply stream has been flushed the funnel
+                // just ends the response — so without a line here the fault would
+                // be silent end to end: the client gets a clean stream while the
+                // reply row never lands, with nothing on the server to diagnose it
+                // (review A P1-1: observability must not regress on a loud fault).
+                if (err instanceof EgressInvariantFaultError) {
+                    loggerLog("error", `[egress] reply capture FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
+                    throw err;
+                }
             }
             // The first text part's rid backs save()'s return and the fallback
             // gate below (first text wins over any later text part).
