@@ -7,7 +7,7 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphan } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphan, EgressInvariantFaultError } from "../storage/egress-record.js";
 import { egressPlaneGateOn } from "../knobs.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
@@ -174,9 +174,13 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         }
                     }
                 }
-            } catch {
+            } catch (err) {
                 // egress recording is best-effort (shadow lane, zero impact):
                 // a store or write failure must never break the reply path.
+                // #8856 (review P1): EXCEPT the owner's citation-tag assertion —
+                // a contract violation is a loud fault, never a silent skip
+                // (same rule as recordEgressReply / recordEgressTurnSafely).
+                if (err instanceof EgressInvariantFaultError) throw err;
             }
             // The first text part's rid backs save()'s return and the fallback
             // gate below (first text wins over any later text part).

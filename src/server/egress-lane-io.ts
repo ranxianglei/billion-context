@@ -1083,6 +1083,10 @@ export function recordEgressReply(
         });
         return recorded.length > before;
     } catch (err) {
+        // #8856 (review P1): the owner's citation-tag assertion is a hard fault —
+        // never degrade it to a warn line on the response path. Same rule as
+        // recordEgressTurnSafely's rethrow (:776): the row must not land untagged.
+        if (err instanceof EgressInvariantFaultError) throw err;
         log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
         return false;
     }
