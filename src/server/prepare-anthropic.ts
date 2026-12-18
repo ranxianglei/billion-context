@@ -54,9 +54,9 @@ import { collectRequestIds, probeRequestMembership } from "../request-membership
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { egressAuthorityArmed, assertEgressProxyLaneOffline, egressBlockLedgerFor, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { EgressAuthorityRejectError, EgressProxyLaneOfflineError } from "../storage/egress-record.js";
+import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 
 export async function prepareAnthropic(
@@ -70,7 +70,6 @@ export async function prepareAnthropic(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
-    anonymousProxyLane: boolean,
     upstreamOrigin: string,
     reasoning: CompressReasoningConfig | undefined,
     visibilityMarkers: boolean,
@@ -417,9 +416,10 @@ export async function prepareAnthropic(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (egressPlaneGateOn() && !anthropicTitleGen) {
-            assertEgressProxyLaneOffline({ anonymousProxy: anonymousProxyLane, sideRequest: anthropicTitleGen, sessionId });
-            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: anthropicTitleGen })
-                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // Single egress channel: only the PLUGIN lane arms the authority
+            // seam. Anonymous proxy/idless turns are unarmed record-only (the
+            // kernel runs on their bytes, the permissive diff still records).
+            egressArmed = egressAuthorityArmed({ sideRequest: anthropicTitleGen, pluginMode });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -901,9 +901,6 @@ export async function prepareAnthropic(
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
-        // #8821 follow-up: the proxy lane is retired — an unarmed (plain-proxy)
-        // turn is a hard reject, never the generic forward-on-client-bytes.
-        if (err instanceof EgressProxyLaneOfflineError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];

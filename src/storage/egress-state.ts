@@ -260,8 +260,8 @@ export interface EgressViewRow {
      *  it to "req"); rows coming from the store always carry it. */
     direction?: "req" | "res";
     /** #8774: TRANSIENT (never persisted) — the rid the row's OWN leading
-     *  acp tag declares (the tag stampEgressCitations mints from the row's
-     *  rid, #8759). diffEgressView's rid-first pass reads it: a declared rid
+     *  acp tag declares (the tag stampEgressOpCitations mints from the row's
+     *  rid at record time — #8759, #8856). diffEgressView's rid-first pass reads it: a declared rid
      *  that hits a live prev row IS that row (identity first, change
      *  detection second); a miss or the absence of a tag falls through to
      *  the structural match. Set by buildEgressViewRows; rows read from the
@@ -571,7 +571,7 @@ export function egressStructKeys(rows: EgressViewRow[]): string[] {
     });
 }
 
-export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean }): EgressOp[] {
+export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
     // log gets a fresh rid — dense from 1 over ADDRESSABLE messages, strictly
@@ -628,7 +628,8 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     });
     // RID-FIRST IDENTITY (#8774): identity BEFORE change detection. A next
     // row whose text carries the server-issued rid in its own leading acp
-    // tag (the tag stampEgressCitations mints from the row's rid, #8759) IS
+    // tag (the tag stampEgressOpCitations mints from the row's rid at record
+    // time — #8759, #8856) IS
     // the live prev row with that rid — a rid hit means "same row, compare
     // the bytes", never "retire + re-insert". Five guards keep a foreign tag
     // (client ref-space collision) from binding the wrong row: the structural
@@ -782,6 +783,26 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             for (const i of occs) {
                 if (consumed.has(i)) continue;
                 if (unmatchedBytes.has(prev[i].bytes)) continue; // claimed by a stable/moved row
+                // #8841: a row is never bound to an occurrence from a
+                // different direction. Server-captured reply rows ("res") sit
+                // in the same structural key group as client rows ("req")
+                // because #8804 demotes their msgid, so without this guard a
+                // fresh client row binds to a captured-reply occurrence and is
+                // overwritten — its content is lost (the child's new message
+                // never reaches the flow). Mirrors the rid-first pass guard.
+                const pd = prev[i].direction;
+                if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
+                // #8841: a fork child must never bind a fresh row onto a
+                // post-fork-point occurrence. The child inherits the parent's
+                // full flow, but its branch diverged at the fork point; rows
+                // beyond that (rid > matchCutoffRid) belong to the parent's
+                // continuation and must stay unmatched (retired via the D-run),
+                // not be claimed by the child's new message — otherwise the new
+                // row's content is lost. Normal sessions carry matchCutoffRid ==
+                // prev's max rid (buildAck re-seeds it every turn), so the skip
+                // never fires there.
+                const cut = opts?.matchCutoffRid;
+                if (cut !== undefined && cut > 0 && typeof prev[i].rid === "number" && prev[i].rid > cut) continue;
                 match = i;
                 break;
             }
@@ -1250,52 +1271,6 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             db.prepare(`UPDATE egress_state SET ${sets.join(", ")} WHERE session_id = ? AND rid = ?`).run(...params, sessionId, op.rid);
         }
     }
-}
-
-/** Append a batch of ops to BOTH planes (flow append + state apply) in ONE
- * transaction. #7574: the batch is replayed against the live view as it is
- * inside that transaction BEFORE anything is written — an op whose anchor
- * or target is not there is refused (EgressStateCorruptError) instead of
- * being stored as the row that breaks every later read. After the apply,
- * the state's row count is asserted to equal the stamped view's length
- * (7773 §6 invariant 2, enforced at every write). Returns the assigned
- * op_seqs in input order.
- *
- * 2026-11-28 owner ruling (discussions/7903): rids are ONE-SHOT. Besides
- * the replay's live-duplicate check, this boundary refuses an I whose rid
- * sits at or below the flow's rid frontier — the flow is append-only and
- * never deletes, so MAX(rid) over it sees every rid the session has ever
- * issued, retired rows included. Re-using a spent number (the 2026-11-28
- * incident class) is a hard error here, nothing written. */
-export function egressStateAppend(
-    db: SqliteDatabase,
-    sessionId: string,
-    ops: EgressOp[],
-    nowMs: number,
-): number[] {
-    if (ops.length === 0) return [];
-    return db.transaction(() => {
-        const seqs = nextSeqs(db, sessionId);
-        const frontier = egressRowHighWater(db, sessionId);
-        for (const op of ops) {
-            if (op.type === "I" && op.msgid !== EGRESS_SYSTEM_MSGID && op.rid <= frontier) {
-                throw new EgressStateCorruptError(
-                    sessionId,
-                    `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,
-                );
-            }
-        }
-        const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
-        writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
-        applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
-        const n = db
-            .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")
-            .get(sessionId) as { c: number };
-        if (Number(n.c) !== stamped.length) {
-            throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
-        }
-        return Array.from({ length: ops.length }, (_, i) => seqs.opSeq + i);
-    });
 }
 
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that

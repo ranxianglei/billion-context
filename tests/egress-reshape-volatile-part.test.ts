@@ -33,10 +33,29 @@ import {
     egressStateRead,
     type EgressViewRow,
 } from "../src/storage/egress-state.ts";
-import { recordAuthorityTurn, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import { recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
 
 const quiet = () => {};
+// The record step in the shape the LANES use it (post-#8312: the lanes call
+// recordEgressTurnSafely inline with the kernel's output). The old
+// recordAuthorityTurn wrapper was test-only dead code and was removed; these
+// tests pin the same contract through the production call itself: the
+// outcome's recordCore IS the conversation, an empty base means undefined
+// prev, recordCore null means the lane skips the record entirely.
+function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean } = {}) {
+    if (outcome.recordCore === null) return null;
+    return recordEgressTurnSafely(store, sessionId, {
+        prev: outcome.base.length > 0 ? outcome.base : undefined,
+        baseSeq: outcome.baseSeq,
+        conversation: outcome.recordCore,
+        systemText: "sys",
+        log: quiet,
+        armed: true,
+        ...flags,
+    });
+}
+
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
 
 function open() {
@@ -80,7 +99,7 @@ test("a split→single volatile-part reshape records (D+I), not an egress_identi
     const sibling = message("ea1a7f92#p1", "assistant", "text", "TITLE: GATE-MARK-1\nTITLE: GATE-MARK-2");
     try {
         const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, head, sibling], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null, "bootstrap records the split element");
+        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null, "bootstrap records the split element");
 
         // Turn 2: the host re-sends the older turn WITHOUT the reasoning part
         // — the element comes back as a single row carrying the sibling's
@@ -88,7 +107,7 @@ test("a split→single volatile-part reshape records (D+I), not an egress_identi
         // the turn records; the retired parts ride a part-trim-exempt D.
         const single = message("ea1a7f92", "assistant", "text", "TITLE: GATE-MARK-1\nTITLE: GATE-MARK-2");
         const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, single], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true) !== null,
+        assert.ok(recordOutcome(H.store, sessionId, next) !== null,
             "the reshape turn records instead of throwing egress_identity");
 
         const rows = readState(H.db, sessionId);

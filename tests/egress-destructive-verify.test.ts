@@ -19,6 +19,14 @@
  *       and the next turn's diff re-I's the missing block (self-heal).
  *   D4  record-only (unarmed) turns never swap: the table is write-only for
  *       them — the lane serves the client bytes (the OFF-side contract).
+ *   D5  a window-shaped divergence (front-shifted resend): the TABLE wins at
+ *       every paired slot and only the fresh tail rides — the surgery/window
+ *       path is gone (single egress channel), so a divergent slot is server-
+ *       side drift (ruling 7439-5) and the probe logs a warn.
+ *   D6  record-only (anonymous, #8880) edits: an in-place edit is DROPPED by
+ *       the no-U contract (the ledger's bytes win — the stale view is served)
+ *       while a mid-list delete IS served (the D op retires the row); the
+ *       lane is not uniformly lossy.
  */
 
 import { test } from "node:test";
@@ -45,6 +53,7 @@ import {
 } from "../src/storage/egress-block.ts";
 import {
     recordEgressTurn,
+    LEADING_ACP_TAG_RE,
     type EgressOpLogStore,
     type EgressSourceMsg,
 } from "../src/storage/egress-record.ts";
@@ -93,6 +102,15 @@ function close(H: Harness): void {
 
 const M = (id: string, text: string, role = "user") => ({ id, role, contentType: "text", text }) as EgressSourceMsg;
 const textOf = (m: unknown): string | undefined => (m as { text?: unknown }).text as string | undefined;
+// #8856: recorded bytes carry a leading record-time acp tag. Strip it (and the
+// newline right after) so an assertion can be about the LOGICAL text, not the
+// tag layer — used by the #8880-D6 no-U-contract test below.
+const bare = (m: unknown): string | undefined => {
+    const t = textOf(m);
+    if (t === undefined) return undefined;
+    const stripped = t.replace(LEADING_ACP_TAG_RE, "");
+    return stripped.startsWith("\n") ? stripped.slice(1) : stripped;
+};
 const blockStateCount = (db: Harness["db"], sid: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_block_state WHERE session_id = ?").get(sid) as { n: number }).n);
 /** The kernel block set a fold hands the recorder — EMPTY (no blocks). */
@@ -126,7 +144,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // Baseline: serve from the table.
         const base0 = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(base0 !== null);
-        assert.equal(textOf(base0[0]), "hello world");
+        assert.equal(textOf(base0[0]), `<acp tokens="3" type="text">m00001</acp>\nhello world`, "#8856: the recorded bytes carry the record-time tag");
 
         // ── 手动破坏: raw SQL. Structure intact, bytes changed. ──
         const row = H.db.prepare("SELECT bytes FROM egress_state WHERE session_id = ? AND rid = 1").get(S) as { bytes: string };
@@ -141,7 +159,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // The table beat the client: existing rows are the TABLE's bytes;
         // the fresh tail is the client's.
         assert.equal(textOf(outcome.swappedCore[0]), "TAMPERED-BY-SQL");
-        assert.equal(textOf(outcome.swappedCore[1]), "hi there");
+        assert.equal(textOf(outcome.swappedCore[1]), `<acp tokens="2" type="text">m00002</acp>\nhi there`, "the untouched row serves the ledger's tagged bytes");
         assert.equal(textOf(outcome.swappedCore[2]), "second question");
 
         // The kernel's output is recorded; the SERVE follows the table.
@@ -158,6 +176,60 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // The append-only flow keeps the history: the original I bytes intact.
         const flowRow = H.db.prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = 1 AND row_type = 'I'").get(S) as { bytes: string };
         assert.ok(flowRow.bytes.includes("hello world"), "the flow's I row keeps the original bytes (append-only history)");
+        // The divergence was warned (server bytes win — ruling 7439-5).
+        assert.ok(logLines.some((l) => l.startsWith("warn")), "the client/table divergence was warned");
+    } finally {
+        close(H);
+    }
+});
+
+test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (single egress channel; the surgery path is removed)", () => {
+    const H = open();
+    try {
+        const S = "s-destructive-window-plugin";
+        const logLines: string[] = [];
+        const log = (level: string, msg: string) => { logLines.push(`${level}: ${msg}`); };
+        // Turn 1 — bootstrap: three user rows land exactly once.
+        const v1 = recordEgressTurn({
+            store: H.store, sessionId: S,
+            prev: undefined,
+            conversation: [M("u1", "AAA-first"), M("u2", "BBB-second"), M("u3", "CCC-third")],
+            systemText: "", nowMs: 1_000, armed: true,
+        });
+        assert.equal(v1.length, 3);
+
+        // Turn 2 — the client resends a FRONT-SHIFTED history (every kept row
+        // carries the NEXT slot's served text — a divergent echo) plus a fresh
+        // tail. The surgery/window path is GONE (single egress channel: only the
+        // plugin lane arms, and a plugin resend echoes the server's own
+        // conversation), so a divergent slot is server-side drift (ruling
+        // 7439-5, D1): the table wins at every paired slot, the probe logs a
+        // warn, and only the fresh tail rides.
+        const clientCore = [
+            M("u1", "BBB-second"), M("u2", "CCC-third"), M("u3", "DDD-fourth"), M("u4", "EEE-fifth"),
+        ] as unknown as BiliMessage[];
+        const outcome = resolveEgressAuthority({
+            session: fakeSession(), st: H.store, sessionId: S, core: clientCore, log,
+            armed: true,
+        });
+        assert.ok(outcome.swappedCore !== null, "the swap happened (healthy table)");
+        // The table beat the client at every paired slot; only the fresh tail rides.
+        assert.deepEqual(
+            (outcome.swappedCore as unknown as { text?: string }[]).map(textOf),
+            [`<acp tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp tokens="3" type="text">m00003</acp>\nCCC-third`, "EEE-fifth"],
+        );
+
+        // The record keeps the table bytes (no re-anchor): the next faithful
+        // echo of the TABLE view must serve it unchanged.
+        const recorded = recordEgressTurn({
+            store: H.store, sessionId: S,
+            prev: outcome.base, baseSeq: outcome.baseSeq,
+            conversation: outcome.swappedCore as BiliMessage[],
+            systemText: "", nowMs: 2_000, blockLedger: emptyLedger, armed: true,
+        });
+        const served = rebuildCoreFromLog(recorded);
+        assert.ok(served !== null);
+        assert.deepEqual((served as unknown as { text?: string }[]).map(textOf), [`<acp tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp tokens="3" type="text">m00003</acp>\nCCC-third`, `<acp tokens="3" type="text">m00004</acp>\nEEE-fifth`], "the next faithful echo serves the recorded bytes — the fresh tail is stamped with its own rid on record (#8856)");
         // The divergence was warned (server bytes win — ruling 7439-5).
         assert.ok(logLines.some((l) => l.startsWith("warn")), "the client/table divergence was warned");
     } finally {
@@ -183,8 +255,8 @@ test("#8312-D2: wipe the materialized view → egressStateRead rebuilds from the
         assert.equal(view.length, 2, "the view was rebuilt from the flow");
         const core = rebuildCoreFromLog(view);
         assert.ok(core !== null);
-        assert.equal(textOf(core[0]), "hello world", "the ORIGINAL bytes came back (the flow is the permanent authority)");
-        assert.equal(textOf(core[1]), "hi there");
+        assert.equal(textOf(core[0]), `<acp tokens="3" type="text">m00001</acp>\nhello world`, "the ORIGINAL bytes came back (the flow is the permanent authority) — tags included, they ARE the recorded bytes");
+        assert.equal(textOf(core[1]), `<acp tokens="2" type="text">m00002</acp>\nhi there`);
         // And the session keeps working: the next turn records on top of the
         // rebuilt view (numbering continues above the flow frontier).
         const v2 = recordEgressTurn({
@@ -274,6 +346,53 @@ test("#8312-D4: record-only (unarmed) never swaps — the table is write-only fo
         assert.equal(outcome.swappedCore, null, "record-only turns never swap — no table read on the serve path");
         assert.ok(outcome.recordCore !== null);
         assert.equal(textOf(outcome.recordCore[0]), "hello world", "the client's original bytes go into the log");
+    } finally {
+        close(H);
+    }
+});
+
+test("#8880-D6: record-only (anonymous) edits — an in-place edit is DROPPED by the no-U contract (stale view served) while a mid-list delete IS served (single egress channel)", () => {
+    const H = open();
+    try {
+        const S = "s-destructive-anon-edit";
+        // Turn 1 — bootstrap (record-only, armed:false): three rows land once.
+        recordEgressTurn({
+            store: H.store, sessionId: S, prev: undefined,
+            conversation: [M("u1", "AAA-original"), M("a1", "BBB-reply", "assistant"), M("u2", "CCC-third")],
+            systemText: "", nowMs: 1_000, armed: false,
+        });
+        let served = rebuildCoreFromLog(egressStateRead(H.db, S));
+        assert.ok(served !== null);
+        assert.deepEqual(served.map(bare), ["AAA-original", "BBB-reply", "CCC-third"]);
+
+        // Turn 2 — the anonymous client resends with slot0 EDITED in place
+        // (AAA-original → AAA-EDITED) plus a fresh tail. Record-only turns
+        // never swap (D4): the kernel ate the client's edited bytes. The RECORD
+        // diff binds the edit onto its ledger occurrence and emits a non-system
+        // U — the no-U contract DROPS it (the ledger's bytes win). The log keeps
+        // AAA-original; the served view is the stale log bytes, NOT the edit.
+        // The fresh tail (an I op) still rides.
+        recordEgressTurn({
+            store: H.store, sessionId: S, prev: undefined,
+            conversation: [M("u1", "AAA-EDITED"), M("a1", "BBB-reply", "assistant"), M("u2", "CCC-third"), M("u3", "DDD-fresh")],
+            systemText: "", nowMs: 2_000, armed: false,
+        });
+        served = rebuildCoreFromLog(egressStateRead(H.db, S));
+        assert.ok(served !== null);
+        assert.equal(bare(served[0]), "AAA-original", "the in-place edit was DROPPED (no-U contract) — the ledger's bytes win");
+        assert.ok(!JSON.stringify(served).includes("AAA-EDITED"), "the edited bytes never reached the ledger");
+        assert.equal(bare(served[3]), "DDD-fresh", "the fresh tail rides (I ops are not dropped)");
+
+        // Turn 3 — the anonymous client drops the middle row (BBB-reply). A D
+        // op retires it — deletes ARE served (the lane is not uniformly lossy).
+        recordEgressTurn({
+            store: H.store, sessionId: S, prev: undefined,
+            conversation: [M("u1", "AAA-original"), M("u2", "CCC-third"), M("u3", "DDD-fresh")],
+            systemText: "", nowMs: 3_000, armed: false,
+        });
+        served = rebuildCoreFromLog(egressStateRead(H.db, S));
+        assert.ok(served !== null);
+        assert.ok(!served.some((m) => bare(m) === "BBB-reply"), "the mid-list delete IS served (the D op retired the row)");
     } finally {
         close(H);
     }

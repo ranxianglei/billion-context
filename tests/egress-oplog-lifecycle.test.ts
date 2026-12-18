@@ -18,12 +18,22 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openSqliteDatabase } from "../src/storage/driver.js";
+import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.js";
 import { migrateSchema } from "../src/storage/schema.js";
-import { egressStateAppend, egressStateView } from "../src/storage/egress-state.js";
+import { egressAppendTurn, egressStateView, type EgressOp } from "../src/storage/egress-state.js";
 import { buildEgressViewRows, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.js";
 import { UnifiedStore } from "../src/storage/store.js";
+
+
+// egressStateAppend (the unguarded legacy append primitive) was deleted in the
+// eg-ON dead-code sweep — the production write path is egressAppendTurn (the
+// same body plus the baseSeq CAS guard). Test seeds recompute the guard value
+// exactly like UnifiedStore.egressStateMaxSeq (MAX(op_seq) of the flow).
+function seedAppend(db: SqliteDatabase, sid: string, ops: EgressOp[], nowMs: number): void {
+    const mx = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number };
+    egressAppendTurn(db, sid, ops, nowMs, { baseSeq: Number(mx.mx) || 0 });
+}
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = mkdtempSync(join(tmpdir(), "bili-egress-lifecycle-hermetic-"));
@@ -57,7 +67,10 @@ test("recording is content-table-free: rows carry bytes, content stays empty, re
         assert.ok(view.every((r) => typeof r.bytes === "string" && r.bytes.length > 0), "every row carries its bytes inline");
         const rebuilt = rebuildCoreFromLog(view);
         assert.ok(rebuilt !== null, "the in-turn view rebuilds");
-        assert.equal(JSON.stringify(rebuilt), JSON.stringify([M("m1", "alpha"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }]), "rebuilt core equals the FROZEN conversation — the turn-3 edit never overwrote the accepted bytes");
+        assert.equal(JSON.stringify(rebuilt), JSON.stringify([
+            { id: "m1", role: "user", contentType: "text", text: `<acp tokens="2" type="text">m00001</acp>\nalpha` },
+            { id: "acp_summary_1", role: "system", contentType: "text", text: `<acp tokens="6" type="text">m00003</acp>\n<summary>beta</summary>` },
+        ]), "rebuilt core equals the FROZEN conversation (with the #8856 record-time tag layer) — the turn-3 edit never overwrote the accepted bytes");
         const uRows = (db.prepare("SELECT count(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(sid) as { n: number }).n;
         assert.equal(uRows, 0, "no U row exists — the no-U contract holds (2026-12-16 owner ruling)");
 
@@ -87,7 +100,7 @@ test("deleteSession cascades egress_state/egress_flow (plain rows, no CAS to rel
         migrateSchema(db);
         const sid = "sess-egress-cascade";
 
-        egressStateAppend(db, sid, [
+        seedAppend(db, sid, [
             { type: "I", rid: 1, msgid: "m1", after: null, tokens: 5, typeTag: "text", bytes: '{"id":"m1","role":"user","text":"alpha"}', role: "user" },
             { type: "I", rid: 2, msgid: "m2", after: 1, tokens: 5, typeTag: "text", bytes: '{"id":"m2","role":"user","text":"beta"}', role: "user" },
             { type: "D", start: 1, end: 1 },

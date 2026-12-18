@@ -53,7 +53,7 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-respon
 import { injectOpenaiTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { featureEnabled } from "../rollout.js";
-import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError, EgressProxyLaneOfflineError } from "../storage/egress-record.js";
+import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError } from "../storage/egress-record.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 // Structural mirror of egress-record.ts's EgressSourceMsg (kept private
 // there by the unused-export gate): the recording seam only reads this shape.
@@ -64,7 +64,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, assertEgressProxyLaneOffline, egressBlockLedgerFor, buildEgressIdentityInput, planProxyCreateAppend, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, planProxyCreateAppend, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -110,7 +110,6 @@ export async function prepareOpenai(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
-    anonymousProxyLane: boolean,
     upstreamOrigin: string,
     nativeWindow: number,
     reasoning: CompressReasoningConfig | undefined,
@@ -490,20 +489,28 @@ export async function prepareOpenai(
         // probe below) and the byte source for NEW messages only. On a pinned
         // plugin-lane turn with a live op-log flow, every EXISTING row below
         // carries the bytes the SERVER recorded last turn; a client byte edit
-        // under a stable msgid is a divergence event (logged + warned), the
-        // server bytes win, and — because the outbound is served from the same
-        // log below — the client converges on its next echo. Legitimate client
-        // edits need the egress update API (follow-up, not in this PR). This
-        // OVERRIDES the pre-PR plugin-lane stance (snapshot-render.ts: "plugin
-        // lane: client-authoritative by design"). Scope is deliberately the
-        // PINNED plugin lane (both modes reasoned): bare proxy clients are
-        // tamper-evident by construction — their ids ARE content hashes, so a
-        // byte edit changes the id and already lands in the rewrite/drift
-        // gates — and proxy-lane kernel input must stay the RAW history (the
-        // kernel folds internally; a post-fold replay view would double-fold
-        // and trip #1001/#2432/#4521). The proxy lane gets ruling 5 on the
-        // EGRESS side (outbound served from the log); the pinned plugin lane
-        // gets it end-to-end (kernel input + outbound).
+        // is a divergence the swap resolves in the TABLE's favor (ruling
+        // 7439-5) — the probe above already warned, and the served bytes
+        // follow the op-log at every paired slot. A plugin client's resend is
+        // the host echoing the server's conversation, so a divergent slot is
+        // server-side drift (a tampered or lagging view), not a client edit;
+        // legitimate client edits go through the egress update API
+        // (discussions/7439 ruling 5). Scope (#8880, owner decision
+        // 2026-12-18 — "egress single channel"): the PLUGIN lane is the ONE
+        // armed channel that runs this seam end-to-end (kernel input +
+        // outbound), so on a faithful echo the kernel eats the log view + the
+        // fresh tail — never the raw resend. The ANONYMOUS proxy/idless lane
+        // (no plugin identity anywhere) is RECORD-ONLY (unarmed): the kernel
+        // eats its own bytes. The old
+        // worry that a swapped-in replay view
+        // would double-fold the kernel's own output is answered by the
+        // machinery the plugin lane already runs in production: fold state
+        // lives in the block ledger (session.state/blockContents, persisted
+        // for every egress-on session by #8453) and the fold carrier rows
+        // are exempted from the diff gate. The unpairable degrade (legacy)
+        // still runs on the client's bytes for THIS turn and does not
+        // advance the flow — the next turn re-attempts, same as the plugin
+        // lane.
         // Degrade (never guess, never client-as-authority): store missing or
         // an unrebuildable view → the swap simply does not happen this turn
         // (record still runs — see below — and the next turn re-attempts).
@@ -526,9 +533,7 @@ export async function prepareOpenai(
         // is on: a healthy log swap makes the client's degraded bytes inert
         // (existing rows keep their ledger ids), and the I-gate 400s a
         // content remint instead of recording it.
-        assertEgressProxyLaneOffline({ anonymousProxy: anonymousProxyLane, sideRequest: isTitleGen, sessionId });
-        egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: isTitleGen })
-            || (pluginMode && egressPlaneGateOn() && session.metadata["egressAuthority"] === true);
+        egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, pluginMode });
         if (egressArmed) {
             // The single shared authority seam (egress-lane-io): latch,
             // recover, hard-fail, bootstrap / swap / legacy — one code path
@@ -538,7 +543,7 @@ export async function prepareOpenai(
             // array (egressRecordSource), diffed against auth.base.
             const st = getStore().egressOpLogStore();
             if (st) {
-                const auth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: true });
+                const auth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
                 egressBaseRows = auth.base;
                 egressBaseSeq = auth.baseSeq;
                 egressBootstrap = auth.bootstrapping;
@@ -1106,9 +1111,6 @@ export async function prepareOpenai(
         // #8098: a server-side egress invariant fault is a loud 500 — the
         // generic forward below would serve the client's bytes on a regression.
         if (err instanceof EgressInvariantFaultError) throw err;
-        // #8821 follow-up: the proxy lane is retired — an unarmed (plain-proxy)
-        // turn is a hard reject, never the generic forward-on-client-bytes.
-        if (err instanceof EgressProxyLaneOfflineError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
