@@ -56,7 +56,7 @@ import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, 
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressCitations, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
@@ -761,7 +761,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
-                    conversation: stampEgressCitations(laneCore),
+                    // #8856: the citation tag is minted at record time
+                    // (stampEgressOpCitations in the storage layer) — the
+                    // conversation goes in as-is; the old serve-time stamper
+                    // (stampEgressCitations) is retired with the issue's three
+                    // defects (res untagged / idless exemption dead / stamped
+                    // rid ≠ recorded rid).
+                    conversation: laneCore,
                     systemText: projection.systemParts.join("\n\n"),
                     log,
                     blockLedger: egressBlockLedgerFor(session),
