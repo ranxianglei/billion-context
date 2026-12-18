@@ -110,6 +110,7 @@ export async function prepareOpenai(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
+    anonymousProxyLane: boolean,
     upstreamOrigin: string,
     nativeWindow: number,
     reasoning: CompressReasoningConfig | undefined,
@@ -204,6 +205,7 @@ export async function prepareOpenai(
     let egressBootstrap = false;
     let egressArmed = false;
     let egressServedFromLog = false;
+    let egressSurgery = false;
     // #8821: the proxy (no x-bili-plugin) full-resend turn's server-side
     // create/append split. Undefined for plugin turns (they carry their own
     // envelope cmd) and for title-gen / non-record turns. Set on the first
@@ -489,17 +491,22 @@ export async function prepareOpenai(
         // probe below) and the byte source for NEW messages only. On a pinned
         // plugin-lane turn with a live op-log flow, every EXISTING row below
         // carries the bytes the SERVER recorded last turn; a client byte edit
-        // under a stable msgid is a divergence event (logged + warned), the
-        // server bytes win, and — because the outbound is served from the same
-        // log below — the client converges on its next echo. Legitimate client
-        // edits need the egress update API (follow-up, not in this PR). This
+        // is a divergence event the swap's per-slot equivalence check turns
+        // into a SURGERY turn (the client's bytes ride outbound and the log
+        // re-anchors to them — loud warn, never a silent swap; PR #8854
+        // review P0-1). Legitimate client edits still prefer the egress update
+        // API (discussions/7439 ruling 5). This
         // OVERRIDES the pre-PR plugin-lane stance (snapshot-render.ts: "plugin
         // lane: client-authoritative by design"). Scope is EVERY lane
-        // (#8821 unification, owner decision 2026-12-18): the proxy/idless
-        // lane runs this same seam end-to-end (kernel input + outbound), so
-        // on a healthy flow the kernel never eats a raw full resend — the
-        // client's resend is demoted to identity/order channel + fresh-tail
-        // bytes on every lane. The old worry that a swapped-in replay view
+        // (#8821 unification, owner decision 2026-12-18): the ANONYMOUS
+        // proxy/idless lane (no plugin identity anywhere — the target of the
+        // flip; internal fallback lanes carrying a plugin identity stay
+        // unarmed record-only) runs this same seam end-to-end (kernel input +
+        // outbound), so on a faithful echo the kernel eats the log view + the
+        // fresh tail — never the raw resend. A divergent resend is a surgery
+        // turn: the client's bytes ride outbound and the log re-anchors to
+        // them, so even surgery never feeds the kernel wrong bytes. The old
+        // worry that a swapped-in replay view
         // would double-fold the kernel's own output is answered by the
         // machinery the plugin lane already runs in production: fold state
         // lives in the block ledger (session.state/blockContents, persisted
@@ -530,7 +537,7 @@ export async function prepareOpenai(
         // is on: a healthy log swap makes the client's degraded bytes inert
         // (existing rows keep their ledger ids), and the I-gate 400s a
         // content remint instead of recording it.
-        egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen });
+        egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, pluginMode, anonymousProxy: anonymousProxyLane });
         if (egressArmed) {
             // The single shared authority seam (egress-lane-io): latch,
             // recover, hard-fail, bootstrap / swap / legacy — one code path
@@ -544,6 +551,7 @@ export async function prepareOpenai(
                 egressBaseRows = auth.base;
                 egressBaseSeq = auth.baseSeq;
                 egressBootstrap = auth.bootstrapping;
+                egressSurgery = auth.surgery === true;
                 if (auth.swappedCore !== null) {
                     msgs = auth.swappedCore;
                     originalMessages = msgs;
@@ -923,7 +931,7 @@ export async function prepareOpenai(
         if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
         if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt("function"));
         openaiOutboundSystem = sysParts.join("\n\n");
-        if (!isTitleGen && egressPlaneGateOn() && !(egressArmed && !egressSwapApplied)) {
+        if (!isTitleGen && egressPlaneGateOn() && !(egressArmed && !egressSwapApplied && !egressSurgery)) {
             const st = getStore().egressOpLogStore();
             if (st) {
                 // #8821: the proxy full-resend turn is split server-side into
@@ -951,14 +959,28 @@ export async function prepareOpenai(
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),
                         armed: egressArmed,
-                        reanchor: envDebug?.cmd === "create",
+                        // A surgery outcome re-anchors the log to the client's
+                        // bytes — the edited view IS the new truth and the flow
+                        // must not stay stuck on the divergent one (#8854 review
+                        // P0-1). retireAll force-retires unconditionally (the
+                        // reanchor form's declaredRid test never fires for an
+                        // idless client — renderTags stamps ref tags on its rows
+                        // too); reanchor skips the D gate for the bulk retire.
+                        reanchor: envDebug?.cmd === "create" || egressSurgery,
+                        retireAll: egressSurgery,
                     });
                     egressRecordOk = true;
-                    const reb = rebuildOutboundFromLog(view);
-                    if (reb !== null) {
-                        rebuiltMessages = reb.elements;
-                        egressServedFromLog = true;
-                        log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
+                    // Surgery turn: the outbound stays the client's bytes (the
+                    // kernel output over them) — a rebuild from the just-re-
+                    // anchored view would re-render the client's own history
+                    // and churn the echo.
+                    if (!egressSurgery) {
+                        const reb = rebuildOutboundFromLog(view);
+                        if (reb !== null) {
+                            rebuiltMessages = reb.elements;
+                            egressServedFromLog = true;
+                            log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
+                        }
                     }
                 } catch (err) {
                     // #8098: the hard-assertion faults propagate (400 → the
@@ -1225,8 +1247,10 @@ export async function prepareOpenai(
     // The bootstrap exception (ruling 7439-5 turn 1): an armed turn with an
     // empty flow records the client view ONCE — that is the cold start, not
     // "untrusted bytes advancing the flow" (there is no flow to advance
-    // against; from turn 2 the armed gate is fully enforced again).
-    if (!isTitleGen && egressPlaneGateOn() && !egressServedFromLog && !(egressArmed && !egressSwapApplied && !egressBootstrap)) {
+    // against; from turn 2 the armed gate is fully enforced again). A surgery
+    // turn is recorded at the primary point above (the re-anchor) and skipped
+    // here — recording it twice would retire the fresh rows for nothing.
+    if (!isTitleGen && egressPlaneGateOn() && !egressServedFromLog && !egressSurgery && !(egressArmed && !egressSwapApplied && !egressBootstrap)) {
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
@@ -1248,7 +1272,7 @@ export async function prepareOpenai(
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create",
+                    reanchor: envDebug?.cmd === "create" || egressSurgery,
                 });
                 egressRecordOk = true;
             }

@@ -70,6 +70,7 @@ export async function prepareAnthropic(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
+    anonymousProxyLane: boolean,
     upstreamOrigin: string,
     reasoning: CompressReasoningConfig | undefined,
     visibilityMarkers: boolean,
@@ -415,11 +416,15 @@ export async function prepareAnthropic(
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressArmed = false;
         let egressSwapApplied = false;
+        let egressSurgery = false;
         if (egressPlaneGateOn() && !anthropicTitleGen) {
-            // #8821 unification: EVERY lane arms — the proxy/idless full
-            // resend runs this same PRE-kernel seam (the kernel never eats a
-            // raw resend on a healthy flow; #8852's 403 forced this flip).
-            egressArmed = egressAuthorityArmed({ sideRequest: anthropicTitleGen });
+            // #8821 unification: the ANONYMOUS proxy/idless lane arms like the
+            // plugin lane — a faithful echo runs the kernel on the log view +
+            // the fresh tail (never the raw resend); internal fallback lanes
+            // carrying a plugin identity (pi subagent / degraded zombie /
+            // compression proxy) stay unarmed record-only (PR #8854 review
+            // P0-2/P1-1). #8852's 403 forced this flip.
+            egressArmed = egressAuthorityArmed({ sideRequest: anthropicTitleGen, pluginMode, anonymousProxy: anonymousProxyLane });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -428,6 +433,7 @@ export async function prepareAnthropic(
             const st = getStore().egressOpLogStore();
             if (st) {
                 egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+                egressSurgery = egressAuth.surgery === true;
                 if (egressArmed && egressAuth.swappedCore !== null) {
                     msgs = egressAuth.swappedCore;
                     originalMessages = msgs;
@@ -774,7 +780,8 @@ export async function prepareAnthropic(
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create",
+                    reanchor: envDebug?.cmd === "create" || egressSurgery,
+                    retireAll: egressSurgery,
                     // #8552: pass the client-identity channel state so the record catch can
                     // refine egress_identity → envelope_required when this turn had NO channel.
                     idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },

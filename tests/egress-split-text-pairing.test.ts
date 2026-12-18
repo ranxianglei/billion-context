@@ -131,7 +131,7 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
     }
 });
 
-test("a drifted client copy of a split element is frozen to its OWN ledger row, not the head's", () => {
+test("a drifted client copy of a split element re-anchors to its OWN ledger row, not the head's (#8854 review P0-1)", () => {
     const H = open();
     const sessionId = "split-pairing-drift";
     const session = { metadata: {} } as unknown as Session;
@@ -142,26 +142,31 @@ test("a drifted client copy of a split element is frozen to its OWN ledger row, 
         const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, head, sibling], log: quiet, armed: true });
         assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null);
 
-        // Turn 2: the client's copy of BOTH parts drifted (edits do not stick —
-        // ruling 7439-5). Each part must freeze to its OWN ledger row: the head
-        // to HEAD, the sibling to SIB. First-wins would freeze the sibling onto
-        // the head's bytes (both → HEAD), corrupting the sibling.
+        // Turn 2: the client's copy of BOTH parts drifted. Under #8854 review
+        // P0-1 an edited echo is a surgery turn — the swap no longer "freezes"
+        // the client onto the ledger's bytes (that silently discarded the
+        // client's edit); the client's bytes ride outbound and the record
+        // re-anchors the log to them. Each part must still land on its OWN
+        // row: the head's edit on the head's row, the sibling's edit on the
+        // sibling's row — first-wins would collapse the sibling onto the
+        // head's bytes.
         const driftedHead = message("asst-1", "assistant", "text", "HEAD-EDIT");
         const driftedSibling = message("asst-1#p1", "assistant", "text", "SIB-EDIT");
         const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, driftedHead, driftedSibling], log: quiet, armed: true });
-        assert.ok(next.swappedCore !== null);
-        const swapped = next.swappedCore;
-        assert.equal(swapped.find((m) => m.id === "asst-1")!.text, "HEAD", "the head freezes to the ledger HEAD");
-        assert.equal(swapped.find((m) => m.id === "asst-1#p1")!.text, "SIB", "the sibling freezes to the ledger SIB, not the head's bytes");
-        assert.ok(recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true) !== null, "no identity fault on a drifted split element");
+        assert.equal(next.surgery, true, "a drifted split element is a surgery turn — the client's bytes ride, the log re-anchors");
+        assert.equal(next.swappedCore, null);
+        // reanchor + retireAll: the D gate stands down for the bulk retire and
+        // the diff force-retires every row. No identity fault may fire on a
+        // drifted split element (real ids, no h_ root).
+        recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true, true, true);
 
         const rows = readState(H.db, sessionId);
         const asstRows = rows.filter((r) => r.msgid === "asst-1");
         assert.equal(asstRows.length, 2);
         const headRow = asstRows.find((r) => (r.partNum ?? 0) === 0)!;
         const sibRow = asstRows.find((r) => (r.partNum ?? 0) === 1)!;
-        assert.match(headRow.bytes, /HEAD/, "the ledger head row still holds HEAD");
-        assert.match(sibRow.bytes, /SIB/, "the ledger sibling row still holds SIB (not overwritten by the head)");
+        assert.match(headRow.bytes, /HEAD-EDIT/, "the head row holds the client's edited head");
+        assert.match(sibRow.bytes, /SIB-EDIT/, "the sibling row holds the client's edited sibling (not collapsed onto the head's bytes)");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });

@@ -85,7 +85,7 @@ function flowMsgids(dbPath: string, sessionId: string): string[] {
     }
 }
 
-test("proxy clients under egress plane ON: idless degrades to rid-identity, codex lift rides, claude harvest runs without fault (proxy egress record verdicts)", async () => {
+test("proxy clients under egress plane ON: idless degrades to rid-identity, codex lift runs but its wire ids do not ride, claude harvest runs without fault (proxy egress record verdicts)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "proxy-egress-e2e-"));
     const dbPath = join(dir, "sessions", "index.db");
     const logs: string[] = [];
