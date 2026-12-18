@@ -547,7 +547,7 @@ export async function prepareOpenai(
             // array (egressRecordSource), diffed against auth.base.
             const st = getStore().egressOpLogStore();
             if (st) {
-                const auth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: true });
+                const auth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: true, surgeryEligible: anonymousProxyLane });
                 egressBaseRows = auth.base;
                 egressBaseSeq = auth.baseSeq;
                 egressBootstrap = auth.bootstrapping;
@@ -1272,7 +1272,10 @@ export async function prepareOpenai(
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create" || egressSurgery,
+                    // point-2's gate already excludes surgery turns (:1253
+                    // !egressSurgery — point-1 records them), so no surgery
+                    // clause here (review F2: it was dead code).
+                    reanchor: envDebug?.cmd === "create",
                 });
                 egressRecordOk = true;
             }

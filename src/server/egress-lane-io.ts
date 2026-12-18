@@ -135,7 +135,7 @@ export function egressAuthorityProbe(
         if (diverged >= 4) break;
     }
     if (diverged > 0) {
-        log("warn", `[${sessionId}] egress-authority divergence: ${diverged} sampled row(s) differ client-vs-server — the swap's per-slot check decides next: a divergent slot is a surgery turn (client bytes ride outbound, the log re-anchors; PR #8854 review P0-1)`);
+        log("warn", `[${sessionId}] egress-authority divergence: ${diverged} sampled row(s) differ client-vs-server — the swap's per-slot check decides next: on the idless proxy lane a divergent slot is a surgery turn (client bytes ride outbound, the log re-anchors; PR #8854 review P0-1), on the plugin lane server bytes win (ruling 7439-5)`);
     }
     return true;
 }
@@ -166,7 +166,14 @@ export interface EgressAuthorityOutcome {
      * the client's new rows or replay deleted ones) and recordCore is the
      * client's core: the lane records it with reanchor, the log retires and
      * re-inserts as the client's view, and the swap resumes on the next
-     * faithful echo. */
+     * faithful echo.
+     *
+     * WINDOW variant (#8854 review P1-2): a sliding-context-window front
+     * truncation also sets surgery — but swappedCore is the WINDOWED core
+     * (the ledger's bytes for the retained window + the client's fresh rows),
+     * so the kernel keeps eating the delta view; only the RECORD re-anchors
+     * (retire-all + re-insert), because the diff's occurrence pairing cannot
+     * represent a dropped front for idless rows. */
     surgery: boolean;
 }
 
@@ -269,23 +276,76 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
  * server-side exception: a recorded row's text may carry a LEADING ref tag
  * (`<acp …>mNNNNN</acp>` — the kernel's renderTags pass mints it when the row
  * is recorded; stampEgressCitations exempts idless rows, but the kernel's own
- * tag pass does not). A client never echoes a tag it was never served (tags
- * ride the OUTBOUND, never the client's history), so a leading ref tag is
- * server metadata, never a client edit — comparison strips exactly one
- * leading tag from each side first. */
+ * tag pass does not). A leading ref tag is server metadata, never a client
+ * edit — comparison strips leading tags from each side first.
+ *
+ * Stripping LOOPS, not once (PR #8854 review round 2 P1-1): client content can
+ * itself start with a well-formed acp tag (the model mimics one, the client
+ * pastes tagged content), and the kernel then PREPENDS its own ref tag on top
+ * at record time — the logged row carries TWO leading tags (kernel's + the
+ * client's foreign one) while the client's echo carries only its own. A
+ * single strip per side would leave base = `<foreign>` + text vs client = text:
+ * permanently asymmetric, so every echo of such a row is a surgery turn with
+ * no exit (the warn's "the swap resumes on the next faithful echo" would never
+ * be redeemed). Stripping the full run of consecutive well-formed leading tags
+ * from BOTH sides makes the comparison symmetric again. Known edge (accepted):
+ * two rows whose text differs only by a leading tag compare equal — only
+ * reachable when they pair into the SAME slot, where the bytes are what the
+ * swap serves anyway. */
 function stripLeadingRefTag(text: string): string {
-    const m = LEADING_ACP_TAG_RE.exec(text);
-    if (m === null) return text;
-    const after = m.index + m[0].length;
-    return text[after] === "\n" ? text.slice(after + 1) : text.slice(after);
+    let rest = text;
+    for (;;) {
+        const m = LEADING_ACP_TAG_RE.exec(rest);
+        if (m === null) return rest;
+        const after = m.index + m[0].length;
+        rest = rest[after] === "\n" ? rest.slice(after + 1) : rest.slice(after);
+    }
 }
 
+/** Slot equivalence for the swap (review P0-1): role + contentType + text
+ * (leading ref tags stripped from both sides). KNOWN NARROW FACE (review F1,
+ * explicitly accepted + documented): image/sidecar BYTES are out of scope —
+ * an image row's text is the constant CANONICAL_IMAGE_TEXT ("[image]"), so an
+ * idless client that swaps an image's bytes (same role/shape/text) pairs as
+ * equal and the ledger's image rides instead of the client's new one. The
+ * content-addressed image id (#3751) cannot arbitrate from here: the log
+ * row's `id` is a volatile re-stamp, and the kernel's rescale pass rewrites
+ * image bytes between client send and record — comparing raw provider blocks
+ * client-vs-log would false-fire on every rescaled image. The text channel —
+ * the one the model actually reads — stays authoritative. */
 function egressRowsEquivalent(a: BiliMessage, b: BiliMessage): boolean {
     if (a.role !== b.role) return false;
     if ((a.contentType ?? "text") !== (b.contentType ?? "text")) return false;
     const at = typeof a.text === "string" ? stripLeadingRefTag(a.text) : "";
     const bt = typeof b.text === "string" ? stripLeadingRefTag(b.text) : "";
     return at === bt;
+}
+
+/**
+ * #8854 review P1-2: recognize a sliding-context-window client — it dropped
+ * the OLDEST rows of the served view and kept EVERY row from some offset k on
+ * (possibly appending fresh rows after them): client[i] === base[k+i] for the
+ * whole kept span. That shape is a legitimate client choice, NOT surgery:
+ * serving the ledger bytes for the retained window keeps the kernel on the
+ * delta view instead of degrading a window-sliding session to client-byte
+ * turns forever (the busiest anonymous shape). The retire run the record
+ * produces for the dropped front is exempted by the D-gate's prefix-run rule
+ * (egress-record.ts, symmetric with the suffix-run exemption). Ascending k =
+ * the smallest honest truncation; a wrong k dies on its first kept slot.
+ * A client that dropped the front AND the tail is not a window (kept span
+ * must be fully covered) — that shape stays surgery. Called only when the
+ * arrival pairing already diverged, so faithful echoes never pay for it. */
+function findFrontWindowOffset(client: BiliMessage[], base: BiliMessage[]): number | null {
+    for (let k = 1; k < base.length; k++) {
+        const kept = base.length - k;
+        if (client.length < kept) continue;
+        let ok = true;
+        for (let i = 0; i < kept; i++) {
+            if (!egressRowsEquivalent(client[i]!, base[k + i]!)) { ok = false; break; }
+        }
+        if (ok) return k;
+    }
+    return null;
 }
 
 /** The side-request signal the seam understands on every wire: an output
@@ -441,8 +501,22 @@ export function resolveEgressAuthority(args: {
     core: BiliMessage[];
     log: LaneLog;
     armed: boolean;
+    /** #8854 review P0-1 + ruling 7439-5 (D1): WHO the divergence surgery is
+     *  for. The anonymous proxy lane (idless — no declared identity on any
+     *  row) gets the surgery contract: a divergent resend carries the
+     *  client's bytes and re-anchors the log (the client IS the only truth
+     *  available; serving the log would silently discard edits or replay
+     *  deleted rows). The plugin lane (declared ids) keeps ruling 7439-5:
+     *  server bytes win, the divergence sampler only warns — a plugin
+     *  client's resend is the host echoing the server's conversation, and a
+     *  slot that diverges is server-side drift (a tampered view, D1), not a
+     *  client edit; re-anchoring would silently revert operator changes.
+     *  Lanes pass `anonymousProxyLane` (mutually exclusive with pluginMode).
+     *  Default false = the table always wins, so a direct seam call without
+     *  the flag gets the 7439-5 behavior. */
+    surgeryEligible?: boolean;
 }): EgressAuthorityOutcome {
-    const { session, st, sessionId, core, log, armed } = args;
+    const { session, st, sessionId, core, log, armed, surgeryEligible = false } = args;
     // #7574: a session latched as unreadable stays failed until an operator
     // resets its log (admin route). Retrying the 17 replay scans on every
     // request would add seconds to each attempt and still end here.
@@ -563,17 +637,42 @@ export function resolveEgressAuthority(args: {
         baseCursor.set(k, occ + 1);
         const b = group[occ]!;
         if (!egressRowsEquivalent(c, b)) {
-            // SURGERY (#8854 review P0-1): the client's resend diverges from
-            // the served view at a paired slot. Serving the log's bytes here
-            // would silently discard the client's new rows or replay deleted
-            // ones — instead the turn honestly runs on the client's bytes and
-            // the record re-anchors the log to them (the lane passes
-            // reanchor for a surgery outcome). The D-gate cannot see this:
-            // the swap runs BEFORE the diff, so an idless client's edits are
-            // structurally invisible to it — this comparison is the only
-            // place the divergence exists.
-            log("warn", `[${sessionId}] egress-authority: the client's resend diverges from the served view (edit/insert/delete/replacement) — this turn serves the client's bytes and re-anchors the log to them; the swap resumes on the next faithful echo`);
-            return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: core, surgery: true };
+            if (surgeryEligible) {
+                // #8854 review P1-2: before declaring surgery, check whether the
+                // divergence is a sliding-context-window front truncation — the
+                // client dropped the OLDEST rows and kept every row from an offset
+                // on. The served view stays the ledger (the kernel keeps eating the
+                // delta view — the red line), but the RECORD re-anchors: the diff's
+                // occurrence pairing cannot represent a dropped front for idless
+                // rows (their kernel-minted refs are not declared rids — pairing
+                // shifts by k, every row mispairs, the U ops get dropped and the
+                // stale view would persist), so this turn records like a surgery
+                // (retire-all + re-insert the windowed core). The churn is bounded
+                // per slide; a targeted head-retire is the follow-up optimization.
+                const windowK = findFrontWindowOffset(core, base);
+                if (windowK !== null) {
+                    const windowed = core.map((cc, j) => (windowK + j < base.length ? base[windowK + j]! : cc));
+                    log("info", `[${sessionId}] egress-authority: the client's resend is the served view with its first ${windowK} row(s) dropped (a sliding context window) — this turn serves the ledger bytes for the retained window${core.length > base.length - windowK ? " plus the client's fresh rows" : ""} and re-anchors the log to it`);
+                    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: windowed, recordCore: windowed, surgery: true };
+                }
+                // SURGERY (#8854 review P0-1): the client's resend diverges from
+                // the served view at a paired slot. Serving the log's bytes here
+                // would silently discard the client's new rows or replay deleted
+                // ones — instead the turn honestly runs on the client's bytes and
+                // the record re-anchors the log to them (the lane passes
+                // reanchor for a surgery outcome). The D-gate cannot see this:
+                // the swap runs BEFORE the diff, so an idless client's edits are
+                // structurally invisible to it — this comparison is the only
+                // place the divergence exists.
+                log("warn", `[${sessionId}] egress-authority: the client's resend diverges from the served view (edit/insert/delete/replacement) — this turn serves the client's bytes and re-anchors the log to them; the swap resumes on the next faithful echo`);
+                return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: core, surgery: true };
+            }
+            // NOT eligible (plugin lane — declared ids): ruling 7439-5 (D1,
+            // egress-destructive-verify) — the served bytes follow the TABLE;
+            // the divergence sampler above already warned. A plugin client's
+            // resend is the host echoing the server's conversation, so a
+            // divergent slot is server-side drift (a tampered view), not a
+            // client edit — re-anchoring would silently revert it.
         }
         swapped.push(b);
     }

@@ -152,7 +152,10 @@ test("a drifted client copy of a split element re-anchors to its OWN ledger row,
         // head's bytes.
         const driftedHead = message("asst-1", "assistant", "text", "HEAD-EDIT");
         const driftedSibling = message("asst-1#p1", "assistant", "text", "SIB-EDIT");
-        const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, driftedHead, driftedSibling], log: quiet, armed: true });
+        // surgeryEligible: the surgery contract is the idless (anonymous
+        // proxy) lane's — a plugin lane keeps ruling 7439-5 (server bytes
+        // win). This drift scenario is the lane the review cared about.
+        const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, driftedHead, driftedSibling], log: quiet, armed: true, surgeryEligible: true });
         assert.equal(next.surgery, true, "a drifted split element is a surgery turn — the client's bytes ride, the log re-anchors");
         assert.equal(next.swappedCore, null);
         // reanchor + retireAll: the D gate stands down for the bulk retire and

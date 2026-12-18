@@ -432,7 +432,7 @@ export async function prepareAnthropic(
             // (recordCore === null → skip).
             const st = getStore().egressOpLogStore();
             if (st) {
-                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed, surgeryEligible: anonymousProxyLane });
                 egressSurgery = egressAuth.surgery === true;
                 if (egressArmed && egressAuth.swappedCore !== null) {
                     msgs = egressAuth.swappedCore;

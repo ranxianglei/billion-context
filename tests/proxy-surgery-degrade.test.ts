@@ -318,3 +318,140 @@ test("idless mid-insertion: surgery — no role-mismatched slot swap", async () 
         assert.equal(surgeryWarns(h), 1, "the faithful echo after re-anchor does NOT re-trip surgery");
     } finally { await h.close(); }
 });
+// ---------------------------------------------------------------------------
+// Review round 2 P1-1: client content that ITSELF starts with a well-formed
+// acp tag (the model mimics the format, the client pastes tagged content).
+// The kernel PREPENDS its own ref tag on top at record time — the logged row
+// carries TWO leading tags while the client's echo carries only its own. A
+// single strip per side would compare `<foreign>`+text vs text: permanently
+// asymmetric, surgery every turn with no exit. stripLeadingRefTag loops (the
+// full run of consecutive leading tags, both sides) — the comparison stays
+// symmetric and the swap converges.
+// ---------------------------------------------------------------------------
+test("foreign leading acp tag in client content: the loop-strip keeps the comparison symmetric — no surgery loop (review P1-1)", async () => {
+    const h = await makeHarness();
+    const S = "surgery-foreign-tag";
+    // m00999 is unreachable in a short session (retireAll mints only a few
+    // rids per turn), so the kernel's own-tag peel never claims this tag.
+    const TRICKY = '<acp tokens="3" type="text">m00999</acp>\nTRICKY';
+    try {
+        let r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [{ role: "user", content: "A1" }] });
+        assert.equal(r.status, 200, `t1: ${r.status} ${r.text.slice(0, 200)}`);
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "A1" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: TRICKY },
+        ] });
+        assert.equal(r.status, 200, `t2: ${r.status} ${r.text.slice(0, 200)}`);
+        // t3: the echo pairs the double-tagged log row against the client's
+        // single-tag row — the loop-strip makes them equal. Pre-fix: surgery
+        // every turn with no exit (the re-anchor re-prepends a tag forever).
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "A1" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: TRICKY },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "D1" },
+        ] });
+        assert.equal(r.status, 200, `t3: ${r.status} ${r.text.slice(0, 200)}`);
+        assert.equal(surgeryWarns(h), 0, `surgery warns=${surgeryWarns(h)} — a foreign leading tag must not loop (pre-fix: +1 per turn, no exit)`);
+        assert.ok(upstreamContents(h).some((c) => c.includes("TRICKY")), "the tagged content still reaches the model");
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "A1" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: TRICKY },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "D1" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "D2" },
+        ] });
+        assert.equal(r.status, 200, `t4: ${r.status} ${r.text.slice(0, 200)}`);
+        assert.equal(surgeryWarns(h), 0, "t4 stays converged — the loop has no birth");
+    } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------------------
+// Review round 2 F4: an IN-PLACE text edit in a paired slot (one character
+// changed, same shape) — the divergence is same-slot text → surgery, loud,
+// the edited bytes ride, the log re-anchors, the echo converges.
+// ---------------------------------------------------------------------------
+test("in-place text edit in a paired slot: surgery — the client's edited bytes ride, loudly (review F4)", async () => {
+    const h = await makeHarness();
+    const S = "surgery-inplace";
+    try {
+        let r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [{ role: "user", content: "AAA-first" }] });
+        assert.equal(r.status, 200, `t1: ${r.status} ${r.text.slice(0, 200)}`);
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "AAA-first" },
+            { role: "assistant", content: "ok" },
+        ] });
+        assert.equal(r.status, 200, `t2: ${r.status} ${r.text.slice(0, 200)}`);
+        // t3: the client edits its FIRST row in place (one character).
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "AAA-first-EDITED" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "CCC-third" },
+        ] });
+        assert.equal(r.status, 200, `t3: ${r.status} ${r.text.slice(0, 200)}`);
+        assert.deepEqual(upstreamContents(h), ["AAA-first-EDITED", "ok", "CCC-third"], "the edited bytes ride — the log's stale first row is NOT replayed");
+        assert.equal(surgeryWarns(h), 1, "the in-place edit is loud");
+        // t4: the faithful echo of the edited view — converged.
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "AAA-first-EDITED" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "CCC-third" },
+        ] });
+        assert.equal(r.status, 200, `t4: ${r.status} ${r.text.slice(0, 200)}`);
+        assert.deepEqual(upstreamContents(h), ["AAA-first-EDITED", "ok", "CCC-third"], "the re-anchored view is served back");
+        assert.equal(surgeryWarns(h), 1, "the echo after re-anchor does NOT re-trip surgery");
+    } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------------------
+// Review round 2 P1-2: a sliding-context-window client — it drops the OLDEST
+// rows and keeps every row from an offset on (+ appends). Pre-window-check:
+// every slide was a surgery turn (arrival pairing diverges at slot 0), so a
+// client that slides every turn degraded forever and the kernel ate its raw
+// resend every turn — the red line, permanently broken for the busiest
+// anonymous shape. The window check serves the ledger bytes for the retained
+// window; the retire run records the truncation (D-gate prefix exemption).
+// ---------------------------------------------------------------------------
+test("sliding context window: the ledger bytes ride, the log re-anchors — no permanent degradation (review P1-2)", async () => {
+    const h = await makeHarness();
+    const S = "surgery-window";
+    try {
+        let r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [{ role: "user", content: "AAA-first" }] });
+        assert.equal(r.status, 200, `t1: ${r.status} ${r.text.slice(0, 200)}`);
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "user", content: "AAA-first" },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "BBB-second" },
+        ] });
+        assert.equal(r.status, 200, `t2: ${r.status} ${r.text.slice(0, 200)}`);
+        // t3: the client slides — AAA-first dropped, the rest kept, CCC-third
+        // appended. (The kept span may pair from a later offset when the
+        // dropped front's rows repeat content — the served bytes are the
+        // ledger's either way.)
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "BBB-second" },
+            { role: "user", content: "CCC-third" },
+        ] });
+        assert.equal(r.status, 200, `t3: ${r.status} ${r.text.slice(0, 200)}`);
+        assert.equal(surgeryWarns(h), 0, "a front-truncation window is NOT surgery — the ledger bytes ride");
+        assert.deepEqual(upstreamContents(h), ["ok", "BBB-second", "CCC-third"], "the retained window serves from the log + the fresh tail");
+        // t4: a faithful echo of the slid view — the swap stays converged.
+        r = await h.post("/v1/chat/completions", S, { model: MODEL, max_tokens: 1024, messages: [
+            { role: "assistant", content: "ok" },
+            { role: "user", content: "BBB-second" },
+            { role: "user", content: "CCC-third" },
+        ] });
+        assert.equal(r.status, 200, `t4: ${r.status} ${r.text.slice(0, 200)}`);
+        assert.equal(surgeryWarns(h), 0, "the slid view stays converged");
+        // The truncation is recorded: the dropped front retired (D), the
+        // fresh tail inserted (I) — the flow tracks the window, no 500.
+        const rows = flowRows(h.dbPath, S);
+        assert.ok(rows.some((x) => x["row_type"] === "D"), `the retire run is recorded: ${JSON.stringify(rows.map((x) => x["row_type"]))}`);
+        assert.ok(rows.some((x) => x["row_type"] === "I"), "the fresh tail is recorded");
+    } finally { await h.close(); }
+});
