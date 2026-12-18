@@ -53,6 +53,7 @@ export {
   estimateTokensFast,
   createBpeTokenizer,
   countMessageTokens,
+  thinkingTokenValue,
 } from "./tokenize.js";
 export type { TokenCountFn } from "./tokenize.js";
 export { renderNudgeText, formatRanges, ONE_CALL_HINT } from "./nudge-text.js";
@@ -275,6 +276,8 @@ export {
   renderRefsNode,
   createRenderRefsNode,
   formatTagTime,
+  acpTag,
+  classifyType,
 } from "./render-refs.js";
 export type { RenderStrategy } from "./render-refs.js";
 export { resolveTransformChannel } from "./transform-channel.js";

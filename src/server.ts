@@ -53,6 +53,7 @@ import { prepareOpenai } from "./server/prepare-openai.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google.js";
 import { prepareResponses, prepareResponsesCompact } from "./server/prepare-responses.js";
 import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
+import { stampEgressRids } from "./server/egress-lane-io.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
 export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, shouldInjectPromptCacheKey } from "./server/prepare-responses.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
@@ -141,6 +142,7 @@ import { bodyDumpEnabled, getUnrecognizedPathStats, isModelDiscoveryPath, logDum
 import {
     clientErrorBackstopMs as knobClientErrorBackstopMs,
     countTokensPassthrough as knobCountTokensPassthrough,
+    egressPlaneGateOn,
     exposureLogIntervalMs as knobExposureLogIntervalMs,
     forceTextProtocol as knobForceTextProtocol,
     keepAliveTimeoutMs as knobKeepAliveTimeoutMs,
@@ -846,7 +848,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             }
             // Plugin envelope fault (discussions/7978): malformed envelope
             // or a stale append seq -> hard 400 + x-bili-env-fault. The
-            // client's recovery is to re-send cmd=create (full branch).
+            // client keeps its ack (#8738) and re-appends from the retained
+            // boundary — a mid-session cmd=create is fenced (2026-12-15).
             if (err instanceof EnvelopeRejectError) {
                 // The 400 body goes to the client only — without this line a
                 // drifting client (malformed / gate-off / wrong-lane) leaves
@@ -2160,9 +2163,9 @@ export type Prepared = {
     /** Envelope (discussions/7978): the request's x_bili_env identity for the
      *  egress_debug ids plane. The field is stripped from the outbound body during
      *  prepare (never forwarded upstream), so the relay cannot regex it out of
-     *  the wire — the lane hands it over here. Identity only (cmd + anchorId +
+     *  the wire — the lane hands it over here. Identity only (cmd + anchorRid +
      *  entry count), no message payloads. */
-     envDebug?: { cmd: "create" | "append"; anchorId?: string; entries: number };
+     envDebug?: { cmd: "create" | "append"; anchorRid?: number; entries: number };
      /** #8100: the count of the CLIENT's original body msgid field
       *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
       *  the egress_debug ids plane. The field is stripped from the outbound
@@ -3318,10 +3321,15 @@ export function prepareCountTokens(
         const { msgs, cacheControls } = anthropicToCore(parsed);
         // Read-only preview: same render strategy as the anthropic main lane
         // (#8523), so the returned count matches what is actually forwarded.
-        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
+        // #8781 follow-up: the plane is ARMED here (egressPlaneOn), and an idless body
+        // arrives as an h_ content hash, which the kernel's tripwire rejects. Stamp the
+        // prospective r<rid> first so the preview counts what the plane would actually
+        // serve instead of throwing through to passthrough. No-op when the plane is off.
+        const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
         const rebuiltMessages = coreToAnthropic(stripped, cacheControls);
-        log("info", `[${sessionId}] count_tokens pruned: ${msgs.length} → ${stripped.length} msgs`);
+        log("info", `[${sessionId}] count_tokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);
         const rebuilt: AnthropicRequestBody = { ...parsed, messages: rebuiltMessages };
         delete (rebuilt as Record<string, unknown>).prompt_cache_key;
         delete (rebuilt as Record<string, unknown>)[MSG_IDS_BODY_FIELD]; // #6539: egress hygiene
@@ -3330,7 +3338,7 @@ export function prepareCountTokens(
             body: JSON.stringify(rebuilt),
             session,
             processedMessages: [],
-            originalMessages: msgs,
+            originalMessages: stampedMsgs,
             protocol: "anthropic",
             stream: false,
             compressInjected: false,

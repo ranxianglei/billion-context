@@ -14,6 +14,7 @@ import type {
     CompressLoopAdapter,
     EmitCompletionOpts,
     ParsedStreamEvent,
+    ParseStreamOpts,
     ToolCallEmit,
 } from "./core.js";
 
@@ -79,7 +80,7 @@ export function createCommandcodeAdapter(
     return {
         ...base,
 
-        async *parseStream(upstream: ReadableStream<Uint8Array>, round: number): AsyncGenerator<ParsedStreamEvent> {
+        async *parseStream(upstream: ReadableStream<Uint8Array>, round: number, opts?: ParseStreamOpts): AsyncGenerator<ParsedStreamEvent> {
             void round;
             const tagFilter = composeStreamFilters(createTagEchoFilter((snippet, duringDrain) => {
                 const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag (commandcode proxy mode)";

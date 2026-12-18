@@ -582,13 +582,31 @@ export const OPENCODE_TITLE_FRAME_PREFIXES: readonly string[] = [
     "Here is the first message of the conversation:",
     "Here is the conversation so far:",
 ];
+// opencode 2.x moved the title identity OUT of the fixed user-message frame and
+// INTO the system carrier (the e2e fake's /title generator/i is the lenient
+// twin; this head-scoped prefix pin is the version-stable production form, cf.
+// DSH_TITLE_SYSTEM_PREFIX). The pure-proxy lane carries NO x-bili-plugin-agent
+// header, so the shape must be its own evidence — the same discipline as
+// isDshTitleRequest, reading the same systemCarrierTexts (#3149 lesson: the
+// carrier rides instructions / top-level system / systemInstruction.parts /
+// role:system|developer entries depending on the wire). Head-scoped via
+// startsWith so a sentence QUOTED deeper inside another prompt cannot identify
+// it (#6104 lesson). Undetected, the title call rides the root session's own id
+// and rewrites the egress cache anchor (a system-row U) mid-run.
+export const OPENCODE_TITLE_SYSTEM_PREFIX = "You are a title generator";
 export function isOpencodeTitleRequest(protocol: string | null, parsed: unknown): boolean {
     if (protocol === null || !parsed || typeof parsed !== "object") return false;
     const p = parsed as Record<string, unknown>;
     // No-tools veto (same discipline as every clause above).
     if (Array.isArray(p.tools) && p.tools.length > 0) return false;
-    // Budget-LESS is part of the pinned shape (kind==="title" sends options {}):
-    // a budgeted single-user request is not the title agent's wire form.
+    // opencode 2.x: the title carrier IS the identity — no budget bar on this
+    // path. The carrier is version-pinned evidence and the caller gates on the
+    // opencode User-Agent, so a budgeted variant of the title call is still the
+    // title agent's side request, not a main turn.
+    if (systemCarrierTexts(p).some((t) => t.trimStart().startsWith(OPENCODE_TITLE_SYSTEM_PREFIX))) return true;
+    // opencode 1.x framing path: budget-LESS is part of the pinned shape
+    // (kind==="title" sends options {}): a budgeted single-user request is not
+    // the title agent's wire form.
     if (outputBudgetField(p) !== null) return false;
     // ONE user entry total: on the chat wires the system prompt rides INSIDE
     // messages[] (so the entry count cannot be the bar — that is the #3149

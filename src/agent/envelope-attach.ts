@@ -271,9 +271,12 @@ export interface EnvelopeAttach {
         entriesOf: () => EnvelopeEntry[] | undefined,
     ): Record<string, unknown> | undefined;
     /** Record (or reset) the ack from the response of `sid` — only call it
-     *  for a response that actually carried an envelope turn (the server
-     *  stamps x-bili-ack only on those). A Headers instance or a plain
-     *  header record both work. */
+     *  for a response that actually carried an envelope turn. Since #8821 the
+     *  server ALSO stamps x-bili-ack on proxy (non-plugin) turns (their full
+     *  resend is split server-side into the same create+append record shape),
+     *  but those carry no envelope this client attached, so noteResponse stays
+     *  envelope-turn-only and a stray proxy ack is inert here. A Headers
+     *  instance or a plain header record both work. */
     noteResponse(
         sid: string,
         status: number,
@@ -286,6 +289,14 @@ export interface EnvelopeAttach {
     readonly client: EnvelopeClientState;
 }
 
+/** NO client-side persistence (#8753 ⑤). The base lives on the SERVER
+ *  (sessions.egress_base_rid) and a client with no in-memory ack sends its whole
+ *  branch as cmd "base" — the server resolves the continuation in that same
+ *  request (create on an empty ledger, append of the remainder past the recorded
+ *  prefix otherwise). Every host uses this one handshake; a per-turn-restarting
+ *  process needs no on-disk boundary (the 2026-12-15 create fence that once made
+ *  persistence mandatory is lifted by the handshake). `createEnvelopeAttach()`
+ *  takes nothing and the SDK keeps no boundary state of its own. */
 export function createEnvelopeAttach(): EnvelopeAttach {
     const client = new EnvelopeClientState();
     let lastBail = "";

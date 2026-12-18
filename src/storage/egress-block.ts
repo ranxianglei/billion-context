@@ -135,7 +135,11 @@ export type EgressBlockLedgerInput = {
  *  resolve against `retiredView` (the pre-turn live view — their rids are
  *  one-shot and immutable, so the union never disagrees); only coverage
  *  absent from BOTH views keeps the 0/0 "unknown bounds" shape (ingest uses
- *  it for unresolvable coverage). The msgid bounds are the
+ *  it for unresolvable coverage). Idless rows resolve through
+ *  their citation-space core id (bytes.id) as well — an idless session's
+ *  coverage keys ARE those ids (2026-12-16 audit F8/R3b fix; without it the
+ *  msgid-keyed index missed every covered id and coords collapsed to 0/0).
+ *  The msgid bounds are the
  *  self-contained keys (ruling 7439-2); seqs are best-effort evidence on
  *  the egress clock.
  *  #8098 fix (owner ruling: part ids are INT part numbers, not loose
@@ -192,6 +196,37 @@ export function buildEgressBlockSnapshots(
             else {
                 if (r.rid < agg.lo) agg.lo = r.rid;
                 if (r.rid > agg.hi) agg.hi = r.rid;
+            }
+            // Audit F8/R3b (2026-12-16): idless rows ALSO key
+            // by their citation-space core id (bytes.id) — an idless session's
+            // fold coverage IS those keys (the self-contained msgid bounds of
+            // ruling 7439-2), so without this every covered id missed the
+            // msgid-keyed index (msgid "" for every row) and the coords
+            // collapsed to the 0/0 unknown-bounds shape: the idless
+            // variant of the #8098 lost-join class ("the block plane lost its
+            // join to the flow clock"). Additive — rows with a client
+            // identity channel carry real msgids and never take this path
+            // (armed idless proxy rows — full resends post the 2026-12-18
+            // #8821 flip — still key by bytes.id exactly like before).
+            if (r.msgid === "" && typeof r.bytes === "string" && r.bytes.length > 0) {
+                let coreId: unknown;
+                try { coreId = (JSON.parse(r.bytes) as { id?: unknown }).id; } catch { coreId = undefined; }
+                if (typeof coreId === "string" && coreId.length > 0) {
+                    // Review round 2 (agent A, 2026-12-16): key by the DECODED
+                    // element — the lookup side decodes coverage ids via
+                    // elementOfCore (elem#pN → element + ordinal), so a raw
+                    // suffixed key here would miss the exact entry and fall
+                    // back to the range (silently resolving to the element's
+                    // head part). For bare ids the decode is the identity.
+                    const { element } = elementOfCore(coreId);
+                    numByKey.set(`${element}\u0000${r.partNum ?? 0}`, r.rid);
+                    const cagg = rangeByElement.get(element);
+                    if (cagg === undefined) rangeByElement.set(element, { lo: r.rid, hi: r.rid });
+                    else {
+                        if (r.rid < cagg.lo) cagg.lo = r.rid;
+                        if (r.rid > cagg.hi) cagg.hi = r.rid;
+                    }
+                }
             }
         }
         index = { numByKey, rangeByElement };
@@ -350,6 +385,21 @@ export function rebuildEgressKstateOverlay(
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
     const tsStamps: Record<string, number> = {};
+    // #8751: a host session's "" rows are capture-time reply rows (server
+    // replies recorded at generation time, msgid deliberately empty — the
+    // client has not minted an id yet). They must NOT pre-seed the citation
+    // space: the reply's number is minted once, when the host's echo gives it
+    // a real msgid identity. Pre-seeding it under its content hash here would
+    // create a phantom citation and — once the echo re-enters under a fresh
+    // rid — a second number for the same reply (tag drift). NOT every "" row on
+    // a host session is a capture row: tool-continuation rows (tool-call /
+    // tool-result, the 2026-12-10 stale-harvest exemption) keep their bytes'
+    // kernel id — see the per-row check below. An IDLESS session's "" rows ARE
+    // the conversation (no host msgid ever arrives), so all of them stay keyed
+    // by their bytes' kernel id (2026-12-10 server-issued identity).
+    // Distinguish by the view's contents: any real host msgid row means this
+    // is a host session.
+    const hostSession = view.some((r) => r.msgid !== "" && r.msgid !== EGRESS_SYSTEM_MSGID && !r.msgid.startsWith("acp_summary_"));
     for (const row of view) {
         // 2026-11-28 (discussions/7903): the model-visible ref IS "m" + rid,
         // derived here and never stored; the system row stays outside the
@@ -364,12 +414,29 @@ export function rebuildEgressKstateOverlay(
         // idless session's restart.
         let idKey: string | undefined = row.msgid;
         if (idKey === "") {
+            let parsed: { id?: unknown; contentType?: string; role?: string; tool_calls?: unknown[] } | null = null;
             try {
-                const parsed = JSON.parse(row.bytes) as { id?: unknown };
-                idKey = typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
+                parsed = JSON.parse(row.bytes);
             } catch {
-                idKey = undefined; // not core JSON — nothing to key on
+                parsed = null; // not core JSON — nothing to key on
             }
+            // #8751 review MAJOR-2: a host session's "" rows are TWO kinds. (a)
+            // capture-time reply rows (assistant text/reasoning): the host's echo
+            // re-enters them under a fresh msgid, so pre-seeding a citation here
+            // would phantom-cite and tag-drift — they stay OUT. (b) tool-
+            // continuation rows (tool-call / tool-result with no client msgid —
+            // the 2026-12-10 stale-harvest exemption): the server-issued rid IS
+            // their permanent identity and they ARE citable, so they keep their
+            // bytes' kernel id (exactly as on an idless session). Distinguish by
+            // content shape (the same isToolForm the record path uses).
+            const isToolForm =
+                parsed != null &&
+                (parsed.contentType === "tool-call" ||
+                    parsed.contentType === "tool-result" ||
+                    parsed.role === "tool" ||
+                    (Array.isArray(parsed.tool_calls) && parsed.tool_calls.length > 0));
+            if (hostSession && !isToolForm) continue; // capture reply row — not citable
+            idKey = parsed != null && typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
         }
         if (idKey === undefined || idKey === EGRESS_SYSTEM_MSGID) continue;
         const ref = "m" + String(row.rid).padStart(5, "0");
@@ -390,6 +457,27 @@ export function rebuildEgressKstateOverlay(
         byRef[ref] = wireId;
         if (row.partNum !== undefined) {
             byRaw[wireId] = ref;
+        }
+        // #8781/#8832 follow-up — legacy idless restart re-tag. Since the
+        // h_→r<rid> rewrite (#8781), the LIVE kernel id of an idless row is the
+        // server-issued r<rid>: stampEgressRids rewrites the content hash, and
+        // rows born after the rewrite carry it natively. But a row recorded
+        // BEFORE the rewrite still has bytes.id = h_, and this overlay keyed the
+        // ref map by bytes.id — so the cold kernel MISSED byRaw for the live
+        // r<rid>, fell through assignRefs' ledgerSeq stamp (byRef[m<rid>] was
+        // occupied by the h_ wire id) to allocateFreeRef, and RE-TAGGED the row
+        // on every restart (m00001 → m00003) — violating the 2026-11-29 owner
+        // ruling (live numbering == cold rebuild; "bytes and numbers never
+        // move", pinned by egress-rid-restart-e2e). Seed the server-issued key
+        // too (the bytes.id seed above stays, so pre-rewrite fingerprints still
+        // resolve) and point byRef at the LIVE id, so compress-detect's ref→id
+        // lookup (findIndex(cm.id === byRef[ref])) finds the row instead of the
+        // dead content hash. A NEW session (bytes.id already r<rid>) is a no-op:
+        // serverId === wireId === idKey, byRaw already holds it.
+        if (row.msgid === "" && row.rid !== undefined && row.rid >= 1) {
+            const serverId = row.partNum !== undefined ? `r${row.rid}#p${row.partNum}` : `r${row.rid}`;
+            if (!(serverId in byRaw)) byRaw[serverId] = ref;
+            byRef[ref] = serverId;
         }
         if (row.ts !== undefined) {
             if (!(idKey in tsStamps)) tsStamps[idKey] = row.ts;
@@ -860,16 +948,16 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         }
         if (forkToNow) {
             db.prepare(
-                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at)
-                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
+                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
+                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             db.prepare(
                 `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
                  SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             db.prepare(
-                `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at)
-                 SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, role, ts, sys_in, bytes, created_at FROM egress_state WHERE session_id = ?`,
+                `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at)
+                 SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at FROM egress_state WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             db.prepare(
                 `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, created_at)
@@ -879,8 +967,8 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         }
         // True point fork: copy the FLOW tables (append-only, op_seq <= wm).
         db.prepare(
-            `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at)
-             SELECT ?, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
+            `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
+             SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
         ).run(toSessionId, fromSessionId, wm);
         // Block rows align on the FLOW clock via their pointer column
         // (dual clocks: their own op_seq is unrelated to wm).

@@ -541,7 +541,8 @@ test("side dispatches (declared purpose) never ride the envelope; the main turn 
 
             // 1. MAIN turn (no declared purpose) → the control case: the
             //    envelope attaches and the body is swapped to the minimal
-            //    form (no vendor conversation, x_bili_env create).
+            //    form (no vendor conversation, x_bili_env base handshake —
+            //    #8753: a fresh session's first request carries cmd "base").
             let init: { headers?: Record<string, string>; body?: string } = {
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify(wire),
@@ -554,7 +555,7 @@ test("side dispatches (declared purpose) never ride the envelope; the main turn 
             assert.ok(mainBody["x_bili_env"] && typeof mainBody["x_bili_env"] === "object",
                 `main turn: envelope attached — got ${JSON.stringify(Object.keys(mainBody))}`);
             const env = mainBody["x_bili_env"] as { cmd: string; entries: Array<{ id: string }> };
-            assert.equal(env.cmd, "create");
+            assert.equal(env.cmd, "base");
             assert.equal(env.entries.length, 1);
             assert.equal(env.entries[0].id, "u1");
             assert.equal(mainBody["messages"], undefined, "main turn: vendor conversation dropped (minimal body)");
