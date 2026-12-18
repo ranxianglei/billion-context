@@ -11,7 +11,9 @@
 //      the ledger records under the server-issued rid identity (msgid "",
 //      #8514 degradation), never a fault, never an envelope in the upstream body.
 //   B. codex wire-native lift (/v1/responses with input[] element ids) — the
-//      lifted host msgids ride into the ledger verbatim (#8276/#8279).
+//      lift RUNS and the turn records, but post-#8804 the msgid column is
+//      rid-identity ONLY: client wire ids never ride the ledger (#8804 left
+//      msgid to fall empty naturally; h_/r<rid> rows demote to "").
 //   C. claude harvest (/v1/messages + x-claude-code-session-id + transcript) —
 //      the harvest path runs (a pinned transcript id is logged) and the turn
 //      records without fault. NOTE: the harvested uuid does NOT ride into the
@@ -83,7 +85,7 @@ function flowMsgids(dbPath: string, sessionId: string): string[] {
     }
 }
 
-test("proxy clients under egress plane ON: idless degrades to rid-identity, codex lift rides, claude harvest runs without fault (proxy egress record verdicts)", async () => {
+test("proxy clients under egress plane ON: idless degrades to rid-identity, codex lift runs but its wire ids do not ride, claude harvest runs without fault (proxy egress record verdicts)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "proxy-egress-e2e-"));
     const dbPath = join(dir, "sessions", "index.db");
     const logs: string[] = [];
@@ -250,9 +252,17 @@ test("proxy clients under egress plane ON: idless degrades to rid-identity, code
         assert.ok(aIds.length >= 2, `A: expected flow rows, got ${aIds.length}`);
         assert.ok(!aIds.some(HOSTY), `A: idless proxy must record under rid-identity only, leaked host ids: ${aIds.filter(HOSTY).join(",")}`);
 
+        // #8804 retired the pin mechanism: with the plane on, row identity is
+        // the server-issued rid and the msgid column falls empty (h_/r<rid>
+        // demote). B's teeth: the wire-native lift RUNS (its log line is the
+        // hit), the turn records under rid identity, and no lifted wire id
+        // rides the msgid column.
         const bIds = flowMsgids(dbPath, B);
-        assert.ok(bIds.includes("msg_proxyLift01"),
-            `B: the lifted wire msgid must ride into the ledger, got: ${bIds.join(",")}`);
+        assert.ok(bIds.length >= 1, `B: the lifted turn must record, got ${bIds.length} flow row(s)`);
+        assert.ok(!bIds.includes("msg_proxyLift01"),
+            `B: post-#8804 the msgid column is rid-identity only — a lifted wire id must not ride, got: ${bIds.join(",")}`);
+        assert.ok(logs.some((l) => l.includes("responses wire-native") && l.includes(B)),
+            "B: the wire-native lift must run (the lift log line is B's hit)");
 
         // C: the harvest path must RUN (a transcript id gets pinned/logged — C is
         // the only session with a transcript, so a pinned log line is C's hit) and

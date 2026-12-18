@@ -56,7 +56,7 @@ import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, 
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressCitations, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
@@ -475,8 +475,11 @@ export async function prepareResponses(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (!egressSide && egressPlaneGateOn()) {
-            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: egressSide })
-                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // Single egress channel (#8880): only the PLUGIN lane arms the
+            // authority seam. Anonymous proxy/idless turns are unarmed
+            // record-only (the kernel runs on their bytes, the permissive diff
+            // still records).
+            egressArmed = egressAuthorityArmed({ sideRequest: egressSide, pluginMode });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -615,7 +618,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
+        // #8878 phase 1 — decide the visible set + fold only; refs are minted
+        // in finalizeTurn (phase 2) on the separator-containing recorded view,
+        // so the model-visible ref == the recorded flow rid.
+        const turn = core.planTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
@@ -643,6 +649,30 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         storeEffectiveRules(session, config);
         turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
         turn.messages = attachSubagentSessions(turn.messages, session);
+        // #8878: the responses turn separators go in on the FINAL view here —
+        // their position depends on the fold result, so they cannot move before
+        // the kernel. Restamp + finalize refs on that separator-containing view
+        // so ledgerSeq (and the recorded rid) accounts for every separator and
+        // the model-visible ref == the recorded flow rid.
+        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), originalMessages);
+        processedMessages = ordered.messages;
+        separatorSlots = ordered.slots;
+        // restamp on the recorded stream: stampEgressRids runs the SAME diff the
+        // record will run (same systemText, same reanchor), so the ledgerSeq it
+        // stamps is the rid the record assigns — separators included. No-op when
+        // the egress plane/store is unavailable (input returned untouched), in
+        // which case finalizeTurn mints counter refs exactly as master did.
+        const restamped = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, processedMessages, projection.systemParts.join("\n\n"), { reanchor: envDebug?.cmd === "create" });
+        // #8878 phase 2 — mint refs + render tags on the separator-containing
+        // final view. assignRefs skips separators (no ref, no tag), so they stay
+        // byte-clean; every other row's ref == its ledgerSeq == rid.
+        // recommend/nudge/emergency-truncate + the CCR second pass run here (after
+        // refs exist) so they see the final ref set, not a pre-separator look-ahead.
+        const finalized = core.finalizeTurn({ messages: restamped, state: session.state, config: loopConfig, renderTags, contentStore: contentStoreOf(session), tokenCount, tokenCountSource });
+        session.state = finalized.state;
+        processedMessages = finalized.messages;
+        adoptContentStore(session, finalized.contentStore);
+        const nudgeSource = { messages: finalized.messages, nudge: finalized.nudge };
         // Drop sub-viability fragments before any consumer sees them: a tiny
         // range in the list makes batched compress attempts fail atomically
         // (kernel validates the whole batch). Mirrors billion-context-pi.
@@ -653,15 +683,15 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // #2638: also drop remembered structurally-dead spans (kernel preview
         // returned "no new compressible messages") — a nudge advertising them
         // steers the model into an atomically-refused compress call.
-        if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
-        nudge = turn.nudge;
+        if (finalized.nudge) finalized.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(finalized.nudge.compressibleRanges), session.state.deadRefs));
+        nudge = finalized.nudge;
         session.stats.contextTokens = tokenCount;
         session.stats.contextTokensSource = tokenCountSource;
         if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isSubagentPrompt(session.meta.title)) {
             const t = deriveTitle(msgs);
             if (t) session.meta.title = t;
         }
-        log("info", diagTagSummary(turn.messages, sessionId, renderTags));
+        log("info", diagTagSummary(finalized.messages, sessionId, renderTags));
         // #2155: a self-heal-suppressed session stops nagging. #3004: the decide
         // ladder's fallback is the ONE exception — it is the failure-recovery path
         // and must reach the model even while suppression is latched, or the two
@@ -669,13 +699,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // that breaks it; release waits on compression only a nudge could prompt).
         // Self-limiting: consumeFallback resets on the same round, so at most one
         // advisory punches through per 3 consecutive decision failures.
-        const decideTier1Arm = decide !== undefined && !!turn.nudge && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
+        const decideTier1Arm = decide !== undefined && !!finalized.nudge && finalized.nudge.tier === 1 && finalized.nudge.breakdown.emergencyOverride !== 1;
         const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-        const nudgeEligible = opts.compress.injectNudge && !!turn.nudge && compressSurfaceOn && !isCompactionTrigger && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined, autoFoldFloor(session)));
+        const nudgeEligible = opts.compress.injectNudge && !!finalized.nudge && compressSurfaceOn && !isCompactionTrigger && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined, autoFoldFloor(session)));
         // #3461: pressure admitted by every standing gate but held by the backoff
         // is still an active nudge round — self-heal credit (#2155/#3004) must
         // not starve because we chose not to re-inject this round.
-        const emergencyPressureHeld = nudgeEligible && !!turn.nudge && !turn.nudge.shouldInject && emergencyNudgeForConfig(turn.nudge, loopConfig);
+        const emergencyPressureHeld = nudgeEligible && !!finalized.nudge && !finalized.nudge.shouldInject && emergencyNudgeForConfig(finalized.nudge, loopConfig);
         // #3482 Step 2.5: the ONE nudge gate (lane-decisions). The responses lane's
         // two DELIBERATE differences are explicit inputs: the compaction
         // trigger (#2155/#2432 — a trigger request never carries the nudge)
@@ -686,17 +716,17 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // turn. The ternary mirrors the old `shouldInject ||
         // emergencyNudgeArmed(...)` short-circuit exactly (same call count,
         // same first-seen arm).
-        const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
+        const nudgeEmergency = finalized.nudge === undefined || finalized.nudge.shouldInject
             ? false
-            : emergencyNudgeArmed(session, turn.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
+            : emergencyNudgeArmed(session, finalized.nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
         // #8205: hoist so the rescue grant and the modelWantsIt conjunct share
         // the SAME value — the grant must cover kernel-driven decisions
         // (shouldInject), not only the host emergency arm (see
         // breakerRescueGrant).
-        const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
+        const modelWantsIt = finalized.nudge !== undefined && (finalized.nudge.shouldInject || nudgeEmergency);
         const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
             injectNudge: opts.compress.injectNudge,
-            hasNudgePlan: !!turn.nudge,
+            hasNudgePlan: !!finalized.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
             compactionTrigger: isCompactionTrigger,
             suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
@@ -706,12 +736,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             growthFoldingArmed: growthFoldingArmed(loopConfig, codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined, autoFoldFloor(session)),
             modelWantsIt,
         });
-        const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
+        const caLine = recordNudgeObservation(sessionId, nudgeSource, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
-        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
-        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), originalMessages);
-        processedMessages = ordered.messages;
-        separatorSlots = ordered.slots;
+        log("info", diagNudge(nudgeSource, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         // #3477: consume the announced native-compaction boundary (pi session_compact
         // → /__bili/plugin/compact → markCompactionBoundary) exactly once, after the
         // post-compaction history was processed: archives the deactivated blocks,
@@ -753,7 +780,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
-                    conversation: stampEgressCitations(laneCore),
+                    // #8856: the citation tag is minted at record time
+                    // (stampEgressOpCitations in the storage layer) — the
+                    // conversation goes in as-is; the old serve-time stamper
+                    // (stampEgressCitations) is retired with the issue's three
+                    // defects (res untagged / idless exemption dead / stamped
+                    // rid ≠ recorded rid).
+                    conversation: laneCore,
                     systemText: projection.systemParts.join("\n\n"),
                     log,
                     blockLedger: egressBlockLedgerFor(session),
@@ -841,21 +874,21 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // nudge channel of their own, so this proxy-side nudge is the proactive
         // trigger (preflight alone fires only at the hard limit). Ephemeral user
         // message — not persisted, prefix-cache-anchor safe.
-        if (willInjectNudge && turn.nudge) {
+        if (willInjectNudge && finalized.nudge) {
             // #2228: model-decided timing (see prepareAnthropic for the policy):
             // gentle/over-limit T1 arms ask the model first; EMERGENCY and
             // tier>=2 keep the legacy advisory.
-            const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
+            const useDecide = decide !== undefined && finalized.nudge.tier === 1 && finalized.nudge.breakdown.emergencyOverride !== 1;
             if (useDecide && ladderMode(session.metadata) === "fallback") {
                 consumeFallback(session.metadata);
                 try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "responses");
+                    const rendered = renderNudgeText(finalized.nudge, prompts, surface?.nudgeSections, "responses");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : rebuiltInput;
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
+                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, finalized.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
                         log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rendered.text.length} chars)`);
                         nudgeOutcome = "injected";
@@ -866,7 +899,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     nudgeOutcome = "skipped";
                 }
             } else if (useDecide) {
-                const ranges = turn.nudge.compressibleRanges ?? [];
+                const ranges = finalized.nudge.compressibleRanges ?? [];
                 // Mirror the post-try strict-echo repair on the stable prefix so
                 // the side call's bytes match the main request's cache line.
                 const stableItems: ResponseInputItem[] = typeof rebuiltInput === "string"
@@ -881,7 +914,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : [...stableItems];
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
+                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), finalized.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
                         log("debug", `[${sessionId}] [inject] compress directive appended as trailing user turn`);
                         nudgeOutcome = "injected";
@@ -896,13 +929,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 }
             } else {
                 try {
-                    const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "responses");
+                    const rendered = renderNudgeText(finalized.nudge, prompts, surface?.nudgeSections, "responses");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
                         const inputItems: ResponseInputItem[] = typeof rebuiltInput === "string"
                             ? [{ type: "message", role: "user", content: rebuiltInput }]
                             : rebuiltInput;
-                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
+                        inputItems.push({ type: "message", role: "user", content: withBreakerRescueSuffix(session, withMarkerIntegrityNote(withSummaryBudgetNote(withFirstSightDrain(renderedWithPayload, finalized.nudge.reason, externalSummaryEnabled(config)), externalSummaryEnabled(config)), visibilityMarkers)) });
                         rebuiltInput = inputItems;
                         log("debug", `[${sessionId}] [inject] ephemeral nudge appended as trailing user turn (${rendered.text.length} chars)`);
                         nudgeOutcome = "injected";
@@ -1189,7 +1222,19 @@ export function prepareResponsesCompact(
         // no [ACP absorb] instruction bakes into the forged history, and run
         // the absorb view so absorbed pairs stay hidden in it (wire parity).
         const compactConfig = ccrLoopConfig(session, { ...config, absorb: undefined, egressPlaneOn: egressPlaneGateOn() });
-        const turn = core.processTurn({ messages: projection.msgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
+        // #8781 follow-up: codex is idless — the forged handoff must carry server-issued
+        // r<rid> identity, not the codec's h_ content hash, before the ARMED kernel
+        // (egressPlaneOn) tripwire sees it. Stamp the projection's messages so processTurn
+        // and the ordering repair share the r<rid> space (repair matches by id).
+        // patchResponsesInput is ID-keyed (it matches projection.msgs against the processed
+        // messages by core id), so the h_ projection vs r<rid> processed messages mismatch
+        // is real — items rebuild via coreToResponses and no-coreId slots (compaction_trigger)
+        // reorder. That mismatch is deliberate and main-lane-consistent (the main lane has
+        // patched the h_ projection against r<rid> laneCore the same way since #8774), and
+        // the snapshot stays on the projection (h_) for the same reason; both are left as-is.
+        // The forged-shape consequences are tracked in a follow-up. No-op when the plane is off.
+        const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
         session.state = turn.state;
         adoptContentStore(session, turn.contentStore);
         transformOk = true;
@@ -1200,7 +1245,7 @@ export function prepareResponsesCompact(
             return base;
         }
         const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
-        const processed = repairResponsesAssistantOrdering(stripKernelSummaries(viewed, turn.state), projection.msgs).messages;
+        const processed = repairResponsesAssistantOrdering(stripKernelSummaries(viewed, turn.state), stampedMsgs).messages;
         let output = patchResponsesInput(projection, processed);
         if (typeof output === "string") {
             session.state = prevState;

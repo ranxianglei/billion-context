@@ -416,8 +416,10 @@ export async function prepareAnthropic(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (egressPlaneGateOn() && !anthropicTitleGen) {
-            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: anthropicTitleGen })
-                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // Single egress channel: only the PLUGIN lane arms the authority
+            // seam. Anonymous proxy/idless turns are unarmed record-only (the
+            // kernel runs on their bytes, the permissive diff still records).
+            egressArmed = egressAuthorityArmed({ sideRequest: anthropicTitleGen, pluginMode });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes

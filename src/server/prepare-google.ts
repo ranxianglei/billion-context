@@ -306,8 +306,11 @@ export async function prepareGoogle(
         let egressArmed = false;
         let egressSwapApplied = false;
         if (!isTitleGen && egressPlaneGateOn()) {
-            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: isTitleGen })
-                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // Single egress channel (#8880): only the PLUGIN lane arms the
+            // authority seam. Anonymous proxy/idless turns are unarmed
+            // record-only (the kernel runs on their bytes, the permissive diff
+            // still records).
+            egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, pluginMode });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -730,15 +733,20 @@ export function prepareGoogleCountTokens(
         const { msgs } = googleToCore(parsed);
         // Read-only preview: the store rides in so placeholder substitution is
         // counted, but nothing is adopted (state is discarded here too).
-        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
+        // #8781 follow-up: the plane is ARMED here (egressPlaneOn), and an idless body
+        // arrives as an h_ content hash, which the kernel's tripwire rejects. Stamp the
+        // prospective r<rid> first so the preview counts what the plane would actually
+        // serve. No-op when the plane is off.
+        const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages, turn.state);
         const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(stripped as BiliMessage[], { model }) };
-        log("info", `[${sessionId}] countTokens pruned: ${msgs.length} → ${stripped.length} msgs`);
+        log("info", `[${sessionId}] countTokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);
         return {
             body: JSON.stringify(rebuilt),
             session,
             processedMessages: [],
-            originalMessages: msgs,
+            originalMessages: stampedMsgs,
             protocol: "google",
             stream: false,
             compressInjected: false,
