@@ -963,3 +963,64 @@ test("#7658 T11: the fork route must not leak a raw corruption error as FORK_FAI
         await h.close(h.store);
     }
 });
+
+test("#8887 T12: compress books the fold into the flow and block ledger AT COMPRESS TIME — no model turn required", async () => {
+    // The #8887 regression. On the plugin lane a compress executes host-side.
+    // Before the fix the fold only reached the kernel block ledger and its
+    // flow booking was deferred to the session's NEXT egress turn
+    // (recordEgressTurn runs there) — but an envelope client never re-sends
+    // the folded branch, so the summary never landed. The fix books the fold
+    // (summary carrier I + retired cells D-run) into egress_flow, atomically
+    // with the eg block ledger, at compress time. This asserts the booking is
+    // already present with NO model turn after the compress.
+    const logs: string[] = [];
+    const SUMMARY = "T12 summary: folded the middle cells at compress time. " + "y".repeat(64);
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "p12");
+        await settle(h.store, "p12");
+        const ustore = h.store.egressOpLogStore()!;
+        assert.equal(peekSession("p12")!.metadata.egressAuthority, true, "egress plane armed (precondition)");
+        const flowBefore = ustore.egressStateView("p12");
+        assert.ok(flowBefore.length >= 5, `seeded flow holds the cells (got ${flowBefore.length})`);
+
+        // Fold cells 2..4 (message-2/3/4) through the REAL client tool channel.
+        const snap0 = await snapshotFull(h.origin, "p12");
+        const r2 = snap0.orderedMessages[1]!.ref!;
+        const r4 = snap0.orderedMessages[3]!.ref!;
+        await compressTool(h.origin, "p12", r2, r4, SUMMARY, "call-p12-b1");
+        await settle(h.store, "p12");
+
+        // #8887: NO model turn has run since the compress — the booking must
+        // already be in the flow + block ledger.
+        const flowAfter = ustore.egressStateView("p12");
+        const carrier = flowAfter.find((r) => r.type === "acp_summary" || r.msgid.startsWith("acp_summary_"));
+        assert(carrier, "the summary carrier is booked into the flow at compress time (no turn ran)");
+        assert((carrier!.bytes ?? "").includes(SUMMARY), "the carrier row carries the summary bytes");
+
+        // The covered cells (message-2/3/4) are retired; head/tail survive.
+        const liveBytes = flowAfter.map((r) => r.bytes ?? "");
+        for (const gone of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) {
+            assert(!liveBytes.some((b) => b.includes(gone.content)), `covered cell retired by the compress-time fold: ${gone.content.slice(0, 24)}`);
+        }
+        assert(liveBytes.some((b) => b.includes(HISTORY[0]!.content)), "head cell survives the fold");
+        assert(liveBytes.some((b) => b.includes(HISTORY[4]!.content)), "tail cell survives the fold");
+
+        // The eg block ledger booked the block at the SAME time (atomic with the flow).
+        const ledger = (await rawBlockRows(h.dir, "p12", "egress_block_flow")) as Array<{ row_type: string; block_id: string }>;
+        assert(ledger.some((r) => r.row_type === "I" && r.block_id === "b1"), "the eg block ledger booked b1 at compress time (not deferred to a later turn)");
+
+        // The host-observed snapshot now shows the folded conversation.
+        const snapAfter = await snapshotFull(h.origin, "p12");
+        assert.ok(snapAfter.orderedMessages.length < snap0.orderedMessages.length, `the snapshot shrank after the compress-time fold (${snap0.orderedMessages.length} -> ${snapAfter.orderedMessages.length})`);
+        // The summary is live in the snapshot, wrapped in the kernel's
+        // "[Compressed conversation section]" header — substring, not element
+        // equality (the carrier text is acp-tagged + headered, not bare SUMMARY).
+        assert(snapAfter.messages.some((mm) => (mm.text ?? "").includes(SUMMARY)), "the snapshot shows the fold summary live");
+        const snapTexts = snapAfter.messages.map((mm) => bareText(mm.text ?? ""));
+        assert(!snapTexts.includes(HISTORY[1]!.content), "the snapshot shows the covered cell retired");
+        assert(snapTexts.includes(HISTORY[0]!.content) && snapTexts.includes(HISTORY[4]!.content), "the snapshot shows head/tail live");
+    } finally {
+        await h.close(h.store);
+    }
+});
