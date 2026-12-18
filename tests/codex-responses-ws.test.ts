@@ -302,6 +302,42 @@ test("codex WS chain: A→B stack keeps single-layer processing over one upstrea
     }
 });
 
+test("codex WS: late interrupts belong to the completed response even during the next turn (#8590)", { timeout: 30000 }, async () => {
+    const f = await fixture();
+    try {
+        await f.probe();
+        const first = completed(await f.turn([user("before-interrupt")]));
+        const interrupt = { type: "response.interrupt", response_id: first.id, mode: "discard_partial_items" };
+        const late = JSON.stringify(interrupt);
+        f.peer.send(late);
+        f.peer.send(late);
+        const next = f.exchange(f.frame([user("after-interrupt")], { previous_response_id: first.id }), f.peer);
+        f.peer.send(late);
+        const events = await next;
+        const second = completed(events);
+        assert.equal(events[0].type, "response.created");
+        assert.match(JSON.stringify(f.rows[2].request.input), /before-interrupt/);
+        assert.match(JSON.stringify(f.rows[2].request.input), /after-interrupt/);
+        completed(await f.exchange(f.frame([user("still-connected")], { previous_response_id: second.id }), f.peer));
+        assert.equal(f.rows.length, 4);
+    } finally { await f.close(); }
+});
+
+test("codex WS: malformed and unrelated interrupts still fail admission", { timeout: 30000 }, async () => {
+    const f = await fixture();
+    try {
+        await f.probe();
+        const first = completed(await f.turn([user("valid-turn")]));
+        const interrupt = { type: "response.interrupt", response_id: first.id, mode: "discard_partial_items" };
+        for (const override of [{ response_id: "other" }, { response_id: undefined }, { mode: "unknown" }, { mode: undefined }]) {
+            const [error] = await f.exchange(JSON.stringify({ ...interrupt, ...override }), f.peer);
+            assert.equal(error.status, 400);
+            assert.equal((error.error as Item).code, "invalid_request");
+        }
+        assert.equal(f.rows.length, 2);
+    } finally { await f.close(); }
+});
+
 test("codex WS: later turns replay full history; no previous_response_id is ever sent", { timeout: 30000 }, async () => {
     const f = await fixture();
     try {
@@ -384,7 +420,7 @@ test("codex WS: a late interrupt leaves the next turn and its checkpoint intact 
     try {
         await f.probe();
         const first = completed(await f.turn([user("before-interrupt")]));
-        f.peer.send(JSON.stringify({ type: "response.interrupt" }));
+        f.peer.send(JSON.stringify({ type: "response.interrupt", response_id: first.id, mode: "discard_partial_items" }));
         const next = f.frame([user("after-interrupt")], { previous_response_id: first.id });
         const events = await f.exchange(next, f.peer);
         assert.equal(completed(events).status, "completed");

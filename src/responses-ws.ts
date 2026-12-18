@@ -780,6 +780,7 @@ export class ResponsesWsSession implements WsBridgeSession {
     private readonly history = new ResponsesWsHistory();
     private readonly budget = limitsReceiveBytes();
     private active?: ResponsesWsResponse;
+    private lastCompletedId?: string;
     private busy = false;
 
     constructor(private readonly context: WsBridgeContext) {
@@ -790,7 +791,12 @@ export class ResponsesWsSession implements WsBridgeSession {
     onMessage(data: Buffer, binary: boolean): void {
         const peer = this.context.peer;
         if (binary) { peer.close(1003, "Responses requires text frames"); return; }
-        if (this.busy) { this.context.log("warn", "client rejected reason=response-in-progress"); peer.send(errorFrame("response_in_progress", "Only one active response is supported", 409)); return; }
+        const rejectConcurrent = (): void => {
+            this.context.log("warn", "client rejected reason=response-in-progress");
+            peer.send(errorFrame("response_in_progress", "Only one active response is supported", 409));
+        };
+        const codex = this.context.codec.name === codexResponsesCodec.name;
+        if (this.busy && !codex) return rejectConcurrent();
         // Each admission failure names its own branch on the wire AND in the log:
         // the old shared "invalid_request" / "Invalid or oversized" bucket (#2126)
         // hid whether the client sent an unsupported event, an unsupported
@@ -808,12 +814,18 @@ export class ResponsesWsSession implements WsBridgeSession {
         let deltaContinuation: { id: string; tail: unknown[] } | undefined;
         try {
             const rawFrame: unknown = JSON.parse(data.toString());
-            // Codex can interrupt after response.completed. With no active response,
-            // an error here would be consumed by the next turn on this socket (#8590).
-            if (this.context.codec.name === codexResponsesCodec.name && object(rawFrame) && rawFrame.type === "response.interrupt") {
-                this.context.log("debug", "ignored response.interrupt on idle Codex socket");
+            // Codex can drain A after its terminal was sent, even while B is
+            // starting. A stray error here would be consumed as B's result.
+            // The client-visible completion can precede dispatch settlement
+            // and can outlive the bounded replay checkpoint.
+            if (codex && object(rawFrame) && rawFrame.type === "response.interrupt"
+                && rawFrame.mode === "discard_partial_items" && typeof rawFrame.response_id === "string"
+                && rawFrame.response_id.length > 0
+                && (rawFrame.response_id === this.lastCompletedId || rawFrame.response_id === this.active?.response?.id)) {
+                this.context.log("debug", "ignored late interrupt for completed Codex response");
                 return;
             }
+            if (this.busy) return rejectConcurrent();
             if (!object(rawFrame) || rawFrame.type !== "response.create") {
                 refuse("invalid_request", `expected a response.create frame, got ${describeEventType(rawFrame)}`, 400);
                 return;
@@ -861,6 +873,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                 return;
             }
         } catch (error) {
+            if (this.busy) return rejectConcurrent();
             if (error instanceof Error && error.message === "previous_response_not_found") {
                 refuse("previous_response_not_found", "Send full input without previous_response_id", 400);
                 return;
@@ -923,7 +936,10 @@ export class ResponsesWsSession implements WsBridgeSession {
                                 // #3342: even a no-generation warmup must establish a usable
                                 // client checkpoint, so a later previous_response_id
                                 // continuation resolves instead of throwing not_found.
-                                if (frame.type === "response.completed" && object(frame.response)) this.history.commit(body, frame.response);
+                                if (frame.type === "response.completed" && object(frame.response)) {
+                                    this.lastCompletedId = typeof frame.response.id === "string" ? frame.response.id : undefined;
+                                    this.history.commit(body, frame.response);
+                                }
                             }
                         }
                         if (done) break;
@@ -987,6 +1003,7 @@ export class ResponsesWsSession implements WsBridgeSession {
                 this.context.log("warn", `exchange failed phase=dispatch terminal=${res.terminal}`);
                 if (!res.writableEnded) res.end();
             } finally {
+                if (res.response) this.lastCompletedId = typeof res.response.id === "string" ? res.response.id : undefined;
                 this.active = undefined;
                 this.busy = false;
             }
