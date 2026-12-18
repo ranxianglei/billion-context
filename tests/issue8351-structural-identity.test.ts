@@ -78,6 +78,16 @@ function readFlow(db: Db, sessionId: string) {
     }>;
 }
 
+// #8856: recorded bytes now carry the record-time citation tag (the ledger's
+// bytes win at swap time, so the served core shows the tag too). Split the
+// leading tag off to compare the semantic content, and pin that the tag
+// declares the row's OWN ledger rid (the owner's assertion, applied to the
+// served bytes).
+function splitLeadingTag(text: string): { ref: string | null; rest: string } {
+    const m = /^\x3cacp\b[^>]*>([^\x3c]*)\x3c\/acp>\n?/.exec(text);
+    return m ? { ref: m[1], rest: text.slice(m[0].length) } : { ref: null, rest: text };
+}
+
 function callRow(rows: EgressViewRow[]) {
     return rows.find((row) => {
         try {
@@ -114,7 +124,7 @@ function recordTurn(store: EgressOpLogStore, sessionId: string, conversation: Bi
 // tests pin the same contract through the production call itself: the
 // outcome's recordCore IS the conversation, an empty base means undefined
 // prev, recordCore null means the lane skips the record entirely.
-function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean; retireAll?: boolean } = {}) {
+function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean } = {}) {
     if (outcome.recordCore === null) return null;
     return recordEgressTurnSafely(store, sessionId, {
         prev: outcome.base.length > 0 ? outcome.base : undefined,
@@ -141,7 +151,8 @@ test("#8351 order A: a renumbered compress call keeps its own ledger row", () =>
         assert.ok(next.swappedCore !== null);
         const servedCall = next.swappedCore.find((message) => message.toolCallId === "call_c2" && message.role === "assistant");
         assert.ok(servedCall, "the compress call survives the swap");
-        assert.equal(servedCall.text, "CALL", "the call is not replaced by the adjacent text row");
+        const servedTag = splitLeadingTag(servedCall.text ?? "");
+        assert.equal(servedTag.rest, "CALL", "the call is not replaced by the adjacent text row");
         assert.equal(servedCall.id, "m2#p2", "the served call keeps its original ledger part identity");
         assert.ok(recordOutcome(H.store, sessionId, next) !== null);
 
@@ -149,6 +160,7 @@ test("#8351 order A: a renumbered compress call keeps its own ledger row", () =>
         const storedCall = callRow(rows);
         assert.ok(storedCall, "the compress call remains in the materialized ledger");
         assert.equal(typeof storedCall.rid, "number");
+        assert.equal(servedTag.ref, null, "#8856 exemption: the tool-call row's text IS its wire arguments (kernel wire parsers emit `arguments: m.text`) — never tagged; every OTHER row type carries a tag declaring its own rid");
         assert.deepEqual(deletesCovering(readFlow(H.db, sessionId), storedCall.rid!), [], "no D op retires the compress call");
         assert.equal(rows.filter((row) => row.role === "tool").length, 1, "the receipt remains paired with its call");
     } finally {
@@ -173,13 +185,15 @@ test("#8351 order B: trimming reasoning then renumbering does not orphan the rec
         assert.ok(renumbered.swappedCore !== null);
         const servedCall = renumbered.swappedCore.find((message) => message.toolCallId === "call_c2" && message.role === "assistant");
         assert.ok(servedCall);
-        assert.equal(servedCall.text, "CALL");
+        const servedTag = splitLeadingTag(servedCall.text ?? "");
+        assert.equal(servedTag.rest, "CALL");
         assert.ok(recordOutcome(H.store, sessionId, renumbered) !== null);
 
         const rows = readState(H.db, sessionId);
         const storedCall = callRow(rows);
         assert.ok(storedCall, "the compress call survives both transitions");
         assert.equal(typeof storedCall.rid, "number");
+        assert.equal(servedTag.ref, null, "#8856 exemption: the tool-call row's text IS its wire arguments (kernel wire parsers emit `arguments: m.text`) — never tagged; every OTHER row type carries a tag declaring its own rid");
         assert.deepEqual(deletesCovering(readFlow(H.db, sessionId), storedCall.rid!), [], "the call rid is never deleted");
         assert.equal(rows.filter((row) => row.role === "tool").length, 1);
     } finally {
