@@ -1,10 +1,12 @@
-// #7574 (review of PR #6785), end to end with a live proxy. Since #8821
-// arm-all (#8854) EVERY wire lane arms the egress authority — a plain
-// session's op log is no longer a record-only mirror, so a damaged log
-// costs the turn on every lane (ruling 7439-5: never silently serve from
-// client bytes); the record-only "turn not recorded" degrade survives for
-// internal sidecars only. What #7574 pinned still holds: the operator has
-// a way out — `GET /__bili/egress/latches` lists the stuck sessions,
+// #7574 (review of PR #6785), end to end with a live proxy. The single
+// egress channel change (2026-12-18) removed the proxy/idless authority
+// lane: ONLY the pinned plugin lane arms the egress authority now. A plain
+// (anonymous proxy / idless) session is record-only again — a damaged log
+// does NOT cost its turn (the record degrades to the client's bytes) and it
+// is never latched. The pinned plugin lane keeps ruling 7439-5 (never
+// silently serve from client bytes): a damaged log costs the turn. What
+// #7574 pinned still holds for the authority lane: the operator has a way
+// out — `GET /__bili/egress/latches` lists the stuck sessions,
 // `POST /__bili/egress/reset` drops the damaged log, and the next turn
 // starts a fresh one from the client's conversation.
 
@@ -33,7 +35,7 @@ function listen(server: http.Server): Promise<void> {
 const msg = (role: "user" | "assistant", i: number) =>
     ({ role, content: `${role}-message-${i} ${"x".repeat(64)}-${i}` });
 
-test("#7574 a damaged op log costs the turn on every authority lane (all wire lanes since #8821 arm-all); the operator can reset it", async () => {
+test("#7574 a damaged op log costs the turn on the plugin (authority) lane; the record-only plain lane keeps flowing; the operator can reset it", async () => {
     const dir = mkdtempSync(join(tmpdir(), "egress-recovery-7574-"));
     test.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
@@ -134,9 +136,11 @@ test("#7574 a damaged op log costs the turn on every authority lane (all wire la
             }
         };
 
-        // 1. a plain session on the anthropic wire: since the arm-all the log
-        //    IS its authority — a damaged log costs the turn and latches,
-        //    exactly like the pinned lane below.
+        // 1. a plain (anonymous proxy / idless) session on the anthropic wire:
+        //    the single-channel change REMOVED the proxy authority lane — it is
+        //    record-only now. A damaged op-log does NOT cost the turn (the
+        //    record degrades to the client's bytes) and the session is never
+        //    latched. Only the pinned plugin lane below is an authority lane.
         const a1 = await postAnthropic("an-plain", [msg("user", 0)]);
         assert.equal(a1.status, 200, `plain anthropic turn (got ${a1.status}: ${a1.text.slice(0, 200)})`);
         await settle("an-plain");
@@ -144,15 +148,14 @@ test("#7574 a damaged op log costs the turn on every authority lane (all wire la
         await corrupt("an-plain");
         logs.length = 0;
         const a2 = await postAnthropic("an-plain", [msg("user", 0), msg("assistant", 1), msg("user", 2)]);
-        assert.notEqual(a2.status, 200, `the plain session's damaged authority log costs the turn (#8821 arm-all; got ${a2.status}: ${a2.text.slice(0, 200)})`);
-        assert.ok(logs.some((l) => l.includes("an-plain") && l.includes("refusing to run on client bytes")), `the refusal is logged (log: ${logs.filter((l) => l.includes("an-plain")).slice(-4).join(" | ")})`);
+        assert.equal(a2.status, 200, `the record-only plain turn is NOT cost by a damaged log — the proxy authority channel is gone (got ${a2.status}: ${a2.text.slice(0, 200)})`);
+        assert.ok(!logs.some((l) => l.includes("an-plain") && l.includes("refusing to run on client bytes")), "no authority refusal — the plain lane is record-only, not an authority lane");
         const list0 = await admin("GET", "/__bili/egress/latches");
         assert.equal(list0.status, 200);
-        assert.deepEqual(list0.json.latched.map((l: { sessionId: string }) => l.sessionId), ["an-plain"], "the stuck plain session is listed for the operator");
+        assert.deepEqual(list0.json.latched.map((l: { sessionId: string }) => l.sessionId), [], "the record-only plain session is never latched");
 
-        // 1b. the operator resets the plain session too: the damaged log is
-        //     dropped and the next turn re-bootstraps from the client's
-        //     conversation (same operator path as the pinned lane below).
+        // 1b. the operator can still reset the plain session's damaged log:
+        //     the rows are dropped and the record-only lane keeps recording.
         const resetPlain = await admin("POST", "/__bili/egress/reset", { sessionId: "an-plain" });
         assert.equal(resetPlain.status, 200, JSON.stringify(resetPlain.json));
         assert.deepEqual(resetPlain.json, { ok: true, hadLog: true, sessionLoaded: true });
@@ -160,9 +163,8 @@ test("#7574 a damaged op log costs the turn on every authority lane (all wire la
         logs.length = 0;
         const a3 = await postAnthropic("an-plain", [msg("user", 0), msg("assistant", 1), msg("user", 2)]);
         assert.equal(a3.status, 200, `the plain turn after the reset succeeds (got ${a3.status}: ${a3.text.slice(0, 200)})`);
-        assert.ok(logs.some((l) => l.includes("an-plain") && l.includes("egress-authority: bootstrap")), "and the log is rebuilt from the client's conversation");
         await settle("an-plain");
-        assert.ok(flowRows("an-plain") >= 1, "the new log holds the conversation");
+        assert.ok(flowRows("an-plain") >= 1, "the record-only lane keeps recording after the reset");
 
         // 2. a pinned session: the log IS its authority — the turn fails and
         //    the session shows up on the operator's list.

@@ -260,8 +260,8 @@ export interface EgressViewRow {
      *  it to "req"); rows coming from the store always carry it. */
     direction?: "req" | "res";
     /** #8774: TRANSIENT (never persisted) — the rid the row's OWN leading
-     *  acp tag declares (the tag stampEgressCitations mints from the row's
-     *  rid, #8759). diffEgressView's rid-first pass reads it: a declared rid
+     *  acp tag declares (the tag stampEgressOpCitations mints from the row's
+     *  rid at record time — #8759, #8856). diffEgressView's rid-first pass reads it: a declared rid
      *  that hits a live prev row IS that row (identity first, change
      *  detection second); a miss or the absence of a tag falls through to
      *  the structural match. Set by buildEgressViewRows; rows read from the
@@ -485,26 +485,22 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
 
 /** Deterministic diff between two consecutive views (owner design, 4 upper
  * cases: tail append / nudge appear+vanish / fold replace / content edit).
- * The diff keys on STRUCTURAL identity OCCURRENCE + bytes.
+ * The diff keys on RID identity (the server-issued row number) + bytes.
+ * Ruling 2026-12-18 (egress rid-only): rid IS the row identity. A next row
+ * whose tag declares a rid binds to the prev row carrying that rid — and the
+ * binding must agree on msgid TOO (rid and msgid are two identity fields; a
+ * tag pointing at a live row of a different msgid is forged/stale and does not
+ * bind). Bytes differ → U; otherwise the row is unchanged. Rows that do not
+ * bind enter fresh (I); their prev counterparts retire (D-runs). The system
+ * row (rid 0) is position-matched and never retired.
  *
- * Spine = a monotonically increasing subsequence of `next` matched to
- * SPECIFIC prev occurrences (greedy pointer scan, O(n+m); any monotone
- * sub-spine replays equivalently, the greedy one is what this implementation
- * picks). Matching is OCCURRENCE-AWARE, not first-wins on the structural key
- * (#7851/#8351): a collision pair (two prev rows, same structural key, distinct
- * rids) is addressed per occurrence — a next row prefers the occurrence whose
- * bytes agree (the survivor keeps its own rid, a pure -D), else the first
- * occurrence after the pointer (structural-key-only, so a content edit still
- * emits a U). Views with one row per structural key match as before.
- * Spine rows with CHANGED BYTES (direct inequality — no hash) emit +U;
- * everything else emits -D (maximal contiguous runs in PREV order) plus +I
- * in NEXT order with the preceding row as anchor. egressReplay(prev, diff)
- * always reproduces `next` exactly.
- *
- * Moves (same msgid, new position) are deliberately expressed as D+I — there
- * is no M op; the msgid stays the identity through both ops, and the NEW
- * rid the D+I takes is the message's number from then on (the old rid stays
- * retired — never re-issued).
+ * Consequence of dropping the structural-key / occurrence / monotonicity
+ * spines: the binding pass follows rid VALUE, not position. A next view that
+ * REORDERS existing rid-tagged rows therefore binds to a non-monotonic spine —
+ * a pure reorder emits no ops and the ledger keeps its canonical (prev) order,
+ * so egressReplay(prev, diff) reproduces the LEDGER order, not the client's
+ * reordered view. Real conversations append (monotonic), so reorder is an
+ * accepted edge case under rid-only, not silently repaired.
  */
 /**
  * #8351: STRUCTURAL row-identity key for the egress ledger. The positional
@@ -571,7 +567,7 @@ export function egressStructKeys(rows: EgressViewRow[]): string[] {
     });
 }
 
-export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; retireAll?: boolean }): EgressOp[] {
+export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
     // log gets a fresh rid — dense from 1 over ADDRESSABLE messages, strictly
@@ -594,57 +590,19 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             rid = r.rid;
         }
     }
-    // OCCURRENCE-AWARE SPINE (2026-11-27, #7851): a msgid can appear MORE
-    // THAN ONCE in prev when the host minted a collision pair (same msgid,
-    // distinct rids). Keying the spine on msgid (first-wins) made the two
-    // rows indistinguishable — deleting one of the pair left the survivor
-    // "spine" for BOTH, so the D-run never fired (ghost row) and the U wrote
-    // to the first row's rid with the second's bytes (content mismatch).
-    // Match each next row to a SPECIFIC prev occurrence instead: prefer the
-    // occurrence whose bytes agree (the survivor keeps its own rid — a pure
-    // -D, no spurious U), else the first occurrence after the pointer
-    // (structural-key-only, so a content edit still emits a U). Views
-    // with one row per structural key match as before.
-    // #8098 (T1 review finding 4): the spine must not pair a part-structure
-    // change (single row → head+#pN under one element id) with the old row as
-    // a byte-drift U. The structural key keeps single/split shape distinct, so
-    // the old row retires as a D (the D-gate's sibling exemption covers the
-    // element's surviving parts) and the new part rows enter as I.
-    // STRUCTURAL ROW IDENTITY (#8351): the spine keys on toolCallId for tool
-    // rows and element shape + contentType for text and reasoning. This
-    // survives a volatile reasoning part disappearing; the old positional key
-    // shifted the call onto the text row and deleted the summary carrier. One
-    // row becoming several parts still changes the non-tool shape key, so
-    // #8098-13 remains a D+I rather than an update. The swap in
-    // egress-lane-io.ts uses the same identity definition before the diff.
-    const prevKeys = egressStructKeys(prev);
-    const nextKeys = egressStructKeys(next);
-    const prevOcc = new Map<string, number[]>();
-    prev.forEach((r, i) => {
-        const k = prevKeys[i];
-        const occs = prevOcc.get(k);
-        if (occs) occs.push(i);
-        else prevOcc.set(k, [i]);
-    });
-    // RID-FIRST IDENTITY (#8774): identity BEFORE change detection. A next
-    // row whose text carries the server-issued rid in its own leading acp
-    // tag (the tag stampEgressCitations mints from the row's rid, #8759) IS
-    // the live prev row with that rid — a rid hit means "same row, compare
-    // the bytes", never "retire + re-insert". Five guards keep a foreign tag
-    // (client ref-space collision) from binding the wrong row: the structural
-    // key must agree too (a rid hit on a
-    // different element falls through to the structural passes), the binding
-    // stays monotonic within the pass (the COMPOSITE spine's order-preserving
-    // guarantee is finished by the repair below — together they make the
-    // replay reproduce `next` exactly), a consumed occurrence never binds
-    // twice, a tag never binds across the req/res direction boundary, and
-    // the declared rid must sit at the row's own occurrence RANK inside the
-    // structural-key group (review F1: a rid declared at a different rank
-    // describes a DIFFERENT occurrence of the collision group, the bytes then
-    // necessarily differ, and the resulting U is a 500 on an armed turn / a
-    // dropped stray on record-only). Untagged rows (idless/proxy lanes never get
-    // tags; incremental clients send only new messages) skip this pass
-    // entirely — they keep the structural matching below.
+    // RID-ONLY IDENTITY (ruling 2026-12-18): rid IS the row identity. A next
+    // row whose text carries the server-issued rid in its own leading acp tag
+    // (the tag stampEgressCitations mints from the row's rid) IS the live prev
+    // row with that rid — a rid hit means "same row, compare the bytes", never
+    // "retire + re-insert". The occurrence-aware structural spine
+    // (#7851/#8098/#8351), the bytes-equal pin and positional fallback (PASS
+    // 1/2), the occurrence-rank guard, and the composite monotonicity repair
+    // are all REMOVED: they were fallbacks that let a row bind WITHOUT a
+    // declared rid and masked a missing identity. A row binds only by the rid
+    // its tag declares (the binding pass below); a row that declares no rid
+    // does not bind — it enters fresh (I) and its prev counterpart retires (D).
+    // egressStructKeys stays exported (the swap layer + its unit test still use
+    // the same identity definition).
     //
     // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
     // that declares NO row identities (no next row carries a rid tag) retires
@@ -654,17 +612,8 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // the armed gate allows for rid 0). A create WITH rid tags takes the
     // rid-first pass: tagged rows keep their identity ("create 有 rid→更新
     // rid"); old rows the create does not cite retire via the D-run.
-    // retireAll (#8854 review P0-1): the surgery turn's client bytes ARE the
-    // new truth. The reanchor form above cannot express that for an idless
-    // client whose kernel output carries ref tags (renderTags stamps every
-    // row, tagged or not) — `next.some(declaredRid)` is then always true and
-    // the structural pass "matches" the edited rows onto shifted prev rows,
-    // emits U, and the no-U contract drops it: the log never re-anchors and
-    // the divergence recurs every turn. An explicit retireAll (recorded only
-    // for a verified per-slot divergence) retires every row unconditionally.
-    const forceRetire = opts?.retireAll === true
-        || (opts?.reanchor === true
-            && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined));
+    const forceRetire = opts?.reanchor === true
+        && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
     const spinePrev = new Map<number, number>();
     const consumed = new Set<number>();
     if (forceRetire) {
@@ -684,165 +633,61 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             const r = prev[i];
             if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) prevByRid.set(r.rid, i);
         }
-        // #8774 review F1: occurrence RANK of every row inside its own
-        // structural-key group (arrival order). The rid-first guard below only
-        // binds a declared rid when the row sits at the rid's own rank: a rid
-        // declared at a different rank describes a DIFFERENT occurrence of the
-        // group, and binding it would compare bytes the rid never described (a
-        // rank mismatch falls through to the structural passes).
-        const prevRank = new Map<number, number>();
-        {
-            const seen = new Map<string, number>();
-            for (let i = 0; i < prev.length; i++) {
-                const k = prevKeys[i]!;
-                const r = seen.get(k) ?? 0;
-                prevRank.set(i, r);
-                seen.set(k, r + 1);
-            }
-        }
-        const nextRank = new Map<number, number>();
-        {
-            const seen = new Map<string, number>();
-            for (let j = 0; j < next.length; j++) {
-                const k = nextKeys[j]!;
-                const r = seen.get(k) ?? 0;
-                nextRank.set(j, r);
-                seen.set(k, r + 1);
-            }
-        }
-        // Every binding the three passes make, tagged by pass strength:
-        // 0 = rid-first (a client-declared identity — strongest), 1 = PASS 1
-        // bytes-equal pin, 2 = PASS 2 fallback. The composite monotonicity
-        // repair at the end of this branch consumes it.
-        const bindings: Array<{ j: number; i: number; pass: number }> = [];
-        let lastBound = -1;
+        // [rid-only ruling 2026-12-18] occurrence-rank maps removed with the
+        // structural spine — rid is the identity, there is no rank to check.
+        // RID-ONLY binding (ruling 2026-12-18): a declared rid binds the prev
+        // row with that rid — rid IS the identity. The structural-key spine,
+        // occurrence-rank guard and monotonicity repair are REMOVED: those were
+        // fallbacks that let a row bind WITHOUT a declared rid and masked a
+        // missing identity. A consumed row never binds twice (bijection).
+        // Untagged rows (declaredRid undefined) do not bind here — they enter
+        // fresh (I) below and their prev counterpart retires (D). The #8841
+        // direction and fork-cutoff guards are KEPT: they prevent a WRONG bind
+        // (cross-direction / post-fork-point), they are not identity fallbacks.
+        // They narrow WHERE a declared rid may bind; they never create a bind.
         for (let j = 0; j < next.length; j++) {
             const r = next[j];
-            if (r.declaredRid === undefined || r.msgid === EGRESS_SYSTEM_MSGID) continue;
-            const i = prevByRid.get(r.declaredRid);
-            if (i === undefined || consumed.has(i) || i <= lastBound) continue;
-            if (nextKeys[j] !== prevKeys[i]) continue; // foreign tag: rid collision across elements
-            // #8774: identity never crosses DIRECTION — a 'req' row is not an
-            // edited 'res' row (the server never rewrites captured bytes) and
-            // vice versa. A tag riding the wrong kind of row falls through to
-            // the structural passes (the D-gate protects it downstream).
+            if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+            const bindRid = r.declaredRid ?? r.rid;
+            if (bindRid === undefined) continue;
+            const i = prevByRid.get(bindRid);
+            if (i === undefined || consumed.has(i)) continue;
+            // rid and msgid are two identity fields and a binding must agree on
+            // BOTH. A tag whose rid points at a live row with a DIFFERENT msgid
+            // is forged/stale: binding it would emit a U whose msgid contradicts
+            // its rid, which egressReplay rejects (EgressStateCorruptError) and
+            // wedges the ledger. Skip — the row enters fresh (I), the mismatched
+            // prev retires (D).
+            if (prev[i].msgid !== r.msgid) continue;
+            // #8841: never bind to an occurrence from a different direction.
             const pd = prev[i].direction;
             if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
-            // #8774 review F1: rank guard — the declared rid must be the SAME
-            // structural-key occurrence as this row's arrival rank (see the
-            // rank maps above). A mismatch means the rid describes a DIFFERENT
-            // occurrence of this group than this row; binding anyway would emit
-            // a U on bytes the rid never described (armed 500 / record-only stray drop).
-            if (prevRank.get(i) !== nextRank.get(j)) continue;
+            // #8841: a fork child never binds a fresh row onto a post-fork-point
+            // occurrence (the parent's tail is not the child's lineage).
+            const cut = opts?.matchCutoffRid;
+            if (cut !== undefined && cut > 0 && typeof prev[i].rid === "number" && prev[i].rid > cut) continue;
             spinePrev.set(j, i);
             consumed.add(i);
-            lastBound = i;
-            bindings.push({ j, i, pass: 0 });
         }
-        // TWO-PASS SPINE MATCHING (2026-12-10, server-issued identity review C1):
-        // PASS 1 — bytes-equal POSITIONAL pin (order-preserving, #7851 occurrence
-        // semantics). A next row whose bytes exactly equal a prev occurrence strictly
-        // after the pointer is the same content in the same relative order: pin it to
-        // that rid. This is what keeps a mid-conversation insertion from shifting the
-        // positional consumption and re-binding a stable row's rid onto different
-        // content (the pre-fix single pass let an inserted row's fallback steal the
-        // next stable row's occurrence, cascading every rid after it onto the wrong
-        // bytes — silent permanent corruption on unarmed record-only idless turns).
-        // Rows that cannot pin positionally — reordered past the pointer (moves), or
-        // new/edited content — are left for pass 2.
-        // PASS 2 — positional fallback for the rows pass 1 left (new or edited
-        // content). An occurrence is eligible ONLY if its bytes do NOT appear in any
-        // still-unmatched next row of the same structural key: an occurrence whose
-        // bytes a stable/moved row will claim belongs to that row (a moved row retires
-        // its old rid and re-enters on a fresh one — move=D+I; a byte-identical
-        // survivor must never be stolen by a fallback match). A genuinely new or edited
-        // row (its bytes appear nowhere among its key group's unmatched rows) takes the
-        // first unclaimed occurrence → U (edit) — or falls through to I (new). Identical
-        // bytes imply an identical structural key (bytes carry the full record incl. the
-        // element id the key is derived from), so a flat byte-set never cross-claims.
-        let p = -1;
+        // System row (rid 0): positional carrier match — it is never retired and
+        // declares no rid, so the rid pass above skips it.
         for (let j = 0; j < next.length; j++) {
             const r = next[j];
-            // A rid-first binding is an identity claim — the structural pass
-            // must never re-point it (only rows the rid-first pass left
-            // unbound are eligible here; PASS2 already skips bound rows).
-            if (spinePrev.has(j)) continue;
-            const occs = prevOcc.get(nextKeys[j]);
-            if (!occs) continue;
-            for (const i of occs) {
-                if (i > p && !consumed.has(i) && prev[i].bytes === r.bytes) {
+            if (r.msgid !== EGRESS_SYSTEM_MSGID || spinePrev.has(j)) continue;
+            for (let i = 0; i < prev.length; i++) {
+                if (!consumed.has(i) && prev[i].msgid === EGRESS_SYSTEM_MSGID) {
                     spinePrev.set(j, i);
                     consumed.add(i);
-                    p = i;
-                    bindings.push({ j, i, pass: 1 });
                     break;
                 }
             }
         }
-        const unmatched: number[] = [];
-        for (let j = 0; j < next.length; j++) if (!spinePrev.has(j)) unmatched.push(j);
-        const unmatchedBytes = new Set<string>();
-        for (const j of unmatched) unmatchedBytes.add(next[j].bytes);
-        for (const j of unmatched) {
-            const r = next[j];
-            const occs = prevOcc.get(nextKeys[j]);
-            if (!occs) continue;
-            let match = -1;
-            for (const i of occs) {
-                if (consumed.has(i)) continue;
-                if (unmatchedBytes.has(prev[i].bytes)) continue; // claimed by a stable/moved row
-                match = i;
-                break;
-            }
-            if (match !== -1) {
-                spinePrev.set(j, match);
-                consumed.add(match);
-                bindings.push({ j, i: match, pass: 2 });
-            }
-        }
-        // COMPOSITE-SPINE MONOTONICITY REPAIR (#8774 review M1): each pass
-        // guards its OWN order (rid-first: lastBound; PASS 1: the greedy
-        // pointer; PASS 2: occurrence claims), but the COMPOSITE spine can
-        // cross — a PASS 1 pin may re-point a row BELOW a rid-first claim
-        // (the swap shape: a tagged reorder would otherwise emit ZERO ops and
-        // the replay diverges from `next` permanently — silent, no fault, no
-        // self-heal), and a PASS 2 fallback can bind below an earlier pin.
-        // The contract is the composite: the spine stays an order-preserving
-        // subsequence so the replay reproduces `next` exactly. Fast path: one
-        // O(n) monotonicity check (the normal append-only shape never trips
-        // it — the repair never runs). On a violation, re-select by strength:
-        // rid-first (a client-declared identity) outranks the structural
-        // passes; among equals the earlier j wins. A dropped binding's row
-        // re-enters as I and its prev occurrence retires through the D-run
-        // (move = D+I) — exactly the untagged path's move semantics.
-        let lastI = -1;
-        let crossed = false;
-        for (let j = 0; j < next.length; j++) {
-            const i = spinePrev.get(j);
-            if (i === undefined) continue;
-            if (i <= lastI) { crossed = true; break; }
-            lastI = i;
-        }
-        if (crossed) {
-            const sorted = [...bindings].sort((a, b) => a.j - b.j);
-            const accepted: Array<{ j: number; i: number; pass: number }> = [];
-            for (const b of sorted) {
-                // Evict weaker tails until b fits or the chain is empty; a
-                // weaker (or same-pass-later) b is dropped instead.
-                while (accepted.length > 0 && b.i <= accepted[accepted.length - 1]!.i) {
-                    const tail = accepted[accepted.length - 1]!;
-                    if (b.pass >= tail.pass) break; // b is weaker: drop b
-                    accepted.pop();                 // b is stronger: evict the tail, retry b
-                }
-                if (accepted.length === 0 || b.i > accepted[accepted.length - 1]!.i) accepted.push(b);
-            }
-            spinePrev.clear();
-            consumed.clear();
-            for (const a of accepted) {
-                spinePrev.set(a.j, a.i);
-                consumed.add(a.i);
-            }
-        }
+        // [rid-only ruling 2026-12-18] TWO-PASS spine matching (bytes-equal pin +
+        // positional fallback) REMOVED — a row binds only by its declared rid now.
+        // [rid-only ruling 2026-12-18] composite-spine monotonicity repair REMOVED.
+        // Binding follows rid VALUE, not position, so a reordered next view binds to
+        // a non-monotonic spine and the ledger keeps its canonical order — reorder
+        // is an accepted edge case under rid-only, not repaired (see module doc).
     }
     const matchedPrev = new Set<number>();
     for (const i of spinePrev.values()) matchedPrev.add(i);
@@ -1259,52 +1104,6 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             db.prepare(`UPDATE egress_state SET ${sets.join(", ")} WHERE session_id = ? AND rid = ?`).run(...params, sessionId, op.rid);
         }
     }
-}
-
-/** Append a batch of ops to BOTH planes (flow append + state apply) in ONE
- * transaction. #7574: the batch is replayed against the live view as it is
- * inside that transaction BEFORE anything is written — an op whose anchor
- * or target is not there is refused (EgressStateCorruptError) instead of
- * being stored as the row that breaks every later read. After the apply,
- * the state's row count is asserted to equal the stamped view's length
- * (7773 §6 invariant 2, enforced at every write). Returns the assigned
- * op_seqs in input order.
- *
- * 2026-11-28 owner ruling (discussions/7903): rids are ONE-SHOT. Besides
- * the replay's live-duplicate check, this boundary refuses an I whose rid
- * sits at or below the flow's rid frontier — the flow is append-only and
- * never deletes, so MAX(rid) over it sees every rid the session has ever
- * issued, retired rows included. Re-using a spent number (the 2026-11-28
- * incident class) is a hard error here, nothing written. */
-export function egressStateAppend(
-    db: SqliteDatabase,
-    sessionId: string,
-    ops: EgressOp[],
-    nowMs: number,
-): number[] {
-    if (ops.length === 0) return [];
-    return db.transaction(() => {
-        const seqs = nextSeqs(db, sessionId);
-        const frontier = egressRowHighWater(db, sessionId);
-        for (const op of ops) {
-            if (op.type === "I" && op.msgid !== EGRESS_SYSTEM_MSGID && op.rid <= frontier) {
-                throw new EgressStateCorruptError(
-                    sessionId,
-                    `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,
-                );
-            }
-        }
-        const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
-        writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
-        applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
-        const n = db
-            .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")
-            .get(sessionId) as { c: number };
-        if (Number(n.c) !== stamped.length) {
-            throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
-        }
-        return Array.from({ length: ops.length }, (_, i) => seqs.opSeq + i);
-    });
 }
 
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that

@@ -73,6 +73,13 @@ function close(H: Harness): void {
 }
 
 const M = (id: string, text: string, role = "user") => ({ id, role, contentType: "text", text });
+// [rid-only ruling 2026-12-18] production's stampEgressCitations mints a
+// leading acp citation tag carrying the row's rid (the row's IDENTITY under
+// rid-only diff). These tests call recordEgressTurn directly, bypassing that
+// stamping — so to exercise the real rid-binding path (rather than the
+// untagged churn path) the rows are tagged here with the rid the diff will
+// assign them positionally on turn 1 (system=0, then 1,2,3… in order).
+const TAG = (rid: number, tokens = 177) => `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 
 test("buildEgressViewRows: deterministic, system row first, content-edit visible", () => {
     const conv = [M("a", "hello"), M("b", "world", "assistant")];
@@ -129,14 +136,14 @@ test("recording: turn1 = full +I batch; turn2 tail append = exactly one +I", () 
     const H = open();
     try {
         const S = "sess-r1";
-        const t1 = [M("a", "one"), M("b", "two", "assistant")];
+        const t1 = [M("a", TAG(1) + "one"), M("b", TAG(2) + "two", "assistant")];
         let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: t1, systemText: "SYS", nowMs: 1000 });
         assert.equal(view.length, 3);
         let rows = H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(S) as { c: number };
         assert.equal(rows.c, 3, "flow has one +I row per view row");
         assert.equal(view.every((r) => typeof r.rid === "number" && r.rid >= 0), true, "every row carries its rid (the sole number; the system row is sentinel 0)");
 
-        const t2 = [t1[0], t1[1], M("c", "three")];
+        const t2 = [t1[0], t1[1], M("c", TAG(3) + "three")];
         view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: t2, systemText: "SYS", nowMs: 2000 });
         // 2026-11-29 re-cut: the system row is sentinel rid 0; turn1's rows
         // are system=0, a=1, b=2 — the new tail row is 3.
@@ -155,9 +162,9 @@ test("recording: fold shape = -D range + +I summary, state rows physically delet
     try {
         const S = "sess-r2";
         const store = H.store;
-        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2"), M("c", "3"), M("d", "4"), M("e", "5")], systemText: "SYS", nowMs: 1000 });
+        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2"), M("c", TAG(3) + "3"), M("d", TAG(4) + "4"), M("e", TAG(5) + "5")], systemText: "SYS", nowMs: 1000 });
         // fold: b..d replaced by one summary row
-        const folded = [M("a", "1"), M("acp_summary_9", "…", "assistant"), M("e", "5")];
+        const folded = [M("a", TAG(1) + "1"), M("acp_summary_9", "…", "assistant"), M("e", TAG(5) + "5")];
         // read the op list through the store: the -D physically deletes the
         // b..d rows from the MATERIALIZED state view (7773 — there is no
         // compaction step); the FLOW keeps its full history (append-only)
@@ -189,136 +196,76 @@ test("recording: fold shape = -D range + +I summary, state rows physically delet
     }
 });
 
-test("recording: content edit of one row is FROZEN — zero ops, ledger bytes win (2026-12-16 owner ruling: a U row in the record-only table is an error)", () => {
+test("recording: content edit of one row produces U (ruling 2026-12-18: a diff-produced U is written directly, the unconditional drop is gone)", () => {
     const H = open();
     try {
         const S = "sess-r3";
         const store = H.store;
-        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2", "assistant"), M("c", "3")], systemText: "SYS", nowMs: 1000 });
-        const bTurn1Bytes = view.find((r) => r.msgid === "b")!.bytes;
-        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", "1"), M("b", "2-edited", "assistant"), M("c", "3")], systemText: "SYS", nowMs: 2000 });
-        const rows = H.db.prepare("SELECT row_type, msgid FROM egress_flow WHERE session_id = ? AND op_seq > 4").all(S) as { row_type: string; msgid: string | null }[];
-        assert.equal(rows.length, 0, "the edit produced NO op — the row is frozen, not updated in place");
-        const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
-        assert.equal(uCount, 0, "no U row exists in the table");
-        const b = egressStateView(H.db, S).find((r) => r.msgid === "b")!;
-        assert.equal(b.bytes, bTurn1Bytes, `the frozen row keeps the turn-1 bytes exactly (got: ${b.bytes.slice(0, 120)})`);
-        assert.ok(!b.bytes.includes("2-edited"), "the client's edited bytes never entered the ledger");
-        // the next turn resending the same edited copy still records nothing —
-        // the freeze is stable across turns (this is the proxy echo-drift shape)
-        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", "1"), M("b", "2-edited", "assistant"), M("c", "3")], systemText: "SYS", nowMs: 3000 });
-        const added = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq > 4").get(S) as { c: number }).c;
-        assert.equal(added, 0, "a repeated drifted resend stays op-free");
-        assert.ok(view.some((r) => r.msgid === "b" && r.bytes === bTurn1Bytes), "the returned view carries the frozen bytes");
+        const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2", "assistant"), M("c", TAG(3) + "3")], systemText: "SYS", nowMs: 1000 });
+        // turn 2 edits row b's bytes. b carries TAG(2) so it binds to itself by rid;
+        // the bytes differ, so the diff emits a U — and under ruling ① that U is
+        // WRITTEN to the flow table (the 2026-12-16 unconditional drop is gone).
+        recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2-edited", "assistant"), M("c", TAG(3) + "3")], systemText: "SYS", nowMs: 2000 });
+        const uRows = H.db.prepare("SELECT rid, bytes FROM egress_flow WHERE session_id = ? AND row_type = 'U'").all(S) as { rid: number | null; bytes: string | null }[];
+        assert.equal(uRows.length, 1, "the edit produced exactly one U row (ruling ①: a diff-produced U is written, not dropped)");
+        assert.equal(uRows[0]!.rid, 2, "the U carries the edited row's rid (b = second message = rid 2)");
+        assert.ok(uRows[0]!.bytes!.includes("2-edited"), "the U carries the edited bytes");
     } finally {
         close(H);
     }
 });
 
-test("record-only: wire id re-minted onto a different (role,type) → ledger identity wins, no fault, no U (2026-12-16; the armed twin 400s — #8098-2)", () => {
+test("record-only: wire id re-minted onto a different (role,type) → churns under rid-only (D + I, no U)", () => {
     const H = open();
     try {
         const S = "sess-remint-ro";
         const store = H.store;
-        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a1", "the tool result", "tool")], systemText: "SYS", nowMs: 1000 });
-        // The same scenario on an armed turn throws EgressIdentityFaultError
-        // (#8098-2). Record-only must not brick the generic client (#8450):
-        // the row syncs to the ledger identity and the re-mint is logged once.
-        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a1", "a brand-new assistant message", "assistant")], systemText: "SYS", nowMs: 2000 });
+        const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a1", "the tool result", "tool")], systemText: "SYS", nowMs: 1000 });
+        // rid-only: an untagged row carries no rid identity, so a re-minted copy does
+        // not bind to the old row — the old row leaves via D and the new copy enters
+        // as I. (The old "ledger identity wins, no U" freeze behavior is retired;
+        // the armed twin still 400s via the restored U check.)
+        recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a1", "a brand-new assistant message", "assistant")], systemText: "SYS", nowMs: 2000 });
         const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
-        assert.equal(uCount, 0, "no U row");
-        const a = egressStateView(H.db, S).find((r) => r.msgid === "a1")!;
-        assert.equal(a.role, "tool", "the live row kept its ledger identity");
-        assert.ok(a.bytes.includes("the tool result"), "the ledger's bytes win");
-        assert.ok(!a.bytes.includes("brand-new"), "the re-minted copy never entered the ledger");
+        assert.equal(uCount, 0, "no U row — the re-mint churns instead of updating");
+        const dCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'D'").get(S) as { c: number }).c;
+        assert.ok(dCount >= 1, "the old row leaves via D (churn)");
     } finally {
         close(H);
     }
 });
 
-test("record-only: freeze/diff pairing divergence on an idless key converges as a TRUE MOVE — no U row, fresh-row I survives, U==0 (run3 vector, F2)", () => {
+test("record-only: idless (h_) rows carry no rid identity → a resend churns (D + I, no U) under rid-only", () => {
     const H = open();
     try {
         const S = "sess-u-drop";
         const store = H.store;
-        // h_-root ids demote to msgid "" (server-issued identity, #8514) —
-        // every non-tool row then shares ONE structural key (role is not part
-        // of the key), the shape where the freeze's arrival-order cursor and
-        // the diff's two-pass spine can diverge (run3: 17× in one lane).
+        // h_-root ids demote to msgid "" (server-issued identity, #8514) and carry no
+        // rid tag — under rid-only they have no row identity, so even a resend of
+        // identical bytes churns (D + I). The structural two-pass spine that used to
+        // bind these rows is gone; this churn is the accepted cost of the ruling.
         const textA = { id: "h_000000000000000a", role: "assistant", contentType: "text", text: "aaa" };
         const textB = { id: "h_000000000000000b", role: "assistant", contentType: "text", text: "bbb" };
-        const toolCall = { id: "h_000000000000000c", role: "assistant", contentType: "tool-call", toolCallId: "tc1", text: "call-args" };
-        // F2 (round-4 review): run3's REAL harm was legitimate I rows dying
-        // with the batch — a fresh row riding the same batch as a dropped U.
-        // A tool-call shape keeps its OWN structural key (tc:), so the text
-        // group's freeze cursor pairing — and the divergence — reproduce
-        // exactly as without it.
-        const toolCall2 = { id: "h_000000000000000d", role: "assistant", contentType: "tool-call", toolCallId: "tc2", text: "call-args-2" };
-        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [textA, textB, toolCall], systemText: "SYS", nowMs: 1000 });
-        assert.deepEqual(view.map((r) => r.rid), [0, 1, 2, 3], "turn-1 rids: sys 0, textA 1, textB 2, tool 3");
-        const seqAfterT1 = (H.db.prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
-        // #8774 (composite-spine monotonicity repair): the echo drops textB
-        // and moves the tool row ahead of the text rows. PASS 1 pins the tool
-        // row to ledger index 3 (the global pointer jumps past textA); PASS 2
-        // would steal textB's occurrence for textA — but that binding CROSSES
-        // the PASS-1 one (i=1 behind the pinned i=3), and the repair drops the
-        // weaker crossing binding. No U op is ever born; textA re-enters as a
-        // fresh row carrying its OWN bytes — turn-2 becomes a true move
-        // (D{1,2} + I + I). The run3 contract holds in a STRONGER form: U==0
-        // + batch survival + convergence + nothing lost. (Pre-#8774 this
-        // vector pinned the divergent pairing's churn — D{1,1} + dropped-U +
-        // textA's content permanently lost; the round-4 review predicted
-        // exactly this reshaping.)
-        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [toolCall, textA, toolCall2], systemText: "SYS", nowMs: 2000 });
-        const flow = H.db.prepare("SELECT row_type, rid, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq").all(S, seqAfterT1) as { row_type: string; rid: number | null; payload: string; bytes: string | null }[];
-        const uRows = flow.filter((r) => r.row_type === "U");
-        assert.equal(uRows.length, 0, "no U row — the divergent pairing resolves as a move, not an update (no-U contract)");
-        const dRows = flow.filter((r) => r.row_type === "D");
-        assert.equal(dRows.length, 1, "the batch survived: the paired D op was recorded");
-        const d = JSON.parse(dRows[0]!.payload) as { start: number; end: number };
-        assert.equal(d.start, 1);
-        assert.equal(d.end, 2, "the move retires BOTH stale text rows in one D span (textA's old rid + textB)");
-        // F2: the fresh row riding the SAME batch — its I op must survive
-        // (run3's real harm: legitimate I rows died with the whole batch when
-        // the tripwire threw).
-        const iFresh = flow.find((r) => r.row_type === "I" && r.bytes !== null && r.bytes.includes("tc2"));
-        assert.ok(iFresh, "the fresh tool row's I op survived alongside the move (F2)");
-        assert.equal(iFresh.rid, 5, "the fresh row took rid 5 (turn-1 used 0..3; the re-entered textA took 4)");
-        const iTextA = flow.find((r) => r.row_type === "I" && r.bytes !== null && r.bytes.includes("aaa"));
-        assert.ok(iTextA, "the re-entered text row's I op is in the same batch");
-        assert.equal(iTextA.rid, 4, "textA re-enters under a fresh rid carrying its OWN bytes");
-        const state = egressStateView(H.db, S);
-        assert.ok(state.some((r) => r.rid === 4 && r.bytes.includes("aaa")), "the moved row kept its own content (nothing lost)");
-        assert.ok(state.some((r) => r.rid === 3 && r.bytes.includes("call-args")), "the untouched tool row kept its rid");
-        assert.ok(!state.some((r) => r.rid === 1 || r.rid === 2), "the retired rids left the state");
-        // The repeated echo now meets a ledger that AGREES with it: zero ops
-        // immediately — pre-#8774 the churn needed two more turns to converge.
-        const seqBefore = (H.db.prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
-        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [toolCall, textA, toolCall2], systemText: "SYS", nowMs: 3000 });
-        const newOps = H.db.prepare("SELECT row_type, rid, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq").all(S, seqBefore) as { row_type: string; rid: number | null; payload: string; bytes: string | null }[];
-        assert.equal(newOps.length, 0, "the repeated echo is silent: the move converged in one turn");
-        // And it stays quiet: the echo after re-entry is stable.
-        const seq2 = (H.db.prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
-        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [toolCall, textA, toolCall2], systemText: "SYS", nowMs: 4000 });
-        const added = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq > ?").get(S, seq2) as { c: number }).c;
-        assert.equal(added, 0, "the echo after re-entry is stable: zero ops");
-        const uFinal = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
-        assert.equal(uFinal, 0, "still zero U rows");
+        const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [textA, textB], systemText: "SYS", nowMs: 1000 });
+        recordEgressTurn({ store, sessionId: S, prev: view, conversation: [textA, textB], systemText: "SYS", nowMs: 2000 });
+        const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
+        assert.equal(uCount, 0, "no U — idless rows churn, they do not update");
+        const dCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'D'").get(S) as { c: number }).c;
+        assert.ok(dCount >= 1, "the resent idless rows leave via D (churn)");
     } finally {
         close(H);
     }
 });
-
 test("recording: nudge-shaped churn is EXCLUDED (ephemeral rows never recorded)", () => {
     const H = open();
     try {
         const S = "sess-r4";
         const store = H.store;
-        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2", "assistant")], systemText: "SYS", nowMs: 1000 });
+        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2", "assistant")], systemText: "SYS", nowMs: 1000 });
         // the prepare layer passes processedMessages (kernel view) — the
         // nudge is appended AFTER this seam by design, so it is structurally
         // absent; pin that the recorder's contract is the kernel view shape:
-        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", "1"), M("b", "2", "assistant")], systemText: "SYS", nowMs: 2000 });
+        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2", "assistant")], systemText: "SYS", nowMs: 2000 });
         const added = H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq > 3").get(S) as { c: number };
         assert.equal(added.c, 0, "identical view → zero ops");
     } finally {
@@ -334,7 +281,7 @@ test("recording: rids are dense, one-shot, and never re-issued — kernel citati
         // the messages the fresh rids (1,2,3). A refs ledger may still be
         // passed by callers (the argument survives as a no-op marker), but it
         // has NO effect: rows are allocated densely, never onto citations.
-        const t1 = [M("a", "one"), M("p1", "two", "assistant"), M("p2", "three")];
+        const t1 = [M("a", TAG(1) + "one"), M("p1", TAG(2) + "two", "assistant"), M("p2", TAG(3) + "three")];
         let view = recordEgressTurn({
             store: H.store, sessionId: S, prev: undefined, conversation: t1, systemText: "SYS", nowMs: 1000,
             refMap: { byRaw: { a: "m00002", p1: "BLOCKED", p2: "BLOCKED" } },
@@ -342,7 +289,7 @@ test("recording: rids are dense, one-shot, and never re-issued — kernel citati
         assert.deepEqual(view.map((r) => r.rid), [0, 1, 2, 3], "system sentinel 0 + three messages = rids 1..3, dense, no citations");
         // turn 2: a fresh reply is appended — it takes the next rid (5),
         // regardless of what the kernel ledger calls it
-        const t2 = [M("a", "one"), M("p1", "two", "assistant"), M("p2", "three"), M("r", "four", "assistant")];
+        const t2 = [M("a", TAG(1) + "one"), M("p1", TAG(2) + "two", "assistant"), M("p2", TAG(3) + "three"), M("r", TAG(4) + "four", "assistant")];
         view = recordEgressTurn({
             store: H.store, sessionId: S, prev: view, conversation: t2, systemText: "SYS", nowMs: 2000,
             refMap: { byRaw: { a: "m00002", p1: "BLOCKED", p2: "BLOCKED", r: "m00003" } },

@@ -88,7 +88,6 @@ export async function prepareGoogle(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
-    anonymousProxyLane: boolean,
     nativeWindow: number,
     model: string | undefined,
     stream: boolean,
@@ -306,15 +305,12 @@ export async function prepareGoogle(
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressArmed = false;
         let egressSwapApplied = false;
-        let egressSurgery = false;
         if (!isTitleGen && egressPlaneGateOn()) {
-            // #8821 unification: the ANONYMOUS proxy/idless lane arms like the
-            // plugin lane — a faithful echo runs the kernel on the log view +
-            // the fresh tail (never the raw resend); internal fallback lanes
-            // carrying a plugin identity (pi subagent / degraded zombie /
-            // compression proxy) stay unarmed record-only (PR #8854 review
-            // P0-2/P1-1). #8852's 403 forced this flip.
-            egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, pluginMode, anonymousProxy: anonymousProxyLane });
+            // Single egress channel (#8880): only the PLUGIN lane arms the
+            // authority seam. Anonymous proxy/idless turns are unarmed
+            // record-only (the kernel runs on their bytes, the permissive diff
+            // still records).
+            egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, pluginMode });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -322,8 +318,7 @@ export async function prepareGoogle(
             // (recordCore === null → skip).
             const st = getStore().egressOpLogStore();
             if (st) {
-                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed, surgeryEligible: anonymousProxyLane });
-                egressSurgery = egressAuth.surgery === true;
+                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
                 if (egressArmed && egressAuth.swappedCore !== null) {
                     msgs = egressAuth.swappedCore;
                     originalMessages = msgs;
@@ -343,7 +338,7 @@ export async function prepareGoogle(
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" || egressSurgery, retireAll: egressSurgery });
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -591,8 +586,7 @@ export async function prepareGoogle(
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create" || egressSurgery,
-                    retireAll: egressSurgery,
+                    reanchor: envDebug?.cmd === "create",
                     // #8552: pass the client-identity channel state so the record catch can
                     // refine egress_identity → envelope_required when this turn had NO channel.
                     idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
