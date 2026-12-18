@@ -88,6 +88,7 @@ export async function prepareGoogle(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
+    anonymousProxyLane: boolean,
     nativeWindow: number,
     model: string | undefined,
     stream: boolean,
@@ -305,9 +306,15 @@ export async function prepareGoogle(
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressArmed = false;
         let egressSwapApplied = false;
+        let egressSurgery = false;
         if (!isTitleGen && egressPlaneGateOn()) {
-            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: isTitleGen })
-                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // #8821 unification: the ANONYMOUS proxy/idless lane arms like the
+            // plugin lane — a faithful echo runs the kernel on the log view +
+            // the fresh tail (never the raw resend); internal fallback lanes
+            // carrying a plugin identity (pi subagent / degraded zombie /
+            // compression proxy) stay unarmed record-only (PR #8854 review
+            // P0-2/P1-1). #8852's 403 forced this flip.
+            egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, pluginMode, anonymousProxy: anonymousProxyLane });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -315,7 +322,8 @@ export async function prepareGoogle(
             // (recordCore === null → skip).
             const st = getStore().egressOpLogStore();
             if (st) {
-                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed, surgeryEligible: anonymousProxyLane });
+                egressSurgery = egressAuth.surgery === true;
                 if (egressArmed && egressAuth.swappedCore !== null) {
                     msgs = egressAuth.swappedCore;
                     originalMessages = msgs;
@@ -335,7 +343,7 @@ export async function prepareGoogle(
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" || egressSurgery, retireAll: egressSurgery });
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -583,7 +591,8 @@ export async function prepareGoogle(
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create",
+                    reanchor: envDebug?.cmd === "create" || egressSurgery,
+                    retireAll: egressSurgery,
                     // #8552: pass the client-identity channel state so the record catch can
                     // refine egress_identity → envelope_required when this turn had NO channel.
                     idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
@@ -730,15 +739,20 @@ export function prepareGoogleCountTokens(
         const { msgs } = googleToCore(parsed);
         // Read-only preview: the store rides in so placeholder substitution is
         // counted, but nothing is adopted (state is discarded here too).
-        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
+        // #8781 follow-up: the plane is ARMED here (egressPlaneOn), and an idless body
+        // arrives as an h_ content hash, which the kernel's tripwire rejects. Stamp the
+        // prospective r<rid> first so the preview counts what the plane would actually
+        // serve. No-op when the plane is off.
+        const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages, turn.state);
         const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(stripped as BiliMessage[], { model }) };
-        log("info", `[${sessionId}] countTokens pruned: ${msgs.length} → ${stripped.length} msgs`);
+        log("info", `[${sessionId}] countTokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);
         return {
             body: JSON.stringify(rebuilt),
             session,
             processedMessages: [],
-            originalMessages: msgs,
+            originalMessages: stampedMsgs,
             protocol: "google",
             stream: false,
             compressInjected: false,

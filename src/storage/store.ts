@@ -1644,8 +1644,8 @@ export class UnifiedStore {
             // message_media — schema.ts STORAGE_DDL_V1_LEGACY), and the read
             // getters already treat "missing = no data" (:1227/:1242/…).
             // The write path must too: a session whose egress authority is
-            // never armed (client that does not pin the msgid envelope) keeps
-            // the legacy ingest path, and its first `no such table: messages`
+            // never armed (e.g. served while the egress plane gate is off)
+            // keeps the legacy ingest path, and its first `no such table: messages`
             // rolled back the WHOLE ingest transaction — including the core
             // `sessions` upsert — so the metadata row (pluginAgent, title)
             // was lost permanently in pure-sqlite mode and every subsequent

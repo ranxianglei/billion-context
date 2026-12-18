@@ -73,6 +73,7 @@ export async function prepareResponses(
     session: Session,
     identity: ConversationIdentity,
     pluginMode: boolean,
+    anonymousProxyLane: boolean,
     upstreamOrigin: string,
     nativeWindow: number,
     reasoning: CompressReasoningConfig | undefined,
@@ -474,9 +475,15 @@ export async function prepareResponses(
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressArmed = false;
         let egressSwapApplied = false;
+        let egressSurgery = false;
         if (!egressSide && egressPlaneGateOn()) {
-            egressArmed = egressAuthorityArmed({ pluginMode, sideRequest: egressSide })
-                || (pluginMode && session.metadata["egressAuthority"] === true);
+            // #8821 unification: the ANONYMOUS proxy/idless lane arms like the
+            // plugin lane — a faithful echo runs the kernel on the log view +
+            // the fresh tail (never the raw resend); internal fallback lanes
+            // carrying a plugin identity (pi subagent / degraded zombie /
+            // compression proxy) stay unarmed record-only (PR #8854 review
+            // P0-2/P1-1). #8852's 403 forced this flip.
+            egressArmed = egressAuthorityArmed({ sideRequest: egressSide, pluginMode, anonymousProxy: anonymousProxyLane });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -484,7 +491,8 @@ export async function prepareResponses(
             // (recordCore === null → skip).
             const st = getStore().egressOpLogStore();
             if (st) {
-                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed, surgeryEligible: anonymousProxyLane });
+                egressSurgery = egressAuth.surgery === true;
                 if (egressArmed && egressAuth.swappedCore !== null) {
                     msgs = egressAuth.swappedCore;
                     originalMessages = msgs;
@@ -507,7 +515,7 @@ export async function prepareResponses(
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" || egressSurgery, retireAll: egressSurgery });
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -758,7 +766,8 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create",
+                    reanchor: envDebug?.cmd === "create" || egressSurgery,
+                    retireAll: egressSurgery,
                     // #8552: pass the client-identity channel state so the record catch can
                     // refine egress_identity → envelope_required when this turn had NO channel.
                     idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
@@ -1189,7 +1198,19 @@ export function prepareResponsesCompact(
         // no [ACP absorb] instruction bakes into the forged history, and run
         // the absorb view so absorbed pairs stay hidden in it (wire parity).
         const compactConfig = ccrLoopConfig(session, { ...config, absorb: undefined, egressPlaneOn: egressPlaneGateOn() });
-        const turn = core.processTurn({ messages: projection.msgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
+        // #8781 follow-up: codex is idless — the forged handoff must carry server-issued
+        // r<rid> identity, not the codec's h_ content hash, before the ARMED kernel
+        // (egressPlaneOn) tripwire sees it. Stamp the projection's messages so processTurn
+        // and the ordering repair share the r<rid> space (repair matches by id).
+        // patchResponsesInput is ID-keyed (it matches projection.msgs against the processed
+        // messages by core id), so the h_ projection vs r<rid> processed messages mismatch
+        // is real — items rebuild via coreToResponses and no-coreId slots (compaction_trigger)
+        // reorder. That mismatch is deliberate and main-lane-consistent (the main lane has
+        // patched the h_ projection against r<rid> laneCore the same way since #8774), and
+        // the snapshot stays on the projection (h_) for the same reason; both are left as-is.
+        // The forged-shape consequences are tracked in a follow-up. No-op when the plane is off.
+        const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
         session.state = turn.state;
         adoptContentStore(session, turn.contentStore);
         transformOk = true;
@@ -1200,7 +1221,7 @@ export function prepareResponsesCompact(
             return base;
         }
         const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
-        const processed = repairResponsesAssistantOrdering(stripKernelSummaries(viewed, turn.state), projection.msgs).messages;
+        const processed = repairResponsesAssistantOrdering(stripKernelSummaries(viewed, turn.state), stampedMsgs).messages;
         let output = patchResponsesInput(projection, processed);
         if (typeof output === "string") {
             session.state = prevState;
