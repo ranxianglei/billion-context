@@ -38,9 +38,10 @@ import {
     wirePinGroups, applyWireMsgIdPin, renderCoreId,
 } from "../src/msgid-pin.ts";
 import { parseEnvelopeForLane } from "../src/server/envelope.ts";
-import {
-    stampEgressCitations,
-} from "../src/server/egress-lane-io.ts";
+// #8856: the citation stamper tests moved — stampEgressCitations (the
+// serve-time stamper) is retired; the record-time stamper
+// (stampEgressOpCitations / assertEgressCitationInvariant) is pinned by
+// tests/egress-acp-tag-8856.test.ts.
 
 process.env.BILI_PERSIST_ZSTD = "0";
 // KDD #25: force the full table set so UnifiedStore.open creates the egress
@@ -229,34 +230,8 @@ test("#8732 a run-free tail takes the byte-identical legacy positional path (#88
     assert.deepEqual(r!.map((m) => m.id), ["U", "A1", "B1"], "no runs → legacy item-space pin, unchanged");
 });
 
-// ── 3. citation stamper (R5) ────────────────────────────────────────────────
-
-test("stampEgressCitations: tags reasoning/tool-call cores the kernel strategies skip; idless rows stay byte-identical", () => {
-    const reasoning = { id: "A1", role: "assistant", contentType: "reasoning", text: "hmm…", ledgerSeq: 5 } as unknown as BiliMessage;
-    const call = { id: "A1#p2", role: "assistant", contentType: "tool-call", text: '{"x":1}', toolCallId: "tc1", toolName: "read", ledgerSeq: 7 } as unknown as BiliMessage;
-    const tagged = { id: "A1#p1", role: "assistant", contentType: "text", text: '<acp tokens="3" type="text">m00006</acp>\nanswer', ledgerSeq: 6 } as unknown as BiliMessage;
-    const idless = { id: "", role: "tool", contentType: "tool-result", text: "out", ledgerSeq: 8 } as unknown as BiliMessage;
-    const minted = { id: "h_0123456789abcdef", role: "assistant", contentType: "text", text: "x", ledgerSeq: 9 } as unknown as BiliMessage;
-    const noSeq = { id: "A2", role: "assistant", contentType: "text", text: "y" } as unknown as BiliMessage;
-    const out = stampEgressCitations([reasoning, call, tagged, idless, minted, noSeq]);
-    // reasoning core: ref = m00005 (indexToRef(ledgerSeq)), type = contentType
-    assert.match(out[0]!.text!, /^<acp tokens="\d+" type="reasoning">m00005<\/acp>\nhmm…$/);
-    // tool-call core: type = toolName, ordinal-aware element keeps its own seq
-    assert.match(out[1]!.text!, /^<acp tokens="\d+" type="read">m00007<\/acp>\n/);
-    // already tagged with this row's ref → untouched (same object)
-    assert.equal(out[2], tagged);
-    // "" and h_ elements → untouched (idless/proxy lanes golden-pin bytes)
-    assert.equal(out[3], idless);
-    assert.equal(out[4], minted);
-    // no ledgerSeq → untouched
-    assert.equal(out[5], noSeq);
-    // all-untouched input returns the SAME array (identity discipline)
-    const untouched = [idless, noSeq];
-    assert.equal(stampEgressCitations(untouched), untouched);
-});
-
-test("stampEgressCitations: a foreign leading tag does not hide the row's own ref (R5 takes the FIRST match)", () => {
-    const core = { id: "A1", role: "assistant", contentType: "text", text: '<acp tokens="1" type="text">m00099</acp>\nhi', ledgerSeq: 2 } as unknown as BiliMessage;
-    const out = stampEgressCitations([core])[0]!;
-    assert.match(out.text!, /^<acp tokens="\d+" type="text">m00002<\/acp>\n<acp tokens="1" type="text">m00099<\/acp>\nhi$/);
-});
+// ── 3. citation stamper (R5) — MOVED ─────────────────────────────────────────
+// #8856: stampEgressCitations (the serve-time stamper these two tests pinned)
+// is retired — the tag is minted at record time (stampEgressOpCitations) and
+// pinned by tests/egress-acp-tag-8856.test.ts (req/res rows tagged with their
+// own rid, idempotency, foreign-tag survival, the owner's two assertions).

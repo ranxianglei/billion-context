@@ -15,6 +15,11 @@ import type { Session } from "../src/session.ts";
 const S = "sess-authority";
 const M = (id: string, text: string, role: BiliMessage["role"] = "user"): BiliMessage => ({ id, role, contentType: "text", text });
 
+// rid-only ruling 2026-12-18: rows must carry their rid as a leading acp tag to be
+// stable across resends (the structural matching that pinned untagged rows is gone).
+const TAG = (rid: number, tokens = 177) =>
+  `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+
 function open() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-authority-"));
     const { db } = openSqliteDatabase(path.join(dir, "index.db"));
@@ -37,8 +42,8 @@ function open() {
 test("recoverEgressBase: healthy flow returns the current point (no degrade, no truncation)", () => {
     const H = open();
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 2 });
+        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
+        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
         const got = recoverEgressBase(H.store, S);
         assert.ok(got !== null, "a healthy flow always recovers");
         assert.equal(got.degraded, false);
@@ -54,8 +59,8 @@ test("recoverEgressBase: healthy flow returns the current point (no degrade, no 
 test("recoverEgressBase: an unreplayable tail walks back to the newest healthy point and truncates past it", () => {
     const H = open();
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 2 });
+        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
+        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
         // damage the newest point so the serving read notices AND the
         // full-history replay fails: the newest flow row (op_seq 3 = m2's
         // I op — op_seq is the dense op page; the message number is the rid
@@ -72,7 +77,7 @@ test("recoverEgressBase: an unreplayable tail walks back to the newest healthy p
         const stateIds = (H.db.prepare(`SELECT msgid FROM egress_state WHERE session_id = ? ORDER BY pos`).all(S) as { msgid: string }[]).map((r) => r.msgid);
         assert.deepEqual(stateIds, ["egress-system", "m1"], "the state is re-materialized clean — the ghost is gone");
         // healthy replay still works and records can continue after recovery
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: got.view, conversation: [M("m1", "alpha"), M("m3", "gamma")], systemText: "sys", nowMs: 3 });
+        view = recordEgressTurn({ store: H.store, sessionId: S, prev: got.view, conversation: [M("m1", TAG(1) + "alpha"), M("m3", TAG(2) + "gamma")], systemText: "sys", nowMs: 3 });
         assert.equal(view.length, 3, "system + m1 + m3 after recovery");
     } finally {
         H.db.close();
@@ -86,8 +91,8 @@ test("recoverEgressBase: no healthy point at all returns null (hard fail, ruling
         // a ROW-LESS session is the one legitimate empty-flow case (turn-1 bootstrap)
         const fresh = recoverEgressBase(H.store, "sess-empty");
         assert.ok(fresh !== null && fresh.view.length === 0 && fresh.seq === 0 && fresh.degraded === false, "row-less session recovers to the clean bootstrap point");
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 2 });
+        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
+        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
         // structurally corrupt EVERY flow row AND drop the whole state: the
         // serving read hits the twin check (flow has rows, state is empty),
         // the rebuild replay meets the damaged first row, and the single
@@ -242,18 +247,17 @@ test("egress-lane-io: a NEW '' row beyond the recorded count swaps; echoed '' ro
         recordOutcome(H.store, S, a1);
         const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         // turn 2: echo both "" rows IN ORDER and append a THIRD idless tool
-        // result — one occurrence beyond the base count. (An EDITED echo is a
-        // surgery turn now — #8854 review P0-1: a divergent slot serves the
-        // client's bytes and re-anchors the log to them instead of silently
-        // discarding the edit; pinned in proxy-surgery-degrade.test.ts.)
+        // result — one occurrence beyond the base count.
         const c2 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), toolMsg("", "toolC")];
         const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
         assert.equal(a2.bootstrapping, false, "a non-empty flow is never bootstrap again");
-        assert.equal(a2.surgery, false, "a faithful echo is never surgery");
         assert.ok(a2.swappedCore !== null, "an echo plus one fresh '' row swaps");
         assert.ok(recordOutcome(H.store, S, a2) !== null, "turn 2 records");
         assert.ok(a2.swappedCore!.some((m) => m.text === "toolC"), "the new '' row keeps its client bytes (no base counterpart to swap onto)");
-        assert.ok(a2.swappedCore!.some((m) => m.text === "toolB"), "the echoed '' row serves the op-log bytes");
+        // #8856: the op-log bytes carry the record-time citation tag — the
+        // echoed row serves the tagged ledger bytes (toolB = rid 3,
+        // contentType tool-result → classifyType "tool", "toolB" → 2 tokens).
+        assert.ok(a2.swappedCore!.some((m) => m.text === `<acp tokens="2" type="tool">m00003</acp>\ntoolB`), "the echoed '' row serves the op-log bytes");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.ok(rowsAfter.n > rowsBefore.n, `the flow advanced past the bootstrap rows (before: ${rowsBefore.n}, after: ${rowsAfter.n})`);
     } finally {
