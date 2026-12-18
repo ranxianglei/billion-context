@@ -616,11 +616,15 @@ function stripOrphanedToolResults(messages: CoreMessage[]): CoreMessage[] {
  * call whose answering result was folded away used to survive because a
  * different same-id result was still visible (possibly earlier); that shipped
  * an unanswered tool_call and bricked the session. Walking backward and
- * remembering which ids a result has answered keeps precedence-only semantics;
- * compress calls stay exempt (their result is managed by
- * hideConsumedCompressCalls, not this guard) — matched through the host's
- * isCompressTool predicate so MCP-form compress calls are treated like their
- * bare-name twins (#3222).
+ * remembering which ids a result has answered keeps precedence-only semantics.
+ * A compress call still awaiting its result stays exempt (its result is
+ * managed by hideConsumedCompressCalls, not this guard) — matched through the
+ * host's isCompressTool predicate so MCP-form compress calls are treated like
+ * their bare-name twins (#3222). The exemption is only for a pending call:
+ * once a non-assistant message follows it, the turn has moved on and an
+ * unanswered compress call is an orphan like any other (#8855 — its result
+ * reused a covered content-hash id, was pruned as already folded, and the
+ * exempt call shipped alone, bricking the session with a pairing 400).
  */
 function stripOrphanedToolCalls(
   messages: CoreMessage[],
@@ -628,14 +632,19 @@ function stripOrphanedToolCalls(
 ): CoreMessage[] {
   const answeredCallIds = new Set<string>();
   const drop = new Set<number>();
+  let turnMovedOn = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!;
     if (m.contentType === "tool-result") {
       if (m.toolCallId) answeredCallIds.add(m.toolCallId);
     } else if (m.contentType === "tool-call" && m.toolCallId) {
-      if (typeof m.toolName === "string" && isCompressTool(m.toolName)) continue;
-      if (!answeredCallIds.has(m.toolCallId)) drop.add(i);
+      const pendingCompress =
+        !turnMovedOn &&
+        typeof m.toolName === "string" &&
+        isCompressTool(m.toolName);
+      if (!pendingCompress && !answeredCallIds.has(m.toolCallId)) drop.add(i);
     }
+    if (m.role !== "assistant") turnMovedOn = true;
   }
   return drop.size === 0 ? messages : messages.filter((_, i) => !drop.has(i));
 }
