@@ -189,6 +189,12 @@ export type PluginContext = {
     // live traffic after a proxy respawn (fresh dedup key, nothing armed).
     sessions?: { get?: (id: string) => { id?: unknown } | undefined; list?: () => Array<{ id?: unknown }> };
     sessionTitle?: { get?: (session: unknown) => { title?: unknown } | undefined };
+    // M-1019: per-session bili opt-in (dsh-bili-session service, default-off
+    // per session). enabled(sid) === false marks a session that opted out of
+    // bili entirely: its model traffic bypasses the proxy untouched and its
+    // title is never pushed. Absent service = pre-feature host - every
+    // session keeps the compressed lane.
+    biliContext?: { enabled: (sessionId: string) => boolean };
     // #1809: browser HTTP carrier (web/desktop profiles only) — hosts the live
     // /bili/origin route the settings entry polls. Optional like llm/
     // profileContext above: TUI/headless profiles lack it.
@@ -447,8 +453,43 @@ const lastReportedTitles = new Map<string, string>();
 type DshSessionLike = { id?: unknown };
 const titleServices: { sessions?: PluginContext["sessions"]; sessionTitle?: PluginContext["sessionTitle"] } = {};
 
+// M-1019: per-session bili opt-in service, resolved through the same
+// dynamic-inject discipline as titleServices. Undefined = host does not
+// compose dsh-bili-session: no session ever bypasses, no title is held.
+const biliContextService: { current?: PluginContext["biliContext"] } = {};
+
+/** M-1019: true only when the opt-in service is composed AND positively
+ *  reports this session opted out. Any doubt (no service, no such method,
+ *  a throw) fails open toward the compressed lane. */
+function sessionBiliOptedOut(sid: string): boolean {
+    const svc = biliContextService.current;
+    if (svc === undefined || typeof svc.enabled !== "function") return false;
+    try {
+        return svc.enabled(sid) === false;
+    } catch {
+        return false;
+    }
+}
+
+/** M-1019 bypass verdict for one dispatch: the opt-in service is composed
+ *  (inject holder, else a directly-carried ctx.biliContext) AND the
+ *  dispatch attributes to a session the service reports opted out.
+ *  Unattributed dispatches never bypass - no session, no opt-out. */
+function sessionBiliBypassed(ctx: PluginContext): boolean {
+    const svc = biliContextService.current ?? ctx.biliContext;
+    if (svc === undefined || typeof svc.enabled !== "function") return false;
+    const attr = attributionOf(ctx);
+    if (attr.state !== "ok") return false;
+    try {
+        return svc.enabled(attr.sid) === false;
+    } catch {
+        return false;
+    }
+}
+
 function reportDshSessionName(base: string | undefined, sid: string | undefined, name: string): void {
     if (base === undefined || typeof sid !== "string" || sid.length === 0) return;
+    if (sessionBiliOptedOut(sid)) return; // M-1019: opted-out sessions leave no trace on the proxy
     const key = `${base}\u0000${sid}`;
     const prev = lastReportedTitles.get(key);
     if (prev === name || (name === "" && prev === undefined)) return;
@@ -2804,6 +2845,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
         }
     }
 
+    // M-1019: per-session bili opt-out, consulted by the fetch patch before
+    // every other hook. Verdict derives from live attribution + the
+    // dsh-bili-session service; with no service composed it never bypasses.
+    state.bypassFor = () => sessionBiliBypassed(ctx);
     state.headersFor = (_url) => {
         maybeRetry(ctx);
         if (!register.toolsReady) return undefined;
@@ -3297,6 +3342,22 @@ export async function apply(ctx: PluginContext): Promise<void> {
         sweepLiveDshTitles();
     }
 
+    // M-1019: per-session bili opt-in service (dsh-bili-session). Absent on
+    // older hosts - no session bypasses then, byte-identical lane. The
+    // inject callback re-runs on service change, so a removal assigns
+    // undefined and clears the holder.
+    if (typeof ctx.inject === "function") {
+        try {
+            ctx.inject(["biliContext"], (sub) => {
+                biliContextService.current = sub.biliContext;
+            });
+        } catch {
+            // hosts without the service: no per-session bypass
+        }
+    } else if (ctx.biliContext !== undefined) {
+        biliContextService.current = ctx.biliContext;
+    }
+
     // Newer-than-tested dsh client build (#4545): one boot-time note per
     // process, emitted through both house channels (durable bili.log record +
     // console banner) by the shared helper. Soft by design — a wrong guess
@@ -3489,6 +3550,7 @@ export function _resetTitlesForTest(): void {
     lastReportedTitles.clear();
     titleServices.sessions = undefined;
     titleServices.sessionTitle = undefined;
+    biliContextService.current = undefined;
 }
 
 /** Test hook (#1797): resolve once every in-flight attach/recovery chain has
@@ -3500,6 +3562,11 @@ export function _settleNativeForTest(): Promise<void> {
 
 export function _stateHeadersForTest(): ((url: string) => Record<string, string> | undefined) | undefined {
     return state.headersFor;
+}
+
+/** Test hook (M-1019): the armed per-session bypass hook, if any. */
+export function _stateBypassForTest(): ((url: string, init?: RequestInit) => boolean | Promise<boolean>) | undefined {
+    return state.bypassFor;
 }
 
 export function _stateTakeoverGateForTest(): ((url: string, body?: { bytes: number }, init?: RequestInit) => GateVerdict | Promise<GateVerdict>) | undefined {
