@@ -19,7 +19,7 @@ import {
 } from "../src/storage/egress-state.ts";
 import { egressPointFork } from "../src/storage/egress-block.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
-import { recordAuthorityTurn, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import { recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 
 const quiet = () => {};
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
@@ -108,6 +108,26 @@ function recordTurn(store: EgressOpLogStore, sessionId: string, conversation: Bi
     });
 }
 
+// The record step in the shape the LANES use it (post-#8312: the lanes call
+// recordEgressTurnSafely inline with the kernel's output). The old
+// recordAuthorityTurn wrapper was test-only dead code and was removed; these
+// tests pin the same contract through the production call itself: the
+// outcome's recordCore IS the conversation, an empty base means undefined
+// prev, recordCore null means the lane skips the record entirely.
+function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean; retireAll?: boolean } = {}) {
+    if (outcome.recordCore === null) return null;
+    return recordEgressTurnSafely(store, sessionId, {
+        prev: outcome.base.length > 0 ? outcome.base : undefined,
+        baseSeq: outcome.baseSeq,
+        conversation: outcome.recordCore,
+        systemText: "sys",
+        log: quiet,
+        armed: true,
+        ...flags,
+    });
+}
+
+
 test("#8351 order A: a renumbered compress call keeps its own ledger row", () => {
     const H = open();
     const sessionId = "issue8351-a";
@@ -115,7 +135,7 @@ test("#8351 order A: a renumbered compress call keeps its own ledger row", () =>
     const t = incidentTurns();
     try {
         const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [t.user, t.reasoning, t.text, t.call, t.receipt], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null);
+        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null);
 
         const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [t.user, t.renumberedText, t.renumberedCall, t.receipt], log: quiet, armed: true });
         assert.ok(next.swappedCore !== null);
@@ -123,7 +143,7 @@ test("#8351 order A: a renumbered compress call keeps its own ledger row", () =>
         assert.ok(servedCall, "the compress call survives the swap");
         assert.equal(servedCall.text, "CALL", "the call is not replaced by the adjacent text row");
         assert.equal(servedCall.id, "m2#p2", "the served call keeps its original ledger part identity");
-        assert.ok(recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true) !== null);
+        assert.ok(recordOutcome(H.store, sessionId, next) !== null);
 
         const rows = readState(H.db, sessionId);
         const storedCall = callRow(rows);
@@ -144,17 +164,17 @@ test("#8351 order B: trimming reasoning then renumbering does not orphan the rec
     const t = incidentTurns();
     try {
         const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [t.user, t.reasoning, t.text, t.call, t.receipt], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null);
+        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null);
 
         const trimmed = resolveEgressAuthority({ session, st: H.store, sessionId, core: [t.user, t.text, t.call, t.receipt], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, trimmed, "sys", quiet, undefined, true) !== null);
+        assert.ok(recordOutcome(H.store, sessionId, trimmed) !== null);
 
         const renumbered = resolveEgressAuthority({ session, st: H.store, sessionId, core: [t.user, t.renumberedText, t.renumberedCall, t.receipt], log: quiet, armed: true });
         assert.ok(renumbered.swappedCore !== null);
         const servedCall = renumbered.swappedCore.find((message) => message.toolCallId === "call_c2" && message.role === "assistant");
         assert.ok(servedCall);
         assert.equal(servedCall.text, "CALL");
-        assert.ok(recordAuthorityTurn(H.store, sessionId, renumbered, "sys", quiet, undefined, true) !== null);
+        assert.ok(recordOutcome(H.store, sessionId, renumbered) !== null);
 
         const rows = readState(H.db, sessionId);
         const storedCall = callRow(rows);
