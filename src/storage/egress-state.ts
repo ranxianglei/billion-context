@@ -1261,52 +1261,6 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
     }
 }
 
-/** Append a batch of ops to BOTH planes (flow append + state apply) in ONE
- * transaction. #7574: the batch is replayed against the live view as it is
- * inside that transaction BEFORE anything is written — an op whose anchor
- * or target is not there is refused (EgressStateCorruptError) instead of
- * being stored as the row that breaks every later read. After the apply,
- * the state's row count is asserted to equal the stamped view's length
- * (7773 §6 invariant 2, enforced at every write). Returns the assigned
- * op_seqs in input order.
- *
- * 2026-11-28 owner ruling (discussions/7903): rids are ONE-SHOT. Besides
- * the replay's live-duplicate check, this boundary refuses an I whose rid
- * sits at or below the flow's rid frontier — the flow is append-only and
- * never deletes, so MAX(rid) over it sees every rid the session has ever
- * issued, retired rows included. Re-using a spent number (the 2026-11-28
- * incident class) is a hard error here, nothing written. */
-export function egressStateAppend(
-    db: SqliteDatabase,
-    sessionId: string,
-    ops: EgressOp[],
-    nowMs: number,
-): number[] {
-    if (ops.length === 0) return [];
-    return db.transaction(() => {
-        const seqs = nextSeqs(db, sessionId);
-        const frontier = egressRowHighWater(db, sessionId);
-        for (const op of ops) {
-            if (op.type === "I" && op.msgid !== EGRESS_SYSTEM_MSGID && op.rid <= frontier) {
-                throw new EgressStateCorruptError(
-                    sessionId,
-                    `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,
-                );
-            }
-        }
-        const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
-        writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
-        applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
-        const n = db
-            .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")
-            .get(sessionId) as { c: number };
-        if (Number(n.c) !== stamped.length) {
-            throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
-        }
-        return Array.from({ length: ops.length }, (_, i) => seqs.opSeq + i);
-    });
-}
-
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that
  *   1. reads the log's cursors,
  *   2. refuses the batch when the log moved since the caller read its

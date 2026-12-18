@@ -28,10 +28,10 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import {
-    egressStateAppend,
+    egressAppendTurn,
     egressStateView,
     egressStateAt,
     egressFork,
@@ -44,6 +44,16 @@ import {
     type EgressOp,
     type EgressViewRow,
 } from "../src/storage/egress-state.ts";
+
+
+// egressStateAppend (the unguarded legacy append primitive) was deleted in the
+// eg-ON dead-code sweep — the production write path is egressAppendTurn (the
+// same body plus the baseSeq CAS guard). Test seeds recompute the guard value
+// exactly like UnifiedStore.egressStateMaxSeq (MAX(op_seq) of the flow).
+function seedAppend(db: SqliteDatabase, sid: string, ops: EgressOp[], nowMs: number): void {
+    const mx = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number };
+    egressAppendTurn(db, sid, ops, nowMs, { baseSeq: Number(mx.mx) || 0 });
+}
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-state-hermetic-"));
@@ -122,7 +132,7 @@ test("replay determinism: the five-op example from the proposal", () => {
         // `after: null` means "this is the FIRST row of the view"; an append
         // names the row it follows (#7574: the stored replay now agrees with
         // the diff on this — it used to put an unanchored row at the end)
-        egressStateAppend(H.db, S, [
+        seedAppend(H.db, S, [
             { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 3, typeTag: "text", bytes: "h_a1" },
             { type: "I", direction: "req", rid: 2, msgid: "b", after: 1, tokens: 4, typeTag: "text", bytes: "h_b1" },
             { type: "I", direction: "req", rid: 3, msgid: "c", after: 2, tokens: 9, typeTag: "summary", bytes: "h_c1" },
@@ -150,7 +160,7 @@ test("+I anchored insert lands mid-history; an unanchored +I is the new first ro
     const H = open();
     try {
         const S = "sess-2";
-        egressStateAppend(H.db, S, [
+        seedAppend(H.db, S, [
             { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 1, typeTag: "text", bytes: "h_a" },
             { type: "I", direction: "req", rid: 2, msgid: "d", after: 1, tokens: 1, typeTag: "text", bytes: "h_d" },
             { type: "I", direction: "req", rid: 3, msgid: "e", after: 2, tokens: 1, typeTag: "text", bytes: "h_e" },
@@ -162,16 +172,16 @@ test("+I anchored insert lands mid-history; an unanchored +I is the new first ro
         assert.deepEqual(egressStateView(H.db, S).map((r) => r.rid), [1, 4, 5, 2, 3], "the live view's rids follow the flow history, not the positions");
         // a system prompt that shows up in a later turn becomes the FIRST row
         // (what the diff asks for; what the lane then serves)
-        egressStateAppend(H.db, S, [
+        seedAppend(H.db, S, [
             { type: "I", direction: "req", rid: 6, msgid: "sys", after: null, tokens: 0, typeTag: "system", bytes: "h_sys" },
         ], 1_500);
         assert.deepEqual(egressStateView(H.db, S).map((r) => r.msgid), ["sys", "a", "b", "c", "d", "e"]);
         // a fold deletes b..d (rids 4,5,2 by position — b=4, c=5, d=2) —
         // sys, a and e survive in place
-        egressStateAppend(H.db, S, [{ type: "D", start: 4, end: 2 }], 2_000);
+        seedAppend(H.db, S, [{ type: "D", start: 4, end: 2 }], 2_000);
         assert.deepEqual(egressStateView(H.db, S).map((r) => r.msgid), ["sys", "a", "e"]);
         // single-row delete (start == end)
-        egressStateAppend(H.db, S, [{ type: "D", start: 1, end: 1 }], 3_000);
+        seedAppend(H.db, S, [{ type: "D", start: 1, end: 1 }], 3_000);
         assert.deepEqual(egressStateView(H.db, S).map((r) => r.msgid), ["sys", "e"]);
     } finally {
         close(H);
@@ -185,7 +195,7 @@ test("hard errors: missing anchor / missing or inverted endpoints / update targe
         // violating op in seq order, so stacking bad ops in one session would
         // only ever surface the earliest one.
         const seed = (S: string) => {
-            egressStateAppend(H.db, S, [
+            seedAppend(H.db, S, [
                 { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 1, typeTag: "text", bytes: "h_a" },
                 { type: "I", direction: "req", rid: 2, msgid: "b", after: 1, tokens: 1, typeTag: "text", bytes: "h_b" },
             ], 1_000);
@@ -196,7 +206,7 @@ test("hard errors: missing anchor / missing or inverted endpoints / update targe
         // (It used to be written first and to blow up on the next read.)
         const refused = (S: string, ops: EgressOp[], re: RegExp) => {
             seed(S);
-            assert.throws(() => egressStateAppend(H.db, S, ops, 2_000), (e: unknown) => corrupt(e, re), `${S}: the append refuses the batch`);
+            assert.throws(() => seedAppend(H.db, S, ops, 2_000), (e: unknown) => corrupt(e, re), `${S}: the append refuses the batch`);
             assert.equal(rows(H, S), 4, `${S}: nothing was written (the 2 seed rows in each table)`);
             assert.deepEqual(egressStateView(H.db, S).map((r) => r.msgid), ["a", "b"], `${S}: still on the healthy point`);
         };
@@ -215,7 +225,7 @@ test("hard errors: missing anchor / missing or inverted endpoints / update targe
         // distinguishable (before/after an edit or a re-homing) where msgids
         // cannot be.
         seed("collide");
-        egressStateAppend(H.db, "collide", [
+        seedAppend(H.db, "collide", [
             { type: "I", direction: "req", rid: 3, msgid: "a", after: 1, tokens: 1, typeTag: "text", bytes: "h_x" },
         ], 3_000);
         assert.deepEqual(egressStateView(H.db, "collide").map((r) => r.rid), [1, 3, 2], "same msgid, fresh rid: both rows live and distinct");
@@ -258,7 +268,7 @@ test("materialized view: state row count == live row count, flow keeps its full 
         }
         ops.push({ type: "I", direction: "req", rid: 11, msgid: "fold", after: 6, tokens: 77, typeTag: "summary", bytes: "h_fold" });
         ops.push({ type: "D", start: 1, end: 6 });
-        egressStateAppend(H.db, S, ops, 1_000);
+        seedAppend(H.db, S, ops, 1_000);
         const before = egressStateView(H.db, S);
         assert.deepEqual(before.map((r) => r.msgid), ["fold", "m7", "m8", "m9", "m10"]);
 
@@ -280,7 +290,7 @@ test("materialized view: state row count == live row count, flow keeps its full 
 
         // ops after the fold still apply on the live view, numbers continue
         // from the flow high-water (11)
-        egressStateAppend(H.db, S, [
+        seedAppend(H.db, S, [
             { type: "I", direction: "req", rid: 12, msgid: "m11", after: 10, tokens: 11, typeTag: "text", bytes: "h_m11" },
         ], 3_000);
         const grown = egressStateView(H.db, S);
@@ -302,18 +312,18 @@ test("rollback: every point — from 0 up — stays reconstructible from egress_
         // snapshot the view at every seq 1..6
         const snapshots = new Map<number, EgressViewRow[]>();
         for (let i = 1; i <= 5; i++) {
-            egressStateAppend(H.db, S, [
+            seedAppend(H.db, S, [
                 { type: "I", direction: "req", rid: i, msgid: `m${i}`, after: i === 1 ? null : i - 1, tokens: i, typeTag: "text", bytes: `h_m${i}` },
             ], 1_000 + i);
             snapshots.set(i, egressStateView(H.db, S));
         }
-        egressStateAppend(H.db, S, [{ type: "U", rid: 2, msgid: "m2", bytes: "h_m2-edit" }], 6_000);
+        seedAppend(H.db, S, [{ type: "U", rid: 2, msgid: "m2", bytes: "h_m2-edit" }], 6_000);
         snapshots.set(6, egressStateView(H.db, S));
         assert.equal(snapshots.get(6)![1].rid, 2, "the +U did not change m2's number");
         // the materialized view serves the current point byte-identically to
         // the full replay (state == replay(flow) after every write)
         assert.deepEqual(egressStateView(H.db, S), egressStateAt(H.db, S, 6));
-        egressStateAppend(H.db, S, [
+        seedAppend(H.db, S, [
             { type: "I", direction: "req", rid: 6, msgid: "m6", after: 5, tokens: 6, typeTag: "text", bytes: "h_m6" },
         ], 11_000);
         const later = egressStateView(H.db, S);
@@ -479,7 +489,7 @@ test("append: a retired rid is never re-issued — an I reusing it is refused an
     const H = open();
     const S = "s-ridlifecycle";
     try {
-        egressStateAppend(H.db, S, [
+        seedAppend(H.db, S, [
             { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 1, typeTag: "text", bytes: "h_a" },
             { type: "I", direction: "req", rid: 2, msgid: "b", after: 1, tokens: 1, typeTag: "text", bytes: "h_b" },
             { type: "D", start: 1, end: 1 },
@@ -492,7 +502,7 @@ test("append: a retired rid is never re-issued — an I reusing it is refused an
         // rid IS the number, so the append must refuse the batch outright
         // (and, crucially, write nothing).
         assert.throws(
-            () => egressStateAppend(H.db, S, [
+            () => seedAppend(H.db, S, [
                 { type: "I", direction: "req", rid: 1, msgid: "d", after: 3, tokens: 1, typeTag: "text", bytes: "h_d" },
             ], 2_000),
             (e: unknown) => e instanceof EgressStateCorruptError && /duplicate row id 1/.test(e.message),
@@ -501,13 +511,13 @@ test("append: a retired rid is never re-issued — an I reusing it is refused an
         assert.deepEqual(egressStateView(H.db, S).map((r) => r.msgid), ["b", "c"], "nothing was written — the log stays on its last healthy point");
         // the NEXT fresh rid continues past every issued rid (1,2,3 — 1 is
         // spent forever, it is not a free slot)
-        egressStateAppend(H.db, S, [
+        seedAppend(H.db, S, [
             { type: "I", direction: "req", rid: 4, msgid: "d", after: 3, tokens: 1, typeTag: "text", bytes: "h_d" },
         ], 3_000);
         const view = egressStateView(H.db, S);
         assert.deepEqual(view.map((r) => r.rid), [2, 3, 4], "numbering continues past the retired rid, never into it");
         // a +U never renumbers: editing the row keeps its rid (= number)
-        egressStateAppend(H.db, S, [
+        seedAppend(H.db, S, [
             { type: "U", rid: 4, msgid: "d", bytes: "h_d2" },
         ], 4_000);
         assert.equal(egressStateView(H.db, S).find((r) => r.msgid === "d")!.rid, 4, "+U does not change the number");
@@ -612,7 +622,7 @@ test("diff property: 300 random sparse mutations — replay(prev, diff) ≡ next
             void iter;
         }
         const fromEmpty = diffEgressView([], view);
-        egressStateAppend(H.db, S, fromEmpty, 1_000);
+        seedAppend(H.db, S, fromEmpty, 1_000);
         assert.deepEqual(norm(egressStateView(H.db, S)), norm(view), "DB log built from diff(empty, final) replays to the final view");
     } finally {
         close(H);
@@ -624,7 +634,7 @@ test("fork: whole-table copy — the child inherits the parent number space and 
     try {
         const P = "parent";
         const C = "child";
-        egressStateAppend(H.db, P, [
+        seedAppend(H.db, P, [
             { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 1, typeTag: "text", bytes: "h_a" },
             { type: "I", direction: "req", rid: 2, msgid: "b", after: 1, tokens: 1, typeTag: "text", bytes: "h_b" },
             { type: "I", direction: "req", rid: 3, msgid: "sum", after: 2, tokens: 5, typeTag: "summary", bytes: "h_sum" },
@@ -642,13 +652,13 @@ test("fork: whole-table copy — the child inherits the parent number space and 
         // b=2, sum=3 — b's deletion retired 2, it is never re-issued) AND
         // its next rid continues where the parent's flow stopped (1..3
         // spent, 2 twice-over by the D)
-        egressStateAppend(H.db, C, [
+        seedAppend(H.db, C, [
             { type: "I", direction: "req", rid: 4, msgid: "c2", after: 3, tokens: 1, typeTag: "text", bytes: "h_c2" },
         ], 3_000);
         const childView = egressStateView(H.db, C);
         assert.equal(childView.find((r) => r.msgid === "c2")!.rid, 4, "child continues the parent high-water");
         // and the parent's own next number is UNTOUCHED by the fork
-        egressStateAppend(H.db, P, [
+        seedAppend(H.db, P, [
             { type: "I", direction: "req", rid: 4, msgid: "p2", after: 3, tokens: 1, typeTag: "text", bytes: "h_p2" },
         ], 4_000);
         assert.equal(egressStateView(H.db, P).find((r) => r.msgid === "p2")!.rid, 4, "parent numbering independent of the fork");
@@ -656,7 +666,7 @@ test("fork: whole-table copy — the child inherits the parent number space and 
         // #8774: the fork copies the direction column verbatim — a captured
         // 'res' row stays 'res' in the child, never re-derived from content;
         // the D range's NULL direction stays NULL.
-        egressStateAppend(H.db, P, [
+        seedAppend(H.db, P, [
             { type: "I", direction: "res", rid: 5, msgid: "", after: 4, tokens: 1, typeTag: "text", bytes: "h_res" },
         ], 5_000);
         const C2 = "child2";
