@@ -4,12 +4,15 @@ import { defaultConfig } from "../src/config.js";
 import { truncateLargeToolOutputs } from "../src/truncate-tools.js";
 import {
   coreToResponses,
-  patchResponsesInput,
   responsesToCore,
   type ResponseInputItem,
 } from "../src/wire/responses.js";
 
-test("#8003: standalone notifications retain their absent call ID on both codecs", () => {
+// #8888: the responses draft (patchResponsesInput) is retired — the kernel-view
+// rebuild (coreToResponses) is the only wire path, so the parallel patch
+// assertions these tests used to carry are gone; the coreToResponses side was
+// already asserting the same expectations.
+test("#8003: standalone notifications retain their absent call ID on the kernel-view rebuild", () => {
   for (const name of ["shell_completion", "worker_completion"]) {
     const notification: ResponseInputItem = {
       type: "function_call_output",
@@ -25,7 +28,6 @@ test("#8003: standalone notifications retain their absent call ID on both codecs
         text: String(text),
       }));
       const expected = [{ ...notification, output: text }];
-      assert.deepEqual(patchResponsesInput(projection, messages), expected);
       assert.deepEqual(coreToResponses(messages), expected);
     }
     assert.equal(Object.hasOwn(notification, "call_id"), false);
@@ -53,7 +55,6 @@ test("#8003: truncating a standalone completion never manufactures a call ID", (
   assert.ok(output.includes("[truncated for context space]"));
   assert.ok(output.length < String(notification.output).length);
   const expected = [{ ...notification, output }];
-  assert.deepEqual(patchResponsesInput(projection, truncated.messages), expected);
   assert.deepEqual(coreToResponses(truncated.messages), expected);
 });
 
@@ -76,10 +77,7 @@ test("#8003: paired function and custom tool output IDs survive text rewrites", 
     const messages = projection.msgs.map((message) =>
       message.role === "tool" ? { ...message, text: "Short result." } : message,
     );
-    for (const output of [
-      patchResponsesInput(projection, messages),
-      coreToResponses(messages, projection.customToolCallIds),
-    ]) {
+    for (const output of [coreToResponses(messages, projection.customToolCallIds)]) {
       assert.ok(Array.isArray(output));
       assert.equal(output[1]!.call_id, "call_existing");
       assert.equal(output[1]!.type, input[1]!.type);

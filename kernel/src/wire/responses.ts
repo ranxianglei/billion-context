@@ -65,10 +65,13 @@ type ResponseLayoutSlot = {
   original: ResponseInputItem;
   coreId?: string;
   /** #3642: canonical granularity splits one wire item into one core per
-   *  content part. `coreId` stays the FIRST core (insertion anchoring);
-   *  `coreIds` lists every core this item produced so the patch/replay path
-   *  can drop the item only when ALL of its cores are folded, and rebuild a
-   *  partial view when only some are (never resurrecting folded parts). */
+   *  content part. `coreId` stays the FIRST core; `coreIds` lists every core
+   *  this item produced so the tool-image part binding (responsesToCore's
+   *  consumers) can map each emitted part core back to its exact source part
+   *  — including duplicate images — instead of guessing ownership later from
+   *  text equality or a shared cursor. #8888: the layout is NO LONGER a patch
+   *  target (the draft/patch replay path is retired); wire rebuilds go
+   *  straight from the kernel view through coreToResponses. */
   coreIds?: string[];
 };
 
@@ -192,6 +195,38 @@ function userDisplayText(
     (part) => part.type === "input_text" || part.type === "output_text",
   );
   return !text || (hasImage && !hasTextPart) ? "[image]" : text;
+}
+
+const isTextPart = (
+  part: ResponseContentPart,
+): part is { type: "input_text" | "output_text"; text: string } =>
+  part.type === "input_text" || part.type === "output_text";
+
+/** #8888: true when an item's bytes live (entirely or in one part) in text —
+ *  string content, or a parts array carrying exactly one text part. A
+ *  rebaseable item can take the kernel's rewritten text without losing
+ *  structure. Image-only items are NOT rebaseable: their core text is the
+ *  "[image]" placeholder, and re-laying it would destroy the image parts.
+ *  Multi-text-part items are not either — their merged core carries the
+ *  flattened text, and re-laying it would drop the part boundaries. */
+function rebaseableTextItem(item: ResponseInputMessage): boolean {
+  if (typeof item.content === "string") return true;
+  return item.content.filter(isTextPart).length === 1;
+}
+
+/** #8888: re-emit a client message item with the kernel's (possibly
+ *  rewritten) text, keeping the item's identity (id/status/…) and every
+ *  non-text part. Callers only reach this for rebaseable items. */
+function rebaseMessageItemText(
+  item: ResponseInputMessage,
+  core: BiliMessage,
+): ResponseInputMessage {
+  const text = core.text ?? "";
+  if (typeof item.content === "string") return { ...item, content: text };
+  return {
+    ...item,
+    content: item.content.map((p) => (isTextPart(p) ? { ...p, text } : p)),
+  };
 }
 
 /** Extract the reasoning text from a responses reasoning item. The host
@@ -667,180 +702,6 @@ export function responsesToCore(
   };
 }
 
-function patchTextParts(
-  parts: ResponseContentPart[],
-  text: string,
-): ResponseContentPart[] {
-  const textIndexes = parts.flatMap((part, index) =>
-    part.type === "input_text" || part.type === "output_text" ? [index] : [],
-  );
-  if (textIndexes.length === 0) return [{ type: "input_text", text }, ...parts];
-  const first = textIndexes[0];
-  const remaining = new Set(textIndexes.slice(1));
-  // Consolidate all text into the FIRST text part and DROP the others — never
-  // leave them as text:"" placeholders: strict Responses backends reject an
-  // empty input_text.text with 400 "text is required" (#3089).
-  const out: ResponseContentPart[] = [];
-  for (let index = 0; index < parts.length; index++) {
-    const part = parts[index];
-    if (!part || remaining.has(index)) continue;
-    out.push(index === first ? { ...part, text } : part);
-  }
-  return out;
-}
-
-function patchOriginalItem(
-  original: ResponseInputItem,
-  source: CoreMessage,
-  next: CoreMessage,
-): ResponseInputItem {
-  if (
-    source.text === next.text &&
-    source.toolName === next.toolName &&
-    source.toolCallId === next.toolCallId &&
-    source.role === next.role &&
-    source.contentType === next.contentType
-  )
-    return original;
-  if (original.type === "message") {
-    const message = original as ResponseInputMessage;
-    const content =
-      typeof message.content === "string"
-        ? (next.text ?? "")
-        : patchTextParts(message.content, next.text ?? "");
-    return { ...message, content };
-  }
-  if (original.type === "function_call") {
-    return {
-      ...original,
-      name: next.toolName ?? String(original.name ?? "unknown"),
-      call_id: next.toolCallId ?? String(original.call_id ?? ""),
-      arguments: next.text ?? "",
-    };
-  }
-  if (original.type === "function_call_output") {
-    return {
-      ...original,
-      ...(next.toolCallId !== undefined ? { call_id: next.toolCallId } : {}),
-      output: next.text ?? "",
-    };
-  }
-  return original;
-}
-
-export function patchResponsesInput(
-  projection: ResponsesProjection,
-  messages: CoreMessage[],
-): string | ResponseInputItem[] {
-  if (projection.stringInput) {
-    const original = projection.msgs.find(
-      (message) => message.id === projection.stringInput?.coreId,
-    );
-    const next = messages.find(
-      (message) => message.id === projection.stringInput?.coreId,
-    );
-    if (
-      original &&
-      next &&
-      messages.length === 1 &&
-      next.role === "user" &&
-      next.contentType === "text"
-    ) {
-      return next.text === original.text
-        ? projection.stringInput.original
-        : (next.text ?? "");
-    }
-    return coreToResponses(messages, projection.customToolCallIds);
-  }
-  const sourceById = new Map(
-    projection.msgs.map((message) => [message.id, message]),
-  );
-  const nextById = new Map(messages.map((message) => [message.id, message]));
-  const slotById = new Map<string, number>();
-  projection.layout.forEach((slot, index) => {
-    if (slot.coreId) slotById.set(slot.coreId, index);
-  });
-  const insertions = new Map<number, ResponseInputItem[]>();
-  for (let index = 0; index < messages.length; index++) {
-    const message = messages[index]!;
-    if (sourceById.has(message.id)) continue;
-    let target = projection.layout.length;
-    for (let nextIndex = index + 1; nextIndex < messages.length; nextIndex++) {
-      const slot = slotById.get(messages[nextIndex]!.id);
-      if (slot !== undefined) {
-        target = slot;
-        break;
-      }
-    }
-    const generated = coreToResponses([message], projection.customToolCallIds);
-    if (generated.length > 0)
-      insertions.set(target, [...(insertions.get(target) ?? []), ...generated]);
-  }
-  const out: ResponseInputItem[] = [];
-  projection.layout.forEach((slot, index) => {
-    out.push(...(insertions.get(index) ?? []));
-    if (slot.coreIds && slot.coreIds.length > 1) {
-      // #3642 split item: drop only when ALL cores folded; partial survival
-      // rebuilds a filtered view (never resurrecting folded parts).
-      const entries = slot.coreIds.map((id) => ({
-        core: sourceById.get(id),
-        next: nextById.get(id),
-      }));
-      if (entries.every((entry) => entry.next === undefined)) return;
-      const original = slot.original as ResponseInputMessage;
-      const allSurvive = entries.every((entry) => entry.next !== undefined);
-      const changed = entries.some(
-        (entry) =>
-          entry.core &&
-          entry.next &&
-          (entry.core.text ?? "") !== (entry.next.text ?? ""),
-      );
-      if (allSurvive && !changed) {
-        out.push(slot.original);
-        return;
-      }
-      const imageParts = Array.isArray(original.content)
-        ? original.content.filter((part) => part.type === "input_image")
-        : [];
-      let img = 0;
-      const parts: ResponseContentPart[] = [];
-      for (const entry of entries) {
-        if (!entry.next) continue;
-        const bili = entry.next as BiliMessage;
-        // The SOURCE core decides image-ness: render/ref-tag injection may
-        // rewrite the marker text, and a wire image part has no text slot.
-        if (entry.core?.imagePart || bili.text === CANONICAL_IMAGE_TEXT) {
-          // #7824: the parse-time binding wins — a shared cursor across one
-          // raw message's parts drifts (marker-text collision) and the old
-          // `if (part)` then SILENTLY DROPPED the image. Legacy cores (no
-          // binding) keep the cursor; nothing may vanish without a throw.
-          const part = entry.core?.rawResponseImagePart ?? imageParts[img++];
-          if (!part)
-            throw new Error(
-              "coreToResponses: image core without a source part — refusing to drop content (#7824)",
-            );
-          parts.push(part);
-        } else if (bili.text) {
-          parts.push({ type: "input_text", text: bili.text });
-        }
-      }
-      if (parts.length > 0)
-        out.push({ ...original, content: parts } as ResponseInputItem);
-      return;
-    }
-    if (!slot.coreId) {
-      out.push(slot.original);
-      return;
-    }
-    const source = sourceById.get(slot.coreId);
-    const next = nextById.get(slot.coreId);
-    if (source && next)
-      out.push(patchOriginalItem(slot.original, source, next));
-  });
-  out.push(...(insertions.get(projection.layout.length) ?? []));
-  return out;
-}
-
 export function coreToResponses(
   messages: CoreMessage[],
   customToolCallIds: Set<string> = new Set(),
@@ -875,7 +736,10 @@ export function coreToResponses(
         rawMessage &&
         Array.isArray(rawMessage.content)
       )
+        // #8888: keep the client's item identity (id/status/…) — only the
+        // content is re-laid (the surviving image parts).
         out.push({
+          ...rawMessage,
           type: "message",
           role: "user",
           content: rawMessage.content.filter(
@@ -900,6 +764,11 @@ export function coreToResponses(
             },
           ],
         });
+      else if (rawMessage)
+        // #8888: the kernel's text diverged from the sidecar (citation tag
+        // #8856, re-voicing, kernel edit) — re-lay the rewritten text but
+        // keep the client's item identity (id/status/…).
+        out.push({ ...rawMessage, content: message.text ?? "" });
       else
         out.push({
           type: "message",
@@ -934,7 +803,35 @@ export function coreToResponses(
         }
       }
       if (distinctItems.length > 1) {
-        out.push(...distinctItems);
+        // #8888: verbatim only while no item's text was rewritten under it
+        // (record-time citation tags #8856, re-voicing, kernel text edits).
+        // A rewritten text on a rebaseable item is re-emitted with the new
+        // text, identity kept; image-only items keep their raw bytes (their
+        // core text is the "[image]" placeholder, not citable text).
+        const rewritten = distinctItems.some(
+          (item, i) =>
+            rebaseableTextItem(item) &&
+            userDisplayText(
+              item.content,
+              messageContent(item.content),
+            ) !== ((run[i] as BiliMessage | undefined)?.text ?? ""),
+          );
+        if (!rewritten) {
+          // #8888: push one at a time — with batched runs a long sidecar-heavy
+          // history can make `distinctItems` huge, and spreading it into a
+          // call blows the argument limit (RangeError, same class as the
+          // wrapper's flushRun).
+          for (const item of distinctItems) out.push(item);
+          return;
+        }
+        for (let i = 0; i < distinctItems.length; i++) {
+          const core = run[i] as BiliMessage | undefined;
+          out.push(
+            core !== undefined && rebaseableTextItem(distinctItems[i]!)
+              ? rebaseMessageItemText(distinctItems[i]!, core)
+              : distinctItems[i]!,
+          );
+        }
         return;
       }
     }
@@ -942,9 +839,22 @@ export function coreToResponses(
       rawMessage &&
       Array.isArray(rawMessage.content) &&
       rawMessage.content.length === run.length;
-    if (fullCover && rawMessage) {
-      out.push(rawMessage);
-      return;
+    if (fullCover && rawMessage && Array.isArray(rawMessage.content)) {
+      // #8888: full coverage re-emits the client's bytes ONLY while every
+      // text part still matches its core. A rewritten text (record-time
+      // citation tag #8856, re-voicing, kernel edit) must not be overwritten
+      // by the stale raw item — the parts rebuild below re-lays the kernel's
+      // text with the bound image parts. Cores and parts are position-aligned
+      // (fullCover pins one core per part); image parts carry no comparable
+      // text (their core text is the "[image]" placeholder).
+      const textIntact = rawMessage.content.every((part, i) => {
+        if (!isTextPart(part)) return true;
+        return ((run[i] as BiliMessage).text ?? "") === part.text;
+      });
+      if (textIntact) {
+        out.push(rawMessage);
+        return;
+      }
     }
     const imageParts =
       rawMessage && Array.isArray(rawMessage.content)
@@ -984,11 +894,23 @@ export function coreToResponses(
         parts.push({ type: "input_text", text: bili.text });
       }
     }
-    out.push({
-      type: "message",
-      role: "user",
-      content: parts.length > 0 ? parts : "",
-    });
+    // #8888: a rebuilt item keeps the client's message identity
+    // (id/status/…/role) when a sidecar exists — only the content is re-laid
+    // (the run's surviving parts, in order, with the kernel's text).
+    out.push(
+      rawMessage
+        ? {
+            ...rawMessage,
+            type: "message",
+            role: "user",
+            content: parts.length > 0 ? parts : "",
+          }
+        : {
+            type: "message",
+            role: "user",
+            content: parts.length > 0 ? parts : "",
+          },
+    );
   };
   let userRun: CoreMessage[] = [];
   for (const message of messages) {
@@ -1095,7 +1017,10 @@ export function coreToResponses(
     } else if (message.role === "tool") {
       const callId = message.toolCallId;
       if (callId !== undefined && customToolCallIds.has(callId)) {
+        // #8888: same raw-spread discipline as the standard branch — keep the
+        // client's item identity (id/status/…) on the echoed output.
         out.push({
+          ...(raw?.type === "custom_tool_call_output" ? raw : {}),
           type: "custom_tool_call_output",
           call_id: callId,
           output: message.text ?? "",

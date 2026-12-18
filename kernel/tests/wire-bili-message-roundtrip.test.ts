@@ -5,7 +5,6 @@ import { openaiToCore, coreToOpenai } from "../src/wire/openai.js";
 import {
   responsesToCore,
   coreToResponses,
-  patchResponsesInput,
 } from "../src/wire/responses.js";
 import type {
   AnthropicBlock,
@@ -601,12 +600,13 @@ test("responses: image-only user item is tracked and round-trips verbatim", () =
   );
 });
 
-// 6c. The tracked image-only item must survive patchResponsesInput (the
-//     host-rebuild path) AND disappear when its id leaves msgs[] — i.e. it
-//     participates in compression like any other message. Before the fix it
-//     was only kept by the layout fallback (untracked → invisible to the
-//     compression pipeline, accumulating unbounded).
-test("responses: image-only item survives patchResponsesInput and prunes with its turn", () => {
+// 6c. The tracked image-only item must survive the kernel-view rebuild (the
+//     host-rebuild path, #8888: coreToResponses is the only wire path now)
+//     AND disappear when its id leaves msgs[] — i.e. it participates in
+//     compression like any other message. Before the fix it was only kept by
+//     the layout fallback (untracked → invisible to the compression pipeline,
+//     accumulating unbounded).
+test("responses: image-only item survives the kernel-view rebuild and prunes with its turn", () => {
   const body: ResponsesRequestBody = {
     input: [
       {
@@ -621,13 +621,12 @@ test("responses: image-only item survives patchResponsesInput and prunes with it
   assert.equal(proj.msgs.length, 2, "both items tracked");
   const imgMsg = proj.msgs.find((m) => m.text === "[image]")!;
   assert.ok(imgMsg, "image-only item has a tracked core id");
-  const kept = patchResponsesInput(proj, proj.msgs);
+  const kept = coreToResponses(proj.msgs);
   assert.ok(
     JSON.stringify(kept).includes(DATA_URL),
-    "image survives the patch rebuild",
+    "image survives the rebuild",
   );
-  const pruned = patchResponsesInput(
-    proj,
+  const pruned = coreToResponses(
     proj.msgs.filter((m) => m.id !== imgMsg.id),
   );
   assert.ok(
@@ -662,7 +661,7 @@ test("responses: multi-text-part + image rebuild emits no empty input_text (#308
     { ...src, text: `${src.text}\n[m00001]` },
     ...proj.msgs.slice(1),
   ];
-  const rebuilt = patchResponsesInput(proj, next) as ResponseInputItem[];
+  const rebuilt = coreToResponses(next) as ResponseInputItem[];
   const item = rebuilt.find((i) => i.type === "message") as ResponseInputMessage;
   const content = item.content as ResponseContentPart[];
   for (const part of content) {
@@ -1202,7 +1201,7 @@ test("responses: EasyInputMessage without type folds like a typed message", () =
 
 // 11. Folded text splices back into the EasyInputMessage slot; re-emitted
 // items carry the canonical typed form (interchangeable on the wire).
-test("responses: EasyInputMessage round-trips through patchResponsesInput", () => {
+test("responses: EasyInputMessage round-trips through the kernel-view rebuild", () => {
   const body: ResponsesRequestBody = {
     input: [
       { role: "user", content: "fold me" },
@@ -1214,7 +1213,7 @@ test("responses: EasyInputMessage round-trips through patchResponsesInput", () =
   const patched = projection.msgs.map((m, i) =>
     i === 0 ? { ...m, text: `[sum] ${m.text}` } : m,
   );
-  const rebuilt = patchResponsesInput(projection, patched);
+  const rebuilt = coreToResponses(patched);
   assert.ok(Array.isArray(rebuilt));
   const first = rebuilt[0] as {
     type?: string;
