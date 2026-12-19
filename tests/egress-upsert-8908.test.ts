@@ -10,9 +10,10 @@
  *   - a prev row the client trimmed is NEVER traversed and emits NO D — D is
  *     produced only by the compress fold (#8896), so the D-gate's "client
  *     deleted history it was told to keep" fault is retired (issue #8908 pt 5);
- *   - the three binding guards mirror diffEgressView exactly (msgid agreement,
- *     #8841 direction, #8841 fork cutoff) — a rejected bind enters fresh, it
- *     does not corrupt the state;
+ *   - the two binding guards mirror diffEgressView exactly (#8841 direction,
+ *     #8841 fork cutoff) — a rejected bind enters fresh, it does not corrupt the
+ *     state. The msgid-agreement guard is retired with #8960: rid is the
+ *     identity and the msgid column is write-once metadata, not part of binding;
  *   - reply rows allocated after the kernel start above the request-row rids
  *     the ingress leg already stamped (those are above the store frontier but
  *     not yet in the DB), so a reply I never reuses a request row's number.
@@ -152,16 +153,23 @@ test("#8841 fork cutoff: a rid past the fork point does not bind → fresh I", (
     assert.equal(countType(ops, "I"), 1);
 });
 
-test("msgid mismatch (forged/stale tag) → fresh I, never a corrupting U", () => {
-    // A tag whose rid points at a live row with a DIFFERENT msgid.
+test("rid-only binding (#8960): a declared rid binds even when the msgid column differs — U on that rid, write-once msgid kept", () => {
+    // A tag whose rid points at a live row. rid IS the identity (#8960 — the
+    // msgid-agreement guard is retired), so the row binds to rid 5 even though
+    // its msgid ("") differs from the bound row's ("host-x"). Bytes differ → U
+    // on rid 5, carrying the BOUND row's write-once msgid ("host-x"), NOT the
+    // incoming "". No fresh row, no corrupting msgid divergence in the flow.
     const prev = [stampedRow(5, '{"id":"r5","role":"user","text":"a"}')];
     const next = [freshRow('{"id":"acp_flow","role":"user","text":"b"}', { declaredRid: 5 })];
     // Force a msgid disagreement: give prev a non-empty msgid that next lacks.
     prev[0].msgid = "host-x";
     next[0].msgid = "";
     const ops = upsertEgressRows(prev, next, 5);
-    assert.equal(countType(ops, "U"), 0, "msgid mismatch must not bind");
-    assert.equal(countType(ops, "I"), 1);
+    assert.equal(countType(ops, "U"), 1, "the declared rid binds by rid alone");
+    assert.equal(countType(ops, "I"), 0, "no fresh row — it bound to rid 5");
+    const u = ops[0] as UpdateOp;
+    assert.equal(u.rid, 5);
+    assert.equal(u.msgid, "host-x", "the U carries the bound row's write-once msgid, not the incoming one");
 });
 
 test("reply rows allocate ABOVE the ingress-stamped request rids (no number reuse)", () => {

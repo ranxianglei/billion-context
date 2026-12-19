@@ -308,3 +308,37 @@ test("#8351 an old egress_flow without type is recreated with the new schema", (
         fs.rmSync(H.dir, { recursive: true, force: true });
     }
 });
+
+// #8960 — msgid retirement at the REPLAY layer. The write path now emits a U
+// carrying the BOUND row's write-once msgid (never a divergent one), so a flow
+// holding a divergent-msgid U can only come from a legacy / hand-built DB.
+// applyRow (the full-history replay behind egressStateAt, fork materialize and
+// walkback recovery) must apply such a U by RID and NOT cross-check the msgid
+// column — that check was the last msgid identity gate in the repo, and with it
+// in place a divergent U wedged replay (fork threw EgressStateCorruptError and
+// truncation recovery dropped every healthy row after the divergent U).
+test("#8960: a divergent-msgid U in the flow replays by rid without wedging", () => {
+    const H = open();
+    const sessionId = "issue8960-divergent-u";
+    try {
+        // I row: rid 1, msgid "q1".
+        egressAppendTurn(H.db, sessionId, [
+            { type: "I", rid: 1, msgid: "q1", after: null, tokens: 3, typeTag: "text", bytes: '{"id":"r1","role":"user","text":"A"}' },
+        ], 1000, { baseSeq: 0 });
+        // Divergent U: same rid 1 but msgid "" (differs from the target's "q1").
+        // Built directly — the rid-only write path would never emit this shape.
+        egressAppendTurn(H.db, sessionId, [
+            { type: "U", rid: 1, msgid: "", bytes: '{"id":"r1","role":"user","text":"B"}' },
+        ], 2000, { baseSeq: 1 });
+        // Full-history replay (applyRow) applies the U by rid — no msgid
+        // cross-check, no EgressStateCorruptError. (Fork materialize and
+        // walkback recovery go through this same replay, so they are safe too.)
+        const view = egressStateAt(H.db, sessionId, 2);
+        assert.equal(view.length, 1, "the divergent U did not wedge replay");
+        assert.equal(view[0]!.msgid, "q1", "the write-once msgid column is untouched by a U");
+        assert.equal(view[0]!.bytes, '{"id":"r1","role":"user","text":"B"}', "the U applied the new bytes by rid");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
