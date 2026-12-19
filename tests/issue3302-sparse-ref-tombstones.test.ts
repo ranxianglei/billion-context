@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { assignRefs, createCore, defaultConfig, emptyRefMap, type CoreMessage } from "acp-kernel";
+import { handleAcpStatus } from "../src/acp-status.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { getSession, reapDestroyedSubstrate } from "../src/session.ts";
@@ -87,6 +88,39 @@ test("tombstoned pruned endpoint snaps instead of failing (billion-context#3302 
     const result = request(ctx, "m00004", "m00009");
     assert.equal(result.outcome, "applied", result.text);
     assert.match(result.text, /endId="m00009" no longer backs any visible message/);
+});
+
+test("#7854: DEAD REFS distinguishes missing messages from ranges that can still fold", () => {
+    const neighbors = ["raw-4", "raw-5", "raw-6", "raw-7", "raw-8"];
+    for (const [endId, covered] of [
+        ["m00009", neighbors],
+        ["m00010", [...neighbors, "raw-10"]],
+    ] as const) {
+        const ctx = makeCtx(14, 1);
+        const initial = request(ctx, "m00001", "m00002");
+        assert.equal(initial.outcome, "applied", initial.text);
+        const expired = ctx.session.state.blocks[0]!.blockId;
+        const missing = new Set(["raw-1", "raw-2", "raw-9"]);
+        ctx.messages = ctx.messages.filter((m) => !missing.has(m.id));
+        reapDestroyedSubstrate(ctx.session, new Set([expired]), new Set(ctx.messages.map((m) => m.id)), ctx.log);
+        assert.deepEqual(ctx.session.state.deadRefs, ["m00001", "m00002", "m00009"]);
+        assert.equal(ctx.session.state.messageRefs.byRef["m00009"], undefined);
+        const line = handleAcpStatus({}, ctx).text.split("\n").find((s) => s.startsWith("DEAD REFS — "));
+
+        const refused = request(ctx, "m00001", "m00002");
+        assert.equal(refused.outcome, "refused", refused.text);
+        assert.match(refused.text, /Requested range\(s\) cannot be anchored \(e\.g\. m00001\.\.m00002\): refs m00001, m00002/);
+        assert.equal(ctx.session.state.blocks.length, 0);
+
+        const applied = request(ctx, "m00004", endId);
+        assert.equal(applied.outcome, "applied", applied.text);
+        assert.deepEqual(ctx.session.state.blocks.map((b) => b.effectiveMessageIds), [covered]);
+        assert.ok(line?.endsWith(
+            "The missing messages cannot be folded. A range may still fold eligible neighbors. " +
+            "Choose live endpoints from the current compressible ranges. Replace any endpoint that cannot be anchored with a live one. " +
+            "Dead refs to avoid — m00001–m00002, m00009",
+        ), line);
+    }
 });
 
 test("failure receipt falls back to the last nudge's compressible table when no live decision exists (billion-context#3302 Ask 3)", () => {
