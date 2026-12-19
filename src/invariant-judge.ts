@@ -232,17 +232,23 @@ function isTruncationExit(m: CoreMessage): boolean {
 // Directional structural proof that b is the sanctioned clip of a: b must be
 // prefix(a) + marker + suffix(a), strictly shorter. A fabricated or rewritten
 // body containing the marker fails the containment check and stays flagged.
-function isTruncatedTwin(a: CoreMessage, b: CoreMessage): boolean {
-  const bt = b.text ?? "";
-  const m = TRUNCATION_LINE_RE.exec(bt);
+// #8921: the string-level proof is EXPORTED so the armed U-gate in
+// storage/egress-record.ts reuses THE SAME sanctioned-clip check (single
+// definition — no LOCKSTEP drift). The judge keeps its CoreMessage wrapper
+// below; the storage gate adds its own non-text-field equality on top.
+export function isTruncatedTwinText(a: string, b: string): boolean {
+  const m = TRUNCATION_LINE_RE.exec(b);
   if (!m) return false;
-  const at = a.text ?? "";
-  if (!at || at.length <= bt.length) return false;
+  if (!a || a.length <= b.length) return false;
   const strip = (s: string): string => s.replace(RENDER_TAG_RE, "").trim();
-  const pre = strip(bt.slice(0, m.index));
-  const post = strip(bt.slice(m.index + m[0].length));
-  const na = strip(at);
+  const pre = strip(b.slice(0, m.index));
+  const post = strip(b.slice(m.index + m[0].length));
+  const na = strip(a);
   return pre.length > 0 && post.length > 0 && na.startsWith(pre) && na.endsWith(post);
+}
+
+function isTruncatedTwin(a: CoreMessage, b: CoreMessage): boolean {
+  return isTruncatedTwinText(a.text ?? "", b.text ?? "");
 }
 
 function fp(m: CoreMessage): string {
