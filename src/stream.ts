@@ -20,6 +20,7 @@ import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSu
 import { METADATA_DRIFT_ESCALATED } from "./fold-reconcile.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
+import { EXTERNAL_SUMMARY_INPUT_BUDGET } from "./external-summary.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 
@@ -479,6 +480,15 @@ export function externalSummaryBreakerRefusal(ctx: RewriteCtx, planFingerprint: 
     }
     const detail = compressBreakerDetail(ctx.session);
     return detail?.cause === "external-summary" ? externalSummaryPauseParagraph(detail.n) : "";
+}
+
+/** A range whose content and prompt exceed every target's input budget fails
+ *  the same way until the range changes: count it like a deterministic
+ *  compress failure, not as an outage of the summary service. */
+export function recordInputBudgetFailure(ctx: RewriteCtx, ranges: ParsedRange[]): string {
+    const key = normalizedSpecKey(ranges);
+    return recordCompressFailure(ctx.session, `${EXTERNAL_SUMMARY_INPUT_BUDGET}:${key}`, "The range still needs to fit the external summary input budget.")
+        + noteCompressLoopFailure(ctx, key, undefined, EXTERNAL_SUMMARY_INPUT_BUDGET);
 }
 
 export function recordExternalSummaryFailure(ctx: RewriteCtx, ranges: ParsedRange[], advice: string): string {

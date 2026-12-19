@@ -1,15 +1,34 @@
 import { log } from "./logger.js";
 
+/** Read-only context sent beside the content. The HTTP candidate trims it to
+ *  the target's input budget; a string is sent as is. */
+interface ExternalSummaryReference {
+    readonly submittedSummaryHint?: string;
+    readonly currentContext: readonly { readonly role: string; readonly text?: string }[];
+    readonly otherSummaries: readonly { readonly topic?: string; readonly summary: string }[];
+}
+
 export interface SummaryWork {
     readonly content: string;
     readonly instructions: string;
-    readonly reference?: string;
+    readonly reference?: string | ExternalSummaryReference;
     readonly minSummaryChars?: number;
     readonly maxSummaryChars?: number;
 }
 
 export interface SummaryCandidate {
     summarize(work: Readonly<SummaryWork>, signal: AbortSignal): Promise<string>;
+}
+
+/** Reason code for a range whose content and prompt exceed a target's input
+ *  budget: changing the range fixes it, retrying the summary service does not. */
+export const EXTERNAL_SUMMARY_INPUT_BUDGET = "external-summary-input-budget" as const;
+
+export class SummaryInputBudgetError extends Error {
+    constructor(inputTokens: number, inputLimit: number) {
+        super(`External summary input exceeds the target context budget (input≈${inputTokens}tok, limit=${inputLimit}tok)`);
+        this.name = "SummaryInputBudgetError";
+    }
 }
 
 export interface SummaryBudget {
@@ -65,6 +84,7 @@ interface SummaryAttempt {
     /** #3635: WHY an invalid_summary reply was rejected wholesale — before, a
      *  discarded over-cap summary left only this bare outcome as a trace. */
     readonly detail?: string;
+    readonly code?: typeof EXTERNAL_SUMMARY_INPUT_BUDGET;
 }
 
 type ExternalSummaryResult =
@@ -76,7 +96,7 @@ export type ExternalSummaryBatchResult =
     | { status: "finished" | "cancelled" | "deadline"; results: ExternalSummaryResult[] }
     | { status: "failed"; reason: "invalid_plan"; results: [] };
 
-type AttemptResult = { kind: "value"; value: string } | { kind: "error"; detail?: string; warnedByCandidate?: boolean } | { kind: "aborted" };
+type AttemptResult = { kind: "value"; value: string } | { kind: "error"; detail?: string; warnedByCandidate?: boolean; overBudget?: boolean } | { kind: "aborted" };
 type Release = () => void;
 interface Waiter {
     signal: AbortSignal;
@@ -328,7 +348,8 @@ export class ExternalSummaryExecutor {
                     return target.summarize(request, attempt.signal);
                 }).then<AttemptResult, AttemptResult>((value) => ({ kind: "value", value }), (error) => {
                     const known = summaryErrorDetail(error);
-                    return known === undefined ? { kind: "error" } : { kind: "error", detail: known.detail, warnedByCandidate: known.warnedByCandidate };
+                    const overBudget = error instanceof SummaryInputBudgetError ? { overBudget: true } : {};
+                    return known === undefined ? { kind: "error", ...overBudget } : { kind: "error", detail: known.detail, warnedByCandidate: known.warnedByCandidate, ...overBudget };
                 }).finally(release);
                 let result: AttemptResult;
                 try {
@@ -347,10 +368,11 @@ export class ExternalSummaryExecutor {
                 if (result.kind === "aborted" || attempt.signal.aborted) {
                     attempts.push({ targetIndex, outcome: "timeout", detail: timeoutDetail(summaryAbortSource(attempt.signal) ?? "target-timeout", limits, performance.now() - startedAt) });
                 } else if (result.kind === "error") {
+                    const code = result.overBudget ? { code: EXTERNAL_SUMMARY_INPUT_BUDGET } : {};
                     if (result.detail === undefined) {
-                        attempts.push({ targetIndex, outcome: "error" });
+                        attempts.push({ targetIndex, outcome: "error", ...code });
                     } else {
-                        attempts.push({ targetIndex, outcome: "error", detail: result.detail });
+                        attempts.push({ targetIndex, outcome: "error", detail: result.detail, ...code });
                         // #6885: a sync guard or a post-fetch parse failure used
                         // to vanish without any warn line — the candidate logs
                         // its fetch failures, but these never reached one. Log

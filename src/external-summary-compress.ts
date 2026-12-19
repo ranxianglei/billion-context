@@ -4,10 +4,10 @@ import { buildCompressSystemPrompt, parseCompressInput, type ParsedRange } from 
 import { messageTimestampSections } from "./external-summary-surface.js";
 import { configuredSummaryPlan } from "./external-summary-runtime.js";
 import type { ResolvedKernelConfig } from "./compress-settings.js";
-import { applyRanges, externalSummaryBreakerRefusal, recordExternalSummaryFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, supersededRefRejection, type RewriteCtx } from "./stream.js";
+import { applyRanges, externalSummaryBreakerRefusal, recordExternalSummaryFailure, recordInputBudgetFailure, noVisibleContextRefusal, normalizeRangeOrder, recoverEvictedView, supersededRefRejection, type RewriteCtx } from "./stream.js";
 import { compressResult, type ProxyToolResult } from "./proxy-tool-result.js";
 import { imagePlaceholders } from "./image-note.js";
-import { describeExternalSummaryFailure, externalSummaryFailureAdvice, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
+import { describeExternalSummaryFailure, EXTERNAL_SUMMARY_INPUT_BUDGET, externalSummaryFailureAdvice, summaryLengthBudgetClause, type SummaryWork } from "./external-summary.js";
 import { newExternalCallId } from "./external-summary-marker.js";
 
 // Re-exported for callers that historically imported it here; the canonical
@@ -98,13 +98,13 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         if (!content.trim()) continue;
         const covered = new Set(blocks.flatMap((block) => block.effectiveMessageIds));
         const directBlockIds = new Set(blocks.flatMap((block) => block.directBlockIds));
-        const reference = JSON.stringify({
+        const reference = {
             submittedSummaryHint: range.summary,
             currentContext: messages.filter((message, index) => !covered.has(message.id)
                 && (message.role === "user" || index >= messages.length - 5)).map(({ role, text }) => ({ role, text })),
             otherSummaries: state.blocks.filter((candidate) => candidate.active && !directBlockIds.has(candidate.blockId))
                 .map(({ topic, summary }) => ({ topic, summary })),
-        });
+        };
         valid.push(range);
         // #3635: state the EXACT cap the validator enforces in the instructions
         // — the preflight path has told its summarizers this number since #1775;
@@ -159,6 +159,13 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     // including budget and parse failures that knob cannot help. #6905 rides
     // the same line with the consecutive-failure guard (recovery after repair).
     if (successful.length === 0) {
+        const overBudget = batch.status !== "failed" && batch.results.length === work.length
+            && batch.results.every((result) => result.status === "failed" && result.attempts.length > 0
+                && result.attempts.every((attempt) => attempt.code === EXTERNAL_SUMMARY_INPUT_BUDGET));
+        if (overBudget) {
+            const guard = recordInputBudgetFailure(ctx, valid);
+            return compressResult(`[Compression FAILED: ${EXTERNAL_SUMMARY_INPUT_BUDGET}: the selected content and required prompt exceed the summary targets' input budgets. Nothing compressed. Do not retry the same range unchanged.] [${describeExternalSummaryFailure(batch)}]${guard}`, "refused", 0, EXTERNAL_SUMMARY_INPUT_BUDGET);
+        }
         const advice = externalSummaryFailureAdvice(batch);
         const guard = plan.stats.attempts > 0 ? recordExternalSummaryFailure(ctx, parsed.ranges, advice) : "";
         return compressResult(`[Compression FAILED: all configured external summary candidates failed or exceeded their budget. Nothing compressed; do not retry unchanged configuration — ${advice}] [${describeExternalSummaryFailure(batch)}]${guard}`, "refused", 0);
