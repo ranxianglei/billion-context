@@ -1855,7 +1855,7 @@ async function maybeForkAdoptBeforeSend(ctx: PluginContext, init: RequestInit | 
     // system shifts the count — or on a multi-block anthropic turn, so the
     // track silently never engaged). undefined → byte track only, exactly as
     // before; the mismatch can never mis-fire (the gate is identity-strict).
-    await dshForkAdopter.maybeAdopt({ base, parent: child.parent, child: child.sid, body, msgIds: resolveEnvelopeMsgIds(body as Record<string, unknown>, dispatchScope.getStore()?.messages) });
+    await dshForkAdopter.maybeAdopt({ base, parent: child.parent, child: child.sid, body, exactReplay: true, msgIds: resolveEnvelopeMsgIds(body as Record<string, unknown>, dispatchScope.getStore()?.messages) });
 }
 
 // #1677: session id of the command's invoking agent (host-passed invocation); malformed

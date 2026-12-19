@@ -9,7 +9,7 @@ import { effectivePromptCacheRouting } from "../config.js";
 import { currentCalibrationFactor, hardenOpenaiAssistantContent, systemToUser } from "../util.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
-import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
+import { captureDshReplay, pluginAgentHeader, reconcilePluginFoldCallIds, type PluginWireMetadata } from "../plugin.js";
 import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
@@ -119,6 +119,7 @@ export async function prepareOpenai(
     bodyText?: string,
     bodyParseDeferred = false,
     isReprepare = false,
+    deferredReplay?: PluginWireMetadata,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -297,6 +298,7 @@ export async function prepareOpenai(
         parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
         inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
     }
+    if (deferredReplay && !wpHit && !isReprepare) captureDshReplay(deferredReplay, parsed.messages);
     // Full-body text for the whole-wire image accounting (window-only bodies
     // would under-count pre-existing images).
     const reserveBody: OpenAIRequestBody | string = wpHit !== undefined && wpFullText !== undefined ? wpFullText : parsed;

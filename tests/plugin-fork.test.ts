@@ -20,6 +20,7 @@ import { recordToolWitness, resetToolRingForTest } from "../src/tool-ring.ts";
 import { contentStoreOf } from "../src/store.ts";
 import { closeServers } from "./server-close-guard.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { tryForkAdoption } from "../src/agent/fork-adopt.ts";
 
 process.env.NODE_ENV = "test";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-fork-"));
@@ -1243,6 +1244,64 @@ async function sendModel(h: Awaited<ReturnType<typeof harness>>, conversationId:
     const response = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": conversationId }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages }) });
     assert.equal(response.status, 200, await response.text());
 }
+
+for (const plane of ["0", "1"]) test(`HTTP DSH exact image replay inherits folds (egress=${plane})`, async (t) => {
+    const mode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = plane;
+    t.after(() => {
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+        if (mode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = mode;
+    });
+    const h = await harness(true, false);
+    try {
+        const ids = (messages: unknown[]) => messages.map((_, i) => `host-id-${i}`);
+        const turn = async (conversationId: string, messages: unknown[], deferred = false) => {
+            const res = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conversationId, ...(deferred ? { "x-bili-pf-count": "3" } : {}) },
+                body: JSON.stringify({ model: "claude-test", max_tokens: 1024, messages, biliMsgIds: ids(messages) }),
+            });
+            assert.equal(res.status, 200, (await res.text()).slice(0, 300));
+        };
+        await turn("parent", h.messages);
+        await compress(h);
+        const parent = resolveConversation("parent").session!;
+        const image = (data: string) => ({ role: "user", content: [{ type: "text", text: "inspect" }, { type: "image_url", image_url: { url: `data:image/png;base64,${data}` } }] });
+        const prefix = [...h.messages, { role: "assistant", content: "ok" }];
+        const large = plane === "1";
+        const history = [...prefix, image(large ? "A".repeat(1_048_576) : "iVBORw0KGgo=")];
+        await turn("parent", history, large);
+        assert.equal(parent.metadata.egressAuthority === true, plane === "1");
+        assert.equal(parent.state.blocks.length, 1);
+        assert(h.store.flushSync(parent));
+        const tail = [{ role: "assistant", content: "done" }, { role: "user", content: "child task" }];
+        const adopt = (messages: unknown[], childConversationId: string) => tryForkAdoption({ base: h.origin, parentConversationId: "parent", childConversationId, body: { messages }, msgIds: ids(messages), exactReplay: true });
+        const mismatch = await adopt([...prefix, image("iVBORw0KAAA="), ...tail], "different");
+        assert.equal(mismatch.outcome, "degraded");
+        assert.equal(resolveConversation("different").session, undefined);
+        assert.equal((await adopt(prefix, "short")).outcome, "degraded");
+        assert.equal((await h.request("/__bili/plugin/snapshot?conversationId=parent")).status, 409);
+        const messages = [...history, ...tail];
+        const children = ["copy", "copy2", "copy3", "copy4"];
+        await Promise.all(children.map(async child => {
+            const result = await adopt(messages, child);
+            assert.equal(result.outcome, "adopted", JSON.stringify(result));
+            assert.equal(resolveConversation(child).session?.state.blocks.length, 1);
+            assert.equal((await h.request(`/__bili/plugin/snapshot?conversationId=${child}`)).status, 409);
+        }));
+        const before = h.forwarded.length;
+        await Promise.all(children.map(child => turn(child, messages)));
+        assert.equal(h.forwarded.length - before, children.length);
+        for (const { messages: sent } of h.forwarded.slice(before)) {
+            const wire = JSON.stringify(sent);
+            assert(wire.includes("child task"));
+            assert(!wire.includes("second original"));
+            assert(wire.includes(summary));
+        }
+    } finally { await h.close(); }
+});
 
 test("HTTP multimodal snapshots are explicitly unavailable, not text-only matches", { timeout: 60_000 }, async () => {
     const h = await harness();

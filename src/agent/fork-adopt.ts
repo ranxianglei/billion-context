@@ -3,7 +3,7 @@ import { openaiToCore, anthropicToCore, detectWireFormat } from "acp-kernel/wire
 import type { CoreMessage } from "acp-kernel";
 import { stripRawStage } from "../marker/engine.js";
 import { responsesToCoreWithToolImages } from "../responses-tool-output.js";
-import { hashId } from "../util.js";
+import { forkReplayProof, hashId } from "../util.js";
 import { ACP_NAME_ALT } from "../loop/tag-echo-filter.js";
 
 /**
@@ -70,6 +70,7 @@ export function normalizeForkBoundary(raw: unknown): ForkBoundary | undefined {
 type SnapshotMessageRow = { rawId: string; role: string; text: string | null };
 
 type SnapshotResponse = {
+    replayCount?: number;
     ok?: boolean;
     protocolVersion?: number;
     status?: string;
@@ -398,7 +399,7 @@ export function resolveForkBranchPoint(
     return { count, via, cappedByBoundary };
 }
 
-function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; orderedMessages: ForkIdentity[]; messages?: SnapshotMessageRow[] } | null {
+function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; orderedMessages: ForkIdentity[]; messages?: SnapshotMessageRow[]; replayCount?: number } | null {
     if (raw === null || typeof raw !== "object") return null;
     const snap = raw as SnapshotResponse;
     if (typeof snap.parentRevision !== "string" || typeof snap.orderHash !== "string" || !Array.isArray(snap.orderedMessages)) return null;
@@ -423,7 +424,8 @@ function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; 
         }
         if (valid) messages = rows;
     }
-    return { parentRevision: snap.parentRevision, orderHash: snap.orderHash, orderedMessages: snap.orderedMessages, messages };
+    if (snap.replayCount !== undefined && (snap.protocolVersion !== 2 || !Number.isSafeInteger(snap.replayCount) || snap.replayCount <= 0)) return null;
+    return { parentRevision: snap.parentRevision, orderHash: snap.orderHash, orderedMessages: snap.orderedMessages, messages, replayCount: snap.replayCount };
 }
 
 // #2469: error bodies are read BOUNDED — a hostile or misconfigured upstream
@@ -492,6 +494,7 @@ async function readBoundedErrorBody(res: Response): Promise<{ code: string; erro
  * is retried once with a fresh snapshot before degrading.
  */
 export async function tryForkAdoption(opts: {
+    exactReplay?: boolean;
     base: string;
     parentConversationId: string;
     childConversationId: string;
@@ -520,7 +523,9 @@ export async function tryForkAdoption(opts: {
     // snapshot rawIds, so a misaligned array can never match and the byte track
     // carries the fork (same outcome as absent).
     const msgIds = opts.msgIds !== undefined && opts.msgIds.length === core.length ? opts.msgIds : undefined;
-    const snapshotUrl = `${opts.base}/__bili/plugin/snapshot?conversationId=${encodeURIComponent(opts.parentConversationId)}`;
+    const messages = (opts.body as { messages?: unknown }).messages;
+    const exact = opts.exactReplay === true && opts.boundary === undefined && Array.isArray(messages);
+    const snapshotUrl = `${opts.base}/__bili/plugin/snapshot?conversationId=${encodeURIComponent(opts.parentConversationId)}${exact ? "&replay=exact" : ""}`;
     for (let attempt = 0; attempt < 2; attempt += 1) {
         let snapshot: Awaited<ReturnType<typeof snapshotOf>>;
         try {
@@ -537,11 +542,19 @@ export async function tryForkAdoption(opts: {
             return { outcome: "degraded", reason: `snapshot error ${err instanceof Error ? err.message : String(err)}` };
         }
         if (snapshot === null) return { outcome: "degraded", reason: "snapshot malformed" };
+        let replayDigest: string | undefined;
+        if (snapshot.replayCount !== undefined) {
+            if (exact) replayDigest = forkReplayProof(messages, snapshot.replayCount)?.digest;
+            if (!replayDigest) return { outcome: "degraded", reason: "incomplete wire replay" };
+        }
         // #5509: role+text-first so a folded parent ledger cannot collapse the
         // match to zero; the host-declared boundary caps the count when its
         // message is locatable. Both are pure functions of body+snapshot, so a
         // zero here is terminal by construction (retrying changes nothing).
-        const resolved = resolveForkBranchPoint(core, snapshot, opts.boundary);
+        // Egress rows may already carry tags; only a verified wire replay can
+        // claim the entire parent independently of its rendered text.
+        const resolved = snapshot.replayCount === undefined ? resolveForkBranchPoint(core, snapshot, opts.boundary)
+            : { count: snapshot.orderedMessages.length, via: "wire", cappedByBoundary: false };
         if (resolved.count === 0) return { outcome: "degraded", reason: opts.boundary !== undefined ? "boundary unresolved (child replay shares no prefix with the parent snapshot)" : "no prefix match" };
         // #6262 principle 1 (msgid identity track, discussion #6262): when the lane
         // hands us host-stable message ids, identity outranks bytes. A parent whose
@@ -569,7 +582,8 @@ export async function tryForkAdoption(opts: {
         const prefix = snapshot.orderedMessages.slice(0, branchPoint);
         const orderHash = branchPoint === snapshot.orderedMessages.length ? snapshot.orderHash : forkOrderHashOf(prefix);
         const payload: Record<string, unknown> = {
-            protocolVersion: 1,
+            protocolVersion: replayDigest ? 2 : 1,
+            replayDigest,
             parentConversationId: opts.parentConversationId,
             childConversationId: opts.childConversationId,
             parentRevision: snapshot.parentRevision,
@@ -647,6 +661,7 @@ export async function manifestForkCapable(base: string, fetchImpl?: typeof fetch
 }
 
 export type ForkAdoptInput = {
+    exactReplay?: boolean;
     base: string;
     parent: string;
     child: string;
@@ -711,6 +726,7 @@ export function createForkAdopter(log: (line: string) => void, opts?: { maxAttem
             parentConversationId: input.parent,
             childConversationId: input.child,
             body: input.body,
+            exactReplay: input.exactReplay,
             msgIds: input.msgIds,
             boundary: input.boundary,
             fetchImpl: opts?.fetchImpl,
