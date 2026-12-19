@@ -54,6 +54,25 @@ import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
 
+// #8908: fork children copy the parent's WHOLE flow (ruling 7439), so the
+// parent tail past the fork point sits in the child's egress state. The normal
+// per-row upsert emits NO D, so it cannot retire that tail; the child's FIRST
+// turn must record as a re-anchor (diffEgressView force-retire) to drop it.
+// The fork handler marks the child here; the record leg honours the mark only
+// while the live egress_base_rid still equals the fork point (the first ack
+// moves it on, so the mark is self-limiting and never deletes anything else).
+// In-memory by design: a restart between fork and the child's first turn loses
+// the mark — an accepted edge case (the child would then carry the tail, same
+// as any un-reanchored round).
+const forkReanchorPending = new Map<string, number>();
+
+/** #8908: the fork handler calls this right after seeding the child's
+ * egress_base_rid at the fork point, so the child's first record leg re-anchors
+ * (force-retires the copied parent tail) instead of taking the no-D upsert. */
+export function markForkReanchorPending(conversationId: string, forkPointRid: number): void {
+    forkReanchorPending.set(conversationId, forkPointRid);
+}
+
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
  * has NO healthy point must FAIL the turn — never run on client bytes, never
  * degrade to legacy. Thrown by the egress-authority seam and rethrown into
@@ -1078,7 +1097,13 @@ export function recordEgressTurn(args: {
     // round's rows (D-run) and re-entering the create's rows fresh. The upsert
     // emits no D, so it cannot express a re-anchor; reanchor rounds are rare
     // (create-bootstrap re-prepare only) and keep the well-tested diff.
-    const reanchor = args.reanchor === true;
+    // #8908: a fork child's FIRST turn also re-anchors — it copies the parent's
+    // whole flow (ruling 7439), so the parent tail past the fork point must be
+    // force-retired. The mark is honoured only while the live egress_base_rid is
+    // still the fork point (the first ack moves it on → self-limiting).
+    const forkPointRid = forkReanchorPending.get(sessionId);
+    const forkFirstTurn = forkPointRid !== undefined && store.getEgressBaseRid?.(sessionId) === forkPointRid;
+    const reanchor = args.reanchor === true || forkFirstTurn;
     // #8908 pt 3: the COMPRESS FOLD booking is the ONE writer that retires rows, so
     // it keeps the full diff (D-run + summary I); every other round uses the no-D
     // per-row upsert. reanchor (create) also keeps the diff — its force-retire cannot
