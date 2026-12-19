@@ -481,6 +481,20 @@ CREATE TABLE IF NOT EXISTS state_fields (
 );
 `;
 
+/** Turn-final handoff replies are large, replacement-only JSON roots that do
+ *  not belong on the hot sessions row. One row per present root; parsed and
+ *  overlaid by src/storage/handoff-stashes.ts. Legacy-table shape only: the
+ *  egress-plane fresh DB keeps its metadata identity-only and never writes
+ *  these roots. Probe-first, no bump. */
+const HANDOFF_STASHES_DDL = `
+CREATE TABLE IF NOT EXISTS handoff_stashes (
+    session_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, field)
+);
+`;
+
 /** #6785 perf (proposal discussions/7398 + revised design discussions/7439,
  *  owner design 2026-11-20/21, MATERIALIZED form discussions/7773 owner
  *  ruling 2026-11-26): the EGRESS STATE LOG — the op-log view of the
@@ -732,6 +746,12 @@ export function migrateSchema(db: {
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'state_fields'")
         .get();
     if (legacy && !hasStateFields) db.exec(STATE_FIELDS_DDL);
+    // Handoff stashes: own probe, legacy-table shape only (the fresh egress
+    // shape keeps handoff replies inline, like its identity-only metadata).
+    const hasHandoffStashes = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'handoff_stashes'")
+        .get();
+    if (legacy && !hasHandoffStashes) db.exec(HANDOFF_STASHES_DDL);
     // egress-mode convergence (KDD #25, discussions/7735): an eg-mode fresh
     // DB skipped the legacy group at v1 time (and never takes the versioned
     // steps again once user_version reached the current one), so a flag-off
