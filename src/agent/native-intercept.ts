@@ -18,7 +18,7 @@ import * as pfChannel from "./pf-channel.js";
 import { probeLiveness, type LivenessVerdict } from "../liveness.js";
 import { BILI_PASSTHROUGH_HEADER, CALIBRATED_TEXT_TOKEN_RATIO, MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { DSH_COMPACTION_MARKER_SNIFF, isDshCompactionCall } from "../server/dsh-compaction-guard.js";
-import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusal, encodeApigCredential, inboundSignedScheme, recordSignedRefusal, resignEnabled, resignPassthroughEnabled, signedRefusal } from "../apig-resign.js";
+import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusalLite as clearSignedRefusal, encodeApigCredentialLite as encodeApigCredential, inboundSignedSchemeLite as inboundSignedScheme, recordSignedRefusalLite as recordSignedRefusal, resignEnabledLite as resignEnabled, resignPassthroughEnabledLite as resignPassthroughEnabled, signedRefusalLite as signedRefusal } from "./client-config-lite.js";
 
 /** #2924: takeover-gate verdict. `true` claims the request; `false` keeps the
  *  host's #1117 semantics (raw URL → direct, routed URL → passthrough);
@@ -2128,7 +2128,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
         let resignExtra: Record<string, string> | undefined;
         const signedScheme = bodySignedSchemeOf(input, init);
         if (signedScheme !== undefined) {
-            if (!resignEnabled(undefined, signedScheme)) {
+            if (!resignEnabled(signedScheme)) {
                 clearSignedRefusal(signedScheme);
             } else {
                 state.onSignedModelUrl?.(url, signedScheme);
@@ -2141,7 +2141,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     }
                 }
                 if (cred === undefined) {
-                    const builtinPassthrough = signedScheme === APIG_RESIGN_SCHEME && resignPassthroughEnabled(undefined, signedScheme);
+                    const builtinPassthrough = signedScheme === APIG_RESIGN_SCHEME && resignPassthroughEnabled(signedScheme);
                     if (!builtinPassthrough) {
                         state.onDispatch?.(url, "refused");
                         recordSignedRefusal(signedScheme, url);

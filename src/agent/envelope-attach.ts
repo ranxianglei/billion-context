@@ -42,7 +42,7 @@
 // on the legacy lane with zero signal).
 
 import { detectWireFormat, type WireFormat } from "acp-kernel/wire";
-import { egressPlaneGateOn } from "../knobs.js";
+import { egressPlaneGateOn } from "../egress-plane-gate.js";
 import { featureEnabled } from "../rollout.js";
 import { EnvelopeClientState, type EnvEntry } from "./envelope-client.js";
 
