@@ -52,6 +52,32 @@ function sessionWithActiveBlock(): { session: Session; blockId: string; tail: Co
     return { session, blockId: block.blockId, tail };
 }
 
+// #8366 fixture: a fold over the FULL m00001-m00007 range. The shared
+// sessionWithActiveBlock fixture's fold is truncated to 2 ids by the recent-zone
+// protection (preserveRecentTokens=5000), too small for a majority test; this
+// one disables the protected zone so the block covers all 7 ids.
+function sessionWithFullRangeBlock(): { session: Session; blockId: string } {
+    const session = makeSession();
+    const core = createCore();
+    const config = defaultConfig(200000);
+    const msgs: CoreMessage[] = [];
+    for (let i = 0; i < 12; i++) {
+        msgs.push({ id: `h_distinct${i}`, role: i % 2 === 0 ? "user" : "assistant", contentType: "text", text: `message ${i} ${"x".repeat(2000)}` });
+    }
+    const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
+    session.state = turn.state;
+    const res = core.applyCompression({
+        ranges: [{ startRef: "m00001", endRef: "m00007", summary: "compressed early history that is long enough to pass the min summary length check" }],
+        messages: turn.messages,
+        state: turn.state,
+        config,
+        protectedMessageIds: new Set(),
+    });
+    session.state = res.state;
+    const block = session.state.blocks[session.state.blocks.length - 1];
+    return { session, blockId: block.blockId };
+}
+
 // Mirrors server.ts prepareAnthropic: capture active ids → shortened-history
 // turn (syncBlocks deactivates) → applyCompactionArchive.
 function runShortenedTurn(session: Session, tail: CoreMessage[], boundary: boolean, log: (level: string, msg: string) => void = noLog): string {
@@ -193,6 +219,43 @@ test("compaction archive: archiveDetail lists per-block ids capped at 50 with an
     assert.match(detail, /PRE-COMPACTION ARCHIVE — 60 block\(s\)/);
     assert.equal(detail.match(/^\s{2}b\d+ — /gm)?.length, 50, "per-block listing capped at 50");
     assert.match(detail, /\(\+10 more; showing first 50 of 60\)/, "omitted count made explicit");
+});
+
+// #8366: omp re-sends byte-identical boilerplate parts after /compact, so the
+// same content-hash id as a pre-compaction copy stays present and syncBlocks
+// keeps a large fold ACTIVE (deactivation is not sticky — sync.ts re-activates
+// on ANY present id). The announced boundary must still archive such a block,
+// and REMOVING it (not deactivating) is what makes the archive stick.
+test("compaction archive: a re-derived boilerplate id does not keep a stale fold alive at an announced boundary (#8366)", () => {
+    const { session, blockId } = sessionWithFullRangeBlock();
+    // Block covers h_distinct0..h_distinct6. The post-compact resend re-derives
+    // ONE boilerplate id (h_distinct3) plus fresh messages — 1/7 covered ids
+    // present, a strict majority absent.
+    const boilerplate: CoreMessage = { id: "h_distinct3", role: "assistant", contentType: "text", text: `message 3 ${"x".repeat(2000)}` };
+    const fresh: CoreMessage[] = Array.from({ length: 4 }, (_, i) => ({ id: `h_fresh${i}`, role: "user", contentType: "text", text: `fresh post-compact message ${i} ${"y".repeat(2000)}` }));
+    runShortenedTurn(session, [boilerplate, ...fresh], true);
+    const block = session.state.blocks.find((b) => b.blockId === blockId);
+    assert.equal(block, undefined, "the stale fold is REMOVED from state.blocks (sticky — syncBlocks cannot re-activate it)");
+    const archive = preCompactionArchiveOf(session);
+    assert.ok(archive[blockId] !== undefined, "the stale fold is recorded in the pre-compaction archive");
+    assert.match(archive[blockId]!.reason, /native compaction/);
+    const boundary = session.metadata.compactionBoundary as Record<string, unknown>;
+    assert.equal(boundary.pending, false, "boundary is consumed");
+    assert.ok(Array.isArray(boundary.archivedBlocks) && (boundary.archivedBlocks as string[]).includes(blockId), "archivedBlocks records the stale fold");
+});
+
+test("compaction archive: a fold still covering most of the kept tail is NOT archived (#8366)", () => {
+    const { session, blockId } = sessionWithFullRangeBlock();
+    // Block covers h_distinct0..h_distinct6. The resend keeps 4 of those ids
+    // (h_distinct3..h_distinct6) — 4/7 present is NOT a strict majority
+    // absent, so the fold is kept (no over-archiving of a live-tail fold).
+    const kept: CoreMessage[] = [3, 4, 5, 6].map((i) => ({ id: `h_distinct${i}`, role: i % 2 === 0 ? "user" : "assistant", contentType: "text", text: `message ${i} ${"x".repeat(2000)}` }));
+    const fresh: CoreMessage[] = Array.from({ length: 3 }, (_, i) => ({ id: `h_fresh${i}`, role: "user", contentType: "text", text: `fresh message ${i} ${"y".repeat(2000)}` }));
+    runShortenedTurn(session, [...kept, ...fresh], true);
+    const block = session.state.blocks.find((b) => b.blockId === blockId);
+    assert.ok(block !== undefined, "the fold is kept (still covers most of the kept tail)");
+    const archive = preCompactionArchiveOf(session);
+    assert.equal(archive[blockId], undefined, "the kept fold is NOT archived");
 });
 
 test("zombie reap (#2695): decompress on a reaped block names the reap reason, not \"not found\"", () => {
