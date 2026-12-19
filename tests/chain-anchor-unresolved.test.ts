@@ -73,8 +73,6 @@ function openStore(): EgressOpLogStore {
 }
 const dbOf = (st: EgressOpLogStore) => (st as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
 
-/** The kernel h_ shape (deriveMessageId): "h_" + 16 hex. */
-const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user", contentType = "text") =>
     ({ id, role, contentType, text }) as EgressSourceMsg;
 
