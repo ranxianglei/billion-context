@@ -64,7 +64,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, planProxyCreateAppend, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, planProxyCreateAppend, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -955,6 +955,9 @@ export async function prepareOpenai(
                         blockLedger: egressBlockLedgerFor(session),
                         armed: egressArmed,
                         reanchor: envDebug?.cmd === "create",
+                        // #8921 (source-based): the kernel's own truncation latch → rids, so the
+                        // armed U-gate exempts the kernel's emergency truncation by provenance.
+                        truncatedRids: egressTruncationRids(session.state),
                     });
                     egressRecordOk = true;
                     const reb = rebuildOutboundFromLog(view);
@@ -1267,6 +1270,9 @@ export async function prepareOpenai(
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // #8921 (source-based): the kernel's own truncation latch → rids, so the
+                    // armed U-gate exempts the kernel's emergency truncation by provenance.
+                    truncatedRids: egressTruncationRids(session.state),
                 });
                 egressRecordOk = true;
             }
