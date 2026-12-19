@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildCacheReport, type CacheSample, type FoldEvent, type CompressionBlock } from "acp-kernel";
-import { buildSessionCacheReport, canonicalSysFpForSettle, getCacheLedger, handleAcpCache, recordCacheFoldsFromBlocks, recordCacheSample, settleUsageReport } from "../src/cache-ledger.ts";
+import { LEDGER_LINES_CAP, buildSessionCacheReport, canonicalSysFpForSettle, getCacheLedger, handleAcpCache, recordCacheFoldsFromBlocks, recordCacheSample, settleUsageReport } from "../src/cache-ledger.ts";
 import { METADATA_CANONICAL_SYS_FP } from "../src/fold-reconcile.ts";
 import type { Session } from "../src/session.ts";
 
@@ -257,7 +257,7 @@ test("folds stamped after the current sample wait for the next one", () => {
     assert.equal(after.foldSeq, 1);
 });
 
-test("ledger retains every sample past the old 512 cap (#1489)", () => {
+test("ledger caps the line list while agg stays lossless (#8347)", () => {
     const session = makeSession();
     let input = 1000;
     for (let i = 0; i < 600; i++) {
@@ -266,14 +266,14 @@ test("ledger retains every sample past the old 512 cap (#1489)", () => {
     }
     const led = (session.metadata as Record<string, { lines: unknown[]; sampleSeq: number; agg: { requests: number; input: number } }> & object)["cacheLedger"]!;
     assert.equal(led.sampleSeq, 600);
-    assert.equal(led.lines.length, 600);
-    assert.equal(led.agg.requests, 600);
+    assert.equal(led.lines.length, LEDGER_LINES_CAP, "lines bounded at the cap");
+    assert.equal(led.agg.requests, 600, "agg stays lossless past the cap");
     const expectedInput = Array.from({ length: 600 }, (_, i) => 1000 + i * 100).reduce((a, b) => a + b, 0);
     assert.equal(led.agg.input, expectedInput);
     const r = buildSessionCacheReport(session);
-    assert.equal(r.linesOmitted, 0);
-    assert.equal(r.lines[0]!.seq, 1);
-    assert.equal(r.lines[r.lines.length - 1]!.seq, 600);
+    assert.equal(r.linesOmitted, 600 - LEDGER_LINES_CAP, "omitted count is honest");
+    assert.equal(r.lines[0]!.seq, 600 - LEDGER_LINES_CAP + 1, "oldest retained line");
+    assert.equal(r.lines[r.lines.length - 1]!.seq, 600, "newest line retained");
     assert.equal(r.totals.requests, 600);
     assert.equal(r.totals.balanced, true);
 });
@@ -291,37 +291,40 @@ test("ledger retains every fold past the old 256 cap (#1489)", () => {
     assert.equal(r.economics.folds, 260);
 });
 
-test("handleAcpCache full detail windows the text view past 512 lines (#1489)", () => {
+test("handleAcpCache full detail lists the capped window with an honest omitted count (#8347)", () => {
     const session = makeSession();
     for (let i = 0; i < 600; i++) {
         recordCacheSample(session, { at: T0 + 1000 * i, input: 100000, cached: 99000 });
     }
     const full = handleAcpCache(session, { detail: "full" }).text;
-    assert.match(full, /LINE ITEMS \(last 512 of 600\):/);
+    // Storage is capped at LEDGER_LINES_CAP, so the full view lists the
+    // entire retained window and reports the honest omitted count (#8347).
+    assert.match(full, new RegExp(`LINE ITEMS \\(last ${LEDGER_LINES_CAP} of 600\\):`));
     const rows = full.split("\n").filter((l) => /\s+99\.0%\s/.test(l));
-    assert.equal(rows.length, 512);
+    assert.equal(rows.length, LEDGER_LINES_CAP);
     const r = buildSessionCacheReport(session);
-    assert.equal(r.lines.length, 600);
-    assert.equal(r.linesOmitted, 0);
+    assert.equal(r.lines.length, LEDGER_LINES_CAP);
+    assert.equal(r.linesOmitted, 600 - LEDGER_LINES_CAP);
 });
 
-test("legacy-trimmed sessions keep their historical deficit honest through the window (#1489)", () => {
+test("trimmed sessions keep their historical deficit honest through the window (#8347)", () => {
     const session = makeSession();
     for (let i = 0; i < 600; i++) {
         recordCacheSample(session, { at: T0 + 1000 * i, input: 100000, cached: 99000 });
     }
     const led = (session.metadata as Record<string, { lines: unknown[]; sampleSeq: number }> & object)["cacheLedger"]!;
+    // Simulate a legacy trim beyond the write cap: drop the oldest 88 lines.
     led.lines.splice(0, 88);
-    assert.equal(led.lines.length, 512);
-    assert.equal(led.sampleSeq, 600);
     for (let i = 0; i < 100; i++) {
         recordCacheSample(session, { at: T0 + 1000 * (600 + i), input: 100000, cached: 99000 });
     }
     const r = buildSessionCacheReport(session);
-    assert.equal(r.lines.length, 612);
-    assert.equal(r.linesOmitted, 88);
+    // The deficit stays honest: omitted = total samples − retained lines, and
+    // the legacy trim widens it beyond the plain cap gap (#8347).
+    assert.equal(r.linesOmitted, led.sampleSeq - led.lines.length);
+    assert.ok(r.linesOmitted > 600 - LEDGER_LINES_CAP, "legacy trim widens the honest deficit");
     const full = handleAcpCache(session, { detail: "full" }).text;
-    assert.match(full, /LINE ITEMS \(last 512 of 700\):/);
+    assert.match(full, new RegExp(`LINE ITEMS \\(last ${r.lines.length} of ${led.sampleSeq}\\):`));
 });
 
 test("handleAcpCache renders the grand ledger with a closing identity", () => {
@@ -516,7 +519,7 @@ test("round-trip A→B→A counts two switches (#1535)", () => {
     );
 });
 
-test("switch aggregates stay exact across heavy sampling with a complete event list (#1535)", () => {
+test("switch aggregates stay exact across heavy sampling; event list bounded to the retained window (#8347/#1535)", () => {
     const flat = { at: 0, input: 10000, cached: 9000 };
     const warm = { at: 0, input: 12000, cached: 12000 };
     const session = makeSession();
@@ -526,22 +529,14 @@ test("switch aggregates stay exact across heavy sampling with a complete event l
     recordCacheSample(session, { at: T0 + 100 * 60_000, input: 12000, cached: 0 });
     for (let i = 0; i < 512; i++) recordCacheSample(session, { ...warm, at: T0 + (101 + i) * 60_000 });
     const r = buildSessionCacheReport(session);
+    // Aggregates are lossless past the cap (read from led.agg, not the line list).
     assert.equal(r.modelSwitches.count, 1);
     // missed 12000 − growth 2000 (new content) = 10000 re-billed stable prefix.
     assert.equal(r.modelSwitches.missedTokens, 10000);
-    // Lines are kept in full (#1489), so the event list is complete: the
-    // switch line's predecessor survived and the from→to pair is intact.
-    assert.equal(r.modelSwitches.events.length, 1);
-    assert.deepEqual(r.modelSwitches.events[0]!, {
-        seq: 101,
-        at: T0 + 100 * 60_000,
-        from: "m1",
-        to: "m2",
-        input: 12000,
-        cached: 0,
-        hitPct: 0,
-        attributed: 10000,
-    });
+    // #8347: the detailed event list is bounded to the retained window — the
+    // seq-101 switch line fell off the 500-line window, so its detail is gone
+    // while the aggregate count above still records it.
+    assert.ok(!r.modelSwitches.events.some((e) => e.seq === 101), "pre-cap switch detail dropped");
     assert.equal(r.totals.balanced, true);
 });
 

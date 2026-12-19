@@ -725,12 +725,13 @@ export function decompressTmpCap(): number {
 // all three are resolved once at import (the callers are module-level
 // constants), so a config-file edit takes effect on the next start.
 
-/** BILI_CACHE_LEDGER_LINES_MAX > compress.cacheLedgerLinesMax > 0 (unlimited).
- *  Bounds the cache-ledger `lines` window kept inside session.metadata;
- *  0 disables the cap. */
+/** BILI_CACHE_LEDGER_LINES_MAX > compress.cacheLedgerLinesMax > 500.
+ *  Bounds the cache-ledger `lines` window kept inside session.metadata
+ *  (#8347: the unbounded list inflated metadata_json to multi-MB rows);
+ *  0 disables the cap (explicit unlimited). */
 export function cacheLedgerLinesMax(): number {
     const v = tNumLoose("BILI_CACHE_LEDGER_LINES_MAX", loadConfigFile().compress?.cacheLedgerLinesMax);
-    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 500;
 }
 
 /** BILI_FOLD_MAX_ORDER > compress.foldMaxOrder > 32768 (floor 1024). Cap on
