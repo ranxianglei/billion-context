@@ -2897,6 +2897,7 @@ export async function handlePluginTool(
                         systemText,
                         nowMs: Date.now(),
                         armed: true,
+                        fold: true,
                         blockLedger: egressBlockLedgerFor(session),
                     });
                 }

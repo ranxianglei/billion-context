@@ -367,7 +367,7 @@ function nextSeqs(db: SqliteDatabase, sessionId: string): { opSeq: number } {
     return { opSeq: head + 1 };
 }
 
-interface InsertOp {
+export interface InsertOp {
     type: "I";
     msgid: string;
     /** The row's self-issued id — allocated by diffEgressView (dense, above
@@ -401,12 +401,12 @@ interface InsertOp {
      *  defaults it); diffEgressView always stamps it from the view row. */
     direction?: EgressDirection;
 }
-interface DeleteOp {
+export interface DeleteOp {
     type: "D";
     start: number;
     end: number;
 }
-interface UpdateOp {
+export interface UpdateOp {
     type: "U";
     /** The target row's self-issued id (2026-11-27: the addressing key). */
     rid: number;
@@ -752,6 +752,144 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             ops.push(ins);
             last = insRid;
         }
+    }
+    return ops;
+}
+
+/** #8908: the record path's per-row upsert — REPLACES diffEgressView's full
+ *  structural diff on the persistence leg. Each next row binds to its prev
+ *  counterpart BY RID ALONE (the leading acp tag's declared rid first, else the
+ *  server-issued r<rid> the ingress leg stamped onto the row): a bound row whose
+ *  bytes changed emits U, an unbound row enters fresh (I) above the frontier.
+ *
+ *  NO D is ever emitted here. Retirement (D) is produced ONLY by the compress
+ *  fold (#8896 — D-run + summary I in the same txn as the eg block ledger); a
+ *  row the client trimmed simply leaves the next view and is never traversed,
+ *  so the D-gate's "the client deleted history it was told to keep" fault
+ *  (#8098) is retired with it (issue #8908 point 5). The old state is NOT
+ *  scanned for vanished rows — only the new conversation's rows are processed.
+ *
+ *  Per-row upsert SEMANTICS, batched execution: the caller appends the whole
+ *  op list in ONE transaction (egressAppendTurn / egressAppendFold), never one
+ *  DB round-trip per row. The rid allocation + the three binding guards (msgid
+ *  agreement, #8841 direction, #8841 fork cutoff) mirror diffEgressView exactly
+ *  so the two paths can never diverge on WHICH row a rid binds. */
+export function upsertEgressRows(
+    prev: EgressViewRow[],
+    next: EgressViewRow[],
+    ridHighWater = 0,
+    opts?: { matchCutoffRid?: number },
+): EgressOp[] {
+    // Rid allocation over prev (identical frontier walk to diffEgressView):
+    // prev rows keep their rids; the counter ends above every number ever
+    // issued, so a fresh I never reuses a spent rid. System row = sentinel 0.
+    let rid = Math.max(ridHighWater, 0);
+    for (const r of prev) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+            r.rid = 0;
+        } else if (typeof r.rid !== "number" || r.rid < 1) {
+            rid += 1;
+            r.rid = rid;
+        } else if (r.rid > rid) {
+            rid = r.rid;
+        }
+    }
+    // The ingress leg already stamped fresh request-row rids onto `next` (their
+    // ledgerSeq / r<rid> id). Those numbers are above the store frontier but
+    // not yet in the DB, so the reply-row allocation below must start above
+    // them too — otherwise a reply I would reuse a request row's number.
+    for (const r of next) {
+        if (r.msgid !== EGRESS_SYSTEM_MSGID && typeof r.rid === "number" && r.rid > rid) rid = r.rid;
+    }
+    let prevSystem: EgressViewRow | undefined;
+    const prevByRid = new Map<number, EgressViewRow>();
+    for (const r of prev) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+            if (prevSystem === undefined) prevSystem = r;
+        } else if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
+            prevByRid.set(r.rid, r);
+        }
+    }
+    const consumed = new Set<number>();
+    const ops: EgressOp[] = [];
+    let last: number | null = null;
+    for (const r of next) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+            // System row (rid 0): the positional carrier, never retired. A
+            // changed system text emits its U — the armed gate's only allowed U.
+            r.rid = 0;
+            if (prevSystem !== undefined) {
+                if (prevSystem.bytes !== r.bytes) {
+                    const u: UpdateOp = { type: "U", rid: 0, msgid: r.msgid, bytes: r.bytes };
+                    if (r.role !== undefined) u.role = r.role;
+                    ops.push(u);
+                }
+            } else {
+                const ins: InsertOp = { type: "I", rid: 0, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
+                if (r.role !== undefined) ins.role = r.role;
+                ops.push(ins);
+            }
+            last = 0;
+            continue;
+        }
+        // Bind by rid: the declared acp tag first, else the server-issued
+        // r<rid> the ingress stamped. No rid → the row enters fresh (I).
+        const bindRid = r.declaredRid ?? r.rid;
+        const existing = bindRid !== undefined && bindRid >= 1 ? prevByRid.get(bindRid) : undefined;
+        let bound = false;
+        if (existing !== undefined && !consumed.has(existing.rid!)) {
+            // A binding must agree on rid AND msgid — a tag whose rid points at
+            // a live row with a DIFFERENT msgid is forged/stale; binding it
+            // would emit a U whose msgid contradicts its rid (egressReplay
+            // rejects it). The row enters fresh instead.
+            if (existing.msgid === r.msgid) {
+                // #8841: never bind across directions; never bind a fresh row
+                // onto a post-fork-point occurrence (the parent's tail is not
+                // the child's lineage). These narrow WHERE a rid may bind —
+                // they never create a bind.
+                const pd = existing.direction;
+                const cut = opts?.matchCutoffRid;
+                const dirOk = pd === undefined || r.direction === undefined || pd === r.direction;
+                const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number" || existing.rid <= cut;
+                if (dirOk && cutOk) {
+                    const boundRid = existing.rid!;
+                    r.rid = boundRid;
+                    consumed.add(boundRid);
+                    last = boundRid;
+                    if (existing.bytes !== r.bytes) {
+                        const u: UpdateOp = { type: "U", rid: boundRid, msgid: r.msgid, bytes: r.bytes };
+                        if (r.role !== undefined) u.role = r.role;
+                        ops.push(u);
+                    }
+                    bound = true;
+                }
+            }
+        }
+        if (bound) continue;
+        // Fresh row (unbound, or a bind a guard rejected): I above the frontier.
+        // The prev counterpart is NOT retired — the upsert emits no D (#8908:
+        // D comes only from the compress fold).
+        //
+        // If the ingress leg already stamped a rid onto this row AND no prev row
+        // carries that number, the stamped number STANDS (ingress allocated it
+        // from the store frontier, dense/monotonic/never-reused). A row whose
+        // bind was attempted and rejected by a guard reallocates instead — its
+        // stamped number would collide with the existing prev row it failed to
+        // bind. A row with no rid at all (kernel output) allocates above the
+        // frontier.
+        let insRid: number;
+        if (existing === undefined && typeof r.rid === "number" && r.rid >= 1) {
+            insRid = r.rid;
+            if (insRid > rid) rid = insRid;
+        } else {
+            insRid = ++rid;
+        }
+        r.rid = insRid;
+        const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
+        if (r.role !== undefined) ins.role = r.role;
+        if (r.partNum !== undefined) ins.partNum = r.partNum;
+        ops.push(ins);
+        last = insRid;
     }
     return ops;
 }
