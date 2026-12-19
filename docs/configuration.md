@@ -421,6 +421,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `BILI_ZCODE_ROUTE` | string | unset | — | Route selection for the zcode lane. |
 | `BILI_ZCODE_PORT` | number | unset | — | Port pin for the zcode lane. |
 | `BILI_ZCODE_SIGNING_FIXED` | boolean-ish | off | — | Fixed-signing mode for the zcode credential lane. |
+| `BILI_ZCODE_ALLOW_LOOPBACK` | boolean-ish | off | — | Opt-in over #809: wrap loopback upstreams (local gateways/relays) in the zcode store. |
 | `BILI_CLAUDE_UPSTREAM` | string | unset | — | Upstream pin for the claude lane. |
 | `BILI_WORKBUDDY_PROXY` | string | unset | — | Origin pin for the workbuddy lane (default: the resident http://127.0.0.1:8787). |
 | `BILI_WORKBUDDY_UPSTREAM` | string | unset | — | Upstream pin for the workbuddy lane (default: https://www.workbuddy.ai). |
