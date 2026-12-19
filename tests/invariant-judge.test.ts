@@ -974,3 +974,42 @@ test("#8153 NEG: an ARRAY-form original stubbed is not sanctioned (kernel only r
   const v = judgeInboundOutbound(entry, exit);
   assert.equal(v.ok, false, JSON.stringify(v.violations));
 });
+
+// ── #8917: result half of the line-form retirement ──────────────────────────
+// staleResultStub is a bare string, so the tool-call stub twin could never
+// sanction it. With no backfilled toolName on the result (dsh lane) it is not
+// a summary carrier either, so the rewritten receipt was judged in the
+// frozen prefix and tripped I2 mid-history-drop on every request.
+test("#8917 POS: stubbed result receipt without toolName is sanctioned", () => {
+  const head = mk("user", "text", "preamble");
+  const tail = mk("user", "text", "new question");
+  const callId = "call_lf7";
+  const entry = [head, mk("assistant", "tool-call", LINEFORM_ORIG_ARGS, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_ORIG_RECEIPT, { toolCallId: callId }), tail];
+  const exit = [head, mk("assistant", "tool-call", LINEFORM_STUB, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_STUB_RECEIPT, { toolCallId: callId }), tail];
+  const v = judgeInboundOutbound(entry, exit);
+  assert.equal(v.ok, true, JSON.stringify(v.violations));
+});
+
+test("#8917 POS: bare result stub (no block ids) is sanctioned", () => {
+  const head = mk("user", "text", "preamble");
+  const callId = "call_lf8";
+  const bareStub = "[Compressed — stale pair retired to a recall pointer; summary archived, restore with decompress; see the block ledger above for the full record";
+  const entry = [head, mk("assistant", "tool-call", LINEFORM_ORIG_ARGS, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", LINEFORM_ORIG_RECEIPT, { toolCallId: callId })];
+  const exit = [head, mk("assistant", "tool-call", LINEFORM_STUB, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", bareStub, { toolCallId: callId })];
+  assert.equal(judgeInboundOutbound(entry, exit).ok, true);
+});
+
+test("#8917 NEG: drifted result stub / non-receipt original stays red", () => {
+  const head = mk("user", "text", "preamble");
+  const callId = "call_lf9";
+  for (const [orig, stub] of [
+    [LINEFORM_ORIG_RECEIPT, "[Compressed — stale pair retired to a recall pointer; summary archived in block(s) bX, restore with decompress; see the block ledger above for the full record"],
+    [LINEFORM_ORIG_RECEIPT, "[Compressed — stale pair retired; summary archived in block(s) b1, restore with decompress; see the block ledger above for the full record"],
+    ["plain tool output, nothing folded", LINEFORM_STUB_RECEIPT],
+  ] as const) {
+    const entry = [head, mk("assistant", "tool-call", LINEFORM_ORIG_ARGS, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", orig, { toolCallId: callId })];
+    const exit = [head, mk("assistant", "tool-call", LINEFORM_STUB, { toolName: "compress", toolCallId: callId }), mk("tool", "tool-result", stub, { toolCallId: callId })];
+    const v = judgeInboundOutbound(entry, exit);
+    assert.equal(v.ok, false, `${stub} was wrongly sanctioned`);
+  }
+});

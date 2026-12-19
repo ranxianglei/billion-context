@@ -424,6 +424,25 @@ function isSanctionedLineFormStubTwin(a: CoreMessage, b: CoreMessage): boolean {
   return /(^|\s)m\d{1,7}(?:[\s–—-]+m\d{1,7})?(\s|$)/.test(header);
 }
 
+// #8917: the RESULT half of the same retirement. staleResultStub emits a
+// bare string (no JSON envelope, different sentence from staleCallStub), so
+// it can never pass parsedArgs/LINE_FORM_STUB_RE above — and stableEqual only
+// reached that check for tool-call anyway. Where the result carries no
+// backfilled toolName (dsh lane) it is not read as a summary carrier either,
+// so the rewritten receipt sat in the frozen prefix and tripped a permanent
+// I2 mid-history-drop. Same trust model as the call half: a must be a
+// genuine success receipt and b must match the kernel stub template exactly
+// (block ids bN only); a forged or drifted rewrite stays flagged.
+const LINE_FORM_RESULT_STUB_RE = /^\[Compressed — stale pair retired to a recall pointer; summary archived(?: in block\(s\) b\d+(?:, b\d+)*)?, restore with decompress; see the block ledger above for the full record$/;
+const COMPRESS_RECEIPT_RE = /^\[Compressed .+ → \d+ block\(s\), ~\d+ tokens saved\./;
+
+function isSanctionedLineFormResultStubTwin(a: CoreMessage, b: CoreMessage): boolean {
+  if (a.toolName && !isCompressToolName(a.toolName)) return false;
+  if (b.toolName && !isCompressToolName(b.toolName)) return false;
+  if (!COMPRESS_RECEIPT_RE.test(normText(a))) return false;
+  return LINE_FORM_RESULT_STUB_RE.test(normText(b));
+}
+
 // Identity is content-primary: tool-call ids are re-minted on re-projection
 // (#2821) while bytes stay identical, so a differing toolCallId never vetoes a
 // content-equal pair (order-centric, KDD#11). toolName stays a hard gate.
@@ -431,6 +450,7 @@ function stableEqual(a: CoreMessage, b: CoreMessage): boolean {
   if (a.role !== b.role || a.contentType !== b.contentType) return false;
   if (a.contentType === "tool-call" && a.toolName && b.toolName && a.toolName !== b.toolName) return false;
   if (a.contentType === "tool-result" && isCcrStoredResult(b)) return true; // #4186 G2
+  if (a.contentType === "tool-result" && isSanctionedLineFormResultStubTwin(a, b)) return true; // #8917
   if (isTruncatedTwin(a, b)) return true; // #4186 G3
   if (a.contentType === "tool-call" && isCompressToolName(a.toolName) && isCompressToolName(b.toolName)) {
     if (isSanctionedCompressTwin(a, b)) return true; // #4401/#5866 array form
