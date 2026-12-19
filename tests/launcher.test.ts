@@ -8279,14 +8279,22 @@ test("default attach diagnostics go to the log file, never the terminal (#3200)"
             },
         );
         assert.equal(inst, undefined, "incompatible candidate stays skipped");
-        assert.equal(stderrWrites.length, 0, `terminal got bytes: ${JSON.stringify(stderrWrites)}`);
+        // #8006: the per-poll info skip stays file-only (#3200), but the NEW
+        // one-shot actionable stale-instance warn rides the visible channel
+        // (failure-path console.error, like #5103 / gate refusals — #3404
+        // keeps those visible). Assert the two channels separately.
+        assert.ok(!stderrWrites.some((w) => w.includes("native-attach: skip")), "per-poll info stays file-only; terminal got: " + JSON.stringify(stderrWrites));
+        assert.ok(stderrWrites.some((w) => w.includes("different-build bili instance is still serving")), "the actionable stale warn is visible; terminal got: " + JSON.stringify(stderrWrites));
         const logFile = path.join(process.env.XDG_STATE_HOME!, "billion-context", "bili.log");
         const content = fs.readFileSync(logFile, "utf8");
         assert.ok(content.includes("native-attach: skip"), `log was: ${content}`);
         assert.ok(content.includes("code-fingerprint-mismatch"), `log was: ${content}`);
 
         // explicit debug: one controlled stderr copy, same head format as the
-        // legacy teeLog line, file record still written
+        // legacy teeLog line, file record still written. #8006: the actionable
+        // warn also fires on the visible channel (fresh bring-up), so reset the
+        // capture and assert the debug copy of the per-poll info separately.
+        stderrWrites.length = 0;
         const dbg = await findLiveAttachableInstance(
             { host: "127.0.0.1", port: 0, passthrough: false, debug: true },
             {
@@ -8296,9 +8304,10 @@ test("default attach diagnostics go to the log file, never the terminal (#3200)"
             },
         );
         assert.equal(dbg, undefined);
-        assert.equal(stderrWrites.length, 1, `debug stderr was: ${JSON.stringify(stderrWrites)}`);
-        assert.ok(stderrWrites[0]!.includes("code-fingerprint-mismatch"), stderrWrites[0]);
-        assert.ok(/^\d{4}-\d{2}-\d{2}T[\d:.]+ \[info\] \[v=\d+\.\d+\.\d+\] native-attach: skip /.test(stderrWrites[0]!), `head format: ${stderrWrites[0]}`);
+        assert.ok(stderrWrites.some((w) => w.includes("different-build bili instance is still serving")), "warn visible in debug too; stderr was: " + JSON.stringify(stderrWrites));
+        const dbgCopy = stderrWrites.find((w) => w.includes("native-attach: skip"));
+        assert.ok(dbgCopy, "debug copy of the per-poll info is visible; stderr was: " + JSON.stringify(stderrWrites));
+        assert.ok(/^\d{4}-\d{2}-\d{2}T[\d:.]+ \[info\] \[v=\d+\.\d+\.\d+\] native-attach: skip /.test(dbgCopy!), `head format: ${dbgCopy}`);
         const content2 = fs.readFileSync(logFile, "utf8");
         assert.equal(content2.split("code-fingerprint-mismatch").length - 1, 2, "one file line per run");
     } finally {
@@ -8357,7 +8366,12 @@ test("ensureProxyRunning non-debug: incompatible candidate skipped silently, rea
         );
         assert.equal(spawned, 1, "no attach target → fresh proxy spawned");
         assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(handle.origin), `origin: ${handle.origin}`);
-        assert.equal(stderrWrites.length, 0, `terminal got bytes: ${JSON.stringify(stderrWrites)}`);
+        // #8006: the per-poll info skip stays file-only (#3200), but the NEW
+        // one-shot actionable stale-instance warn rides the visible channel
+        // (failure-path console.error, like #5103 / gate refusals — #3404
+        // keeps those visible). Assert the two channels separately.
+        assert.ok(!stderrWrites.some((w) => w.includes("native-attach: skip")), "per-poll info stays file-only; terminal got: " + JSON.stringify(stderrWrites));
+        assert.ok(stderrWrites.some((w) => w.includes("different-build bili instance is still serving")), "the actionable stale warn is visible; terminal got: " + JSON.stringify(stderrWrites));
         const content = fs.readFileSync(path.join(process.env.XDG_STATE_HOME!, "billion-context", "bili.log"), "utf8");
         assert.ok(content.includes("native-attach: skip"), `log was: ${content}`);
         assert.ok(content.includes("code-fingerprint-mismatch"), `log was: ${content}`);

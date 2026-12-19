@@ -4409,7 +4409,31 @@ function pickAttachable(
                 incompatible = adoptedShape;
             }
         }
-        if (incompatible !== undefined) { diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): incompatible (${incompatible})`); continue; }
+        if (incompatible !== undefined) {
+            diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): incompatible (${incompatible})`);
+            // #8006: a different-build (older/unknown) instance is still serving.
+            // After an in-place upgrade the old process keeps its port and the
+            // client's base URL keeps pointing at it, so traffic is served by
+            // stale bytes while the new process runs beside it (#7995). The
+            // per-poll info skip above is invisible in host lanes (file-only,
+            // #3200), so a user who just upgraded gets no signal that their
+            // traffic is on the old build. Warn once per bring-up per origin on
+            // the visible channel, naming pid + versions + the remedy. A
+            // STRICTLY NEWER different-build instance is NOT warned — it is not
+            // stale (same-lane newer is adopted automatically, #4125).
+            if (incompatible === "code-fingerprint-mismatch"
+                    && !(c.health?.version !== undefined && isVersionNewer(c.health.version, VERSION))
+                    && !refusedLog.has(c.inst.origin)) {
+                refusedLog.add(c.inst.origin);
+                const versionClause = c.health?.version !== undefined
+                    ? `it reports v${c.health.version}, this lane runs v${VERSION}`
+                    : `it does not report a version, this lane runs v${VERSION}`;
+                const msg = `bili: a different-build bili instance is still serving at ${c.inst.origin} (pid ${c.inst.pid}) — ${versionClause}. If your client's base URL points at ${c.inst.origin}, its traffic is being served by that build, not the one you just started. Stop it to converge on v${VERSION} (kill ${c.inst.pid}).`;
+                console.error(msg);
+                diag?.(msg);
+            }
+            continue;
+        }
         if (opts.strictPort && c.inst.port !== opts.port) { diag?.(`native-attach: skip ${c.inst.origin} (pid ${c.inst.pid}): port mismatch`); continue; }
         const sameLane = opts.lane !== undefined && c.inst.lane === opts.lane;
         // #2877: default "own-lane" — a LANEd hook rides only its own lane's
