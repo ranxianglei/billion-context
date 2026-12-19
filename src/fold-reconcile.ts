@@ -132,6 +132,7 @@
 //   "repair" — rewrite block ids (default).
 import { createHash } from "node:crypto";
 import { defaultCountTokens, type CoreMessage } from "acp-kernel";
+import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 // Deep kernel import (same convention as src/storage/ingest.ts): the thinking
 // forms live in ONE place — kernel/src/wire/demoted-thinking.ts FORMS.
 import { FORMS as THINKING_MERGE_FORMS } from "../kernel/src/wire/demoted-thinking.js";
@@ -2208,8 +2209,16 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         // necessarily still valid — reuse it instead of re-normalizing +
         // re-hashing the full text every pass (#1930-2: keeps steady-state
         // rounds near-free on 8K-message histories).
+        // #8781: that invariant ONLY holds for CONTENT-ADDRESSED ids (the h_
+        // content hash). On the egress plane the codec mints a POSITIONAL flow
+        // placeholder (`acp_flow`/`acp_flow_N`) whose meaning shifts when the
+        // wire re-orders (fold, client re-serialization, re-anchor) — the same
+        // placeholder id can carry different bytes turn to turn, so a persisted
+        // anchor keyed on it is STALE. Skip the reuse for placeholders and fall
+        // through to re-normalize from the live bytes below (correct, at the
+        // cost of the steady-state optimization for those ids only).
         const prior = anchors[id];
-        if (prior !== undefined) {
+        if (prior !== undefined && !FLOW_PLACEHOLDER_RE.test(id)) {
             if (anchorCount >= MAX_ANCHORS) {
                 // Reuse verbatim, no backfill: past the window the stored
                 // anchor (full or lite) already carries everything any

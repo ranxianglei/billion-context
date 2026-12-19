@@ -50,14 +50,14 @@
 
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
+import { EgressConcurrentWriteError, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
 import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
-import type { BiliMessage } from "acp-kernel/wire";
+import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -184,16 +184,21 @@ export function egressAuthorityArmed(input: { sideRequest: boolean; pluginMode: 
 /** #8781 (owner task — server-issued row identity): the structural element a
  *  core id contributes to the swap-pairing key. The kernel content hash (h_)
  *  and the server-issued row id (r<rid>) BOTH demote to the "" sentinel, the
- *  same demotion buildEgressViewRows applies to their msgid. The swap pairs
- *  the flow's rebuilt base (bytes.id = r<rid>, or legacy h_) against the
- *  client's fresh cores (codec-minted h_); keying BOTH sides on "" (instead of
- *  on a volatile h_ that drifts with the derivation) makes the pairing survive
- *  the rewrite and aligns it with the diff side (egressStructKeys keys on
- *  row.msgid, which is "" for every idless row). A client/host id keys on
- *  itself, untouched. */
+ *  same demotion buildEgressViewRows applies to their msgid. On the egress
+ *  plane the codec mints a transient flow placeholder (`acp_flow`) instead of a
+ *  content hash — it demotes too, since the placeholder is server-side, not a
+ *  client identity. The swap pairs the flow's rebuilt base (bytes.id = r<rid>,
+ *  or legacy h_) against the client's fresh cores (codec-minted placeholder on
+ *  the egress plane, h_ off it); keying ALL THREE on "" (instead of on a
+ *  volatile id that drifts with the derivation) makes the pairing survive the
+ *  rewrite and aligns it with the diff side (egressStructKeys keys on row.msgid,
+ *  which is "" for every idless row). A client/host id keys on itself,
+ *  untouched. */
 function structElementOf(id: string): string {
     const element = elementOfCore(id).element;
-    return EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element) ? "" : element;
+    return EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element) || FLOW_PLACEHOLDER_RE.test(element)
+        ? ""
+        : element;
 }
 
 /** #8351: structural identity key for a WIRE message (BiliMessage). Positional
@@ -564,8 +569,10 @@ export function recordEgressTurnSafely(
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
         /** #8349 review (Finding A): envelope cmd=create is the client's fresh
-          *  truth — forward it so the D gate's reanchor exemption applies (the
-          *  openai lane passes the same). */
+          *  truth — forward it so recordEgressTurn keeps diffEgressView's
+          *  force-retire (the create re-anchors the session). #8908: the D gate
+          *  is retired, but the reanchor path still emits its D-run; the openai
+          *  lane passes the same. */
         reanchor?: boolean;
         /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
           *  caller's chain declaration (the responses lane passes it when the body
@@ -735,6 +742,66 @@ export function stampEgressRids(
     systemText: string | undefined,
     opts?: { reanchor?: boolean },
 ): BiliMessage[] {
+    // #8908: the speculative full structural diff that used to live here is
+    // retired. rid allocation is now the per-row pass in ingressEgressRows —
+    // each row binds BY RID against the live view (declared acp tag, else the
+    // server-issued r<rid>), everything else takes the next number above the
+    // frontier. Same three guards as the record leg's upsertEgressRows, so the
+    // number the kernel sees IS the number the record leg claims. Kept as a
+    // named seam so the prepare lanes and their suites read as one entry point.
+    return ingressEgressRows(st, sessionId, msgs, systemText, opts);
+}
+
+/** #8781 (owner task — server-issued row identity): rewrite the kernel's
+ *  transient message id to the server-issued row id `r<rid>`. On the egress
+ *  plane the codec mints a flow placeholder (`acp_flow`/`acp_flow_N`, see
+ *  kernel FLOW_PLACEHOLDER_RE) INSTEAD of a content hash — that placeholder is
+ *  the thing rewritten here. `h_` roots are rewritten too (defense-in-depth
+ *  for any off-plane/legacy path that reaches the egress plane). ONLY those
+ *  two shapes are rewritten — a client/host id is the client's own identity and
+ *  passes through byte-identical. Returns the SAME reference when there is
+ *  nothing to rewrite (the reference-inequality discriminators in the lanes
+ *  keep their meaning). The rid is the row's flow message number, minted by the
+ *  prospective diff in stampEgressRids — "the number minted here IS the number
+ *  recorded". */
+function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
+    const { element, ordinal } = elementOfCore(m.id);
+    if (!EGRESS_H_ROOT_RE.test(element) && !FLOW_PLACEHOLDER_RE.test(element)) return m;
+    const id = ordinal > 0 ? `r${rid}#p${ordinal}` : `r${rid}`;
+    if (m.id === id) return m;
+    return { ...m, id };
+}
+
+/** #8908 (owner task — 增量入 flow → 拿 rid → 再进内核): the per-row rid
+ *  ingress that REPLACES stampEgressRids' full structural diff on the pre-kernel
+ *  leg. Each row is given its number BY ROW against the live view — there is no
+ *  whole-flow structural pass:
+ *
+ *   - a row whose leading acp tag (declaredRid) or server-issued `r<rid>` id
+ *     (serverRid, recovered by buildEgressViewRows) names a LIVE row binds to
+ *     that rid. The same three guards upsertEgressRows uses (msgid agreement,
+ *     #8841 direction, #8841 fork cutoff) are applied HERE so the number the
+ *     kernel sees IS the number the record leg will claim — the two legs can
+ *     never diverge on which row a rid binds.
+ *   - any other row is a fresh row and takes the next number above the frontier
+ *     (dense, monotonic, never reused).
+ *
+ * The rid is then stamped onto the message (ledgerSeq + `r<rid>` id via
+ * withServerRowId) so the kernel renders m<rid> citations and the record leg
+ * binds the row back by rid. Returns the SAME reference whenever nothing
+ * changed; returns the input untouched when the plane is off / the store is
+ * unavailable / the view cannot be read.
+ *
+ * `reanchor` mirrors the diff's force-retire (#8774 review F2): a reanchor
+ * round with no row declaring a rid binds NOTHING and mints fresh rids, so a
+ * re-prepare round never stamps the old rids the record leg is force-retiring. */
+export function ingressEgressRows(
+    st: EgressOpLogStore | undefined | null,
+    sessionId: string,
+    msgs: readonly BiliMessage[],
+    systemText: string | undefined,
+    opts?: { reanchor?: boolean },
+): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
     let view: EgressViewRow[];
     try {
@@ -742,29 +809,57 @@ export function stampEgressRids(
     } catch {
         return msgs as BiliMessage[];
     }
-    // Prospective allocation (see WHY above). The diff mutates rid fields
-    // on the FRESH `next` rows only — never on `view` (which holds the
-    // stored rows' rids) — so this read path writes nothing.
     const next = buildEgressViewRows(msgs, systemText);
-    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true, matchCutoffRid: st.getEgressBaseRid?.(sessionId) ?? undefined });
+    // Live rid → row (first-wins), mirroring upsertEgressRows' prevByRid. The
+    // frontier starts at the store's MAX(rid) and rises over every live rid, so
+    // a fresh number is always above everything ever issued.
+    const liveByRid = new Map<number, EgressViewRow>();
+    let rid = Math.max(st.egressStateMaxRid?.(sessionId) ?? 0, 0);
+    for (const r of view) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+        if (typeof r.rid === "number" && r.rid >= 1) {
+            if (!liveByRid.has(r.rid)) liveByRid.set(r.rid, r);
+            if (r.rid > rid) rid = r.rid;
+        }
+    }
+    const forceRetire =
+        opts?.reanchor === true && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
+    const cut = st.getEgressBaseRid?.(sessionId) ?? undefined;
+    const consumed = new Set<number>();
     const sysOffset = next.length - msgs.length;
     let touched = false;
     const out = msgs.map((m, i) => {
         const row = next[i + sysOffset];
-        const n = row?.rid;
-        if (typeof n !== "number" || n < 1) return m;
+        // System row (sentinel rid 0) and any row buildEgressViewRows did not
+        // produce a row for are left untouched.
+        if (!row || row.msgid === EGRESS_SYSTEM_MSGID) return m;
+        let n: number;
+        const bindRid = forceRetire ? undefined : (row.declaredRid ?? row.rid);
+        const existing = bindRid !== undefined && bindRid >= 1 ? liveByRid.get(bindRid) : undefined;
+        if (existing !== undefined && !consumed.has(existing.rid!)) {
+            // Same guards as upsertEgressRows — a binding must agree on msgid,
+            // never cross directions (#8841), never bind a post-fork occurrence
+            // (#8841). A rejected bind falls through to a fresh number.
+            const msgidOk = existing.msgid === row.msgid;
+            const pd = existing.direction;
+            const dirOk = pd === undefined || row.direction === undefined || pd === row.direction;
+            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number" || existing.rid <= cut;
+            if (msgidOk && dirOk && cutOk) {
+                n = existing.rid!;
+                consumed.add(n);
+            } else {
+                n = ++rid;
+            }
+        } else {
+            // Fresh row (no live counterpart, or a stale/retired rid): next
+            // number above the frontier.
+            n = ++rid;
+        }
         let stamped: BiliMessage = m;
-        if (m.ledgerSeq !== n) {
+        if (stamped.ledgerSeq !== n) {
             stamped = { ...stamped, ledgerSeq: n };
             touched = true;
         }
-        // #8781 (owner task — server-issued row identity): with the plane on,
-        // the kernel must NEVER dispatch a content-hash id. Rewrite a kernel
-        // h_ id to the flow row id r<rid> the diff just allocated for this
-        // message's row (the same number its I op will claim), preserving any
-        // `#pN` part suffix. Client/host ids are the client's own identity
-        // (echoed back on resend) and pass through untouched. Idempotent: an
-        // id that is already r<rid> (or a client id) is left as-is.
         const rekeyed = withServerRowId(stamped, n);
         if (rekeyed !== stamped) {
             stamped = rekeyed;
@@ -773,22 +868,6 @@ export function stampEgressRids(
         return stamped;
     });
     return touched ? out : (msgs as BiliMessage[]);
-}
-
-/** #8781 (owner task — server-issued row identity): rewrite a kernel
- *  content-hash id (an `h_` root, optionally `#pN`) to the server-issued row
- *  id `r<rid>`. ONLY `h_` roots are rewritten — a client/host id is the
- *  client's own identity and passes through byte-identical. Returns the SAME
- *  reference when there is nothing to rewrite (the reference-inequality
- *  discriminators in the lanes keep their meaning). The rid is the row's
- *  flow message number, minted by the prospective diff in stampEgressRids —
- *  "the number minted here IS the number recorded". */
-function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
-    const { element, ordinal } = elementOfCore(m.id);
-    if (!EGRESS_H_ROOT_RE.test(element)) return m;
-    const id = ordinal > 0 ? `r${rid}#p${ordinal}` : `r${rid}`;
-    if (m.id === id) return m;
-    return { ...m, id };
 }
 
 // #8856 (owner ruling 2026-12-18): the citation-tag stamper lived here
