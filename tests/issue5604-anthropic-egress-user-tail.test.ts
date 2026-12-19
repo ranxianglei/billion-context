@@ -10,7 +10,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { ensureUserTail, TRAILING_ASSISTANT_NUDGE } from "../src/server/prepare-anthropic.ts";
+import { ensureUserTail, TRAILING_ASSISTANT_NUDGE, trimAssistantTrailingWhitespace } from "../src/server/prepare-anthropic.ts";
 
 // #5604 (second mechanism): a preflight overflow fold can take the trailing
 // tool pair (here a `Read` listed in neverPreserveRecentTools, the same shape
@@ -173,4 +173,44 @@ test("#5604 ensureUserTail: user tail returns the same array (no change, no pref
 test("#5604 ensureUserTail: a client-authored assistant tail (deliberate prefill) passes through unchanged", () => {
     const prefill = [{ role: "user", content: "q" }, { role: "assistant", content: "Answer:" }] as never[];
     assert.equal(ensureUserTail(prefill, prefill), prefill);
+});
+
+// #8625: final assistant trailing whitespace is an Anthropic 400; the
+// egress trim removes it from every assistant turn so the bytes do not
+// change when a final turn becomes history (prefix-cache stability),
+// and never touches non-text tails.
+test("trimAssistantTrailingWhitespace trims assistant tails position-independently (#8625)", () => {
+    const blocks = [
+        { role: "user", content: "q" },
+        { role: "assistant", content: [{ type: "text", text: "ok \n" }, { type: "text", text: " " }] },
+    ] as never[];
+    const out = trimAssistantTrailingWhitespace(blocks) as Array<{ content: unknown }>;
+    assert.deepEqual(out[1]!.content, [{ type: "text", text: "ok" }]);
+
+    const str = [
+        { role: "user", content: "q" },
+        { role: "assistant", content: "ok\n" },
+    ] as never[];
+    assert.equal((trimAssistantTrailingWhitespace(str)[1] as { content: unknown }).content, "ok");
+
+    const placeholder = [
+        { role: "user", content: "q" },
+        { role: "assistant", content: " " },
+    ] as never[];
+    assert.equal(trimAssistantTrailingWhitespace(placeholder).length, 1, "placeholder-only final assistant drops");
+
+    const userTail = [
+        { role: "assistant", content: "ok \n" },
+        { role: "user", content: "q" },
+    ] as never[];
+    assert.equal((trimAssistantTrailingWhitespace(userTail)[0] as { content: unknown }).content, "ok",
+        "history assistant trims identically, so final->history bytes never mutate");
+
+    const toolTail = [
+        { role: "user", content: "q" },
+        { role: "assistant", content: [{ type: "text", text: "ok \n" }, { type: "tool_use", id: "t1", name: "compress", input: {} }] },
+    ] as never[];
+    const toolOut = trimAssistantTrailingWhitespace(toolTail) as Array<{ content: Array<{ text?: string }> }>;
+    assert.equal(toolOut[1]!.content[0]!.text, "ok",
+        "prose merged with a fold tool_use trims like the text-only tail did");
 });

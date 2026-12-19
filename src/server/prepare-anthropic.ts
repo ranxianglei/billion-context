@@ -950,8 +950,16 @@ export async function prepareAnthropic(
     // The pass only re-voices illegal systems in place (never reorders), so the
     // trailing-user tail #5604 established stays last.
     const healedMessages = healAnthropicSystemPositions(dedupedMessages);
-    warnAnthropicThinkingPairs(parsed.messages, healedMessages, log, sessionId);
-    const rebuilt: AnthropicRequestBody = { ...parsed, messages: healedMessages, system: systemOut, tools: toolsOut };
+    // #8625: a client-authored assistant tail (prefill) whose content ends
+    // with trailing whitespace — leftover newline or the single-space
+    // placeholder marker stripping degrades a blanked slot to — is a hard
+    // Anthropic 400. Trim at egress, on every assistant message: a
+    // final-only trim mutates the message when it becomes history next
+    // turn and breaks the prefix cache, so the egress bytes for a given
+    // assistant turn must not depend on its position.
+    const egressMessages = trimAssistantTrailingWhitespace(healedMessages);
+    warnAnthropicThinkingPairs(parsed.messages, egressMessages, log, sessionId);
+    const rebuilt: AnthropicRequestBody = { ...parsed, messages: egressMessages, system: systemOut, tools: toolsOut };
     // prompt_cache_key is the omp plugin's session id stamped for the proxy's
     // identity chain (#268), not part of the Anthropic Messages API — strip it
     // so the real upstream never sees a field it doesn't know.
@@ -1001,6 +1009,63 @@ export async function prepareAnthropic(
 export const TRAILING_ASSISTANT_NUDGE = "[bili] Earlier context was compressed above. Continue the task.";
 
 const lastNonSystemRole = (messages: readonly AnthropicWireMessage[]): string | undefined => messages.findLast((m) => m.role !== "system")?.role;
+
+// #8625: trim trailing whitespace from assistant messages at egress.
+// Anthropic 400s only on a FINAL assistant tail, but the trim applies to
+// every assistant turn: trimming only the final one rewrites its bytes
+// when it becomes mid-history next turn, mutating the cached prefix
+// (cache-proof / cache-friendly-plugin anthropic lanes). Position-
+// independent egress bytes keep history byte-stable. Text blocks that
+// empty out are dropped, and the message itself goes when nothing
+// remains. Non-text blocks (tool_use, signed thinking) are never
+// rewritten. Returns the input array unchanged when there is nothing
+// to trim.
+export function trimAssistantTrailingWhitespace(messages: AnthropicWireMessage[]): AnthropicWireMessage[] {
+    let out: AnthropicWireMessage[] | undefined;
+    for (let idx = 0; idx < messages.length; idx++) {
+        const msg = messages[idx]!;
+        const trimmed = msg.role === "assistant" ? trimAssistantMessage(msg) : msg;
+        if (trimmed === msg) { out?.push(msg); continue; }
+        out ??= messages.slice(0, idx);
+        if (trimmed !== undefined) out.push(trimmed);
+    }
+    return out ?? messages;
+}
+
+// One assistant message with its trailing text whitespace trimmed, the
+// message itself when untouched, or undefined when nothing remains.
+function trimAssistantMessage(msg: AnthropicWireMessage): AnthropicWireMessage | undefined {
+    if (typeof msg.content === "string") {
+        const trimmed = msg.content.trimEnd();
+        if (trimmed === msg.content) return msg;
+        return trimmed.length === 0 ? undefined : { ...msg, content: trimmed };
+    }
+    if (!Array.isArray(msg.content)) return msg;
+    const blocks = [...msg.content] as Array<Record<string, unknown>>;
+    let changed = false;
+    // Trim the LAST text block even when non-text blocks follow it: a
+    // fold turn merges the assistant prose with its compress tool_use
+    // into one message, and the prose bytes must match the turn where
+    // that same prose was the final text-only tail.
+    for (;;) {
+        let k = -1;
+        for (let i = blocks.length - 1; i >= 0; i--) {
+            const part = blocks[i]!;
+            if (typeof part.text === "string" && (part.type === undefined || part.type === "text")) { k = i; break; }
+        }
+        if (k < 0) break;
+        const part = blocks[k]!;
+        const trimmed = (part.text as string).trimEnd();
+        if (trimmed.length > 0) {
+            if (trimmed !== part.text) { blocks[k] = { ...part, text: trimmed }; changed = true; }
+            break;
+        }
+        blocks.splice(k, 1);
+        changed = true;
+    }
+    if (!changed) return msg;
+    return blocks.length === 0 ? undefined : { ...msg, content: blocks as AnthropicWireMessage["content"] };
+}
 
 export function ensureUserTail(messages: AnthropicWireMessage[], clientMessages: readonly AnthropicWireMessage[]): AnthropicWireMessage[] {
     if (lastNonSystemRole(messages) !== "assistant" || lastNonSystemRole(clientMessages) === "assistant") return messages;
