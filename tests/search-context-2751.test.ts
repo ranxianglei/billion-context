@@ -2,8 +2,10 @@
 // evidence windowing around the distinctive match, and the narrowing hint.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCore, createInitialState, type CompressionBlock, type CompressionState } from "acp-kernel";
-import { executeSearchContext } from "../src/decompress-shared.ts";
+import { createCore, createInitialState, defaultConfig, type CompressionBlock, type CompressionState } from "acp-kernel";
+import { executeSearchContext, executeSearchContextTarget } from "../src/decompress-shared.ts";
+import { _resetStoreForTest, _setStoreForTest, SessionStore } from "../src/persist.ts";
+import { _resetSessionsForTest, getSession } from "../src/session.ts";
 
 function mkBlock(id: string, summary: string, topic?: string, active = true): CompressionBlock {
     return {
@@ -34,6 +36,81 @@ test("#2751 S1: exactly-limit result reports no truncation", () => {
     const out = executeSearchContext({ query: "audit" }, core, stateWith(...blocks)).text;
     assert.match(out, /^Found 5 block\(s\) for "audit":/);
     assert.ok(!out.includes("[truncated:"), "no truncation note when nothing was cut");
+});
+
+// b1 outranks b2 by occurrence count, even though b2 is supplied first.
+const accessionOriginals = () => [
+    { blockId: "b2", text: "Linen accession entry." },
+    { blockId: "b1", text: "Copper accession entry. Second accession confirmed." },
+];
+
+test("#7951: capped original-text hits report the total and the limit needed to see the rest", () => {
+    let linenSpanReads = 0;
+    const linenBlock = {
+        ...mkBlock("b2", "Linen binding"),
+        get effectiveMessageIds() {
+            linenSpanReads++;
+            return ["raw-linen"];
+        },
+    };
+    const state = stateWith(mkBlock("b1", "Copper cover"), linenBlock);
+    state.messageRefs.byRaw["raw-linen"] = "m00002";
+    const search = (limit: number) =>
+        executeSearchContext({ query: "accession", limit }, core, state, undefined, undefined, accessionOriginals).text;
+    const capped = search(1);
+    assert.match(capped, /^Found 0 summary block\(s\) for "accession" — but 2 folded original\(s\) match:/);
+    assert.match(capped, /\[truncated: showing 1 of 2 additional matching block\(s\) — pass limit:2 to see the rest\]/);
+    assert.match(capped, /^b1 \(original text,/m);
+    assert.doesNotMatch(capped, /^b2 /m);
+    assert.equal(linenSpanReads, 0, "counting a hidden block must not materialize its covered refs");
+
+    for (const limit of [2, 5]) {
+        const complete = search(limit);
+        assert.match(complete, /Original-text hit\(s\) — all 2 additional matching block\(s\) shown/);
+        assert.deepEqual([...complete.matchAll(/^(b\d+) \(original text,/gm)].map((m) => m[1]), ["b1", "b2"]);
+        assert.match(complete, /^b2 [^\n]*\[m00002 · 1 msgs\]/m);
+        assert.doesNotMatch(complete, /\[truncated:|pass limit:/);
+    }
+});
+
+test("#7951: the original-text count excludes only blocks already shown as summary hits", () => {
+    for (const secondSummary of ["Linen binding", "Linen accession"]) {
+        const state = stateWith(mkBlock("b1", "Copper accession and accession audit"), mkBlock("b2", secondSummary));
+        const out = executeSearchContext({ query: "accession", limit: 1 }, core, state, undefined, undefined, accessionOriginals).text;
+        const [summaries, originals] = out.split("\n\nOriginal-text hit(s) — ");
+        assert.match(summaries, /^b1 \(T1\)/m);
+        assert.match(originals, /^all 1 additional matching block\(s\) shown/);
+        assert.match(originals, /^b2 \(original text, summary not listed above\)/m);
+        assert.doesNotMatch(originals, /^b1 |\[truncated:|pass limit:/m);
+    }
+});
+
+test("#7951: only current-session original hits point to decompress; resident historical hits point to export", (t) => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    t.after(() => { _resetSessionsForTest(); _resetStoreForTest(); });
+    const current = getSession("7951-current");
+    const historical = getSession("7951-history");
+    for (const session of [current, historical]) {
+        session.state = stateWith(mkBlock("b1", "Copper cover"), mkBlock("b2", "Linen binding"));
+        for (const { blockId, text } of accessionOriginals()) {
+            session.blockContents.set(blockId, { one: null, full: { text: `${session.id} ${text}`, count: 1 } });
+        }
+    }
+    const ctx = { session: current, messages: [], config: defaultConfig(200000), log: () => {} };
+    const search = (id: string) => executeSearchContextTarget(
+        { query: "accession", limit: 1, conversation_id: id }, core, current.id, current.state, ctx,
+    ).text;
+    const local = search(current.id);
+    assert.match(local, /Use decompress for the full record\./);
+    assert.match(local, /7951-current Copper accession/);
+    assert.doesNotMatch(local, /bili export/);
+
+    const [hits, note] = search(historical.id).split("\n\n[Read-only search of historical session ");
+    assert.match(hits, /in session 7951-history — but 2 folded original\(s\) match:/);
+    assert.match(hits, /\[truncated: showing 1 of 2 additional matching block\(s\) — pass limit:2 to see the rest\]/);
+    assert.match(hits, /^b1 \(original text,[^\n]*\n  7951-history Copper accession/m);
+    assert.doesNotMatch(hits, /decompress|7951-current|^b2 /im);
+    assert.match(note, /bili export 7951-history \[--full\]/);
 });
 
 test("#2751 S2: distinctive term past char 200 is surfaced + marked in the window", () => {
