@@ -102,6 +102,15 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     let earlyTag: string | null = null;
     let earlyBound = false;
     let saved = false;
+    // #8936 (review fix): content changed since the last save() — any put()
+    // (append/tool/replace) sets it. The saved gate below must not freeze the
+    // capture contract (tests/handoff-capture-work.test.ts: "a saved response
+    // remains immutable when the same capture accepts another delta"): a
+    // save() AFTER further deltas has to refresh the stash and the ledger.
+    // Only a NO-CHANGE re-save is skipped — distinctGeneration:true disables
+    // the byte dedupe, so re-recording identical content would mint a second
+    // rid for the same reply (tests/issue8920-res-acp-tag.test.ts #8932).
+    let dirty = true;
     // #8920 (early-mint cleanup — review HIGH #1/#2): best-effort fold of the
     // reply's CURRENT first-text content into the already-minted early row. Two
     // callers, one mechanism:
@@ -171,6 +180,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         bytes += size - (previous?.bytes ?? 0);
         if (bytes > HANDOFF_REPLY_MAX_BYTES) { discard(); return; }
         messages.set(key, { message, bytes: size, textBytes: measuredTextBytes, lastCodeUnit: lastCodeUnit ?? text.charCodeAt(text.length - 1) });
+        dirty = true;
     };
     return {
         append(key: string, contentType: "text" | "reasoning", text: string) {
@@ -290,8 +300,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             foldEarlyIntoRow();
         },
         save() {
-            if (saved || discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            // #8936 (review fix): skip ONLY a no-change re-save (see `dirty`
+            // above). A re-save after further deltas must still run — it
+            // refreshes metadata.handoffResponse/handoffReply and folds or
+            // re-records the ledger rows exactly as pre-#8936.
+            if (saved && !dirty) return;
             saved = true;
+            dirty = false;
             // Record-at-generation (#8452 h_ orphan): persist each reply message
             // into the egress flow NOW — before the client echoes it back — so the
             // rows exist with an empty msgid (the kernel h_… self-hash is forbidden
