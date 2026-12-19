@@ -1,23 +1,20 @@
 /**
- * Record-at-generation orphan reconcile — the "服务端响应直接入数据库" design.
+ * Record-at-generation orphan + echo reconcile (#8953).
  *
  * A server-generated assistant response is recorded the moment it is minted
  * (before the client ever echoes it back) with an EMPTY msgid: the server has
  * no client identity for it yet, and the kernel's self-generated `h_…`
- * content-hash id is forbidden on the op log (#8452). The canonical id lives
- * in `bytes.id` ONLY.
+ * content-hash id is forbidden on the op log (#8452). The row's identity is
+ * its server rid.
  *
- * When the NEXT turn echoes the row back, the kernel re-mints the same
- * `h_…` id from the content and the client sends it as the row's msgid. The
- * reconcile pass (recordEgressTurn → reconcileEchoedOrphans) blanks that
- * echoed msgid WHEN — and ONLY when — it equals the bytes.id of a recorded
- * empty-msgid orphan, so the structural-key match keeps it the SAME row (no
- * spurious U/I) and the `h_…` id never reaches the log.
- *
- * Narrow by construction: an echoed `h_…` with NO recorded orphan counterpart
- * is left untouched by reconcile and demoted to `""` like any idless self-hash.
- * The #8514 re-base guard that used to hard-fault such a row in a proven
- * session is retired with the pin (#8804) — it no longer fires.
+ * Owner ruling 2026-12-19 (#8953): echo absorption is identity-only, with
+ * NO content-guessing fallbacks. The h_ orphan pool, the h_ full-table
+ * content scan, and the client-id absorption branch are deleted. An `h_`
+ * id in the echo stream is a broken identity and throws; an identity-less
+ * placeholder declaring a rid with no live ledger row throws with
+ * session/rid context; a client-id row goes through the normal diff. The
+ * main path — a res echo declaring its rid (including the dir-less
+ * pre-`dir` tag migration shape) — still absorbs by rid.
  */
 
 import { test } from "node:test";
@@ -111,32 +108,32 @@ test("record-at-generation: the orphan lands with an EMPTY msgid (no #8452 fault
     for (const r of rows) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
 });
 
-test("reconcile: the echoed h_ row matches the recorded orphan — same row, no spurious U/I, no fault", () => {
+test("#8953 reconcile: an echoed h_ row is a hard error, never content-matched to the orphan", () => {
     const st = openStore();
     const sid = "s-orphan-reconcile";
     // Generation.
     turn(st, sid, [M("u1", TAG(1) + "q"), orphan(H(5), "the answer")]);
     const before = flowRows(st, sid);
-    // Echo: the client resends the conversation; the kernel re-mints H(5) from
-    // the content and it arrives as the row's msgid. Without the reconcile this
-    // h_ would reach the log and #8452 would 400 the whole request.
-    turn(st, sid, [M("u1", TAG(1) + "q"), M(H(5), "the answer", "assistant")]);
-    const after = flowRows(st, sid);
-    // The echo added NO new flow rows: the orphan reconciled to the echoed row
-    // (structural-key match, bytes identical → no op). No spurious U, no D.
-    assert.equal(after.length, before.length, `echo must reconcile silently, got new rows: ${JSON.stringify(after.slice(before.length))}`);
-    for (const r of after) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
+    // Echo carrying the kernel h_ id: reply identity is r<rid> since #8948,
+    // so this is a broken identity. The old orphan pool content-matched it
+    // to the recorded orphan; #8953 deletes that fallback — hard error,
+    // and nothing is written.
+    assert.throws(
+        () => turn(st, sid, [M("u1", TAG(1) + "q"), M(H(5), "the answer", "assistant")]),
+        /h_ id .* in the echo stream/,
+    );
+    assert.equal(flowRows(st, sid).length, before.length, "a faulted echo turn writes nothing");
 });
 
-test("reconcile: orphan bytes stay stable across a second echo (idempotent, still no fault)", () => {
+test("#8953 reconcile: a repeated h_ echo faults every time and never writes", () => {
     const st = openStore();
     const sid = "s-orphan-idempotent";
     turn(st, sid, [M("u1", TAG(1) + "q"), orphan(H(5), "the answer")]);
     const before = flowRows(st, sid);
-    // Two echoes (e.g. a retry) — both reconcile to the same orphan, neither
-    // adds a row, neither faults.
-    turn(st, sid, [M("u1", TAG(1) + "q"), M(H(5), "the answer", "assistant")]);
-    turn(st, sid, [M("u1", TAG(1) + "q"), M(H(5), "the answer", "assistant")]);
+    // Two echoes (e.g. a retry) — both fault, neither adds a row. No
+    // "looks successful" ledger is produced from a broken identity.
+    assert.throws(() => turn(st, sid, [M("u1", TAG(1) + "q"), M(H(5), "the answer", "assistant")]), /h_ id .* in the echo stream/);
+    assert.throws(() => turn(st, sid, [M("u1", TAG(1) + "q"), M(H(5), "the answer", "assistant")]), /h_ id .* in the echo stream/);
     assert.equal(flowRows(st, sid).length, before.length);
 });
 
@@ -161,7 +158,7 @@ test("generation hook: recordEgressGenerationOrphan lands the reply as an empty-
     for (const r of rows) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
 });
 
-test("generation hook: the echoed reply reconciles to the generated orphan (end-to-end, no fault)", () => {
+test("#8953 generation hook: an h_ echo of the generated reply is a hard error", () => {
     const st = openStore();
     const sid = "s-gen-hook-reconcile";
     turn(st, sid, [M("u1", TAG(1) + "q")]);
@@ -172,12 +169,13 @@ test("generation hook: the echoed reply reconciles to the generated orphan (end-
         nowMs: (now += 1_000),
     });
     const before = flowRows(st, sid);
-    // Echo: the client resends the conversation; the kernel re-mints H(9) as the
-    // row's msgid. The reconcile blanks it onto the recorded orphan — same row.
-    turn(st, sid, [M("u1", TAG(1) + "q"), M(H(9), "the answer", "assistant")]);
-    const after = flowRows(st, sid);
-    assert.equal(after.length, before.length, `echo must reconcile silently, got new rows: ${JSON.stringify(after.slice(before.length))}`);
-    for (const r of after) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
+    // Echo carrying H(9) as the row's id: broken identity, hard error, no
+    // content-match onto the generated orphan, nothing written.
+    assert.throws(
+        () => turn(st, sid, [M("u1", TAG(1) + "q"), M(H(9), "the answer", "assistant")]),
+        /h_ id .* in the echo stream/,
+    );
+    assert.equal(flowRows(st, sid).length, before.length, "a faulted echo turn writes nothing");
 });
 
 test("generation hook: a save() retry does not duplicate the orphan (idempotent)", () => {
@@ -296,4 +294,34 @@ test("#8908 review (duplicate content): absorption is located by rid/client-id, 
     const firstAfter = after.filter((r) => r.rid === 1 && r.row_type === "I");
     assert.equal(firstAfter.length, 1, `rid 1 must stay a single row, got ${firstAfter.length}`);
     assert.equal(bytesOf(1), firstBytes, "rid 1's bytes must be untouched by a duplicate-content fresh row");
+});
+
+test("#8953 reconcile: a client-id echo is NOT absorbed — it goes through the normal diff", () => {
+    const st = openStore();
+    const sid = "s-client-id-no-absorb";
+    turn(st, sid, [M("u1", TAG(1) + "q"), M("a1", "the answer", "assistant")]);
+    const before = flowRows(st, sid);
+    // The same client ids and content come back untagged. The old client-id
+    // branch absorbed the a1 row by id+content; #8953 deletes it — client
+    // ids are not server identity, so both rows record through the normal
+    // diff as fresh rows instead of being silently swallowed.
+    turn(st, sid, [M("u1", "q"), M("a1", "the answer", "assistant")]);
+    const after = flowRows(st, sid);
+    assert.equal(after.length, before.length + 2,
+        `client-id rows must not be absorbed, got new rows: ${JSON.stringify(after.slice(before.length))}`);
+});
+
+test("#8953 reconcile: an identity-less placeholder declaring an unknown rid is a hard error", () => {
+    const st = openStore();
+    const sid = "s-placeholder-unknown-rid";
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
+    const before = flowRows(st, sid);
+    // A placeholder row (msgid demotes to "") declaring rid 99, which no
+    // live ledger row backs: broken echo identity. Explicit error carrying
+    // the session and rid, never silently skipped, nothing written.
+    assert.throws(
+        () => turn(st, sid, [M("u1", TAG(1) + "q"), M("acp_flow", TAG(99) + "ghost")]),
+        new RegExp(`identity-less placeholder row declares rid 99 .*session ${sid}`),
+    );
+    assert.equal(flowRows(st, sid).length, before.length, "a faulted echo turn writes nothing");
 });

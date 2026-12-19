@@ -349,9 +349,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // Record-at-generation (#8452 h_ orphan): persist each reply message
             // into the egress flow NOW — before the client echoes it back — so the
             // rows exist with an empty msgid (the kernel h_… self-hash is forbidden
-            // on the log). Next turn's reconcileEchoedOrphans matches the echoed
-            // h_… rows by content and blanks them, so the response never faults on
-            // the identity guard and never duplicates a row. No-op when the egress
+            // on the log). Next turn's echo binds back by rid (declared tag /
+            // r<rid> element); an echoed h_… id is a hard error (#8953), never
+            // content-matched. No-op when the egress
             // plane is off (no egress store); a recording failure never breaks the
             // reply path.
             // 2026-12-16 (#8751): this capture-time pass now runs for EVERY mode —
@@ -366,7 +366,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // first durable record. When the host re-sends the conversation the
             // captured "" row retires via the suffix-run D exemption and the echo
             // re-enters under the host's msgid (the same D+I shape any moved row
-            // takes); the echoed h_ id reconciles against this orphan's bytes.id.
+            // takes).
             let captureRid: number | null = null;
             let firstTextRid: number | null = null;
             // #8920: the record-time acp tag minted for the first text part,
