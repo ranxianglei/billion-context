@@ -27,11 +27,16 @@ test("a partial archive cleanup write cannot destroy other archived sessions", (
         }
         const file = join(archiveDir, UnifiedStore.ARCHIVE_LOG_NAME);
         const before = fs.readFileSync(file);
-        const write = fs.writeFileSync;
-        const injected = t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
-            const [target, data, options] = args;
-            if (typeof target === "number" || target === file) {
-                write(target, String(data).slice(0, 8), options);
+        // #8339: the streamed rewrite writes via fs.writeSync (per line) rather
+        // than the old whole-text fs.writeFileSync, so the ENOSPC injection
+        // moves to writeSync. The discipline under test is unchanged: a partial
+        // cleanup write must leave the original log byte-intact and no tmp
+        // litter behind (tmp + fsync + rename).
+        const write = fs.writeSync;
+        const injected = t.mock.method(fs, "writeSync", (...args: Parameters<typeof fs.writeSync>) => {
+            const [fd, data] = args;
+            if (typeof fd === "number") {
+                write(fd, String(data).slice(0, 8));
                 throw Object.assign(new Error("injected partial write"), { code: "ENOSPC" });
             }
             return write(...args);
