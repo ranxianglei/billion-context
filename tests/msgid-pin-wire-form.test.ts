@@ -11,7 +11,7 @@
 // partially.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { wirePinGroups, validateWireMsgIds, applyWireMsgIdPin } from "../src/msgid-pin.js";
+import { wirePinGroups, validateWireMsgIds, applyWireMsgIdPin, pinElementRoot } from "../src/msgid-pin.js";
 import type { BiliMessage } from "acp-kernel/wire";
 
 const core = (id: string, wireIndex: number, extra: Partial<BiliMessage> = {}): BiliMessage =>
@@ -117,4 +117,34 @@ test("applyWireMsgIdPin: lead-hoisted range maps ids[i] to wireIndex min+i", () 
     const v = validateWireMsgIds(["a", "b"], g);
     assert.ok(v.ok);
     assert.deepEqual(applyWireMsgIdPin(msgs, g, v.ids).map((m) => m.id), ["a", "b", "b#p1"]);
+});
+
+// #8098 cross-wire-shape convergence: the responses wire recorded the
+// reasoning core as `<id>-rs0` and the message core as `<id>`; the chat wire
+// declares ONE element id per message and splits it into the same two cores.
+// The re-pin must reuse the ledger's ids — minting `<id>` onto the reasoning
+// core is the identity 400 the field hit on 2026-12-16.
+test("applyWireMsgIdPin: ledger core ids win over the re-mint (responses → chat reshape)", () => {
+    const msgs = [core("d0", 0), core("d1", 1, { role: "assistant", contentType: "reasoning", text: "r" }),
+        core("d2", 1, { role: "assistant", contentType: "tool-call", text: "{}", toolCallId: "tc1", toolName: "f" })];
+    const g = wirePinGroups(msgs)!;
+    const ledger = (elementId: string, coreCount: number): string[] | null =>
+        elementId === "A" && coreCount === 2 ? ["A-rs0", "A"] : null;
+    assert.deepEqual(applyWireMsgIdPin(msgs, g, ["u", "A"], ledger).map((m) => m.id), ["u", "A-rs0", "A"]);
+});
+
+test("applyWireMsgIdPin: a ledger sequence of the wrong length does not apply (no partial re-pin)", () => {
+    const msgs = [core("d0", 0), core("d1", 1), core("d2", 1)];
+    const g = wirePinGroups(msgs)!;
+    const ledger = (elementId: string): string[] | null => (elementId === "A" ? ["A-rs0"] : null);
+    assert.deepEqual(applyWireMsgIdPin(msgs, g, ["u", "A"], ledger).map((m) => m.id), ["u", "A", "A#p1"]);
+    // no resolver → byte-identical to the pre-fix pin
+    assert.deepEqual(applyWireMsgIdPin(msgs, g, ["u", "A"]).map((m) => m.id), ["u", "A", "A#p1"]);
+});
+
+test("pinElementRoot: strips the derived `-rsN` head and the `#pN` sibling ordinals", () => {
+    assert.equal(pinElementRoot("A-rs0"), "A");
+    assert.equal(pinElementRoot("A-rs12"), "A");
+    assert.equal(pinElementRoot("A#p1"), "A");
+    assert.equal(pinElementRoot("A"), "A");
 });
