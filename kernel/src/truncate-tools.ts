@@ -28,6 +28,27 @@ export interface TruncateResult {
 
 const TRUNCATION_MARKER = "[truncated for context space]";
 
+/** True only when `clipped` is the clip this module cut from `original`:
+ *  shorter, carrying the truncation marker, and its kept head and tail still
+ *  match the original's. A ref can outlive the text behind it (a host keeps
+ *  the message id while editing the bytes, #8873), so a latched clip must
+ *  prove it belongs to the current text before it replays. */
+export function isEmergencyClipOf(original: string, clipped: string): boolean {
+  if (clipped.length >= original.length) return false;
+  const markerStart = clipped.indexOf(`\n\n...${TRUNCATION_MARKER} — original ~`);
+  if (markerStart <= 0) return false;
+  const markerEndToken = " tokens]...\n\n";
+  const markerEnd = clipped.indexOf(markerEndToken, markerStart);
+  if (markerEnd < 0) return false;
+  const head = clipped.slice(0, markerStart);
+  const tail = clipped.slice(markerEnd + markerEndToken.length);
+  return (
+    tail.length > 0 &&
+    original.startsWith(head) &&
+    original.endsWith(tail)
+  );
+}
+
 const DEFAULTS: Required<Omit<TruncateOptions, "includeTextMessages">> = {
   minOutputTokens: 1000,
   keepPrefixChars: 2000,
