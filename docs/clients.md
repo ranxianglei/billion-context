@@ -91,6 +91,20 @@ Two lanes, same plugin (#941):
   `BILLION_CONTEXT_NODE` to force a specific Node (it beats both). Before
   #1429 this path threw before spawning and every session silently degraded
   to direct send (uncompressed), visible only in bili.log.
+  - **Process boundary (#8257):** the bili *plugin* runs inside the host
+    process, but it is a thin client — the resident session pool
+    (`residentMaxBytes` / `hardMaxBytes` / `warmMax` / `pluginSnapshot` /
+    `lastMessages` / `blockContents`) lives in the **separately-spawned
+    proxy child**, not in the host. The `/__bili/memory` endpoint is served
+    by the proxy and reports the proxy's pool. `NODE_OPTIONS` /
+    `--max-old-space-size` set on the host do **not** reach the Electron-
+    spawned host process (Electron strips them); the proxy child inherits
+    the host's `NODE_OPTIONS` only if the host process itself was started
+    with them. A host OOM (e.g. `ds-desktop-host` dying at ~4 GB) is caused
+    by the host's own working set (open sessions' transcripts, DSH agent
+    data), not by the bili pool — clamping `residentMaxBytes` cannot reduce
+    the host's heap. The proxy's own heap headroom is visible via
+    `/__bili/memory` → `v8.heapSizeLimitBytes` (added in #8257).
 - **Auto-update keeps profiles in lockstep:** the refresh has two triggers —
   after a global self-update, AND from the **profile copy's own proxy** when
   its periodic check sees a newer registry version (so dsh plugin-market
