@@ -9,7 +9,8 @@ import { hashId, strippedResponseIdWarning } from "../util.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
-import { createSseFramer } from "../sse-util.js";
+import { createSseFramer, sseEventData } from "../sse-util.js";
+import { prependResponsesTextTag, shiftResponsesCitation } from "../server/acp-tag-wire.js";
 import { extractResponsesTextTriggers, PROXY_TOOL_NAMES } from "../compress-tool.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type {
@@ -211,6 +212,24 @@ function rebuildResponsesEvent(type: string, obj: Record<string, unknown>): Buff
     return Buffer.from(`event: ${type}\ndata: ${JSON.stringify(obj)}\n\n`, "utf8");
 }
 
+function mapResponsesCitationFrames(frame: Buffer, edit: (obj: Record<string, unknown>) => boolean): Buffer {
+    let changed = false;
+    const output = frame.toString("utf8").replace(/[^]*?(?:\r?\n){2}/g, (event) => {
+        const data = sseEventData(event);
+        if (data === null) return event;
+        let obj: Record<string, unknown>;
+        try {
+            obj = JSON.parse(data);
+        } catch {
+            return event;
+        }
+        if (typeof obj?.type !== "string" || !edit(obj)) return event;
+        changed = true;
+        return rebuildResponsesEvent(obj.type, obj).toString("utf8");
+    });
+    return changed ? Buffer.from(output) : frame;
+}
+
 async function* iterSseEvents(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
@@ -319,6 +338,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
     let responseObj: Record<string, unknown> | null = null;
+    let citedText: { tag: string; itemId: unknown; outputIndex: number; contentIndex: number } | undefined;
     let terminalRaw: Buffer | null = null;
     let terminalKind: string | null = null;
     // #440: response.failed with no preceding response.created is an orphan that
@@ -785,6 +805,51 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
 
         emitText(delta) {
             return buildMessageItemSequence(proxyMessageItemId(outputIndex), outputIndex++, delta);
+        },
+        // #8920: splice the record-time acp tag into the first output_text.delta so it
+        // leads the item. Responses assembles content by output_index, so a separate
+        // emitText(tag) item would render AFTER the text (see core.ts flushOut).
+        spliceTagIntoFirstText(tag, frame) {
+            let edited = false;
+            const result = mapResponsesCitationFrames(frame, (obj) => {
+                if (edited || obj.type !== "response.output_text.delta" || typeof obj.delta !== "string" || !obj.delta) return false;
+                citedText = { tag, itemId: obj.item_id, outputIndex: Number(obj.output_index ?? 0), contentIndex: Number(obj.content_index ?? 0) };
+                obj.delta = tag + obj.delta;
+                edited = true;
+                return true;
+            });
+            return edited ? this.citeTextSnapshot!(result) : null;
+        },
+        citeTextSnapshot(frame) {
+            const anchor = citedText;
+            if (!anchor) return frame;
+            return mapResponsesCitationFrames(frame, (obj) => {
+                const cite = (part: Record<string, unknown> | undefined, id: unknown, index: number, content: number) => {
+                    const same = anchor.itemId !== undefined && id !== undefined ? anchor.itemId === id : anchor.outputIndex === index;
+                    if (!same || anchor.contentIndex !== content || typeof part?.text !== "string" || !part.text) return false;
+                    prependResponsesTextTag(part, anchor.tag);
+                    return true;
+                };
+                const citeItem = (item: Record<string, unknown> | undefined, index: number) => item?.type === "message" &&
+                    Array.isArray(item.content) && item.content.some((part, content) => part?.type === "output_text" && cite(part, item.id, index, content));
+                const index = Number(obj.output_index ?? 0);
+                const content = Number(obj.content_index ?? 0);
+                if (obj.type === "response.output_text.annotation.added") {
+                    const same = anchor.itemId !== undefined && obj.item_id !== undefined ? anchor.itemId === obj.item_id : anchor.outputIndex === index;
+                    return same && anchor.contentIndex === content && shiftResponsesCitation(obj.annotation, anchor.tag.length);
+                }
+                if (obj.type === "response.output_text.done") return cite(obj, obj.item_id, index, content);
+                if (obj.type === "response.content_part.done") {
+                    const part = obj.part as Record<string, unknown> | undefined;
+                    return part?.type === "output_text" && cite(part, obj.item_id, index, content);
+                }
+                if (obj.type === "response.output_item.done") return citeItem(obj.item as Record<string, unknown> | undefined, index);
+                if (obj.type === "response.completed") {
+                    const response = obj.response as { output?: unknown } | undefined;
+                    return Array.isArray(response?.output) && response.output.some(citeItem);
+                }
+                return false;
+            });
         },
 
         emitToolCall(call) {

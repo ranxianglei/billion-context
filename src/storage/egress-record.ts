@@ -1302,7 +1302,7 @@ export function recordEgressTurn(args: {
  *  this orphan), not this function's. Throws only on a genuine storage fault;
  *  callers wrap in try/catch so a recording failure never breaks the response
  *  path. */
-export function recordEgressGenerationOrphan(args: {
+export function recordEgressGenerationOrphanEx(args: {
     store: EgressOpLogStore;
     sessionId: string;
     /** The generated message. `id` should already be the canonical base id
@@ -1310,7 +1310,11 @@ export function recordEgressGenerationOrphan(args: {
      *  an empty-msgid row with this id in bytes. */
     message: EgressSourceMsg;
     nowMs: number;
-}): number | null {
+    /** A new response occurrence needs its own RID, even for identical prose. */
+    distinctGeneration?: boolean;
+    /** Preserve projection order when an earlier part arrives after this RID was published. */
+    beforeRid?: number;
+}): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);
     const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
     const orphanRow = built[0];
@@ -1330,7 +1334,7 @@ export function recordEgressGenerationOrphan(args: {
         }
     })();
     const orphanIdNeedle = orphanId === null ? null : `"id":${JSON.stringify(orphanId)}`;
-    if (
+    if (!args.distinctGeneration &&
         prev.some(
             (r) =>
                 r.bytes === orphanRow.bytes ||
@@ -1339,7 +1343,10 @@ export function recordEgressGenerationOrphan(args: {
     ) {
         return null;
     }
-    const ops = diffEgressView(prev, prev.concat(orphanRow), args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
+    const before = args.beforeRid === undefined ? prev.length : prev.findIndex((row) => row.rid === args.beforeRid);
+    if (before < 0) return null;
+    const next = [...prev.slice(0, before), orphanRow, ...prev.slice(before)];
+    const ops = diffEgressView(prev, next, args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
     if (ops.length === 0) return null;
     // #8856: mint the citation tag into the batch and assert the owner's two
     // invariants before any write — the res row lands tagged with its own rid
@@ -1351,16 +1358,110 @@ export function recordEgressGenerationOrphan(args: {
         if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
     }
     args.store.egressAppendTurn(args.sessionId, ops, args.store.egressStateMaxSeq(args.sessionId), args.nowMs);
-    // #8759: the rid this capture mints into the flow-table row (the row's
-    // op-log identity). The wire reply stays clean — #8751's serve-time tag stamp
-    // is retired; echoes are matched by req/res structure, not read off the wire.
+    // #8759/#8920: the rid this capture mints into the flow-table row (the row's
+    // op-log identity), plus the record-time acp tag now stamped into that row's
+    // bytes. #8920 surfaces the tag so the res wire can carry it back to the
+    // client — the client reads each message's rid off the response instead of
+    // the flow table. The tag is EXTRACTED from the stamped bytes, not recomputed,
+    // so the wire tag is byte-identical to the row's tag. On the #8920
+    // early-mint streaming path, folding the full reply keeps that first tag.
     // Returned so save() can tell whether the reply was captured (the
     // response-time recordEgressReply fallback fires only when this is null).
     // null when nothing was recorded (idempotent skip / empty row).
     for (const op of ops) {
-        if (op.type === "I" && op.rid > 0) return op.rid;
+        if (op.type === "I" && op.rid > 0) {
+            let tag: string | null = null;
+            try {
+                const rec = JSON.parse(op.bytes) as { text?: unknown };
+                if (typeof rec.text === "string") {
+                    const m = LEADING_ACP_TAG_RE.exec(rec.text);
+                    if (m !== null) tag = m[0];
+                }
+            } catch {
+                // tag extraction is best-effort; the rid is the contract.
+            }
+            return { rid: op.rid, tag };
+        }
     }
     return null;
+}
+
+/** The established #8759/#8856 contract: record the generated reply as an
+ *  empty-msgid orphan and return the rid it was minted with, or `null` when
+ *  nothing was recorded (idempotent skip / empty row). #8920 callers that also
+ *  need the record-time acp tag for the res wire use
+ *  `recordEgressGenerationOrphanEx` (same call, richer return); this wrapper
+ *  keeps the original `number | null` signature intact. */
+export function recordEgressGenerationOrphan(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+    message: EgressSourceMsg;
+    nowMs: number;
+}): number | null {
+    const recorded = recordEgressGenerationOrphanEx(args);
+    return recorded === null ? null : recorded.rid;
+}
+
+/**
+ * #8920 (early mint — the skeleton's "update回来" half): REWRITE an existing
+ * orphan row's bytes IN PLACE, the counterpart to recordEgressGenerationOrphanEx
+ * for the streaming path. When the reply's rid is minted at the FIRST text chunk
+ * (mintEarly records a PARTIAL row so the wire can prepend the tag in real time
+ * instead of buffering the whole turn), the end-of-turn save() must fold the
+ * FULL reply into that SAME row. Appending would NOT do it: the RID-only diff
+ * (egress-state.ts 2026-12-18) binds a row by the rid its leading tag declares,
+ * so an appended full row (same declared rid) finds the early row already bound
+ * and enters FRESH under a NEW rid — the wire tag would then point at the
+ * partial early row while the full text landed on a different rid. This
+ * function instead REPLACES the row identified by `rid` (keeping its rid and
+ * msgid) so diffEgressView emits ONE U (rid unchanged, bytes partial→full).
+ * Preserve the original citation prefix, including its mint-time token count.
+ *
+ * Returns true when the row was rewritten (or its bytes were already current),
+ * false when no live row carries `rid` (the caller then falls back to a plain
+ * append). Best-effort like the orphan recorder: a storage fault may propagate
+ * EITHER as an EgressInvariantFaultError (the owner's citation assertion) OR as
+ * a plain error (transient DB faults such as SQLite BUSY / disk-full). Callers
+ * wrap in try/catch — EIF is logged loudly (and rethrown on the save path per
+ * the #8856 policy), non-invariant faults are logged at warn — so a recording
+ * failure never breaks the response path.
+ */
+export function updateEgressOrphanRowBytes(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+    rid: number;
+    message: EgressSourceMsg;
+    nowMs: number;
+}): boolean {
+    const prev = args.store.egressStateView(args.sessionId);
+    const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
+    const fullRow = built[0];
+    if (fullRow === undefined) return false;
+    let found = false;
+    const next = prev.map((r) => {
+        if (r.rid === args.rid && !found) {
+            found = true;
+            // Keep the early row's rid + msgid (the identity the wire tag already
+            // points at); replace only the recorded bytes with the full reply.
+            const old = JSON.parse(r.bytes) as { text?: string };
+            const tag = args.message.contentType === "tool-call" ? undefined : LEADING_ACP_TAG_RE.exec(old.text ?? "")?.[0];
+            // The first SSE frame already published this exact tag. In
+            // particular its token count describes the record at mint time.
+            const bytes = tag === undefined ? fullRow.bytes : JSON.stringify({
+                ...JSON.parse(fullRow.bytes), text: `${tag}\n${args.message.text ?? ""}`,
+            });
+            return { ...fullRow, bytes, rid: args.rid, msgid: r.msgid };
+        }
+        return r;
+    });
+    if (!found) return false;
+    const maxRid = typeof args.store.egressStateMaxRid === "function" ? args.store.egressStateMaxRid(args.sessionId) : 0;
+    const ops = diffEgressView(prev, next, maxRid);
+    if (ops.length === 0) return true; // bytes already current — nothing to fold
+    stampEgressOpCitations(args.sessionId, ops);
+    assertEgressCitationInvariant(args.sessionId, ops);
+    args.store.egressAppendTurn(args.sessionId, ops, args.store.egressStateMaxSeq(args.sessionId), args.nowMs);
+    return true;
 }
 
 /** The block-plane half of a fold write (discussions/8312), computed BEFORE
