@@ -2602,6 +2602,31 @@ export async function handlePluginTool(
     } else if (conversationId) {
         session = await resolveForkConversation(conversationId);
         entry = conversations.get(conversationId);
+        if (!session && nativeCaller && witnessIds.size === 1) {
+            // #8959: a host-stamped native caller (dsh server lane) can hold
+            // a conversation id this proxy never recorded — its model
+            // traffic arrived without the plugin headers that drive
+            // recordPluginSession (tunnel/server transport), so the strict
+            // registry lookup misses forever while processTurn lines prove
+            // the traffic IS here. The outbound witness is the proof of
+            // which session minted this exact call (#1685): a UNIQUE
+            // witness names it with certainty, so follow it and record the
+            // binding — later host-initiated calls with no witness of
+            // their own (acp_status / acp_cache) then resolve too.
+            // Non-native callers keep the #4168 fail-closed discipline:
+            // their explicit id may be a stale shim binding, so a witness
+            // conflict there is named, never silently followed. Ambiguous
+            // witnesses (size !== 1) refuse to guess, as everywhere else.
+            const [wit] = [...witnessIds];
+            const witnessed = wit ? await resolveForkConversation(wit) : undefined;
+            if (witnessed) {
+                session = witnessed;
+                routedBy = "witness";
+                recordPluginSession(conversationId, session.id);
+                entry = conversations.get(conversationId);
+                deps.log("info", `[plugin] tool "${tool}": host-stamped native caller "${conversationId}" was never recorded — unique outbound witness binds it to session "${session.id}" (#8959)`);
+            }
+        }
         if (session && witnessIds.size > 0 && !witnessIds.has(session.id)) {
             // #2601: a persona-lineage witness is not a spoof — the host stamps
             // its own raw conversation id while the live traffic (and the ref
