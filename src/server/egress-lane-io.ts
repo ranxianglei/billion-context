@@ -779,10 +779,11 @@ function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
  *
  *   - a row whose leading acp tag (declaredRid) or server-issued `r<rid>` id
  *     (serverRid, recovered by buildEgressViewRows) names a LIVE row binds to
- *     that rid. The same three guards upsertEgressRows uses (msgid agreement,
- *     #8841 direction, #8841 fork cutoff) are applied HERE so the number the
- *     kernel sees IS the number the record leg will claim — the two legs can
- *     never diverge on which row a rid binds.
+ *     that rid. The same two guards upsertEgressRows uses (#8841 direction,
+ *     #8841 fork cutoff) are applied HERE so the number the kernel sees IS the
+ *     number the record leg will claim — the two legs can never diverge on
+ *     which row a rid binds. The msgid-agreement guard is retired with #8960
+ *     (rid is the identity; the msgid column is write-once metadata).
  *   - any other row is a fresh row and takes the next number above the frontier
  *     (dense, monotonic, never reused).
  *
@@ -837,14 +838,14 @@ export function ingressEgressRows(
         const bindRid = forceRetire ? undefined : (row.declaredRid ?? row.rid);
         const existing = bindRid !== undefined && bindRid >= 1 ? liveByRid.get(bindRid) : undefined;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
-            // Same guards as upsertEgressRows — a binding must agree on msgid,
-            // never cross directions (#8841), never bind a post-fork occurrence
-            // (#8841). A rejected bind falls through to a fresh number.
-            const msgidOk = existing.msgid === row.msgid;
+            // Same guards as upsertEgressRows — rid is the identity (#8960), so
+            // the binding keys on rid alone (no msgid check); never cross
+            // directions (#8841), never bind a post-fork occurrence (#8841). A
+            // rejected bind falls through to a fresh number.
             const pd = existing.direction;
             const dirOk = pd === undefined || row.direction === undefined || pd === row.direction;
             const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number" || existing.rid <= cut;
-            if (msgidOk && dirOk && cutOk) {
+            if (dirOk && cutOk) {
                 n = existing.rid!;
                 consumed.add(n);
             } else {
