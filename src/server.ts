@@ -2099,8 +2099,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     }
                 }
             }
-            if (dead.length > 0) lastDead = dead;
-            if (staleByHeartbeat.length > 0) lastStaleHb = staleByHeartbeat; else lastStaleHb = [];
+            // Both describe the same removal tick; idle ticks before the
+            // shutdown must not clear the stale-heartbeat attribution.
+            if (dead.length > 0) {
+                lastDead = dead;
+                lastStaleHb = staleByHeartbeat;
+            }
             if (proxyWatchers.size > 0) {
                 idleSince = null;
                 return;
