@@ -390,6 +390,22 @@ function reconcileEchoedOrphans(prev: EgressViewRow[], next: EgressViewRow[]): v
         if (row.declaredRid !== undefined) {
             const hit = prevByRid.get(row.declaredRid);
             if (hit === undefined || consumedPrev.has(hit.rid!) || hit.msgid === EGRESS_SYSTEM_MSGID) continue;
+            // #8908 migration (review Finding 1): a res row recorded BEFORE the
+            // `dir` attribute carries a dir-less tag; echoed back it computes
+            // direction "req" (buildEgressViewRows), so the direction guard below
+            // would reject it and re-record a duplicate res row. A row that
+            // DECLARES a res ledger row's rid and content-matches it IS that res
+            // row coming home — absorb it (adopt 'res'). A req migration's ledger
+            // row is 'req', so it is NOT absorbed here and still reaches the diff
+            // as a U op (#8781 convergence guarantee preserved).
+            if (hit.direction === "res" && egressEchoContentEq(hit.bytes, row.bytes)) {
+                row.rid = hit.rid;
+                row.msgid = hit.msgid;
+                row.direction = hit.direction;
+                row.bytes = hit.bytes;
+                consumedPrev.add(hit.rid!);
+                continue;
+            }
             if (hit.direction !== undefined && row.direction !== undefined && hit.direction !== row.direction) continue;
             // #8908: ONLY a res echo is absorbed here. A req row coming back
             // (including a legacy h_→r<rid> id migration) is a real event the
@@ -419,18 +435,70 @@ function reconcileEchoedOrphans(prev: EgressViewRow[], next: EgressViewRow[]): v
                 continue;
             }
         }
-        // Untagged full resend (proxy lane): match an unconsumed live row by
-        // content (tag layer and server id ignored). In order, each prev row
-        // binds at most once.
-        for (const hit of prev) {
-            if (hit.msgid === EGRESS_SYSTEM_MSGID || consumedPrev.has(hit.rid!)) continue;
-            if (!egressEchoContentEq(hit.bytes, row.bytes)) continue;
-            row.rid = hit.rid;
-            row.msgid = hit.msgid;
-            row.direction = hit.direction ?? row.direction;
-            row.bytes = hit.bytes;
-            consumedPrev.add(hit.rid!);
-            break;
+        // #8908 requirement 2.3 (server split-accept located BY RID, never
+        // "一股脑全收"): a resend is absorbed ONLY when it carries SERVER-SIDE id
+        // evidence — a server-issued `r<rid>` element, or a legacy `h_` content
+        // fingerprint. A client id (u1), a flow placeholder (acp_flow), or any
+        // other id marks a NEW message; content-matching THOSE would swallow a
+        // fresh row that merely duplicates an existing line's text (a user
+        // repeating "yes", re-reading the same file, an identical tool result),
+        // corrupting it (old id + doubled tag) or silently dropping it (ledger/
+        // host divergence → a later base handshake 400s the session).
+        if (bid !== undefined && EGRESS_R_ROOT_RE.test(bid)) {
+            // Server-issued r<rid>: bind to THAT exact ledger row by rid, confirm
+            // by content (drift → not absorbed). Keeps the #8781 h_→r<rid> id
+            // migration exemption (its incoming row carries r<rid>).
+            const hit = prevByRid.get(Number(bid.slice(1)));
+            if (hit !== undefined && hit.msgid !== EGRESS_SYSTEM_MSGID && !consumedPrev.has(hit.rid!) && egressEchoContentEq(hit.bytes, row.bytes)) {
+                row.rid = hit.rid;
+                row.msgid = hit.msgid;
+                row.direction = hit.direction ?? row.direction;
+                row.bytes = hit.bytes;
+                consumedPrev.add(hit.rid!);
+            }
+        } else if (bid !== undefined && EGRESS_H_ROOT_RE.test(bid)) {
+            // Legacy h_ fingerprint echo: the orphan's stored id may already be
+            // canonicalized to r<rid> (stampEgressOpCitations), so step (b)'s
+            // orphansByHBase lookup misses it. Content-match to reconcile the
+            // echoed orphan (the kernel re-mints the same h_ from the content).
+            // New rows never carry h_ on the egress plane (the codec mints
+            // acp_flow), so an h_ id is echo evidence, not a fresh message.
+            for (const hit of prev) {
+                if (hit.msgid === EGRESS_SYSTEM_MSGID || consumedPrev.has(hit.rid!)) continue;
+                if (!egressEchoContentEq(hit.bytes, row.bytes)) continue;
+                row.rid = hit.rid;
+                row.msgid = hit.msgid;
+                row.direction = hit.direction ?? row.direction;
+                row.bytes = hit.bytes;
+                consumedPrev.add(hit.rid!);
+                break;
+            }
+        } else if (row.msgid !== "" && row.msgid !== EGRESS_SYSTEM_MSGID) {
+            // Client-id echo: the row carries a REAL client id (u1, a1, …). If a
+            // live ledger row has the SAME client id and content matches, this is
+            // the same message coming back → adopt its rid/bytes so the diff emits
+            // nothing (the echoed prefix is cut away, the fresh tail enters). A row
+            // with msgid==="" (an acp_flow placeholder / orphan) is NEVER
+            // content-absorbed here: it has no stable client identity, and
+            // content-matching it would swallow a fresh row that merely duplicates
+            // an existing line's text — the #8908 review's duplicate-content
+            // corruption (a user repeating "yes", re-reading a file, an identical
+            // tool result). Server-side echoes carry r<rid>/h_ ids, handled above.
+            const hit = prev.find(
+                (p) =>
+                    p.msgid === row.msgid &&
+                    p.msgid !== EGRESS_SYSTEM_MSGID &&
+                    typeof p.rid === "number" &&
+                    !consumedPrev.has(p.rid) &&
+                    egressEchoContentEq(p.bytes, row.bytes),
+            );
+            if (hit !== undefined) {
+                row.rid = hit.rid;
+                row.msgid = hit.msgid;
+                row.direction = hit.direction ?? row.direction;
+                row.bytes = hit.bytes;
+                consumedPrev.add(hit.rid!);
+            }
         }
     }
 }

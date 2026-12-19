@@ -89,6 +89,12 @@ const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
  *  explicitly to exercise the rid-only binding. */
 const TAG = (rid: number, tokens = 177) =>
     `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+/** #8908 migration (review Finding 1): a rid tag with NO `dir` attribute — the
+ *  shape master's acpTag minted before the dir attribute existed. A res row the
+ *  server served before the upgrade carries this, so the client echoes it back
+ *  dir-less and buildEgressViewRows computes its direction "req". */
+const TAGLESS = (rid: number, tokens = 177) =>
+    `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 
 test("record-at-generation: the orphan lands with an EMPTY msgid (no #8452 fault)", () => {
     const st = openStore();
@@ -238,4 +244,56 @@ test("policy (#8751): a host session records a capture-time reply row (msgid=\"\
     assert.ok(captureRid != null && captureRid > 0, `save() must return the capture rid, got ${captureRid}`);
     assert.equal(captureRid, capture.rid, "save() returns the same rid as the recorded capture row");
     for (const r of rows) assert.ok(!r.msgid.startsWith("h_"), `h_ id must never reach the log: ${r.msgid}`);
+});
+
+test("#8908 migration (review Finding 1): a dir-less res echo (pre-`dir` tag) is absorbed, not re-recorded", () => {
+    const st = openStore();
+    const sid = "s-dirless-res-echo";
+    // Record a server reply as an orphan — it lands as direction "res" with a server rid.
+    turn(st, sid, [M("u1", TAG(1) + "q"), orphan(H(5), "the answer")]);
+    const before = flowRows(st, sid);
+    const resRid = before.find((r) => r.msgid === "")!.rid;
+    assert.ok(resRid > 0, `expected a res orphan rid, got ${JSON.stringify(before)}`);
+    // Echo the reply back the way a PRE-UPGRADE served copy would: a rid tag with
+    // NO `dir` attribute. buildEgressViewRows computes its direction "req"
+    // (dir-less, non-orphan), so the #8841 direction guard (res vs req) rejects
+    // the bind and — without the migration fix — it re-enters fresh (duplicate).
+    turn(st, sid, [M("u1", TAG(1) + "q"), M(H(5), TAGLESS(resRid) + "the answer", "assistant")]);
+    const after = flowRows(st, sid);
+    assert.equal(after.length, before.length,
+        `dir-less res echo must be absorbed, got new rows: ${JSON.stringify(after.slice(before.length))}`);
+});
+
+test("#8908 review (duplicate content): absorption is located by rid/client-id, NEVER by content alone — a genuinely new row duplicating an existing row's text is recorded fresh, not silently swallowed", () => {
+    const st = openStore();
+    const sid = "s-dup-flow-8908";
+    const bytesOf = (rid: number): string =>
+        (dbOf(st).prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I'").get(sid, rid) as { bytes: string } | undefined)!.bytes;
+    // Turn 1: one req row under a kernel flow-placeholder id, rid-tagged — exactly
+    // what the plugin-lane record leg sees (entry ids dropped, the kernel mints
+    // acp_* placeholders). It lands as rid 1, msgid "" (the placeholder demotes),
+    // content "yes".
+    turn(st, sid, [M("acp_flow", TAG(1) + "yes")]);
+    const before = flowRows(st, sid);
+    const firstBytes = bytesOf(1);
+    // Turn 2: the SAME prefix row back + a GENUINELY NEW identical-content row
+    // ("yes" typed twice). The prefix echo is a REQ row declaring rid 1, so the
+    // res-only declaredRid branch leaves it unconsumed; a CONTENT-ONLY reconcile
+    // then grabs the new acp_flow_1 "yes" into rid 1 — the fresh row is silently
+    // lost (and on the absorb-and-keep variant the recorded row's id/text corrupt).
+    // The rid/client-id located reconcile must record the new row fresh (as master
+    // does) and leave rid 1 byte-for-byte untouched.
+    turn(st, sid, [M("acp_flow", TAG(1) + "yes"), M("acp_flow_1", "yes")]);
+    const after = flowRows(st, sid);
+    // Exactly one fresh row was recorded for the genuinely new message.
+    assert.equal(after.length, before.length + 1,
+        `a genuinely new row duplicating existing text must be recorded fresh, got new rows: ${JSON.stringify(after.slice(before.length))}`);
+    const fresh = after[after.length - 1]!;
+    assert.ok(typeof fresh.rid === "number" && fresh.rid > 1, `the new row must carry a fresh rid (> 1), got ${fresh.rid}`);
+    assert.equal(fresh.msgid, "", "the new flow-placeholder row carries an empty msgid (no client identity yet)");
+    // The recorded row (rid 1) is untouched: still a single row, byte-for-byte identical
+    // (no stolen id, no doubled citation tag, no content-absorbed corruption).
+    const firstAfter = after.filter((r) => r.rid === 1 && r.row_type === "I");
+    assert.equal(firstAfter.length, 1, `rid 1 must stay a single row, got ${firstAfter.length}`);
+    assert.equal(bytesOf(1), firstBytes, "rid 1's bytes must be untouched by a duplicate-content fresh row");
 });
