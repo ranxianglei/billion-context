@@ -1108,6 +1108,16 @@ test("#8876 T14: a native fold over a compressTool block archives the block into
         // The block is ARCHIVED — applyCompactionArchive ran on the fold path.
         const archive = preCompactionArchiveOf(peekSession("t14")!);
         assert.ok(archive[blockId], `the compressTool block must be archived into preCompactionArchive on the native fold (archive keys=${JSON.stringify(Object.keys(archive))}, blockId=${blockId})`);
+        // Path-specific: the reason string pins THIS writer (applyCompactionArchive,
+        // session.ts), not reapDestroyedSubstrate (#2695) which archives under a
+        // different reason. Keeps the test honest if the reap threshold ever changes.
+        assert.equal(archive[blockId]!.reason, "content replaced by client native compaction summary");
+        // applyCompactionArchive DEACTIVATES the block (syncBlocks), it does not
+        // delete it — the reap path deletes. Assert still-present + active=false
+        // separates the two writers definitively.
+        const blockPost = peekSession("t14")!.state.blocks.find((b) => b.blockId === blockId);
+        assert.ok(blockPost, `the block is still present (deactivated, not reaped/deleted): ${blockId}`);
+        assert.equal(blockPost!.active, false, `applyCompactionArchive deactivates the block, it does not delete it: ${blockId}`);
     } finally {
         await h.close(h.store);
     }
