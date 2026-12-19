@@ -123,7 +123,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             const end = fixture.wire !== "responses" ? fixture.end : incompleteResponsesProjection
                 ? [fixture.end[0], { ...fixture.end[0], content_index: 1, delta: "ephemeral" },
                     { ...fixture.end[1], text: "" }, { ...fixture.end[2], part: { type: "output_text", text: "" } },
-                    { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ ...item.content[0], text: "" }, { type: "output_text", text: "" }] }] } }]
+                    { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ type: "output_text", annotations: [annotation] }, { type: "output_text", text: "" }] }] } }]
                 : incompleteTerminal ? [{ type: "response.incomplete", response: { ...response, status: "incomplete" } }]
                 : cutAfterTextDone ? [fixture.end[1], { type: "response.output_item.added", output_index: 1, item: { ...terminalItem, content: [] } }]
                 : reorderedResponsesProjection

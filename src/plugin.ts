@@ -4939,7 +4939,7 @@ export async function pipePluginResponsesWithStrip(
             snapshot.content.forEach((part, at) => {
                 if (part == null) return;
                 const prior = content[at];
-                content[at] = part.type === "output_text" && part.text === "" && citedPart && matchesReplyPart(citedPart, output, at, snapshot.id)
+                content[at] = part.type === "output_text" && (part.text == null || part.text === "") && citedPart && matchesReplyPart(citedPart, output, at, snapshot.id)
                     ? { ...part, text: prior?.text || citedPart.text }
                     : part;
             });
@@ -5133,9 +5133,9 @@ export async function pipePluginResponsesWithStrip(
             return true;
         }
         const cite = (slot: Record<string, unknown> | undefined, out: number, at: number, itemId: unknown): boolean => {
-            if (!slot || typeof slot.text !== "string") return false;
+            if (!slot || (slot.text != null && typeof slot.text !== "string")) return false;
             if (!citedPart) {
-                if (!slot.text) return false;
+                if (typeof slot.text !== "string" || !slot.text) return false;
                 firstReplyPart ??= { output: out, content: at, itemId };
                 const first = firstReplyPart;
                 if (!matchesReplyPart(first, out, at, itemId)) return false;
