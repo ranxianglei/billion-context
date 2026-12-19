@@ -54,11 +54,14 @@ import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
 // #8921: the judge's sanctioned-clip proof (I1 legal-diff: emergency
-// truncation prefix+marker+suffix clip) — imported so the armed U-gate below
-// reuses the SAME structural check the attribution layer already sanctions.
-// invariant-judge.ts imports none of storage/ (cycle-checked: its imports are
-// acp-kernel, logger, knobs, loop/tag-echo-filter, server/responses-* only).
-import { isTruncatedTwinText } from "../invariant-judge.js";
+// truncation prefix+marker+suffix clip) — the armed U-gate below reuses the
+// SAME structural check the attribution layer already sanctions (single
+// definition, no LOCKSTEP drift). It lives in a dependency-free leaf on
+// purpose: invariant-judge's transitive closure loops back into storage/
+// (judge → loop/tag-echo-filter → codex-compact → session → persist →
+// storage/store → egress-record), so a storage→judge edge would close that
+// into a runtime ESM cycle; the leaf imports nothing, so none can run.
+import { isTruncatedTwinText } from "../truncation-twin.js";
 
 // #8908: fork children copy the parent's WHOLE flow (ruling 7439), so the
 // parent tail past the fork point sits in the child's egress state. The normal
@@ -421,10 +424,18 @@ function assertEgressOpsInvariants(
     // server-side rendering, not client drift; without it the latch re-clip
     // 500s forever once the context crosses the truncation threshold.
     for (const op of ops) {
-        if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID && !isServerIdMigrationU(op, prev) && !isKernelTruncationU(op, prev)) {
-            throw new EgressInvariantFaultError(
-                `unauthorized update on ledger row rid ${op.rid} (msgid ${op.msgid}) — accepted bytes are frozen; the only U is the system row`,
-            );
+        if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID && !isServerIdMigrationU(op, prev)) {
+            if (isKernelTruncationU(op, prev)) {
+                // #8921 audit: the exemption is SHAPE-based — this layer only
+                // ever sees kernel output, but a caller that already knows the
+                // recorded bytes could forge a valid-looking clip. Log every
+                // exemption so the ledger stays auditable.
+                loggerLog("info", `[egress] #8921 kernel-truncation U exempted: session=${sessionId} rid=${op.rid} msgid=${op.msgid} bytes=${op.bytes.length}`);
+            } else {
+                throw new EgressInvariantFaultError(
+                    `unauthorized update on ledger row rid ${op.rid} (msgid ${op.msgid}) — accepted bytes are frozen; the only U is the system row`,
+                );
+            }
         }
     }
     // #8908: the D-gate (old-state disappearance detection) is RETIRED. The

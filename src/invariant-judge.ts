@@ -58,10 +58,11 @@ import { normalizeEchoArtifacts } from "./loop/tag-echo-filter.js";
 import { collectSeparatorManifest, SeparatorManifest, separatorProvenanceSet, type SeparatorSlot } from "./server/responses-ordering.js";
 import { isSeparatorCoreShaped, separatorCoreProvenance } from "./server/responses-separator.js";
 
-// `<acp tokens="N" type="T">ref</acp>`; angle brackets hex-escaped per KDD#2.
-// An optional leading newline is consumed too — the renderer injects the tag on
-// its own line, so leaving it behind would false-positive every re-tagged turn.
-const RENDER_TAG_RE = /\n?\x3cacp\s[^>]*\x3e[\s\S]*?\x3c\/acp\x3e/g;
+// The sanctioned-clip proof and its two regexes live in a dependency-free leaf
+// (#8921 review): storage/egress-record.ts reuses isTruncatedTwinText for the
+// armed U-gate, and the judge's transitive closure loops back into storage/,
+// so importing the judge FROM storage would close a runtime ESM cycle.
+import { RENDER_TAG_RE, TRUNCATION_LINE_RE, isTruncatedTwinText } from "./truncation-twin.js";
 const CHAIN_TAG_PREFIX = "\x3cbili-chain ";
 const SUMMARY_MARKER = "[Compressed conversation section]";
 // #4401: plugin-lane folds (KDD#7/#1567) ride their summary in the client's own
@@ -218,35 +219,14 @@ function isCcrStoredResult(m: CoreMessage): boolean {
   return m.contentType === "tool-result" && parseStoredPlaceholder(m.text ?? "") !== null;
 }
 
-// #4186 G3: emergency truncation (kernel truncateLargeToolOutputs) clips an old
-// message to prefix + marker line + suffix. Marker line shape mirrors
-// kernel/src/truncate-tools.ts:109 — the token blurb after the marker may drift,
-// the "...[truncated for context space]..." line does not. Non-global on purpose:
-// at most one marker per message (the kernel skips already-truncated text).
-const TRUNCATION_LINE_RE = /\n\.\.\.\[truncated for context space\][^\n]*\n/;
-
 function isTruncationExit(m: CoreMessage): boolean {
   return TRUNCATION_LINE_RE.test(m.text ?? "");
 }
 
-// Directional structural proof that b is the sanctioned clip of a: b must be
-// prefix(a) + marker + suffix(a), strictly shorter. A fabricated or rewritten
-// body containing the marker fails the containment check and stays flagged.
-// #8921: the string-level proof is EXPORTED so the armed U-gate in
-// storage/egress-record.ts reuses THE SAME sanctioned-clip check (single
-// definition — no LOCKSTEP drift). The judge keeps its CoreMessage wrapper
-// below; the storage gate adds its own non-text-field equality on top.
-export function isTruncatedTwinText(a: string, b: string): boolean {
-  const m = TRUNCATION_LINE_RE.exec(b);
-  if (!m) return false;
-  if (!a || a.length <= b.length) return false;
-  const strip = (s: string): string => s.replace(RENDER_TAG_RE, "").trim();
-  const pre = strip(b.slice(0, m.index));
-  const post = strip(b.slice(m.index + m[0].length));
-  const na = strip(a);
-  return pre.length > 0 && post.length > 0 && na.startsWith(pre) && na.endsWith(post);
-}
-
+// #4186 G3 / #8921: the CoreMessage wrapper around the shared leaf proof
+// (truncation-twin.ts isTruncatedTwinText) — the armed U-gate in
+// storage/egress-record.ts calls the leaf directly and adds its own
+// non-text-field equality on top.
 function isTruncatedTwin(a: CoreMessage, b: CoreMessage): boolean {
   return isTruncatedTwinText(a.text ?? "", b.text ?? "");
 }

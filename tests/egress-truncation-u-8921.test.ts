@@ -17,7 +17,9 @@
  * The exemption (isKernelTruncationU in storage/egress-record.ts) reuses
  * THE EXISTING sanctioned-clip proof: isTruncatedTwinText — the directional
  * structural check (#4186 G3) the invariant judge's I1 legal-diff list
- * already carries, now exported so both layers share ONE definition:
+ * already carries. It lives in the dependency-free leaf src/truncation-twin.ts
+ * so both layers share ONE definition without storage/ importing the judge
+ * (whose transitive closure loops back into storage/).
  *   - same rid row, same msgid;
  *   - every non-text field deep-equal (id, role, contentType, … untouched);
  *   - new text = old text with the kernel marker clip strictly INSIDE it
@@ -93,7 +95,7 @@ const uRows = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
     (db.prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'U' ORDER BY op_seq").all(sid) as Array<{ rid: number; msgid: string }>);
 
 /** The kernel marker line shape (kernel/src/truncate-tools.ts TRUNCATION_MARKER
- *  — LOCKSTEP with the judge's TRUNCATION_LINE_RE in src/invariant-judge.ts). */
+ *  — LOCKSTEP with TRUNCATION_LINE_RE in src/truncation-twin.ts). */
 const MARKER = "\n\n...[truncated for context space] — original ~1234 tokens]...\n\n";
 const LONG = "The quick brown fox jumps over the lazy dog. ".repeat(150);
 /** The sanctioned clip: prefix + marker + suffix, strictly shorter. */
@@ -112,7 +114,10 @@ test("#8921-1: a genuine kernel truncation clip U is exempt on an armed lane —
     // Turn 2: the context crossed the truncation threshold — the kernel clips
     // the old row. The client resends faithfully; the record path sees the
     // kernel OUTPUT (the clip). Pre-#8921 this U faulted 500 on every turn.
-    const view = turn(st, sid, [M("a1", TAG(1) + clipOf(LONG))], { armed: true });
+    // The resent citation tag carries DIFFERENT tokens than the recorded one
+    // (the client's own re-tag asymmetry) — the proof strips the tag layer,
+    // so the exemption must hold regardless.
+    const view = turn(st, sid, [M("a1", TAG(1, 999) + clipOf(LONG))], { armed: true });
     const row = view.find((r) => r.msgid === "a1");
     assert.ok(row, "the row is in the view");
     assert.ok(row!.bytes.includes("[truncated for context space]"), `the U wrote the clipped bytes into the ledger (got: ${row!.bytes.slice(0, 120)})`);
@@ -177,4 +182,38 @@ test("#8921-5: chain guard — a chain-declared turn with the kernel clip record
         EgressChainAnchorError,
         "client drift on a chain-declared turn still faults at the chain guard",
     );
+});
+
+test("#8921-6: a clip-shaped text change that ALSO changes a non-text field (toolName) is not exempt — the deep-equal arm holds", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-trunc-nontext";
+    // The structural key is msgid + role-family + tc:<toolCallId> (toolName is
+    // NOT in the key), so the changed row binds to the same rid → a U whose
+    // bytes differ in toolName AND text. The text alone would pass the
+    // clip proof; the exemption must still refuse (non-text fields frozen).
+    // The resend carries the row's OWN stamped citation tag — the stamp is
+    // what binds a resend to its row (without it the diff inserts a NEW row
+    // instead of updating), exactly like the real client flow.
+    const toolResult = (id: string, text: string, toolName: string) =>
+        ({ id, role: "tool", contentType: "tool-result", text, toolCallId: "call-x1", toolName }) as EgressSourceMsg;
+    const v1 = turn(st, sid, [toolResult("a1", LONG, "read")], { armed: false });
+    const row = v1.find((r) => r.msgid === "a1");
+    assert.ok(row, "the tool-result row recorded");
+    const stamped = JSON.parse(row!.bytes).text as string;
+    const tag = stamped.slice(0, stamped.indexOf("\n") + 1);
+    assert.ok(tag.startsWith("\x3cacp "), `the row carries its stamped citation tag (got: ${tag.slice(0, 40)})`);
+    assert.throws(
+        () => turn(st, sid, [toolResult("a1", tag + clipOf(LONG), "write")], { armed: true }),
+        EgressInvariantFaultError,
+        "the text-only clip proof must not cover a row whose non-text fields also changed",
+    );
+    assert.equal(uRows(dbOf(st), sid).length, 0, "the fault is atomic — nothing was written");
+    // Control: the SAME clip with toolName UNCHANGED is exempt (the proof +
+    // deep-equal both hold) — the fault above is the non-text arm, not the
+    // tool-row shape itself.
+    const sid2 = "s-trunc-nontext-exempt";
+    turn(st, sid2, [toolResult("a1", LONG, "read")], { armed: false });
+    const v2 = turn(st, sid2, [toolResult("a1", tag + clipOf(LONG), "read")], { armed: true });
+    assert.ok(v2.find((r) => r.msgid === "a1")!.bytes.includes("[truncated for context space]"), "the tool-row clip U recorded");
+    assert.equal(uRows(dbOf(st), sid2).length, 1, "exactly one U — the exempt tool-row clip");
 });
