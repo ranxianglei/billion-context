@@ -39,7 +39,7 @@ import type { Pool, PoolConnection, PoolOptions } from "mysql2/promise";
 import { mkdirSync, appendFileSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { log as loggerLog } from "../logger.js";
-import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, assertKvValueSize } from "./store.js";
+import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, assertKvValueSize, deadRefBatches } from "./store.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { identityOfStoredContent } from "./identity.js";
 import type { MessageContentStore } from "acp-kernel";
@@ -1062,12 +1062,14 @@ export class MysqlBackend implements StorageBackend {
                     ],
                 );
             }
-            await c.query("DELETE FROM dead_refs WHERE session_id = ? AND ord >= ?", [s.sessionId, input.deadRefs.length]);
-            for (const d of input.deadRefs) {
+            const storedDead = input.deadRefs.length ? await this.getDeadRefsOn(c, s.sessionId, true) : [];
+            if (!input.deadRefs.length || (storedDead.at(-1)?.ord ?? -1) >= input.deadRefs.length) {
+                await c.query("DELETE FROM dead_refs WHERE session_id = ? AND ord >= ?", [s.sessionId, input.deadRefs.length]);
+            }
+            for (const { sql, params } of deadRefBatches(s.sessionId, storedDead, input.deadRefs)) {
                 await c.query(
-                    "INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES (?, ?, ?, ?, ?) " +
-                        "ON DUPLICATE KEY UPDATE ref = VALUES(ref), ref_num = VALUES(ref_num), recorded_at = VALUES(recorded_at)",
-                    [s.sessionId, d.ord, d.ref, d.refNum, d.recordedAt],
+                    sql + " ON DUPLICATE KEY UPDATE ref = VALUES(ref), ref_num = VALUES(ref_num), recorded_at = VALUES(recorded_at)",
+                    params,
                 );
             }
             // #5744 (mirror of store.ts): diff against one indexed read of the
@@ -1923,9 +1925,9 @@ export class MysqlBackend implements StorageBackend {
         return this.getDeadRefsOn(this.pool, sessionId);
     }
 
-    private async getDeadRefsOn(conn: Pool | PoolConnection, sessionId: string): Promise<{ ord: number; ref: string; refNum: number; recordedAt: number }[]> {
+    private async getDeadRefsOn(conn: Pool | PoolConnection, sessionId: string, forUpdate = false): Promise<IngestSessionInput["deadRefs"]> {
         const [rows] = (await conn.query(
-            "SELECT ord, ref, ref_num, recorded_at FROM dead_refs WHERE session_id = ? ORDER BY ord",
+            "SELECT ord, ref, ref_num, recorded_at FROM dead_refs WHERE session_id = ? ORDER BY ord" + (forUpdate ? " FOR UPDATE" : ""),
             [sessionId],
         )) as unknown as Row[][];
         return rows.map((r) => ({
