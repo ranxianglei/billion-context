@@ -5129,6 +5129,35 @@ export async function pipePluginResponsesWithStrip(
     // dirty content, and distinctGeneration:true would mint a second rid for
     // identical content — a dangling ledger row the wire never references.
     let replySaved = false;
+    // The wire tagger mutates text and annotation offsets in place.
+    const copyReplyPart = (part: unknown): unknown => {
+        if (!part || typeof part !== "object") return part;
+        const copy = { ...part } as Record<string, unknown>;
+        if (Array.isArray(copy.annotations)) {
+            copy.annotations = copy.annotations.map((annotation) => annotation && typeof annotation === "object" ? { ...annotation } : annotation);
+        }
+        return copy;
+    };
+    const captureDoneEvent = (ev: Record<string, unknown>): void => {
+        if (replyDropped || reply?.discarded || replySaved) return;
+        const output = Number(ev.output_index ?? 0);
+        if (ev.type === "response.output_item.done" && ev.item && typeof ev.item === "object") {
+            const item = ev.item as Record<string, unknown>;
+            const snapshot = Array.isArray(item.content)
+                ? { ...item, content: item.content.map(copyReplyPart) }
+                : item;
+            saveReplySnapshot(output, snapshot);
+        } else if (ev.type === "response.output_text.done" || ev.type === "response.content_part.done") {
+            const at = Number(ev.content_index ?? 0);
+            if (!Number.isInteger(at) || at < 0 || at > 10000) return;
+            const part = ev.type === "response.content_part.done" ? ev.part as Record<string, unknown> | undefined
+                : typeof ev.text === "string" ? { type: "output_text", text: ev.text } : undefined;
+            if (!isReplyTextPart(part)) return;
+            const content: unknown[] = [];
+            content[at] = copyReplyPart(part);
+            saveReplySnapshot(output, { id: ev.item_id ?? replyItems.get(output)?.id, type: "message", role: "assistant", content });
+        }
+    };
     const citeEvent = (ev: Record<string, unknown>): boolean => {
         const type = ev.type;
         const output = Number(ev.output_index ?? 0);
@@ -5198,7 +5227,11 @@ export async function pipePluginResponsesWithStrip(
     };
     const write = (s: string, cite = true): Promise<void> => {
         if (res.destroyed || res.writableEnded) return Promise.resolve();
-        if (reply && cite) s = mapReplyEvents(s, citeEvent);
+        if (reply && cite) s = mapReplyEvents(s, (event) => {
+            // Held done frames only affect the RID when released to the client.
+            captureDoneEvent(event);
+            return citeEvent(event);
+        });
         forwardedAny = true;
         if (!res.write(Buffer.from(s, "utf8"))) {
             return awaitDrain(res);
@@ -5627,19 +5660,6 @@ export async function pipePluginResponsesWithStrip(
                         let rebuild = hadEchoText || retryRewritePending();
                         if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
                         rewriteRetryIds(evOut);
-                        if (reply && !replyDropped) {
-                            const output = Number(evOut.output_index ?? 0);
-                            const at = Number(evOut.content_index ?? 0);
-                            const part = evOut.part as Record<string, unknown> | undefined;
-                            const text = type === "response.output_text.done" ? evOut.text : isReplyTextPart(part) ? part?.text : undefined;
-                            if (type === "response.output_item.done" && evOut.item && typeof evOut.item === "object") {
-                                saveReplySnapshot(output, evOut.item as Record<string, unknown>);
-                            } else if ((type === "response.output_text.done" ? typeof text === "string" : isReplyTextPart(part)) && Number.isInteger(at) && at >= 0 && at <= 10000) {
-                                const content: unknown[] = [];
-                                content[at] = type === "response.content_part.done" ? part : { type: "output_text", text };
-                                saveReplySnapshot(output, { id: evOut.item_id ?? replyItems.get(output)?.id, type: "message", role: "assistant", content });
-                            }
-                        }
                         const doneText = responsesEventText(evOut, true);
                         heldVisibleChars += doneText.length;
                         answerProse += doneText;
@@ -5741,9 +5761,13 @@ export async function pipePluginResponsesWithStrip(
                                 const match = (item: Record<string, unknown> | undefined, index: number) =>
                                     item?.type === "message" && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
                                 const projected = Array.isArray(response.output) ? response.output : [];
-                                const projectedItem = projected.find(match);
-                                if (!projectedItem?.content?.[anchor.content]?.text && output.some(match)) {
+                                const projectedIndex = projected.findIndex(match);
+                                const mergedItem = output.find(match);
+                                if (mergedItem && projectedIndex < 0) {
                                     response.output = output;
+                                    rebuild = true;
+                                } else if (mergedItem && Array.isArray(mergedItem.content) && mergedItem.content.some((part: unknown, at: number) => part !== projected[projectedIndex]?.content?.[at])) {
+                                    response.output = projected.map((item, index) => index === projectedIndex ? mergedItem : item);
                                     rebuild = true;
                                 }
                             }

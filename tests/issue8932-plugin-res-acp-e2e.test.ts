@@ -107,7 +107,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
     let aliasResponsesJson = false;
     let reorderedResponsesProjection = false;
     let cutAfterTextDone = false;
+    let cutWithHeldText = false;
     let incompleteTerminal = false;
+    let terminalOmittingSecondPart: "completed" | "incomplete" | undefined;
     let cutAfterSecondary = false;
     const sse = (frames: readonly unknown[]) => frames.map((f) => `data: ${typeof f === "string" ? f : JSON.stringify(f)}\n\n`).join("");
     const longDeltaCount = Math.ceil(HANDOFF_REPLY_MAX_BYTES / 600) + 10;
@@ -157,6 +159,11 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                     { ...fixture.end[1], text: "" }, { ...fixture.end[2], part: aliasResponsesProjection ? { type: "text", text: first + second } : { type: "output_text", text: "" } },
                     { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ type: aliasResponsesProjection ? "text" : "output_text", annotations: [annotation] }, { type: "output_text", text: "" }] }] } }]
                 : incompleteTerminal ? [{ type: "response.incomplete", response: { ...response, status: "incomplete" } }]
+                : terminalOmittingSecondPart ? [{ ...fixture.end[0], content_index: 1, delta: second },
+                    { type: `response.${terminalOmittingSecondPart}`, response: { ...response, status: terminalOmittingSecondPart, output: [
+                        { ...item, content: [{ ...item.content[0], text: first }] },
+                    ] } }]
+                : cutWithHeldText ? [fixture.end[1]]
                 : cutAfterTextDone ? [fixture.end[1], { type: "response.output_item.added", output_index: 1, item: { ...terminalItem, content: [] } }]
                 : reorderedResponsesProjection
                     ? [...fixture.end.slice(0, 4).map(atIndexOne), { type: "response.completed", response: { ...response, output: [terminalItem, item] } }]
@@ -198,7 +205,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             return tag[0];
         };
         for (const fixture of cases) for (const mode of ["JSON", "SSE", ...(fixture.wire === "responses"
-            ? ["JSON with alias", "SSE with partial projections", "SSE with aliased partial projection", "SSE past capture limit", "SSE with oversized terminal alias", "SSE with oversized incomplete terminal", "SSE with oversized failed terminal", "SSE with oversized done", "SSE with terminal-only preceding item", "SSE cut after text done", "SSE incomplete terminal"]
+            ? ["JSON with alias", "SSE with partial projections", "SSE with aliased partial projection", "SSE past capture limit", "SSE with oversized terminal alias", "SSE with oversized incomplete terminal", "SSE with oversized failed terminal", "SSE with oversized done", "SSE with terminal-only preceding item", "SSE cut after text done", "SSE cut with held text", "SSE incomplete terminal", "SSE incomplete terminal omits second part", "SSE completed terminal omits second part"]
             : fixture.wire === "openai" ? ["SSE cut after secondary finishes"] : [])]) {
             await t.test(`${fixture.wire} ${mode}`, async () => {
                 const stream = !mode.startsWith("JSON");
@@ -212,7 +219,10 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                 oversizedResponsesDone = mode === "SSE with oversized done";
                 reorderedResponsesProjection = mode === "SSE with terminal-only preceding item";
                 cutAfterTextDone = mode === "SSE cut after text done";
+                cutWithHeldText = mode === "SSE cut with held text";
                 incompleteTerminal = mode === "SSE incomplete terminal";
+                terminalOmittingSecondPart = mode === "SSE incomplete terminal omits second part" ? "incomplete"
+                    : mode === "SSE completed terminal omits second part" ? "completed" : undefined;
                 cutAfterSecondary = mode === "SSE cut after secondary finishes";
                 const sid = `8932-${fixture.wire}-${mode.replaceAll(" ", "-")}`;
                 const path = stream && "streamPath" in fixture ? fixture.streamPath : fixture.path;
@@ -255,7 +265,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         if (ref) citationOffsets.push([ref.start_index, ref.end_index]);
                         const candidate = event.candidates?.[0];
                         const choice = event.choices?.[0];
-                        if (event.type === "message_stop" || event.type === "response.completed" || (oversizedResponsesError && event.type === `response.${oversizedResponsesError}`) || (candidate?.index === 0 && candidate.finishReason) || (choice?.index === 0 && choice.finish_reason)) terminal = true;
+                        if (event.type === "message_stop" || event.type === "response.completed" || (terminalOmittingSecondPart && event.type === `response.${terminalOmittingSecondPart}`) || (oversizedResponsesError && event.type === `response.${oversizedResponsesError}`) || (candidate?.index === 0 && candidate.finishReason) || (choice?.index === 0 && choice.finish_reason)) terminal = true;
                         return visible(fixture.wire, event).filter(Boolean);
                     }) };
                 };
@@ -268,7 +278,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                     }
                     const tag = checkRow(sid, head, first);
                     releaseTail();
-                    if (cutAfterTextDone || incompleteTerminal || cutAfterSecondary) {
+                    if (cutAfterTextDone || cutWithHeldText || incompleteTerminal || cutAfterSecondary) {
                         releaseEof();
                         const tail: string[] = [];
                         for (;;) {
@@ -276,9 +286,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                             tail.push(...chunk.prose);
                             if (chunk.done) break;
                         }
-                        assert.deepEqual(tail, cutAfterSecondary ? [] : [tag + first + second]);
+                        assert.deepEqual(tail, cutAfterSecondary || cutWithHeldText ? [] : [tag + first + second]);
                         assert.equal(terminal, false);
-                        const expected = cutAfterSecondary ? first : first + second;
+                        const expected = cutAfterSecondary || cutWithHeldText ? first : first + second;
                         checkRow(sid, tag + expected, expected);
                         return;
                     }
@@ -287,6 +297,13 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         const chunk = await read();
                         assert.equal(chunk.done, false, `terminal frame arrives before upstream EOF (${tail.length} prose events)`);
                         tail.push(...chunk.prose);
+                    }
+                    if (terminalOmittingSecondPart) {
+                        assert.deepEqual(tail, [second, tag + first, second]);
+                        checkRow(sid, tag + first + "\n" + second, first + "\n" + second);
+                        releaseEof();
+                        while (!(await read()).done) { /* drain */ }
+                        return;
                     }
                     if (oversizedResponsesReply) {
                         assert.equal(tail.length, longDeltaCount, "no replacement prose after capture is discarded");
@@ -304,6 +321,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                     }
                     if (oversizedResponsesTerminal || oversizedResponsesError || oversizedResponsesDone) {
                         assert.equal(tail.at(oversizedResponsesDone ? -1 : -2), first + second, "an oversized projection is not tagged");
+                        if (oversizedResponsesDone) assert.equal(tail[0], tag + first + second, "the earlier accepted done frame keeps its tag");
                         const stored = oversizedResponsesError ? first : first + second;
                         checkRow(sid, tag + stored, stored);
                         releaseEof();
