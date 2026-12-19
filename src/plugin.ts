@@ -3758,7 +3758,7 @@ export async function pipePluginChatWithStrip(
         const s = streams.get(`${field}:${index}`);
         return s ? s.filter.flush() : "";
     };
-    let citationSent = false;
+    let firstReplyTextSeen = false;
     let replySaved = false;
     const saveReply = () => {
         if (replySaved || sawReplyError) return;
@@ -3766,22 +3766,19 @@ export async function pipePluginChatWithStrip(
         reply?.save();
     };
     const write = (s: string, terminal = false) => {
-        if (reply && !citationSent) {
+        if (reply && !firstReplyTextSeen) {
             s = mapReplyEvents(s, (ev) => {
-                if (citationSent) return false;
+                if (firstReplyTextSeen) return false;
                 const slot = chatCitationSlot(ev, protocol);
                 if (!slot) return false;
+                firstReplyTextSeen = true;
                 const [carrier, field] = slot;
                 // A signed Gemini answer part is opaque. Do not move its
                 // row's citation onto a later, unrelated part.
-                if (protocol === "google" && carrier.thoughtSignature) {
-                    citationSent = true;
-                    return false;
-                }
+                if (protocol === "google" && carrier.thoughtSignature) return false;
                 const tag = reply.mintEarly();
                 if (!tag) return false;
                 carrier[field] = tag + String(carrier[field]);
-                citationSent = true;
                 return true;
             });
         }
@@ -4509,7 +4506,7 @@ export async function pipePluginChatWithStrip(
                     // count before the turn may be called empty. The event's output is
                     // dropped only when the retry takes the turn over.
                     if (turnTerminal !== undefined && (await retryEmptyTurn(turnTerminal))) continue;
-                    if (out.length > 0) await write(offsetRetryIndices(out), sawTerminal);
+                    if (out.length > 0) await write(offsetRetryIndices(out), sawTerminal || (protocol === "openai" && turnTerminal !== undefined));
                 }
             }
             if (done) break;
@@ -5101,12 +5098,14 @@ export async function pipePluginResponsesWithStrip(
         return true;
     };
     let citedPart: { output: number; content: number; itemId: unknown; tag: string } | undefined;
+    let firstReplyTextSeen = false;
     const citeEvent = (ev: Record<string, unknown>): boolean => {
         const type = ev.type;
         const output = Number(ev.output_index ?? 0);
         const content = Number(ev.content_index ?? 0);
         if (type === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta) {
-            if (citedPart) return false;
+            if (firstReplyTextSeen) return false;
+            firstReplyTextSeen = true;
             const tag = reply?.mintEarly();
             if (!tag) return false;
             citedPart = { output, content, itemId: ev.item_id, tag };
@@ -5116,6 +5115,8 @@ export async function pipePluginResponsesWithStrip(
         const cite = (slot: Record<string, unknown> | undefined, out: number, at: number, itemId: unknown): boolean => {
             if (!slot || typeof slot.text !== "string" || !slot.text) return false;
             if (!citedPart) {
+                if (firstReplyTextSeen) return false;
+                firstReplyTextSeen = true;
                 // Some compatible providers send the answer only in a full
                 // text event; it is still the first prose the host receives.
                 if (!sawReplyDelta && type !== "response.completed") {
@@ -5673,6 +5674,19 @@ export async function pipePluginResponsesWithStrip(
                                 } else output[at] = mergeReplyItem(item, output[at]);
                             }
                             captureHandoffJson(reply, "responses", { ...response, output: output.map((item) => Array.isArray(item?.content) ? { ...item, content: item.content.filter(Boolean) } : item) });
+                            // A host may replace accumulated deltas with the terminal
+                            // projection. Restore an omitted cited part there too.
+                            if (response && citedPart) {
+                                const anchor = citedPart;
+                                const match = (item: Record<string, unknown> | undefined, index: number) =>
+                                    item?.type === "message" && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
+                                const projected = Array.isArray(response.output) ? response.output : [];
+                                const projectedItem = projected.find(match);
+                                if (!projectedItem?.content?.[anchor.content]?.text && output.some(match)) {
+                                    response.output = output;
+                                    rebuild = true;
+                                }
+                            }
                         } else if (type !== "response.completed") reply?.discard();
                         // Hosts finish on this frame, before EOF settles billing and late usage.
                         if (session && acc.inputTokens !== undefined && acc.inputTokens > 0) {

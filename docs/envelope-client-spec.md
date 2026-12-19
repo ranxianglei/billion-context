@@ -108,6 +108,7 @@ display contract, not which releases already hide the tag.
 | --- | --- | --- |
 | Plugin/envelope, and prepared proxy without injected tools | `pipePluginJson`, including Google's streaming JSON array | `pipePluginChatWithStrip` (OpenAI, Anthropic, Google); `pipePluginResponsesWithStrip` (Responses) |
 | Prepared proxy with injected tools | `prependAcpTagToWire` after reply capture | `emitTextFrameLive` and the protocol adapters |
+| Prepared Responses proxy with reasoning guard active | Not applicable | Separate guard output path; currently no captured prose citation |
 | Raw bypass, side requests without capture, non-success bodies, Command Code JSONL | No captured prose citation | No captured prose citation |
 
 These paths do not tag reasoning or tool arguments. Gemini parts with a

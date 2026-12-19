@@ -116,9 +116,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             const end = fixture.wire !== "responses" ? fixture.end : incompleteResponsesProjection
                 ? [fixture.end[1], fixture.end[2], { type: "response.completed", response: { ...response, output: [{ id: "reason1", type: "reasoning", summary: [], content: [] }] } }]
                 : [fixture.end[0], fixture.end[5], ...fixture.end.slice(1, 5)];
-            res.write(sse(end));
+            res.write(sse(fixture.wire === "openai" ? end.slice(0, 1) : end));
         };
-        releaseEof = () => res.end();
+        releaseEof = () => res.end(fixture.wire === "openai" ? sse(["[DONE]"]) : undefined);
     });
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
@@ -188,7 +188,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         const event = JSON.parse(data);
                         const ref = event.annotation ?? event.part?.annotations?.[0] ?? event.item?.content?.[0]?.annotations?.[0] ?? event.response?.output?.[0]?.content?.[0]?.annotations?.[0];
                         if (ref) citationOffsets.push([ref.start_index, ref.end_index]);
-                        if (event.type === "message_stop" || event.type === "response.completed" || event.candidates?.[0]?.finishReason) terminal = true;
+                        if (event.type === "message_stop" || event.type === "response.completed" || event.candidates?.[0]?.finishReason || event.choices?.[0]?.finish_reason) terminal = true;
                         return visible(fixture.wire, event).filter(Boolean);
                     }) };
                 };
@@ -208,14 +208,14 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         tail.push(...chunk.prose);
                     }
                     if (incompleteResponsesProjection) {
-                        assert.deepEqual(tail, Array(2).fill(tag + first + second));
+                        assert.deepEqual(tail, Array(3).fill(tag + first + second));
                     } else {
                         assert.equal(tail[0], second);
                         assert.deepEqual(tail.slice(1), fixture.wire === "responses" ? Array(4).fill(tag + first + second) : []);
                     }
                     checkRow(sid, tag + first + second, first + second);
                     if (fixture.wire === "responses") {
-                        assert.deepEqual(citationOffsets, Array(incompleteResponsesProjection ? 1 : 4).fill([tag.length, tag.length + 5]));
+                        assert.deepEqual(citationOffsets, Array(incompleteResponsesProjection ? 2 : 4).fill([tag.length, tag.length + 5]));
                     }
                     releaseEof();
                     while (!(await read()).done) { /* drain */ }
