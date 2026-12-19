@@ -20,7 +20,17 @@ export const LARGE_DECODED_ADMISSION_BYTES = 32 * 1024 * 1024;
 
 export class DecodedRequestBusyError extends Error {
     constructor() {
-        super("large decoded request budget is busy; retry after an active request finishes");
+        // #8396: the message is the ONLY field pi's openai-codex-responses lane
+        // keeps on a non-2xx (status code and error.type are dropped), and pi's
+        // isRetryableAssistantError decides by TEXT pattern (overloaded /
+        // server_busy / standalone 429|500|502|503|504 / service unavailable).
+        // The bare message matched none of them, so the 503 failed the turn
+        // outright and retry-after was never honored — while the anthropic lane,
+        // which keeps the "503 {json}" prefix, retried fine. A FIXED
+        // "503 server_busy:" prefix makes both pi lanes retryable; because it is
+        // a literal, retryability can never hinge on a dynamic number that
+        // happens to land on a status-code-looking value.
+        super("503 server_busy: large decoded request budget is busy; retry after an active request finishes");
         this.name = "DecodedRequestBusyError";
     }
 }

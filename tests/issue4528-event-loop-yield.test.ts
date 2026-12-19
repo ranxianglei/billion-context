@@ -124,3 +124,44 @@ describe("#4528 logRequestCost slow-session guard", () => {
         assert.equal(lines.filter(([l]) => l === "warn").length, 2, "another session keeps its own first warning");
     });
 });
+
+// #8396: inboundBytes is the RAW wire size (pre-decode). On compressed lanes
+// (codex SSE zstd) the decoded size — what the admission gate and the ingest
+// cost actually see — can be far larger, so a "13.9MiB" log line next to a 503
+// looked like a request far under the 32MiB threshold was rejected. The cost
+// line now prints the decoded size alongside inbound when it differs; identity
+// bodies keep the exact historical line (the #903 cost-line contract).
+describe("#8396 logRequestCost decoded-size field", () => {
+    function capture(): { lines: Array<[string, string]>; log: (level: string, msg: string) => void } {
+        const lines: Array<[string, string]> = [];
+        return { lines, log: (level, msg) => lines.push([level, msg]) };
+    }
+    const info = (lines: Array<[string, string]>) => lines.filter(([l]) => l === "info");
+
+    it("prints decoded= when the decoded size differs from the raw wire size", () => {
+        const { lines, log } = capture();
+        // The reporter's session C: 13.9 MiB raw (zstd) decoding to 49 MiB.
+        logRequestCost(log, "sess-c", 100, 13_900_000, performance.now() - 50, undefined, 49_000_000);
+        const line = info(lines)[0][1];
+        assert.match(line, /inbound=/);
+        assert.match(line, /decoded=/);
+        // Field order is pinned: decoded follows inbound, precedes outbound.
+        assert.ok(line.indexOf("decoded=") > line.indexOf("inbound="), "decoded must follow inbound");
+    });
+
+    it("omits decoded= for identity bodies so the #903 cost line stays byte-identical", () => {
+        const { lines, log } = capture();
+        logRequestCost(log, "sess-id", 5, 1_000, performance.now() - 10, "outbound-body", 1_000);
+        const line = info(lines)[0][1];
+        assert.doesNotMatch(line, /decoded=/);
+        assert.match(line, /inbound=/);
+        assert.match(line, /outbound=/);
+    });
+
+    it("omits decoded= when no decoded size is tracked (passthrough lane)", () => {
+        const { lines, log } = capture();
+        logRequestCost(log, "sess-pass", null, 1_000_000, performance.now() - 5);
+        const line = info(lines)[0][1];
+        assert.doesNotMatch(line, /decoded=/);
+    });
+});
