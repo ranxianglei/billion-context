@@ -1,0 +1,37 @@
+{
+  "scales": [
+    "S (1k msgs, 40 blocks)",
+    "M (5k msgs, 200 blocks)",
+    "L (20k msgs, 800 blocks)"
+  ],
+  "results": {
+    "S (1k msgs, 40 blocks)": {
+      "recall1": 0.45,
+      "recall3": 0.9125,
+      "recall5": 0.9125,
+      "mrr": 0.6866071428571429,
+      "total": 80,
+      "seedMs": 2128,
+      "buildMs": 0
+    },
+    "M (5k msgs, 200 blocks)": {
+      "recall1": 0.49,
+      "recall3": 0.98,
+      "recall5": 0.98,
+      "mrr": 0.735,
+      "total": 400,
+      "seedMs": 10774,
+      "buildMs": 0
+    },
+    "L (20k msgs, 800 blocks)": {
+      "recall1": 0.4975,
+      "recall3": 0.995,
+      "recall5": 0.995,
+      "mrr": 0.74625,
+      "total": 1600,
+      "seedMs": 104426,
+      "buildMs": 0
+    }
+  },
+  "measured_at": "2026-12-07T04:59:18.353Z"
+}
