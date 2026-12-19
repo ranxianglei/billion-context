@@ -112,6 +112,26 @@ test("isSideRequest sanity anchors for the table above (agent wins, main never d
     assert.equal(isSideRequest({ tools: [{ name: "bili_compact" }] }, undefined), false);
 });
 
+test("isSideRequest: additional_tools declarations veto the low-budget heuristic (#8664)", () => {
+    // DSH/Codex main turn: tools ride in an input[] additional_tools item,
+    // no top-level tools, host-clamped max_output_tokens=16. The #546 veto
+    // must see the declaration or the turn demotes to the side lane and 413s.
+    const main = {
+        max_output_tokens: 16,
+        input: [
+            { type: "additional_tools", role: "developer", tools: [{ type: "function", name: "bash" }] },
+            { role: "user", content: "continue" },
+        ],
+    };
+    assert.equal(isSideRequest(main, undefined), false);
+    // Empty/missing declaration arrays declare nothing: heuristic still fires.
+    assert.equal(isSideRequest({ max_output_tokens: 16, input: [{ type: "additional_tools", role: "developer", tools: [] }] }, undefined), true);
+    assert.equal(isSideRequest({ max_output_tokens: 16, input: [{ type: "additional_tools", role: "developer" }] }, undefined), true);
+    // Declared auxiliary intent still outranks the tool surface.
+    assert.equal(isSideRequest(main, undefined, "session-title"), true);
+    assert.equal(isSideRequest(main, "title"), true);
+});
+
 test("isSideRequest: dsh auto-review shape over the Responses wire stays off the side lane (#2203)", () => {
     // Production shape from #2203: fixed REVIEW_POLICY instructions + one
     // flattened user blob, NO tools, budget either explicit-large (the client
