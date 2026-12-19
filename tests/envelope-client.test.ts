@@ -532,3 +532,70 @@ test("the strip removes only the LEADING tag and recurses the text carriers — 
     const env2 = c.shape("s2", [E("u1"), echoed]);
     assert.equal((env2?.entries[1]!.msg as { content: string }).content, `pre ${acpTag(4)} post`);
 });
+
+test("#8916 (Review B F1): a tag-shaped text on a tool result is NOT a boundary — the cut stays after the last tagged RESPONSE and the new entries between are not dropped", () => {
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "2" });
+    // A tool result that echoes history genuinely starts with a well-formed acp
+    // tag — but it is NOT a recorded response. Without the role guard the
+    // backward scan would treat it as the boundary and silently drop u2, the
+    // real new entry between the response and the impostor (Review B F1: an
+    // e2e probe showed u2-sibling absent from the ledger with status 200 — a
+    // silent loss). With the guard the boundary is res1 (tagged + assistant),
+    // so u2 AND the echoing tool result ship, and the impostor's fake tag is
+    // stripped off what goes back.
+    const trEcho = { id: "trEcho", msg: { role: "tool", content: `${acpTag(99)}\necho` } };
+    const env = c.shape("s1", [E("u1"), RES("res1", 2), E("u2"), trEcho]);
+    assert.equal(env?.cmd, "append");
+    assert.equal(env.anchorRid, 2);
+    assert.deepEqual(env.entries.map((e) => e.id), ["u2", "trEcho"], "u2 is not dropped — a tool result's tag-shaped text does not cut");
+    assert.equal((env?.entries[0]!.msg as { content: string }).content, "u2-text");
+    assert.equal((env?.entries[1]!.msg as { content: string }).content, "echo", "the impostor's fake tag is stripped off the shipped copy");
+});
+
+test("#8923: a google-format response (role model, text in a parts array) is the boundary and its tag is stripped (#8915/#8923)", () => {
+    // google wire carries text in a `parts` array, not `content`, and calls the
+    // response role "model". The tagged scan must read the tag off the parts
+    // array and the role guard must accept "model".
+    const resG = { id: "resG", msg: { role: "model", parts: [{ text: `${acpTag(2)}\nresG-text` }] } };
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "2" });
+    const env = c.shape("s1", [E("u1"), resG, E("u2")]);
+    assert.equal(env?.cmd, "append");
+    assert.equal(env.anchorRid, 2);
+    assert.deepEqual(env.entries.map((e) => e.id), ["u2"], "the cut lands after the google-format response");
+    // and the strip cleans the parts array on a fresh sid's base handshake
+    const env2 = new EnvelopeClientState().shape("s2", [E("u1"), resG]);
+    const parts = (env2?.entries[1]!.msg as { parts: { text: string }[] }).parts;
+    assert.equal(parts[0]!.text, "resG-text", "the leading tag is stripped from the google part");
+});
+
+test("#8923: a responses-format response (an output_text content part) is the boundary and its tag is stripped (#8915/#8923)", () => {
+    // the responses wire carries text in a content part of type "output_text"
+    // (it has a `.text`, so leadingTextOf / stripAcpTag read it like any part).
+    const resR = { id: "resR", msg: { role: "assistant", content: [{ type: "output_text", text: `${acpTag(2)}\nresR-text` }] } };
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "2" });
+    const env = c.shape("s1", [E("u1"), resR, E("u2")]);
+    assert.equal(env?.cmd, "append");
+    assert.equal(env.anchorRid, 2);
+    assert.deepEqual(env.entries.map((e) => e.id), ["u2"], "the cut lands after the output_text response");
+    const env2 = new EnvelopeClientState().shape("s2", [E("u1"), resR]);
+    const parts = (env2?.entries[1]!.msg as { content: { type: string; text: string }[] }).content;
+    assert.equal(parts[0]!.text, "resR-text", "the leading tag is stripped from the output_text part");
+});
+
+test("#8916 (Review B F2): a bare string part in a content array is stripped too — a stale tag never survives in a string part", () => {
+    // non-standard shape (string parts inside a content array), but the strip
+    // must not leave a stale tag behind. (The boundary scan reads object parts
+    // only, so this entry carries no rid — it ships as part of a fresh sid's
+    // base handshake, stripped.)
+    const resS = { id: "resS", msg: { role: "assistant", content: [`${acpTag(7)}\nresS-text`, "tail"] } };
+    const env = new EnvelopeClientState().shape("s1", [E("u1"), resS]);
+    assert.equal(env?.cmd, "base");
+    const parts = (env?.entries[1]!.msg as { content: string[] }).content;
+    assert.deepEqual(parts, ["resS-text", "tail"], "the leading string part's tag is stripped, the sibling string part is untouched");
+});

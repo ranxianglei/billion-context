@@ -26,9 +26,12 @@
 > boundary is read off the branch itself: every response the server recorded
 > carries its acp tag (#8856), and since #8923 that tag rides back on the
 > response wire, so the host stores it and replays it — the client cuts its
-> tail AFTER the last message carrying an acp tag (the last recorded
-> response), which a host compaction cannot move the way a branch length or
-> a client-remembered host id could. When NO branch message carries a tag
+> tail AFTER the last message carrying an acp tag that is ALSO a response
+> (assistant / model); a request-side message that merely starts with
+> tag-shaped text (a tool result echoing history, a user quoting a tag) is
+> not a boundary (Review B F1, #8916). The tag is part of the stored message,
+> so a host compaction cannot move it the way a branch length or a
+> client-remembered host id could. When NO branch message carries a tag
 > (compaction folded the recorded response into a summary), the client reads
 > the boundary off the branch BY ROLE: it cuts after the last assistant/model
 > response — or the branch's last entry when no response is present — and
@@ -249,9 +252,12 @@ sessions ship ONLY our fields — no vendor `messages`):
   recorded carries its tag (#8856), and since #8923 the tag rides back on the
   response wire so the host stores and replays it. The client scans the branch
   from the tail for the first message whose leading text carries an acp tag
-  and ships everything AFTER it — a tag is part of the stored message, so a
-  host compaction that reorders or shortens the branch cannot move this
-  boundary the way a branch length or a client-remembered host id could. When
+  AND is a response (assistant / model), and ships everything AFTER it — a
+  request-side message that merely starts with tag-shaped text (a tool result
+  echoing history, a user quoting a tag) is not a boundary (Review B F1,
+  #8916). A tag is part of the stored message, so a host compaction that
+  reorders or shortens the branch cannot move this boundary the way a branch
+  length or a client-remembered host id could. When
   NO branch message carries a tag (compaction folded the recorded response
   into a summary and restructured the branch), the client reads the boundary
   off the branch BY ROLE instead: it cuts after the last assistant/model
@@ -275,7 +281,7 @@ Headers:
 | Direction | Header | Meaning |
 |---|---|---|
 | req | `x-bili-plugin: <host>` | plugin identity marker (trust boundary) |
-| resp | `x-bili-ack: <base_rid>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it). #8753 ④ REMOVED the `count` field (it was a server view observation the client only format-checked, never consumed; #8756's rid-tag rendering supersedes element counting) — the ack is the bare base rid; the client's tail boundary is read off the branch itself — the last message carrying an acp tag (#8915 / #8923; the tag rides back on the response wire, so the host stores and replays it) — so a host compaction that restructures the branch cannot move it. Since #8821 the server emits this ack for **proxy (non-plugin) turns too** — a proxy full resend is split server-side into the same create+append record shape, so the ack (and the `sessions.egress_base_rid` it persists) keeps the base current for every mode; the proxy client just ignores the header |
+| resp | `x-bili-ack: <base_rid>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it). #8753 ④ REMOVED the `count` field (it was a server view observation the client only format-checked, never consumed; #8756's rid-tag rendering supersedes element counting) — the ack is the bare base rid; the client's tail boundary is read off the branch itself — the last message carrying an acp tag that is ALSO a response (#8915 / #8923; the tag rides back on the response wire, so the host stores and replays it) — so a host compaction that restructures the branch cannot move it. Since #8821 the server emits this ack for **proxy (non-plugin) turns too** — a proxy full resend is split server-side into the same create+append record shape, so the ack (and the `sessions.egress_base_rid` it persists) keeps the base current for every mode; the proxy client just ignores the header |
 | resp | `x-bili-env-fault: <code>` | hard 400 reason |
 
 400 codes: `envelope_reanchor` (the anchor is not in the server's live
@@ -325,12 +331,15 @@ for reviewers:
 
 1. **No ack yet → the `base` handshake — the client NEVER mints `create`.**
    Concretely: with an ack (`ack.base > 0`) the client ships `append` — the
-   tail is cut at the LAST message carrying an acp tag (#8915 / #8923): the
-   client scans the branch from the tail for the first message whose leading
-   text carries an acp tag (the last recorded response; the tag is part of
-   the stored message, so a host compaction that reorders or shortens the
-   branch cannot move it the way a branch length or a remembered host id
-   could) → everything after it; when NO branch message carries a tag
+   tail is cut at the LAST message carrying an acp tag that is ALSO a response
+   (#8915 / #8923): the client scans the branch from the tail for the first
+   message whose leading text carries an acp tag AND a response role (the last
+   recorded response; the tag is part of the stored message, so a host
+   compaction that reorders or shortens the branch cannot move it the way a
+   branch length or a remembered host id could — and a request-side message
+   that merely starts with tag-shaped text, a tool result echoing history or a
+   user quoting a tag, is NOT a boundary, Review B F1 #8916) → everything
+   after it; when NO branch message carries a tag
    (compaction folded the recorded response into a summary) → read the
    boundary BY ROLE: everything after the last assistant/model message (the
    last recorded response), so a multi-entry tail does not drop its siblings;
@@ -361,10 +370,12 @@ for reviewers:
 2. **Append only when all hold**: the last response was `200` + a
    well-formed `x-bili-ack` (the bare `<base_rid>` with `base_rid > 0`), and
    the tail is locatable — it is read off the branch itself: everything after
-   the LAST message carrying an acp tag (#8915 / #8923, scanned from the
-   tail; the tag is part of the stored message), or, when no branch message
-   carries a tag, everything after the last assistant/model message (the role
-   boundary), or with no response message at all, the branch's LAST entry.
+   the LAST message carrying an acp tag that is ALSO a response (#8915 /
+   #8923, scanned from the tail; the tag is part of the stored message; a
+   tag-shaped text on a tool result / user message is not a boundary — Review
+   B F1 #8916), or, when no branch message carries a tag, everything after the
+   last assistant/model message (the role boundary), or with no response
+   message at all, the branch's LAST entry.
    Then send `cmd: append` with
    `anchorRid` (= the acked `base_rid`), `base` (= the same rid echoed for
    the divergence fence), and the tail only.
@@ -585,7 +596,7 @@ An integration is "on" when:
   an EXPLICIT column, not derived from `egress_state`, so a future retract
   can re-point the base at an earlier message without touching the ledger
   derivation.
-  **Known limitation (#8915 scope)**: the id-cut boundary is in-memory per
+  **Known limitation (#8915 scope)**: the boundary (tag-cut, or role-cut when no branch message carries a tag) is in-memory per
   client state machine. In-process hosts (dsh / pi / omp / opencode V1) keep
   the ack across turns and are fully covered. opencode 2.x runs a FRESH CLI
   process per turn (`opencode run -s ses_*`, #8753 ⑤), so it has no ack to

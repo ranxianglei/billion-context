@@ -156,8 +156,14 @@ function stripAcpTag(msg: unknown): unknown {
     if (msg === null || typeof msg !== "object" || Array.isArray(msg)) return msg;
     const m = msg as Record<string, unknown>;
     // ACP_TAG_RE is ^-anchored, so replace() drops only the leading tag; the
-    // record-time stamp glues "\n" after it (egress-record.ts), drop that too.
-    const strip = (s: string): string => s.replace(ACP_TAG_RE, "").replace(/^\n+/, "");
+    // record-time stamp glues exactly one "\n" after it (egress-record.ts:957),
+    // so drop that one newline (/^\n/, not +: a reply that legitimately starts
+    // with a newline keeps it — Review A nit, #8916). Deliberate asymmetry with
+    // the boundary scan: strip removes ANY leading tag-shaped text — a malformed
+    // tag must never ride into the ledger — while the scan honours only a VALID
+    // rid on a response role as a boundary, so a garbage tag is cleaned off but
+    // never cuts (the safe direction, Review A/B #8916).
+    const strip = (s: string): string => s.replace(ACP_TAG_RE, "").replace(/^\n/, "");
     const content = m["content"];
     if (typeof content === "string") {
         const next = strip(content);
@@ -166,6 +172,14 @@ function stripAcpTag(msg: unknown): unknown {
     if (Array.isArray(content)) {
         let changed = false;
         const parts = content.map((part) => {
+            // A bare string part (non-standard, but cheap to honour) carries
+            // text directly — strip it like an object part's `.text` (Review B
+            // F2, #8916): a stale tag must not survive in a string part.
+            if (typeof part === "string") {
+                const next = strip(part);
+                if (next !== part) { changed = true; return next; }
+                return part;
+            }
             if (part !== null && typeof part === "object" && !Array.isArray(part)) {
                 const t = (part as Record<string, unknown>)["text"];
                 if (typeof t === "string") {
@@ -207,10 +221,13 @@ function shipEntries(entries: EnvEntry[]): EnvEntry[] {
     });
 }
 
-/** The wire message's `role`, or null. Used ONLY by the no-tag fallback to
- *  recognise a response message (assistant / model) when the acp tag that
- *  marks it is absent. The role vocabulary is protocol-specific — openai /
- *  anthropic say "assistant", google says "model" — so both are accepted. */
+/** The wire message's `role`, or null. The boundary rule (BOTH the tagged scan
+ *  and the no-tag fallback) recognises a response message by role — openai /
+ *  anthropic say "assistant", google says "model" — so a tag only marks a
+ *  boundary when the message is ALSO a response (a tool result / user message
+ *  that merely starts with tag-shaped text is not one — Review B F1, #8916),
+ *  and when no tag is present the last response-ROLE message is the boundary.
+ *  Both vocabularies are accepted. */
 function entryRole(msg: unknown): string | null {
     if (msg === null || typeof msg !== "object" || Array.isArray(msg)) return null;
     const role = (msg as Record<string, unknown>)["role"];
@@ -222,9 +239,10 @@ export class EnvelopeClientState {
      *  server-issued rid of the last acked element — the next append's anchor
      *  and base, echoed from the ack. The tail boundary itself is NOT stored
      *  here anymore: #8915/#8923 locate it by reading the acp tag rid off the
-     *  branch messages (the last tagged message IS the boundary), so there is
-     *  no host message id / branch length to remember and no idless-""
-     *  sentinel to position around. */
+     *  branch messages (the last tagged message that is ALSO a response IS the
+     *  boundary — a tag-shaped text on a tool result / user message does not
+     *  cut), so there is no host message id / branch length to remember and no
+     *  idless-"" sentinel to position around. */
     private acks = new Map<string, { base: number }>();
     /** sid -> a request whose envelope this client shaped is in flight. A
      *  response only stamps state for a sid that actually sent one (a
@@ -238,15 +256,20 @@ export class EnvelopeClientState {
      *
      * With an ack (#8915/#8923): "append" — anchorRid/base = the acked rid
      * (the server reconciles by rid), the tail = everything after the LAST
-     * message carrying an acp tag (the last recorded response — located by
-     * reading the tag rid off each branch message, compaction-proof because a
-     * tag is part of the message the host stored). An empty tail is the legal
-     * no-growth re-ask. When NO branch message carries a tag (host compaction
-     * folded the recorded response into a summary), the tail = the branch's
-     * LAST entry shipped as an ordinary new append — the anchor rid is still
-     * alive in the append-only ledger, the server appends the last entry and
-     * re-acks, and the session survives instead of riding the base handshake
-     * that 400s.
+     * recorded RESPONSE. A response is located by ONE rule shared by both
+     * scans — "the last response, by tag when it carries one": (1) the last
+     * branch message carrying an acp tag AND a response role (assistant /
+     * model); the tag is part of the stored message, so compaction cannot move
+     * it, and a tag-shaped text on a tool result / user message does NOT cut
+     * (it is not a response — Review B F1, #8916). (2) When NO branch message
+     * carries a tag (host compaction folded the recorded response into a
+     * summary), the last response-ROLE message is the boundary and everything
+     * after it ships (a multi-entry tail keeps its siblings — Review B,
+     * #8916); when no response message is present at all, the branch's LAST
+     * entry rides as an ordinary new append. An empty tail is the legal
+     * no-growth re-ask. The anchor rid is still alive in the append-only
+     * ledger, the server appends the tail and re-acks, and the session survives
+     * instead of riding the base handshake that 400s.
      * Without an ack: "base" (#8753 ③) — the client's ENTIRE branch, no ack
      * yet (fresh process after a restart, or first contact): the server
      * resolves it in one request (empty ledger → the session's create;
@@ -266,17 +289,25 @@ export class EnvelopeClientState {
         if (ack !== undefined && ack.base > 0) {
             // The anchor the server reconciles by is `base` (the server-issued
             // rid) — unchanged. #8915/#8923 redefine only the TAIL: cut it at
-            // the last message carrying an acp tag (the last recorded
-            // response). Scan from the tail — the boundary is the most recent
-            // one known. A tag is part of the stored message, so host
-            // compaction cannot move it the way a length / host-id boundary
-            // could.
+            // the last recorded RESPONSE. Scan from the tail — the boundary is
+            // the most recent one known. A tag is part of the stored message,
+            // so host compaction cannot move it the way a length / host-id
+            // boundary could.
+            //
+            // A tag alone does NOT mark a boundary (Review A/B, #8916): a
+            // request-side message can genuinely start with tag-shaped text — a
+            // tool result echoing history, a user quoting a tag — and treating
+            // it as the boundary would silently drop every new entry between the
+            // real response and the impostor. So a tag counts only when the
+            // message is ALSO a response (assistant / model), mirroring the
+            // no-tag fallback below. Both scans then share ONE rule: "the last
+            // response, by tag when it carries one."
             let pos = -1;
             for (let i = entries.length - 1; i >= 0; i--) {
-                if (readAcpTagRid(entries[i]!.msg) !== null) {
-                    pos = i;
-                    break;
-                }
+                const msg = entries[i]!.msg;
+                if (readAcpTagRid(msg) === null) continue;
+                const role = entryRole(msg);
+                if (role === "assistant" || role === "model") { pos = i; break; }
             }
             if (pos >= 0) {
                 // Normal: ship everything after the last recorded response (an
