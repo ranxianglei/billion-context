@@ -57,7 +57,9 @@
  * refuses on a live writer. Both also refuse to touch a HEALTHY index.db:
  * swapping a passing index for a possibly-older backup (or a re-salvaged
  * copy of itself) would silently discard newer sessions — the honest
- * rollback move stays a deliberate manual rename.
+ * rollback move stays a deliberate manual rename. A failed inspection
+ * without a positive corruption verdict also refuses repair: a lock or
+ * read/open error must not trigger quarantine or replacement (#8368).
  */
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -121,29 +123,38 @@ function openReadOnly(path: string): RoDb {
     return new (require(SQLITE_SPEC).DatabaseSync)(path, { readOnly: true }) as RoDb;
 }
 
-/** quick_check as a verdict: empty result = ok. A corruption-shaped THROW
- *  is a FAIL verdict (same classification as the integrity worker). */
+function quickCheckFailure(err: unknown): { ok: false; detail: string; corrupt: boolean } {
+    const detail = String((err as Error)?.message ?? err);
+    const code = String((err as { code?: unknown })?.code ?? "").toUpperCase();
+    const errcode = (err as { errcode?: unknown })?.errcode;
+    // SQLite extended result codes keep their primary code in the low byte.
+    const primaryCode = typeof errcode === "number" && Number.isInteger(errcode) && errcode >= 0 && errcode <= 0x7fffffff
+        ? errcode & 0xff
+        : null;
+    const corrupt = primaryCode === 11 || primaryCode === 26
+        || code === "SQLITE_CORRUPT" || code === "SQLITE_NOTADB"
+        || detail.includes("database disk image is malformed") || detail.includes("file is not a database");
+    return { ok: false, detail, corrupt };
+}
+
+/** quick_check as a verdict: empty result = ok. Non-ok rows and
+ *  corruption-shaped throws prove corruption; other read/open errors do not. */
 export function quickCheckVerdict(path: string): { ok: boolean; detail: string; corrupt: boolean } {
     let db: RoDb;
     try {
         db = openReadOnly(path);
     } catch (err) {
-        const m = String((err as Error)?.message ?? err);
-        const c = String((err as { code?: unknown })?.code ?? "").toUpperCase();
-        const corrupt = c === "SQLITE_CORRUPT" || c === "SQLITE_NOTADB" || m.includes("database disk image is malformed") || m.includes("file is not a database");
-        return { ok: false, detail: m, corrupt };
+        return quickCheckFailure(err);
     }
     try {
         const rows = db.prepare("PRAGMA quick_check").all() as Array<Record<string, unknown>>;
         const detail = rows.map((r) => String(r.quick_check ?? "")).join(" ").trim();
         // A healthy db returns the single row `ok`; a corrupt one returns
         // one error row per broken structure (never `ok`).
-        return { ok: detail === "" || detail === "ok", detail, corrupt: false };
+        const ok = detail === "" || detail === "ok";
+        return { ok, detail, corrupt: !ok };
     } catch (err) {
-        const m = String((err as Error)?.message ?? err);
-        const c = String((err as { code?: unknown })?.code ?? "").toUpperCase();
-        const corrupt = c === "SQLITE_CORRUPT" || c === "SQLITE_NOTADB" || m.includes("database disk image is malformed") || m.includes("file is not a database");
-        return { ok: false, detail: m, corrupt };
+        return quickCheckFailure(err);
     } finally {
         try {
             db.close();
@@ -903,6 +914,9 @@ export async function runStorageRepairCommand(opts: { from?: string; dir?: strin
     const current = quickCheckVerdict(dbPath);
     if (current.ok) {
         return fail(`the current index.db PASSES quick_check — nothing to repair; refusing to replace a healthy index with a backup that may be older. To roll back to a backup deliberately: stop bili, rename index.db{,-wal,-shm} aside by hand, then put the backup in place`);
+    }
+    if (!current.corrupt) {
+        return fail(`refused: cannot confirm corruption in index.db (${current.detail}); the database and sidecars are untouched — resolve the inspection error before repairing`);
     }
     if (opts.from) return repairWithBackup(dir, dbPath, opts.from, !!opts.json, ts);
     return salvageNoBackup(dir, dbPath, !!opts.json, ts);
