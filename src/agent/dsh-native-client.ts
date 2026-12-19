@@ -529,6 +529,7 @@ const zh: Dict = {
     "upstreams_down_one": "1 个上游不可用",
     "upstreams_down_many": "{n} 个上游不可用",
     "upstream_retry_hint": "约 {s}s 后重试",
+    "upstreams_ok": "上游已恢复",
     "probe_error": "连接 bili 代理失败——最近一次探测报出的错误（可复制，便于反馈）：",
     "copy": "复制",
     "copied": "已复制",
@@ -558,6 +559,7 @@ const en: Dict = {
     "upstreams_down_one": "1 upstream unavailable",
     "upstreams_down_many": "{n} upstreams unavailable",
     "upstream_retry_hint": "~{s}s until retry",
+    "upstreams_ok": "Upstreams recovered",
     "probe_error": "Failed to reach the bili proxy — last probe error (copyable for reporting):",
     "copy": "Copy",
     "copied": "Copied",
@@ -1101,44 +1103,139 @@ export function apply(ctx: ClientContext): void {
             ),
         );
     };
-    // #4254 defect ②: frame-level upstream-unavailable pill (shell.overlay slot).
+    // #4254 defect ② / #5701: frame-level upstream notice (shell.overlay slot).
     // Polls the loopback-gated GET /__bili/upstreams read surface (#4257) and
-    // renders one row per unreachable upstream; returns null while every upstream
-    // is reachable, so the banner auto-dismisses when circuits close + alerts clear.
+    // raises ONE host-style toast whenever the set of unreachable upstreams
+    // changes — never a persistent banner that sits over host UI. A clean report
+    // after a failure raises the recovery toast. Presentation follows the host
+    // Toast primitive: same theme tokens, box metrics, 6s hold and 1s fade; no
+    // literal colors and no portal (shell.overlay is already a frame-wide layer).
     // Purely additive UI — no request path changes. Display identity is the
     // forwarded host:port (bili is a transparent pipe); provider/model reverse
     // lookup stays host-side.
-    const upstreamBanner = (): ((props?: Record<string, unknown>) => unknown) => () => {
+    const BILI_TOAST_HOLD_MS = 6_000;
+    const BILI_TOAST_FADE_MS = 1_000;
+
+    type ToastTone = "warning" | "success";
+    type ToastNotice = { seq: number; tone: ToastTone; text: string };
+
+    const biliToastIcon = (tone: ToastTone): unknown =>
+        createElement(
+            "span",
+            {
+                "aria-hidden": true,
+                style: {
+                    display: "grid",
+                    placeItems: "center",
+                    flex: "none",
+                    color: tone === "success" ? "var(--dsw-alias-state-success-primary)" : "var(--dsw-alias-state-warn-label)",
+                },
+            },
+            tone === "success"
+                ? createElement(
+                    "svg",
+                    { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none" },
+                    createElement("path", { d: "M3 8.4 6.4 11.8 13 4.6", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round" }),
+                )
+                : createElement(
+                    "svg",
+                    { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none" },
+                    createElement("path", { d: "M8 1.8 15 14H1L8 1.8Z", stroke: "currentColor", strokeWidth: 1.4, strokeLinejoin: "round" }),
+                    createElement("path", { d: "M8 6v3.4", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round" }),
+                    createElement("circle", { cx: 8, cy: 11.7, r: 0.8, fill: "currentColor" }),
+                ),
+        );
+
+    const biliToastStyle = (phase: "in" | "shown" | "out"): Record<string, unknown> => ({
+        position: "fixed",
+        top: 40,
+        left: "50%",
+        zIndex: 1100,
+        pointerEvents: "none",
+        display: "flex",
+        alignItems: "center",
+        gap: 10,
+        width: "max-content",
+        maxWidth: "min(640px, 100vw - 48px)",
+        padding: "12px 16px",
+        borderRadius: "var(--dsw-radius-lg)",
+        background: "var(--dsw-alias-toast-bg)",
+        color: "var(--dsw-alias-toast-label)",
+        boxShadow: "var(--dsw-shadow-lv3)",
+        fontSize: 14,
+        lineHeight: "22px",
+        opacity: phase === "shown" ? 1 : 0,
+        transform: phase === "in" ? "translate(-50%, -6px)" : "translate(-50%, 0)",
+        transition: phase === "out" ? "opacity 1s ease, transform 1s ease" : "opacity .16s ease-out, transform .16s ease-out",
+    });
+
+    const upstreamToast = (): ((props?: Record<string, unknown>) => unknown) => () => {
         const [origin, setOrigin] = useState<string | undefined>(readOrigin());
-        const [rows, setRows] = useState<UpstreamRow[]>([]);
+        const [notice, setNotice] = useState<ToastNotice | null>(null);
+        const [phase, setPhase] = useState<"in" | "shown" | "out">("in");
+        const lastSig = useRef<string | undefined>(undefined);
+        const seqRef = useRef(0);
         useEffect(() => probeOrigin((o) => setOrigin(o)), []);
+        useEffect(() => {
+            // Mount paints at opacity 0; the effect commits the visible state so
+            // the browser has a frame to transition from (same 160ms ease-out as
+            // the host toast), then fades out after the hold.
+            if (notice === null) return;
+            setPhase("shown");
+            const hold = setTimeout(() => setPhase("out"), BILI_TOAST_HOLD_MS);
+            const done = setTimeout(() => setNotice(null), BILI_TOAST_HOLD_MS + BILI_TOAST_FADE_MS);
+            return () => {
+                clearTimeout(hold);
+                clearTimeout(done);
+            };
+        }, [notice?.seq]);
         useEffect(() => {
             if (origin === undefined) return;
             let cancelled = false;
             const load = (): void => {
                 void fetch(`${origin}/__bili/upstreams`)
                     .then((res) => res.json() as Promise<unknown>)
-                    .then((raw) => { if (!cancelled) setRows(parseUpstreamHealth(raw)); })
-                    .catch(() => { if (!cancelled) setRows([]); });
+                    .then((raw) => {
+                        if (cancelled) return;
+                        const rows = parseUpstreamHealth(raw);
+                        const sig = rows.map((r) => `${r.host}|${r.kind}|${r.code ?? ""}`).sort().join(",");
+                        if (lastSig.current === sig) return;
+                        const prev = lastSig.current;
+                        lastSig.current = sig;
+                        if (sig === "") {
+                            if (prev !== undefined) {
+                                seqRef.current += 1;
+                                setNotice({ seq: seqRef.current, tone: "success", text: t("upstreams_ok") });
+                            }
+                            return;
+                        }
+                        const header = rows.length === 1 ? t("upstreams_down_one") : t("upstreams_down_many").replace("{n}", String(rows.length));
+                        const detail = rows
+                            .map((r) => {
+                                const code = r.code !== undefined ? ` ${r.code}` : "";
+                                return `${r.host} · ${r.kind}${code} ×${r.count}`;
+                            })
+                            .join("；");
+                        seqRef.current += 1;
+                        setNotice({ seq: seqRef.current, tone: "warning", text: `${header}：${detail}` });
+                    })
+                    .catch(() => {
+                        // A failed poll is not a state change: keep the last known notice.
+                    });
             };
             load();
             const timer: ReturnType<typeof setInterval> = setInterval(load, UPSTREAM_POLL_MS);
-            return () => { cancelled = true; clearInterval(timer); };
+            return () => {
+                cancelled = true;
+                clearInterval(timer);
+            };
         }, [origin]);
-        if (rows.length === 0) return null;
-        const header = rows.length === 1 ? t("upstreams_down_one") : t("upstreams_down_many").replace("{n}", String(rows.length));
+        if (notice === null) return null;
         return createElement(
             "div",
-            { role: "status", style: { display: "flex", flexDirection: "column", gap: 4, maxWidth: 520, padding: "8px 12px", borderRadius: 8, border: "1px solid rgba(217,63,11,0.5)", background: "rgba(217,63,11,0.1)" } },
-            createElement("div", { style: { fontSize: 13, fontWeight: 600 } }, header),
-            ...rows.map((r) => {
-                const code = r.code !== undefined ? ` ${r.code}` : "";
-                // #6026: 0 means fail-fast already lifted (probe-eligible, and probes are
-                // request-driven — bili never auto-retries), so a countdown would be a lie.
-                const s = r.nextProbeInMs !== undefined && r.nextProbeInMs > 0 ? Math.ceil(r.nextProbeInMs / 1000) : undefined;
-                const eta = s !== undefined ? ` · ${t("upstream_retry_hint").replace("{s}", String(s))}` : "";
-                return createElement("div", { key: r.host, style: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12, lineHeight: 1.5 } }, `${r.host} · ${r.kind}${code} ×${r.count}${eta}`);
-            }),
+            { role: "alert", style: biliToastStyle(phase) },
+            biliToastIcon(notice.tone),
+            createElement("span", { style: { minWidth: 0 } }, notice.text),
         );
     };
     ctx.slots.inject(
@@ -1165,11 +1262,11 @@ export function apply(ctx: ClientContext): void {
             () => ctx.slots.register({ name: "conversation.view", id: "bili-context", order: 30, label: () => ctxGate.label ?? t("tab_ctx"), locale: NS }, contextPanel()),
         );
     }
-    // #4254 defect ②: frame-level upstream-unavailable pill. Deferred injection
-    // is fail-open on hosts whose build lacks the shell.overlay slot (same
+    // #4254 defect ②: frame-level upstream toast. Deferred injection is
+    // fail-open on hosts whose build lacks the shell.overlay slot (same
     // discipline as the session Context tab above).
     ctx.slots.inject(
         "shell.overlay",
-        () => ctx.slots.register({ name: "shell.overlay", id: "bili-upstreams", order: 100, label: () => t("upstreams_label"), locale: NS }, upstreamBanner()),
+        () => ctx.slots.register({ name: "shell.overlay", id: "bili-upstreams", order: 100, label: () => t("upstreams_label"), locale: NS }, upstreamToast()),
     );
 }
