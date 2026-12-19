@@ -301,7 +301,7 @@ test("C#717 marker line: stripped from stream and whole-text", () => {
 });
 test("C#2405: a pair split across pushes counts as ONE drop", () => {
   const f = createTagEchoFilter();
-  const full = `<acp tokens="5" type="text">m0001</acp>`;
+  const full = `<acp dir="req" tokens="5" type="text">m0001</acp>`;
   f.push(full.slice(0, 10));
   f.push(full.slice(10));
   f.flush();
