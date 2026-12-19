@@ -447,6 +447,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `BILI_INHERITED_NO_PROXY` | string | unset | — | Launcher channel: inherited no_proxy value preserved across the spawn boundary. |
 | `BILI_NATIVE_CLAUDE` | boolean-ish | off | — | Host posture: marks a claude-native plugin process. |
 | `BILI_NATIVE_DSH` | boolean-ish | off | — | Host posture: marks a dsh-native plugin process. |
+| `BILI_DSH_INLINE` | boolean-ish | off | — | dsh inline lane (#3278 parity with pi): `1`/`true` runs the compression pipeline IN-PROCESS (inline engine — no spawned proxy process, no loopback HTTP hop between the host and bili); an explicit `0`/`false` keeps the attach/spawn ladder, and the kill-switches still win. An explicit inline request outranks an announced `BILLION_CONTEXT_PROXY` attach target. In this mode the web entry serves `/__bili` itself (relay-shaped) because the pseudo-origin is not dialable. Next host start. |
 | `BILI_NATIVE_KIMI` | boolean-ish | off | — | Host posture: marks a kimi-native plugin process. |
 | `BILI_NATIVE_OMP` | boolean-ish | off | — | Host posture: marks an omp-native plugin process. |
 | `BILI_NATIVE_OPENCODE` | boolean-ish | off | — | Host posture: marks an opencode-native plugin process. |

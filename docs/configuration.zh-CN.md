@@ -447,6 +447,7 @@
 | `BILI_INHERITED_NO_PROXY` | string | unset | — | 启动器通道：跨派生边界保留的 no_proxy 继承值。 |
 | `BILI_NATIVE_CLAUDE` | boolean-ish | off | — | 宿主姿态：标记 claude 原生插件进程。 |
 | `BILI_NATIVE_DSH` | boolean-ish | off | — | 宿主姿态：标记 dsh 原生插件进程。 |
+| `BILI_DSH_INLINE` | boolean-ish | off | — | dsh 内联车道（与 pi 的 #3278 对齐）：`1`/`true` 让压缩管线**在本进程内**运行（inline 引擎——不派生代理进程、宿主与 bili 之间没有回环 HTTP 跳）；显式 `0`/`false` 保持 attach/spawn 阶梯，kill-switch 仍然优先。显式要求内联时优先于 `BILLION_CONTEXT_PROXY` 宣告的 attach 目标。该模式下 Web 入口自己承载 `/__bili`（relay 形态），因为伪 origin 不可拨号。下次宿主启动生效。 |
 | `BILI_NATIVE_KIMI` | boolean-ish | off | — | 宿主姿态：标记 kimi 原生插件进程。 |
 | `BILI_NATIVE_OMP` | boolean-ish | off | — | 宿主姿态：标记 omp 原生插件进程。 |
 | `BILI_NATIVE_OPENCODE` | boolean-ish | off | — | 宿主姿态：标记 opencode 原生插件进程。 |
