@@ -32,7 +32,14 @@
 > (compaction folded the recorded response into a summary), the client reads
 > the boundary off the branch BY ROLE: it cuts after the last assistant/model
 > response — or the branch's last entry when no response is present — and
-> ships everything after it as an ordinary append. Entry shapes are unchanged
+> ships everything after it as an ordinary append. The tag is a server-side
+> positioning artifact: the client reads the rid off it but NEVER ships it
+> back — it strips the LEADING acp tag from every entry it sends, because the
+> host stores and replays the tagged response as returned and an un-stripped
+> client would re-ship a stale tag (pointing at the response's rid) into the
+> ledger as if it had authored it. The boundary scan runs on the ORIGINAL
+> branch and the entry ids are preserved, so neither the cut nor the
+> base-handshake id-match is affected. Entry shapes are unchanged
 > (still v5 wire messages). See §2 `x_bili_env` and §3 invariants.
 
 The envelope turns "who am I / what did you already store from me" from a

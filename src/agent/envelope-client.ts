@@ -141,6 +141,72 @@ function readAcpTagRid(msg: unknown): number | null {
     return Number.isInteger(rid) && rid > 0 ? rid : null;
 }
 
+/** The wire message with its LEADING acp tag removed. #8915/#8923: the tag is
+ *  a server-side positioning artifact — the client reads the rid off it to cut
+ *  the tail, but must never SHIP it back. The host stores the reply as
+ *  returned (tag included — it does not strip; envelope-attach keeps the wire
+ *  element verbatim) and replays it in the next request's history, so without
+ *  this strip every later request would re-ship a stale tag — one pointing at
+ *  the response's rid — into the ledger as if the client had authored it. Only
+ *  the LEADING tag is removed (a tag the model echoed mid-text belongs to the
+ *  echo filter, not here). Recurses into the three text carriers: string
+ *  `content`, `content` array parts, google `parts` array. Returns the SAME
+ *  object when there is no leading tag, so untouched entries are not copied. */
+function stripAcpTag(msg: unknown): unknown {
+    if (msg === null || typeof msg !== "object" || Array.isArray(msg)) return msg;
+    const m = msg as Record<string, unknown>;
+    // ACP_TAG_RE is ^-anchored, so replace() drops only the leading tag; the
+    // record-time stamp glues "\n" after it (egress-record.ts), drop that too.
+    const strip = (s: string): string => s.replace(ACP_TAG_RE, "").replace(/^\n+/, "");
+    const content = m["content"];
+    if (typeof content === "string") {
+        const next = strip(content);
+        return next === content ? m : { ...m, content: next };
+    }
+    if (Array.isArray(content)) {
+        let changed = false;
+        const parts = content.map((part) => {
+            if (part !== null && typeof part === "object" && !Array.isArray(part)) {
+                const t = (part as Record<string, unknown>)["text"];
+                if (typeof t === "string") {
+                    const next = strip(t);
+                    if (next !== t) { changed = true; return { ...part, text: next }; }
+                }
+            }
+            return part;
+        });
+        return changed ? { ...m, content: parts } : m;
+    }
+    const parts = m["parts"];
+    if (Array.isArray(parts)) {
+        let changed = false;
+        const next = parts.map((part) => {
+            if (part !== null && typeof part === "object" && !Array.isArray(part)) {
+                const t = (part as Record<string, unknown>)["text"];
+                if (typeof t === "string") {
+                    const stripped = strip(t);
+                    if (stripped !== t) { changed = true; return { ...part, text: stripped }; }
+                }
+            }
+            return part;
+        });
+        return changed ? { ...m, parts: next } : m;
+    }
+    return m;
+}
+
+/** Strip the positioning tag off every entry the payload will carry. The
+ *  boundary scan reads tags off the ORIGINAL branch (before this runs), so the
+ *  cut is unaffected; this only cleans what is shipped back, so a stale echoed
+ *  tag never re-enters the ledger. Entries without a leading tag are returned
+ *  by reference (stripAcpTag is identity on them). */
+function shipEntries(entries: EnvEntry[]): EnvEntry[] {
+    return entries.map((e) => {
+        const msg = stripAcpTag(e.msg);
+        return msg === e.msg ? e : { id: e.id, msg };
+    });
+}
+
 /** The wire message's `role`, or null. Used ONLY by the no-tag fallback to
  *  recognise a response message (assistant / model) when the acp tag that
  *  marks it is absent. The role vocabulary is protocol-specific — openai /
@@ -217,7 +283,7 @@ export class EnvelopeClientState {
                 // empty tail is the no-growth re-ask — the server rebuilds the
                 // acked prefix, re-asks the model, records nothing).
                 const tail = entries.slice(pos + 1);
-                return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: tail };
+                return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: shipEntries(tail) };
             }
             // NO branch message carries a tag — host compaction folded the
             // recorded response into a summary and restructured the branch
@@ -245,9 +311,9 @@ export class EnvelopeClientState {
                 if (role === "assistant" || role === "model") { boundary = i; break; }
             }
             const tail = boundary >= 0 ? entries.slice(boundary + 1) : entries.slice(entries.length - 1);
-            return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: tail };
+            return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: shipEntries(tail) };
         }
-        return { v: 1, cmd: "base", entries };
+        return { v: 1, cmd: "base", entries: shipEntries(entries) };
     }
 
     /** The last response fault observed for a sid (status + fault header),

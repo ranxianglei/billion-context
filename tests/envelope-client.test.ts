@@ -54,7 +54,7 @@ test("after a 200 + well-formed ack the next request appends everything after th
     // everything after the LAST tagged message (res1).
     const env = c.shape("s1", [E("u1"), RES("res1", 2), E("u2")]);
     assert.equal(env?.cmd, "append");
-    assert.equal(env.anchorRid, 7 - 5); // the server-issued rid of the last acked element (2)
+    assert.equal(env.anchorRid, 2); // the server-issued rid of the last acked element
     assert.equal(env.base, 2);
     assert.deepEqual(env.entries.map((e) => e.id), ["u2"]); // ONLY the new tail
 });
@@ -493,4 +493,42 @@ test("#8916 (Review B): no-tag fallback with a response present ships ALL entrie
     assert.equal(env?.cmd, "append");
     assert.equal(env.anchorRid, 1);
     assert.deepEqual(env.entries.map((e) => e.id), ["tr1", "tr2"], "both parallel tool results ship, not just the last");
+});
+
+test("strips the positioning tag off the entries it ships — the host stores and replays the tagged response, so the client must never ship the stale tag back into the ledger (#8915/#8923)", () => {
+    const c = new EnvelopeClientState();
+    // A fresh sid has no ack, so the base handshake ships the WHOLE branch —
+    // including the tagged response the host stored as returned. The tag is a
+    // server-side positioning artifact (the client read the rid off it to cut the
+    // tail); shipping it back would re-record a stale tag — pointing at the
+    // response's rid — as if the client had authored it. The boundary scan ran on
+    // the ORIGINAL branch before the strip, and the entry ids (what the server
+    // matches the base handshake by, envelope.ts runsOfIds) are preserved, so
+    // neither the cut nor the handshake match is affected.
+    const env = c.shape("s1", [E("u1"), RES("res1", 2), E("u2")]);
+    assert.equal(env?.cmd, "base");
+    assert.deepEqual(env?.entries.map((e) => e.id), ["u1", "res1", "u2"]); // ids preserved
+    assert.equal((env?.entries[0]!.msg as { content: string }).content, "u1-text"); // never tagged — untouched
+    assert.equal((env?.entries[2]!.msg as { content: string }).content, "u2-text"); // never tagged — untouched
+    // res1's leading tag is stripped; its text body remains.
+    assert.equal((env?.entries[1]!.msg as { content: string }).content, "res1-text");
+});
+
+test("the strip removes only the LEADING tag and recurses the text carriers — an array-content response is stripped, a mid-text tag is left to the echo filter (#8915/#8923)", () => {
+    const c = new EnvelopeClientState();
+    // openai array-content response: the tag rides the first text part.
+    const resArr = {
+        id: "resA",
+        msg: { role: "assistant", content: [{ type: "text", text: `${acpTag(3)}\nresA-text` }, { type: "text", text: "tail" }] },
+    };
+    const env = c.shape("s1", [E("u1"), resArr]);
+    assert.equal(env?.cmd, "base");
+    const parts = (env?.entries[1]!.msg as { content: { type: string; text: string }[] }).content;
+    assert.equal(parts[0]!.text, "resA-text"); // leading tag stripped from the first text part
+    assert.equal(parts[1]!.text, "tail"); // sibling part untouched
+    // A tag that is NOT leading (the model echoed it mid-text) is left alone by
+    // the client — the echo filter owns mid-text tags, not the strip.
+    const echoed = { id: "resB", msg: { role: "assistant", content: `pre ${acpTag(4)} post` } };
+    const env2 = c.shape("s2", [E("u1"), echoed]);
+    assert.equal((env2?.entries[1]!.msg as { content: string }).content, `pre ${acpTag(4)} post`);
 });
