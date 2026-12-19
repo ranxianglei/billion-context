@@ -43,6 +43,7 @@ import {
 import { egressAppendFoldTurn, type EgressFoldBlockWrite } from "./egress-fold.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { elementOfCore } from "../msgid-pin.js";
+import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import {
     diffBlockSet,
     egressBlockAppend,
@@ -156,6 +157,11 @@ export interface SessionRow {
      *  point needs its own carrier. NULL = no egress copy (egress-off or
      *  the MySQL lane, which has no egress tables). */
     forkEgressWatermark?: number | null;
+    /** #8753 ①: the session's egress base — rid of the last acked non-system
+     *  view element, written explicitly on every successful ack (NOT derived
+     *  from egress_state, so a future retract can re-point it at an earlier
+     *  message). NULL = never acked → the base-echo check skips. */
+    egressBaseRid?: number | null;
     protocol?: string | null;
     label?: string | null;
     title?: string | null;
@@ -544,7 +550,11 @@ function egressRowPinId(row: EgressViewRow): string {
             // FINGERPRINT, never a client identity — the stored msgid already
             // demoted it to "" (#8514/#8452: h_ ids are unrecordable on the
             // log; record-at-generation orphans and id-less rows carry none).
-            // Returning it here would put a minted h_ into the pin ledger,
+            // #8781: the egress plane now mints a transient flow placeholder
+            // (`acp_flow`/`acp_flow_N`, kernel FLOW_PLACEHOLDER_RE) INSTEAD of
+            // the content hash — it is the same kind of server-minted,
+            // non-client id, so it must fall back to the stored msgid too.
+            // Returning either here would put a minted id into the pin ledger,
             // which (a) breaks the #8692 contract the lane-pin tests pin
             // ("no content-derived ids may survive the turn") and (b) lets a
             // degraded view element whose minted id COLLIDES with an orphan's
@@ -556,7 +566,13 @@ function egressRowPinId(row: EgressViewRow): string {
             // the stored msgid instead: "" for orphan/id-less rows (the
             // server-issued rid is their identity), unchanged for host rows
             // and for pre-#8514 rows whose stored msgid IS the h_ id.
-            if (typeof m.id === "string" && m.id.length > 0 && !EGRESS_MINTED_PIN_ID_RE.test(m.id)) return m.id;
+            if (
+                typeof m.id === "string" &&
+                m.id.length > 0 &&
+                !EGRESS_MINTED_PIN_ID_RE.test(m.id) &&
+                !FLOW_PLACEHOLDER_RE.test(elementOfCore(m.id).element)
+            )
+                return m.id;
         } catch {
             // Non-JSON payload (defensive; rows are core JSON) — fall back below.
         }
@@ -1639,8 +1655,8 @@ export class UnifiedStore {
             // message_media — schema.ts STORAGE_DDL_V1_LEGACY), and the read
             // getters already treat "missing = no data" (:1227/:1242/…).
             // The write path must too: a session whose egress authority is
-            // never armed (client that does not pin the msgid envelope) keeps
-            // the legacy ingest path, and its first `no such table: messages`
+            // never armed (e.g. served while the egress plane gate is off)
+            // keeps the legacy ingest path, and its first `no such table: messages`
             // rolled back the WHOLE ingest transaction — including the core
             // `sessions` upsert — so the metadata row (pluginAgent, title)
             // was lost permanently in pure-sqlite mode and every subsequent
@@ -3263,6 +3279,55 @@ export class UnifiedStore {
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
+    /** #8796: the RECORDED ROWS of the client's branch UP TO (and including)
+     *  the flow row a rid was issued for — the "base" handshake's
+     *  continuation point, at ROW granularity. The rid anchors ONE flow row
+     *  (I rows only — every part row of a fan-out element carries its own
+     *  rid, so the anchor row may be a part row; the cut at its op_seq still
+     *  ends inside the same element). ROWS, not head elements: every client
+     *  item ↔ exactly one recorded row (a fan-out element is a head row plus
+     *  its #p part rows, each its own row — the client's branch carries each
+     *  of them as its own entry under the SAME id, so an element-granular
+     *  prefix desyncs at the run's second item: #8796). The caller cuts the
+     *  client's branch at the ROW COUNT and fences the run structure against
+     *  the per-element row counts (head opens, parts increment).
+     *  FOLD-SAFETY (review #8753 F1): a fold RETIRES view rows but never
+     *  removes flow rows, and the client's branch keeps the raw (unfolded)
+     *  history — so retired elements MUST stay in the count (they are
+     *  positional members of the client's branch). What must NOT appear is
+     *  the fold CARRIER: the carrier is server-minted (RESERVED_PREFIX
+     *  "acp_summary_", msgid-pin.ts — a client can never hold that id), and
+     *  a carrier recorded BEFORE the anchor row (a post-fold turn acked a
+     *  later element) would sit inside `op_seq <= anchor` and desync the
+     *  count. Hence the explicit GLOB exclusion. Rows after the anchor (a
+     *  later carrier, a later turn) stay excluded by op_seq.
+     *  DIRECTION: only the client's OWN sends ({@code direction='req'}) are
+     *  counted. The server's reply captures ({@code direction='res'} — the
+     *  empty-msgid orphan rows #8756 records at generation) are NOT part of
+     *  the client's branch: the client re-sends each reply as its own echoed
+     *  element next turn (a separate {@code 'req'} row), and the rid-first
+     *  absorption never binds across req/res (egress-state.ts direction
+     *  guard), so capture and echo are always distinct rows. Counting
+     *  captures here would double every reply slot and fence the next
+     *  handshake with a too-long cut.
+     *  A recorded "" msgid among the counted rows is the idless/h_-degraded
+     *  slot (no client-observable identity); it still counts as a row (the
+     *  client's branch carries its own "" entry there — §14 msgid OPTIONAL).
+     *  NULL = the rid was never recorded (never dispatched, or not an I
+     *  row). */
+    egressFlowRowsUpToRid(sessionId: string, rid: number): { msgid: string; partNum: number | null }[] | null {
+        const anchor = this.db
+            .prepare(`SELECT op_seq FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
+            .get(sessionId, rid) as { op_seq: number } | undefined;
+        if (!anchor) return null;
+        const rows = this.db
+            .prepare(`SELECT msgid, part_num FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND direction = 'req' AND op_seq <= ? AND COALESCE(msgid, '') NOT GLOB 'acp_summary_*' ORDER BY op_seq`)
+            .all(sessionId, Number(anchor.op_seq)) as { msgid: string | null; part_num: number | null }[];
+        return rows
+            .filter((r) => r.msgid !== "egress-system")
+            .map((r) => ({ msgid: r.msgid ?? "", partNum: r.part_num }));
+    }
+
     /** 7773: truncate the flow past op_seq — and REBUILD the materialized
      *  live state from the surviving flow, in ONE transaction (a crash
      *  between a flow truncate and a state rebuild would leave the twin
@@ -3631,6 +3696,24 @@ export class UnifiedStore {
      *  against a stale watermark and the divergence would be permanent. */
     clearIngestWatermark(sessionId: string): void {
         this.db.prepare("UPDATE sessions SET last_ingested_seq = NULL WHERE session_id = ?").run(sessionId);
+    }
+
+    /** #8753 ①: read the session's egress base (last acked non-system view
+     *  rid). NULL when never acked (pre-upgrade session, or no envelope ack
+     *  yet) — the base-echo check skips on NULL. */
+    getEgressBaseRid(sessionId: string): number | null {
+        const row = this.db
+            .prepare("SELECT egress_base_rid FROM sessions WHERE session_id = ?")
+            .get(sessionId) as { egress_base_rid?: number | null } | undefined;
+        if (!row || row.egress_base_rid === null || row.egress_base_rid === undefined) return null;
+        return Number(row.egress_base_rid);
+    }
+
+    /** #8753 ①: record the session's egress base on a successful ack. The
+     *  base is the rid of the last acked non-system view element; stored
+     *  explicitly (not derived) so a future retract can re-point it. */
+    setEgressBaseRid(sessionId: string, rid: number): void {
+        this.db.prepare("UPDATE sessions SET egress_base_rid = ? WHERE session_id = ?").run(rid, sessionId);
     }
 
     /** #3285 (2026-11-21 per-session rework): watermark trust does not cross
@@ -5300,7 +5383,7 @@ export class UnifiedStore {
     getSessionRow(sessionId: string): SessionRow | null {
         const row = this.db
             .prepare(
-                `SELECT session_id, parent_session_id, fork_point_seq, fork_egress_watermark, protocol, label, title, host_title, namespace, origin, status,
+                `SELECT session_id, parent_session_id, fork_point_seq, fork_egress_watermark, egress_base_rid, protocol, label, title, host_title, namespace, origin, status,
                         created_at, updated_at, next_block_id, next_run_id,
                         meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq, orphans_json
                  FROM sessions WHERE session_id = ?`,
@@ -5312,6 +5395,7 @@ export class UnifiedStore {
             parentSessionId: (row.parent_session_id as string | null) ?? null,
             forkPointSeq: (row.fork_point_seq as number | null) ?? null,
             forkEgressWatermark: (row.fork_egress_watermark as number | null) ?? null,
+            egressBaseRid: (row.egress_base_rid as number | null | undefined) ?? null,
             protocol: (row.protocol as string | null) ?? null,
             label: (row.label as string | null) ?? null,
             title: (row.title as string | null) ?? null,

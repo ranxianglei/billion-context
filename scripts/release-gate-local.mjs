@@ -881,8 +881,8 @@ async function main() {
       //     entry count + anchorId — 400'd attempts and the egress probe
       //     leave empty rows that shadow the last-row) carries
       //     body.x_bili_env {cmd, anchorId?, entries} and
-      //     resp.x-bili-ack "<seq>,<count>" matching what was sent
-      //     (count = live non-system element count).
+      //     resp.x-bili-ack "<base_rid>" matching what was sent (#8753 ④:
+      //     the ack is the bare base rid — the count field is gone).
       // pos = the served conversation order (fold re-I'd rows get new rids; rid
       // order is allocation order, not view order). Pre-fold the two agree.
       const stateRows = (sid) => (db(`SELECT msgid FROM egress_state WHERE session_id='${sid}' ORDER BY pos`) ?? "").split("\n").filter(Boolean);
@@ -987,12 +987,11 @@ async function main() {
             if (envCmd === "append" && env.anchorId !== anchorId) problems.push(`egress_debug anchorId ${env.anchorId} != sent ${anchorId}`);
             if (env.entries !== sentCount) problems.push(`egress_debug entries ${env.entries} != sent ${sentCount}`);
           }
-          const am = /^(\d+),(\d+)$/.exec(String(ack ?? ""));
+          // #8753 ④: the ack is the bare base rid (the count field is gone —
+          // it was a server view observation this gate only ever format-checked;
+          // element granularity is pinned by the stateElements assertions above).
+          const am = /^(\d+)$/.exec(String(ack ?? ""));
           if (!am) problems.push("egress_debug ids: resp.x-bili-ack missing/malformed");
-          else {
-            const expectCount = isFolded ? stateElements(sid, false).length : sentIds.length;
-            if (Number(am[2]) !== expectCount) problems.push(`ack count ${am[2]} != live element count ${expectCount}`);
-          }
         }
         checks.n++;
         if (problems.length) checks.fails.push(`req#${checks.n}: ${problems.join("; ")}`);
@@ -1076,7 +1075,7 @@ async function main() {
           const j = JSON.parse(text);
           const out = j.choices?.[0]?.message?.content ?? "";
           const ack = resp.headers.get("x-bili-ack");
-          if (/^\d+,\d+$/.test(ack ?? "") && Number(ack.split(",")[0]) > 0) ackedId = lastId;
+          if (/^\d+$/.test(ack ?? "") && Number(ack ?? "") > 0) ackedId = lastId;
           // Bounded wait until THIS request's rows are visible in
           // egress_state. Stop condition = the newest sent element is live
           // (the turn batch's last row), NOT merely "state changed": a

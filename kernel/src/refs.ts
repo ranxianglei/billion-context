@@ -10,6 +10,21 @@ const MIN_INDEX = 1;
 const MAX_INDEX = 9_999_999;
 const REF_PATTERN = /^m0*(\d{1,7})$/;
 
+// The kernel's transient content-hash id shape (mirrors CONTENT_HASH_ROOT in
+// instance-reid.ts: h_ + 16 hex, optional cluster suffix, optional #pN part).
+// On the egress rid channel a row's identity is its server-issued ledger
+// number, never a content hash — see the tripwire in assignRefs below.
+const CONTENT_HASH_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?(?:#.*)?$/;
+
+// #8781: the transient flow-placeholder id shape (mirrors FLOW_PLACEHOLDER_RE
+// in wire/identity.ts: "acp_flow" + optional cluster suffix, optional #pN
+// part). On the egress rid channel the host stamps the placeholder to the
+// server-issued r<rid> BEFORE the kernel — a placeholder reaching refs means
+// that stamp regressed (or the egress store is missing), so it is the SAME
+// rid-channel violation as an h_ and must fail loud, not silently mint a
+// positional counter ref that collides across turns.
+const FLOW_PLACEHOLDER_ID_RE = /^acp_flow(?:_\d+)?(?:#.*)?$/;
+
 export const BLOCKED_REF = "BLOCKED";
 
 export function emptyRefMap(): MessageRefMap {
@@ -71,6 +86,9 @@ export interface AssignRefsResult {
 export interface AssignRefsOptions {
   existing: MessageRefMap;
   nextIndex: number;
+  /** #8797: egress plane ON this pass (Config.egressPlaneOn). Arms the
+   *  content-hash tripwire below; unset/false keeps it dormant. */
+  egressPlaneOn?: boolean;
   isProtected?: (message: CoreMessage) => boolean;
   shouldSkip?: (message: CoreMessage) => boolean;
 }
@@ -103,6 +121,24 @@ export function assignRefs(
 
   for (const message of messages) {
     if (!message.id || options.shouldSkip?.(message)) continue;
+
+    // #8797 tripwire: while the egress plane is ON, a row's identity is the
+    // rid/ledger number stamped by the egress lane, never a content hash. An
+    // h_ id reaching the kernel on this plane means a content-derived id rode
+    // the rid channel — keying the ref map by it would drift citations on any
+    // content churn. Fail loud instead (the egress lane must stamp rid
+    // identity upstream). #8781: the transient flow placeholder is caught too —
+    // the host rewrites it to r<rid> before the kernel, so a placeholder here
+    // is the same rid-channel violation (a stamp regression), not a legal id.
+    // Gated on egressPlaneOn: ledgerSeq is ALSO stamped off-plane (incremental
+    // lane, msgid pin), where h_ + ledgerSeq is the normal state, not a
+    // violation — only the plane being ON makes these ids a violation here.
+    if (options.egressPlaneOn === true && (CONTENT_HASH_ID_RE.test(message.id) || FLOW_PLACEHOLDER_ID_RE.test(message.id))) {
+      const kind = CONTENT_HASH_ID_RE.test(message.id) ? "content hash" : "flow placeholder";
+      throw new Error(
+        `rid-channel identity violation: message id ${message.id} is a ${kind} on the egress plane; the egress plane must stamp rid identity (not h_/placeholder) (#8797 #8781)`,
+      );
+    }
 
     const protectedNow = options.isProtected?.(message) ?? false;
     const prev = map.byRaw[message.id];

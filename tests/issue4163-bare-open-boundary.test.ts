@@ -141,9 +141,9 @@ test("#4163: attrs-bearing and wrapped sessions are untouched by the split gate"
     // end-to-end (#644 EOF rule), a wrapped turn discards its payload wholesale.
     // Both stay chunk-deterministic exactly as before the fix.
     const texts = [
-        `A \x3cacp tokens="1"\x3em1234${C}B.`,
-        `A \x3cacp tokens="1" type="text"\x3e${O}m1234${C}B.`, // nested markup inside an attrs session (pre-existing uniform behavior)
-        `A \x3cacp tokens="1" x="y\x3ctool\x3e payload ${C} tail.`, // wrapped odd quotes
+        `A \x3cacp dir="req" tokens="1"\x3em1234${C}B.`,
+        `A \x3cacp dir="req" tokens="1" type="text"\x3e${O}m1234${C}B.`, // nested markup inside an attrs session (pre-existing uniform behavior)
+        `A \x3cacp dir="req" tokens="1" x="y\x3ctool\x3e payload ${C} tail.`, // wrapped odd quotes
     ];
     for (const text of texts) {
         const ref = runStream(text, [text.length]);

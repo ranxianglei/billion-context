@@ -108,7 +108,7 @@ const NUDGE_PREFIX = "This is an efficiency nudge";
 const IMGNOTE_PREFIX = "[Downscaled screenshots:";
 const RETRNOTE_PREFIX = "[billion-context] Earlier acp_retrieve";
 const SUM_MARKER = "[Compressed conversation section]";
-const TAG_RE = new RegExp(`^${LT}acp tokens="[0-9]+(\\.[0-9])?K?" type="text"${GT}(m[0-9]+)${CLOSE_TAG}\n`);
+const TAG_RE = new RegExp(`^${LT}acp dir="req" tokens="[0-9]+(\\.[0-9])?K?" type="text"${GT}(m[0-9]+)${CLOSE_TAG}\n`);
 
 const SUM_A = "Cache-friendly plugin fold summary covering m00001..m00002 alpha";
 const SUM_B = "Cache-friendly plugin fold summary covering m00003..m00005 beta";

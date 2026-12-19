@@ -183,6 +183,14 @@ const STORAGE_DDL_V1_CORE = `CREATE TABLE IF NOT EXISTS sessions (
     parent_session_id   TEXT,
     fork_point_seq      INTEGER,
     fork_egress_watermark INTEGER,
+    -- #8753 ①: the session's egress base — the rid of the last acked
+    -- non-system view element, written on every successful ack
+    -- (envelope.ts buildAck). Stored EXPLICITLY, not derived from
+    -- egress_state, so a future retract can re-point it at an earlier message
+    -- (the base is NOT "the last row" by definition). NULL = never acked
+    -- (pre-upgrade session, or no envelope ack yet) → the base-echo check
+    -- skips (nothing to check against).
+    egress_base_rid     INTEGER,
     protocol            TEXT,
     label               TEXT,
     title               TEXT,
@@ -958,6 +966,12 @@ export function migrateSchema(db: {
     // tables were copied at) — probe-first, same discipline as r3_latched_at.
     if (sessionCols.length > 0 && !sessionCols.includes("fork_egress_watermark")) {
         db.exec("ALTER TABLE sessions ADD COLUMN fork_egress_watermark INTEGER");
+    }
+    // #8753 ①: the session's egress base (last acked non-system view rid),
+    // stored explicitly so a future retract can re-point it at an earlier
+    // message — probe-first, same discipline as fork_egress_watermark.
+    if (sessionCols.length > 0 && !sessionCols.includes("egress_base_rid")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN egress_base_rid INTEGER");
     }
     if (from >= STORAGE_SCHEMA_VERSION) return { from, to: from };
     let needV8Backfill = false;
