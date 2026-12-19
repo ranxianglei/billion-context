@@ -56,7 +56,7 @@ test("B4: a 7-table egress session appears in the web list (absent blocks table)
             systemText: "sys", nowMs: now,
         });
 
-        const rows = store.unifiedWebSummaries();
+        const rows = store.unifiedWebSummaries((r) => r);
         assert.ok(Array.isArray(rows), "the list is non-null (pre-fix: 'no such table: blocks' → the whole query throws → null → disk walk)");
         const row = rows!.find((r) => r.sessionId === sid);
         assert.ok(row, "the egress session appears in the list (pre-fix: the disk walk finds no JSON files for an egress session → hidden)");
