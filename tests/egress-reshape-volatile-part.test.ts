@@ -11,11 +11,14 @@
  * loop (dsh turn2+ exit 1, session dadc2824, wire id ea1a7f92).
  *
  * The reshape is legitimate: the element survives in the next view in the
- * same (role, type, contentType) family, the D of the retired parts is
- * exempted by the part-trim carve-out, and nothing is overwritten — the
- * record emits D + I (append-only). An identity reuse ACROSS families (a
+ * same (role, type, contentType) family. Under #8908 the normal record path
+ * is a per-row rid upsert that emits NO D and the D-gate is retired, so the
+ * retired parts simply stay in the append-only ledger (nothing is
+ * overwritten, nothing faults) and the single re-enters fresh; the element's
+ * content survives. The pre-#8908 contract — a part-trim-exempt D collapsing
+ * the split pair to one live row, and an identity reuse ACROSS families (a
  * tool result's id re-minted onto an assistant message — the #8098 shape)
- * must still fault. */
+ * faulting — is retired with the D-gate; row identity is the rid now. */
 import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -87,7 +90,7 @@ function readState(db: Db, sessionId: string): EgressViewRow[] {
         FROM egress_state WHERE session_id = ? ORDER BY pos`).all(sessionId) as EgressViewRow[];
 }
 
-test("a split→single volatile-part reshape records (D+I), not an egress_identity fault", () => {
+test("a split→single volatile-part reshape records instead of faulting (#8908: the D-gate is retired, the append-only ledger keeps the prior parts)", () => {
     const H = open();
     const sessionId = "reshape-volatile";
     const session = { metadata: {} } as unknown as Session;
@@ -103,17 +106,25 @@ test("a split→single volatile-part reshape records (D+I), not an egress_identi
 
         // Turn 2: the host re-sends the older turn WITHOUT the reasoning part
         // — the element comes back as a single row carrying the sibling's
-        // content. The ledger freezes it to the sibling (content match) and
-        // the turn records; the retired parts ride a part-trim-exempt D.
+        // content. Under #8908 the normal record path is a per-row rid upsert
+        // that emits NO D, and these core messages carry client ids with no rid
+        // signal, so nothing binds: the split pair is NOT retired (the
+        // append-only ledger keeps every prior part) and the single re-enters
+        // fresh. The contract that matters — and the original dsh bug — is that
+        // the turn RECORDS instead of throwing egress_identity.
         const single = message("ea1a7f92", "assistant", "text", "TITLE: GATE-MARK-1\nTITLE: GATE-MARK-2");
         const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, single], log: quiet, armed: true });
         assert.ok(recordOutcome(H.store, sessionId, next) !== null,
             "the reshape turn records instead of throwing egress_identity");
 
         const rows = readState(H.db, sessionId);
-        const asstRows = rows.filter((r) => r.msgid === "ea1a7f92");
-        assert.equal(asstRows.length, 1, "the element collapses to one live row");
-        assert.match(String(asstRows[0]!.bytes), /GATE-MARK-1/, "the surviving row carries the answer content");
+        // The element's answer content survives in the ledger. (Before #8908
+        // this asserted the element collapsed to exactly one live row via a
+        // part-trim-exempt D; #8908 retires the normal-path D, so the prior
+        // parts stay in the append-only ledger and the single is added. The
+        // idless/no-rid-signal case is a deferred follow-up in the issue.)
+        assert.ok(rows.some((r) => /GATE-MARK-1/.test(String(r.bytes))),
+            "the element's answer content survives in the ledger");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });

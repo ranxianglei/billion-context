@@ -103,14 +103,6 @@ export interface Ports {
 
 export interface CompressionCore {
   processTurn(input: ProcessTurnInput): ProcessTurnResult;
-  /** #8878 two-phase turn — phase 1: the full pipeline minus ref minting and
-   *  tag rendering. Use with finalizeTurn on recording lanes so the model-
-   *  visible ref equals the recorded flow rid. Non-recording lanes (previews,
-   *  round-2 re-render) keep processTurn. */
-  planTurn(input: ProcessTurnInput): ProcessTurnResult;
-  /** #8878 two-phase turn — phase 2: mint refs and render tags on the final
-   *  view produced by planTurn + host transforms + separators + re-stamp. */
-  finalizeTurn(input: FinalizeTurnInput): FinalizeTurnResult;
   /** Kernel primitive behind acp_retrieve: resolve a ref to its stored
    *  original plus the wire-safe injection pair (see ccr.ts). */
   retrieve(store: MessageContentStore, ref: string): ApplyRetrieveResult;
@@ -175,43 +167,6 @@ export interface ProcessTurnInput {
    * the same class execute will — advertised and applied can't diverge.
    * Omit when `messages` already IS that class. */
   applyView?: CoreMessage[];
-}
-
-/** #8878 two-phase turn: phase 2 input. The host runs planTurn (phase 1, no
- *  ref minting), applies its own view transforms and the outbound turn
- *  separators, re-stamps the ledger (stampEgressRids) over that FINAL view,
- *  then hands it here. finalizeTurn mints refs against this exact view and
- *  renders the <acp> tags, so the ref the model sees, the ledger rid, and the
- *  recorded flow rid are the same number (#8878: flow rid == model-visible
- *  ref). `state` must be the post-planTurn state (the registry it carries is
- *  what assignRefs extends). */
-export interface FinalizeTurnInput {
-  messages: CoreMessage[];
-  state: CompressionState;
-  config: Config;
-  /** Same semantics as ProcessTurnInput.renderTags — governs which texts get
-   *  an <acp> tag. "none" assigns refs but renders no tags. */
-  renderTags?: RenderStrategy;
-  contentStore?: MessageContentStore;
-  /** #8878: the recommendation/nudge decision nodes run in finalizeTurn (after
-   *  assignRefs mints refs for this turn's new rows), so they must see the same
-   *  live token count planTurn saw — not zero. tokenCount is the observed
-   *  context size; tokenCountSource its provenance. Both feed decideNudge's
-   *  low-water marks and the emergency-truncate watermark. */
-  tokenCount: number;
-  tokenCountSource?: "usage" | "estimate";
-}
-
-export interface FinalizeTurnResult {
-  messages: CoreMessage[];
-  state: CompressionState;
-  contentStore: MessageContentStore;
-  /** #8878: recommendation/nudge now live in finalizeTurn, so the nudge
-   *  (and the effects that drive it) surface here, mirroring
-   *  ProcessTurnResult. planTurn no longer computes them. */
-  nudge?: NudgeDecision;
-  terminalEscape?: import("./types.js").TerminalEscapeSignal;
-  truncationSkipped?: string;
 }
 
 export interface ApplyCompressionInput {
@@ -1162,146 +1117,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
     };
   }
 
-  // #8878 two-phase turn — split so the model-visible ref, the ledger rid and
-  // the recorded flow rid are the SAME number. Phase 1 (planTurn) runs the
-  // whole pipeline EXCEPT assign-refs and render-refs: it decides the final
-  // visible set (prune/absorb/filter/truncate) and computes recommendations
-  // and nudges against the refs that already exist. The host then applies its
-  // view transforms and the outbound turn separators, re-stamps the ledger
-  // over that final view, and calls finalizeTurn (phase 2), which mints refs
-  // and renders tags on the exact bytes that get recorded. Separators ride
-  // the flow (occupy a rid) but are skipped by assignRefs, so they carry no
-  // ref and no tag — the model can never cite them.
-  function buildPlanNodes(): PipelineNode[] {
-    return [
-      reconcileLiveIdsNode,
-      createStampTimestampsNode(timestampsOn),
-      syncBlocksNode,
-      pruneNode,
-      preTransformSnapshotNode,
-      ccrStoreNode,
-      absorbHideNode,
-      absorbPromptNode,
-      filterNode,
-      hideCompressCallsNode,
-      viewLatchNode,
-      // #8878: recommend/nudge/emergency-truncate are NOT here. They consume
-      // refs (recommend reads state.messageRefs.byRaw; nudge and
-      // emergency-truncate read ctx.tokenCount and the ref map), so they run
-      // in finalizeTurn AFTER assignRefs mints refs for this turn's new rows.
-      // Running them in planTurn — before any ref exists — excluded every
-      // new row from the compressible ranges (a hard gap), dropping a whole
-      // advertised range and skewing the nudge tiers the model sees.
-    ];
-  }
-
-  function planTurn(input: ProcessTurnInput): ProcessTurnResult {
-    const configErrors = validateConfig(input.config);
-    if (configErrors.length > 0) {
-      warn(
-        `[acp-kernel] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
-      );
-    }
-    const contentStore = input.contentStore ?? createContentStore();
-    const ctx: PipelineContext = {
-      config: input.config,
-      tokenCount: input.tokenCount,
-      tokenCountSource: input.tokenCountSource,
-      countTokens,
-      contentStore,
-    };
-    const initial: NodeIO = {
-      messages: input.messages,
-      state: input.state,
-      effects: { applyView: input.applyView },
-    };
-    const nodes = buildPlanNodes();
-    // #462: snapshot the raw inbound ids BEFORE any node runs (echo
-    // continuity), identical to processTurn.
-    const inboundIds = input.messages.map((m) => m.id);
-    const result = runPipeline(nodes, initial, ctx);
-    // #2362: lift dead-ref tombstones whose messages came back into the view.
-    let deadRefs = result.state.deadRefs;
-    if (deadRefs && deadRefs.length > 0) {
-      const inboundSet = new Set(inboundIds);
-      const kept = deadRefs.filter((ref) => {
-        const rawId = result.state.messageRefs.byRef[ref];
-        return !(rawId !== undefined && inboundSet.has(rawId));
-      });
-      deadRefs = kept.length > 0 ? kept : undefined;
-    }
-    const state = { ...result.state, lastPassIds: inboundIds, deadRefs };
-    const ccrEffect = result.effects.ccr as CcrEffect | undefined;
-    return {
-      messages: result.messages,
-      state,
-      nudge: result.effects.nudge,
-      terminalEscape: result.effects.terminalEscape,
-      truncationSkipped: result.effects.truncationSkipped,
-      contentStore: ccrEffect?.store ?? contentStore,
-    };
-  }
-
-  function finalizeTurn(input: FinalizeTurnInput): FinalizeTurnResult {
-    const contentStore = input.contentStore ?? createContentStore();
-    const ctx: PipelineContext = {
-      config: input.config,
-      // #8878: the live token count planTurn saw (NOT zero) — recommend/nudge/
-      // emergency-truncate run here now and key their thresholds + low-water
-      // marks off it.
-      tokenCount: input.tokenCount,
-      tokenCountSource: input.tokenCountSource,
-      countTokens,
-      contentStore,
-    };
-    let io: NodeIO = {
-      messages: input.messages,
-      state: input.state,
-      effects: {},
-    };
-    // Refs are minted on the FINAL view (post host-transform + separators +
-    // re-stamp). assignRefs keeps every existing ref (existing → continue) and
-    // only numbers rows that arrive new this turn — via their ledgerSeq, so
-    // ref == ledgerSeq == recorded rid. Turn separators are skipped (no ref).
-    io = assignRefsNode.run(io, ctx);
-    // #8878: CCR second pass. New tool results only got refs above, so store +
-    // placeholder them THIS turn. Master stored same-turn because assignRefs
-    // ran before ccrStore; the two-phase split would otherwise ship the full
-    // text for one turn, then flip it to a placeholder next turn (a prompt
-    // leak + a prefix-cache-breaking byte flip). storeLargeResults is
-    // idempotent (a whole-body placeholder carrying its own ref is skipped),
-    // so planTurn's earlier pass over already-stored rows is a no-op here.
-    io = ccrStoreNode.run(io, ctx);
-    // #8878: recommendation/nudge/emergency-truncate run HERE, after assignRefs
-    // minted refs for this turn's new rows, so the compressible ranges include
-    // them. In planTurn — before any ref existed — every new row was an unrefed
-    // hard gap, which dropped a whole advertised range and skewed the nudge
-    // tiers the model sees (recommend.ts treats an unrefed message as a hard
-    // gap). Order matches buildNodes: ccr-store → recommend → nudge (reads
-    // recommendation) → emergency-truncate, all before tag rendering. They
-    // screen on this final view (the array applyCompression will run on), which
-    // is exactly what #3236 asks screening to judge on.
-    io = createRecommendNode(warn).run(io, ctx);
-    io = nudgeNode.run(io, ctx);
-    io = emergencyTruncateNode.run(io, ctx);
-    const strategy: RenderStrategy = input.renderTags ?? "all";
-    if (strategy !== "none") {
-      io = createRenderRefsNode(strategy, { timestamps: timestampsOn }).run(
-        io,
-        ctx,
-      );
-    }
-    const ccrEffect = io.effects.ccr as CcrEffect | undefined;
-    return {
-      messages: io.messages,
-      state: io.state,
-      contentStore: ccrEffect?.store ?? contentStore,
-      nudge: io.effects.nudge,
-      terminalEscape: io.effects.terminalEscape,
-      truncationSkipped: io.effects.truncationSkipped,
-    };
-  }
-
   function retrieve(
     store: MessageContentStore,
     ref: string,
@@ -1385,8 +1200,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
 
   return {
     processTurn,
-    planTurn,
-    finalizeTurn,
     retrieve,
     applyCompression,
     defaultNodes,

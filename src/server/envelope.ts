@@ -484,9 +484,15 @@ export function checkAppendReplay(env: Envelope, sessionId: string): void {
 export function currentBaseRid(sessionId: string): number {
     const st = getStore()?.egressOpLogStore();
     if (!st) return 0;
-    let view: readonly { msgid: string; rid?: number }[];
+    let view: readonly { msgid: string; rid?: number; direction?: "req" | "res" }[];
     try { view = st.egressStateView(sessionId); } catch { return 0; }
-    const rows = view.filter((r) => r.msgid !== "egress-system");
+    // #8908: the ack anchor is the last CLIENT cell (direction "req"), NEVER a
+    // transient reply row (direction "res"). Reply rows are server-capture
+    // artifacts that a compress fold retires (they are not part of the client's
+    // addressable branch), so anchoring on one makes the next append's anchor
+    // unresolvable the moment a fold spans it (#8908 T9/T10). Walk the view in
+    // order and take the last "req" row's rid.
+    const rows = view.filter((r) => r.msgid !== "egress-system" && r.direction !== "res");
     let baseRid = 0;
     for (let i = rows.length - 1; i >= 0; i--) {
         const r = rows[i]!;
