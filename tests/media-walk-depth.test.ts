@@ -34,3 +34,14 @@ test("iterative traversal preserves sibling media accounting rules", () => {
     });
     assert.equal(mediaBytesOfWireBody(raw), 4 * 4 + 3 * Buffer.byteLength(media));
 });
+
+test("#8409: OpenAI nested image_url OBJECT form is counted via the generic url arm", () => {
+    // dsh-connect-madao / pi-ai emit {"type":"image_url","image_url":{"url":"data:..."}}.
+    // The string-form `image_url` arm does NOT carry this shape — the walker's
+    // generic `typeof v.url === "string"` arm counts the nested url when it
+    // descends into the image_url object. Pin it so a future "optimization"
+    // that drops the generic url arm cannot silently re-bill image bytes as text.
+    const media = "data:image/png;base64,aGVsbG8=";
+    const raw = JSON.stringify({ type: "image_url", image_url: { url: media } });
+    assert.equal(mediaBytesOfWireBody(raw), Buffer.byteLength(media));
+});
