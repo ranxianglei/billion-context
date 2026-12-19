@@ -427,6 +427,14 @@ export interface CompressLoopAdapter {
     ): Record<string, unknown>;
     parseStream(upstream: ReadableStream<Uint8Array>, round: number, opts?: ParseStreamOpts): AsyncGenerator<ParsedStreamEvent>;
     emitText(delta: string): Buffer;
+    // #8920: block/item-structured wires (anthropic, responses) assemble content
+    // by block/item index, so a fresh emitText(tag) block would render AFTER the
+    // text. This splices the record-time acp tag into the FIRST text delta frame so
+    // it leads that block/item. Returns the modified frame, or null when `frame` is
+    // not a splicable text delta (the caller then falls back to emitText). Stateless
+    // wires (openai, google) omit it — their emitText(tag) leading frame already
+    // renders first by arrival order.
+    spliceTagIntoFirstText?(tag: string, frame: Buffer): Buffer | null;
     emitReasoning?(delta: string): Buffer;
     emitToolCall(call: ToolCallEmit): Buffer;
     emitMarker(toolName: string, result: string): Buffer;
@@ -869,8 +877,21 @@ export async function* runCompressLoop(
             if (tag !== null && tag !== "") {
                 const at = firstTextBufIdx >= 0 && firstTextBufIdx < outBuffer.length ? firstTextBufIdx : 0;
                 for (let i = 0; i < at; i++) yield outBuffer[i];
-                yield adapter.emitText(tag);
-                for (let i = at; i < outBuffer.length; i++) yield outBuffer[i];
+                // #8920: block/item-structured wires (anthropic, responses) assemble
+                // content by block/item index — a fresh emitText(tag) block would render
+                // AFTER the text. Splice the tag into the first text delta so it leads.
+                // Stateless wires (openai/google) have no spliceTagIntoFirstText: their
+                // emitText(tag) frame arrives first and renders first (arrival order).
+                const spliced = adapter.spliceTagIntoFirstText && at < outBuffer.length
+                    ? adapter.spliceTagIntoFirstText(tag, outBuffer[at])
+                    : null;
+                if (spliced !== null) {
+                    yield spliced;
+                    for (let i = at + 1; i < outBuffer.length; i++) yield outBuffer[i];
+                } else {
+                    yield adapter.emitText(tag);
+                    for (let i = at; i < outBuffer.length; i++) yield outBuffer[i];
+                }
             } else {
                 for (const c of outBuffer) yield c;
             }

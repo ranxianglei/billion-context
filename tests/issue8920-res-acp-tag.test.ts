@@ -39,7 +39,7 @@ import { createSession } from "../src/session.ts";
 import type { Session } from "../src/session.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import { prependAcpTagToWire } from "../src/server/acp-tag-wire.ts";
-import { runCompressLoop, createOpenaiAdapter } from "../src/loop/index.ts";
+import { runCompressLoop, createOpenaiAdapter, createAnthropicAdapter, createResponsesAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -270,4 +270,120 @@ test("#8920-6: streaming — no tag is prepended when citation() is null (wire u
     const out = await drainStream(makeCtx("s-8920-stream-null", reply), "Hello");
     assert.ok(!out.includes(JSON.stringify(CITATION)), "no record-time tag when citation() is null");
     assert.ok(out.includes(JSON.stringify("Hello")), "the text content still streams");
+});
+
+// #8920-7 — the dual review flagged a "round-2 echo" bug: the client history already
+// carries a record-time tag from a previous turn and the model echoes it at the head
+// of its reply; the concern was the echoed copy surviving onto the wire (double tag)
+// or causing an echo/record asymmetry. The adapter's tag-echo filter strips the
+// echoed copy from the model prose BEFORE the loop sees it (symmetrically for both
+// the record path and the wire path), so flushOut's freshly minted record-time tag is
+// the only tag. This pins that: echo a DIFFERENT tag than the one citation() returns,
+// assert the echoed copy never reaches the wire and exactly one record-time tag leads.
+test("#8920-7: streaming — a tag the model echoes from history is stripped; exactly one record-time tag leads the wire", async () => {
+    // A tag with a DIFFERENT rid than CITATION (m00006 vs m00007) so a surviving echo
+    // is unambiguously detectable.
+    const echoTag = '\x3cacp tokens="41" type="text"\x3em00006\x3c/acp\x3e';
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION } as unknown as MockReply;
+    // The model emits the echoed tag (from history) followed by real content.
+    const out = await drainStream(makeCtx("s-8920-stream-echo", reply), echoTag + "World");
+    const tagFrame = JSON.stringify(CITATION);
+    const echoFrame = JSON.stringify(echoTag);
+    const occurrences = out.split(tagFrame).length - 1;
+    assert.equal(occurrences, 1, `exactly one record-time tag on the wire (the echoed copy is stripped by the adapter), got ${occurrences}:\n${out.slice(0, 400)}`);
+    assert.ok(!out.includes(echoFrame), `the model-echoed tag (rid ${tagRid(echoTag)}) never reaches the wire`);
+    const tagPos = out.indexOf(tagFrame);
+    const textPos = out.indexOf(JSON.stringify("World"));
+    assert.ok(tagPos >= 0 && textPos >= 0 && tagPos < textPos, `the record-time tag leads the content (tag@${tagPos} < text@${textPos})`);
+});
+
+// --- streaming: block/item-structured wires must render the tag FIRST -------
+// #8920 streaming fix: anthropic assembles content by block index and responses
+// by output_index, so a fresh emitText(tag) block/item would render AFTER the
+// text. The fix splices the tag into the first text delta instead. These pin it
+// (the OpenAI-only #8920-5 could not catch the trailing-tag bug).
+
+function sseStream(chunks: string[]): ReadableStream<Uint8Array> {
+    const enc = new TextEncoder();
+    let i = 0;
+    return new ReadableStream<Uint8Array>({ pull(c) { if (i < chunks.length) c.enqueue(enc.encode(chunks[i++])); else c.close(); } });
+}
+const ev = (type: string, data: unknown): string => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+
+function anthropicSse(text: string): ReadableStream<Uint8Array> {
+    return sseStream([
+        ev("message_start", { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 2 } } }),
+        ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+        ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }),
+        ev("content_block_stop", { type: "content_block_stop", index: 0 }),
+        ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } }),
+        ev("message_stop", { type: "message_stop" }),
+    ]);
+}
+
+function responsesSse(text: string): ReadableStream<Uint8Array> {
+    return sseStream([
+        ev("response.created", { type: "response.created", response: { id: "resp_1", status: "in_progress" } }),
+        ev("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", content: [] } }),
+        ev("response.content_part.added", { type: "response.content_part.added", item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "" } }),
+        ev("response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: text }),
+        ev("response.output_text.done", { type: "response.output_text.done", item_id: "msg_1", output_index: 0, content_index: 0, text }),
+        ev("response.content_part.done", { type: "response.content_part.done", item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text } }),
+        ev("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", content: [{ type: "output_text", text }] } }),
+        ev("response.completed", { type: "response.completed", response: { id: "resp_1", status: "completed" } }),
+    ]);
+}
+
+async function drainWith(ctx: ReturnType<typeof makeCtx>, stream: ReadableStream<Uint8Array>, adapter: Parameters<typeof runCompressLoop>[4], body: Record<string, unknown>): Promise<string> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of runCompressLoop(stream, ctx, body, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+        chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+}
+
+/** Parse SSE frames out of a wire string into their data payloads. */
+function parseSseFrames(wire: string): Array<Record<string, unknown>> {
+    const out: Array<Record<string, unknown>> = [];
+    for (const frame of wire.split("\n\n")) {
+        const dataLine = frame.split("\n").find((l) => l.startsWith("data:"));
+        if (!dataLine) continue;
+        const payload = dataLine.replace(/^data:\s?/, "");
+        if (payload === "[DONE]") continue;
+        try { out.push(JSON.parse(payload) as Record<string, unknown>); } catch { /* non-JSON frame */ }
+    }
+    return out;
+}
+
+test("#8920-8: anthropic streaming — the tag is spliced into the first text block; it renders at the head, not as a trailing block", async () => {
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION } as unknown as MockReply;
+    const out = await drainWith(makeCtx("s-8920-anthropic", reply), anthropicSse("Hello"), createAnthropicAdapter({ model: "claude" }), { model: "claude", messages: [], stream: true, max_tokens: 10 });
+    const blocks = new Map<number, string>();
+    for (const obj of parseSseFrames(out)) {
+        const d = obj.delta as Record<string, unknown> | undefined;
+        if (obj.type === "content_block_delta" && d?.type === "text_delta" && typeof d.text === "string") {
+            const idx = obj.index as number;
+            blocks.set(idx, (blocks.get(idx) ?? "") + d.text);
+        }
+    }
+    assert.ok(blocks.size >= 1, `anthropic produced a text block:\n${out.slice(0, 400)}`);
+    const firstIdx = Math.min(...blocks.keys());
+    assert.ok(blocks.get(firstIdx)!.startsWith(CITATION), `the first text block (index ${firstIdx}) starts with the record-time tag; got ${JSON.stringify(blocks.get(firstIdx)!.slice(0, 80))}`);
+    assert.equal(blocks.size, 1, `the tag is spliced into the existing block, not emitted as a new trailing block (indices: ${[...blocks.keys()].sort((a, b) => a - b).join(",")})`);
+});
+
+test("#8920-9: responses streaming — the tag is spliced into the first output_text item; it renders at the head, not as a trailing item", async () => {
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION } as unknown as MockReply;
+    const out = await drainWith(makeCtx("s-8920-responses", reply), responsesSse("Hello"), createResponsesAdapter(), { model: "gpt", messages: [], stream: true });
+    const items = new Map<number, string>();
+    for (const obj of parseSseFrames(out)) {
+        if (obj.type === "response.output_text.delta" && typeof obj.delta === "string") {
+            const idx = (obj.output_index as number) ?? 0;
+            items.set(idx, (items.get(idx) ?? "") + obj.delta);
+        }
+    }
+    assert.ok(items.size >= 1, `responses produced a text item:\n${out.slice(0, 400)}`);
+    const firstIdx = Math.min(...items.keys());
+    assert.ok(items.get(firstIdx)!.startsWith(CITATION), `the first text item (output_index ${firstIdx}) starts with the record-time tag; got ${JSON.stringify(items.get(firstIdx)!.slice(0, 80))}`);
+    assert.equal(items.size, 1, `the tag is spliced into the existing item, not emitted as a new trailing item (output indices: ${[...items.keys()].sort((a, b) => a - b).join(",")})`);
 });

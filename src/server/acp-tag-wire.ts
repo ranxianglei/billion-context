@@ -9,6 +9,11 @@
  * owner's decision it rides verbatim in the content (not a side field); the
  * host strips it when rendering.
  *
+ * A tag the model may echo back from prior history is stripped by the adapter's
+ * tag-echo filter BEFORE this record-time tag is stamped (symmetrically on the
+ * record and wire paths), so the wire carries exactly one tag — this one. The
+ * stamp never depends on what the model echoes; see tests #8920-7.
+ *
  * Each protocol's wire shape is handled defensively: if the expected text field
  * is absent this is a no-op (the tag simply does not ride rather than corrupting
  * a frame the codec does not recognise). The streaming path does not use this —
