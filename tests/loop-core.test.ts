@@ -4,6 +4,7 @@ import type { Config, CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, assignRefs, emptyRefMap, defaultConfig } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 import { runCompressLoop, createResponsesAdapter, createOpenaiAdapter, MAX_LOOP_ROUNDS } from "../src/loop/index.ts";
+import { trimLoopFinalAssistantTail } from "../src/loop/core.ts";
 import { buildSessionCacheReport } from "../src/cache-ledger.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
@@ -684,4 +685,95 @@ test("replay retry: BILI_REPLAY_RETRY_MAX=1 → legacy fail-fast (no retry)", as
         delete process.env.BILI_REPLAY_RETRY_MAX;
         globalThis.fetch = orig;
     }
+});
+
+
+// ── #8629: loop continuation bodies must not end on assistant whitespace ──
+// Anthropic 400s on it; the failed-proxy recovery receipt the loop appends
+// as the final assistant message ends in "\n" by construction, and the
+// inbound-body trim (#8625) never sees loop-built re-requests.
+test("loop #8629: final assistant trailing whitespace is trimmed before send", () => {
+    // recovery-receipt shape: string content ending in a marker newline
+    const receipt: Record<string, unknown> = {
+        messages: [
+            { role: "user", content: "q" },
+            { role: "assistant", content: "\n❌ [ACP] compress FAILED: x\n" },
+        ],
+    };
+    trimLoopFinalAssistantTail(receipt);
+    assert.equal((receipt.messages as Array<{ content: string }>)[1]!.content, "\n❌ [ACP] compress FAILED: x");
+
+    // block shape: prose newline + blank placeholder block
+    const blocks: Record<string, unknown> = {
+        messages: [
+            { role: "user", content: "q" },
+            { role: "assistant", content: [{ type: "text", text: "ok \n" }, { type: "text", text: " " }] },
+        ],
+    };
+    trimLoopFinalAssistantTail(blocks);
+    assert.deepEqual((blocks.messages as Array<{ content: unknown }>)[1]!.content, [{ type: "text", text: "ok" }]);
+
+    // whitespace-only final assistant drops entirely
+    const dropped: Record<string, unknown> = {
+        messages: [
+            { role: "user", content: "q" },
+            { role: "assistant", content: " \n" },
+        ],
+    };
+    trimLoopFinalAssistantTail(dropped);
+    assert.deepEqual(dropped.messages, [{ role: "user", content: "q" }]);
+});
+
+test("loop #8629 boundary: non-text tails, tool_calls and non-final messages untouched", () => {
+    // tool_use tail: the text before it is not the final content
+    const toolTail: Record<string, unknown> = {
+        messages: [
+            { role: "user", content: "q" },
+            {
+                role: "assistant",
+                content: [
+                    { type: "text", text: "ok \n" },
+                    { type: "tool_use", id: "t1", name: "compress", input: {} },
+                ],
+            },
+        ],
+    };
+    trimLoopFinalAssistantTail(toolTail);
+    assert.equal(((toolTail.messages as Array<{ content: Array<{ text: string }> }>)[1]!.content[0]!).text, "ok \n");
+
+    // signed thinking tail rides byte-for-byte (KDD #10)
+    const thinkingTail: Record<string, unknown> = {
+        messages: [
+            { role: "user", content: "q" },
+            {
+                role: "assistant",
+                content: [
+                    { type: "text", text: "ok \n" },
+                    { type: "thinking", thinking: "signed ", signature: "sig-1" },
+                ],
+            },
+        ],
+    };
+    trimLoopFinalAssistantTail(thinkingTail);
+    assert.equal(((thinkingTail.messages as Array<{ content: Array<{ text?: string; thinking?: string }> }>)[1]!.content[1]!).thinking, "signed ");
+
+    // tool_calls carrier is never dropped, even when its text empties
+    const calls: Record<string, unknown> = {
+        messages: [
+            { role: "user", content: "q" },
+            { role: "assistant", content: " ", tool_calls: [{ id: "c1", type: "function", function: { name: "compress", arguments: "{}" } }] },
+        ],
+    };
+    trimLoopFinalAssistantTail(calls);
+    assert.equal((calls.messages as unknown[]).length, 2);
+
+    // non-final assistant trailing whitespace is history, left alone
+    const mid: Record<string, unknown> = {
+        messages: [
+            { role: "assistant", content: "ok \n" },
+            { role: "user", content: "q" },
+        ],
+    };
+    trimLoopFinalAssistantTail(mid);
+    assert.equal((mid.messages as Array<{ content: string }>)[0]!.content, "ok \n");
 });
