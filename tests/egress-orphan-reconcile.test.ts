@@ -88,7 +88,7 @@ const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
  *  ingress before the kernel); these unit tests bypass ingress, so they stamp it
  *  explicitly to exercise the rid-only binding. */
 const TAG = (rid: number, tokens = 177) =>
-    `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+    `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 
 test("record-at-generation: the orphan lands with an EMPTY msgid (no #8452 fault)", () => {
     const st = openStore();

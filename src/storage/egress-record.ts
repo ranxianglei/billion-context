@@ -373,16 +373,58 @@ function reconcileEchoedOrphans(prev: EgressViewRow[], next: EgressViewRow[]): v
             if (bid !== undefined) orphansByHBase.set(egressHBase(bid), { rid: row.rid, direction: row.direction ?? "res" });
         }
     }
-    if (orphansByHBase.size === 0) return;
+    const prevByRid = new Map<number, EgressViewRow>();
+    for (const row of prev) {
+        if (typeof row.rid === "number" && row.rid >= 1 && !prevByRid.has(row.rid)) prevByRid.set(row.rid, row);
+    }
+    // Owner directive 2026-12-19 (no echo in the ledger): a row that comes back
+    // declaring its rid in the leading tag — or an untagged full-resend row
+    // whose content equals a live row once the tag layer and the server-managed
+    // id are ignored — IS that live row. Adopt the recorded row's identity
+    // (rid, msgid, direction) AND bytes, so the rid-only upsert sees an
+    // identical row and emits nothing: the echoed prefix is cut away by rid,
+    // only the fresh tail enters.
+    const consumedPrev = new Set<number>();
     for (const row of next) {
-        if (row.msgid === EGRESS_SYSTEM_MSGID || row.declaredRid !== undefined) continue;
+        if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
+        if (row.declaredRid !== undefined) {
+            const hit = prevByRid.get(row.declaredRid);
+            if (hit === undefined || consumedPrev.has(hit.rid!) || hit.msgid === EGRESS_SYSTEM_MSGID) continue;
+            if (hit.direction !== undefined && row.direction !== undefined && hit.direction !== row.direction) continue;
+            if (!egressEchoContentEq(hit.bytes, row.bytes)) continue;
+            row.rid = hit.rid;
+            row.msgid = hit.msgid;
+            row.direction = hit.direction ?? row.direction;
+            row.bytes = hit.bytes;
+            consumedPrev.add(hit.rid!);
+            continue;
+        }
         const bid = egressRowBytesId(row.bytes);
-        if (bid === undefined || !EGRESS_H_ROOT_RE.test(bid)) continue;
-        const orphan = orphansByHBase.get(egressHBase(bid));
-        if (orphan !== undefined) {
-            row.msgid = "";
-            row.rid = orphan.rid;
-            row.direction = orphan.direction;
+        if (bid !== undefined && EGRESS_H_ROOT_RE.test(bid)) {
+            const orphan = orphansByHBase.get(egressHBase(bid));
+            if (orphan !== undefined && !consumedPrev.has(orphan.rid)) {
+                const hit = prevByRid.get(orphan.rid);
+                if (hit === undefined || !egressEchoContentEq(hit.bytes, row.bytes)) continue;
+                row.msgid = "";
+                row.rid = orphan.rid;
+                row.direction = orphan.direction;
+                row.bytes = hit.bytes;
+                consumedPrev.add(orphan.rid);
+                continue;
+            }
+        }
+        // Untagged full resend (proxy lane): match an unconsumed live row by
+        // content (tag layer and server id ignored). In order, each prev row
+        // binds at most once.
+        for (const hit of prev) {
+            if (hit.msgid === EGRESS_SYSTEM_MSGID || consumedPrev.has(hit.rid!)) continue;
+            if (!egressEchoContentEq(hit.bytes, row.bytes)) continue;
+            row.rid = hit.rid;
+            row.msgid = hit.msgid;
+            row.direction = hit.direction ?? row.direction;
+            row.bytes = hit.bytes;
+            consumedPrev.add(hit.rid!);
+            break;
         }
     }
 }
@@ -495,6 +537,17 @@ function egressDeclaredRid(text: string): number | undefined {
     return typeof rid === "number" && Number.isInteger(rid) && rid >= 1 ? rid : undefined;
 }
 
+/** Owner directive 2026-12-19: the leading acp tag carries the row's direction
+ *  (`dir="res"` on server-captured response rows; absent / `dir="req"` on
+ *  request rows). An echoed line that still carries its `dir="res"` tag is a
+ *  response row coming back — the server reads the direction off the tag so
+ *  the echo binds the res row instead of re-entering as a request row. */
+function egressDeclaredDirection(text: string): "req" | "res" | undefined {
+    const m = LEADING_ACP_TAG_RE.exec(text);
+    if (m === null) return undefined;
+    return /\bdir="res"/.test(m[0]) ? "res" : /\bdir="req"/.test(m[0]) ? "req" : undefined;
+}
+
 /** Build this turn's view rows: [system?] + one row per conversation
  * message. Deterministic over (ids, roles, texts): same inputs → same rows
  * (byte-equal), which is what makes the next diff sparse. `tokens` is a
@@ -587,6 +640,14 @@ export function buildEgressViewRows(
         // id, an h_ fingerprint, or an acp_flow placeholder leave rid unset and
         // enter fresh. partNum (`#pN`) is already split off by elementOfCore.
         const serverRid = EGRESS_R_ROOT_RE.test(elementId) ? Number(elementId.slice(1)) : undefined;
+        const declaredRid = egressDeclaredRid(text);
+        const declaredDir = egressDeclaredDirection(text);
+        // A server-identified row (msgid ""): its identity is the rid its
+        // leading tag declares. Rewrite the bytes id to the canonical `r<rid>`
+        // so an echo of the tagged line is byte-identical to the ledger row.
+        if (declaredRid !== undefined && msgid === "" && !m.orphan) {
+            (record as { id?: unknown }).id = `r${declaredRid}`;
+        }
         rows.push({
             // Record-at-generation orphans carry NO msgid (the client has not
             // echoed them yet; the `h_…` self-hash is forbidden on the log by
@@ -605,12 +666,12 @@ export function buildEgressViewRows(
             // from the msgid "" sentinel (that sentinel means only "no client
             // identity"): the server capture path (orphan) produces 'res',
             // everything the client sent is 'req'.
-            direction: m.direction ?? (m.orphan ? "res" : "req"),
+            direction: m.direction ?? (m.orphan ? "res" : declaredDir ?? "req"),
             // #8774: the rid this row's text DECLARES in its own leading acp
             // tag (the tag stampEgressOpCitations mints from the row's rid at
             // record time — #8759, #8856). Transient — never recorded: the
             // diff's rid-first pass reads it before any content comparison.
-            declaredRid: egressDeclaredRid(text),
+            declaredRid,
             bytes: JSON.stringify(record),
         });
     }
@@ -893,6 +954,27 @@ function egressStripLeadingTagText(text: string): string {
     }
 }
 
+/** Echo comparison: content-equal ignoring the tag layer AND the server-managed
+ *  id (h_ / acp_flow / r<rid>) — an echoed line re-hashed by the kernel differs
+ *  from the ledger row only in that transient fingerprint (a res row's id is
+ *  r<rid>; the echo's is whatever the kernel minted). */
+function egressEchoContentEq(a: string, b: string): boolean {
+    const normalize = (raw: string): string | undefined => {
+        let p: unknown;
+        try { p = JSON.parse(raw); } catch { return undefined; }
+        if (typeof p !== "object" || p === null || Array.isArray(p)) return undefined;
+        const rec = { ...(p as Record<string, unknown>) };
+        const id = rec.id;
+        if (typeof id === "string" && (EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
+        const t = rec.text;
+        if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
+        return JSON.stringify(rec);
+    };
+    const na = normalize(a);
+    const nb = normalize(b);
+    return na !== undefined && nb !== undefined && na === nb;
+}
+
 /** Two recorded rows' bytes are CONTENT-equal when their JSON objects agree
  *  after every leading citation tag is stripped from the text — the tag layer
  *  (additive, record-time, this server's own) never counts as content drift.
@@ -941,6 +1023,14 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
             );
         }
         const rec = egressParseOpRecord(sessionId, op);
+        // Owner directive (2026-12-19): a res row's identity is the server
+        // rid (`r<rid>`), never a content hash — the h_ fingerprint the
+        // reply capture used to carry in bytes.id is rewritten here, the one
+        // place where the row's rid is known.
+        const dir: "req" | "res" = op.type === "I" && op.direction === "res" ? "res" : "req";
+        if (dir === "res" && typeof rec.id === "string" && rec.id !== `r${op.rid}`) {
+            rec.id = `r${op.rid}`;
+        }
         // #8856 exemption: a tool-call core's text IS its wire arguments —
         // every wire parser sets it that way (kernel/src/wire/openai.ts emits
         // `arguments: m.text`; the responses/anthropic/google parsers do the
@@ -951,10 +1041,14 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         if (rec.contentType === "tool-call") continue;
         const text = typeof rec.text === "string" ? rec.text : "";
         const leading = LEADING_ACP_TAG_RE.exec(text);
-        if (leading !== null && refToIndex(leading[1]!) === op.rid) continue; // already canonical — byte-identical
+        // Already canonical: same rid and the right direction. A req tag without
+        // a dir attribute (rows recorded before the dir attribute existed) is
+        // still canonical — never restamp a frozen row (that would be a U).
+        if (leading !== null && refToIndex(leading[1]!) === op.rid && (dir === "req" || leading[0].includes(`dir="res"`))) continue;
+        const body = leading !== null && refToIndex(leading[1]!) === op.rid ? text.slice(leading[0].length) : text;
         const ref = indexToRef(op.rid);
-        const tokens = defaultCountTokens(text) + thinkingTokenValue(rec.thinkingTokens as number | undefined);
-        const stampedText = `${acpTag(ref, tokens, classifyType(rec as unknown as CoreMessage))}\n${text}`;
+        const tokens = defaultCountTokens(body) + thinkingTokenValue(rec.thinkingTokens as number | undefined);
+        const stampedText = `${acpTag(ref, tokens, classifyType(rec as unknown as CoreMessage), undefined, dir)}\n${body}`;
         op.bytes = JSON.stringify({ ...rec, text: stampedText });
         if (op.type === "I") op.tokens = Math.max(1, Math.ceil(stampedText.length / 4));
     }
@@ -1321,22 +1415,10 @@ export function recordEgressGenerationOrphanEx(args: {
     // tag, the retry's freshly-built row does not; equality ignores the tag
     // layer. The id needle keeps the scan cheap (string includes over the
     // view); content equality only runs on id-matching rows.
-    const orphanId = (() => {
-        try {
-            const parsed = JSON.parse(orphanRow.bytes) as { id?: unknown };
-            return typeof parsed.id === "string" ? parsed.id : null;
-        } catch {
-            return null;
-        }
-    })();
-    const orphanIdNeedle = orphanId === null ? null : `"id":${JSON.stringify(orphanId)}`;
-    if (
-        prev.some(
-            (r) =>
-                r.bytes === orphanRow.bytes ||
-                (orphanIdNeedle !== null && r.bytes.includes(orphanIdNeedle) && egressRecordBytesContentEq(r.bytes, orphanRow.bytes)),
-        )
-    ) {
+    // The stored row's id was rewritten to `r<rid>` at stamp time (owner
+    // directive 2026-12-19: a res row's identity is its rid), so the retry's
+    // content compare ignores the server-managed id (egressEchoContentEq).
+    if (prev.some((r) => r.bytes === orphanRow.bytes || egressEchoContentEq(r.bytes, orphanRow.bytes))) {
         return null;
     }
     const ops = diffEgressView(prev, prev.concat(orphanRow), args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
@@ -1429,7 +1511,7 @@ export function updateEgressOrphanRowBytes(args: {
     nowMs: number;
 }): boolean {
     const prev = args.store.egressStateView(args.sessionId);
-    const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
+    const built = buildEgressViewRows([{ ...args.message, id: `r${args.rid}`, orphan: true }], undefined);
     const fullRow = built[0];
     if (fullRow === undefined) return false;
     let found = false;

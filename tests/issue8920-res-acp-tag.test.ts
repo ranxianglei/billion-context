@@ -93,7 +93,7 @@ function tagRid(tag: string): number | null {
 }
 
 // A representative record-time tag, written with \x3c/\x3e escapes per the source rule.
-const CITATION = '\x3cacp tokens="42" type="text"\x3em00007\x3c/acp\x3e';
+const CITATION = '\x3cacp dir="req" tokens="42" type="text"\x3em00007\x3c/acp\x3e';
 
 // --- record path: the tag is extracted from the stamped bytes, not recomputed ----
 
@@ -525,7 +525,7 @@ test("#8920-6: streaming — no tag is prepended when citation() is null (wire u
 test("#8920-7: streaming — a tag the model echoes from history is stripped; exactly one record-time tag leads the wire", async () => {
     // A tag with a DIFFERENT rid than CITATION (m00006 vs m00007) so a surviving echo
     // is unambiguously detectable.
-    const echoTag = '\x3cacp tokens="41" type="text"\x3em00006\x3c/acp\x3e';
+    const echoTag = '\x3cacp dir="req" tokens="41" type="text"\x3em00006\x3c/acp\x3e';
     const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
     // The model emits the echoed tag (from history) followed by real content.
     const out = await drainStream(makeCtx("s-8920-stream-echo", reply), echoTag + "World");
