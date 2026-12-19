@@ -2436,6 +2436,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     res,
                     config: rg,
                     log: (msg) => log("info", msg),
+                    // #8937: the guard's selected output goes through the
+                    // same reply capture as every other Responses lane, so
+                    // its first prose carries the reply RID.
+                    reply,
                 });
                 return;
             }
