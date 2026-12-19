@@ -3315,17 +3315,17 @@ export class UnifiedStore {
      *  client's branch carries its own "" entry there — §14 msgid OPTIONAL).
      *  NULL = the rid was never recorded (never dispatched, or not an I
      *  row). */
-    egressFlowRowsUpToRid(sessionId: string, rid: number): { msgid: string; partNum: number | null }[] | null {
+    egressFlowRowsUpToRid(sessionId: string, rid: number): { msgid: string; partNum: number | null; rid: number }[] | null {
         const anchor = this.db
             .prepare(`SELECT op_seq FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
             .get(sessionId, rid) as { op_seq: number } | undefined;
         if (!anchor) return null;
         const rows = this.db
-            .prepare(`SELECT msgid, part_num FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND direction = 'req' AND op_seq <= ? AND COALESCE(msgid, '') NOT GLOB 'acp_summary_*' ORDER BY op_seq`)
-            .all(sessionId, Number(anchor.op_seq)) as { msgid: string | null; part_num: number | null }[];
+            .prepare(`SELECT rid, msgid, part_num FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND direction = 'req' AND op_seq <= ? AND COALESCE(msgid, '') NOT GLOB 'acp_summary_*' ORDER BY op_seq`)
+            .all(sessionId, Number(anchor.op_seq)) as { rid: number | null; msgid: string | null; part_num: number | null }[];
         return rows
             .filter((r) => r.msgid !== "egress-system")
-            .map((r) => ({ msgid: r.msgid ?? "", partNum: r.part_num }));
+            .map((r) => ({ msgid: r.msgid ?? "", partNum: r.part_num, rid: Number(r.rid) }));
     }
 
     /** 7773: truncate the flow past op_seq — and REBUILD the materialized
