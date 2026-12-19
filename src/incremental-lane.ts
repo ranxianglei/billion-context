@@ -97,13 +97,13 @@ export function incrementalTurnBodyShape(raw: Buffer): boolean {
         && body.model === undefined;
 }
 
-/** Lane-side mirror of wireMessagesLookAnthropic (src/agent/incremental-client.ts — keep the two in sync): the lane ingests with anthropicToCore and re-emits with coreToAnthropic, so only the anthropic wire shape is convertible. OpenAI tool shapes (assistant.tool_calls, role:"tool"/"function", tool_call_id) would be silently dropped or mis-mapped into user text — reject loudly at the boundary instead of trusting every host to pre-filter (#3433). Empty lists PASS here: a pure sticky-system update carries no messages (the client-side predicate rejects them; the empty-without-system case is already a 400 below). */
+/** Lane-side mirror of wireMessagesLookAnthropic (src/agent/incremental-client.ts — keep the two in sync): the lane ingests with anthropicToCore and re-emits with coreToAnthropic, so only the anthropic wire shape is convertible. OpenAI tool shapes (assistant.tool_calls, role:"tool"/"function", tool_call_id) and in-array system/developer messages (#8924 — Anthropic system rides out of band) would be silently dropped or mis-mapped into user text — reject loudly at the boundary instead of trusting every host to pre-filter (#3433). Empty lists PASS here: a pure sticky-system update carries no messages (the client-side predicate rejects them; the empty-without-system case is already a 400 below). */
 function laneMessagesLookAnthropic(messages: unknown): boolean {
     if (!Array.isArray(messages)) return false;
     for (const m of messages) {
         if (m === null || typeof m !== "object") return false;
         const msg = m as { role?: unknown; content?: unknown; tool_calls?: unknown; tool_call_id?: unknown };
-        if (typeof msg.role !== "string" || msg.role === "tool" || msg.role === "function") return false;
+        if (typeof msg.role !== "string" || msg.role === "tool" || msg.role === "function" || msg.role === "system" || msg.role === "developer") return false;
         if (msg.tool_calls !== undefined || msg.tool_call_id !== undefined) return false;
         if (typeof msg.content !== "string" && !Array.isArray(msg.content)) return false;
     }
