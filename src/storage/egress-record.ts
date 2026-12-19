@@ -1312,6 +1312,8 @@ export function recordEgressGenerationOrphanEx(args: {
     nowMs: number;
     /** A new response occurrence needs its own RID, even for identical prose. */
     distinctGeneration?: boolean;
+    /** Preserve projection order when an earlier part arrives after this RID was published. */
+    beforeRid?: number;
 }): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);
     const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
@@ -1341,7 +1343,10 @@ export function recordEgressGenerationOrphanEx(args: {
     ) {
         return null;
     }
-    const ops = diffEgressView(prev, prev.concat(orphanRow), args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
+    const before = args.beforeRid === undefined ? prev.length : prev.findIndex((row) => row.rid === args.beforeRid);
+    if (before < 0) return null;
+    const next = [...prev.slice(0, before), orphanRow, ...prev.slice(before)];
+    const ops = diffEgressView(prev, next, args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
     if (ops.length === 0) return null;
     // #8856: mint the citation tag into the batch and assert the owner's two
     // invariants before any write — the res row lands tagged with its own rid

@@ -202,6 +202,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         tool(key: string, toolName: string, toolCallId: string, text: string) {
             put(key, { id: `reply_${key}`, role: "assistant", contentType: "tool-call", toolName, toolCallId, text });
         },
+        setText(key: string, text: string) {
+            put(key, { id: `reply_${key}`, role: "assistant", contentType: "text", text });
+        },
         replace(next: CoreMessage[], keys?: ReadonlyMap<CoreMessage, string>) {
             const previous = [...messages.entries()];
             messages.clear();
@@ -364,7 +367,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         const view = egressStore.egressStateView(session.id);
                         if (view.length > 0) {
                             const nowMs = Date.now();
+                            let beforeRid = earlyRid ?? undefined;
                             for (const [key, entry] of messages) {
+                                if (key === earlyKey) beforeRid = undefined;
                                 const m = restampForJoin(protocol, entry.message);
                                 const base = baseIdOfCore(m);
                                 if (base === null) continue;
@@ -401,6 +406,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     message: { ...m, id: base, orphan: true },
                                     nowMs,
                                     distinctGeneration: true,
+                                    beforeRid,
                                 });
                                 // Remember the rid the reply body is recorded
                                 // with. The first text part wins over later text

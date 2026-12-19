@@ -99,6 +99,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
     let releaseEof = () => {};
     let incompleteResponsesProjection = false;
     let reorderedResponsesProjection = false;
+    let cutAfterTextDone = false;
+    let incompleteTerminal = false;
+    let cutAfterSecondary = false;
     const sse = (frames: readonly unknown[]) => frames.map((f) => `data: ${typeof f === "string" ? f : JSON.stringify(f)}\n\n`).join("");
     const upstream = http.createServer(async (req, res) => {
         const chunks: Buffer[] = [];
@@ -118,13 +121,20 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
         res.writeHead(200, { "content-type": "text/event-stream" }).write(sse(reorderedResponsesProjection ? fixture.start.map(atIndexOne) : fixture.start));
         releaseTail = () => {
             const end = fixture.wire !== "responses" ? fixture.end : incompleteResponsesProjection
-                ? [fixture.end[1], fixture.end[2], { type: "response.completed", response: { ...response, output: [{ id: "reason1", type: "reasoning", summary: [], content: [] }] } }]
+                ? [fixture.end[0], { ...fixture.end[0], content_index: 1, delta: "ephemeral" },
+                    { ...fixture.end[1], text: "" }, { ...fixture.end[2], part: { type: "output_text", text: "" } },
+                    { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ type: "output_text", annotations: [annotation] }, { type: "output_text", text: "" }] }] } }]
+                : incompleteTerminal ? [{ type: "response.incomplete", response: { ...response, status: "incomplete" } }]
+                : cutAfterTextDone ? [fixture.end[1], { type: "response.output_item.added", output_index: 1, item: { ...terminalItem, content: [] } }]
                 : reorderedResponsesProjection
                     ? [...fixture.end.slice(0, 4).map(atIndexOne), { type: "response.completed", response: { ...response, output: [terminalItem, item] } }]
                     : [fixture.end[0], fixture.end[5], ...fixture.end.slice(1, 5)];
-            res.write(sse(fixture.wire === "openai" ? end.slice(0, 1) : end));
+            const secondary = fixture.wire === "openai"
+                ? [{ choices: [{ index: 1, delta: {}, finish_reason: "stop" }] }]
+                : fixture.wire === "google" ? [{ candidates: [{ index: 1, content: { role: "model", parts: [] }, finishReason: "STOP" }] }] : [];
+            res.write(sse([...secondary, ...(cutAfterSecondary ? [] : fixture.wire === "openai" ? end.slice(0, 1) : end)]));
         };
-        releaseEof = () => res.end(fixture.wire === "openai" ? sse(["[DONE]"]) : undefined);
+        releaseEof = () => res.end(fixture.wire === "openai" && !cutAfterSecondary ? sse(["[DONE]"]) : undefined);
     });
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
@@ -151,11 +161,16 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             assert.equal(JSON.parse(row.bytes).text, `${tag[0]}\n${prose}`);
             return tag[0];
         };
-        for (const fixture of cases) for (const mode of fixture.wire === "responses" ? ["JSON", "SSE", "SSE with partial projections", "SSE with terminal-only preceding item"] : ["JSON", "SSE"]) {
+        for (const fixture of cases) for (const mode of ["JSON", "SSE", ...(fixture.wire === "responses"
+            ? ["SSE with partial projections", "SSE with terminal-only preceding item", "SSE cut after text done", "SSE incomplete terminal"]
+            : fixture.wire === "openai" ? ["SSE cut after secondary finishes"] : [])]) {
             await t.test(`${fixture.wire} ${mode}`, async () => {
                 const stream = mode !== "JSON";
                 incompleteResponsesProjection = mode === "SSE with partial projections";
                 reorderedResponsesProjection = mode === "SSE with terminal-only preceding item";
+                cutAfterTextDone = mode === "SSE cut after text done";
+                incompleteTerminal = mode === "SSE incomplete terminal";
+                cutAfterSecondary = mode === "SSE cut after secondary finishes";
                 const sid = `8932-${fixture.wire}-${mode.replaceAll(" ", "-")}`;
                 const path = stream && "streamPath" in fixture ? fixture.streamPath : fixture.path;
                 const msg = fixture.wire === "google" ? { role: "user", parts: [{ text: "hello" }] } : { role: "user", content: "hello" };
@@ -195,7 +210,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         const event = JSON.parse(data);
                         const ref = event.annotation ?? event.part?.annotations?.[0] ?? event.item?.content?.[0]?.annotations?.[0] ?? event.response?.output?.[0]?.content?.[0]?.annotations?.[0];
                         if (ref) citationOffsets.push([ref.start_index, ref.end_index]);
-                        if (event.type === "message_stop" || event.type === "response.completed" || event.candidates?.[0]?.finishReason || event.choices?.[0]?.finish_reason) terminal = true;
+                        const candidate = event.candidates?.[0];
+                        const choice = event.choices?.[0];
+                        if (event.type === "message_stop" || event.type === "response.completed" || (candidate?.index === 0 && candidate.finishReason) || (choice?.index === 0 && choice.finish_reason)) terminal = true;
                         return visible(fixture.wire, event).filter(Boolean);
                     }) };
                 };
@@ -208,6 +225,20 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                     }
                     const tag = checkRow(sid, head, first);
                     releaseTail();
+                    if (cutAfterTextDone || incompleteTerminal || cutAfterSecondary) {
+                        releaseEof();
+                        const tail: string[] = [];
+                        for (;;) {
+                            const chunk = await read();
+                            tail.push(...chunk.prose);
+                            if (chunk.done) break;
+                        }
+                        assert.deepEqual(tail, cutAfterSecondary ? [] : [tag + first + second]);
+                        assert.equal(terminal, false);
+                        const expected = cutAfterSecondary ? first : first + second;
+                        checkRow(sid, tag + expected, expected);
+                        return;
+                    }
                     const tail: string[] = [];
                     while (!terminal) {
                         const chunk = await read();
@@ -215,7 +246,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         tail.push(...chunk.prose);
                     }
                     if (incompleteResponsesProjection) {
-                        assert.deepEqual(tail, Array(3).fill(tag + first + second));
+                        assert.deepEqual(tail, [second, "ephemeral", ...Array(3).fill(tag + first + second)]);
                     } else if (reorderedResponsesProjection) {
                         const full = tag + first + second;
                         assert.deepEqual(tail, [second, full, full, full, terminalProse, full]);
@@ -223,9 +254,18 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         assert.equal(tail[0], second);
                         assert.deepEqual(tail.slice(1), fixture.wire === "responses" ? Array(4).fill(tag + first + second) : []);
                     }
-                    checkRow(sid, tag + first + second, first + second);
+                    // Responses' codec joins its two output_text slots with a newline.
+                    const projectedText = first + second + (incompleteResponsesProjection ? "\n" : "");
+                    checkRow(sid, tag + projectedText, projectedText);
+                    if (reorderedResponsesProjection) {
+                        const { rebuildAppendPrefix } = await import("../src/server/envelope.js");
+                        const rid = refToIndex(LEADING_ACP_TAG_RE.exec(tag)![1]!);
+                        assert.ok(rid !== null);
+                        const { prefix } = rebuildAppendPrefix(sid, rid);
+                        assert.deepEqual(prefix.filter((m) => m.role === "assistant").map((m) => m.text?.replace(LEADING_ACP_TAG_RE, "").trimStart()), [terminalProse, first + second]);
+                    }
                     if (fixture.wire === "responses" && !reorderedResponsesProjection) {
-                        assert.deepEqual(citationOffsets, Array(incompleteResponsesProjection ? 2 : 4).fill([tag.length, tag.length + 5]));
+                        assert.deepEqual(citationOffsets, Array(incompleteResponsesProjection ? 1 : 4).fill([tag.length, tag.length + 5]));
                     }
                     releaseEof();
                     while (!(await read()).done) { /* drain */ }
