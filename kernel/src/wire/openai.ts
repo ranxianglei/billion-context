@@ -72,10 +72,20 @@ type Flat = { msgs: BiliMessage[]; systemText: string };
  *  covered it removed the model's system prompt from the rebuilt wire
  *  entirely. Mid-conversation system messages (rare, host-synthetic) stay in
  *  the fold space unchanged. */
-export function openaiToCore(body: OpenAIRequestBody): Flat {
+export function openaiToCore(body: OpenAIRequestBody, opts: { egressPlaneOn?: boolean } = {}): Flat {
   const msgs: BiliMessage[] = [];
   const systemParts: string[] = [];
   const clusters = new ClusterCounter();
+  // #8781: on the egress plane the codec must NOT mint h_ content-hash ids —
+  // row identity is the flow rid. `cid` threads egressPlaneOn in so an id-less
+  // message gets the transient positional placeholder (acp_flow/_N) that
+  // stampEgressRids later rewrites to r<rid>.
+  const cid = (
+    role: string,
+    contentType: string,
+    text: string,
+    o: { toolName?: string; mediaFingerprint?: string } = {},
+  ) => deriveCanonicalMessageId(role, contentType, text, { ...o, egressPlaneOn: opts.egressPlaneOn });
   // Backfill toolName onto role:"tool" results from their paired tool_call —
   // kernel guards are name-based. Not part of the identity seed (id stability).
   const toolNames = new Map<string, string>();
@@ -94,7 +104,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
         // byte-exact (structured parts — DSH tool_addition-style blocks —
         // survive instead of being stringContent-flattened away). Kernel
         // text ops (truncation, matching) still ride `text`.
-        const base = deriveCanonicalMessageId(
+        const base = cid(
           m.role,
           "text",
           stringContent(m.content),
@@ -126,7 +136,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
         // mapped such messages to stringContent(content) === "" with no
         // sidecars, and ids seeded from "" stay identical.
         if (typeof m.content === "string" || m.content == null || !Array.isArray(m.content)) {
-          const base = deriveCanonicalMessageId(
+          const base = cid(
             "user",
             "text",
             typeof m.content === "string" ? m.content : "",
@@ -144,7 +154,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
         let sawText = false;
         for (const part of m.content) {
           if (typeof part === "string") {
-            const base = deriveCanonicalMessageId("user", "text", part);
+            const base = cid("user", "text", part);
             lastTextCore = {
               id: clusters.next(base),
               role: "user",
@@ -156,7 +166,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
             continue;
           }
           if (part?.type === "text" && typeof part.text === "string") {
-            const base = deriveCanonicalMessageId("user", "text", part.text);
+            const base = cid("user", "text", part.text);
             lastTextCore = {
               id: clusters.next(base),
               role: "user",
@@ -172,7 +182,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
               (part as { image_url?: { url?: unknown } }).image_url?.url;
             const parsed =
               typeof url === "string" ? parseDataUrl(url) : undefined;
-            const base = deriveCanonicalMessageId("user", "text", CANONICAL_IMAGE_TEXT, {
+            const base = cid("user", "text", CANONICAL_IMAGE_TEXT, {
               // #3751: payload-addressed ids — data images hash their bytes,
               // URL images degrade to the URL string.
               mediaFingerprint: imageMediaFingerprint(
@@ -225,7 +235,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
               ...(host.rawOpenaiContentParts ?? []),
             ];
           } else {
-            const base = deriveCanonicalMessageId("user", "text", "", {
+            const base = cid("user", "text", "", {
               // #3751: the legacy plural core gets the ordered join of its
               // image fingerprints (if any) — zero images keeps the legacy id.
               mediaFingerprint: imageFingerprintsOfParts(leadingOpaque).join(",") || undefined,
@@ -267,7 +277,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
         // thinking models reject the key's absence, not its emptiness.
         const blankEcho = fieldPresent && reasoning.length === 0;
         if (reasoning) {
-          const base = deriveCanonicalMessageId(
+          const base = cid(
             "assistant",
             "reasoning",
             reasoning,
@@ -281,7 +291,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
           });
         }
         if (text) {
-          const base = deriveCanonicalMessageId("assistant", "text", text);
+          const base = cid("assistant", "text", text);
           msgs.push({
             id: clusters.next(base),
             role: "assistant",
@@ -296,7 +306,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
             // (transport plumbing, not content). `text` keeps the host's
             // verbatim arguments string so coreToOpenai rebuilds it
             // byte-stable.
-            const base = deriveCanonicalMessageId(
+            const base = cid(
               "assistant",
               "tool-call",
               canonicalToolArgs(tc.function.arguments ?? ""),
@@ -319,7 +329,7 @@ export function openaiToCore(body: OpenAIRequestBody): Flat {
       case "tool": {
         // #3642: canonical result identity = toolName + text; the wire
         // tool_call_id is out of the seed (transport plumbing).
-        const base = deriveCanonicalMessageId(
+        const base = cid(
           "tool",
           "tool-result",
           stringContent(m.content),
