@@ -3327,7 +3327,10 @@ export function prepareCountTokens(
 ): Prepared {
     const sessionId = session.id;
     try {
-        const { msgs, cacheControls } = anthropicToCore(parsed);
+        // #8781: thread the egress-plane flag so an idless body mints the transient
+        // flow placeholder (acp_flow) instead of an h_ content hash; stampEgressRids
+        // below rewrites it to the prospective r<rid> before the kernel tripwire.
+        const { msgs, cacheControls } = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // Read-only preview: same render strategy as the anthropic main lane
         // (#8523), so the returned count matches what is actually forwarded.
         // #8781 follow-up: the plane is ARMED here (egressPlaneOn), and an idless body
