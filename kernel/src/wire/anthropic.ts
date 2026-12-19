@@ -97,10 +97,20 @@ export function buildSystem(
 
 type Flat = { msgs: BiliMessage[]; cacheControls: Map<string, unknown> };
 
-export function anthropicToCore(body: AnthropicRequestBody): Flat {
+export function anthropicToCore(body: AnthropicRequestBody, opts: { egressPlaneOn?: boolean } = {}): Flat {
   const msgs: BiliMessage[] = [];
   const cacheControls = new Map<string, unknown>();
   const clusters = new ClusterCounter();
+  // #8781: on the egress plane the codec must NOT mint h_ content-hash ids —
+  // row identity is the flow rid. `cid` derives the id with egressPlaneOn
+  // threaded in, so an id-less message gets the transient positional
+  // placeholder (acp_flow/_N) that stampEgressRids later rewrites to r<rid>.
+  const cid = (
+    role: string,
+    contentType: string,
+    text: string,
+    o: { toolName?: string; mediaFingerprint?: string } = {},
+  ) => deriveCanonicalMessageId(role, contentType, text, { ...o, egressPlaneOn: opts.egressPlaneOn });
   // Backfill toolName onto tool-results from their paired tool_use: the wire
   // format only carries the call id on results, but kernel guards
   // (excludeTools / protectedTools / isNeverPreserveRecent) are name-based.
@@ -112,7 +122,7 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
     // re-deriving the converter's block-split behavior.
     const before = msgs.length;
     if (m.role === "system") {
-      const core = systemMessageCore(m, clusters);
+      const core = systemMessageCore(m, clusters, opts.egressPlaneOn === true);
       core.wireIndex = wireIndex;
       msgs.push(core);
       // Harvest the client's breakpoint like any text block's: the host's
@@ -132,7 +142,7 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
           // #3642 canonical identity: the 5-slot seed keeps its layout with
           // the toolCallId slot empty, so text ids are byte-identical to the
           // legacy derivation (zero churn on the busiest lane).
-          const base = deriveCanonicalMessageId(m.role, "text", b.text);
+          const base = cid(m.role, "text", b.text);
           const id = clusters.next(base);
           msgs.push({ id, role: m.role, contentType: "text", text: b.text });
           if (b.cache_control) cacheControls.set(id, b.cache_control);
@@ -144,7 +154,7 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
           // plumbing, not content; the ClusterCounter's `_N` keeps duplicate
           // calls distinct. `text` KEEPS the host's insertion order so
           // coreToAnthropic rebuilds byte-stable input objects.
-          const base = deriveCanonicalMessageId(
+          const base = cid(
             "assistant",
             "tool-call",
             canonicalToolArgs(safeStringify(b.input)),
@@ -180,7 +190,7 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
           // the paired tool_use above; a result whose call is not in this
           // pass keeps an empty toolName slot.
           const name = toolNames.get(b.tool_use_id);
-          const base = deriveCanonicalMessageId("tool", "tool-result", text, {
+          const base = cid("tool", "tool-result", text, {
             toolName: name,
           });
           const id = clusters.next(base);
@@ -198,7 +208,7 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
           break;
         }
         case "thinking": {
-          const base = deriveCanonicalMessageId(
+          const base = cid(
             "assistant",
             "reasoning",
             b.thinking,
@@ -229,7 +239,7 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
                   imageBase64: source.data,
                 }
               : {};
-          const base = deriveCanonicalMessageId(m.role, "text", CANONICAL_IMAGE_TEXT, {
+          const base = cid(m.role, "text", CANONICAL_IMAGE_TEXT, {
             // #3751: payload-addressed ids — base64 source hashes its bytes,
             // URL source degrades to the URL string, unknown shapes keep the
             // shared legacy base.
@@ -258,7 +268,7 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
           // modified"). Dropping it here silently rewrites that message, so it
           // rides the sidecar exactly like images (#366) — coreToAnthropic
           // re-emits rawAnthropicBlock verbatim.
-          const base = deriveCanonicalMessageId(
+          const base = cid(
             m.role,
             "text",
             CANONICAL_REDACTED_THINKING_TEXT,
@@ -282,7 +292,7 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
           const unknownType = (b as { type?: unknown }).type;
           const label =
             typeof unknownType === "string" ? `[${unknownType}]` : "[unknown]";
-          const base = deriveCanonicalMessageId(m.role, "text", label);
+          const base = cid(m.role, "text", label);
           msgs.push({
             id: clusters.next(base),
             role: m.role,
@@ -308,11 +318,14 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
 function systemMessageCore(
   m: AnthropicSystemMessage,
   clusters: ClusterCounter,
+  egressPlaneOn: boolean,
 ): BiliMessage {
   const label = systemMessageText(m);
   // A single-text-block message keeps the legacy per-block id (zero churn
-  // for Claude Code's trailing environment message).
-  const base = deriveCanonicalMessageId("system", "text", label);
+  // for Claude Code's trailing environment message). #8781: on the egress
+  // plane this is the transient placeholder (cid is not in scope here), so
+  // egressPlaneOn is threaded explicitly.
+  const base = deriveCanonicalMessageId("system", "text", label, { egressPlaneOn });
   return {
     id: clusters.next(base),
     role: "system",
