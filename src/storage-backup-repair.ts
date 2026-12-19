@@ -121,8 +121,14 @@ function openReadOnly(path: string): RoDb {
     return new (require(SQLITE_SPEC).DatabaseSync)(path, { readOnly: true }) as RoDb;
 }
 
-/** quick_check as a verdict: empty result = ok. A corruption-shaped THROW
- *  is a FAIL verdict (same classification as the integrity worker). */
+/** quick_check as a verdict: empty result = ok. `corrupt` means "there IS
+ *  evidence of corruption" — either a corruption-shaped THROW (same
+ *  classification as the integrity worker) or quick_check integrity error
+ *  rows (a broken structure returns one row per violation, never `ok`). A
+ *  probe that could not RUN at all (lock, permission, I/O error) throws a
+ *  non-corruption error and stays `corrupt:false` — no evidence either way
+ *  (#8368: the repair gate refuses on that, since a locked index may be
+ *  perfectly healthy). */
 export function quickCheckVerdict(path: string): { ok: boolean; detail: string; corrupt: boolean } {
     let db: RoDb;
     try {
@@ -137,8 +143,11 @@ export function quickCheckVerdict(path: string): { ok: boolean; detail: string; 
         const rows = db.prepare("PRAGMA quick_check").all() as Array<Record<string, unknown>>;
         const detail = rows.map((r) => String(r.quick_check ?? "")).join(" ").trim();
         // A healthy db returns the single row `ok`; a corrupt one returns
-        // one error row per broken structure (never `ok`).
-        return { ok: detail === "" || detail === "ok", detail, corrupt: false };
+        // one error row per broken structure (never `ok`). Those rows ARE
+        // the corruption evidence the repair gate keys on (#8368) — a
+        // lock/access failure THROWS instead, so it never lands here.
+        const healthy = detail === "" || detail === "ok";
+        return { ok: healthy, detail, corrupt: !healthy };
     } catch (err) {
         const m = String((err as Error)?.message ?? err);
         const c = String((err as { code?: unknown })?.code ?? "").toUpperCase();
@@ -903,6 +912,15 @@ export async function runStorageRepairCommand(opts: { from?: string; dir?: strin
     const current = quickCheckVerdict(dbPath);
     if (current.ok) {
         return fail(`the current index.db PASSES quick_check — nothing to repair; refusing to replace a healthy index with a backup that may be older. To roll back to a backup deliberately: stop bili, rename index.db{,-wal,-shm} aside by hand, then put the backup in place`);
+    }
+    // #8368: a probe that could not READ the index (lock, permission, I/O)
+    // is NOT evidence of corruption. Quarantining and replacing on that
+    // basis would discard a possibly-healthy index (and its newer sessions)
+    // for an older backup. Refuse and let the operator resolve the access
+    // problem first. Integrity error rows and corruption-shaped throws set
+    // `corrupt` and fall through to the repair paths below.
+    if (!current.corrupt) {
+        return fail(`refused: the integrity probe could not read ${dbPath} (${current.detail}) but found NO evidence of corruption — refusing to quarantine or replace a possibly-healthy index. Resolve the lock/access problem (stop whatever holds the file), then re-run; nothing was touched`);
     }
     if (opts.from) return repairWithBackup(dir, dbPath, opts.from, !!opts.json, ts);
     return salvageNoBackup(dir, dbPath, !!opts.json, ts);

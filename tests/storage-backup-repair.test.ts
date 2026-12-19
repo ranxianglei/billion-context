@@ -572,3 +572,70 @@ test("repair refuses while another live process holds index.db.lock", { skip: SK
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("quickCheckVerdict: quick_check integrity error rows ARE corruption evidence (#8368)", { skip: SKIP_NO_ENGINE }, () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = buildSeedDb(dir);
+        // The deterministic dup-cell-pointer shape makes quick_check emit
+        // integrity error rows ("Rowid out of order" / "Multiple uses for
+        // byte N") — real corruption, surfaced as ROWS not a throw.
+        corruptDuplicateCellPointer(dbPath, "sessions");
+        const v = quickCheckVerdict(dbPath);
+        assert.equal(v.ok, false, "a corrupted index must fail quick_check");
+        assert.equal(v.corrupt, true, `quick_check integrity rows are corruption evidence, not a clean fail: ${v.detail}`);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("repair refuses a LOCKED index the probe cannot read — no corruption evidence, nothing touched (#8368)", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    let writer: ReturnType<typeof openSqliteDatabase>["db"] | null = null;
+    try {
+        const dbPath = buildSeedDb(dir);
+        // Back up the healthy 3-session state FIRST — it is now OLDER than
+        // whatever the live writer commits next.
+        const bak = await runStorageBackupCommand({ dir, json: true });
+        assert.equal(bak.code, 0, bak.text);
+        const backupPath = (JSON.parse(bak.text) as { backup: string }).backup;
+
+        // A live writer holds an EXCLUSIVE lock and has committed a NEWER
+        // session. The raw driver writes no index.db.lock, so the #4175 pid
+        // gate stays silent and the verdict gate is what must refuse.
+        writer = openSqliteDatabase(dbPath).db;
+        writer.prepare("INSERT INTO sessions (session_id, protocol, status, created_at, updated_at, meta_json, stats_json) VALUES (?, ?, 'active', ?, ?, '{}', ?)")
+            .run("s9-newer", "openai", Date.now(), Date.now(), "{}");
+        writer.exec("BEGIN EXCLUSIVE"); // hold the lock through the repair call
+
+        const r = await runStorageRepairCommand({ dir, from: backupPath });
+        assert.equal(r.code, 1, `a locked-but-not-corrupt index must be refused: ${r.text}`);
+        assert.match(r.text, /refused/i);
+        assert.match(r.text, /no evidence of corruption/i);
+        assert.equal(listQuarantined(dir).length, 0, "a refused repair must not quarantine anything");
+
+        // Release the lock and confirm the newer session survived: the
+        // healthy index was NOT replaced by the older backup.
+        writer.exec("ROLLBACK");
+        writer.close();
+        writer = null;
+        const v = quickCheckVerdict(dbPath);
+        assert.equal(v.ok, true, `the untouched index must still be healthy: ${v.detail}`);
+        const ro = openSqliteDatabase(dbPath);
+        try {
+            const ids = (ro.db.prepare("SELECT session_id FROM sessions ORDER BY session_id").all() as Array<{ session_id: string }>).map((x) => x.session_id);
+            assert.deepEqual(ids, ["s0-seed", "s1-seed", "s2-seed", "s9-newer"], "the newer session is intact");
+        } finally {
+            ro.db.close();
+        }
+    } finally {
+        if (writer) {
+            try {
+                writer.close();
+            } catch {
+                /* already gone */
+            }
+        }
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
