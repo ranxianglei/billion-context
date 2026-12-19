@@ -17,7 +17,8 @@
  * Each protocol's wire shape is handled defensively: if the expected text field
  * is absent this is a no-op (the tag simply does not ride rather than corrupting
  * a frame the codec does not recognise). The streaming path does not use this —
- * it prepends via adapter.emitText in the compress loop's buffer flush.
+ * it mints the rid on the first text chunk and prepends the tag there (see
+ * core.ts emitTextFrameLive), so no end-of-turn buffer is involved.
  */
 export function prependAcpTagToWire(json: Record<string, unknown>, protocol: string | undefined, tag: string): void {
     const asArray = (v: unknown): Array<Record<string, unknown>> | undefined =>

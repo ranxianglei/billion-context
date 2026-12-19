@@ -878,13 +878,17 @@ export async function* runCompressLoop(
         // (block/item-structured wires — anthropic, responses — where a fresh
         // leading frame would assemble AFTER the text) or as a leading frame
         // (stateless wires — openai, google — arrival order is render order).
-        // A null mint (egress plane off / no store / recording fault) yields the
-        // frame untagged: a recording failure never breaks the response path.
+        // A null mint (egress plane off / no store / a transient recording fault)
+        // yields the frame untagged and leaves firstTextFrameSent false so the NEXT
+        // text frame retries — a single transient fault must not stream the whole
+        // turn untagged while save() still records a tagged row (the wire would
+        // silently lose the rid). A permanent null (egress plane off) retries cheaply
+        // and stays untagged, which is correct: there is no row to point at.
         function* emitTextFrameLive(frame: Buffer): Generator<Buffer, void, undefined> {
             if (!firstTextFrameSent) {
-                firstTextFrameSent = true;
                 const tag = ctx.reply?.mintEarly() ?? null;
                 if (tag !== null && tag !== "") {
+                    firstTextFrameSent = true;
                     const spliced = adapter.spliceTagIntoFirstText ? adapter.spliceTagIntoFirstText(tag, frame) : null;
                     if (spliced !== null) {
                         yield spliced;

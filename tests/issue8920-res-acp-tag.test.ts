@@ -250,6 +250,89 @@ test("#8920-12: interrupted turn — foldEarly folds the FULL streamed text into
     assert.equal(reply.citation(), tag, "citation() is the early tag the wire prepends");
 });
 
+// #8920-13 — review HIGH #1 regression: the reply exceeds HANDOFF_REPLY_MAX_BYTES
+// mid-stream and put() discards it, but the early row's wire tag is ALREADY on the
+// wire. Without a fold at discard the row would be left holding only the first
+// chunk (a dangling partial row under a live tag). discard() now folds the current
+// content into the early row BEFORE clearing, so the row holds the reply up to the
+// cap (realistic streaming = many small deltas, so the accumulated text is large).
+test("#8920-13: cap-discard after mint folds the reply up to the cap into the early row (no dangling first-chunk-only row)", () => {
+    const st = openStore();
+    const sid = "s-8920-cap-discard";
+    const session = createSession(sid);
+    session.stats.requests = 1;
+    turn(st, sid, [M(H(5), "q")]);
+    const reply = createHandoffReply(session);
+    // First text chunk: mint the rid (partial row) — the wire tag goes out NOW.
+    reply.append("0", "text", "Hel");
+    const tag = reply.mintEarly();
+    assert.ok(tag !== null, "mintEarly minted a tag");
+    const earlyRid = tagRid(tag!);
+    assert.ok(earlyRid !== null && earlyRid > 0, `an early rid was issued: ${earlyRid}`);
+    // Stream many deltas until the reply exceeds HANDOFF_REPLY_MAX_BYTES (1.5 MB)
+    // and put() discards it. 50 KB deltas: the cap trips around delta ~30; later
+    // appends are no-ops (discarded). At the trip, `messages` holds ~1.5 MB and
+    // discard()'s fold records it into the early row.
+    const chunk = "y".repeat(50_000);
+    for (let i = 0; i < 40; i++) reply.append("0", "text", chunk);
+    // The early row must NOT be left holding only the first chunk. The fold at
+    // discard recorded the accumulated reply (up to the cap) into it.
+    const view = st.egressStateView(sid);
+    const row = view.find((r) => r.rid === earlyRid);
+    assert.ok(row !== undefined, "the early row (rid) is still in the view (not retired)");
+    const rowText = JSON.parse(row!.bytes).text as string;
+    // Without the discard-fold this would be ~44 bytes ("Hel" + tag); the fold makes
+    // it the full accumulated reply (well over the cap's worth of text).
+    assert.ok(rowText.length > 100_000, `the early row holds the reply up to the cap, not just the first chunk (len=${rowText.length})`);
+    const rowTag = LEADING_ACP_TAG_RE.exec(rowText)?.[0] ?? null;
+    assert.ok(rowTag !== null, "the row carries a leading tag");
+    assert.equal(tagRid(rowTag!), earlyRid, "the row's tag rid equals the early rid (wire tag stays valid)");
+});
+
+// #8920-14 — review HIGH #2 regression: a new request lands on the session while
+// this turn is still streaming (the client cancels a slow generation and resends —
+// the exact scenario #8920 targets). save()'s requests/lastMessages guards would
+// make the end-of-turn fold a no-op and strand a partial row under a live wire tag.
+// foldEarly() deliberately does NOT re-check those guards (the early row belongs to
+// THIS turn; updateEgressOrphanRowBytes rewrites it BY RID and never consults the
+// snapshot), so the fold still completes the row.
+test("#8920-14: interleaved request mid-stream — foldEarly STILL folds the early row (guards no longer strand a partial row)", () => {
+    const st = openStore();
+    const sid = "s-8920-interleaved";
+    const session = createSession(sid);
+    session.stats.requests = 1;
+    turn(st, sid, [M(H(5), "q")]);
+    const reply = createHandoffReply(session);
+    // First text chunk: mint the rid (partial row) — the wire tag goes out NOW.
+    reply.append("0", "text", "Hel");
+    const tag = reply.mintEarly();
+    assert.ok(tag !== null, "mintEarly minted a tag");
+    const earlyRid = tagRid(tag!);
+    assert.ok(earlyRid !== null && earlyRid > 0, `an early rid was issued: ${earlyRid}`);
+    // More text streams in.
+    reply.append("0", "text", "lo world");
+    // An interleaved request lands mid-stream: a new request bumps stats.requests
+    // while this turn is still running. (The review's probe D used exactly this
+    // signal; foldEarly no longer re-checks requests/lastMessages, so the fold
+    // still completes the early row.)
+    session.stats.requests = 2;
+    // The turn ends (interrupted); the finally calls foldEarly. It MUST still fold
+    // the early row — leaving it at "Hel" under a live wire tag is the regression.
+    reply.foldEarly();
+    const view = st.egressStateView(sid);
+    const fullRows = view.filter((r) => {
+        try { return typeof JSON.parse(r.bytes).text === "string" && (JSON.parse(r.bytes).text as string).includes("Hello world"); } catch { return false; }
+    });
+    assert.equal(fullRows.length, 1, `exactly one row holds the full streamed text after foldEarly under an interleaved request, got ${fullRows.length}`);
+    const row = view.find((r) => r.rid === earlyRid);
+    assert.ok(row !== undefined, "the early row (rid) is still in the view (not retired)");
+    const rowText = JSON.parse(row!.bytes).text as string;
+    assert.ok(rowText.includes("Hello world"), `the early row holds the FULL text despite the interleaved request:\n${rowText.slice(0, 200)}`);
+    const rowTag = LEADING_ACP_TAG_RE.exec(rowText)?.[0] ?? null;
+    assert.ok(rowTag !== null, "the row carries a leading tag");
+    assert.equal(tagRid(rowTag!), earlyRid, "the row's tag rid equals the early rid (wire tag stays valid)");
+});
+
 // --- JSON wire: the tag is spliced onto the head of the protocol's text content ---
 
 test("#8920-4: prependAcpTagToWire splices the tag onto the head of the content (every protocol)", () => {

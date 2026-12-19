@@ -2833,8 +2833,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 {
                     const s = chunk.toString("utf8");
                     // #8920: the acp tag riding this reply stream is the record-time
-                    // tag the compress loop prepends at the head of the content (see
-                    // core.ts flushOut) — an intentional tag, not an echo and not the
+                    // tag the compress loop prepends at the head of the content (it
+                    // mints the rid on the first text chunk — see core.ts
+                    // emitTextFrameLive) — an intentional tag, not an echo and not the
                     // retired #8759 serve-time re-stamp — so there is nothing to strip
                     // or echo-detect here. The tool-call XML fragment warning is
                     // independent of the acp tag and stays.

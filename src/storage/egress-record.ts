@@ -1426,7 +1426,10 @@ export function recordEgressGenerationOrphanEx(args: {
     // bytes. #8920 surfaces the tag so the res wire can carry it back to the
     // client — the client reads each message's rid off the response instead of
     // the flow table. The tag is EXTRACTED from the stamped bytes, not recomputed,
-    // so what the client sees is byte-identical to the flow-table row's tag.
+    // so at record time the wire tag is byte-identical to the row's tag. (On the
+    // #8920 early-mint streaming path the row is re-stamped with the FULL text at
+    // fold time, so the wire tag's tokens= attribute then reflects the partial
+    // first-chunk text; rid/ref are unchanged and the client keys off the rid.)
     // Returned so save() can tell whether the reply was captured (the
     // response-time recordEgressReply fallback fires only when this is null).
     // null when nothing was recorded (idempotent skip / empty row).

@@ -101,7 +101,61 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     let earlyRid: number | null = null;
     let earlyTag: string | null = null;
     let earlyBound = false;
-    const discard = () => { discarded = true; messages.clear(); };
+    // #8920 (early-mint cleanup — review HIGH #1/#2): best-effort fold of the
+    // reply's CURRENT first-text content into the already-minted early row. Two
+    // callers, one mechanism:
+    //  - foldEarly() at end-of-turn — interrupted / aborted / MAX_LOOP_ROUNDS /
+    //    upstream-error turns never reach save();
+    //  - discard() when the reply exceeds HANDOFF_REPLY_MAX_BYTES mid-stream —
+    //    the early row's wire tag is ALREADY on the wire, so the row must not be
+    //    left holding only the first chunk.
+    // Never throws: a recording fault must not break the response path; a
+    // citation-tag assertion fault is logged loudly, not rethrown (this runs in a
+    // finally / mid-stream, where throwing would mask the turn's real exit).
+    const foldEarlyIntoRow = (): void => {
+        if (earlyRid === null || earlyBound) return;
+        try {
+            if (!egressPlaneGateOn()) return;
+            const egressStore = getStore()?.egressOpLogStore?.();
+            if (egressStore == null) return;
+            const nowMs = Date.now();
+            for (const entry of messages.values()) {
+                const m = restampForJoin(protocol, entry.message);
+                if (m.contentType !== "text") continue;
+                const base = baseIdOfCore(m);
+                if (base === null) continue;
+                if (updateEgressOrphanRowBytes({
+                    store: egressStore,
+                    sessionId: session.id,
+                    rid: earlyRid,
+                    message: { ...m, id: base, orphan: true },
+                    nowMs,
+                })) {
+                    earlyBound = true;
+                    // The wire already carries earlyTag (spliced at the first text
+                    // frame); keep citation() consistent with the row.
+                    capturedCitationTag = earlyTag;
+                }
+                return;
+            }
+        } catch (err) {
+            if (err instanceof EgressInvariantFaultError) {
+                loggerLog("error", `[egress] early fold FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
+            }
+            // best-effort: a recording fault never breaks the response path.
+        }
+    };
+    const discard = () => {
+        // #8920 (review HIGH #1): the reply just exceeded HANDOFF_REPLY_MAX_BYTES
+        // and is being abandoned, but the early row's wire tag is ALREADY on the
+        // wire. Fold the current content into the early row BEFORE clearing, so
+        // the row the client's tag points at holds the reply up to the cap instead
+        // of only the first chunk (otherwise a dangling partial row). foldEarlyIntoRow
+        // no-ops when nothing was minted or the row was already bound.
+        foldEarlyIntoRow();
+        discarded = true;
+        messages.clear();
+    };
     const put = (key: string, message: CoreMessage, textBytes?: number, lastCodeUnit?: number) => {
         if (discarded) return;
         const previous = messages.get(key);
@@ -187,51 +241,41 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             }
         },
         // #8920 (early mint — interrupted/failed turns): best-effort fold of the
-        // reply's CURRENT state into the early row. save() only runs on clean
-        // completions; a truncated / aborted / MAX_LOOP_ROUNDS / upstream-error
-        // turn never reaches it, and without this fold the early row would hold
-        // only the FIRST chunk's text while the client saw the whole stream —
-        // the row the wire tag points at would be garbage, and the next turn's
-        // echo reconciliation would never match it. runCompressLoop calls this
-        // from its finally (every exit shape). No-op when nothing was minted or
-        // save() already folded (earlyBound). Unlike save(), a citation-tag
-        // assertion fault is logged but NOT rethrown: this runs in a finally,
-        // where throwing would mask the turn's real exit (a clean return would
-        // become a throw, an in-flight error would be replaced) — the loud log
-        // line is the fault signal, and the fold is strictly best-effort.
+        // reply's CURRENT first-text content into the early row. save() only runs
+        // on clean completions; a truncated / aborted / MAX_LOOP_ROUNDS /
+        // upstream-error turn never reaches it, and without this fold the early
+        // row would hold only the FIRST chunk's text while the client saw the
+        // whole first message — the row the wire tag points at would be garbage,
+        // and the next turn's echo reconciliation would never match it.
+        // runCompressLoop calls this from its finally (every exit shape).
+        //
+        // Known limitation (review MEDIUM #4): this folds the FIRST text message
+        // only — the one the wire tag's rid points at. A multi-part interrupted
+        // turn (text → tool call → text) records that first text message but not
+        // the later parts; save() (which records every message) never runs on an
+        // interrupted turn. Not a regression — the pre-#8920 design recorded
+        // NOTHING on interrupted turns — and the wire tag only ever addressed the
+        // first text message, so the rid stays valid. Recording the full multi-part
+        // reply on interruption is a separate enhancement (it would mirror save()'s
+        // per-message loop here, minus the requests/lastMessages guards).
+        //
+        // #8920 (review HIGH #2): this deliberately does NOT re-check the
+        // requests/lastMessages guards save() uses. The early row belongs to THIS
+        // turn — its rid was minted from this turn's first text chunk. When a new
+        // request lands mid-stream (the client cancels a slow generation and
+        // resends — the exact scenario #8920 targets), save()'s guards would make
+        // the fold a no-op and strand a partial row under a live wire tag. Folding
+        // is safe under an interleaved request because updateEgressOrphanRowBytes
+        // rewrites the row BY RID and never consults the snapshot; a concurrent
+        // turn records its own rows under different rids. Only a genuine discard
+        // (the reply gave up — discard() already folded) or canSave()===false
+        // blocks the fold. No-op when nothing was minted or save() already folded.
+        // Unlike save(), a citation-tag assertion fault is logged but NOT rethrown:
+        // this runs in a finally, where throwing would mask the turn's real exit.
         foldEarly(): void {
             if (earlyRid === null || earlyBound) return;
-            if (discarded || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
-            try {
-                if (!egressPlaneGateOn()) return;
-                const egressStore = getStore()?.egressOpLogStore?.();
-                if (egressStore == null) return;
-                const nowMs = Date.now();
-                for (const entry of messages.values()) {
-                    const m = restampForJoin(protocol, entry.message);
-                    if (m.contentType !== "text") continue;
-                    const base = baseIdOfCore(m);
-                    if (base === null) continue;
-                    if (updateEgressOrphanRowBytes({
-                        store: egressStore,
-                        sessionId: session.id,
-                        rid: earlyRid,
-                        message: { ...m, id: base, orphan: true },
-                        nowMs,
-                    })) {
-                        earlyBound = true;
-                        // The wire already carries earlyTag (spliced at the first
-                        // text frame); keep citation() consistent with the row.
-                        capturedCitationTag = earlyTag;
-                    }
-                    return;
-                }
-            } catch (err) {
-                if (err instanceof EgressInvariantFaultError) {
-                    loggerLog("error", `[egress] early fold FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
-                }
-                // best-effort: a recording fault never breaks the response path.
-            }
+            if (discarded || !canSave()) return;
+            foldEarlyIntoRow();
         },
         save() {
             if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
@@ -295,6 +339,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                         nowMs,
                                     });
                                     if (updated) { firstTextRid = earlyRid; firstTextTag = earlyTag; continue; }
+                                    // #8920 (review MEDIUM #3): the early row vanished
+                                    // between mint and save (store restart / rotation /
+                                    // compaction). The wire tag (earlyTag) is now dead;
+                                    // the fall-through below re-records the reply under a
+                                    // FRESH rid, so citation() will differ from the tag
+                                    // already on the wire. Log it loudly — a real
+                                    // divergence, never a silent skip.
+                                    loggerLog("warn", `[egress] early row ${earlyRid} vanished before save(); re-recording under a fresh rid — the wire tag for session ${session.id} is stale`);
                                 }
                                 const recorded = recordEgressGenerationOrphanEx({
                                     store: egressStore,
