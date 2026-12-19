@@ -144,7 +144,12 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                 });
                 assert.equal(resp.status, 200, resp.ok ? undefined : await resp.text());
                 assert.match(resp.headers.get("x-bili-ack") ?? "", /^\d+$/);
-                if (!stream) { checkRow(sid, visible(fixture.wire, await resp.json())[0]!, first + second); return; }
+                if (!stream) {
+                    const body: unknown = await resp.json();
+                    assert.ok(body && typeof body === "object" && !Array.isArray(body));
+                    checkRow(sid, visible(fixture.wire, body as Record<string, unknown>)[0]!, first + second);
+                    return;
+                }
 
                 const reader = resp.body!.getReader();
                 const decoder = new TextDecoder();

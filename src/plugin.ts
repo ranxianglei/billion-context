@@ -5702,8 +5702,6 @@ export async function pipePluginResponsesWithStrip(
             log?.("client aborted mid-stream");
             // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.
             if (session) noteAbortedTurn(session);
-            // Completed turn, dead socket: keep the reply for the handoff render.
-            if (replyCompleted) reply?.save();
             return;
         }
         // #721: upstream read failed while the client is still connected —
