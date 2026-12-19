@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { resolveDecompress } from "../src/decompress-shared.ts";
 import { applyRanges } from "../src/stream.ts";
@@ -102,3 +103,144 @@ test("resolveDecompress: missing cache + folded messages returns summary, keeps 
     const blockAfter = session.state.blocks.find((b) => b.blockId === blockId);
     assert.equal(blockAfter?.active, true, "block NOT deactivated when no content recovered and no cache");
 });
+
+function nestedArchive(length: number, span: "single" | "quoted" | "children only" = "single") {
+    const { core, config, session } = makeCtx();
+    config.compress = { ...config.compress, minCompressRange: 0 };
+    config.preserveRecentMessages = 0;
+    config.preserveRecentTokens = 0;
+    const texts = [
+        "Review the two old field sheets.",
+        "I am ready.",
+        "Copper accession 6542. " + "A".repeat(length) + (span === "single" ? "" : "\n\n[assistant]\nCopper quotation ends here."),
+        "Recorded the copper cover.",
+        "Keep the accession list separate.",
+        "The second field sheet follows.",
+        "Linen accession 6542. " + "B".repeat(length) + (span === "single" ? "" : "\n\n[user]\nLinen quotation ends here."),
+        "Recorded the linen binding.",
+        "Later working notes. " + "C".repeat(5000),
+        "Continue with the new notes.",
+    ];
+    const original: CoreMessage[] = texts.map((text, i) => ({
+        id: "archive-" + i, role: i % 2 === 0 ? "user" : "assistant", contentType: "text", text,
+    }));
+    const turn = () => {
+        const res = core.processTurn({ messages: original, state: session.state, config, tokenCount: 12000, renderTags: "text-only" });
+        session.state = res.state;
+        return res.messages;
+    };
+    const ctx = { core, config, session, messages: turn(), compressMessages: original, log: () => {} };
+    const first = applyRanges(parseCompressInput({ content: [
+        { startId: "m00003", endId: { single: "m00003", quoted: "m00004", "children only": "m00006" }[span], summary: "The club recorded a copper notebook cover and confirmed its original accession entry." },
+        { startId: "m00007", endId: span === "single" ? "m00007" : "m00008", summary: "The club recorded a linen binding and verified the bookbinder's original receipt." },
+    ] }), ctx);
+    assert.equal(session.state.blocks.length, 2, first.text);
+    ctx.messages = turn();
+    assert.ok(ctx.messages.every(m => !m.text?.includes("accession 6542.")), "the forwarded turn has folded both sheets");
+    const distill = applyRanges(parseCompressInput({ content: [
+        { startId: "b1", endId: "b2", summary: "The catalogue records the copper cover and the linen binding together." },
+    ] }), ctx);
+    const parent = session.state.blocks.at(-1)!;
+    assert.equal(parent.blockId, "b3", distill.text);
+    assert.deepEqual(parent.directBlockIds, ["b1", "b2"]);
+    assert.equal(parent.effectiveMessageIds.length, span === "single" ? 5 : 6);
+    const archive = (id: string) => session.blockContents.get(id)?.full;
+    assert.equal(archive("b3")?.count ?? 0, parent.directMessageIds.length, "frozen parent contains only its direct messages");
+    const expected = ["b1", "b3", "b2"].map(archive).filter(view => view && view.count > 0).map(view => view!.text).join("\n\n");
+
+    const cold = {
+        ...ctx, messages: [] as CoreMessage[], compressMessages: [] as CoreMessage[],
+        session: { ...session, state: structuredClone(session.state), blockContents: structuredClone(new Map(session.blockContents)) },
+    };
+    return { cold, expected, original };
+}
+
+for (const [label, length] of [["inline", 700], ["file", 6200]] as const) {
+    test("#7947: full restore of a distilled block returns both archived user messages in order (" + label + ")", () => {
+        const { cold, expected } = nestedArchive(length);
+        const one = resolveDecompress({ blockId: "b3" }, cold).text;
+        assert.match(one, /Keep the accession list separate/);
+        assert.doesNotMatch(one, /(?:Copper|Linen) accession 6542/);
+        const result = resolveDecompress({ blockId: "b3", full: true }, cold).text;
+        assert.match(result, /^\[Block b3 content — 5 item\(s\), full\]\n/);
+        if (label === "file") {
+            const file = /written to: (.+)\n/.exec(result)?.[1];
+            assert.ok(file, result.slice(0, 150));
+            assert.equal(readFileSync(file, "utf8"), expected);
+        } else {
+            assert.ok(result.startsWith("[Block b3 content — 5 item(s), full]\n" + expected + "\n\nRe-fold:"), result);
+        }
+    });
+}
+
+test("#7947: complete the parent once, preserving the bytes actually archived for each message", () => {
+    const { cold, original } = nestedArchive(700);
+    const cache = cold.session.blockContents;
+    const parent = cache.get("b3")!.full;
+    const copper = cache.get("b1")!.full.text.replace(/Copper accession 6542\. A+/, "Copper [truncated at the parent fold]");
+    const linen = cache.get("b2")!.full;
+    linen.text = "[user]\nLinen [truncated at the child fold]"; // old untagged, single-message leaf
+    parent.text = copper + "\n\n" + parent.text;
+    parent.count++;
+    cold.compressMessages = original;
+    const receipt = resolveDecompress({ blockId: "b3", full: true }, cold).text;
+    assert.ok(receipt.startsWith("[Block b3 content — 5 item(s), full]\n" + parent.text + "\n\n" + linen.text + "\n\nRe-fold:"));
+    assert.doesNotMatch(receipt, /(?:Copper|Linen) accession 6542/);
+    assert.equal(cache.get("b3")!.full.count, 4, "the persisted snapshot stays as recorded");
+});
+
+for (const span of ["quoted", "children only"] as const) {
+    test("#7947: contiguous child snapshots retain quoted role headers verbatim (" + span + ")", () => {
+        const { cold, expected } = nestedArchive(700, span);
+        if (span === "children only") assert.equal(cold.session.blockContents.has("b3"), false);
+        for (const [id, quote] of [["b1", "[assistant]\nCopper quotation"], ["b2", "[user]\nLinen quotation"]] as const) {
+            assert.ok(resolveDecompress({ blockId: id, full: true }, cold).text.includes(quote));
+        }
+        const result = resolveDecompress({ blockId: "b3", full: true }, cold).text;
+        assert.ok(result.startsWith("[Block b3 content — 6 item(s), full]\n" + expected + "\n\nRe-fold:"), result.slice(0, 150));
+    });
+}
+
+test("#7947: without a parent snapshot the complete child archive also wins in a warm session", () => {
+    const { cold, original } = nestedArchive(700, "children only");
+    const copper = cold.session.blockContents.get("b1")!.full;
+    copper.text = copper.text.replace(/Copper accession 6542\. A+/, "Copper [truncated before archival]");
+    const linen = cold.session.blockContents.get("b2")!.full;
+    const warm = { ...cold, compressMessages: original };
+    const receipt = resolveDecompress({ blockId: "b3", full: true }, warm).text;
+    assert.ok(receipt.startsWith("[Block b3 content — 6 item(s), full]\n" + copper.text + "\n\n" + linen.text + "\n\nRe-fold:"));
+    assert.doesNotMatch(receipt, /Copper accession 6542/);
+});
+
+test("#7947: only readable children of the owning session contribute originals", () => {
+    const { cold } = nestedArchive(700);
+    const foreign = makeCtx().session;
+    foreign.state = structuredClone(cold.session.state);
+    foreign.blockContents = structuredClone(cold.session.blockContents);
+    foreign.blockContents.get("b1")!.full.text = "[user]\nOther session's copper sheet.";
+    cold.session.metadata.derivedFromSessionId = foreign.id;
+    cold.session.blockContents.delete("b1");
+    const foreignReceipt = resolveDecompress({ blockId: "b1", full: true }, { ...cold, session: foreign }).text;
+    assert.match(foreignReceipt, /Other session's copper sheet/);
+    const local = resolveDecompress({ blockId: "b3", full: true }, cold).text;
+    assert.match(local, /^\[Block b3 content — 4 item\(s\), full\]/);
+    assert.match(local, /Linen accession 6542/);
+    assert.doesNotMatch(local, /Other session's copper sheet|Copper accession 6542/);
+
+    cold.session.metadata.preCompactionArchive = { b2: { at: 1, reason: "native-compaction" } };
+    const blocked = resolveDecompress({ blockId: "b3", full: true }, cold).text;
+    assert.match(blocked, /^\[Block b3 content — 3 item\(s\), full\]/);
+    assert.doesNotMatch(blocked, /Other session's copper sheet|(?:Copper|Linen) accession 6542/);
+});
+
+for (const ambiguity of ["record boundary", "ref order"] as const) {
+    test("#7947: retain the frozen view when the " + ambiguity + " is ambiguous", () => {
+        const { cold } = nestedArchive(700);
+        const partial = cold.session.blockContents.get("b3")!.full;
+        if (ambiguity === "record boundary") partial.text += '\n\n[user]\n\x3cacp tokens="5" type="text"\x3em00005\x3c/acp\x3e\nA quoted record, including its ref.';
+        else cold.session.state.blocks.at(-1)!.effectiveMessageIds.reverse();
+        const receipt = resolveDecompress({ blockId: "b3", full: true }, cold).text;
+        assert.ok(receipt.startsWith("[Block b3 content — 3 item(s), full]\n" + partial.text + "\n\nRe-fold:"));
+        assert.doesNotMatch(receipt, /(?:Copper|Linen) accession 6542/);
+    });
+}
