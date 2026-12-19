@@ -173,6 +173,23 @@ test("planNativeDsh: kill-switches > attach > spawn precedence (#941)", () => {
     assert.deepEqual(planNativeDsh({ BILI_NATIVE_DSH: "0", BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), { mode: "off" });
 });
 
+test("planNativeDsh: BILI_DSH_INLINE opts into the in-process lane (#3278 parity)", () => {
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1" }), { mode: "inline" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "true" }), { mode: "inline" });
+    // an explicit inline request outranks an announced attach target
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1", BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787/" }), { mode: "inline" });
+    // off spellings keep today's attach/spawn ladder
+    for (const off of ["0", "false", "no", "off", " OFF "]) {
+        assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: off }), { mode: "spawn" });
+        assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: off, BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    }
+    // kill-switches outrank inline; a blank value is not an opt-in
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1", BILI_NATIVE_DSH: "0" }), { mode: "off" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1", BILLION_CONTEXT_PLUGIN: "0" }), { mode: "off" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "   " }), { mode: "spawn" });
+});
+
+
 test("shouldBootstrapNativeDsh: spawn-gated by env shape", () => {
     assert.equal(shouldBootstrapNativeDsh({}), true);
     assert.equal(shouldBootstrapNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), false);
