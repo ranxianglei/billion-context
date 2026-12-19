@@ -96,7 +96,7 @@ function upstreamServer(onBody: (path: string, body: unknown) => void): Promise<
 
 interface Harness { port: number; stop: () => Promise<void>; cleanup: () => void }
 
-async function startProxy(upstream: http.Server, injectTool: boolean): Promise<Harness> {
+async function startProxy(upstream: http.Server, injectTool: boolean, noCompressPrompt = false): Promise<Harness> {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-1881-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -106,7 +106,7 @@ async function startProxy(upstream: http.Server, injectTool: boolean): Promise<H
     const previous = process.env.BILI_CONFIG_FILE;
     process.env.BILI_CONFIG_FILE = biliConfig;
     delete process.env.ACP_RENDER_NONE;
-    delete process.env.ACP_NO_COMPRESS_PROMPT;
+    if (noCompressPrompt) process.env.ACP_NO_COMPRESS_PROMPT = "1"; else delete process.env.ACP_NO_COMPRESS_PROMPT;
     const upstreamPort = (upstream.address() as { port: number }).port;
     const port = await freePort();
     const opts: ProxyOptions = {
@@ -143,6 +143,7 @@ async function startProxy(upstream: http.Server, injectTool: boolean): Promise<H
         stop: async () => { await close(proxy); },
         cleanup: () => {
             if (previous === undefined) delete process.env.BILI_CONFIG_FILE; else process.env.BILI_CONFIG_FILE = previous;
+            delete process.env.ACP_NO_COMPRESS_PROMPT;
             rmSync(root, { recursive: true, force: true });
         },
     };
@@ -235,6 +236,54 @@ test("e2e #1881 C: title-gen request gets neither full prompt nor tags-only sect
         const sys = systemText(seen[0]);
         assert.ok(!sys.includes("NEVER echo"), "title-gen stays clean");
         assert.ok(!sys.includes("HOW TO COMPRESS"));
+    } finally {
+        await harness.stop();
+        harness.cleanup();
+        await close(upstream);
+    }
+});
+
+test("e2e #8862 D: noCompressPrompt ⇒ openai lane appends no standing prompt or wrappers", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const upstream = await upstreamServer((_path, body) => seen.push(body as Record<string, unknown>));
+    const harness = await startProxy(upstream, true, true);
+    try {
+        const res = await fetch(`http://127.0.0.1:${harness.port}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-session-id": "issue8862-d" },
+            body: CHAT_BODY(1000),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(seen.length, 1);
+        const sys = systemText(seen[0]);
+        assert.equal(sys, "You are helpful.", "client system text rides through untouched");
+        assert.ok(!sys.includes("HOW TO COMPRESS"));
+        assert.ok(!sys.includes("Per-summary length budget"), "summary-budget wrapper stays out");
+        assert.ok(!sys.includes("ACP marker integrity"), "marker wrapper stays out");
+        assert.ok(!sys.includes("Context management for this conversation"), "attribution wrapper stays out");
+    } finally {
+        await harness.stop();
+        harness.cleanup();
+        await close(upstream);
+    }
+});
+
+test("e2e #8862 E: noCompressPrompt ⇒ tags-only fallback stays out too", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const upstream = await upstreamServer((_path, body) => seen.push(body as Record<string, unknown>));
+    const harness = await startProxy(upstream, false, true);
+    try {
+        const res = await fetch(`http://127.0.0.1:${harness.port}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-session-id": "issue8862-e" },
+            body: CHAT_BODY(1000),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(seen.length, 1);
+        const sys = systemText(seen[0]);
+        assert.equal(sys, "You are helpful.");
+        assert.ok(!sys.includes("ACP TAGS"));
+        assert.ok(!sys.includes("NEVER echo"));
     } finally {
         await harness.stop();
         harness.cleanup();
