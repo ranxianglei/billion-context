@@ -107,6 +107,7 @@
     "hermes-plugin",
     "paper/*.md",
     "paper/figures/*.png",
+    "scripts/check-dist-ready.mjs",
     "website/articles.json",
     "website/blog/posts"
   ],
