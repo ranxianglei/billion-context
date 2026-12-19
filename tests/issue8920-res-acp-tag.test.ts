@@ -223,8 +223,8 @@ test("#8936: retrying a failed revision of a saved JSON reply does not allocate 
     const st = openStore();
     const session = createSession("s-8936-save-revision-fault");
     session.stats.requests = 1;
-    session.lastMessages = [M(H(5), "q")];
-    turn(st, session.id, session.lastMessages);
+    session.lastMessages = [{ id: H(5), role: "user", contentType: "text", text: "q" }];
+    turn(st, session.id, [M(H(5), "q")]);
     const reply = createHandoffReply(session);
     reply.append("text", "text", "before");
     const rid = reply.save();
