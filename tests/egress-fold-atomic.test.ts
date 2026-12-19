@@ -99,7 +99,7 @@ const M = (id: string, text: string, role = "user") => ({ id, role, contentType:
 // rid-only ruling 2026-12-18: tag rows by position so idle turns are stable
 // (the structural matching that pinned untagged rows is gone).
 const TAG = (rid: number, tokens = 177) =>
-    `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+    `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 const flowCount = (db: Harness["db"], sid: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n);
 const stateCount = (db: Harness["db"], sid: string) =>

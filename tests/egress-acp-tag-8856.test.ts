@@ -102,7 +102,7 @@ const stateRows = (st: EgressOpLogStore, sid: string) =>
 const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 /** A leading citation tag — \x3c/\x3e escapes per the repo source rule. */
 const TAG = (rid: number, tokens = 177) =>
-    `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+    `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 /** The rid a row's bytes DECLARE in their leading acp tag — null when the
  *  first leading tag is absent or carries no parseable ref. */
 function declaredRidOf(bytes: string): number | null {
@@ -348,7 +348,7 @@ test("#8856-14: a tool-call row is EXEMPT — its text IS the wire arguments; a 
     assert.ok(resultRow !== undefined, "the tool-result row landed");
     const rText = JSON.parse(resultRow!.bytes).text as string;
     assert.ok(
-        rText.startsWith('\x3cacp tokens="2" type="tool"\x3em00003\x3c/acp\x3e\nRESULT'),
+        rText.startsWith('\x3cacp dir="req" tokens="2" type="tool"\x3em00003\x3c/acp\x3e\nRESULT'),
         `the tool-result IS tagged with type "tool" and its own rid ("RESULT"=6 chars → tokens 2), got: ${rText.slice(0, 140)}`,
     );
     for (const r of rows) {

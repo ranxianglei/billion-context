@@ -11,7 +11,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
 type Part = Record<string, unknown>;
-const tag = '\x3cacp tokens="2" type="text"\x3em00001\x3c/acp\x3e';
+const tag = '\x3cacp dir="req" tokens="2" type="text"\x3em00001\x3c/acp\x3e';
 const thought = `  思考🔥\n${tag}\n[ACP] quoted marker  `;
 const signature = "c3ludGhldGljLXNpZ25hdHVyZQ==";
 const image: Part = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aJKsAAAAASUVORK5CYII=" } };
@@ -67,7 +67,7 @@ for (const mode of ["sse", "array"] as const) {
 
 test("Google: a held prose tail cannot ride a sibling signed thought frame", async () => {
     const events = await collect([
-        candidate([{ text: '\x3cacp tokens="2"' }, { thought: true, text: thought, thoughtSignature: signature }]),
+        candidate([{ text: '\x3cacp dir="req" tokens="2"' }, { thought: true, text: thought, thoughtSignature: signature }]),
         candidate([{ text: ' type="text"\x3em00001\x3c/acp\x3e Answer.' }]), candidate([], "STOP"),
     ]);
     const parts = partsOf(framesOf(forwarded(events)));
