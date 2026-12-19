@@ -1310,6 +1310,8 @@ export function recordEgressGenerationOrphanEx(args: {
      *  an empty-msgid row with this id in bytes. */
     message: EgressSourceMsg;
     nowMs: number;
+    /** A new response occurrence needs its own RID, even for identical prose. */
+    distinctGeneration?: boolean;
 }): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);
     const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
@@ -1330,7 +1332,7 @@ export function recordEgressGenerationOrphanEx(args: {
         }
     })();
     const orphanIdNeedle = orphanId === null ? null : `"id":${JSON.stringify(orphanId)}`;
-    if (
+    if (!args.distinctGeneration &&
         prev.some(
             (r) =>
                 r.bytes === orphanRow.bytes ||

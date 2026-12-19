@@ -3759,8 +3759,13 @@ export async function pipePluginChatWithStrip(
         return s ? s.filter.flush() : "";
     };
     let citationSent = false;
-    const write = (s: string) => {
-        if (res.destroyed || res.writableEnded) return;
+    let replySaved = false;
+    const saveReply = () => {
+        if (replySaved || sawReplyError) return;
+        replySaved = true;
+        reply?.save();
+    };
+    const write = (s: string, terminal = false) => {
         if (reply && !citationSent) {
             s = mapReplyEvents(s, (ev) => {
                 if (citationSent) return false;
@@ -3780,6 +3785,11 @@ export async function pipePluginChatWithStrip(
                 return true;
             });
         }
+        // A host can start its next turn as soon as it reads the terminal
+        // event. Finalize the ledger before writing that event, after tails
+        // have been captured and any first-text citation minted.
+        if (terminal) saveReply();
+        if (res.destroyed || res.writableEnded) return;
         forwardedAny = true;
         if (!res.write(Buffer.from(s, "utf8"))) {
             return awaitDrain(res);
@@ -4411,7 +4421,7 @@ export async function pipePluginChatWithStrip(
                         diagEvents++;
                         diagPushType("[DONE]");
                         sawTerminal = true;
-                        await write(flushTails() + rawEvent + "\n\n");
+                        await write(flushTails() + rawEvent + "\n\n", true);
                         continue;
                     }
                     let ev: Record<string, unknown>;
@@ -4499,7 +4509,7 @@ export async function pipePluginChatWithStrip(
                     // count before the turn may be called empty. The event's output is
                     // dropped only when the retry takes the turn over.
                     if (turnTerminal !== undefined && (await retryEmptyTurn(turnTerminal))) continue;
-                    if (out.length > 0) await write(offsetRetryIndices(out));
+                    if (out.length > 0) await write(offsetRetryIndices(out), sawTerminal);
                 }
             }
             if (done) break;
@@ -4533,7 +4543,7 @@ export async function pipePluginChatWithStrip(
         // never "is the client socket still open?". pi's client hangs up the
         // moment it holds the terminal frame, so gating this save on client
         // liveness dropped every pi reply from the handoff render.
-        if (sawTerminal && !sawReplyError) reply?.save();
+        if (sawTerminal) saveReply();
         if (truncated) {
             reply?.discard();
             // #721 → #2563: the client still owns the stream from here.
@@ -4560,7 +4570,7 @@ export async function pipePluginChatWithStrip(
             if (session) noteAbortedTurn(session);
             // A terminal already arrived before the client left: the reply is
             // complete, so it still belongs in the handoff snapshot.
-            if (sawTerminal && !sawReplyError) reply?.save();
+            if (sawTerminal) saveReply();
             return;
         }
         // #721: upstream read failed while the client is still connected —
@@ -4900,6 +4910,7 @@ export async function pipePluginResponsesWithStrip(
     let buf = "";
     const acc: UsageSample = {};
     const replyItems = new Map<number, Record<string, unknown>>();
+    const replyTextSnapshots = new Map<number, Map<number, string>>();
     let replyBytes = 0;
     let replyDropped = false;
     let sawReplyDelta = false;
@@ -5065,7 +5076,7 @@ export async function pipePluginResponsesWithStrip(
         buf = "";
         return true;
     };
-    let citedPart: { output: number; content: number; tag: string } | undefined;
+    let citedPart: { output: number; content: number; itemId: unknown; tag: string } | undefined;
     const citeEvent = (ev: Record<string, unknown>): boolean => {
         const type = ev.type;
         const output = Number(ev.output_index ?? 0);
@@ -5074,11 +5085,11 @@ export async function pipePluginResponsesWithStrip(
             if (citedPart) return false;
             const tag = reply?.mintEarly();
             if (!tag) return false;
-            citedPart = { output, content, tag };
+            citedPart = { output, content, itemId: ev.item_id, tag };
             ev.delta = tag + ev.delta;
             return true;
         }
-        const cite = (slot: Record<string, unknown> | undefined, out: number, at: number): boolean => {
+        const cite = (slot: Record<string, unknown> | undefined, out: number, at: number, itemId: unknown): boolean => {
             if (!slot || typeof slot.text !== "string" || !slot.text) return false;
             if (!citedPart) {
                 // Some compatible providers send the answer only in a full
@@ -5089,20 +5100,22 @@ export async function pipePluginResponsesWithStrip(
                 }
                 const tag = reply?.mintEarly();
                 if (!tag) return false;
-                citedPart = { output: out, content: at, tag };
+                citedPart = { output: out, content: at, itemId, tag };
             }
-            if (citedPart.output !== out || citedPart.content !== at) return false;
+            const sameItem = citedPart.itemId !== undefined && itemId !== undefined
+                ? citedPart.itemId === itemId : citedPart.output === out;
+            if (!sameItem || citedPart.content !== at) return false;
             slot.text = citedPart.tag + slot.text;
             return true;
         };
         const citeItem = (item: Record<string, unknown> | undefined, out: number): boolean => {
             if (item?.type !== "message" || item.role !== "assistant" || !Array.isArray(item.content)) return false;
-            return item.content.some((part, at) => (part?.type === "output_text" || part?.type === "text") && cite(part, out, at));
+            return item.content.some((part, at) => (part?.type === "output_text" || part?.type === "text") && cite(part, out, at, item.id));
         };
-        if (type === "response.output_text.done") return cite(ev, output, content);
+        if (type === "response.output_text.done") return cite(ev, output, content, ev.item_id);
         if (type === "response.content_part.done") {
             const part = ev.part as Record<string, unknown> | undefined;
-            return part?.type === "output_text" && cite(part, output, content);
+            return part?.type === "output_text" && cite(part, output, content, ev.item_id);
         }
         if (type === "response.output_item.done") return citeItem(ev.item as Record<string, unknown> | undefined, output);
         if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") {
@@ -5542,7 +5555,28 @@ export async function pipePluginResponsesWithStrip(
                         let rebuild = hadEchoText || retryRewritePending();
                         if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
                         rewriteRetryIds(evOut);
-                        if (reply && type === "response.output_item.done" && evOut["item"] && typeof evOut["item"] === "object") replyItems.set(Number(evOut["output_index"] ?? 0), evOut["item"] as Record<string, unknown>);
+                        if (reply && !replyDropped) {
+                            const output = Number(evOut.output_index ?? 0);
+                            const at = Number(evOut.content_index ?? 0);
+                            const part = evOut.part as Record<string, unknown> | undefined;
+                            const text = type === "response.output_text.done" ? evOut.text : part?.type === "output_text" ? part.text : undefined;
+                            if (type === "response.output_item.done" && evOut.item && typeof evOut.item === "object") {
+                                replyItems.set(output, evOut.item as Record<string, unknown>);
+                                replyTextSnapshots.delete(output);
+                            } else if (typeof text === "string" && Number.isInteger(at) && at >= 0 && at <= 10000) {
+                                replyBytes += Buffer.byteLength(text) + 128;
+                                if (replyBytes > HANDOFF_REPLY_MAX_BYTES) {
+                                    replyDropped = true;
+                                    replyItems.clear();
+                                    replyTextSnapshots.clear();
+                                    reply.discard();
+                                } else {
+                                    const parts = replyTextSnapshots.get(output) ?? new Map<number, string>();
+                                    parts.set(at, text);
+                                    replyTextSnapshots.set(output, parts);
+                                }
+                            }
+                        }
                         const doneText = responsesEventText(evOut, true);
                         heldVisibleChars += doneText.length;
                         answerProse += doneText;
@@ -5578,6 +5612,7 @@ export async function pipePluginResponsesWithStrip(
                             heldEvents = [];
                             heldVisibleChars = 0;
                             replyItems.clear();
+                            replyTextSnapshots.clear();
                             continue;
                         }
                         const tailFrame = flushTail("");
@@ -5601,6 +5636,16 @@ export async function pipePluginResponsesWithStrip(
                         rewriteRetryIds(evOut);
                         if (type === "response.completed") {
                             const response = evOut["response"] as Record<string, unknown> | undefined;
+                            // Some providers omit output_item.done and leave the
+                            // completed output empty. Their full text snapshots
+                            // still supersede accumulated deltas for the ledger.
+                            for (const [index, snapshots] of replyTextSnapshots) {
+                                const item = replyItems.get(index) ?? { type: "message", role: "assistant" };
+                                if (item.type !== "message") continue;
+                                const parts = Array.isArray(item.content) ? [...item.content] : [];
+                                for (const [at, text] of snapshots) parts[at] = { type: "output_text", text };
+                                replyItems.set(index, { ...item, content: parts.filter(Boolean) });
+                            }
                             const output = Array.isArray(response?.["output"]) && response["output"].length ? response["output"] : [...replyItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
                             captureHandoffJson(reply, "responses", { ...response, output });
                         } else reply?.discard();

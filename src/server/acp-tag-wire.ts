@@ -48,18 +48,20 @@ export function prependAcpTagToWire(json: Record<string, unknown>, protocol: str
             if (item.type !== "message" || item.role !== "assistant") continue;
             const parts = asArray(item.content);
             if (!parts) continue;
-            const text = parts.find((p) => (p.type === "output_text" || p.type === "text") && typeof p.text === "string");
+            const text = parts.find((p) => (p.type === "output_text" || p.type === "text") && typeof p.text === "string" && p.text.length > 0);
             if (text) { text.text = tag + (text.text as string); return true; }
         }
         output.unshift({ type: "message", role: "assistant", content: [{ type: "output_text", text: tag }] });
     } else if (protocol === "google") {
-        const content = (json.candidates as Array<Record<string, unknown>> | undefined)?.[0]?.content as Record<string, unknown> | undefined;
-        const parts = asArray(content?.parts);
-        if (!parts) return false;
-        const text = parts.find((p) => p.thought !== true && typeof p.text === "string" && p.text.length > 0);
+        const chunks: Record<string, unknown>[] = Array.isArray(json) ? json : [json];
+        const parts = chunks.flatMap((chunk) => {
+            const content = asArray(chunk?.candidates)?.[0]?.content as Record<string, unknown> | undefined;
+            return asArray(content?.parts) ?? [];
+        });
+        const text = parts.find((p) => p?.thought !== true && typeof p?.text === "string" && p.text.length > 0);
+        if (!text) return false;
         if (text?.thoughtSignature) return false;
-        if (text) text.text = tag + (text.text as string);
-        else parts.unshift({ text: tag });
+        text.text = tag + (text.text as string);
     } else return false;
     return true;
 }

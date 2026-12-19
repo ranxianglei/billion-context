@@ -572,7 +572,7 @@ function responsesSse(text: string): ReadableStream<Uint8Array> {
         ev("response.output_text.done", { type: "response.output_text.done", item_id: "msg_1", output_index: 0, content_index: 0, text }),
         ev("response.content_part.done", { type: "response.content_part.done", item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text } }),
         ev("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", content: [{ type: "output_text", text }] } }),
-        ev("response.completed", { type: "response.completed", response: { id: "resp_1", status: "completed" } }),
+        ev("response.completed", { type: "response.completed", response: { id: "resp_1", status: "completed", output: [{ id: "msg_1", type: "message", role: "assistant", content: [{ type: "output_text", text }] }] } }),
     ]);
 }
 
@@ -628,6 +628,13 @@ test("#8920-9: responses streaming — the tag is spliced into the first output_
     const firstIdx = Math.min(...items.keys());
     assert.ok(items.get(firstIdx)!.startsWith(CITATION), `the first text item (output_index ${firstIdx}) starts with the record-time tag; got ${JSON.stringify(items.get(firstIdx)!.slice(0, 80))}`);
     assert.equal(items.size, 1, `the tag is spliced into the existing item, not emitted as a new trailing item (output indices: ${[...items.keys()].sort((a, b) => a - b).join(",")})`);
+    const frames = parseSseFrames(out);
+    const event = (type: string) => frames.find((frame) => frame.type === type);
+    assert.equal(event("response.output_text.done")?.text, CITATION + "Hello");
+    assert.deepEqual(event("response.content_part.done")?.part, { type: "output_text", text: CITATION + "Hello" });
+    const item = { id: "msg_1", type: "message", role: "assistant", content: [{ type: "output_text", text: CITATION + "Hello" }] };
+    assert.deepEqual(event("response.output_item.done")?.item, item);
+    assert.deepEqual((event("response.completed")?.response as { output?: unknown })?.output, [item]);
 });
 
 // --- streaming: real-time delivery (the early mint kills the end-of-turn buffer) --

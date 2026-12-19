@@ -98,12 +98,13 @@ new tag; it does not implement the host's display behavior.
 
 | Relay path | JSON | Streaming |
 | --- | --- | --- |
-| Plugin/envelope, and prepared proxy without injected tools | `pipePluginJson` | `pipePluginChatWithStrip` (OpenAI, Anthropic, Google); `pipePluginResponsesWithStrip` (Responses) |
+| Plugin/envelope, and prepared proxy without injected tools | `pipePluginJson`, including Google's streaming JSON array | `pipePluginChatWithStrip` (OpenAI, Anthropic, Google); `pipePluginResponsesWithStrip` (Responses) |
 | Prepared proxy with injected tools | `prependAcpTagToWire` after reply capture | `emitTextFrameLive` and the protocol adapters |
 | Raw bypass, side requests without capture, non-success bodies, Command Code JSONL | No captured prose citation | No captured prose citation |
 
 These paths do not tag reasoning or tool arguments. Gemini parts with a
-thought signature are opaque and must not be modified to carry a citation.
+thought signature are opaque and must not be modified to carry a citation. A reply
+with only signed prose may therefore have a ledger row and no inline citation.
 
 中文：有账本记录的回复，客户端从首段正文的 ACP 标签读取 `rid`，并在构造下一封信封所用的消息历史中保留标签。流式首段不等上游结束；Responses 的完成事件若携带该段全文，也带同一个标签。**宿主渲染层只在显示副本隐藏标签**，网络层、SDK 消息和持久历史不要删。没有标签就没有从这份响应读到 rid。推理、执行参数和 Gemini 签名内容不用于承载标签。
 

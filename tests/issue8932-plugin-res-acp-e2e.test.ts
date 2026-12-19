@@ -92,10 +92,16 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
     const store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
     _setStoreForTest(store);
     let releaseTail = () => {};
+    let releaseEof = () => {};
+    let incompleteResponsesProjection = false;
     const sse = (frames: readonly unknown[]) => frames.map((f) => `data: ${typeof f === "string" ? f : JSON.stringify(f)}\n\n`).join("");
     const upstream = http.createServer(async (req, res) => {
         const chunks: Buffer[] = [];
         for await (const chunk of req) chunks.push(chunk);
+        if (req.url === `/v1beta/models/${model}:streamGenerateContent`) {
+            res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify([google([{ text: echo + first }]), google([{ text: second }], "STOP")]));
+            return;
+        }
         const fixture = cases.find((c) => req.url === c.path || ("streamPath" in c && req.url === c.streamPath));
         if (!fixture) { res.writeHead(404).end(); return; }
         if (!JSON.parse(Buffer.concat(chunks).toString()).stream && !req.url?.includes(":streamGenerateContent")) {
@@ -104,7 +110,13 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             return;
         }
         res.writeHead(200, { "content-type": "text/event-stream" }).write(sse(fixture.start));
-        releaseTail = () => res.end(sse(fixture.end));
+        releaseTail = () => {
+            const end = incompleteResponsesProjection && fixture.wire === "responses"
+                ? [fixture.end[1], fixture.end[2], { type: "response.completed", response: { ...response, output: [] } }]
+                : fixture.end;
+            res.write(sse(end));
+        };
+        releaseEof = () => res.end();
     });
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
@@ -131,9 +143,11 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             assert.equal(JSON.parse(row.bytes).text, `${tag[0]}\n${prose}`);
             return tag[0];
         };
-        for (const fixture of cases) for (const stream of [false, true]) {
-            await t.test(`${fixture.wire} ${stream ? "SSE" : "JSON"}`, async () => {
-                const sid = `8932-${fixture.wire}-${stream}`;
+        for (const fixture of cases) for (const mode of fixture.wire === "responses" ? ["JSON", "SSE", "SSE with partial projections"] : ["JSON", "SSE"]) {
+            await t.test(`${fixture.wire} ${mode}`, async () => {
+                const stream = mode !== "JSON";
+                incompleteResponsesProjection = mode === "SSE with partial projections";
+                const sid = `8932-${fixture.wire}-${mode.replaceAll(" ", "-")}`;
                 const path = stream && "streamPath" in fixture ? fixture.streamPath : fixture.path;
                 const msg = fixture.wire === "google" ? { role: "user", parts: [{ text: "hello" }] } : { role: "user", content: "hello" };
                 const resp = await fetch(base + path, {
@@ -153,6 +167,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                 const reader = resp.body!.getReader();
                 const decoder = new TextDecoder();
                 let buf = "";
+                let terminal = false;
                 const read = async () => {
                     const chunk = await reader.read();
                     buf += decoder.decode(chunk.value, { stream: !chunk.done });
@@ -160,7 +175,11 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                     buf = frames.pop() ?? "";
                     return { done: chunk.done, prose: frames.flatMap((f) => {
                         const data = f.split("\n").find((line) => line.startsWith("data: "))?.slice(6);
-                        return data?.startsWith("{") ? visible(fixture.wire, JSON.parse(data)).filter(Boolean) : [];
+                        if (data === "[DONE]") terminal = true;
+                        if (!data?.startsWith("{")) return [];
+                        const event = JSON.parse(data);
+                        if (event.type === "message_stop" || event.type === "response.completed" || event.candidates?.[0]?.finishReason) terminal = true;
+                        return visible(fixture.wire, event).filter(Boolean);
                     }) };
                 };
                 try {
@@ -173,17 +192,37 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                     const tag = checkRow(sid, head, first);
                     releaseTail();
                     const tail: string[] = [];
-                    for (;;) {
+                    while (!terminal) {
                         const chunk = await read();
+                        assert.equal(chunk.done, false, "terminal frame arrives before upstream EOF");
                         tail.push(...chunk.prose);
-                        if (chunk.done) break;
                     }
-                    assert.equal(tail[0], second);
-                    assert.deepEqual(tail.slice(1), fixture.wire === "responses" ? Array(4).fill(tag + first + second) : []);
-                    checkRow(sid, head + tail[0], first + second);
-                } finally { releaseTail(); reader.releaseLock(); }
+                    if (incompleteResponsesProjection) {
+                        assert.deepEqual(tail, Array(2).fill(tag + first + second));
+                    } else {
+                        assert.equal(tail[0], second);
+                        assert.deepEqual(tail.slice(1), fixture.wire === "responses" ? Array(4).fill(tag + first + second) : []);
+                    }
+                    checkRow(sid, tag + first + second, first + second);
+                    releaseEof();
+                    while (!(await read()).done) { /* drain */ }
+                } finally { releaseEof(); reader.releaseLock(); }
             });
         }
+        await t.test("Google streaming JSON array", async () => {
+            const sid = "8932-google-json-array";
+            const resp = await fetch(`${base}/v1beta/models/${model}:streamGenerateContent`, {
+                method: "POST", signal: AbortSignal.timeout(5000),
+                headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": sid },
+                body: JSON.stringify({ model, x_bili_env: { v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "user", parts: [{ text: "hello" }] } }] } }),
+            });
+            assert.equal(resp.status, 200, resp.ok ? undefined : await resp.text());
+            const result = await resp.json() as Record<string, unknown>[];
+            assert.ok(Array.isArray(result));
+            const prose = result.flatMap((chunk) => visible("google", chunk));
+            assert.equal(prose[1], second);
+            checkRow(sid, prose.join(""), first + second);
+        });
     } finally {
         proxy?.closeAllConnections();
         proxy?.close();

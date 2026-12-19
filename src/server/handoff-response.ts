@@ -101,6 +101,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     let earlyRid: number | null = null;
     let earlyTag: string | null = null;
     let earlyBound = false;
+    let saved = false;
     // #8920 (early-mint cleanup — review HIGH #1/#2): best-effort fold of the
     // reply's CURRENT first-text content into the already-minted early row. Two
     // callers, one mechanism:
@@ -229,6 +230,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         sessionId: session.id,
                         message: { ...m, id: base, orphan: true },
                         nowMs,
+                        distinctGeneration: true,
                     });
                     if (recorded !== null) {
                         earlyRid = recorded.rid;
@@ -288,7 +290,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             foldEarlyIntoRow();
         },
         save() {
-            if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            if (saved || discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            saved = true;
             // Record-at-generation (#8452 h_ orphan): persist each reply message
             // into the egress flow NOW — before the client echoes it back — so the
             // rows exist with an empty msgid (the kernel h_… self-hash is forbidden
@@ -370,6 +373,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     sessionId: session.id,
                                     message: { ...m, id: base, orphan: true },
                                     nowMs,
+                                    distinctGeneration: true,
                                 });
                                 // Remember the rid the reply body is recorded
                                 // with. The first text part wins over later text
@@ -571,7 +575,23 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
         } else if (protocol === "responses") {
             messages = responsesToCore({ input: json.output } as Parameters<typeof responsesToCore>[0]).msgs;
         } else if (protocol === "google") {
-            const content = (json.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
+            const firstContent = (chunk: Record<string, unknown>) => (chunk?.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
+            let content = firstContent(json);
+            if (Array.isArray(json)) {
+                const parts: Record<string, unknown>[] = [];
+                for (const chunk of json as Record<string, unknown>[]) {
+                    const value = firstContent(chunk) as { parts?: unknown } | undefined;
+                    if (!Array.isArray(value?.parts)) continue;
+                    for (const part of value.parts as Record<string, unknown>[]) {
+                        if (!part || typeof part !== "object") continue;
+                        const previous = parts.at(-1);
+                        const plain = (p: Record<string, unknown> | undefined) => p && Object.keys(p).length === 1 && typeof p.text === "string";
+                        if (plain(part) && plain(previous) && previous) previous.text = String(previous.text) + part.text;
+                        else parts.push({ ...part });
+                    }
+                }
+                content = { role: "model", parts };
+            }
             messages = googleToCore({ contents: [content] } as Parameters<typeof googleToCore>[0]).msgs;
         } else return;
         const assistant = messages.filter((m) => m.role === "assistant");
@@ -581,4 +601,3 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
         reply.discard();
     }
 }
-
