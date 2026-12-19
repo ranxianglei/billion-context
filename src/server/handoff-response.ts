@@ -7,7 +7,7 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphan, EgressInvariantFaultError } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphanEx, EgressInvariantFaultError } from "../storage/egress-record.js";
 import { egressPlaneGateOn } from "../knobs.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
@@ -87,6 +87,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     const messages = new Map<string, { message: CoreMessage; bytes: number; textBytes: number; lastCodeUnit: number }>();
     let bytes = 0;
     let discarded = false;
+    // #8920: the record-time acp tag (full `<acp ...>ref</acp>`) minted for the
+    // reply's first text part. Set by save(); surfaced via citation() so the res
+    // wire can carry it back to the client (the client reads each message's rid
+    // off the response instead of the flow table).
+    let capturedCitationTag: string | null = null;
     const discard = () => { discarded = true; messages.clear(); };
     const put = (key: string, message: CoreMessage, textBytes?: number, lastCodeUnit?: number) => {
         if (discarded) return;
@@ -120,6 +125,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             for (const [i, m] of next.entries()) put(String(i), { id: `reply_${i}`, role: "assistant", contentType: m.contentType, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId });
         },
         discard,
+        // #8920: the record-time acp tag minted for the reply's first text part
+        // (full `<acp ...>ref</acp>`), or null when nothing was captured/tagged
+        // (egress plane off, tool-call-only reply, or an idempotent skip). The
+        // res wire stamps this onto the response so the client can read each
+        // message's rid off the response instead of the flow table.
+        citation(): string | null { return capturedCitationTag; },
         save() {
             if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
             // Record-at-generation (#8452 h_ orphan): persist each reply message
@@ -145,6 +156,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // takes); the echoed h_ id reconciles against this orphan's bytes.id.
             let captureRid: number | null = null;
             let firstTextRid: number | null = null;
+            // #8920: the record-time acp tag minted for the first text part,
+            // surfaced so the res wire can carry it back to the client. Kept
+            // beside firstTextRid (same "first text wins" rule); null when the
+            // row carried no tag (e.g. a tool-call-only capture).
+            let firstTextTag: string | null = null;
             try {
                 if (egressPlaneGateOn()) {
                     const egressStore = getStore()?.egressOpLogStore?.();
@@ -156,7 +172,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 const m = restampForJoin(protocol, entry.message);
                                 const base = baseIdOfCore(m);
                                 if (base === null) continue;
-                                const rid = recordEgressGenerationOrphan({
+                                const recorded = recordEgressGenerationOrphanEx({
                                     store: egressStore,
                                     sessionId: session.id,
                                     message: { ...m, id: base, orphan: true },
@@ -165,10 +181,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 // Remember the rid the reply body is recorded
                                 // with. The first text part wins over later text
                                 // parts (it backs save()'s return + fallback gate).
-                                if (rid !== null) {
+                                if (recorded !== null) {
                                     if (m.contentType === "text") {
-                                        if (firstTextRid === null) firstTextRid = rid;
-                                    } else if (captureRid === null) captureRid = rid;
+                                        if (firstTextRid === null) { firstTextRid = recorded.rid; firstTextTag = recorded.tag; }
+                                    } else if (captureRid === null) captureRid = recorded.rid;
                                 }
                             }
                         }
@@ -195,6 +211,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // The first text part's rid backs save()'s return and the fallback
             // gate below (first text wins over any later text part).
             if (firstTextRid !== null) captureRid = firstTextRid;
+            // #8920: surface the first text part's tag for the res wire. Only
+            // overwrite when a tag was actually minted — a later idempotent
+            // save() (row already recorded) returns no tag and must not clobber
+            // the one an earlier save() captured.
+            if (firstTextTag !== null) capturedCitationTag = firstTextTag;
             // #6947 turn-final write-back (direction C — persistence is
             // separated from the session identity ledger): the reply rows
             // historically only persisted when a LATER request re-sent them

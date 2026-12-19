@@ -1,0 +1,56 @@
+/**
+ * #8920: splice the record-time acp tag onto the head of a non-streaming
+ * response's text content so the client can read each message's rid off the
+ * wire (#8915 positions messages by rid instead of branch length).
+ *
+ * The tag is the EXACT string minted into the flow-table row at record time
+ * (stampEgressOpCitations — tag rid == flow-row rid), derived from the correct
+ * record-time stamp, NOT a serve-time re-stamp (#8856's retired path). Per the
+ * owner's decision it rides verbatim in the content (not a side field); the
+ * host strips it when rendering.
+ *
+ * Each protocol's wire shape is handled defensively: if the expected text field
+ * is absent this is a no-op (the tag simply does not ride rather than corrupting
+ * a frame the codec does not recognise). The streaming path does not use this —
+ * it prepends via adapter.emitText in the compress loop's buffer flush.
+ */
+export function prependAcpTagToWire(json: Record<string, unknown>, protocol: string | undefined, tag: string): void {
+    const asArray = (v: unknown): Array<Record<string, unknown>> | undefined =>
+        Array.isArray(v) ? (v as Array<Record<string, unknown>>) : undefined;
+    if (protocol === "openai") {
+        const message = (json.choices as Array<Record<string, unknown>> | undefined)?.[0]?.message as Record<string, unknown> | undefined;
+        if (!message) return;
+        if (typeof message.content === "string") {
+            message.content = tag + message.content;
+        } else {
+            const parts = asArray(message.content);
+            if (!parts) return;
+            const text = parts.find((p) => p.type === "text" && typeof p.text === "string");
+            if (text) text.text = tag + (text.text as string);
+            else parts.unshift({ type: "text", text: tag });
+        }
+    } else if (protocol === "anthropic") {
+        const content = asArray(json.content);
+        if (!content) return;
+        const text = content.find((b) => b.type === "text" && typeof b.text === "string");
+        if (text) text.text = tag + (text.text as string);
+        else content.unshift({ type: "text", text: tag });
+    } else if (protocol === "responses") {
+        const output = asArray(json.output);
+        if (!output) return;
+        for (const item of output) {
+            const parts = asArray(item.content);
+            if (!parts) continue;
+            const text = parts.find((p) => (p.type === "output_text" || p.type === "text") && typeof p.text === "string");
+            if (text) { text.text = tag + (text.text as string); return; }
+        }
+        output.unshift({ type: "message", role: "assistant", content: [{ type: "output_text", text: tag }] });
+    } else if (protocol === "google") {
+        const content = (json.candidates as Array<Record<string, unknown>> | undefined)?.[0]?.content as Record<string, unknown> | undefined;
+        const parts = asArray(content?.parts);
+        if (!parts) return;
+        const text = parts.find((p) => typeof p.text === "string");
+        if (text) text.text = tag + (text.text as string);
+        else parts.unshift({ text: tag });
+    }
+}

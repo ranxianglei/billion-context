@@ -1372,7 +1372,7 @@ export function recordEgressTurn(args: {
  *  this orphan), not this function's. Throws only on a genuine storage fault;
  *  callers wrap in try/catch so a recording failure never breaks the response
  *  path. */
-export function recordEgressGenerationOrphan(args: {
+export function recordEgressGenerationOrphanEx(args: {
     store: EgressOpLogStore;
     sessionId: string;
     /** The generated message. `id` should already be the canonical base id
@@ -1380,7 +1380,7 @@ export function recordEgressGenerationOrphan(args: {
      *  an empty-msgid row with this id in bytes. */
     message: EgressSourceMsg;
     nowMs: number;
-}): number | null {
+}): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);
     const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
     const orphanRow = built[0];
@@ -1421,16 +1421,47 @@ export function recordEgressGenerationOrphan(args: {
         if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
     }
     args.store.egressAppendTurn(args.sessionId, ops, args.store.egressStateMaxSeq(args.sessionId), args.nowMs);
-    // #8759: the rid this capture mints into the flow-table row (the row's
-    // op-log identity). The wire reply stays clean — #8751's serve-time tag stamp
-    // is retired; echoes are matched by req/res structure, not read off the wire.
+    // #8759/#8920: the rid this capture mints into the flow-table row (the row's
+    // op-log identity), plus the record-time acp tag now stamped into that row's
+    // bytes. #8920 surfaces the tag so the res wire can carry it back to the
+    // client — the client reads each message's rid off the response instead of
+    // the flow table. The tag is EXTRACTED from the stamped bytes, not recomputed,
+    // so what the client sees is byte-identical to the flow-table row's tag.
     // Returned so save() can tell whether the reply was captured (the
     // response-time recordEgressReply fallback fires only when this is null).
     // null when nothing was recorded (idempotent skip / empty row).
     for (const op of ops) {
-        if (op.type === "I" && op.rid > 0) return op.rid;
+        if (op.type === "I" && op.rid > 0) {
+            let tag: string | null = null;
+            try {
+                const rec = JSON.parse(op.bytes) as { text?: unknown };
+                if (typeof rec.text === "string") {
+                    const m = LEADING_ACP_TAG_RE.exec(rec.text);
+                    if (m !== null) tag = m[0];
+                }
+            } catch {
+                // tag extraction is best-effort; the rid is the contract.
+            }
+            return { rid: op.rid, tag };
+        }
     }
     return null;
+}
+
+/** The established #8759/#8856 contract: record the generated reply as an
+ *  empty-msgid orphan and return the rid it was minted with, or `null` when
+ *  nothing was recorded (idempotent skip / empty row). #8920 callers that also
+ *  need the record-time acp tag for the res wire use
+ *  `recordEgressGenerationOrphanEx` (same call, richer return); this wrapper
+ *  keeps the original `number | null` signature intact. */
+export function recordEgressGenerationOrphan(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+    message: EgressSourceMsg;
+    nowMs: number;
+}): number | null {
+    const recorded = recordEgressGenerationOrphanEx(args);
+    return recorded === null ? null : recorded.rid;
 }
 
 /** The block-plane half of a fold write (discussions/8312), computed BEFORE
