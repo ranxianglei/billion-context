@@ -524,7 +524,9 @@ function readEgressBase(sessionId: string): number | null {
  *  otherwise reject (envelope_base_mismatch, "the session is spent"). When a
  *  compaction boundary is pending, that shrinkage is a FOLD, not a restart or
  *  fork: fold the ledger to the branch the client just sent, re-anchor the
- *  base, and consume the boundary. A genuinely diverged branch (no pending
+ *  base. The boundary is left PENDING — applyCompactionArchive in the prepare
+ *  stage consumes it and runs the #3302 cleanup (block archive + ref prune +
+ *  deadRefs tombstone) on the same turn. A genuinely diverged branch (no pending
  *  boundary) still 400s — this never silently re-converges a restart. */
 function reconcileClientSideFold(sessionId: string, lane: EnvelopeLane, entries: readonly EnvelopeEntry[]): number {
     const st = getStore()?.egressOpLogStore();
@@ -571,12 +573,15 @@ function reconcileClientSideFold(sessionId: string, lane: EnvelopeLane, entries:
             loggerLog("warn", `[envelope][${sessionId}] persisting the fold base rid ${baseRid} failed: ${err instanceof Error ? err.message : String(err)}`);
         }
     }
-    // Consume the boundary so a replayed fold doesn't re-reconcile.
-    const session = peekSession(sessionId);
-    const boundary = session?.metadata?.compactionBoundary as { pending?: boolean } | undefined;
-    if (session && boundary) {
-        session.metadata.compactionBoundary = { ...boundary, pending: false };
-    }
+    // The compaction boundary is deliberately NOT consumed here. applyCompactionArchive
+    // in the prepare stage (prepare-openai.ts:892, anthropic:694, responses:749,
+    // google:521) consumes it and runs the #3302 cleanup on this same turn —
+    // block archive + ref prune + deadRefs tombstone. Consuming it here would make
+    // that cleanup early-return (session.ts `if (!pending) return`) and skip the
+    // prune, leaving folded-away cells' refs live and no tombstones (#3302 regression).
+    // Replay is safe without it: after this fold the ledger already matches the
+    // client branch, so a re-sent fold has runs >= elements and never re-enters
+    // the shrink path; applyCompactionArchive then clears pending on this turn.
     return baseRid;
 }
 

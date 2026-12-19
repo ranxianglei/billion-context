@@ -1017,6 +1017,10 @@ test("#8876: a client-side fold (native compaction + reported boundary, then a r
         });
         assert.equal(compactRes.status, 200, `the boundary report landed: ${compactRes.status}`);
 
+        // #3302: snapshot the ref table BEFORE the fold so the prepare-stage
+        // cleanup (ref prune + deadRefs tombstone) is auditable after the fact.
+        const byRefPreFold = { ...peekSession("t13")!.state.messageRefs.byRef };
+
         // The host's branch SHRANK to head + fold summary + tail (3 cells). The
         // client re-sends the folded branch. Force a base handshake (reset the
         // client's ack state) so the whole shortened branch ships.
@@ -1034,6 +1038,21 @@ test("#8876: a client-side fold (native compaction + reported boundary, then a r
         assert(liveBytes.some((b) => b.includes(HISTORY[4]!.content)), "tail cell survives the fold");
         for (const gone of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) {
             assert(!liveBytes.some((b) => b.includes(gone.content)), `covered cell retired by the fold: ${gone.content.slice(0, 24)}`);
+        }
+
+        // #3302 (the #8912 review-A finding): the fold must run the prepare-stage
+        // cleanup, not just re-anchor the ledger. reconcileClientSideFold used to
+        // consume the boundary during the envelope handshake, so applyCompactionArchive
+        // early-returned and the covered cells' refs were never pruned/tombstoned —
+        // exactly the #3302 mislabel that sends models probing dead ref numbers.
+        const sessPost = peekSession("t13")!;
+        const deadRefs = sessPost.state.deadRefs;
+        const byRefPost = sessPost.state.messageRefs.byRef;
+        const pruned = Object.keys(byRefPreFold).filter((ref) => !(ref in byRefPost));
+        assert.ok(pruned.length > 0, `#3302: the fold pruned the covered refs (pre=${Object.keys(byRefPreFold).length}, post=${Object.keys(byRefPost).length})`);
+        assert.ok(Array.isArray(deadRefs), `#3302: deadRefs tombstones are set (got ${typeof deadRefs})`);
+        for (const ref of pruned) {
+            assert.ok(deadRefs!.includes(ref), `#3302: pruned ref ${ref} is tombstoned in deadRefs`);
         }
     } finally {
         await h.close(h.store);

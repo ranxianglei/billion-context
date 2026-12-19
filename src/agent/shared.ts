@@ -213,10 +213,14 @@ export async function fetchManifest(proxyBase: string, format: "anthropic" | "op
 
 const COMPACT_TIMEOUT_MS = 5000;
 
-/** Report a host-native compaction boundary to the proxy archive (#395):
- *  hosts that compact natively (opencode) cannot cancel it, so the proxy
- *  marks the boundary and archives unreachable blocks. Fire-and-forget at
- *  call sites — a missed report degrades to stale blocks, not broken turns. */
+/** Report a host-native compaction boundary to the proxy (#395 + #8876):
+ *  hosts that compact natively (opencode, pi manual /compact) cannot cancel it,
+ *  so the proxy marks the boundary. Load-bearing twice: applyCompactionArchive
+ *  archives unreachable blocks (#395), and the envelope base handshake reconciles
+ *  a shortened (folded) branch instead of spending the session (#8876).
+ *  Fire-and-forget at call sites — a missed report now means stale blocks AND a
+ *  400 on the next shortened turn; report reliability (retry/sync) is out of
+ *  scope for the #8876 delivery fix. */
 export async function reportCompactionBoundary(proxyBase: string, conversationId: string): Promise<void> {
     await fetchJson(`${proxyBase}/__bili/plugin/compact`, {
         method: "POST",
