@@ -53,15 +53,6 @@ import { defaultCountTokens, thinkingTokenValue } from "../../kernel/src/tokeniz
 import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
-// #8921: the judge's sanctioned-clip proof (I1 legal-diff: emergency
-// truncation prefix+marker+suffix clip) — the armed U-gate below reuses the
-// SAME structural check the attribution layer already sanctions (single
-// definition, no LOCKSTEP drift). It lives in a dependency-free leaf on
-// purpose: invariant-judge's transitive closure loops back into storage/
-// (judge → loop/tag-echo-filter → codex-compact → session → persist →
-// storage/store → egress-record), so a storage→judge edge would close that
-// into a runtime ESM cycle; the leaf imports nothing, so none can run.
-import { isTruncatedTwinText } from "../truncation-twin.js";
 
 // #8908: fork children copy the parent's WHOLE flow (ruling 7439), so the
 // parent tail past the fork point sits in the child's egress state. The normal
@@ -407,6 +398,10 @@ function assertEgressOpsInvariants(
      *  store without the probe keeps the pre-#8439 exemption set (a residue
      *  retirement then faults, loud rather than silent). */
     compressResidue?: (msgid: string) => boolean,
+    /** #8921 (source-based): the set of ledger rids the KERNEL's own
+     *  emergency-truncation latch declared it clipped this session. A non-system
+     *  U on one of those rids is server-side rendering, not client drift. */
+    truncatedRids?: ReadonlySet<number>,
 ): void {
     // Ruling 2026-12-18 (egress rid-only): a U row is an ERROR on armed lanes —
     // accepted rows are frozen; the only legitimate U is the system row (rid 0,
@@ -419,18 +414,20 @@ function assertEgressOpsInvariants(
     // The chain guard below already exempts it (#8781); this gate must agree or
     // a legacy idless row re-stamped after the upgrade would 500 in a permanent
     // loop — the client's faithful resend re-mints the same migration every turn.
-    // Exemption #8921: the kernel's OWN emergency-truncation clip
-    // (isKernelTruncationU — same row, text-only kernel sanctioned clip) is
-    // server-side rendering, not client drift; without it the latch re-clip
-    // 500s forever once the context crosses the truncation threshold.
+    // Exemption #8921 (SOURCE-based): a U on a ledger row the KERNEL's own
+    // emergency-truncation latch declared it clipped (truncatedRids). When the
+    // context crosses the truncation threshold, kernel truncateLargeToolOutputs
+    // clips an old large tool output; the latch re-clips identically every turn,
+    // so a byte-shape gate would 500 in a permanent loop (issue #8921). The
+    // exemption keys on the kernel's OWN declaration (the latch → rid set the
+    // server passes down), NOT on a guess from the bytes — bytes can be forged
+    // or reshaped, the kernel's latch cannot. Fail-closed: a rid the kernel
+    // never declared stays a fault.
     for (const op of ops) {
         if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID && !isServerIdMigrationU(op, prev)) {
-            if (isKernelTruncationU(op, prev)) {
-                // #8921 audit: the exemption is SHAPE-based — this layer only
-                // ever sees kernel output, but a caller that already knows the
-                // recorded bytes could forge a valid-looking clip. Log every
-                // exemption so the ledger stays auditable.
-                loggerLog("info", `[egress] #8921 kernel-truncation U exempted: session=${sessionId} rid=${op.rid} msgid=${op.msgid} bytes=${op.bytes.length}`);
+            if (isKernelTruncationU(op, truncatedRids)) {
+                // #8921 audit: log every exemption so the ledger stays auditable.
+                loggerLog("info", `[egress] #8921 kernel-truncation U exempted (kernel latch provenance): session=${sessionId} rid=${op.rid} msgid=${op.msgid} bytes=${op.bytes.length}`);
             } else {
                 throw new EgressInvariantFaultError(
                     `unauthorized update on ledger row rid ${op.rid} (msgid ${op.msgid}) — accepted bytes are frozen; the only U is the system row`,
@@ -841,49 +838,19 @@ function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boo
     return isDeepStrictEqual(stripTagLayer(oldRest), stripTagLayer(newRest));
 }
 
-// #8921: a U op that is the kernel's OWN emergency truncation (#4186 G3 class)
-// re-recording a ledger row. When the context crosses the truncation threshold,
-// kernel truncateLargeToolOutputs clips an old large tool output to
-// prefix + marker + suffix (TRUNCATION_MARKER "[truncated for context space]"),
-// and the fold/record path re-renders history — the diff against the frozen
-// ledger row is a text-only byte change, which the armed U-gate below would
-// fault 500. Because the emergency-truncation latch re-clips identically every
-// turn, the fault is a permanent loop (issue #8921). Exempt EXACTLY the
-// sanctioned shape — the same directional structural proof the invariant
-// judge's I1 legal-diff list already carries (isTruncatedTwinText, #4186 G3):
-//   - same rid row, same msgid;
-//   - every non-text field deep-equal (id, role, contentType, … untouched);
-//   - new text = old text with the kernel marker clip strictly INSIDE it
-//     (prefix+marker+suffix containment, tag layer stripped).
-// A forged marker, a rewritten body, or any other field change is NOT exempt
-// and still faults. Writing the exempt U lets the ledger row converge to the
-// clipped bytes — next turn the latch re-clips to the same shape and no diff
-// is emitted, so the session self-heals instead of 500-ing forever.
-function isKernelTruncationU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
+// #8921 (SOURCE-based): a U op on a ledger row the KERNEL's own emergency
+// truncation latch declared it clipped. The kernel records every message it
+// clipped into CompressionState.emergencyTruncateLatch ({ref, text}); the server
+// maps those refs to rids and passes them down as `truncatedRids`. This check is
+// PROVENANCE, not shape — it never inspects the U's bytes (bytes can be forged or
+// reshaped; the kernel's latch cannot). A rid the kernel never declared returns
+// false → the armed gate faults (fail-closed). Writing the exempt U lets the
+// ledger row converge to the clipped bytes: next turn the latch re-clips
+// identically and no diff is emitted, so the session self-heals instead of 500-ing.
+function isKernelTruncationU(op: EgressOp, truncatedRids: ReadonlySet<number> | undefined): boolean {
     if (op.type !== "U") return false;
-    const prevRow = prev.find((r) => r.rid === op.rid);
-    if (prevRow === undefined) return false;
-    if (prevRow.msgid !== op.msgid) return false;
-    let oldObj: unknown;
-    let newObj: unknown;
-    try {
-        oldObj = JSON.parse(prevRow.bytes);
-        newObj = JSON.parse(op.bytes);
-    } catch {
-        return false;
-    }
-    if (typeof oldObj !== "object" || oldObj === null || typeof newObj !== "object" || newObj === null) return false;
-    const oldRec = oldObj as Record<string, unknown>;
-    const newRec = newObj as Record<string, unknown>;
-    if (typeof oldRec.text !== "string" || typeof newRec.text !== "string") return false;
-    const oldRest = { ...oldRec };
-    const newRest = { ...newRec };
-    delete oldRest.text;
-    delete newRest.text;
-    if (!isDeepStrictEqual(oldRest, newRest)) return false;
-    // isTruncatedTwinText strips the acp tag layer from both sides, so a
-    // citation-tag asymmetry on the clipped body does not defeat the proof.
-    return isTruncatedTwinText(oldRec.text, newRec.text);
+    if (truncatedRids === undefined || op.rid === undefined) return false;
+    return truncatedRids.has(op.rid);
 }
 
 // #8856: a U op whose bytes differ from its ledger row ONLY in the
@@ -1118,6 +1085,15 @@ export function recordEgressTurn(args: {
      *  EgressChainAnchorError before any write. Clean full resends (I-only
      *  diffs, system-text churn) are unaffected. */
     chainDeclared?: boolean;
+    /** #8921 (source-based): the set of ledger rids the KERNEL's own
+     *  emergency-truncation latch (session.state.emergencyTruncateLatch)
+     *  declared it clipped this session. The server maps the latch refs
+     *  (m<ledgerSeq> = m<rid> on the egress plane) to rids and passes them in.
+     *  A non-system U on one of those rids is server-side rendering, not client
+     *  drift, and is exempt from the armed U-gate — by PROVENANCE (the kernel
+     *  said it clipped this row), never by inspecting the bytes. Fail-closed:
+     *  a rid the kernel never declared stays a fault. */
+    truncatedRids?: ReadonlySet<number>;
 }): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
@@ -1233,7 +1209,7 @@ export function recordEgressTurn(args: {
     if (
         args.chainDeclared === true
         && args.reanchor !== true
-        && ops.some((op) => op.type === "D" || (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID && !isServerIdMigrationU(op, prev) && !isTagOnlyU(op, prev) && !isKernelTruncationU(op, prev)))
+        && ops.some((op) => op.type === "D" || (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID && !isServerIdMigrationU(op, prev) && !isTagOnlyU(op, prev) && !isKernelTruncationU(op, args.truncatedRids)))
     ) {
         throw new EgressChainAnchorError(
             `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,
@@ -1285,7 +1261,7 @@ export function recordEgressTurn(args: {
                 };
             })()
             : undefined;
-        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, compressResidue);
+        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, compressResidue, args.truncatedRids);
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is

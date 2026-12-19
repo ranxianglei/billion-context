@@ -58,10 +58,14 @@ import { normalizeEchoArtifacts } from "./loop/tag-echo-filter.js";
 import { collectSeparatorManifest, SeparatorManifest, separatorProvenanceSet, type SeparatorSlot } from "./server/responses-ordering.js";
 import { isSeparatorCoreShaped, separatorCoreProvenance } from "./server/responses-separator.js";
 
-// The sanctioned-clip proof and its two regexes live in a dependency-free leaf
-// (#8921 review): storage/egress-record.ts reuses isTruncatedTwinText for the
-// armed U-gate, and the judge's transitive closure loops back into storage/,
-// so importing the judge FROM storage would close a runtime ESM cycle.
+// The sanctioned-clip proof and its two regexes live in a dependency-free leaf.
+// The judge's I1 legal-diff reuses isTruncatedTwinText here; keeping the proof
+// in a leaf (it imports nothing) means any consumer can reuse it without
+// importing the judge — whose transitive closure loops back into storage/
+// (judge → loop/tag-echo-filter → codex-compact → session → persist →
+// storage/store), so a consumer→judge edge could close a runtime ESM cycle.
+// (Note: #8921's armed U-gate is now SOURCE-based — it keys on the kernel's
+// truncation latch, not on this byte-shape proof — see storage/egress-record.ts.)
 import { RENDER_TAG_RE, TRUNCATION_LINE_RE, isTruncatedTwinText } from "./truncation-twin.js";
 const CHAIN_TAG_PREFIX = "\x3cbili-chain ";
 const SUMMARY_MARKER = "[Compressed conversation section]";
@@ -223,10 +227,10 @@ function isTruncationExit(m: CoreMessage): boolean {
   return TRUNCATION_LINE_RE.test(m.text ?? "");
 }
 
-// #4186 G3 / #8921: the CoreMessage wrapper around the shared leaf proof
-// (truncation-twin.ts isTruncatedTwinText) — the armed U-gate in
-// storage/egress-record.ts calls the leaf directly and adds its own
-// non-text-field equality on top.
+// #4186 G3: the CoreMessage wrapper around the shared leaf proof
+// (truncation-twin.ts isTruncatedTwinText). The judge's I1 legal-diff list
+// sanctions this clip as a legal attribution diff. (#8921's armed U-gate is now
+// SOURCE-based — it keys on the kernel's truncation latch, not on this proof.)
 function isTruncatedTwin(a: CoreMessage, b: CoreMessage): boolean {
   return isTruncatedTwinText(a.text ?? "", b.text ?? "");
 }
