@@ -169,7 +169,7 @@ import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimat
 import { pipeThrough } from "./server/stream-io.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./server/chain-artifacts.js";
 import { droppedOpenaiParts } from "./wire-drop-warn.js";
-import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRolloutConfigProblems } from "./rollout.js";
+import { ROLLOUT_FEATURES, formatRolloutDecision, rolloutDecisions, rolloutInstallId, warnRolloutConfigProblems } from "./rollout.js";
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
@@ -1605,7 +1605,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         // #3062: rollout state for the registry — the whole block is skipped
         // while the registry is empty (the mechanism ships gating nothing; each
         // adopter adds its own entry). The id prefix + bucket numbers let
-        // support tickets answer "why is feature X off for me" from one line.
+        // support tickets answer "why is feature X off for me" from one line
+        // (egressPlane's segment reports its effective gate instead — its
+        // percent is inert, see formatRolloutDecision).
         warnRolloutConfigProblems();
         if (Object.keys(ROLLOUT_FEATURES).length > 0) {
             const rolloutId = rolloutInstallId();
@@ -1613,9 +1615,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             if (gated.length > 0) {
                 log(
                     "info",
-                    `[rollout] install ${rolloutId.slice(0, 8)} — ${gated
-                        .map((d) => `${d.feature}=${d.enabled ? "on" : "off"}(${d.source}, ${d.bucket}/${BP_MAX} vs ${d.percentBp}bp${d.base ? `, base ${d.base}` : ""})`)
-                        .join(", ")}`,
+                    `[rollout] install ${rolloutId.slice(0, 8)} — ${gated.map(formatRolloutDecision).join(", ")}`,
                 );
             }
         }
