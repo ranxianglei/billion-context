@@ -391,6 +391,12 @@ function reconcileEchoedOrphans(prev: EgressViewRow[], next: EgressViewRow[]): v
             const hit = prevByRid.get(row.declaredRid);
             if (hit === undefined || consumedPrev.has(hit.rid!) || hit.msgid === EGRESS_SYSTEM_MSGID) continue;
             if (hit.direction !== undefined && row.direction !== undefined && hit.direction !== row.direction) continue;
+            // #8908: ONLY a res echo is absorbed here. A req row coming back
+            // (including a legacy h_→r<rid> id migration) is a real event the
+            // diff must handle (a U op, exempted by isServerIdMigrationU) — not
+            // an echo to swallow. Absorbing req rows would erase the migration U
+            // and break the #8781 convergence guarantee.
+            if (row.direction !== "res") continue;
             if (!egressEchoContentEq(hit.bytes, row.bytes)) continue;
             row.rid = hit.rid;
             row.msgid = hit.msgid;
@@ -642,10 +648,12 @@ export function buildEgressViewRows(
         const serverRid = EGRESS_R_ROOT_RE.test(elementId) ? Number(elementId.slice(1)) : undefined;
         const declaredRid = egressDeclaredRid(text);
         const declaredDir = egressDeclaredDirection(text);
-        // A server-identified row (msgid ""): its identity is the rid its
-        // leading tag declares. Rewrite the bytes id to the canonical `r<rid>`
-        // so an echo of the tagged line is byte-identical to the ledger row.
-        if (declaredRid !== undefined && msgid === "" && !m.orphan) {
+        // Owner directive 2026-12-19 (#8908): ONLY a res row's bytes id is
+        // canonicalized to `r<rid>` (a res row's identity is its rid, never a
+        // content hash). A req row keeps the id the client/kernel gave it — a
+        // legacy h_ fingerprint must survive so the #8781 h_→r<rid> id
+        // migration still records as a U (exempted, not faulted).
+        if (declaredRid !== undefined && msgid === "" && !m.orphan && declaredDir === "res") {
             (record as { id?: unknown }).id = `r${declaredRid}`;
         }
         rows.push({
