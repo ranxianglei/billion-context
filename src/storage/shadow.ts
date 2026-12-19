@@ -414,6 +414,13 @@ export class UnifiedShadow {
             : { name: "mysql", source: "network" };
     }
 
+    /** #7561: the sqlite file behind this shadow (null on network backends) —
+     *  the online-backup worker opens it read-only to run VACUUM INTO off the
+     *  proxy's event loop. */
+    get dbFilePath(): string | null {
+        return this.dbPath;
+    }
+
     /** #8210: the current consecutive-ingest-failure streak, exposed for the
      *  status wire. The per-failure log line is deduped (#5140) so a 12-hour
      *  persistence death left the panel/host blind; the streak + latest error
