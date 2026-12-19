@@ -23,6 +23,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { EnvelopeClientState } from "../src/agent/envelope-client.js";
+// The REAL server-side tag generator (#8932 stamps the wire response with this
+// exact string). Pinning the client's parser against it guards the cross-module
+// contract: whatever bytes the server prepends, the client must read + strip.
+import { acpTag as serverAcpTag } from "../kernel/src/render-refs.js";
 
 // A request message (user / tool result): NO acp tag — the host generates these,
 // the server never stamped them onto the wire.
@@ -598,4 +602,38 @@ test("#8916 (Review B F2): a bare string part in a content array is stripped too
     assert.equal(env?.cmd, "base");
     const parts = (env?.entries[1]!.msg as { content: string[] }).content;
     assert.deepEqual(parts, ["resS-text", "tail"], "the leading string part's tag is stripped, the sibling string part is untouched");
+});
+
+test("#8915/#8932 integration: the client reads and strips the REAL server-generated acp tag (kernel acpTag), not just a simulated one", () => {
+    // The exact bytes prependAcpTagToWire puts on the wire (#8932) come from the
+    // kernel's acpTag. If either side's format drifts, this test fails — it is
+    // the contract between the server tagger (#8932) and the client reader (#8915).
+    const realTag = serverAcpTag("m00007", 42, "text");
+    assert.match(realTag, /^\x3cacp\b[^>]*>m00007\x3c\/acp\x3e$/, "sanity: the server tag has the shape the client parser expects");
+
+    // READ: a branch carrying the real tagged response — the client cuts after it.
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "2" });
+    const res1 = { id: "res1", msg: { role: "assistant", content: `${realTag}\nres1-text` } };
+    const env = c.shape("s1", [E("u1"), res1, E("u2")]);
+    assert.equal(env?.cmd, "append");
+    assert.deepEqual(env?.entries.map((e) => e.id), ["u2"], "the real tagged response is the boundary; the new tail ships");
+
+    // STRIP: a base handshake ships the whole branch; the real tag is stripped off.
+    const c2 = new EnvelopeClientState();
+    const env2 = c2.shape("s2", [E("u1"), res1]);
+    assert.equal(env2?.cmd, "base");
+    const shipped = (env2?.entries[1]!.msg as { content: string }).content;
+    assert.equal(shipped, "res1-text", "the real tag is stripped off the shipped entry — no stale tag echoes back");
+
+    // A large tokens value (formatTokens renders "100K") still parses — the
+    // attribute blob is opaque to the client parser.
+    const bigTag = serverAcpTag("m00123", 99900, "text");
+    const resBig = { id: "rb", msg: { role: "assistant", content: `${bigTag}\nbig` } };
+    const c3 = new EnvelopeClientState();
+    c3.shape("s3", [E("u1")]);
+    c3.noteResponse("s3", 200, { "x-bili-ack": "1" });
+    const env3 = c3.shape("s3", [E("u1"), resBig, E("u2")]);
+    assert.deepEqual(env3?.entries.map((e) => e.id), ["u2"], "the big-tokens real tag is still the boundary");
 });
