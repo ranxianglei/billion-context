@@ -150,14 +150,18 @@ function nudgeGateCtx(): Ctx {
 }
 
 function scopeGateCtx(): Ctx {
-  const ctx = freshCtx();
-  setOffer(ctx, [offerRange("m00001", "m00004", 4)]);
-  storeUnpromptedGate(ctx.session, {
-    nudgeInjected: true,
-    requireNudge: false,
-    requireRecommendation: true,
-  });
-  return ctx;
+    const ctx = freshCtx();
+    setOffer(ctx, [offerRange("m00001", "m00004", 4)]);
+    // #7816: the gate's set is the UNION of the offer and the live recompute,
+    // so the SCOPE_CALL span (m5-m7) must be absent from BOTH to be refused —
+    // kill it from the live plan (the offer never covered it).
+    ctx.session.state.deadRefs = ["m00005", "m00006", "m00007"];
+    storeUnpromptedGate(ctx.session, {
+        nudgeInjected: true,
+        requireNudge: false,
+        requireRecommendation: true,
+    });
+    return ctx;
 }
 
 const NUDGE_CALL = {
@@ -274,7 +278,7 @@ test("#6728: repeated requireRecommendation refusals collapse to a one-liner fro
   const first = runApply(ctx, SCOPE_CALL);
   const second = runApply(ctx, SCOPE_CALL);
   assert.ok(
-    first.includes("Call acp_status for the current compressible ranges"),
+    first.includes("The currently allowed compressible ranges are:"),
     "first refusal keeps the full advice:\n" + first,
   );
   assert.ok(
@@ -282,7 +286,7 @@ test("#6728: repeated requireRecommendation refusals collapse to a one-liner fro
     "repeat must be marked as a repeat:\n" + second,
   );
   assert.ok(
-    !second.includes("Call acp_status for the current compressible ranges"),
+    !second.includes("The currently allowed compressible ranges are:"),
     "repeat must not re-broadcast the full advice:\n" + second,
   );
   assert.ok(
@@ -334,7 +338,7 @@ test("#6728: scope gate with an EMPTY recommendation set uses terminal wording, 
   );
 });
 
-test("#6728: scope gate with a NON-empty recommendation set keeps the acp_status advice (negative direction)", () => {
+test("#6728: scope gate with a NON-empty recommendation set keeps the allowed-ranges advice (negative direction)", () => {
   const ctx = scopeGateCtx();
   const out = runApply(ctx, SCOPE_CALL);
   assert.ok(
@@ -342,8 +346,8 @@ test("#6728: scope gate with a NON-empty recommendation set keeps the acp_status
     `expected refusal, got: ${out.slice(0, 120)}`,
   );
   assert.ok(
-    out.includes("Call acp_status for the current compressible ranges"),
-    "non-empty set must keep the acp_status advice:\n" + out,
+    out.includes("The currently allowed compressible ranges are:"),
+    "non-empty set must list the allowed ranges:\n" + out,
   );
   assert.ok(
     !out.includes("already at its minimum"),
