@@ -138,6 +138,15 @@ test("envelope e2e: host compaction restructures the branch — #8915 keeps the 
         let r = await send([entry("u1", "user", "hello")]);
         assert.equal(r.status, 200, `the bootstrap handshake must 200 (got ${r.status}: ${String(r.fault)})`);
         assert.match(r.ack ?? "", /^\d+$/, "the resolved create acks");
+        // The `resEntry` helper below SIMULATES a tagged reply (the host
+        // replaying a recorded response with its record-time acp tag,
+        // #8856/#8923) so THIS e2e pins the #8915 CLIENT tail-boundary logic
+        // against a real server. NOTE: the plugin lane's res wire does NOT carry
+        // that tag yet — the server-side stamping fix is tracked separately in
+        // #8932. Until then a real host has no tag to read, so the client's
+        // role-based fallback carries the turn: it cuts after the last
+        // assistant/model response, which lands on the SAME boundary because a
+        // recorded response IS an assistant message (tag and role converge).
         await settle(SID);
 
         // 2. NORMAL PROGRESS — the host replays the recorded response (now

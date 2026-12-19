@@ -141,6 +141,16 @@ function readAcpTagRid(msg: unknown): number | null {
     return Number.isInteger(rid) && rid > 0 ? rid : null;
 }
 
+/** The wire message's `role`, or null. Used ONLY by the no-tag fallback to
+ *  recognise a response message (assistant / model) when the acp tag that
+ *  marks it is absent. The role vocabulary is protocol-specific — openai /
+ *  anthropic say "assistant", google says "model" — so both are accepted. */
+function entryRole(msg: unknown): string | null {
+    if (msg === null || typeof msg !== "object" || Array.isArray(msg)) return null;
+    const role = (msg as Record<string, unknown>)["role"];
+    return typeof role === "string" ? role : null;
+}
+
 export class EnvelopeClientState {
     /** sid -> the envelope tail the server last ACKED: `base` is the
      *  server-issued rid of the last acked element — the next append's anchor
@@ -213,12 +223,29 @@ export class EnvelopeClientState {
             // recorded response into a summary and restructured the branch
             // (#8915). Do NOT ride the base handshake: its prefix scan cannot
             // match a restructured branch against the append-only ledger and
-            // 400s `envelope_base_mismatch`, spending the session. Ship the
-            // branch's LAST entry as an ordinary new append instead: the
-            // anchor rid is still alive (append-only), the last entry is an
-            // ordinary new message to the server, the server appends it and
-            // re-acks. The model keeps the full ledger; the session survives.
-            return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: entries.slice(entries.length - 1) };
+            // 400s `envelope_base_mismatch`, spending the session.
+            //
+            // Read the boundary off the branch BY ROLE. When a response message
+            // (assistant / model) IS present, the last one is the last thing the
+            // server recorded and everything after it is new request content
+            // (a user turn, parallel tool results) — ship ALL of it so a
+            // multi-entry tail does not drop its siblings (Review B, #8916).
+            // When NO response message is present (compaction folded the whole
+            // branch into a summary), there is no recorded response to cut
+            // after, so ship the branch's LAST entry as an ordinary new append
+            // — the issue's "把最后一条消息当普通新消息发过去": the anchor rid is
+            // still alive (append-only), the server appends it and re-acks, and
+            // the model keeps the full ledger. (Shipping the WHOLE branch here
+            // would re-ship already-recorded entries; the summary is a
+            // client-side artifact the model does not need — its context is the
+            // server's append-only ledger.)
+            let boundary = -1;
+            for (let i = entries.length - 1; i >= 0; i--) {
+                const role = entryRole(entries[i]!.msg);
+                if (role === "assistant" || role === "model") { boundary = i; break; }
+            }
+            const tail = boundary >= 0 ? entries.slice(boundary + 1) : entries.slice(entries.length - 1);
+            return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: tail };
         }
         return { v: 1, cmd: "base", entries };
     }

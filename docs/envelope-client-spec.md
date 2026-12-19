@@ -29,9 +29,11 @@
 > tail AFTER the last message carrying an acp tag (the last recorded
 > response), which a host compaction cannot move the way a branch length or
 > a client-remembered host id could. When NO branch message carries a tag
-> (compaction folded the recorded response into a summary), the branch's LAST
-> entry rides as an ordinary append. Entry shapes are unchanged (still v5
-> wire messages). See §2 `x_bili_env` and §3 invariants.
+> (compaction folded the recorded response into a summary), the client reads
+> the boundary off the branch BY ROLE: it cuts after the last assistant/model
+> response — or the branch's last entry when no response is present — and
+> ships everything after it as an ordinary append. Entry shapes are unchanged
+> (still v5 wire messages). See §2 `x_bili_env` and §3 invariants.
 
 The envelope turns "who am I / what did you already store from me" from a
 per-channel best-effort into a two-command protocol: the client hands over
@@ -244,8 +246,12 @@ sessions ship ONLY our fields — no vendor `messages`):
   host compaction that reorders or shortens the branch cannot move this
   boundary the way a branch length or a client-remembered host id could. When
   NO branch message carries a tag (compaction folded the recorded response
-  into a summary and restructured the branch), the branch's LAST entry ships
-  as an ordinary new append instead of the base handshake (#8915). The tail
+  into a summary and restructured the branch), the client reads the boundary
+  off the branch BY ROLE instead: it cuts after the last assistant/model
+  message — the last recorded response — and ships everything after it, so a
+  multi-entry tail (parallel tool results) does not drop its siblings. When no
+  response message is present at all, the branch's LAST entry ships as an
+  ordinary new append instead of the base handshake (#8915). The tail
   length must match the wire elements actually produced (an entry that
   canonicalizes to nothing is a `400 envelope_malformed`).
 - `x_bili_system`: the leading system/developer block as plain text.
@@ -318,10 +324,13 @@ for reviewers:
    the stored message, so a host compaction that reorders or shortens the
    branch cannot move it the way a branch length or a remembered host id
    could) → everything after it; when NO branch message carries a tag
-   (compaction folded the recorded response into a summary) → the branch's
-   LAST entry as an ordinary new append (the anchor rid is still alive in
-   the append-only ledger; the server appends and re-acks — the session
-   survives instead of riding a base handshake that 400s every turn). ONLY
+   (compaction folded the recorded response into a summary) → read the
+   boundary BY ROLE: everything after the last assistant/model message (the
+   last recorded response), so a multi-entry tail does not drop its siblings;
+   with no response message at all → the branch's LAST entry as an ordinary
+   new append (the anchor rid is still alive in the append-only ledger; the
+   server appends and re-acks — the session survives instead of riding a base
+   handshake that 400s every turn). ONLY
    with no ack (a fresh process after a restart) does the whole
    branch ship as `cmd: "base"` (#8753 ③). The server resolves it in
    that one request: empty ledger → the session's create; non-empty → the
@@ -347,7 +356,9 @@ for reviewers:
    the tail is locatable — it is read off the branch itself: everything after
    the LAST message carrying an acp tag (#8915 / #8923, scanned from the
    tail; the tag is part of the stored message), or, when no branch message
-   carries a tag, the branch's LAST entry. Then send `cmd: append` with
+   carries a tag, everything after the last assistant/model message (the role
+   boundary), or with no response message at all, the branch's LAST entry.
+   Then send `cmd: append` with
    `anchorRid` (= the acked `base_rid`), `base` (= the same rid echoed for
    the divergence fence), and the tail only.
    - **Empty tail (zero NEW elements — the last tagged message IS the
@@ -359,9 +370,12 @@ for reviewers:
      on a retry step): a `create` here would be fenced on the live ledger and
      spend the session, so the client MUST NOT fall through to create.
    - **No tagged message (host compaction folded the recorded response into a
-     summary, #8915)**: the tail is the branch's LAST entry, shipped as an
-     ordinary new append — the anchor rid is still alive in the append-only
-     ledger. When the last entry is one the server has never recorded (a
+     summary, #8915)**: the boundary is read BY ROLE — the tail is everything
+     after the last assistant/model message (the last recorded response), so a
+     multi-entry tail (parallel tool results) does not drop its siblings; with
+     no response message at all, the tail is the branch's LAST entry. Shipped
+     as an ordinary new append — the anchor rid is still alive in the
+     append-only ledger. When the tail is one the server has never recorded (a
      compaction summary, a new user/assistant message), the server appends it
      and re-acks: the model keeps the full ledger and the session lives.
      RESIDUAL (pinned against the real server in

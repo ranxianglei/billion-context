@@ -479,3 +479,18 @@ test("#8923: an untagged assistant entry is tail, not anchor — the cut stays a
     assert.equal(env.anchorRid, 2);
     assert.deepEqual(env.entries.map((e) => e.id), ["a1", "u2"], "the untagged assistant entry rides as tail after the tagged response");
 });
+test("#8916 (Review B): no-tag fallback with a response present ships ALL entries after the last response — parallel tool results are not dropped", () => {
+    const c = new EnvelopeClientState();
+    c.shape("s1", [E("u1")]);
+    c.noteResponse("s1", 200, { "x-bili-ack": "1" });
+    // No message carries an acp tag (the recorded response's tag has not come
+    // back on the wire yet), but the branch holds an assistant response
+    // followed by MORE THAN ONE tool result (parallel tool calls). The role
+    // boundary is the assistant message, so every tool result ships together —
+    // the old "last entry only" fallback dropped all but the final result.
+    const branch = [E("u1"), E("res1", "assistant"), E("tr1", "tool"), E("tr2", "tool")];
+    const env = c.shape("s1", branch);
+    assert.equal(env?.cmd, "append");
+    assert.equal(env.anchorRid, 1);
+    assert.deepEqual(env.entries.map((e) => e.id), ["tr1", "tr2"], "both parallel tool results ship, not just the last");
+});
