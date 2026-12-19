@@ -303,7 +303,9 @@ export async function probeIncrementalTurns(proxyBase: string, fetchImpl: typeof
 
 /** Does this message list look like the Anthropic wire shape the lane's
  *  anthropicToCore can ingest? OpenAI-tool shapes (role:"tool"/"function",
- *  assistant.tool_calls, tool_call_id) are NOT convertible — the adapter
+ *  assistant.tool_calls, tool_call_id) are NOT convertible, and neither are
+ *  in-array system/developer messages (#8924: Anthropic carries system out
+ *  of band, so pi's fresh [{system},{user}] request is OpenAI wire) — the adapter
  *  falls back to a full resend for those conversations (correctness over
  *  savings). Content may be a string or a block array, both fine. */
 export function wireMessagesLookAnthropic(messages: unknown): messages is IncrementalWireMessage[] {
@@ -311,7 +313,7 @@ export function wireMessagesLookAnthropic(messages: unknown): messages is Increm
     for (const m of messages) {
         if (m === null || typeof m !== "object") return false;
         const msg = m as { role?: unknown; content?: unknown; tool_calls?: unknown; tool_call_id?: unknown };
-        if (typeof msg.role !== "string" || msg.role === "tool" || msg.role === "function") return false;
+        if (typeof msg.role !== "string" || msg.role === "tool" || msg.role === "function" || msg.role === "system" || msg.role === "developer") return false;
         if (msg.tool_calls !== undefined || msg.tool_call_id !== undefined) return false;
         if (typeof msg.content !== "string" && !Array.isArray(msg.content)) return false;
     }

@@ -549,6 +549,11 @@ test("wireMessagesLookAnthropic: anthropic shapes pass, OpenAI-tool shapes fall 
     assert.equal(wireMessagesLookAnthropic([{ role: "assistant", content: "x", tool_calls: [{ id: "c", type: "function", function: { name: "f" } }] }]), false, "tool_calls cannot ride anthropicToCore");
     assert.equal(wireMessagesLookAnthropic([{ role: "user", content: "hi", tool_call_id: "c" }]), false);
     assert.equal(wireMessagesLookAnthropic([{ role: "user", content: 42 }]), false, "content must be string or array");
+    // #8924: pi fresh session sends [{system},{user}] on the OpenAI wire —
+    // Anthropic carries system out of band, so this must not pick the
+    // anthropic lane walker (which bails on the system role).
+    assert.equal(wireMessagesLookAnthropic([{ role: "system", content: "s" }, { role: "user", content: "1" }]), false, "in-array system is OpenAI wire");
+    assert.equal(wireMessagesLookAnthropic([{ role: "developer", content: "s" }, { role: "user", content: "1" }]), false, "in-array developer is OpenAI wire");
 });
 
 test("incrementalTurnBodyShape accepts the incremental payload and rejects anthropic/garbage", async () => {
@@ -583,6 +588,16 @@ test("#3433: lane rejects non-anthropic message shapes with 400, never half-conv
         ] });
         assert.equal(toolCalls.status, 400);
         assert.match((toolCalls.body as { error?: string }).error ?? "", /anthropic wire shape/);
+
+        // #8924: in-array system/developer is OpenAI wire, not anthropic.
+        for (const role of ["system", "developer"]) {
+            const sysRole = await h.turn({ sinceSeq: 0, resync: true, messages: [
+                { role, content: "s" },
+                { role: "user", content: "1" },
+            ] });
+            assert.equal(sysRole.status, 400, `${role} role rejected at the lane boundary`);
+            assert.match((sysRole.body as { error?: string }).error ?? "", /anthropic wire shape/);
+        }
 
         // the rejections applied nothing — a valid anthropic seed still lands
         const seed = await h.turn({ sinceSeq: 0, resync: true, messages: [{ role: "user", content: "hello" }] });
