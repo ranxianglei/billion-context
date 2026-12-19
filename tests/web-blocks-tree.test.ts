@@ -202,7 +202,7 @@ test("frozen-snapshot hydration: a leaf block's pruned messages re-align by posi
     // per message, pi-host user text opens with its ACP ref marker.
     const full = [
         "[user]",
-        '<acp tokens="2" type="text">m00001</acp>',
+        '<acp dir="req" tokens="2" type="text">m00001</acp>',
         "hello world",
         "",
         "[assistant]",
@@ -272,7 +272,7 @@ for (const leading of ["", "\n", "\n\n"]) {
         const block = mkBlock("b1", 1, "summary", ["raw"], ["raw"]);
         const session = seedSession(`snapshot-marker-${leading.length}`, [block]);
         session.state.messageRefs = { byRaw: { raw: "m00001" }, byRef: { m00001: "raw" } };
-        const text = leading + '\x3cacp tokens="2" type="text"\x3em00001\x3c/acp\x3e\n\n body\n\n';
+        const text = leading + '\x3cacp dir="req" tokens="2" type="text"\x3em00001\x3c/acp\x3e\n\n body\n\n';
         const full = collectBlockContent(session.state, block, [
             { id: "raw", role: "user", contentType: "text", text },
         ], { full: true });
@@ -314,7 +314,7 @@ test("frozen-snapshot hydration refuses a partial, shifted or non-leaf parse", a
     s2.state.messageRefs = { byRaw: { rm1: "m00001", rm2: "m00002" }, byRef: { m00001: "rm1", m00002: "rm2" } };
     s2.lastMessages = [];
     s2.blockContents.set("b2", { one: null, full: { text: "unused", count: 0 } });
-    s2.blockContents.set("b1", { one: null, full: { text: '[user]\n<acp tokens="1" type="text">m00002</acp>\nwrong place\n\n[assistant]\nsecond', count: 2 } });
+    s2.blockContents.set("b1", { one: null, full: { text: '[user]\n<acp dir="req" tokens="1" type="text">m00002</acp>\nwrong place\n\n[assistant]\nsecond', count: 2 } });
     _resetDiskCacheForTest();
     const d2 = await buildSessionDetail("tree-snap-shift");
     assert.ok(d2);
@@ -346,7 +346,7 @@ test("frozen-snapshot hydration anchors on markers when the host pruned a messag
     s.lastMessages = [];
     s.blockContents.set("b1", {
         one: null,
-        full: { text: '[user]\n<acp tokens="1" type="text">m00002</acp>\ntwo\n\n[assistant]\nthree\n\n[tool \u2022 read]\nfour', count: 3 },
+        full: { text: '[user]\n<acp dir="req" tokens="1" type="text">m00002</acp>\ntwo\n\n[assistant]\nthree\n\n[tool \u2022 read]\nfour', count: 3 },
     });
     _resetDiskCacheForTest();
     const d = await buildSessionDetail("tree-snap-anchor");
@@ -375,7 +375,7 @@ test("frozen-snapshot hydration: restamp-proof arithmetic anchor recovers a renu
     s.blockContents.set("b1", {
         one: null,
         full: {
-            text: ["[user]", '<acp tokens="2" type="text">m00001</acp>', "first", "", "[assistant]", "middle", "", "[user]", '<acp tokens="1" type="text">m00003</acp>', "last"].join("\n"),
+            text: ["[user]", '<acp dir="req" tokens="2" type="text">m00001</acp>', "first", "", "[assistant]", "middle", "", "[user]", '<acp dir="req" tokens="1" type="text">m00003</acp>', "last"].join("\n"),
             count: 3,
         },
     });

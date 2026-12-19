@@ -7,7 +7,7 @@ import type { Session } from "../src/session.ts";
 // #6034 (option E): the plugin's answer ledger armed its markup flag on ANY
 // dropped tag (onTagDrop was one-shot, so the first drop owned the flag). A
 // complete refs-only echo unit — the model citing its own render tag,
-// `<acp tokens="102" type="text" time="...">m00258</acp>` — dies WHOLE: it
+// `<acp dir="req" tokens="102" type="text" time="...">m00258</acp>` — dies WHOLE: it
 // leaves no interior behind. Arming on it miscounted the turn's 108-char real
 // answer as markup, the answer gate read the turn as degenerate, retried,
 // hit the same echo again, and emitted the in-band #870 error — killing a
@@ -19,8 +19,8 @@ import type { Session } from "../src/session.ts";
 // Directions: T1/T2 (pure echo + real prose => no retry) are the fix;
 // T3/T4 (no answer at all => still retry) are the kept controls (#3617).
 
-const ECHO = `\x3cacp tokens="102" type="text" time="2026-11-23 09:44:20"\x3em00258\x3c/acp\x3e`;
-const ECHO_OPEN = `\x3cacp tokens="102" type="text" time="2026-11-23 09:44:20"\x3e`;
+const ECHO = `\x3cacp dir="req" tokens="102" type="text" time="2026-11-23 09:44:20"\x3em00258\x3c/acp\x3e`;
+const ECHO_OPEN = `\x3cacp dir="req" tokens="102" type="text" time="2026-11-23 09:44:20"\x3e`;
 const PROSE = "The migration finished without errors — all 1,204 rows copied, checksums verified, and the old bucket archived as requested.";
 
 function makeSession(): Session {
@@ -106,7 +106,7 @@ test("filter: a mangled close after a ref (unclosed echo) keeps the frame armed 
 test("filter: a closed span with a prose body leaves interior (markup), both in-frame and across chunks (#6034 control)", () => {
     const verdicts: boolean[] = [];
     const f = createTagEchoFilter(undefined, undefined, false, undefined, (v) => verdicts.push(v));
-    f.push(`<acp tokens="5" type="text">`.replace(/</g, "\x3c").replace(/>/g, "\x3e"));
+    f.push(`<acp dir="req" tokens="5" type="text">`.replace(/</g, "\x3c").replace(/>/g, "\x3e"));
     const released = f.push(`wrapped body\x3c/acp\x3e`);
     assert.equal(released, "wrapped body", "the body is released (only the close goes)");
     assert.deepEqual(verdicts, [true, true], "session start AND the body-releasing close both leave interior");
@@ -206,7 +206,7 @@ test("chat pipe: a closed span with a prose body still reads as markup — retry
     // Wrapped-turn imitation: the released body IS the tag's interior —
     // the host stalls on it, so the turn stays degenerate and retries.
     await pipePluginChatWithStrip(streamOf([
-        chatChunk({ role: "assistant", content: `<acp tokens="5" type="text">`.replace(/</g, "\x3c").replace(/>/g, "\x3e") }),
+        chatChunk({ role: "assistant", content: `<acp dir="req" tokens="5" type="text">`.replace(/</g, "\x3c").replace(/>/g, "\x3e") }),
         chatChunk({ content: `wrapped body that is not an answer\x3c/acp\x3e` }),
         chatFinish("stop"),
         DONE,
