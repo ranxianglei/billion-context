@@ -302,8 +302,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // minted into the flow with the server-issued "" msgid and an issued
             // rid the moment the server returns it, so the flow table holds the
             // reply's rid before any client echo (#8856: the recorded bytes carry
-            // the record-time citation tag like every addressable row — the wire
-            // reply stays clean; echoes are matched by req/res structure, not a
+            // the record-time citation tag, which can ride on the wire; echoes
+            // are matched by req/res structure, not a
             // client-reported {rid, msgid}). The old host-skip is
             // gone: a host session no longer relies on its own re-send as the
             // first durable record. When the host re-sends the conversation the
@@ -581,5 +581,4 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
         reply.discard();
     }
 }
-
 

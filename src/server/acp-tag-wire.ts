@@ -20,43 +20,46 @@
  * it mints the rid on the first text chunk and prepends the tag there (see
  * core.ts emitTextFrameLive), so no end-of-turn buffer is involved.
  */
-export function prependAcpTagToWire(json: Record<string, unknown>, protocol: string | undefined, tag: string): void {
+export function prependAcpTagToWire(json: Record<string, unknown>, protocol: string | undefined, tag: string): boolean {
     const asArray = (v: unknown): Array<Record<string, unknown>> | undefined =>
         Array.isArray(v) ? (v as Array<Record<string, unknown>>) : undefined;
     if (protocol === "openai") {
         const message = (json.choices as Array<Record<string, unknown>> | undefined)?.[0]?.message as Record<string, unknown> | undefined;
-        if (!message) return;
+        if (!message) return false;
         if (typeof message.content === "string") {
             message.content = tag + message.content;
         } else {
             const parts = asArray(message.content);
-            if (!parts) return;
+            if (!parts) return false;
             const text = parts.find((p) => p.type === "text" && typeof p.text === "string");
             if (text) text.text = tag + (text.text as string);
             else parts.unshift({ type: "text", text: tag });
         }
     } else if (protocol === "anthropic") {
         const content = asArray(json.content);
-        if (!content) return;
+        if (!content) return false;
         const text = content.find((b) => b.type === "text" && typeof b.text === "string");
         if (text) text.text = tag + (text.text as string);
         else content.unshift({ type: "text", text: tag });
     } else if (protocol === "responses") {
         const output = asArray(json.output);
-        if (!output) return;
+        if (!output) return false;
         for (const item of output) {
+            if (item.type !== "message" || item.role !== "assistant") continue;
             const parts = asArray(item.content);
             if (!parts) continue;
             const text = parts.find((p) => (p.type === "output_text" || p.type === "text") && typeof p.text === "string");
-            if (text) { text.text = tag + (text.text as string); return; }
+            if (text) { text.text = tag + (text.text as string); return true; }
         }
         output.unshift({ type: "message", role: "assistant", content: [{ type: "output_text", text: tag }] });
     } else if (protocol === "google") {
         const content = (json.candidates as Array<Record<string, unknown>> | undefined)?.[0]?.content as Record<string, unknown> | undefined;
         const parts = asArray(content?.parts);
-        if (!parts) return;
-        const text = parts.find((p) => typeof p.text === "string");
+        if (!parts) return false;
+        const text = parts.find((p) => p.thought !== true && typeof p.text === "string" && p.text.length > 0);
+        if (text?.thoughtSignature) return false;
         if (text) text.text = tag + (text.text as string);
         else parts.unshift({ text: tag });
-    }
+    } else return false;
+    return true;
 }

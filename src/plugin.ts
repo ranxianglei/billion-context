@@ -33,6 +33,7 @@ import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
+import { prependAcpTagToWire } from "./server/acp-tag-wire.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -3757,8 +3758,28 @@ export async function pipePluginChatWithStrip(
         const s = streams.get(`${field}:${index}`);
         return s ? s.filter.flush() : "";
     };
+    let citationSent = false;
     const write = (s: string) => {
         if (res.destroyed || res.writableEnded) return;
+        if (reply && !citationSent) {
+            s = mapReplyEvents(s, (ev) => {
+                if (citationSent) return false;
+                const slot = chatCitationSlot(ev, protocol);
+                if (!slot) return false;
+                const [carrier, field] = slot;
+                // A signed Gemini answer part is opaque. Do not move its
+                // row's citation onto a later, unrelated part.
+                if (protocol === "google" && carrier.thoughtSignature) {
+                    citationSent = true;
+                    return false;
+                }
+                const tag = reply.mintEarly();
+                if (!tag) return false;
+                carrier[field] = tag + String(carrier[field]);
+                citationSent = true;
+                return true;
+            });
+        }
         forwardedAny = true;
         if (!res.write(Buffer.from(s, "utf8"))) {
             return awaitDrain(res);
@@ -4548,6 +4569,7 @@ export async function pipePluginChatWithStrip(
         emitUpstreamTruncation(res, protocol, finalFinishReason !== undefined, log, buildTruncationDiag("read-error", e), transparentTruncationApplies(session));
         return;
     } finally {
+        reply?.foldEarly();
         reader.releaseLock();
         res.end();
     }
@@ -4869,6 +4891,7 @@ export async function pipePluginResponsesWithStrip(
     const replyItems = new Map<number, Record<string, unknown>>();
     let replyBytes = 0;
     let replyDropped = false;
+    let sawReplyDelta = false;
     const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false): void => {
         if (!reply || replyDropped || !text) return;
         const index = Number(meta["output_index"] ?? 0);
@@ -4880,13 +4903,16 @@ export async function pipePluginResponsesWithStrip(
         const parts = (Array.isArray(item[field]) ? item[field] : []) as Array<{ type: string; text: string }>;
         const at = Number(meta[reasoning ? "summary_index" : "content_index"] ?? 0);
         if (!Number.isInteger(at) || at < 0 || at > 10000) { replyDropped = true; replyItems.clear(); reply.discard(); return; }
+        if (!reasoning) {
+            sawReplyDelta = true;
+            reply.append(`responses_${index}_${at}`, "text", text);
+        }
         const part = parts[at] ?? { type: reasoning ? "summary_text" : "output_text", text: "" };
         part.text += text;
         parts[at] = part;
         item[field] = parts;
         replyItems.set(index, item);
     };
-    let replyCompleted = false;
     // #2328 Q2/Q4 — see the chat-pipe twin.
     let diagEvents = 0;
     let diagBytes = 0;
@@ -5028,8 +5054,55 @@ export async function pipePluginResponsesWithStrip(
         buf = "";
         return true;
     };
-    const write = (s: string): Promise<void> => {
+    let citedPart: { output: number; content: number; tag: string } | undefined;
+    const citeEvent = (ev: Record<string, unknown>): boolean => {
+        const type = ev.type;
+        const output = Number(ev.output_index ?? 0);
+        const content = Number(ev.content_index ?? 0);
+        if (type === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta) {
+            if (citedPart) return false;
+            const tag = reply?.mintEarly();
+            if (!tag) return false;
+            citedPart = { output, content, tag };
+            ev.delta = tag + ev.delta;
+            return true;
+        }
+        const cite = (slot: Record<string, unknown> | undefined, out: number, at: number): boolean => {
+            if (!slot || typeof slot.text !== "string" || !slot.text) return false;
+            if (!citedPart) {
+                // Some compatible providers send the answer only in a full
+                // text event; it is still the first prose the host receives.
+                if (!sawReplyDelta && type !== "response.completed") {
+                    reply?.append(`responses_${out}_${at}`, "text", slot.text);
+                    sawReplyDelta = true;
+                }
+                const tag = reply?.mintEarly();
+                if (!tag) return false;
+                citedPart = { output: out, content: at, tag };
+            }
+            if (citedPart.output !== out || citedPart.content !== at) return false;
+            slot.text = citedPart.tag + slot.text;
+            return true;
+        };
+        const citeItem = (item: Record<string, unknown> | undefined, out: number): boolean => {
+            if (item?.type !== "message" || item.role !== "assistant" || !Array.isArray(item.content)) return false;
+            return item.content.some((part, at) => (part?.type === "output_text" || part?.type === "text") && cite(part, out, at));
+        };
+        if (type === "response.output_text.done") return cite(ev, output, content);
+        if (type === "response.content_part.done") {
+            const part = ev.part as Record<string, unknown> | undefined;
+            return part?.type === "output_text" && cite(part, output, content);
+        }
+        if (type === "response.output_item.done") return citeItem(ev.item as Record<string, unknown> | undefined, output);
+        if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") {
+            const response = ev.response as Record<string, unknown> | undefined;
+            return Array.isArray(response?.output) && response.output.some((item, at) => citeItem(item, at));
+        }
+        return false;
+    };
+    const write = (s: string, cite = true): Promise<void> => {
         if (res.destroyed || res.writableEnded) return Promise.resolve();
+        if (reply && cite) s = mapReplyEvents(s, citeEvent);
         forwardedAny = true;
         if (!res.write(Buffer.from(s, "utf8"))) {
             return awaitDrain(res);
@@ -5519,7 +5592,6 @@ export async function pipePluginResponsesWithStrip(
                             const response = evOut["response"] as Record<string, unknown> | undefined;
                             const output = Array.isArray(response?.["output"]) && response["output"].length ? response["output"] : [...replyItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
                             captureHandoffJson(reply, "responses", { ...response, output });
-                            replyCompleted = true;
                         } else reply?.discard();
                         // Hosts finish on this frame, before EOF settles billing and late usage.
                         if (session && acc.inputTokens !== undefined && acc.inputTokens > 0) {
@@ -5527,7 +5599,11 @@ export async function pipePluginResponsesWithStrip(
                             recordContextObservation(session, Math.max(0, acc.inputTokens - credit), credit > 0 ? "estimate" : "usage");
                             markDirty(session);
                         }
-                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n");
+                        if (reply && (type === "response.completed" || citedPart)) {
+                            if (citeEvent(evOut)) rebuild = true;
+                        }
+                        if (type === "response.completed") reply?.save();
+                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n", false);
                         continue;
                     }
                     if (type === "response.output_text.delta" && typeof ev["delta"] === "string") {
@@ -5607,8 +5683,6 @@ export async function pipePluginResponsesWithStrip(
         maybeSummarizeStrips();
         settleUsage();
         settleWitnesses();
-        // Same rule as the chat pipe: upstream completion decides, not the socket.
-        if (replyCompleted) reply?.save();
         // #721 → #2563: never leave the stream hanging on a missing done-family
         // event. Permitlist hosts (pi) get the raw cut for their native
         // classifier; everyone else gets the in-band error frame.
@@ -5647,8 +5721,38 @@ export async function pipePluginResponsesWithStrip(
         emitUpstreamTruncation(res, "responses", false, log, buildTruncationDiag("read-error", e), transparentTruncationApplies(session));
         return;
     } finally {
+        reply?.foldEarly();
         reader.releaseLock();
         res.end();
+    }
+}
+
+// The pipes can release a batch of synthetic tails, held snapshots and raw
+// events at once. Splice only at the final write, after filtering and retry
+// reframing, without changing the captured text or counting the tag as prose.
+function mapReplyEvents(frames: string, edit: (event: Record<string, unknown>) => boolean): string {
+    return frames.split("\n\n").map((raw) => {
+        const data = raw.split("\n").filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+        if (!data.trimStart().startsWith("{")) return raw;
+        let event: Record<string, unknown>;
+        try { event = JSON.parse(data); } catch { return raw; }
+        return edit(event) ? rebuildEvent(raw, event).slice(0, -2) : raw;
+    }).join("\n\n");
+}
+
+function chatCitationSlot(event: Record<string, unknown>, protocol: string): [Record<string, unknown>, string] | undefined {
+    if (protocol === "anthropic") {
+        const part = (event.type === "content_block_delta" ? event.delta : event.type === "content_block_start" ? event.content_block : undefined) as Record<string, unknown> | undefined;
+        if ((part?.type === "text_delta" || part?.type === "text") && typeof part.text === "string" && part.text) return [part, "text"];
+    } else if (protocol === "google") {
+        const candidate = Array.isArray(event.candidates) && event.candidates.find((c, i) => (c?.index ?? i) === 0);
+        const parts = candidate?.content?.parts;
+        const part = Array.isArray(parts) && parts.find((p) => p?.thought !== true && typeof p?.text === "string" && p.text);
+        if (part) return [part, "text"];
+    } else if (protocol === "openai") {
+        const choice = Array.isArray(event.choices) && event.choices.find((c, i) => (c?.index ?? i) === 0);
+        if (typeof choice?.delta?.content === "string" && choice.delta.content) return [choice.delta, "content"];
     }
 }
 
@@ -5822,12 +5926,9 @@ export async function pipePluginJson(
     }
     if (json && !res.destroyed) {
         captureHandoffJson(reply, protocol, json);
-        // #8759: save() still mints the reply's rid and records the captured row
-        // in the flow table. The serve-time wire stamp is retired — the reply body
-        // goes out clean, and the rid lives in the flow table (a row's acp tag is
-        // derived from that rid, not stamped onto the wire), so the client reads the
-        // rid from the flow table, not the reply.
         reply?.save();
+        const tag = reply?.citation();
+        if (tag && prependAcpTagToWire(json, protocol, tag)) mutated = true;
     }
     if (mutated && json) {
         res.end(Buffer.from(JSON.stringify(json), "utf8"));
