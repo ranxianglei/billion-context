@@ -341,6 +341,26 @@ export function dshMnemonPath(msg: CoreMessage): string | undefined {
         : undefined;
 }
 
+/** dsh prime-memory recall injection (#8177, source evidence: dsh-prime-memory
+ *  dist/hooks/recall.js:531-547,576-577): recalled-memory injections ride
+ *  user-role messages prefixed \x3crelevant-memories\x3e (source.kind=
+ *  plugin:memory), PREPENDED before the real user message. One-shot per recall
+ *  event: a folded instance is never re-sent verbatim, so its retirement is
+ *  accounted via oneShotCarrierPaths. Prefix match (case-sensitive, trimmed)
+ *  on the leading \x3crelevant-memories\x3e tag — the XML-tag family convention
+ *  (case folding would grow the false-positive surface). Slot exclusion is the
+ *  point (#8177): when the real user message is already folded (covered), the
+ *  backward lastUserAnchor scan lands on the prepended recall block and quotes
+ *  an old topic the user never asked as the "Last-user anchor" — the model then
+ *  answers a phantom question. #2766: assistant-role messages are never
+ *  carriers. */
+export function dshMemoryRecallPath(msg: CoreMessage): string | undefined {
+    return msg.role !== "assistant" && msg.contentType === "text" && typeof msg.text === "string" &&
+        msg.text.trimStart().startsWith("\x3crelevant-memories\x3e")
+        ? "oneshot/memory-recall"
+        : undefined;
+}
+
 /** dsh background-subagent settlement notice (#5173, source evidence:
  *  deepseek-harness MIT packages/subagent/subagent/src/continuation-messages.ts
  *  settlementSummary(): subject `Background subagent ${childId}` followed by a
@@ -452,8 +472,8 @@ function startsWithAsciiCI(hay: string, needle: string): boolean {
     return true;
 }
 
-/** dsh lane classifier: any of the twelve evidence-backed identities → its
- *  canonical path (four durable carriers + eight foldable one-shot injections).
+/** dsh lane classifier: any of the thirteen evidence-backed identities → its
+ *  canonical path (four durable carriers + nine foldable one-shot injections).
  *  Every classified message loses Rule-3 last-user anchor eligibility (#5109/
  *  #5173); only `durable/*` paths are actually pinned by the default policy —
  *  the oneshot/ families ride here purely so an injection can never displace
@@ -468,6 +488,7 @@ function dshDurableToolPath(msg: CoreMessage): string | undefined {
         dshPastedImagePath(msg) ??
         dshToolJobNoticePath(msg) ??
         dshMnemonPath(msg) ??
+        dshMemoryRecallPath(msg) ??
         dshSubagentSettledPath(msg) ??
         dshAgentRelayPath(msg) ??
         dshImageHandlePath(msg) ??
@@ -527,6 +548,7 @@ export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
         dshPastedImagePath(msg) ??
         dshToolJobNoticePath(msg) ??
         dshMnemonPath(msg) ??
+        dshMemoryRecallPath(msg) ??
         dshSubagentSettledPath(msg) ??
         dshAgentRelayPath(msg) ??
         dshImageHandlePath(msg) ??
@@ -534,11 +556,11 @@ export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
 };
 
 /** #5142: raw-content pre-filter markers for the stored-row backfill — the
- *  exact marker strings of the twelve dsh classifiers above (eighteen markers:
- *  the workspace-instructions family contributes four, the runtime-context
- *  family two — the pre-0.2.2-rc.3 "Current runtime context" literal and the
- *  0.2.2-rc.3 lead-in without its trailing colon, which both the
- *  first-snapshot and re-send intros share, #7085 — the mnemon family
+ *  exact marker strings of the thirteen dsh classifiers above (nineteen
+ *  markers: the workspace-instructions family contributes four, the
+ *  runtime-context family two — the pre-0.2.2-rc.3 "Current runtime context"
+ *  literal and the 0.2.2-rc.3 lead-in without its trailing colon, which both
+ *  the first-snapshot and re-send intros share, #7085 — the mnemon family
  *  contributes two, the agent-relay family two, the image-offload family
  *  two), so a unified-store row can be screened with cheap substring checks
  *  BEFORE JSON.parse (rows may carry megabytes of base64 media). Lockstep
@@ -558,6 +580,7 @@ export const dshCarrierRawMarkers: readonly string[] = [
     "background job",
     "[MNEMON] ",
     "[MNEMON RUNTIME MEMORY",
+    "\x3crelevant-memories\x3e",
     "Background subagent ",
     " sent a message: ",
     "; request preview ",
