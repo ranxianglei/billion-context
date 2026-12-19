@@ -141,8 +141,13 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         } catch (err) {
             if (err instanceof EgressInvariantFaultError) {
                 loggerLog("error", `[egress] early fold FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
+            } else {
+                // #8920 follow-up (review LOW): non-invariant faults (transient DB
+                // faults) used to be swallowed with no log here. They still never
+                // break the response path (best-effort), but log so the degradation
+                // — a row that stays partial under a live wire tag — is observable.
+                loggerLog("warn", `[egress] early fold degraded (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
             }
-            // best-effort: a recording fault never breaks the response path.
         }
     };
     const discard = () => {
@@ -237,6 +242,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                     loggerLog("error", `[egress] early mint FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
                     throw err;
                 }
+                // #8920 follow-up (review LOW): non-invariant faults (transient DB
+                // faults) used to return null silently. The wire falls back to no
+                // tag for this chunk (the next text frame retries the mint), but log
+                // so the degradation is observable.
+                loggerLog("warn", `[egress] early mint degraded (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
                 return null;
             }
         },
@@ -530,11 +540,13 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };
             markDirty(session);
-            // The rid the reply was just minted with (null when the egress plane
-            // is off or nothing was captured). Returned for callers/tests; the
-            // wire no longer carries a tag (#8759 — the issued rid is the row's
-            // flow-table identity; the acp tag derived from it lives in the
-            // recorded bytes via the record path, not stamped onto the wire).
+            // The rid the reply was just recorded with (null when the egress plane
+            // is off or nothing was captured). Returned for callers/tests.
+            // #8920: the wire DOES carry the acp tag — the streaming path splices
+            // the early-mint tag onto the first text frame, and captureHandoffJson
+            // prepends it on the JSON path — but it is derived from the recorded
+            // bytes via the record path, not a serve-time stamp (#8759 removed
+            // those; the issued rid remains the row's flow-table identity).
             return captureRid;
         },
     };

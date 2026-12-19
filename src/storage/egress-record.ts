@@ -1414,9 +1414,12 @@ export function recordEgressGenerationOrphan(args: {
  *
  * Returns true when the row was rewritten (or its bytes were already current),
  * false when no live row carries `rid` (the caller then falls back to a plain
- * append). Best-effort like the orphan recorder: a storage fault propagates only
- * as an EgressInvariantFaultError (the owner's citation assertion); callers
- * wrap in try/catch so a recording failure never breaks the response path.
+ * append). Best-effort like the orphan recorder: a storage fault may propagate
+ * EITHER as an EgressInvariantFaultError (the owner's citation assertion) OR as
+ * a plain error (transient DB faults such as SQLite BUSY / disk-full). Callers
+ * wrap in try/catch — EIF is logged loudly (and rethrown on the save path per
+ * the #8856 policy), non-invariant faults are logged at warn — so a recording
+ * failure never breaks the response path.
  */
 export function updateEgressOrphanRowBytes(args: {
     store: EgressOpLogStore;
