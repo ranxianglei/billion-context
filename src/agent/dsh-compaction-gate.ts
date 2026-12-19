@@ -38,8 +38,8 @@ export function hostPlaneWarningFor(inner: LoaderFace): string | null {
     return lost.length === 0 ? null : hostPlaneOverrideLostWarning(lost);
 }
 
-export function apply(ctx: GateContext): void {
-    registerCompactionDisable(ctx);
+export function apply(ctx: GateContext, config: unknown = {}): void {
+    registerCompactionDisable(ctx, config);
     ctx.inject?.(["loader"], (inner) => {
         const warning = hostPlaneWarningFor(inner);
         if (warning !== null) logHostEvent("warn", "bili-compaction-gate", warning);

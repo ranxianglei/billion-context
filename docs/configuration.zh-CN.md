@@ -2568,6 +2568,18 @@ bili plugin remove pi       # 撤销（原文件一次性备份为 *.bili-bak）
 
  overlay 依赖 dsh 的内部钩子，对版本敏感。若在新/旧 dsh 构建上仍见到 dsh 压缩 checkpoint 落地，用下面的回退配方。
 
+ **选择性保留（#8777）。** 仅对已协调好生命周期的自定义 preset，在 `bili-compaction-gate` bundle/patch 条目设置 `config: { retainCompactionHookPresets: [my-preset] }`。默认列表为空；匹配 ID 的嵌套压缩条目保留原状（包括 `disabled: true`），其他 preset 行为不变。这不会绕过 wire 闸门。两个压缩器同时运行可能造成双重压缩或落地 checkpoint、破坏 bili 的折叠基底；启用前必须协调生命周期。重启 dsh 后生效。
+
+ 列表填写 preset 定义的 `config.id`，不是外层补丁行 ID（例如 `preset-standard`）。bundle 安装时，将以下内容加入 `$DSH_HOME/profiles/<name>/cordis.patch.yml`：
+
+ ```yaml
+ - id: bili-compaction-gate
+   config:
+     retainCompactionHookPresets: [my-preset]
+ ```
+
+ `bili dsh` 启动器在 profile 补丁之后插入 gate，故需把同样的 YAML 写入 `retain-hooks.yml` 并传入后置补丁，例如 `bili dsh --profile web --patch retain-hooks.yml`（或 `bili dsh web --patch retain-hooks.yml`）。
+
  **禁用与移除的区别（#3662）。** 禁用 `bili-native`（dsh 插件管理器或 patch 层里的 `disabled: true`）不再会导致会话创建被「砖」：门控服务存活在独立的常驻条目 `bili-compaction-gate` 里，preset 回落到**原生**自动压缩而不是永久 pending —— 压缩关闭、dsh 完全可用。请勿禁用 `bili-compaction-gate` 本身（那会重新造成「砖」）；要彻底卸载，从 profile 的 `dsh.profile.bundles` 移除 `billion-context` 后重启。卡在 #3662 之前版本且已被禁用的安装，升级即自愈；手动解砖是在 `$DSH_HOME/cordis.patch.yml`（HOME 层；默认 `~/.dsh/cordis.patch.yml`）追加 `- id: preset-standard` / `preset-ptc` / `preset-minimal` / `preset-cordis`，各配 `inject: null` —— 顶层键为整体替换，清掉 pending 锁。
 
  **回退配方（#2474）**（已在 dsh `0.2.1-alpha.1`、Windows 11、bundles 含 `@deepseek-ai/dsh-web-app` 的 profile 上实测）。profile 层补丁可以关掉它 —— preset 是 bundle 层插入的普通顶层条目，而 profile 补丁层在其之后应用。不能用「按 id 定位嵌套行」的写法，可行的是**整体覆盖 preset 行的 `config`**。

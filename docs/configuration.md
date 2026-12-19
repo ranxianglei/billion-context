@@ -2609,6 +2609,18 @@ Two compressors on one conversation double-compress and corrupt message refs, so
  **Automatic since #3354.** In a profile bundling `@deepseek-ai/dsh-web-app` the running compaction-basic instance lives inside an agent preset (`preset-standard.config.plugins`) where no patch layer can address the nested row by id (#1772) — the bundled `- id: compaction-basic` row lands on web-app's already-disabled host-plane row and changes nothing. bili now closes that gap at LOAD TIME: an always-on bundle entry `bili-compaction-gate` — a separate cordis entry beside `bili-native`, mounted by the same patch layers, so it stays alive when `bili-native` is disabled or kill-switched (#3662) — registers a cordis `internal/config` overlay (vendored from [deshark42/dsh-compaction-basic-disable](https://github.com/deshark42/dsh-compaction-basic-disable), MIT) that marks the preset's `compaction-basic` and `command-compact` rows `disabled: true` while bili owns the lane, and the preset gate rows in `dsh.bundle.patch.yml` / the launcher overlay make each Web preset wait for that overlay's service before it can register. Native auto-compaction is off in these profiles with no user action; ACP compression is unaffected.
  
  The overlay rides an INTERNAL dsh hook and is version-sensitive. If you still see a dsh compaction checkpoint land on a newer/older dsh build, use the fallback below.
+
+ **Selective retention (#8777).** For coordinated custom presets only, set `config: { retainCompactionHookPresets: [my-preset] }` on the `bili-compaction-gate` bundle/patch entry. The default list is empty. Matching preset IDs keep their existing nested compaction rows, including any `disabled: true`; other presets are unchanged. This does not bypass the wire guard. Two active compactors can double-compress or land a checkpoint that destroys bili’s fold base; ensure their lifecycle is coordinated before opting in. Restart dsh to apply.
+
+ The list contains the preset definition’s `config.id`, not the outer patch row ID (such as `preset-standard`). For a bundle installation, add this to `$DSH_HOME/profiles/<name>/cordis.patch.yml`:
+
+ ```yaml
+ - id: bili-compaction-gate
+   config:
+     retainCompactionHookPresets: [my-preset]
+ ```
+
+ For `bili dsh` launcher installations, the launcher inserts its gate after the profile patch. Put the same YAML in `retain-hooks.yml` and pass a later patch, for example `bili dsh --profile web --patch retain-hooks.yml` (or `bili dsh web --patch retain-hooks.yml`).
  
  **Disabling vs removing (#3662).** Disabling `bili-native` (dsh plugin manager or `disabled: true` in a patch layer) no longer bricks session creation: the gate service survives in the separate always-on `bili-compaction-gate` entry, so the presets fall back to STOCK native compaction instead of pending forever — compression off, dsh fully usable. Never disable `bili-compaction-gate` itself (that re-creates the brick); to fully uninstall remove `billion-context` from the profile's `dsh.profile.bundles` and restart. Pre-#3662 installs left bricked self-heal on upgrade; manually, append `- id: preset-standard` / `preset-ptc` / `preset-minimal` / `preset-cordis`, each with `inject: null`, to `$DSH_HOME/cordis.patch.yml` (home layer; default `~/.dsh/cordis.patch.yml`) — top-level keys replace wholesale, clearing the pending latch.
  
