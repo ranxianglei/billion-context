@@ -175,12 +175,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         discarded = true;
         messages.clear();
     };
+    const messageSize = (message: CoreMessage, textBytes = Buffer.byteLength(message.text ?? "")): number =>
+        textBytes + Buffer.byteLength(message.toolName ?? "") + Buffer.byteLength(message.toolCallId ?? "") + 128;
     const put = (key: string, message: CoreMessage, textBytes?: number, lastCodeUnit?: number) => {
         if (discarded) return;
         const previous = messages.get(key);
         const text = message.text ?? "";
         const measuredTextBytes = textBytes ?? Buffer.byteLength(text);
-        const size = measuredTextBytes + Buffer.byteLength(message.toolName ?? "") + Buffer.byteLength(message.toolCallId ?? "") + 128;
+        const size = messageSize(message, measuredTextBytes);
         bytes += size - (previous?.bytes ?? 0);
         if (bytes > HANDOFF_REPLY_MAX_BYTES) { discard(); return; }
         messages.set(key, { message, bytes: size, textBytes: measuredTextBytes, lastCodeUnit: lastCodeUnit ?? text.charCodeAt(text.length - 1) });
@@ -207,6 +209,17 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             put(key, { id: `reply_${key}`, role: "assistant", contentType: "text", text });
         },
         replace(next: CoreMessage[], keys?: ReadonlyMap<CoreMessage, string>) {
+            if (discarded) return;
+            let replacementBytes = 0;
+            for (const message of next) {
+                replacementBytes += messageSize(message);
+                if (replacementBytes > HANDOFF_REPLY_MAX_BYTES) {
+                    // Discard folds the previously captured prefix into the
+                    // published RID. It must run before clearing that prefix.
+                    discard();
+                    return;
+                }
+            }
             const previous = [...messages.entries()];
             messages.clear();
             bytes = 0;

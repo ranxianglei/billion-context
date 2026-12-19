@@ -101,6 +101,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
     let incompleteResponsesProjection = false;
     let aliasResponsesProjection = false;
     let oversizedResponsesReply = false;
+    let oversizedResponsesTerminal = false;
     let reorderedResponsesProjection = false;
     let cutAfterTextDone = false;
     let incompleteTerminal = false;
@@ -133,8 +134,13 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
         releaseTail = () => {
             const end = fixture.wire !== "responses" ? fixture.end : oversizedResponsesReply
                 ? [...longDeltas.map((delta) => ({ ...fixture.end[0], delta })),
+                    fixture.end[5],
                     { ...fixture.end[1], text: "" }, { ...fixture.end[2], part: { type: "output_text", text: "" } },
                     { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ type: "output_text", text: "" }] }] } }]
+                : oversizedResponsesTerminal
+                ? [...fixture.end.slice(0, 4), { type: "response.completed", response: { ...response, output: [
+                    { ...item, content: [...item.content, { type: "text", text: longDeltas.join("") }] },
+                ] } }]
                 : incompleteResponsesProjection
                 ? [fixture.end[0], { ...fixture.end[0], content_index: 1, delta: "ephemeral" },
                     { ...fixture.end[1], text: "" }, { ...fixture.end[2], part: { type: "output_text", text: "" } },
@@ -181,13 +187,14 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             return tag[0];
         };
         for (const fixture of cases) for (const mode of ["JSON", "SSE", ...(fixture.wire === "responses"
-            ? ["SSE with partial projections", "SSE with aliased partial projection", "SSE past capture limit", "SSE with terminal-only preceding item", "SSE cut after text done", "SSE incomplete terminal"]
+            ? ["SSE with partial projections", "SSE with aliased partial projection", "SSE past capture limit", "SSE with oversized terminal alias", "SSE with terminal-only preceding item", "SSE cut after text done", "SSE incomplete terminal"]
             : fixture.wire === "openai" ? ["SSE cut after secondary finishes"] : [])]) {
             await t.test(`${fixture.wire} ${mode}`, async () => {
                 const stream = mode !== "JSON";
                 aliasResponsesProjection = mode === "SSE with aliased partial projection";
                 incompleteResponsesProjection = mode === "SSE with partial projections" || aliasResponsesProjection;
                 oversizedResponsesReply = mode === "SSE past capture limit";
+                oversizedResponsesTerminal = mode === "SSE with oversized terminal alias";
                 reorderedResponsesProjection = mode === "SSE with terminal-only preceding item";
                 cutAfterTextDone = mode === "SSE cut after text done";
                 incompleteTerminal = mode === "SSE incomplete terminal";
@@ -275,6 +282,14 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         const stored: string = JSON.parse(row.bytes).text;
                         assert.ok(stored.startsWith(`${tag}\n${first}${longDeltas[0]}`));
                         assert.ok(Buffer.byteLength(stored) <= HANDOFF_REPLY_MAX_BYTES);
+                        assert.deepEqual(citationOffsets, [[tag.length, tag.length + 5]]);
+                        releaseEof();
+                        while (!(await read()).done) { /* drain */ }
+                        return;
+                    }
+                    if (oversizedResponsesTerminal) {
+                        assert.equal(tail.at(-2), first + second, "an oversized terminal projection is not tagged");
+                        checkRow(sid, tag + first + second, first + second);
                         releaseEof();
                         while (!(await read()).done) { /* drain */ }
                         return;

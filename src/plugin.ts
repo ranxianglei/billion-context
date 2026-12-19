@@ -5121,15 +5121,18 @@ export async function pipePluginResponsesWithStrip(
     // identical content — a dangling ledger row the wire never references.
     let replySaved = false;
     const citeEvent = (ev: Record<string, unknown>): boolean => {
-        if (replyDropped || reply?.discarded) {
-            // The published RID now represents only the captured prefix.
-            // Forward upstream frames without manufacturing tagged snapshots.
-            citedPart = undefined;
-            return false;
-        }
         const type = ev.type;
         const output = Number(ev.output_index ?? 0);
         const content = Number(ev.content_index ?? 0);
+        if (type === "response.output_text.annotation.added" && citedPart) {
+            return matchesReplyPart(citedPart, output, content, ev.item_id) && shiftResponsesCitation(ev.annotation, citedPart.tag.length);
+        }
+        if (replyDropped || reply?.discarded) {
+            // The published RID now represents only the captured prefix.
+            // Forward upstream frames without manufacturing tagged snapshots.
+            if (citedPart) citedPart.text = "";
+            return false;
+        }
         if (type === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta) {
             if (citedPart && matchesReplyPart(citedPart, output, content, ev.item_id)) citedPart.text += ev.delta;
             if (firstReplyPart) return false;
@@ -5160,7 +5163,7 @@ export async function pipePluginResponsesWithStrip(
             if (!matchesReplyPart(citedPart, out, at, itemId)) return false;
             const text = slot.text || citedPart.text;
             if (!replySaved && type !== "response.completed") reply?.setText(`responses_${citedPart.output}_${at}`, text);
-            if (reply?.discarded) { citedPart = undefined; return false; }
+            if (reply?.discarded) { citedPart.text = ""; return false; }
             slot.text = text;
             citedPart.text = text;
             prependResponsesTextTag(slot, citedPart.tag);
@@ -5171,11 +5174,6 @@ export async function pipePluginResponsesWithStrip(
             return item.content.some((part, at) => isReplyTextPart(part) && cite(part, out, at, item.id));
         };
         if (type === "response.output_text.done") return cite(ev, output, content, ev.item_id);
-        if (type === "response.output_text.annotation.added" && citedPart) {
-            const sameItem = citedPart.itemId !== undefined && ev.item_id !== undefined
-                ? citedPart.itemId === ev.item_id : citedPart.output === output;
-            return sameItem && citedPart.content === content && shiftResponsesCitation(ev.annotation, citedPart.tag.length);
-        }
         if (type === "response.content_part.done") {
             const part = ev.part as Record<string, unknown> | undefined;
             return part?.type === "output_text" && cite(part, output, content, ev.item_id);
