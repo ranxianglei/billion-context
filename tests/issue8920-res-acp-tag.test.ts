@@ -188,7 +188,7 @@ test("#8936: revising a saved capture preserves the published RID and existing t
         session.stats.requests = 1;
         turn(st, session.id, [M(H(5), "q")]);
         const reply = createHandoffReply(session);
-        reply.append("0", "text", "before");
+        reply.append("stream_text", "text", "before");
         reply.tool("1", "example", "call_1", '{}');
         const earlyTag = stream ? reply.mintEarly() : null;
         const rid = reply.save();
@@ -197,7 +197,10 @@ test("#8936: revising a saved capture preserves the published RID and existing t
         if (stream) assert.equal(tag, earlyTag);
         const maxRid = st.egressStateMaxRid?.(session.id);
 
-        reply.append("0", "text", " after");
+        reply.replace([
+            { id: "text", role: "assistant", contentType: "text", text: "before after" },
+            { id: "tool", role: "assistant", contentType: "tool-call", toolName: "example", toolCallId: "call_1", text: '{}' },
+        ]);
         assert.equal(reply.save(), rid);
         assert.equal(reply.citation(), tag);
         const row = st.egressStateView(session.id).find((row) => row.rid === rid);
@@ -205,7 +208,7 @@ test("#8936: revising a saved capture preserves the published RID and existing t
         assert.equal(JSON.parse(row.bytes).text, `${tag}\nbefore after`);
         assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
 
-        const toolRid = st.egressStateView(session.id).find((row) => row.rid > rid && JSON.parse(row.bytes).contentType === "tool-call")?.rid;
+        const toolRid = st.egressStateView(session.id).find((row) => row.rid !== undefined && row.rid > rid && JSON.parse(row.bytes).contentType === "tool-call")?.rid;
         assert.ok(toolRid);
         reply.tool("1", "example", "call_1", '{"value":1}');
         assert.equal(reply.save(), rid);
@@ -214,6 +217,40 @@ test("#8936: revising a saved capture preserves the published RID and existing t
         assert.equal(JSON.parse(tool.bytes).text, '{"value":1}');
         assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
     }
+});
+
+test("#8936: retrying a failed revision of a saved JSON reply does not allocate a second RID", (t) => {
+    const st = openStore();
+    const session = createSession("s-8936-save-revision-fault");
+    session.stats.requests = 1;
+    session.lastMessages = [M(H(5), "q")];
+    turn(st, session.id, session.lastMessages);
+    const reply = createHandoffReply(session);
+    reply.append("text", "text", "before");
+    const rid = reply.save();
+    const tag = reply.citation();
+    assert.ok(rid && tag);
+    const maxRid = st.egressStateMaxRid?.(session.id);
+    const append = st.egressAppendTurn.bind(st);
+    let faulted = false;
+    t.mock.method(st, "egressAppendTurn", (...args: Parameters<typeof append>) => {
+        if (!faulted && args[1].some((op) => op.type === "U")) {
+            faulted = true;
+            throw new Error("SIMULATED db fault on update append");
+        }
+        return append(...args);
+    });
+
+    reply.append("text", "text", " after");
+    assert.equal(reply.save(), rid);
+    assert.equal(faulted, true);
+    assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
+    assert.equal(reply.save(), rid);
+    assert.equal(reply.citation(), tag);
+    const row = st.egressStateView(session.id).find((candidate) => candidate.rid === rid);
+    assert.ok(row);
+    assert.equal(JSON.parse(row.bytes).text, `${tag}\nbefore after`);
+    assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
 });
 
 // --- early mint (skeleton): the rid is minted at the FIRST chunk so the wire can

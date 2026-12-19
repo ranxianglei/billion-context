@@ -5112,7 +5112,7 @@ export async function pipePluginResponsesWithStrip(
         if (type === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta) {
             if (firstReplyTextSeen) return false;
             firstReplyTextSeen = true;
-            const tag = reply?.mintEarly();
+            const tag = reply?.mintEarly(`responses_${output}_${content}`);
             if (!tag) return false;
             citedPart = { output, content, itemId: ev.item_id, tag };
             ev.delta = tag + ev.delta;
@@ -5129,7 +5129,7 @@ export async function pipePluginResponsesWithStrip(
                     reply?.append(`responses_${out}_${at}`, "text", slot.text);
                     sawReplyDelta = true;
                 }
-                const tag = reply?.mintEarly();
+                const tag = reply?.mintEarly(`responses_${out}_${at}`);
                 if (!tag) return false;
                 citedPart = { output: out, content: at, itemId, tag };
             }
@@ -5679,7 +5679,21 @@ export async function pipePluginResponsesWithStrip(
                                     output.splice(Math.min(index, output.length), 0, item);
                                 } else output[at] = mergeReplyItem(item, output[at]);
                             }
-                            captureHandoffJson(reply, "responses", { ...response, output: output.map((item) => Array.isArray(item?.content) ? { ...item, content: item.content.filter(Boolean) } : item) });
+                            const textKeys = new Map<unknown, string>();
+                            const captureOutput = output.map((item, index) => {
+                                if (item?.type !== "message" || !Array.isArray(item.content)) return item;
+                                const clean = { ...item, content: item.content.filter(Boolean) };
+                                const anchor = citedPart;
+                                const isCited = anchor && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
+                                if (isCited) {
+                                    textKeys.set(clean, `responses_${anchor.output}_${anchor.content}`);
+                                } else if (!anchor) {
+                                    const at = item.content.findIndex((part: { type?: string; text?: string } | null | undefined) => (part?.type === "output_text" || part?.type === "text") && typeof part.text === "string" && part.text);
+                                    if (at !== -1) textKeys.set(clean, `responses_${index}_${at}`);
+                                }
+                                return clean;
+                            });
+                            captureHandoffJson(reply, "responses", { ...response, output: captureOutput }, textKeys);
                             // A host may replace accumulated deltas with the terminal
                             // projection. Restore an omitted cited part there too.
                             if (response && citedPart) {
@@ -5740,13 +5754,14 @@ export async function pipePluginResponsesWithStrip(
                         visibleTextChars += clean.length;
                         proseAcc += clean;
                         answerProse += clean;
-                        appendReplyDelta(ev, clean);
                         if (clean === delta && !retryRewritePending()) {
+                            appendReplyDelta(ev, clean);
                             await write(rawEvent + "\n\n");
                             continue;
                         }
                         const rebuilt = { ...ev, delta: clean };
                         rewriteRetryIds(rebuilt);
+                        appendReplyDelta(rebuilt, clean);
                         await write(rebuildEvent(rawEvent, rebuilt));
                         continue;
                     }

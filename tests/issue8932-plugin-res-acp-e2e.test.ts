@@ -21,6 +21,8 @@ const usage = { input_tokens: 10, output_tokens: 20 };
 const annotation = { type: "url_citation", start_index: 0, end_index: 5, url: "https://example.test", title: "Example" };
 const item = { type: "message", role: "assistant", id: "msg1", content: [{ type: "output_text", text, annotations: [annotation] }] };
 const response = { id: "resp1", status: "completed", output: [item], usage };
+const terminalProse = "This item appears only in the terminal projection.";
+const terminalItem = { ...item, id: "terminal-only", content: [{ ...item.content[0], text: terminalProse, annotations: [] }] };
 const choice = (delta: object, finish_reason: string | null = null) => ({ choices: [{ index: 0, delta, finish_reason }] });
 const google = (parts: object[], finishReason?: string) => ({ candidates: [{ index: 0, content: { role: "model", parts }, finishReason }], usageMetadata: { promptTokenCount: 10 } });
 
@@ -96,6 +98,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
     let releaseTail = () => {};
     let releaseEof = () => {};
     let incompleteResponsesProjection = false;
+    let reorderedResponsesProjection = false;
     const sse = (frames: readonly unknown[]) => frames.map((f) => `data: ${typeof f === "string" ? f : JSON.stringify(f)}\n\n`).join("");
     const upstream = http.createServer(async (req, res) => {
         const chunks: Buffer[] = [];
@@ -111,11 +114,14 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(json) }).end(json);
             return;
         }
-        res.writeHead(200, { "content-type": "text/event-stream" }).write(sse(fixture.start));
+        const atIndexOne = (frame: unknown) => frame && typeof frame === "object" && "output_index" in frame ? { ...frame, output_index: 1 } : frame;
+        res.writeHead(200, { "content-type": "text/event-stream" }).write(sse(reorderedResponsesProjection ? fixture.start.map(atIndexOne) : fixture.start));
         releaseTail = () => {
             const end = fixture.wire !== "responses" ? fixture.end : incompleteResponsesProjection
                 ? [fixture.end[1], fixture.end[2], { type: "response.completed", response: { ...response, output: [{ id: "reason1", type: "reasoning", summary: [], content: [] }] } }]
-                : [fixture.end[0], fixture.end[5], ...fixture.end.slice(1, 5)];
+                : reorderedResponsesProjection
+                    ? [...fixture.end.slice(0, 4).map(atIndexOne), { type: "response.completed", response: { ...response, output: [terminalItem, item] } }]
+                    : [fixture.end[0], fixture.end[5], ...fixture.end.slice(1, 5)];
             res.write(sse(fixture.wire === "openai" ? end.slice(0, 1) : end));
         };
         releaseEof = () => res.end(fixture.wire === "openai" ? sse(["[DONE]"]) : undefined);
@@ -145,10 +151,11 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             assert.equal(JSON.parse(row.bytes).text, `${tag[0]}\n${prose}`);
             return tag[0];
         };
-        for (const fixture of cases) for (const mode of fixture.wire === "responses" ? ["JSON", "SSE", "SSE with partial projections"] : ["JSON", "SSE"]) {
+        for (const fixture of cases) for (const mode of fixture.wire === "responses" ? ["JSON", "SSE", "SSE with partial projections", "SSE with terminal-only preceding item"] : ["JSON", "SSE"]) {
             await t.test(`${fixture.wire} ${mode}`, async () => {
                 const stream = mode !== "JSON";
                 incompleteResponsesProjection = mode === "SSE with partial projections";
+                reorderedResponsesProjection = mode === "SSE with terminal-only preceding item";
                 const sid = `8932-${fixture.wire}-${mode.replaceAll(" ", "-")}`;
                 const path = stream && "streamPath" in fixture ? fixture.streamPath : fixture.path;
                 const msg = fixture.wire === "google" ? { role: "user", parts: [{ text: "hello" }] } : { role: "user", content: "hello" };
@@ -209,12 +216,15 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                     }
                     if (incompleteResponsesProjection) {
                         assert.deepEqual(tail, Array(3).fill(tag + first + second));
+                    } else if (reorderedResponsesProjection) {
+                        const full = tag + first + second;
+                        assert.deepEqual(tail, [second, full, full, full, terminalProse, full]);
                     } else {
                         assert.equal(tail[0], second);
                         assert.deepEqual(tail.slice(1), fixture.wire === "responses" ? Array(4).fill(tag + first + second) : []);
                     }
                     checkRow(sid, tag + first + second, first + second);
-                    if (fixture.wire === "responses") {
+                    if (fixture.wire === "responses" && !reorderedResponsesProjection) {
                         assert.deepEqual(citationOffsets, Array(incompleteResponsesProjection ? 2 : 4).fill([tag.length, tag.length + 5]));
                     }
                     releaseEof();
