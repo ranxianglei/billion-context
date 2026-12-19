@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { parse as jsoncParse, type ParseError } from "jsonc-parser";
 import path from "node:path";
@@ -212,9 +212,68 @@ export function cacheDir(): string {
     return path.join(xdg("XDG_CACHE_HOME", ".cache"), "billion-context");
 }
 
-/** Root state dir: log files and other per-host state. */
+// #8574: the XDG state dir is where the instance registry, logs and the
+// proxy-origin/port-zone handshake live. When the host filesystem has taken
+// that path away from us — field: `~/.local/state` owned by root after an
+// unrelated `sudo gem install`, so `mkdir` fails with EACCES — every registry
+// write failed silently, the launcher could never discover the proxy it had
+// just spawned (no instance file → no handshake), and it respawned one proxy
+// per retry: ~50/hour, ~100 MB each, 76 GB resident overnight, with App
+// Napping children that never answer health probes. Repairing the DEFAULT
+// root by falling back to the data dir keeps the whole plane self-healing;
+// an explicitly configured XDG_STATE_HOME is honoured as-is (only warned
+// about), because overriding it is deliberate user intent.
+let stateDirCache: { key: string; dir: string } | undefined;
+let stateDirWarned = false;
+
+/** @internal test seam: forget the resolved state dir (env/home changed). */
+export function _resetStateDirCacheForTest(): void {
+    stateDirCache = undefined;
+    stateDirWarned = false;
+}
+
+function stateDirKey(): string {
+    // The default root derives from the home dir; the key must follow it so a
+    // process that re-homes (tests, `--home` profiles) re-resolves.
+    return [process.env.XDG_STATE_HOME ?? "", process.env.XDG_DATA_HOME ?? "", homedir()].join("\u0000");
+}
+
+/** Ensure `dir` exists and this user can write into it. */
+function ensureWritableDir(dir: string): boolean {
+    try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        accessSync(dir, fsConstants.W_OK | fsConstants.X_OK);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/** Root state dir: log files, instance registry and other per-host state. */
 export function stateDir(): string {
-    return path.join(xdg("XDG_STATE_HOME", ".local/state"), "billion-context");
+    const key = stateDirKey();
+    if (stateDirCache !== undefined && stateDirCache.key === key) return stateDirCache.dir;
+    const preferred = path.join(xdg("XDG_STATE_HOME", ".local/state"), "billion-context");
+    const explicit = (process.env.XDG_STATE_HOME ?? "").trim() !== "";
+    let dir = preferred;
+    let warning: string | undefined;
+    if (!ensureWritableDir(preferred)) {
+        const fallback = path.join(xdg("XDG_DATA_HOME", ".local/share"), "billion-context", "state");
+        if (!explicit && ensureWritableDir(fallback)) {
+            dir = fallback;
+            warning = `[paths] state dir ${preferred} is not writable (ownership/filesystem) — using ${fallback} for the instance registry, logs and handshake files; fix ownership of ${path.dirname(preferred)} to move them back`;
+        } else {
+            warning = `[paths] state dir ${preferred} is not writable — the instance registry and logs will fail; fix ownership or point XDG_STATE_HOME at a writable directory`;
+        }
+    }
+    // Cache before logging: loggerLog -> defaultLogFile -> stateDir would
+    // otherwise recurse into this function mid-resolution.
+    stateDirCache = { key, dir };
+    if (warning !== undefined && !stateDirWarned) {
+        stateDirWarned = true;
+        loggerLog("warn", warning);
+    }
+    return dir;
 }
 
 /** Default log file path. */
