@@ -235,7 +235,7 @@ interface GuardParams {
 }
 
 /** Minimal reply-writer surface (createHandoffReply in handoff-response.ts). */
-export interface ReasoningGuardReply {
+interface ReasoningGuardReply {
     append(key: string, contentType: "text" | "reasoning", text: string): void;
     tool(key: string, toolName: string, toolCallId: string, text: string): void;
     save(): unknown;
