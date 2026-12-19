@@ -154,8 +154,11 @@ test("#8821 record path: empty ledger → CREATE records the full resend, then t
 
         // Turn 1: the full resend is recorded (create). prev=undefined mirrors
         // the proxy lane (egressBaseRows is null for an unarmed turn), so the
-        // record path reads the view itself.
-        const t1 = [M("a", "1"), M("b", "2", "assistant")];
+        // record path reads the view itself. #8953: the echoed prefix carries
+        // its server-issued r<rid> identity (what the kernel stamp / the served
+        // log hand back on a real resend), so the main path binds it — no
+        // content-hash client-id fallback.
+        const t1 = [M("r1", "1"), M("r2", "2", "assistant")];
         let view = recordEgressTurn({ store: H.store, sessionId: SID, prev: undefined, conversation: t1, systemText: undefined, nowMs: 1000 });
         assert.equal(view.length, 2, "turn 1 records both rows of the first branch");
         assert.ok(view.every((r) => typeof r.rid === "number" && r.rid > 0), "every recorded row carries a server rid");
@@ -164,9 +167,9 @@ test("#8821 record path: empty ledger → CREATE records the full resend, then t
         // The ledger now has client rows → the plan flips to APPEND.
         assert.equal(planProxyCreateAppend({ store: H.store, sessionId: SID }), "append", "after a recorded turn → append");
 
-        // Turn 2: a full resend of [a, b] plus one fresh tail message [c]. The
-        // echoed prefix (a, b) binds to the existing rows; only c enters.
-        const t2 = [M("a", "1"), M("b", "2", "assistant"), M("c", "3")];
+        // Turn 2: a full resend of [r1, r2] plus one fresh tail message [r3]. The
+        // echoed prefix (r1, r2) binds to the existing rows by rid; only r3 enters.
+        const t2 = [M("r1", "1"), M("r2", "2", "assistant"), M("r3", "3")];
         view = recordEgressTurn({ store: H.store, sessionId: SID, prev: undefined, conversation: t2, systemText: undefined, nowMs: 2000 });
         assert.equal(view.length, 3, "turn 2 appends only the fresh tail (3 rows, not 2+3)");
         const turn2Rids = view.map((r) => r.rid);
