@@ -28,6 +28,15 @@ function isV1InternalPath(urlPath: string): boolean {
     return V1_MODEL_ENDPOINTS.some((e) => p.endsWith("/v1internal:" + e));
 }
 
+/** Antigravity replaces the history under the same Conversation ID. Match
+ * the client's entire leading frame, never a mention in a later prompt. */
+export function isV1ContextSummary(urlPath: string, first: { role: string; text?: string } | undefined): boolean {
+    if (!isV1InternalPath(urlPath) || first?.role !== "user" || !first.text) return false;
+    const text = first.text.trim();
+    return /^\x3cCONTEXT_SUMMARY>\r?\nThe following is a summary of the conversation history that has been truncated to fit within the context window:\r?\n/.test(text)
+        && text.endsWith("\x3c/CONTEXT_SUMMARY>");
+}
+
 // The `/v1internal:*` path is Antigravity-exclusive (a standard Gemini call
 // never lands there), so within it any object `request` field unambiguously
 // marks a CloudCode envelope — no need to inspect the inner shape (which keeps

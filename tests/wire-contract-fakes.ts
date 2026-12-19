@@ -32,6 +32,13 @@ interface WireRule {
 
 export const WIRE_RULES: readonly WireRule[] = [
     {
+        id: "WC-028",
+        wire: "google",
+        lane: "antigravity-gemini",
+        summary: "The first function call in a current-turn parallel batch must retain its thoughtSignature",
+        provenance: "Antigravity v1internal Gemini 4 returned 400 INVALID_ARGUMENT on compact replay when a stale fold removed the signed leader. Later parallel calls arrived unsigned. See https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking/thought-signatures",
+    },
+    {
         id: "WC-027",
         wire: "responses",
         summary: "A function_call_output call_id, when present, must be a non-empty string; Codex named standalone notifications omit it",
@@ -701,6 +708,24 @@ export function validateCodexResponsesWsCreate(body: unknown): string[] {
     const out: string[] = [];
     if (body.stream !== true) out.push("WC-017: codex response.create must carry stream:true — required field in the codex WS request struct; dropping it made chatgpt.com answer with a zero-output completed turn (#3063)");
     if (body.background !== undefined) out.push("WC-017: codex response.create must not carry background");
+    return out;
+}
+
+/** WC-028: only the current turn on the signed Antigravity lane. A
+ * functionResponse continues the turn, a fresh user prompt starts one. */
+export function validateAntigravitySignatures(body: unknown): string[] {
+    if (!isPlainObject(body) || !Array.isArray(body.contents)) return [];
+    const out: string[] = [];
+    for (let i = body.contents.length - 1; i >= 0; i--) {
+        const content = body.contents[i];
+        if (!isPlainObject(content) || !Array.isArray(content.parts)) continue;
+        if (content.role !== "model") {
+            if (!content.parts.some((p: unknown) => isPlainObject(p) && p.functionResponse)) break;
+            continue;
+        }
+        const lead = content.parts.find((p: unknown) => isPlainObject(p) && p.functionCall);
+        if (lead && !lead.thoughtSignature) out.push(`WC-028 contents[${i}]: missing thoughtSignature on first functionCall`);
+    }
     return out;
 }
 
