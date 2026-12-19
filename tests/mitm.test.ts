@@ -15,7 +15,8 @@ import { rmrf } from "./tmp-rm.ts";
 
 // isMitmHost now calls discoverMitmDomains(), which reads real client config
 // files. Isolate discovery to an empty temp HOME so the isMitmHost assertions
-// are deterministic (only DEFAULT_MITM_DOMAINS apply, no discovered hosts).
+// are deterministic (only DEFAULT_MITM_DOMAINS + the always-on stock-gateway
+// seeds — opencode.ai, api.kimi.com — apply; no file-discovered hosts).
 const _discoverySavedEnv: Record<string, string | undefined> = {};
 let _discoveryTmpHome: string | undefined;
 
@@ -85,6 +86,13 @@ test("isMitmHost: rejects unknown hosts and suffix-spoofing", () => {
     // prevents this attack.
     assert.equal(isMitmHost("open.bigmodel.cn.evil.com"), false);
     assert.equal(isMitmHost("notchatgpt.com"), false);
+});
+
+test("isMitmHost: omp built-in kimi-code host is seeded even with empty discovery", () => {
+    // OMP hardcodes api.kimi.com in its source (invisible to models.yml), so
+    // the seed must fire even when discovery finds no config files at all.
+    assert.equal(isMitmHost("api.kimi.com"), true);
+    assert.equal(isMitmHost("coding.api.kimi.com"), true);
 });
 
 test("isMitmHost: honors extra domains from config", () => {
