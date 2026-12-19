@@ -207,6 +207,10 @@ export const DSH_CHECKPOINT_PREAMBLE_PREFIX =
 // missing ids are ordinary drift (edit/truncate), not a region replacement.
 export const DSH_LOCAL_COMPACTION_MIN_MISSING = 8;
 
+/** Minimum carrier shape both checkpoint recognizers read (core-flattened text
+ *  in `.text`, raw wire content in `.content`). */
+export type CheckpointCarrier = { id?: unknown; role?: unknown; contentType?: unknown; text?: unknown; content?: unknown };
+
 /** True when a freshly-LANDED dsh checkpoint is present in the resent history.
  *  Used by the prepare-openai / prepare-responses detectors (#2432) to tell a
  *  landed native compaction apart from ordinary history churn.
@@ -253,11 +257,15 @@ export const DSH_LOCAL_COMPACTION_MIN_MISSING = 8;
  *  Reads the core-flattened text first (BiliMessage/CoreMessage carry prose in
  *  `.text`), falling back to a raw wire content field for direct callers. When
  *  `knownIds` is omitted the novelty gate is skipped (carrier gate only) —
- *  every in-repo caller passes it. */
-export function carriesDshLocalCompactionSummary(
-    msgs: readonly { id?: unknown; role?: unknown; contentType?: unknown; text?: unknown; content?: unknown }[],
+ *  every in-repo caller passes it.
+ *
+ *  Returns the matched checkpoint TEXT (empty = no landing) so the #8362
+ *  landing ledger can fingerprint it across id forms; the boolean form below
+ *  is the historical entry point of every caller. */
+export function dshLocalCompactionSummaryText(
+    msgs: readonly CheckpointCarrier[],
     knownIds?: ReadonlySet<string>,
-): boolean {
+): string {
     for (const m of msgs) {
         // ① CARRIER (#2621): only a user-role plain-text message can be a
         // checkpoint. Exclude every other producer of the marker string.
@@ -271,9 +279,16 @@ export function carriesDshLocalCompactionSummary(
         // gate list above for why mid-text matching is a false-positive
         // machine on synthesized aux blobs that quote old checkpoints.
         const head = text.trimStart();
-        if (head.startsWith(DSH_CHECKPOINT_PREAMBLE_PREFIX) || head.startsWith(DSH_CHECKPOINT_OPEN_TAG)) return true;
+        if (head.startsWith(DSH_CHECKPOINT_PREAMBLE_PREFIX) || head.startsWith(DSH_CHECKPOINT_OPEN_TAG)) return text;
     }
-    return false;
+    return "";
+}
+
+export function carriesDshLocalCompactionSummary(
+    msgs: readonly CheckpointCarrier[],
+    knownIds?: ReadonlySet<string>,
+): boolean {
+    return dshLocalCompactionSummaryText(msgs, knownIds) !== "";
 }
 
 export type Refusal = { status: number; body: unknown };

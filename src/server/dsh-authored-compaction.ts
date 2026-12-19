@@ -28,6 +28,7 @@
 // passthrough-lane copy of the guard (handle.ts #1117/#2709 site) has no
 // session and therefore no snapshot to author; it keeps refusing.
 import { renderForgedSummary, buildPromptForgeBody } from "../codex-compact.js";
+import type { CheckpointCarrier } from "./dsh-compaction-guard.js";
 
 /** Identity header prefix of an authored checkpoint. Angle brackets
  *  hex-escaped per KDD #2 (see dsh-compaction-guard.ts). */
@@ -52,18 +53,29 @@ export function renderDshAuthoredCheckpoint(session: { id: string; state: { mess
  *  plain-text message whose text contains the identity tag. Same carrier +
  *  novelty discipline as carriesDshLocalCompactionSummary (#2621): tool
  *  results, reasoning, assistant prose and OLD ids (historical quotes of the
- *  tag) are structurally incapable of being a fresh landing. */
-export function carriesBiliSnapshotCheckpoint(
-    msgs: readonly { id?: unknown; role?: unknown; contentType?: unknown; text?: unknown; content?: unknown }[],
+ *  tag) are structurally incapable of being a fresh landing.
+ *
+ *  Returns the matched text (empty = no authored landing) so the #8362 landing
+ *  ledger can fingerprint it; carriesBiliSnapshotCheckpoint is the boolean
+ *  form every caller used before. */
+export function biliSnapshotCheckpointText(
+    msgs: readonly CheckpointCarrier[],
     knownIds?: ReadonlySet<string>,
-): boolean {
+): string {
     for (const m of msgs) {
         if (m.role !== "user" || (m.contentType !== undefined && m.contentType !== "text")) continue;
         if (knownIds !== undefined && typeof m.id === "string" && knownIds.has(m.id)) continue;
         const text = typeof m.text === "string" && m.text !== "" ? m.text : contentText(m.content);
-        if (text !== "" && text.includes(BILI_SNAPSHOT_TAG_PREFIX)) return true;
+        if (text !== "" && text.includes(BILI_SNAPSHOT_TAG_PREFIX)) return text;
     }
-    return false;
+    return "";
+}
+
+export function carriesBiliSnapshotCheckpoint(
+    msgs: readonly CheckpointCarrier[],
+    knownIds?: ReadonlySet<string>,
+): boolean {
+    return biliSnapshotCheckpointText(msgs, knownIds) !== "";
 }
 
 function contentText(content: unknown): string {
