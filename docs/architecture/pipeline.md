@@ -19,7 +19,7 @@ Every model-traffic request that reaches the proxy passes through this module: i
 
 **Inbound.** The marker strip (`src/marker/`) is an ordered pipeline that recognizes and removes ACP render tags, per wire. `handle.ts` triages the route, detects the wire, and hands off to the matching `prepare-*`.
 
-**Prepare (per-wire).** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` convert the request to canonical cores (in-flight envelope fields such as host msgids are stripped here — see [identity](./identity.md)), run the fold→rebuild→injection sequence, and place the system message and the nudge where that wire requires it.
+**Prepare (per-wire & direct-plugin).** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` convert the request to canonical cores (in-flight envelope fields such as host msgids are stripped here — see [identity](./identity.md)), run the fold→rebuild→injection sequence, and place the system message and the nudge where that wire requires it. For direct-plugin lanes that never proxy model HTTP traffic through `/bili/`, `src/plugin-prepare.ts` (`POST /__bili/plugin/prepare` and `POST /__bili/plugin/usage`) delegates to the protocol-agnostic core in `src/server/prepare-core.ts`, sharing the same `PluginMessage` projection, `buildAcpSystemAppend`, egress ledger, and usage settlement.
 
 **Kernel.** The canonical cores plus the session's `CompressionState` go to acp-kernel; the decision and its artifacts come back — see the [kernel module](./kernel.md).
 
