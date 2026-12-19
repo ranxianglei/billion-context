@@ -168,6 +168,11 @@ export function planForkAdoption(
     for (const b of parent.state.blocks) byId.set(b.blockId, b);
 
     const consumed = new Set(parent.state.blocks.flatMap(b => b.directBlockIds));
+    const parentLiveIds = Array.isArray(parent.pluginSnapshot) && parent.pluginSnapshot.length > 0
+        ? new Set(parent.pluginSnapshot.map((m) => m.id))
+        : Array.isArray(parent.state.lastPassIds) && parent.state.lastPassIds.length > 0
+            ? new Set(parent.state.lastPassIds)
+            : null;
     const active: CompressionBlock[] = [];
     let straddled = 0;
     if (includeBlocks) {
@@ -177,7 +182,12 @@ export function planForkAdoption(
             // tier consumption remain inactive, as in kernel syncBlocks.
             if (b.expanded || consumed.has(b.blockId)) continue;
             if (b.effectiveMessageIds.length === 0) continue;
-            if (b.effectiveMessageIds.every((id) => incomingIds.has(id))) active.push(b);
+            const useParentLive = parentLiveIds !== null && b.effectiveMessageIds.some((id) => parentLiveIds.has(id));
+            const covered = useParentLive
+                ? b.effectiveMessageIds.some((id) => incomingIds.has(id)) &&
+                  b.effectiveMessageIds.every((id) => incomingIds.has(id) || !parentLiveIds.has(id))
+                : b.effectiveMessageIds.every((id) => incomingIds.has(id));
+            if (covered) active.push(b);
             else straddled++;
         }
     }

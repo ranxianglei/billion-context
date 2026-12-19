@@ -33,6 +33,7 @@ import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
+import { applyMsgIdPin, applyWireMsgIdPin, incomingMsgIdsOf, validateMsgIds, validateWireMsgIds, wirePinGroups } from "./msgid-pin.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -1460,8 +1461,19 @@ export function publicForkInputCheck(session: Session, protocol: WireProtocol, p
     if (session.metadata.publicForkReceipt === undefined) return { ok: false, reason: "receipt-missing" };
     if (!prefix) return { ok: false, reason: "snapshot-missing" };
     try {
-        const incoming = incomingCoreMessages(protocol, parsed);
+        let incoming = incomingCoreMessages(protocol, parsed);
         if (incoming === null) return { ok: false, reason: `incoming-unmappable (protocol=${protocol})` };
+        const rawIncomingIds = incomingMsgIdsOf(parsed);
+        if (rawIncomingIds !== undefined) {
+            const wg = wirePinGroups(incoming);
+            if (wg !== null && wg.split && rawIncomingIds.length === wg.size) {
+                const v = validateWireMsgIds(rawIncomingIds, wg);
+                if (v.ok) incoming = applyWireMsgIdPin(incoming, wg, v.ids);
+            } else if (rawIncomingIds.length === incoming.length) {
+                const v = validateMsgIds(rawIncomingIds, incoming.length);
+                if (v.ok) incoming = applyMsgIdPin(incoming, v.ids);
+            }
+        }
         if (incoming.length < prefix.length) return { ok: false, reason: `prefix-longer-than-incoming (expected=${prefix.length} incoming=${incoming.length})` };
         for (let index = 0; index < prefix.length; index += 1) {
             const expected = prefix[index]!;
@@ -2008,10 +2020,37 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 forkDriftFrom = request.driftFrom;
             }
             const rawIds = new Set(prefix.map((m) => m.rawId));
+            const suffixIds = new Set(snapshot.orderedMessages.slice(request.branchPoint.messageCount).map((m) => m.rawId));
             const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
-            const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && !b.effectiveMessageIds.every((id) => rawIds.has(id)));
-            const blocks = parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => rawIds.has(id)));
-            const blockIds = new Set(blocks.map((b) => b.blockId));
+            // A block genuinely straddles the branch point only when it covers live
+            // messages on BOTH sides (prefix and post-branch suffix). Retired/absent
+            // IDs retained in historical effectiveMessageIds (e.g. legacy h_ hashes
+            // after host-pinned ID migration) are already absent from the parent's
+            // live snapshot and must not misclassify whole prefix blocks as crossing.
+            const crossing = parent.state.blocks.filter(
+                (b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && b.effectiveMessageIds.some((id) => suffixIds.has(id)),
+            );
+            const parentBlocksById = new Map(parent.state.blocks.map((b) => [b.blockId, b]));
+            const blockIds = new Set<string>();
+            const keepQueue: string[] = [];
+            for (const b of parent.state.blocks) {
+                if (
+                    b.effectiveMessageIds.length > 0 &&
+                    b.effectiveMessageIds.some((id) => rawIds.has(id)) &&
+                    !b.effectiveMessageIds.some((id) => suffixIds.has(id))
+                ) {
+                    keepQueue.push(b.blockId);
+                }
+            }
+            while (keepQueue.length > 0) {
+                const id = keepQueue.pop()!;
+                if (blockIds.has(id)) continue;
+                const pb = parentBlocksById.get(id);
+                if (!pb || pb.effectiveMessageIds.some((mid) => suffixIds.has(mid))) continue;
+                blockIds.add(id);
+                for (const cid of pb.directBlockIds) keepQueue.push(cid);
+            }
+            const blocks = parent.state.blocks.filter((b) => blockIds.has(b.blockId));
             const expandedChildren = new Set(crossing.flatMap((b) => b.directBlockIds));
             for (const b of [...blocks, ...crossing]) {
                 const content = parent.blockContents.get(b.blockId);
