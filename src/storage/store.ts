@@ -43,6 +43,7 @@ import {
 import { egressAppendFoldTurn, type EgressFoldBlockWrite } from "./egress-fold.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { elementOfCore } from "../msgid-pin.js";
+import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import {
     diffBlockSet,
     egressBlockAppend,
@@ -549,7 +550,11 @@ function egressRowPinId(row: EgressViewRow): string {
             // FINGERPRINT, never a client identity — the stored msgid already
             // demoted it to "" (#8514/#8452: h_ ids are unrecordable on the
             // log; record-at-generation orphans and id-less rows carry none).
-            // Returning it here would put a minted h_ into the pin ledger,
+            // #8781: the egress plane now mints a transient flow placeholder
+            // (`acp_flow`/`acp_flow_N`, kernel FLOW_PLACEHOLDER_RE) INSTEAD of
+            // the content hash — it is the same kind of server-minted,
+            // non-client id, so it must fall back to the stored msgid too.
+            // Returning either here would put a minted id into the pin ledger,
             // which (a) breaks the #8692 contract the lane-pin tests pin
             // ("no content-derived ids may survive the turn") and (b) lets a
             // degraded view element whose minted id COLLIDES with an orphan's
@@ -561,7 +566,13 @@ function egressRowPinId(row: EgressViewRow): string {
             // the stored msgid instead: "" for orphan/id-less rows (the
             // server-issued rid is their identity), unchanged for host rows
             // and for pre-#8514 rows whose stored msgid IS the h_ id.
-            if (typeof m.id === "string" && m.id.length > 0 && !EGRESS_MINTED_PIN_ID_RE.test(m.id)) return m.id;
+            if (
+                typeof m.id === "string" &&
+                m.id.length > 0 &&
+                !EGRESS_MINTED_PIN_ID_RE.test(m.id) &&
+                !FLOW_PLACEHOLDER_RE.test(elementOfCore(m.id).element)
+            )
+                return m.id;
         } catch {
             // Non-JSON payload (defensive; rows are core JSON) — fall back below.
         }

@@ -23,6 +23,7 @@ import { billInputUsage } from "./billing.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
+import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 
 // Render window for handleAcpCache's detail:"full" text view (#1489). The
 // ledger itself is unbounded — this only bounds how many lines the text
@@ -534,7 +535,10 @@ const MINTED_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
  *  legacy fingerprints. */
 function originEvidenceJson(m: CoreMessage): string {
     const r = m as unknown as Record<string, unknown>;
-    const idMinted = typeof r.id === "string" && MINTED_ID_RE.test(r.id);
+    // #8781: the egress-plane transient placeholder (acp_flow) is server-owned
+    // churn too — it re-mints when the wire reorders, so a server-side churn
+    // must not be blamed on the client any more than an h_ re-mint was.
+    const idMinted = typeof r.id === "string" && (MINTED_ID_RE.test(r.id) || FLOW_PLACEHOLDER_RE.test(r.id));
     if (!idMinted && !GENERATED_METERING_FIELDS.some((k) => k in r)) return JSON.stringify(m);
     const stripped: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(r)) {

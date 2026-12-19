@@ -1,4 +1,4 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, parseStoredPlaceholder, prune } from "acp-kernel";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, isRenderedSummaryMessage, parseStoredPlaceholder, prune } from "acp-kernel";
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
@@ -8,8 +8,8 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError } from "./storage/egress-record.js";
-import { stampEgressSeqs } from "./server/egress-lane-io.js";
+import { EgressInvariantFaultError, recordEgressTurn, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
+import { stampEgressSeqs, egressBlockLedgerFor } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
@@ -1625,11 +1625,20 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     // r<rid> ref) drop out; echoed replies stay as the dense conversation messages
     // they are, so the ref sequence has no gaps.
     const byRaw = session.state.messageRefs.byRaw;
-    const conversation = view.filter((r) => r.type !== "system" && byRaw[`r${r.rid}`] !== undefined);
+    // #8887: a rendered summary carrier (flow type "acp_summary", id acp_summary_bN) is a
+    // first-class member of a folded conversation, but assignRefs never issues it a ref
+    // (kernel ccr: "no ref is ever assigned"), so it has NO r<rid> entry in byRaw. Keep it
+    // beside the ref-backed rows, else a folded parent loses its summary on the fork
+    // identity path (the carrier row would be filtered out and the fold invisible to fork).
+    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
     if (conversation.length === 0) return null;
     const rebuilt = rebuildCoreFromLog(conversation);
     if (!rebuilt) return null;
     return rebuilt.map((m, i) => {
+        // The carrier keeps its kernel identity (acp_summary_bN) — never re-key it to
+        // r<rid>: it has no rid-backed ref, and re-keying would mint a fake identity that
+        // forkSnapshot's byRaw check would then reject.
+        if (conversation[i]!.type === "acp_summary") return m;
         const kernelId = `r${conversation[i]!.rid}`;
         return m.id === kernelId ? m : { ...m, id: kernelId };
     });
@@ -1687,6 +1696,13 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     if (Object.entries(store.byHash).some(([hash, text]) => !indexedHashes.has(hash) || typeof text !== "string" || createHash("sha256").update(text, "utf8").digest("hex") !== hash)) throw new Error("CCR original payload/index inconsistent");
     if (Object.entries(store.byRef).some(([ref, entry]) => typeof store.byHash[entry.hash] !== "string" || (session.state.messageRefs.byRaw[entry.rawId] !== undefined && (session.state.messageRefs.byRaw[entry.rawId] !== ref || session.state.messageRefs.byRef[ref] !== entry.rawId)))) throw new Error("CCR original alias inconsistent");
     const orderedMessages = messages.map((m, i): ForkIdentity => {
+        // #8887: a rendered summary carrier (acp_summary_bN, role "system") is a kernel
+        // view artifact — assignRefs never issues it a ref (kernel ccr), so it is not
+        // citable and has no byRaw entry. It is a first-class member of a folded
+        // conversation; carry it with a null ref exactly like the BLOCKED_REF case.
+        if (isRenderedSummaryMessage(m)) {
+            return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
+        }
         const ref = session.state.messageRefs.byRaw[m.id];
         // #2620: protected tool calls/results map to the kernel BLOCKED sentinel by design
         // (kernel assignRefs) — no numeric ref exists and byRef never holds it, so the
@@ -2832,6 +2848,58 @@ export async function handlePluginTool(
                 // Credit was already applied to lastInputTokens by the tool; do not net it twice.
                 const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) + restoredInjections.reduce((sum, p) => sum + countMessageTokens(p.injection), 0) : 0;
                 recordContextObservation(session, Math.max(0, before.tokens - creditDelta) + restoredTokens, "estimate");
+            }
+            // #8887: a compress on an egress-plane session folds the branch, but the fold must be
+            // booked into the flow table HERE — not deferred to the next model turn. The kernel
+            // updates session.state (applyCompression); re-render the folded conversation from the
+            // same dense op-log source the fold ran against, and record it now, atomically with the
+            // eg block ledger. compress produces the D-run (retired cells) + the fresh summary I; U
+            // is never produced by compress — the diff turns an I into a U only when a row's bytes
+            // change. Without this the fold is invisible to the flow until a later turn resends the
+            // folded branch (which an envelope client never does), so the summary never lands.
+            if (session.metadata.egressAuthority === true
+                && (toolResult.outcome === "applied" || toolResult.outcome === "partial")
+                && (toolResult.blocksCreated ?? 0) > 0) {
+                const foldStore = getStore()?.egressOpLogStore();
+                const foldSrc = egressOpLogSource(session);
+                if (foldStore && foldSrc && foldSrc.length > 0) {
+                    const foldMessages = stampEgressSeqs(foldStore, session.id, foldSrc);
+                    const turn = deps.core.processTurn({
+                        messages: foldMessages,
+                        state: session.state,
+                        config: ccrLoopConfig(session, effectiveConfig(session, deps.config)),
+                        tokenCount: statusInputBaseline(session),
+                        renderTags: "none",
+                        contentStore: contentStoreOf(session),
+                    });
+                    session.state = turn.state;
+                    const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
+                    // armed: the booking is guarded by the D-gate, not record-only — an unguarded
+                    // write path defeats the gate's whole purpose (owner ruling 2026-12-19: a write
+                    // path that skips the invariant check is no write path). The booking's op shape
+                    // passes the D-gate's PER-OP exemptions that fire BEFORE any msgid matching: a
+                    // middle D-run with the carrier I inserted exactly where the run retired is
+                    // exempt (b) flanked-by-carrier, and a tail fold is exempt (a) suffix-run. The
+                    // #8804 msgid="" demoted-row concern (h_-root demotion blanks the msgid, and the
+                    // coverage exemption matches by msgid) never reaches those rows here — (a)/(b)
+                    // continue the op before the per-row msgid loop. End-to-end proof: the fork e2e
+                    // suite (T12 + the passing T's) runs armed and stays green.
+                    // No try/catch here: a booking failure (including a genuine D-gate fault) propagates
+                    // to the handler's outer catch and surfaces as a 500. Degrading to the old deferred
+                    // booking would hide a broken receipt behind a warn — the fold is already committed
+                    // in session.state, so the error must be loud, not swallowed (owner ruling
+                    // 2026-12-19, AGENTS.md rule 0).
+                    recordEgressTurn({
+                        store: foldStore,
+                        sessionId: session.id,
+                        prev: undefined,
+                        conversation: turn.messages as unknown as EgressSourceMsg[],
+                        systemText,
+                        nowMs: Date.now(),
+                        armed: true,
+                        blockLedger: egressBlockLedgerFor(session),
+                    });
+                }
             }
             return toolResult;
         });
