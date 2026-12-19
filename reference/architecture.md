@@ -186,6 +186,7 @@ billion-context/
 │   ├── preflight.ts              # Preflight compression gate (hold grace, dead-end cooldown)
 │   ├── external-summary.ts       # Isolated summary executor (ordered failover, deadlines, capacity)
 │   ├── external-summary-http.ts  # Internal single-attempt HTTP candidates using existing summary codecs
+│   ├── external-summary-quarantine.ts # Per-target deterministic-4xx quarantine (skip + 10 min cooldown)
 │   ├── external-summary-settings.ts # Global external-summary target and budget validation
 │   ├── external-summary-credentials.ts # Separate atomic credential store
 │   ├── external-summary-runtime.ts # Configured candidate plan and shared executor
