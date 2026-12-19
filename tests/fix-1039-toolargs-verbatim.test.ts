@@ -9,10 +9,10 @@ process.env.NODE_ENV = "test";
 // appears in this file's source.
 const LT = "\x3c";
 const GT = "\x3e";
-const TAG = (id: string) => `${LT}acp tokens="247" type="text"${GT}${id}${LT}/acp${GT}`;
+const TAG = (id: string) => `${LT}acp dir="req" tokens="247" type="text"${GT}${id}${LT}/acp${GT}`;
 const OPEN_MARK = `${LT}acp `;
 const CLOSE_MARK = `${LT}/acp${GT}`;
-const LONE_OPEN = `${LT}acp tokens="2" type="text"${GT}`;
+const LONE_OPEN = `${LT}acp dir="req" tokens="2" type="text"${GT}`;
 
 function makeSession(): Session {
     return {

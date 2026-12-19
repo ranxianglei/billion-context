@@ -144,7 +144,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // Baseline: serve from the table.
         const base0 = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(base0 !== null);
-        assert.equal(textOf(base0[0]), `<acp tokens="3" type="text">m00001</acp>\nhello world`, "#8856: the recorded bytes carry the record-time tag");
+        assert.equal(textOf(base0[0]), `<acp dir="req" tokens="3" type="text">m00001</acp>\nhello world`, "#8856: the recorded bytes carry the record-time tag");
 
         // ── 手动破坏: raw SQL. Structure intact, bytes changed. ──
         const row = H.db.prepare("SELECT bytes FROM egress_state WHERE session_id = ? AND rid = 1").get(S) as { bytes: string };
@@ -159,7 +159,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // The table beat the client: existing rows are the TABLE's bytes;
         // the fresh tail is the client's.
         assert.equal(textOf(outcome.swappedCore[0]), "TAMPERED-BY-SQL");
-        assert.equal(textOf(outcome.swappedCore[1]), `<acp tokens="2" type="text">m00002</acp>\nhi there`, "the untouched row serves the ledger's tagged bytes");
+        assert.equal(textOf(outcome.swappedCore[1]), `<acp dir="req" tokens="2" type="text">m00002</acp>\nhi there`, "the untouched row serves the ledger's tagged bytes");
         assert.equal(textOf(outcome.swappedCore[2]), "second question");
 
         // The kernel's output is recorded; the SERVE follows the table.
@@ -216,7 +216,7 @@ test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (si
         // The table beat the client at every paired slot; only the fresh tail rides.
         assert.deepEqual(
             (outcome.swappedCore as unknown as { text?: string }[]).map(textOf),
-            [`<acp tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp tokens="3" type="text">m00003</acp>\nCCC-third`, "EEE-fifth"],
+            [`<acp dir="req" tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp dir="req" tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp dir="req" tokens="3" type="text">m00003</acp>\nCCC-third`, "EEE-fifth"],
         );
 
         // The record keeps the table bytes (no re-anchor): the next faithful
@@ -229,7 +229,7 @@ test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (si
         });
         const served = rebuildCoreFromLog(recorded);
         assert.ok(served !== null);
-        assert.deepEqual((served as unknown as { text?: string }[]).map(textOf), [`<acp tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp tokens="3" type="text">m00003</acp>\nCCC-third`, `<acp tokens="3" type="text">m00004</acp>\nEEE-fifth`], "the next faithful echo serves the recorded bytes — the fresh tail is stamped with its own rid on record (#8856)");
+        assert.deepEqual((served as unknown as { text?: string }[]).map(textOf), [`<acp dir="req" tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp dir="req" tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp dir="req" tokens="3" type="text">m00003</acp>\nCCC-third`, `<acp dir="req" tokens="3" type="text">m00004</acp>\nEEE-fifth`], "the next faithful echo serves the recorded bytes — the fresh tail is stamped with its own rid on record (#8856)");
         // The divergence was warned (server bytes win — ruling 7439-5).
         assert.ok(logLines.some((l) => l.startsWith("warn")), "the client/table divergence was warned");
     } finally {
@@ -255,8 +255,8 @@ test("#8312-D2: wipe the materialized view → egressStateRead rebuilds from the
         assert.equal(view.length, 2, "the view was rebuilt from the flow");
         const core = rebuildCoreFromLog(view);
         assert.ok(core !== null);
-        assert.equal(textOf(core[0]), `<acp tokens="3" type="text">m00001</acp>\nhello world`, "the ORIGINAL bytes came back (the flow is the permanent authority) — tags included, they ARE the recorded bytes");
-        assert.equal(textOf(core[1]), `<acp tokens="2" type="text">m00002</acp>\nhi there`);
+        assert.equal(textOf(core[0]), `<acp dir="req" tokens="3" type="text">m00001</acp>\nhello world`, "the ORIGINAL bytes came back (the flow is the permanent authority) — tags included, they ARE the recorded bytes");
+        assert.equal(textOf(core[1]), `<acp dir="req" tokens="2" type="text">m00002</acp>\nhi there`);
         // And the session keeps working: the next turn records on top of the
         // rebuilt view (numbering continues above the flow frontier). The
         // steady-turn conversation is the log-rebuilt core (it carries the

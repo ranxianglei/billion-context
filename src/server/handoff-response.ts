@@ -100,7 +100,21 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     // early row as a U — rid unchanged — instead of entering fresh + retiring).
     let earlyRid: number | null = null;
     let earlyTag: string | null = null;
+    let earlyKey: string | undefined;
     let earlyBound = false;
+    // A capture part keeps its ledger identity across save() calls. Keys are
+    // local to this reply, so identical text in a new turn still gets a new RID.
+    const recordedParts = new Map<string, { rid: number; tag: string | null; message: CoreMessage }>();
+    let saved = false;
+    // #8936 (review fix): content changed since the last save() — any put()
+    // (append/tool/replace) sets it. The saved gate below must not freeze the
+    // capture contract (tests/handoff-capture-work.test.ts: "a saved response
+    // remains immutable when the same capture accepts another delta"): a
+    // save() AFTER further deltas has to refresh the stash and the ledger.
+    // Only a NO-CHANGE re-save is skipped — distinctGeneration:true disables
+    // the byte dedupe, so re-recording identical content would mint a second
+    // rid for the same reply (tests/issue8920-res-acp-tag.test.ts #8932).
+    let dirty = true;
     // #8920 (early-mint cleanup — review HIGH #1/#2): best-effort fold of the
     // reply's CURRENT first-text content into the already-minted early row. Two
     // callers, one mechanism:
@@ -119,11 +133,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             const egressStore = getStore()?.egressOpLogStore?.();
             if (egressStore == null) return;
             const nowMs = Date.now();
-            for (const entry of messages.values()) {
+            const entry = earlyKey === undefined ? undefined : messages.get(earlyKey);
+            if (entry) {
                 const m = restampForJoin(protocol, entry.message);
-                if (m.contentType !== "text") continue;
+                if (m.contentType !== "text") return;
                 const base = baseIdOfCore(m);
-                if (base === null) continue;
+                if (base === null) return;
                 if (updateEgressOrphanRowBytes({
                     store: egressStore,
                     sessionId: session.id,
@@ -136,7 +151,6 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                     // frame); keep citation() consistent with the row.
                     capturedCitationTag = earlyTag;
                 }
-                return;
             }
         } catch (err) {
             if (err instanceof EgressInvariantFaultError) {
@@ -161,17 +175,21 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         discarded = true;
         messages.clear();
     };
+    const messageSize = (message: CoreMessage, textBytes = Buffer.byteLength(message.text ?? "")): number =>
+        textBytes + Buffer.byteLength(message.toolName ?? "") + Buffer.byteLength(message.toolCallId ?? "") + 128;
     const put = (key: string, message: CoreMessage, textBytes?: number, lastCodeUnit?: number) => {
         if (discarded) return;
         const previous = messages.get(key);
         const text = message.text ?? "";
         const measuredTextBytes = textBytes ?? Buffer.byteLength(text);
-        const size = measuredTextBytes + Buffer.byteLength(message.toolName ?? "") + Buffer.byteLength(message.toolCallId ?? "") + 128;
+        const size = messageSize(message, measuredTextBytes);
         bytes += size - (previous?.bytes ?? 0);
         if (bytes > HANDOFF_REPLY_MAX_BYTES) { discard(); return; }
         messages.set(key, { message, bytes: size, textBytes: measuredTextBytes, lastCodeUnit: lastCodeUnit ?? text.charCodeAt(text.length - 1) });
+        dirty = true;
     };
     return {
+        get discarded() { return discarded; },
         append(key: string, contentType: "text" | "reasoning", text: string) {
             if (!text || discarded) return;
             const previous = messages.get(key);
@@ -187,10 +205,40 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         tool(key: string, toolName: string, toolCallId: string, text: string) {
             put(key, { id: `reply_${key}`, role: "assistant", contentType: "tool-call", toolName, toolCallId, text });
         },
-        replace(next: CoreMessage[]) {
+        setText(key: string, text: string) {
+            put(key, { id: `reply_${key}`, role: "assistant", contentType: "text", text });
+        },
+        replace(next: CoreMessage[], keys?: ReadonlyMap<CoreMessage, string>) {
+            if (discarded) return;
+            let replacementBytes = 0;
+            for (const message of next) {
+                replacementBytes += messageSize(message);
+                if (replacementBytes > HANDOFF_REPLY_MAX_BYTES) {
+                    // Discard folds the previously captured prefix into the
+                    // published RID. It must run before clearing that prefix.
+                    discard();
+                    return;
+                }
+            }
+            const previous = [...messages.entries()];
             messages.clear();
             bytes = 0;
-            for (const [i, m] of next.entries()) put(String(i), { id: `reply_${i}`, role: "assistant", contentType: m.contentType, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId });
+            const reserved = new Set(keys?.values());
+            for (const [i, m] of next.entries()) {
+                const [oldKey, old] = previous[i] ?? [];
+                let key = keys?.get(m);
+                if (key === undefined) {
+                    // Without wire identities, a replacement describes revisions
+                    // by slot. Never reuse another slot's explicit identity.
+                    if (!keys && oldKey !== undefined && (oldKey === earlyKey || recordedParts.has(oldKey)) && old?.message.contentType === m.contentType && old.message.toolCallId === m.toolCallId) {
+                        key = oldKey;
+                    } else {
+                        key = String(i);
+                        while (reserved.has(key) || key === earlyKey || recordedParts.has(key)) key += "_";
+                    }
+                }
+                put(key, { id: `reply_${key}`, role: "assistant", contentType: m.contentType, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId });
+            }
         },
         discard,
         // #8920: the record-time acp tag minted for the reply's first text part
@@ -209,7 +257,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // rewrites the bytes, rid unchanged) instead of entering fresh + retiring.
         // Idempotent: returns the already-minted tag. null when the egress plane
         // is off / no store / no text part yet / a genuine recording fault.
-        mintEarly(): string | null {
+        mintEarly(partKey?: string): string | null {
             if (earlyTag !== null) return earlyTag;
             if (discarded || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return null;
             if (!egressPlaneGateOn()) return null;
@@ -219,7 +267,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 const view = egressStore.egressStateView(session.id);
                 if (view.length === 0) return null;
                 const nowMs = Date.now();
-                for (const entry of messages.values()) {
+                for (const [key, entry] of messages) {
+                    if (partKey !== undefined && key !== partKey) continue;
                     const m = restampForJoin(protocol, entry.message);
                     if (m.contentType !== "text") continue;
                     const base = baseIdOfCore(m);
@@ -229,10 +278,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         sessionId: session.id,
                         message: { ...m, id: base, orphan: true },
                         nowMs,
+                        distinctGeneration: true,
                     });
                     if (recorded !== null) {
                         earlyRid = recorded.rid;
                         earlyTag = recorded.tag;
+                        earlyKey = key;
                         return earlyTag;
                     }
                 }
@@ -289,6 +340,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         },
         save() {
             if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            // #8936 (review fix): skip ONLY a no-change re-save (see `dirty`
+            // above). A re-save after further deltas must still run — it
+            // refreshes metadata.handoffResponse/handoffReply and folds or
+            // re-records the ledger rows exactly as pre-#8936.
+            if (saved && !dirty) return;
+            saved = true;
             // Record-at-generation (#8452 h_ orphan): persist each reply message
             // into the egress flow NOW — before the client echoes it back — so the
             // rows exist with an empty msgid (the kernel h_… self-hash is forbidden
@@ -302,8 +359,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // minted into the flow with the server-issued "" msgid and an issued
             // rid the moment the server returns it, so the flow table holds the
             // reply's rid before any client echo (#8856: the recorded bytes carry
-            // the record-time citation tag like every addressable row — the wire
-            // reply stays clean; echoes are matched by req/res structure, not a
+            // the record-time citation tag, which can ride on the wire; echoes
+            // are matched by req/res structure, not a
             // client-reported {rid, msgid}). The old host-skip is
             // gone: a host session no longer relies on its own re-send as the
             // first durable record. When the host re-sends the conversation the
@@ -324,57 +381,52 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         const view = egressStore.egressStateView(session.id);
                         if (view.length > 0) {
                             const nowMs = Date.now();
-                            for (const entry of messages.values()) {
+                            let beforeRid = earlyRid ?? undefined;
+                            for (const [key, entry] of messages) {
+                                if (key === earlyKey) beforeRid = undefined;
                                 const m = restampForJoin(protocol, entry.message);
                                 const base = baseIdOfCore(m);
                                 if (base === null) continue;
-                                // #8920 (early mint): the first text row was minted at
-                                // the first chunk (mintEarly records a PARTIAL row so
-                                // the wire can prepend the tag in real time). Fold the
-                                // FULL reply into that SAME row in place — a U that
-                                // rewrites the bytes, rid unchanged — instead of
-                                // appending: the RID-only diff binds by declared rid,
-                                // so an appended full row (same rid) would find the
-                                // early row already bound and enter FRESH under a new
-                                // rid, leaving the wire tag pointing at the partial row.
-                                // updateEgressOrphanRowBytes replaces the row; on a
-                                // miss (row vanished) fall through to a plain append.
-                                if (earlyRid !== null && !earlyBound && m.contentType === "text") {
-                                    const updated = updateEgressOrphanRowBytes({
+                                // Fold the cited text into its early row. On a
+                                // later save, revise the already recorded part in
+                                // place instead of allocating a second RID.
+                                const previous = recordedParts.get(key);
+                                const samePart = previous?.message.contentType === m.contentType ? previous : undefined;
+                                const existingRid: number | null = samePart?.rid ?? (m.contentType === "text" && key === earlyKey ? earlyRid : null);
+                                const existingTag = samePart ? samePart.tag : earlyTag;
+                                let recorded: { rid: number; tag: string | null } | null = null;
+                                if (existingRid !== null) {
+                                    // Leave the early row eligible for finally's fold
+                                    // if the storage write throws.
+                                    if (existingRid === earlyRid) earlyBound = false;
+                                    const updated = samePart?.message === entry.message || updateEgressOrphanRowBytes({
                                         store: egressStore,
                                         sessionId: session.id,
-                                        rid: earlyRid,
+                                        rid: existingRid,
                                         message: { ...m, id: base, orphan: true },
                                         nowMs,
                                     });
-                                    // #8920 (review MEDIUM-1): mark the early row bound
-                                    // ONLY after the fold actually succeeded. Setting
-                                    // earlyBound before the (fallible) write meant a
-                                    // transient DB fault left earlyBound=true with the
-                                    // fold never applied, so the finally's foldEarly()
-                                    // no-op'd and the row stayed partial under a live
-                                    // wire tag. On a transient fault earlyBound stays
-                                    // false so foldEarly() retries the fold.
-                                    if (updated) { earlyBound = true; firstTextRid = earlyRid; firstTextTag = earlyTag; continue; }
-                                    // #8920 (review MEDIUM #3): the early row vanished
-                                    // between mint and save (store restart / rotation /
-                                    // compaction). The wire tag (earlyTag) is now dead;
-                                    // the fall-through below re-records the reply under a
-                                    // FRESH rid, so citation() will differ from the tag
-                                    // already on the wire. Log it loudly — a real
-                                    // divergence, never a silent skip.
-                                    loggerLog("warn", `[egress] early row ${earlyRid} vanished before save(); re-recording under a fresh rid — the wire tag for session ${session.id} is stale`);
+                                    if (updated) {
+                                        if (existingRid === earlyRid) earlyBound = true;
+                                        recorded = { rid: existingRid, tag: existingTag };
+                                    } else {
+                                        loggerLog("warn", `[egress] capture row ${existingRid} vanished before save() for session ${session.id}`);
+                                        continue;
+                                    }
                                 }
-                                const recorded = recordEgressGenerationOrphanEx({
+                                recorded ??= recordEgressGenerationOrphanEx({
                                     store: egressStore,
                                     sessionId: session.id,
                                     message: { ...m, id: base, orphan: true },
                                     nowMs,
+                                    distinctGeneration: true,
+                                    beforeRid,
                                 });
                                 // Remember the rid the reply body is recorded
                                 // with. The first text part wins over later text
                                 // parts (it backs save()'s return + fallback gate).
                                 if (recorded !== null) {
+                                    recordedParts.set(key, { ...recorded, message: entry.message });
                                     if (m.contentType === "text") {
                                         if (firstTextRid === null) { firstTextRid = recorded.rid; firstTextTag = recorded.tag; }
                                     } else if (captureRid === null) captureRid = recorded.rid;
@@ -383,6 +435,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         }
                     }
                 }
+                dirty = false;
             } catch (err) {
                 // egress recording is best-effort (shadow lane, zero impact):
                 // a store or write failure must never break the reply path.
@@ -415,7 +468,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // retire the early row the wire tag points at. Moved OUT of the try so
             // it survives a mid-loop throw (review MEDIUM-1): a partial-but-
             // consistent row under a live tag beats a deleted row + dangling tag.
-            if (earlyRid !== null && firstTextRid === null) { firstTextRid = earlyRid; firstTextTag = earlyTag; }
+            if (earlyRid !== null) { firstTextRid = earlyRid; firstTextTag = earlyTag; }
+            if (firstTextRid === null) {
+                const existingText = [...recordedParts.values()].find((part) => part.message.contentType === "text");
+                if (existingText) { firstTextRid = existingText.rid; firstTextTag = existingText.tag; }
+            }
             // The first text part's rid backs save()'s return and the fallback
             // gate below (first text wins over any later text part).
             if (firstTextRid !== null) captureRid = firstTextRid;
@@ -509,7 +566,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // mints a `_1` duplicate id that slips past recordEgressReply's
             // idempotency guard (it compares bytes.id, and `base_1` !== `base`),
             // appending a second identical reply row. Gate on captureRid === null.
-            if (Array.isArray(snapshot) && captureRid === null) {
+            if (Array.isArray(snapshot) && captureRid === null && recordedParts.size === 0) {
                 try {
                     let ledgerCore: BiliMessage[] | null = null;
                     if (session.lastMessagesFolded === true) {
@@ -558,10 +615,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
 // format lives in the kernel (render-refs.ts `acpTag`); this file no longer
 // renders it.
 
-export function captureHandoffJson(reply: HandoffReply | undefined, protocol: string | undefined, json: Record<string, unknown>): void {
+export function captureHandoffJson(reply: HandoffReply | undefined, protocol: string | undefined, json: Record<string, unknown>, responseTextKeys?: ReadonlyMap<unknown, string>): void {
     if (!reply) return;
     try {
         if (json.error || (protocol === "responses" && json.status && json.status !== "completed")) { reply.discard(); return; }
+        const normalizedTextKeys = responseTextKeys && new Map(responseTextKeys);
         let messages: CoreMessage[];
         if (protocol === "openai") {
             const message = (json.choices as Array<{ message?: unknown }> | undefined)?.[0]?.message;
@@ -569,17 +627,43 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
         } else if (protocol === "anthropic") {
             messages = anthropicToCore({ messages: [json] } as Parameters<typeof anthropicToCore>[0]).msgs;
         } else if (protocol === "responses") {
-            messages = responsesToCore({ input: json.output } as Parameters<typeof responsesToCore>[0]).msgs;
+            const items = Array.isArray(json.output) ? json.output.map((item: Record<string, unknown> | null) => {
+                if (item?.type !== "message" || item.role !== "assistant" || !Array.isArray(item.content)) return item;
+                if (!item.content.some((part) => part?.type === "text")) return item;
+                const normalized = { ...item, content: item.content.map((part) => part?.type === "text" ? { ...part, type: "output_text" } : part) };
+                const key = normalizedTextKeys?.get(item);
+                if (key !== undefined) normalizedTextKeys?.set(normalized, key);
+                return normalized;
+            }) : json.output;
+            messages = responsesToCore({ input: items } as Parameters<typeof responsesToCore>[0]).msgs;
         } else if (protocol === "google") {
-            const content = (json.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
+            const firstContent = (chunk: Record<string, unknown>) => (chunk?.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
+            let content = firstContent(json);
+            if (Array.isArray(json)) {
+                const parts: Record<string, unknown>[] = [];
+                for (const chunk of json as Record<string, unknown>[]) {
+                    const value = firstContent(chunk) as { parts?: unknown } | undefined;
+                    if (!Array.isArray(value?.parts)) continue;
+                    for (const part of value.parts as Record<string, unknown>[]) {
+                        if (!part || typeof part !== "object") continue;
+                        const previous = parts.at(-1);
+                        const plain = (p: Record<string, unknown> | undefined) => p && Object.keys(p).length === 1 && typeof p.text === "string";
+                        if (plain(part) && plain(previous) && previous) previous.text = String(previous.text) + part.text;
+                        else parts.push({ ...part });
+                    }
+                }
+                content = { role: "model", parts };
+            }
             messages = googleToCore({ contents: [content] } as Parameters<typeof googleToCore>[0]).msgs;
         } else return;
         const assistant = messages.filter((m) => m.role === "assistant");
-        reply.replace(assistant);
+        const keys = normalizedTextKeys && new Map(assistant.flatMap((m) => {
+            const key = m.contentType === "text" ? normalizedTextKeys.get((m as BiliMessage).rawResponsesItem) : undefined;
+            return key === undefined ? [] : [[m, key] as const];
+        }));
+        reply.replace(assistant, keys);
     } catch (err) {
         loggerLog("debug", `[handoff] JSON reply capture skipped (codec failed for protocol ${protocol ?? "unknown"}): ${err instanceof Error ? err.message : String(err)}`);
         reply.discard();
     }
 }
-
-

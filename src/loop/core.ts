@@ -435,6 +435,7 @@ export interface CompressLoopAdapter {
     // wires (openai, google) omit it — their emitText(tag) leading frame already
     // renders first by arrival order.
     spliceTagIntoFirstText?(tag: string, frame: Buffer): Buffer | null;
+    citeTextSnapshot?(frame: Buffer): Buffer;
     emitReasoning?(delta: string): Buffer;
     emitToolCall(call: ToolCallEmit): Buffer;
     emitMarker(toolName: string, result: string): Buffer;
@@ -1084,7 +1085,7 @@ export async function* runCompressLoop(
                         // the attempt ends, not per forwarded byte.
                         if (ev.thinkingStart) unsignedThinkingOnWire = true;
                         if (round === 1 || !ev.firstRoundOnly) {
-                            yield fwd(ev.chunk, false, ev.stateless === true);
+                            yield fwd(adapter.citeTextSnapshot?.(ev.chunk) ?? ev.chunk, false, ev.stateless === true);
                         }
                     }
                 }
@@ -1761,7 +1762,8 @@ export async function* runCompressLoop(
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
                 // regenerated completion would duplicate them.
                 if (!suppressCompletion) {
-                    yield adapter.emitCompletion({ finishReason, usage, terminalExtra });
+                    const completion = adapter.emitCompletion({ finishReason, usage, terminalExtra });
+                    yield adapter.citeTextSnapshot?.(completion) ?? completion;
                 }
                 return;
             }
