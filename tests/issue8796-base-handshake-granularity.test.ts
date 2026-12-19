@@ -34,6 +34,13 @@ import { UnifiedStore } from "../src/storage/store.ts";
 import { recordEgressTurn, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { parseEnvelope, parseEnvelopeForLane, buildAck, EnvelopeRejectError } from "../src/server/envelope.js";
 import { _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
+// #8953: the echoed prefix of a real resend carries the citation tag the kernel
+// renders (renderTags "text-plus-tool-result") / stampEgressOpCitations mints —
+// build the SAME bytes here so the echo binds by declaredRid instead of relying
+// on the removed client-id content-match fallback.
+import { indexToRef } from "../kernel/src/refs.js";
+import { defaultCountTokens } from "../kernel/src/tokenize.js";
+import { acpTag } from "../kernel/src/render-refs.js";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -53,6 +60,13 @@ function openStore(dir: string): UnifiedStore {
 /** A conversation source message (the record path's input — one row per
  *  core; a fan-out element is recorded as head + `#p<k>` parts). */
 const M = (id: string, text: string, role = "user") => ({ id, role, contentType: "text", text }) as EgressSourceMsg;
+
+/** The citation tag + body stampEgressOpCitations mints for row `rid` — a real
+ *  resend echoes the prefix carrying this tag (the kernel's renderTags renders
+ *  it; the record stamp re-mints it identically), so the diff binds the echo by
+ *  declaredRid (#8953: the client-id content-match fallback is gone). */
+const stamped = (rid: number, body: string) =>
+    `${acpTag(indexToRef(rid), defaultCountTokens(body), "text", undefined, "req")}\n${body}`;
 
 /** Responses-lane wire entries (what the client's x_bili_env carries). */
 const USER = (id: string, text: string) => ({ id, msg: { role: "user", content: text } });
@@ -140,11 +154,19 @@ test("#8796 the gate's sequence on a REAL store: empty ledger → create with a 
             entries: [MSG("mB", "part four"), MSG("mB", "part five")],
         }, "responses", S);
         assert.equal(rv1b.cmd, "append", "the client-shaped append passes through");
+        // The append turn records the FULL conversation view, exactly as the
+        // kernel hands it to the record path: the echoed prefix (u1, mA, mA#p1,
+        // mA#p2) comes back carrying its citation tag — the kernel's renderTags
+        // ("text-plus-tool-result") renders it and stampEgressOpCitations re-mints
+        // it identically — so the diff binds each echo by its declaredRid
+        // (#8953: the client-id content-match fallback that used to absorb these
+        // is gone). The fresh fan-out tail (mB head + one part) has no tag yet
+        // and enters above the frontier.
         record(store, S, [
-            M("u1", "one"),
-            M("mA", "part zero", "assistant"),
-            M("mA#p1", "part one", "assistant"),
-            M("mA#p2", "part two", "assistant"),
+            M("u1", stamped(1, "one")),
+            M("mA", stamped(2, "part zero"), "assistant"),
+            M("mA#p1", stamped(3, "part one"), "assistant"),
+            M("mA#p2", stamped(4, "part two"), "assistant"),
             M("mB", "part four", "assistant"),
             M("mB#p1", "part five", "assistant"),
         ]);
@@ -173,14 +195,16 @@ test("#8796 the gate's sequence on a REAL store: empty ledger → create with a 
 
         // Convergence: record the tail turn, ack, and a THIRD fresh-process
         // handshake over the whole branch resolves to an empty-tail append
-        // (the re-prepare/idempotent-retry shape, #8452).
+        // (the re-prepare/idempotent-retry shape, #8452). Same #8953 shape as
+        // turn 2 — the full conversation returns with the echoed prefix tagged
+        // (u1..mB#p1 now all carry their rids), the new tail (u2) enters fresh.
         record(store, S, [
-            M("u1", "one"),
-            M("mA", "part zero", "assistant"),
-            M("mA#p1", "part one", "assistant"),
-            M("mA#p2", "part two", "assistant"),
-            M("mB", "part four", "assistant"),
-            M("mB#p1", "part five", "assistant"),
+            M("u1", stamped(1, "one")),
+            M("mA", stamped(2, "part zero"), "assistant"),
+            M("mA#p1", stamped(3, "part one"), "assistant"),
+            M("mA#p2", stamped(4, "part two"), "assistant"),
+            M("mB", stamped(5, "part four"), "assistant"),
+            M("mB#p1", stamped(6, "part five"), "assistant"),
             M("u2", "two"),
         ]);
         const base3 = Number(buildAck(S)!);
@@ -356,11 +380,12 @@ test("#8796 the idless '' slot still wildcards, and the tail cut aligns past a f
         const S = "s8796-idless";
         seedSession(dir, S);
         // An idless req row (a captured tool result the host never gave an
-        // id to — recorded under the "") followed by a fan-out element mA
-        // (head + 2 parts = 3 recorded items). Prefix ["", "mA"], recorded
-        // item count 4.
+        // id to) recorded under the "" msgid slot. #8953: the egress-plane
+        // parser mints an acp_flow placeholder for an idless body (never an
+        // empty/h_ id), and buildEgressViewRows demotes it to the "" identity —
+        // which is what the client's idless entry wildcards against.
         record(store, S, [
-            M("", "tool output", "tool"),
+            M("acp_flow", "tool output", "tool"),
             M("mA", "part zero", "assistant"),
             M("mA#p1", "part one", "assistant"),
             M("mA#p2", "part two", "assistant"),

@@ -349,8 +349,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // Record-at-generation (#8452 h_ orphan): persist each reply message
             // into the egress flow NOW — before the client echoes it back — so the
             // rows exist with an empty msgid (the kernel h_… self-hash is forbidden
-            // on the log). Next turn's reconcileEchoedOrphans matches the echoed
-            // h_… rows by content and blanks them, so the response never faults on
+            // on the log). The stamp pass canonicalizes bytes.id to the server-issued
+            // r<rid>; next turn's reconcileEchoedOrphans binds the echoed rows BY
+            // RID (#8953 — no content guessing), so the response never faults on
             // the identity guard and never duplicates a row. No-op when the egress
             // plane is off (no egress store); a recording failure never breaks the
             // reply path.
