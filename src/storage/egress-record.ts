@@ -1015,15 +1015,22 @@ export function recordEgressTurn(args: {
      *  flow append — the unified-leg recorder's twin, which egress-on
      *  sessions never run (their unified ingest is frozen). */
     blockLedger?: EgressBlockLedgerInput;
-    /** #8098 (owner ruling 2026-12-02): the HARD gates (the U/D/I invariants)
-     *  run ONLY for armed turns. Since the #8880 single-channel flip only the
-     *  plugin lane arms (plane on, not a side request), so the permissive diff
-     *  remains for side requests, the anonymous proxy/idless lane and the
-     *  internal fallback lanes — the rollout gate is install-global and must
-     *  not brick them. */
+    /** #8098 (owner ruling 2026-12-02): the HARD gates run ONLY for armed turns.
+     *  Since the #8880 single-channel flip only the plugin lane arms (plane on,
+     *  not a side request). #8908: the structural diff is gone — every normal
+     *  turn (armed or not) records via the per-row rid upsert (no D), so the
+     *  ONLY hard gate left is the armed U-check (accepted bytes frozen except
+     *  the system row). Side requests, the anonymous proxy/idless lane and the
+     *  internal fallback lanes stay unarmed → they skip that U-check and record
+     *  the U; the rollout gate is install-global and must not brick them.
+     *  (#8908 item-4: the old "permissive diff" fallback for these lanes is
+     *  retired — there is no separate idle-lane diff branch left to clear.) */
     armed?: boolean;
     /** #8098: this turn is a REANCHOR (envelope cmd=create — the client's
-     *  fresh truth after a reanchor/retry); the D gate's reanchor branch. */
+     *  fresh truth after a reanchor/retry). #8908: keeps diffEgressView's
+     *  force-retire (the create retires the prior round's rows and re-enters
+     *  fresh — one of the two legitimate D sources besides the compress fold);
+     *  a fork child's first turn also re-anchors (see forkReanchorPending). */
     reanchor?: boolean;
     /** #8908 pt 3: this record is the COMPRESS FOLD booking (plugin.ts books the
      *  fold into the flow at compress time, atomically with the eg block
