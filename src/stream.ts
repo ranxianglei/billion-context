@@ -1144,6 +1144,40 @@ export function visibleSummaryStubs(messages: CoreMessage[], state: CompressionS
     return stubs;
 }
 
+/** #8926: an attributed user quote in a submitted summary/topic must be
+ *  grounded — the quoted text has to appear verbatim in a user-role
+ *  message (the cited ref's message when it resolves). A tool-only range
+ *  has no user message to quote, so a `用户 mNNNNN "..."` / `User said
+ *  (mNNNNN): "..."` line naming one is fabricated by construction, however
+ *  it reached the model (auto range description, prior summary, recall).
+ *  Accepting it stores the invention as the user's own words. Narrow
+ *  patterns only: unattributed quotes and paraphrases are untouched. */
+const USER_QUOTE_RE = /(?:\u7528\u6237|User said|user said)\s*\(?(m\d{4,})\)?\s*[:\uFF1A]?\s*["\u201C\u300C]([^"\u201D\u300D]{4,}?)["\u201D\u300D]/g;
+
+export function findUngroundedUserQuotes(ctx: RewriteCtx, ranges: ParsedRange[]): Array<{ startRef: string; endRef: string; citedRef: string }> {
+    const view = ctx.compressMessages ?? ctx.messages;
+    const byRef = ctx.session.state.messageRefs?.byRef ?? {};
+    const byId = new Map(view.map((m) => [m.id, m] as const));
+    const userTexts = view.filter((m) => m.role === "user" && typeof m.text === "string").map((m) => m.text as string);
+    const hits: Array<{ startRef: string; endRef: string; citedRef: string }> = [];
+    for (const r of ranges) {
+        for (const field of [r.topic, r.summary]) {
+            if (typeof field !== "string") continue;
+            for (const m of field.matchAll(USER_QUOTE_RE)) {
+                const citedRef = m[1]!;
+                const quote = m[2]!.replace(/(?:\u2026|\.\.\.)\s*$/, "").trim();
+                if (quote.length < 4) continue;
+                const cited = byRef[citedRef] ? byId.get(byRef[citedRef]) : undefined;
+                const grounded = cited
+                    ? cited.role === "user" && typeof cited.text === "string" && cited.text.includes(quote)
+                    : userTexts.some((t) => t.includes(quote));
+                if (!grounded) hits.push({ startRef: r.startRef, endRef: r.endRef, citedRef });
+            }
+        }
+    }
+    return hits;
+}
+
 export function findVisibleStubResubmissions(ctx: RewriteCtx, ranges: ParsedRange[]): Array<{ startRef: string; endRef: string }> {
     const stubs = visibleSummaryStubs(ctx.compressMessages ?? ctx.messages, ctx.session.state);
     if (stubs.size === 0) return [];
@@ -1563,6 +1597,18 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
     // model can currently see (the fragments it can "recall" after the
     // full-text anchor was stripped in plugin mode). Log carries refs only —
     // never the fragment itself (business content, #1454 pattern).
+    // #8926: reject summaries carrying an attributed user quote that is
+    // not verbatim in the cited user message (see findUngroundedUserQuotes).
+    // Log carries refs only — never the quote itself (#1454 pattern).
+    const quoteHits = findUngroundedUserQuotes(ctx, ranges);
+    if (quoteHits.length > 0) {
+        const detail = quoteHits.map((h) => `${h.startRef}\u2013${h.endRef} cites ${h.citedRef}`).join(", ");
+        ctx.log(`[acp-proxy: compress rejected \u2014 ${quoteHits.length} attributed user quote(s) not verbatim in the cited user message (#8926): ${detail}]`);
+        const specKey = `ungrounded-quote:${detail}`;
+        const guard = recordCompressFailure(ctx.session, specKey, "Drop the quote or paraphrase without quotation marks, then re-issue.");
+        const loopGuard = trackLoop ? noteCompressLoopFailure(ctx, specKey) : "";
+        return compressResult(`[Compression FAILED: the summary for ${detail} attributes a direct quote to a user message that does not contain that text verbatim \u2014 a range with no user message cannot be quoted as the user speaking, and auto-generated range descriptions are not the user's words. Nothing was compressed. Re-issue with the quote removed, or paraphrased without quotation marks; quote the user only with text copied verbatim from that user message.${guard}${loopGuard}]`, "refused", 0, "ungrounded-user-quote");
+    }
     const stubHits = findVisibleStubResubmissions(ctx, ranges);
     if (stubHits.length > 0) {
         const detail = stubHits.map((h) => `${h.startRef}–${h.endRef}`).join(", ");
