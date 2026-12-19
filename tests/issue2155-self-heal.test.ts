@@ -23,6 +23,8 @@ import {
     evaluateSelfHealRound,
     nudgeSuppressed,
     pluginLaneDegraded,
+    trackCodexNudge,
+    firstFoldRescueAvailable,
 } from "../src/session-self-heal.ts";
 import { warnActivePluginSessions } from "../src/plugin-install.ts";
 
@@ -45,7 +47,7 @@ function mkSession(): Session {
     return {
         id: "s1",
         metadata: {},
-        state: { nextBlockId: 1 },
+        state: { nextBlockId: 1, blocks: [] },
         lastCompress: undefined,
     } as unknown as Session;
 }
@@ -251,14 +253,100 @@ async function startProxyUpstream(window: number, sessionId: string, respond: (r
     } as ProxyOptions);
     await once(proxy, "listening");
     const pPort = (proxy.address() as { port: number }).port;
-    const send = async (headers: Record<string, string>, body: Record<string, unknown>) => {
-        const url = `http://127.0.0.1:${pPort}/bili/http://127.0.0.1:${upPort}/v1/chat/completions`;
+    const send = async (headers: Record<string, string>, body: Record<string, unknown>, endpoint = "chat/completions") => {
+        const url = `http://127.0.0.1:${pPort}/bili/http://127.0.0.1:${upPort}/v1/${endpoint}`;
         const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-acp-session": sessionId, ...headers }, body: JSON.stringify(body) });
         await r.text();
         return r.status;
     };
     return { received, proxy, upstream, send };
 }
+
+test("Codex aborted nudges, duplicate completions and stale replies cannot accrue idle credit", () => {
+    const session = mkSession();
+    trackCodexNudge(session, false, noop); // failed transport, no completion
+    const stale = trackCodexNudge(session, false, noop);
+    session.state.nextBlockId++;
+    for (let i = 1; i < SELF_HEAL_WINDOW; i++) {
+        const complete = trackCodexNudge(session, false, noop);
+        complete(false);
+        complete(false);
+    }
+    stale(false);
+    assert.equal(nudgeSuppressed(session), false);
+    trackCodexNudge(session, false, noop)(false);
+    assert.equal(firstFoldRescueAvailable(session), true);
+    const rescue = trackCodexNudge(session, true, noop);
+    assert.equal(firstFoldRescueAvailable(session), false);
+    rescue(true); // rejected call, no reduction
+    assert.equal(nudgeSuppressed(session), true);
+    assert.equal(firstFoldRescueAvailable(session), false);
+});
+
+async function exerciseCodexRescue(fold: boolean, stream = true) {
+    const id = `codex-idle-rescue-${fold}-${stream}`;
+    const suppressedAtSend: boolean[] = [];
+    const { received, proxy, upstream, send } = await startProxyUpstream(100_000, id, (_raw, _parsed, res) => {
+        const session = listSessions().find(s => s.id === id);
+        suppressedAtSend.push(!!session && nudgeSuppressed(session));
+        const response = { id: "resp_test", status: "completed", output: [], usage: { input_tokens: 82_000, output_tokens: 3 } };
+        if (!stream) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(response));
+            return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        if (fold && suppressedAtSend.length === SELF_HEAL_WINDOW + 2) {
+            const args = JSON.stringify({
+                content: [{ startId: "m00001", endId: "m00004", topic: "setup", summary: "Completed the initial setup and validated the requested development environment successfully." }],
+            });
+            const item = { type: "function_call", id: "fc_fold", call_id: "call_fold", name: "compress" };
+            res.write(`event: response.output_item.added\ndata: ${JSON.stringify({ item, output_index: 0 })}\n\n`);
+            res.write(`event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ item_id: item.id, delta: args })}\n\n`);
+            res.write(`event: response.output_item.done\ndata: ${JSON.stringify({ item: { ...item, arguments: args }, output_index: 0 })}\n\n`);
+        } else {
+            res.write('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n');
+        }
+        res.end(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response })}\n\n`);
+    });
+    try {
+        const input = turn2Compressible().map(m => ({ ...m, type: "message" }));
+        const turn = () => send({ "user-agent": "codex_cli_rs/0.1.0" },
+            { model: "m", input, stream, session_id: id, instructions: "You are a coding agent." }, "responses");
+        assert.equal(await turn(), 200);
+        const session = listSessions().find(s => s.id === id)!;
+        assert.ok(session);
+        for (let i = 0; i < SELF_HEAL_WINDOW; i++) {
+            assert.equal(await turn(), 200);
+        }
+        assert.equal(suppressedAtSend[SELF_HEAL_WINDOW], false, "fifth reply still pending");
+        assert.equal(nudgeSuppressed(session), true);
+        assert.equal(await turn(), 200);
+        const lengths = received.map(body => (body.input as unknown[]).length);
+        assert.equal(lengths[SELF_HEAL_WINDOW + 1], lengths[SELF_HEAL_WINDOW], "one rescue reaches upstream");
+        if (fold) {
+            assert.ok(session.state.blocks.some(b => b.active));
+            assert.equal(nudgeSuppressed(session), false);
+        } else {
+            assert.equal(await turn(), 200);
+            assert.equal((received.at(-1)!.input as unknown[]).length, lengths[SELF_HEAL_WINDOW]! - 1, "no repeated rescue");
+        }
+        const beforeTrigger = received.length;
+        const status = await send({ "user-agent": "codex_cli_rs/0.1.0" }, {
+            model: "m", stream, session_id: id, instructions: "You are a coding agent.",
+            input: [...input, { type: "compaction_trigger" }],
+        }, "responses");
+        assert.equal(status, 200);
+        assert.equal(received.length - beforeTrigger, fold ? 0 : 1, "hand off only with an active summary");
+    } finally {
+        proxy.close();
+        upstream.close();
+    }
+}
+
+test("Codex waits for the fifth reply and grants one rescue before native fallback", () => exerciseCodexRescue(false));
+test("Codex waits for completed JSON replies before suppressing nudges", () => exerciseCodexRescue(false, false));
+test("Codex waits for the rescue fold and hands off its summary locally", () => exerciseCodexRescue(true));
 
 test("integration: zombie plugin session degrades to proxy tool injection, then recovers when the header returns", async () => {
     const WINDOW = 100_000;
