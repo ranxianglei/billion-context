@@ -2,7 +2,7 @@ import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
-import { anthropicToCore, buildSystem, coreToAnthropic, extractSystem, healAnthropicSystemPositions, insertBeforeTrailingSystemRun, type AnthropicRequestBody, type AnthropicWireMessage, type BiliMessage } from "acp-kernel/wire";
+import { anthropicToCore, buildSystem, coreToAnthropic, extractSystem, healAnthropicSystemPositions, hoistAnthropicMidSystems, insertBeforeTrailingSystemRun, type AnthropicRequestBody, type AnthropicWireMessage, type BiliMessage } from "acp-kernel/wire";
 import { rewriteInboundThreadContinue } from "./thread-tracking.js";
 import { captureThreadsTurn, estimateThreadsTokens, isThreadsBody, threadsReforgeEnabled } from "./threads-lane.js";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
@@ -934,19 +934,24 @@ export async function prepareAnthropic(
         rebuiltMessages = tailGuarded;
     }
 
+    // #4570 egress companion: hoist content-bearing mid-conversation systems
+    // forward before the #5688 collapse so a hoist that leaves two directives
+    // adjacent is collapsed too, and keep the tool_addition/tool_removal deltas
+    // on the system role instead of letting the heal below demote them.
+    const biliHoisted = hoistAnthropicMidSystems(rebuiltMessages);
     // [#5688] fold reconstruction can leave two per-turn effort directives
     // ({role:"system", content:[], output_config}) adjacent — OpenRouter rejects
     // that shape with a hard 400 on every retry. Collapse to the latter before
     // egress; the helper returns the input array unchanged on the clean path.
-    const dedupedMessages = dedupeAdjacentOutputConfig(rebuiltMessages);
-    if (dedupedMessages !== rebuiltMessages) {
+    const dedupedMessages = dedupeAdjacentOutputConfig(biliHoisted);
+    if (dedupedMessages !== biliHoisted) {
         log("warn", `[${sessionId}] adjacent-output-config: collapsed duplicate effort directive(s) after fold reconstruction (#5688)`);
     }
 
     // #4570: notes, nudges and the retrieval note append AFTER coreToAnthropic's
     // heal, so the position rule is enforced again on the array actually sent.
     // This is the LAST transform: the rule is judged on the exact array the
-    // upstream receives, with #5604's tail nudge and #5688's collapse in place.
+    // upstream receives, with #5604's tail nudge, the hoist above and #5688's collapse in place.
     // The pass only re-voices illegal systems in place (never reorders), so the
     // trailing-user tail #5604 established stays last.
     const healedMessages = healAnthropicSystemPositions(dedupedMessages);
