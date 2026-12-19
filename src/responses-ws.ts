@@ -808,6 +808,12 @@ export class ResponsesWsSession implements WsBridgeSession {
         let deltaContinuation: { id: string; tail: unknown[] } | undefined;
         try {
             const rawFrame: unknown = JSON.parse(data.toString());
+            // Codex can interrupt after response.completed. With no active response,
+            // an error here would be consumed by the next turn on this socket (#8590).
+            if (this.context.codec.name === codexResponsesCodec.name && object(rawFrame) && rawFrame.type === "response.interrupt") {
+                this.context.log("debug", "ignored response.interrupt on idle Codex socket");
+                return;
+            }
             if (!object(rawFrame) || rawFrame.type !== "response.create") {
                 refuse("invalid_request", `expected a response.create frame, got ${describeEventType(rawFrame)}`, 400);
                 return;
