@@ -176,7 +176,7 @@ test("recording: fold shape = -D range + +I summary, state rows physically delet
                 return store.egressAppendTurn(sid, ops, baseSeq, nowMs);
             },
         };
-        view = recordEgressTurn({ store: spy, sessionId: S, prev: view, conversation: folded, systemText: "SYS", nowMs: 2000 });
+        view = recordEgressTurn({ store: spy, sessionId: S, prev: view, conversation: folded, systemText: "SYS", nowMs: 2000, fold: true });
         const ops = batches[0];
         assert.ok(ops !== undefined && ops.length > 0, "the fold was recorded");
         const types = ops.map((o) => o.type);
@@ -215,43 +215,43 @@ test("recording: content edit of one row produces U (ruling 2026-12-18: a diff-p
     }
 });
 
-test("record-only: wire id re-minted onto a different (role,type) → churns under rid-only (D + I, no U)", () => {
+test("record-only: wire id re-minted onto a different (role,type) → fresh I under rid-only, no D (#8908)", () => {
     const H = open();
     try {
         const S = "sess-remint-ro";
         const store = H.store;
         const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a1", "the tool result", "tool")], systemText: "SYS", nowMs: 1000 });
         // rid-only: an untagged row carries no rid identity, so a re-minted copy does
-        // not bind to the old row — the old row leaves via D and the new copy enters
-        // as I. (The old "ledger identity wins, no U" freeze behavior is retired;
-        // the armed twin still 400s via the restored U check.)
+        // not bind to the old row — it enters as a fresh I. #8908 retired the
+        // normal-path D: the old row is LEFT in the append-only flow (no D) and the
+        // new copy enters as I. (The armed twin still 400s via the restored U check.)
         recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a1", "a brand-new assistant message", "assistant")], systemText: "SYS", nowMs: 2000 });
         const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
-        assert.equal(uCount, 0, "no U row — the re-mint churns instead of updating");
+        assert.equal(uCount, 0, "no U row — the re-mint enters fresh instead of updating");
         const dCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'D'").get(S) as { c: number }).c;
-        assert.ok(dCount >= 1, "the old row leaves via D (churn)");
+        assert.equal(dCount, 0, "no D — #8908 retired the normal-path D; the re-mint enters as a fresh I and the old row stays in the append-only flow");
     } finally {
         close(H);
     }
 });
 
-test("record-only: idless (h_) rows carry no rid identity → a resend churns (D + I, no U) under rid-only", () => {
+test("record-only: idless (h_) rows carry no rid identity → a resend enters fresh I, no D (#8908)", () => {
     const H = open();
     try {
         const S = "sess-u-drop";
         const store = H.store;
         // h_-root ids demote to msgid "" (server-issued identity, #8514) and carry no
         // rid tag — under rid-only they have no row identity, so even a resend of
-        // identical bytes churns (D + I). The structural two-pass spine that used to
-        // bind these rows is gone; this churn is the accepted cost of the ruling.
+        // identical bytes enters as a fresh I. #8908 retired the normal-path D: the
+        // old rows are LEFT in the append-only flow (no D) and the resend enters as I.
         const textA = { id: "h_000000000000000a", role: "assistant", contentType: "text", text: "aaa" };
         const textB = { id: "h_000000000000000b", role: "assistant", contentType: "text", text: "bbb" };
         const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [textA, textB], systemText: "SYS", nowMs: 1000 });
         recordEgressTurn({ store, sessionId: S, prev: view, conversation: [textA, textB], systemText: "SYS", nowMs: 2000 });
         const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
-        assert.equal(uCount, 0, "no U — idless rows churn, they do not update");
+        assert.equal(uCount, 0, "no U — idless rows enter fresh, they do not update");
         const dCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'D'").get(S) as { c: number }).c;
-        assert.ok(dCount >= 1, "the resent idless rows leave via D (churn)");
+        assert.equal(dCount, 0, "no D — #8908 retired the normal-path D; the resend enters as a fresh I and the old rows stay in the append-only flow");
     } finally {
         close(H);
     }

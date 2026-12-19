@@ -337,17 +337,33 @@ function egressHBase(id: string): string {
  * recorded direction ('res') — the diff emits no op for it, so a row's birth
  * direction is never rewritten. Mutates `next` in place. */
 function reconcileEchoedOrphans(prev: EgressViewRow[], next: EgressViewRow[]): void {
-    const orphanIds = new Set<string>();
+    // #8908 (rid-only identity): the echoed orphan's msgid is DEMOTED TO "" by
+    // buildEgressViewRows (an h_ elementId never survives to the row's msgid),
+    // so the old msgid-based match no longer fires. Match by the canonical
+    // bytes.id (the content hash, the orphan's only handle) instead and ADOPT the
+    // recorded orphan's rid AND direction, so the rid-only upsert binds the echoed
+    // row back to the SAME row (bytes equal → no op). The direction must be adopted
+    // too: a server-minted reply is recorded 'res' (orphan), but the client's echo
+    // arrives as an ordinary assistant message buildEgressViewRows stamps 'req' —
+    // without adopting 'res' the bind's direction guard rejects it and the echo
+    // re-enters fresh. The h_ id still never reaches the log.
+    const orphansByHBase = new Map<string, { rid: number; direction: "req" | "res" }>();
     for (const row of prev) {
-        if (row.msgid === "") {
+        if (row.msgid === "" && typeof row.rid === "number" && row.rid >= 1) {
             const bid = egressRowBytesId(row.bytes);
-            if (bid !== undefined) orphanIds.add(egressHBase(bid));
+            if (bid !== undefined) orphansByHBase.set(egressHBase(bid), { rid: row.rid, direction: row.direction ?? "res" });
         }
     }
-    if (orphanIds.size === 0) return;
+    if (orphansByHBase.size === 0) return;
     for (const row of next) {
-        if (row.msgid !== EGRESS_SYSTEM_MSGID && EGRESS_H_ROOT_RE.test(row.msgid) && orphanIds.has(egressHBase(row.msgid))) {
+        if (row.msgid === EGRESS_SYSTEM_MSGID || row.declaredRid !== undefined) continue;
+        const bid = egressRowBytesId(row.bytes);
+        if (bid === undefined || !EGRESS_H_ROOT_RE.test(bid)) continue;
+        const orphan = orphansByHBase.get(egressHBase(bid));
+        if (orphan !== undefined) {
             row.msgid = "";
+            row.rid = orphan.rid;
+            row.direction = orphan.direction;
         }
     }
 }
