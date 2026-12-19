@@ -3905,7 +3905,7 @@ export async function pipePluginChatWithStrip(
             // render-tag tail on each event, releasing fragments before they can be
             // recognized and silently disabling stripping.
             if (ch && typeof ch["finish_reason"] === "string" && ch["finish_reason"] !== "") {
-                finalFinishReason = ch["finish_reason"] as string;
+                if ((ch.index ?? ci) === 0) finalFinishReason = ch["finish_reason"];
                 isTerminal = true;
             }
             const d = ch?.["delta"];
@@ -4933,8 +4933,10 @@ export async function pipePluginResponsesWithStrip(
         if (Array.isArray(snapshot.content)) {
             snapshot.content.forEach((part, at) => {
                 if (part == null) return;
-                if (part.type === "output_text" && part.text === "" && content[at]?.type === "output_text" && content[at].text) return;
-                content[at] = part;
+                const prior = content[at];
+                content[at] = part.type === "output_text" && part.text === "" && prior?.type === "output_text" && prior.text
+                    ? { ...part, text: prior.text }
+                    : part;
             });
         }
         return { ...previous, ...snapshot, content };
@@ -5718,7 +5720,7 @@ export async function pipePluginResponsesWithStrip(
                                     rebuild = true;
                                 }
                             }
-                        } else if (type !== "response.completed") reply?.discard();
+                        }
                         // Hosts finish on this frame, before EOF settles billing and late usage.
                         if (session && acc.inputTokens !== undefined && acc.inputTokens > 0) {
                             const credit = session.stats.compressCreditTokens ?? 0;
@@ -5728,6 +5730,7 @@ export async function pipePluginResponsesWithStrip(
                         if (reply && (type === "response.completed" || citedPart)) {
                             if (citeEvent(evOut)) rebuild = true;
                         }
+                        if (type !== "response.completed") reply?.discard();
                         if (type === "response.completed" && !replySaved) { replySaved = true; reply?.save(); }
                         await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n", false);
                         continue;
