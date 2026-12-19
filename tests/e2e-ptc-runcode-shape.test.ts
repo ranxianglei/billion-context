@@ -177,7 +177,7 @@ interface ShapeOutcome {
     standingPrompt: boolean;
 }
 
-// Nudge = appended trailing USER message with long guidance (the client's own
+// Nudge = appended trailing guidance message with long guidance (the client's own
 // last turn is the short "now summarize"); standing prompt = leading
 // system/instructions/systemInstruction carrying the full compress prompt
 // (marker absent from the tags-only fallback). Same detection as the matrix.
@@ -186,7 +186,7 @@ function outcome(wire: Wire, body: Record<string, unknown>): ShapeOutcome {
         const msgs = (body["messages"] ?? []) as { role?: string; content?: unknown }[];
         const last = msgs[msgs.length - 1];
         const lastText = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
-        const nudge = last?.role === "user" && lastText.length > 200;
+        const nudge = last?.role === (wire === "openai" ? "developer" : "user") && lastText.length > 200;
         let sys = "";
         if (wire === "openai") {
             const first = msgs[0] as { role?: string; content?: unknown } | undefined;
@@ -201,7 +201,7 @@ function outcome(wire: Wire, body: Record<string, unknown>): ShapeOutcome {
         const items = (body["input"] ?? []) as { role?: string; content?: unknown }[];
         const last = items[items.length - 1];
         const lastText = JSON.stringify(last?.content ?? "");
-        const nudge = last?.role === "user" && lastText.length > 200;
+        const nudge = last?.role === "developer" && lastText.length > 200;
         let instr = "";
         const raw = body["instructions"];
         if (typeof raw === "string") instr = raw;

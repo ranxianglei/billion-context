@@ -193,7 +193,7 @@ async function harness(wire: Wire, lane: Lane, toolNames: string[], injectTool =
 }
 
 function outcome(wire: Wire, sentCount: number, forwarded: Record<string, unknown>): RowOutcome {
-    // The nudge is an appended trailing USER message with long guidance text;
+    // The nudge is an appended trailing guidance message with long guidance text;
     // the client's own last turn is a short "now summarize". The standing
     // prompt adds a leading system/instructions entry, so count-based detection
     // is unreliable across wires — detect by shape.
@@ -201,7 +201,7 @@ function outcome(wire: Wire, sentCount: number, forwarded: Record<string, unknow
         const msgs = (forwarded["messages"] ?? []) as { role?: string; content?: unknown }[];
         const last = msgs[msgs.length - 1];
         const lastText = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
-        const nudge = last?.role === "user" && lastText.length > 200;
+        const nudge = last?.role === (wire === "openai" ? "developer" : "user") && lastText.length > 200;
         let sys = "";
         if (wire === "openai") {
             const first = msgs[0] as { role?: string; content?: unknown } | undefined;
@@ -216,7 +216,7 @@ function outcome(wire: Wire, sentCount: number, forwarded: Record<string, unknow
         const items = (forwarded["input"] ?? []) as { role?: string; content?: unknown }[];
         const last = items[items.length - 1];
         const lastText = JSON.stringify(last?.content ?? "");
-        const nudge = last?.role === "user" && lastText.length > 200;
+        const nudge = last?.role === "developer" && lastText.length > 200;
         let instr = "";
         const raw = forwarded["instructions"];
         if (typeof raw === "string") instr = raw;

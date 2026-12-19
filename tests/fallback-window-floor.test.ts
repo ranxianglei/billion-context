@@ -89,7 +89,7 @@ test("e2e: fallback-derived window is floored at 100k after output-headroom rese
 
         // Turn 2: 50k context (per the turn-1 usage report). Effective window
         // = table 128k − 64k max_tokens = 64k WITHOUT the floor (78% →
-        // OVER-LIMIT nudge → trailing user message appended to the forwarded
+        // OVER-LIMIT nudge → trailing developer message appended to the forwarded
         // payload); WITH the floor it is 100k (50% → idle, no nudge). The
         // forwarded payload always carries the leading compress system
         // message (1 + client messages [+1 nudge]). The long text must sit
