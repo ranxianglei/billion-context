@@ -83,7 +83,7 @@ fallback logic — the SDK holds all of it.
 
 ### Assistant reply anchor (#8932)
 
-For a captured reply, the first assistant prose carries the ledger's leading
+For a captured reply with eligible assistant prose, the first prose carries the ledger's leading
 ACP citation tag inline. Read the reference in that tag as the reply's `rid`.
 On SSE the first prose arrives with the tag before the upstream finishes; its
 `tokens` value describes the text at mint time. Responses also carries the

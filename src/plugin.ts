@@ -4071,12 +4071,23 @@ export async function pipePluginChatWithStrip(
                 if (tcName === COMPRESS_TOOL_NAME) heldCompressBlocks.set(blockIndex, { id: tcId, frags: 0, json: "" });
             } else if (bt === "thinking" || bt === "redacted_thinking") sawThinking = true;
             const field = bt === "thinking" ? "thinking" : bt === "text" ? "text" : undefined;
+            const drain = anyPending() ? flushTails() : "";
+            // A compatible provider may start a text block with nonempty
+            // prose. Filter it with the same state as its following deltas.
+            if (bt === "text" && typeof cb?.text === "string" && cb.text) {
+                const index = typeof ev.index === "number" ? ev.index : 0;
+                const [clean, changed] = pushField("text", index, cb.text);
+                appendReply("text", index, clean);
+                visibleTextChars += clean.length;
+                answerProse += clean;
+                return drain + (changed ? rebuildEvent(rawEvent, { ...ev, content_block: { ...cb, text: clean } }) : rawEvent + "\n\n");
+            }
             if (field && typeof cb?.[field] === "string") {
                 appendReply(field, typeof ev["index"] === "number" ? ev["index"] : 0, cb[field]);
             }
-            // #2248: raw exit — content_block_start payloads never enter the filter.
+            // #2248: raw exit for non-prose starts.
             auditRawForward(rawEvent);
-            return anyPending() ? flushTails() + rawEvent + "\n\n" : rawEvent + "\n\n";
+            return drain + rawEvent + "\n\n";
         }
         if (ev["type"] === "content_block_stop") {
             const stopIndex = typeof ev["index"] === "number" ? ev["index"] : 0;

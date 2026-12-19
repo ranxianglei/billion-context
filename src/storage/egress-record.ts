@@ -1407,8 +1407,8 @@ export function recordEgressGenerationOrphan(args: {
  * and enters FRESH under a NEW rid — the wire tag would then point at the
  * partial early row while the full text landed on a different rid. This
  * function instead REPLACES the row identified by `rid` (keeping its rid and
- * msgid) so diffEgressView emits ONE U (rid unchanged, bytes partial→full),
- * which stampEgressOpCitations then tags with that same rid.
+ * msgid) so diffEgressView emits ONE U (rid unchanged, bytes partial→full).
+ * Preserve the original citation prefix, including its mint-time token count.
  *
  * Returns true when the row was rewritten (or its bytes were already current),
  * false when no live row carries `rid` (the caller then falls back to a plain
