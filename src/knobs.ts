@@ -21,6 +21,7 @@
 // seams keep working unchanged.
 
 import path from "node:path";
+import v8 from "node:v8";
 import { stateDir } from "./paths.js";
 import { loadConfigFile } from "./config.js";
 import { log } from "./logger.js";
@@ -502,15 +503,48 @@ export function sessionWarmMaxBytes(): number {
     return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 64 * 1024 * 1024;
 }
 
-/** BILI_SESSION_RESIDENT_MAX_BYTES > sessions.residentMaxBytes > 4 GiB (#2803 soft
+const DEFAULT_RESIDENT_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+const INLINE_RESIDENT_HEAP_RATIO = 0.25;
+const INLINE_RESIDENT_MIN_BYTES = 64 * 1024 * 1024;
+let inlineResidentBudgetCapBytes: number | undefined;
+
+export function computeInlineResidentDefaultBytes(
+    heapSizeLimitBytes = v8.getHeapStatistics().heap_size_limit,
+): number {
+    if (!Number.isFinite(heapSizeLimitBytes) || heapSizeLimitBytes <= 0) {
+        return DEFAULT_RESIDENT_MAX_BYTES;
+    }
+    return Math.min(
+        DEFAULT_RESIDENT_MAX_BYTES,
+        Math.max(
+            INLINE_RESIDENT_MIN_BYTES,
+            Math.floor(heapSizeLimitBytes * INLINE_RESIDENT_HEAP_RATIO),
+        ),
+    );
+}
+
+export function configureInlineResidentDefaultCap(
+    enabled: boolean,
+    heapSizeLimitBytes?: number,
+): number | undefined {
+    inlineResidentBudgetCapBytes = enabled
+        ? computeInlineResidentDefaultBytes(heapSizeLimitBytes)
+        : undefined;
+    return inlineResidentBudgetCapBytes;
+}
+
+/** BILI_SESSION_RESIDENT_MAX_BYTES > sessions.residentMaxBytes > inline V8-heap cap or 4 GiB (#2803 soft
  *  target for estimated resident session bytes; active/in-flight state stays pinned.
  *  #5779 raised the default from 512 MiB: single sessions routinely exceed half a
  *  GiB and ping-ponged against the old budget forever — evicted every inter-request
  *  gap, cold-loaded on every request, which under memory pressure OOM'd the decode
- *  and manufactured the .corrupt-* disk-fill loop.) */
+ *  and manufactured the .corrupt-* disk-fill loop. In inline hosts sharing the
+ *  host Node heap, unconfigured default scales to 25% of V8 heap_size_limit.) */
 export function sessionResidentMaxBytes(): number {
     const v = tInt("BILI_SESSION_RESIDENT_MAX_BYTES", loadConfigFile().sessions?.residentMaxBytes);
-    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 4 * 1024 * 1024 * 1024;
+    return Number.isFinite(v) && v >= 0
+        ? Math.floor(v)
+        : (inlineResidentBudgetCapBytes ?? DEFAULT_RESIDENT_MAX_BYTES);
 }
 
 /** BILI_SESSION_RESIDENT_HARD_MAX_BYTES > sessions.hardMaxBytes > pool soft cap

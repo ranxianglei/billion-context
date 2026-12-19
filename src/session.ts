@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
 import { getStore, effectiveFileStorageMode } from "./persist.js";
 import { VERSION } from "./version.js";
-import { maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, sessionResidentMaxBytes } from "./knobs.js";
+import { configureInlineResidentDefaultCap, maxSessions as knobMaxSessions, sessionWarmMax, sessionWarmMaxBytes, sessionResidentMaxBytes } from "./knobs.js";
 import { configFileEpoch, loadConfigFile, loadNamedProviders } from "./config.js";
 import { applyCompressSettings, combineMessageProtectedPredicate, hasCompressSettings, resolveContextLimitValue, type ResolvedKernelConfig } from "./compress-settings.js";
 import { agentProviderRecipes } from "./agent-providers.js";
@@ -2299,9 +2299,20 @@ export async function flushAllSessions(): Promise<void> {
     await getStore().flushAll(sessions.values());
 }
 
+export function applyInlineResidentBudget(heapSizeLimitBytes?: number): number {
+    configureInlineResidentDefaultCap(true, heapSizeLimitBytes);
+    MAX_RESIDENT_BYTES = sessionResidentMaxBytes();
+    return MAX_RESIDENT_BYTES;
+}
+
 export function _resetSessionsForTest(max?: number, maxBytes?: number): void {
     if (max !== undefined) MAX_SESSIONS = Math.max(1, Math.floor(max));
-    if (maxBytes !== undefined) MAX_RESIDENT_BYTES = Math.max(1, Math.floor(maxBytes));
+    if (maxBytes !== undefined) {
+        MAX_RESIDENT_BYTES = Math.max(1, Math.floor(maxBytes));
+    } else {
+        configureInlineResidentDefaultCap(false);
+        MAX_RESIDENT_BYTES = sessionResidentMaxBytes();
+    }
     // A fresh process boots with initialized=false; tests that reset the pool
     // to re-run initSessions() need the flag reset too.
     initialized = false;
