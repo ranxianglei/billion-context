@@ -258,7 +258,13 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && req.url === "/__bili/upstreams") {
         const reqOrigin = req.headers.origin;
         const headers: Record<string, string> = { "content-type": "application/json" };
+        // #8791: echo the admitted Origin when present; an Origin-less request
+        // (same-site cross-port browser probes — Chromium/Brave omit the
+        // header there — and curl/health clients) falls back to "*", which
+        // non-browser clients ignore. The loopback + Host + anti-tunnel gate
+        // above already admitted this caller, so "*" withholds nothing.
         if (typeof reqOrigin === "string" && reqOrigin.length > 0) headers["access-control-allow-origin"] = reqOrigin;
+        else headers["access-control-allow-origin"] = "*";
         res.writeHead(200, headers);
         res.end(JSON.stringify(getUpstreamHealthReport()));
         return;
@@ -354,7 +360,14 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // requesting origin: this route serves a static HTML shell, no state,
         // and only origins the trusted-origin gate already admitted reach it.
         const reqOrigin = req.headers.origin;
+        // #8791: an Origin-less request (same-site cross-port browser probes —
+        // Chromium/Brave omit the header there — and curl clients) falls back
+        // to "*": non-browser clients ignore it, and the gate above already
+        // admitted this caller, so the header grants nothing the gate
+        // withholds. Without it the browser rejects the HTML of an admitted
+        // request as "Failed to fetch".
         if (typeof reqOrigin === "string" && reqOrigin.length > 0) headers["access-control-allow-origin"] = reqOrigin;
+        else headers["access-control-allow-origin"] = "*";
         res.writeHead(200, headers);
         res.end(renderUI(origin, { embed: u.searchParams.get("embed") === "1", theme }));
         return;
