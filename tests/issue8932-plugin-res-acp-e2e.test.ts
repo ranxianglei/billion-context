@@ -118,11 +118,14 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
         res.writeHead(200, { "content-type": "text/event-stream" }).write(sse(reorderedResponsesProjection ? fixture.start.map(atIndexOne) : fixture.start));
         releaseTail = () => {
             const end = fixture.wire !== "responses" ? fixture.end : incompleteResponsesProjection
-                ? [fixture.end[1], fixture.end[2], { type: "response.completed", response: { ...response, output: [{ id: "reason1", type: "reasoning", summary: [], content: [] }] } }]
+                ? [fixture.end[1], fixture.end[2], { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ ...item.content[0], text: "" }] }] } }]
                 : reorderedResponsesProjection
                     ? [...fixture.end.slice(0, 4).map(atIndexOne), { type: "response.completed", response: { ...response, output: [terminalItem, item] } }]
                     : [fixture.end[0], fixture.end[5], ...fixture.end.slice(1, 5)];
-            res.write(sse(fixture.wire === "openai" ? end.slice(0, 1) : end));
+            const secondary = fixture.wire === "openai"
+                ? [{ choices: [{ index: 1, delta: {}, finish_reason: "stop" }] }]
+                : fixture.wire === "google" ? [{ candidates: [{ index: 1, content: { role: "model", parts: [] }, finishReason: "STOP" }] }] : [];
+            res.write(sse([...secondary, ...(fixture.wire === "openai" ? end.slice(0, 1) : end)]));
         };
         releaseEof = () => res.end(fixture.wire === "openai" ? sse(["[DONE]"]) : undefined);
     });
@@ -195,7 +198,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         const event = JSON.parse(data);
                         const ref = event.annotation ?? event.part?.annotations?.[0] ?? event.item?.content?.[0]?.annotations?.[0] ?? event.response?.output?.[0]?.content?.[0]?.annotations?.[0];
                         if (ref) citationOffsets.push([ref.start_index, ref.end_index]);
-                        if (event.type === "message_stop" || event.type === "response.completed" || event.candidates?.[0]?.finishReason || event.choices?.[0]?.finish_reason) terminal = true;
+                        const candidate = event.candidates?.[0];
+                        const choice = event.choices?.[0];
+                        if (event.type === "message_stop" || event.type === "response.completed" || (candidate?.index === 0 && candidate.finishReason) || (choice?.index === 0 && choice.finish_reason)) terminal = true;
                         return visible(fixture.wire, event).filter(Boolean);
                     }) };
                 };
@@ -224,6 +229,13 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         assert.deepEqual(tail.slice(1), fixture.wire === "responses" ? Array(4).fill(tag + first + second) : []);
                     }
                     checkRow(sid, tag + first + second, first + second);
+                    if (reorderedResponsesProjection) {
+                        const { rebuildAppendPrefix } = await import("../src/server/envelope.js");
+                        const rid = refToIndex(LEADING_ACP_TAG_RE.exec(tag)![1]!);
+                        assert.ok(rid !== null);
+                        const { prefix } = rebuildAppendPrefix(sid, rid);
+                        assert.deepEqual(prefix.filter((m) => m.role === "assistant").map((m) => m.text?.replace(LEADING_ACP_TAG_RE, "").trimStart()), [terminalProse, first + second]);
+                    }
                     if (fixture.wire === "responses" && !reorderedResponsesProjection) {
                         assert.deepEqual(citationOffsets, Array(incompleteResponsesProjection ? 2 : 4).fill([tag.length, tag.length + 5]));
                     }

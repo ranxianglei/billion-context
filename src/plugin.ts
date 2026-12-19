@@ -4248,9 +4248,11 @@ export async function pipePluginChatWithStrip(
                 // Gemini's terminal event IS this chunk — the client throws when
                 // a stream ends without one, so `lastChunkMeta` carries it for
                 // the synthetic tail (see syntheticTail).
-                finalFinishReason = cand["finishReason"] as string;
-                sawTerminal = true;
-                lastChunkMeta = { ...lastChunkMeta, finishReason: finalFinishReason };
+                if ((cand.index ?? ci) === 0) {
+                    finalFinishReason = cand["finishReason"] as string;
+                    sawTerminal = true;
+                    lastChunkMeta = { ...lastChunkMeta, finishReason: finalFinishReason };
+                }
                 isTerminal = true;
             }
             const content = cand["content"];
@@ -4467,7 +4469,8 @@ export async function pipePluginChatWithStrip(
                     else if (protocol === "openai") {
                         const choices = ev["choices"];
                         if (Array.isArray(choices)) {
-                            for (const c of choices) {
+                            for (const [i, c] of choices.entries()) {
+                                if ((c?.index ?? i) !== 0) continue;
                                 const fr = c && typeof c === "object" ? (c as Record<string, unknown>)["finish_reason"] : undefined;
                                 if (typeof fr === "string" && fr.length > 0) {
                                     finalFinishReason = fr;
@@ -4483,7 +4486,8 @@ export async function pipePluginChatWithStrip(
                         // to the same value below).
                         const candidates = ev["candidates"];
                         if (Array.isArray(candidates)) {
-                            for (const c of candidates) {
+                            for (const [i, c] of candidates.entries()) {
+                                if ((c?.index ?? i) !== 0) continue;
                                 const fr = c && typeof c === "object" ? (c as Record<string, unknown>)["finishReason"] : undefined;
                                 if (typeof fr === "string" && fr.length > 0) {
                                     finalFinishReason = fr;
@@ -4927,7 +4931,11 @@ export async function pipePluginResponsesWithStrip(
         if (previous?.type !== "message" || snapshot.type !== "message" || !Array.isArray(previous.content)) return snapshot;
         const content = [...previous.content];
         if (Array.isArray(snapshot.content)) {
-            snapshot.content.forEach((part, at) => { if (part != null) content[at] = part; });
+            snapshot.content.forEach((part, at) => {
+                if (part == null) return;
+                if (part.type === "output_text" && part.text === "" && content[at]?.type === "output_text" && content[at].text) return;
+                content[at] = part;
+            });
         }
         return { ...previous, ...snapshot, content };
     };
@@ -5098,7 +5106,7 @@ export async function pipePluginResponsesWithStrip(
         return true;
     };
     let citedPart: { output: number; content: number; itemId: unknown; tag: string } | undefined;
-    let firstReplyTextSeen = false;
+    let firstReplyPart: { output: number; content: number; itemId: unknown } | undefined;
     // #8936 (review LOW-1): one save per stream, same gate as the chat pipe's
     // saveReply. A rule-violating upstream that repeats response.completed
     // would otherwise re-enter captureHandoffJson → replace() → save() with
@@ -5110,8 +5118,8 @@ export async function pipePluginResponsesWithStrip(
         const output = Number(ev.output_index ?? 0);
         const content = Number(ev.content_index ?? 0);
         if (type === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta) {
-            if (firstReplyTextSeen) return false;
-            firstReplyTextSeen = true;
+            if (firstReplyPart) return false;
+            firstReplyPart = { output, content, itemId: ev.item_id };
             const tag = reply?.mintEarly(`responses_${output}_${content}`);
             if (!tag) return false;
             citedPart = { output, content, itemId: ev.item_id, tag };
@@ -5121,21 +5129,24 @@ export async function pipePluginResponsesWithStrip(
         const cite = (slot: Record<string, unknown> | undefined, out: number, at: number, itemId: unknown): boolean => {
             if (!slot || typeof slot.text !== "string" || !slot.text) return false;
             if (!citedPart) {
-                if (firstReplyTextSeen) return false;
-                firstReplyTextSeen = true;
+                firstReplyPart ??= { output: out, content: at, itemId };
+                const first = firstReplyPart;
+                const sameItem = first.itemId != null && itemId != null ? first.itemId === itemId : first.output === out;
+                if (!sameItem || first.content !== at) return false;
                 // Some compatible providers send the answer only in a full
                 // text event; it is still the first prose the host receives.
                 if (!sawReplyDelta && type !== "response.completed") {
                     reply?.append(`responses_${out}_${at}`, "text", slot.text);
                     sawReplyDelta = true;
                 }
-                const tag = reply?.mintEarly(`responses_${out}_${at}`);
+                const tag = reply?.mintEarly(`responses_${first.output}_${at}`);
                 if (!tag) return false;
-                citedPart = { output: out, content: at, itemId, tag };
+                citedPart = { ...first, tag };
             }
             const sameItem = citedPart.itemId !== undefined && itemId !== undefined
                 ? citedPart.itemId === itemId : citedPart.output === out;
             if (!sameItem || citedPart.content !== at) return false;
+            if (!replySaved && type !== "response.completed") reply?.setText(`responses_${citedPart.output}_${at}`, slot.text);
             prependResponsesTextTag(slot, citedPart.tag);
             return true;
         };
@@ -5683,7 +5694,7 @@ export async function pipePluginResponsesWithStrip(
                             const captureOutput = output.map((item, index) => {
                                 if (item?.type !== "message" || !Array.isArray(item.content)) return item;
                                 const clean = { ...item, content: item.content.filter(Boolean) };
-                                const anchor = citedPart;
+                                const anchor = firstReplyPart;
                                 const isCited = anchor && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
                                 if (isCited) {
                                     textKeys.set(clean, `responses_${anchor.output}_${anchor.content}`);
@@ -5696,8 +5707,8 @@ export async function pipePluginResponsesWithStrip(
                             captureHandoffJson(reply, "responses", { ...response, output: captureOutput }, textKeys);
                             // A host may replace accumulated deltas with the terminal
                             // projection. Restore an omitted cited part there too.
-                            if (response && citedPart) {
-                                const anchor = citedPart;
+                            if (response && firstReplyPart) {
+                                const anchor = firstReplyPart;
                                 const match = (item: Record<string, unknown> | undefined, index: number) =>
                                     item?.type === "message" && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
                                 const projected = Array.isArray(response.output) ? response.output : [];
