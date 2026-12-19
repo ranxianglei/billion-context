@@ -968,7 +968,11 @@ const PATH_MATCHERS: Record<Wire, (url: string) => boolean> = {
 };
 
 /** Start a deterministic fake upstream for one wire protocol on a random loopback port. */
-export async function startFakeUpstream(wire: Wire, opts?: { replyText?: string; lane?: FakeLane }): Promise<FakeUpstream> {
+export async function startFakeUpstream(wire: Wire, opts?: {
+    replyText?: string;
+    lane?: FakeLane;
+    reply?: (body: Record<string, unknown>, res: http.ServerResponse, round: number) => void;
+}): Promise<FakeUpstream> {
     const replyText = opts?.replyText ?? "ok";
     const lane = opts?.lane;
     const requests: CapturedRequest[] = [];
@@ -1010,6 +1014,7 @@ export async function startFakeUpstream(wire: Wire, opts?: { replyText?: string;
                 return;
             }
             const p = isPlainObject(parsed) ? parsed : {};
+            if (opts?.reply) return opts.reply(p, res, requests.length);
             switch (wire) {
                 case "anthropic":
                     if (lane === "vertex-anthropic") vertexAnthropicReply(res, p, replyText, pathInfo?.model ?? null);
