@@ -1366,10 +1366,19 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 if (!(typeof provider === "string" && provider.length > 0 && nonHttpProvidersFromEnv().has(provider))) return false;
             }
             const sid = ctx === undefined ? undefined : sessionIdOf(ctx);
+            // Hosts exposing no stable session id keep the historical
+            // cancel (see above); #8621 is only about the status probe
+            // below reporting sessionId null for a known id.
             if (sid === undefined || sid.length === 0) return true;
             if (agent === "pi" ? state.carriedSids?.has(sid) === true : state.identityAt === sid) return true;
             try {
-                return (await fetchStatus(proxyBase, sid)) !== undefined;
+                const status = await fetchStatus(proxyBase, sid);
+                // #8621: pre-first-request / chain-advisory status is HTTP 200
+                // with sessionId null — registered, never forwarded. Only a
+                // non-empty sessionId proves pi carriage.
+                return agent === "pi"
+                    ? typeof status?.sessionId === "string" && status.sessionId.trim().length > 0
+                    : status !== undefined;
             } catch (err) {
                 logHostEvent("error", "[native-client]", `bili-plugin(${agent}): compaction ownership probe failed (${err instanceof Error ? err.message : String(err)}) — leaving native compaction enabled`);
                 return false;
