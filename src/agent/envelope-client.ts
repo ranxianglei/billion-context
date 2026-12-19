@@ -13,12 +13,10 @@
 // one-shot, never re-issued; #8753 ④ removed the element-count field — a
 // server view observation the client only format-validated, never consumed).
 // The client anchors its next append on that rid (universal: a client with no
-// msgid of its own can still anchor) and cuts its tail at its OWN branch length
-// at the ack (#8718; the client ships the full branch, the server records the
-// tail).
+// msgid of its own can still anchor).
 //
-// Recovery (owner ruling 2026-12-04: the envelope is the ONLY id protocol
-// — NO fallback to the legacy full-resend msgid stamp, NO permanent
+// Recovery (owner ruling 2026-12-04: the envelope is the ONLY id protocol —
+// NO fallback to the legacy full-resend msgid stamp, NO permanent
 // disable): a failed turn surfaces the fault through `lastError` so the host
 // logs it loudly, and KEEPS the previous ack — the silent create-resend
 // self-heal that used to forget the ack (re-sending `create` to converge the
@@ -38,6 +36,24 @@
 // saves the acked base and echoes it back (`base`), so a restarted/forked
 // client whose view diverged is fenced hard (400 `envelope_base_mismatch`)
 // instead of silently re-converging.
+//
+// #8915 + #8923 — the tail boundary is the last message the server RECORDED,
+// located by the acp tag the server now stamps onto every response (#8923):
+// each response's content carries the record-time acp tag (`<acp …>mNNNNN
+// </acp>`, tag rid == the flow row's rid), the host stores it as returned and
+// replays it in the next request's history. The client reads that tag off the
+// branch messages and cuts its tail after the LAST tagged message (the last
+// recorded response) — positioning by the SERVER's rid, NOT by the branch
+// length (a host compaction restructures it and a length boundary reads every
+// compaction as a shrunken branch → base handshake → 400 `envelope_base_mismatch`,
+// spending the session) and NOT by the client's own memory of a host message
+// id (a compaction folds it away, and an idless "" tool result carries no
+// identity to remember). When NO branch message carries a tag — host
+// compaction folded the recorded response into a summary — the client ships
+// the branch's LAST entry as an ordinary new append: the anchor rid is still
+// alive in the append-only ledger, the server appends the last entry and
+// re-acks, the model keeps the full ledger and the session survives (the
+// compression result rides as an ordinary new message).
 
 export interface EnvEntry {
     id: string;
@@ -71,84 +87,138 @@ export interface EnvPayload {
     entries: EnvEntry[];
 }
 
+// #8923 — every response the server records carries the record-time acp tag at
+// the head of its content (`<acp tokens="…" type="…">mNNNNN</acp>`; the tag's
+// rid IS the flow row's rid — stamped at record time by stampEgressOpCitations,
+// never recomputed at serve time). The host stores the response as returned and
+// replays it in the next request's history, so the client reads each message's
+// rid off the tag and positions by it instead of remembering a host message id.
+// Source rule: a literal <acp / </acp> is written with \x3c / \x3e escapes.
+const ACP_TAG_RE = /^\x3cacp\b[^>]*>([^\x3c]*)\x3c\/acp\x3e/;
+const ACP_REF_RE = /^m0*(\d{1,7})$/;
+
+/** The first text a wire message carries — a string `content`, or the first
+ *  `text` of a `content`/`parts` array (openai/anthropic `content`, google
+ *  `parts`). null when the message has no text to read a tag off (tool
+ *  results, system rows, exotic shapes) — those simply carry no rid. */
+function leadingTextOf(msg: unknown): string | null {
+    if (msg === null || typeof msg !== "object" || Array.isArray(msg)) return null;
+    const m = msg as Record<string, unknown>;
+    const content = m["content"];
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+        for (const part of content) {
+            if (part !== null && typeof part === "object" && !Array.isArray(part)) {
+                const t = (part as Record<string, unknown>)["text"];
+                if (typeof t === "string") return t;
+            }
+        }
+    }
+    const parts = m["parts"];
+    if (Array.isArray(parts)) {
+        for (const part of parts) {
+            if (part !== null && typeof part === "object" && !Array.isArray(part)) {
+                const t = (part as Record<string, unknown>)["text"];
+                if (typeof t === "string") return t;
+            }
+        }
+    }
+    return null;
+}
+
+/** The rid declared by the message's LEADING acp tag, or null when it carries
+ *  none. This is the server's message number for the message — the position
+ *  key #8915 cuts the tail at. Only a response the server recorded (and the
+ *  host replayed) carries one; a request message never does. */
+function readAcpTagRid(msg: unknown): number | null {
+    const text = leadingTextOf(msg);
+    if (text === null) return null;
+    const tag = ACP_TAG_RE.exec(text);
+    if (tag === null) return null;
+    const ref = ACP_REF_RE.exec(tag[1].trim().toLowerCase());
+    if (ref === null) return null;
+    const rid = Number(ref[1]);
+    return Number.isInteger(rid) && rid > 0 ? rid : null;
+}
+
 export class EnvelopeClientState {
-    /** sid -> the envelope tail the server last ACKED (#8716, #8718): `base` is
-     *  the server-issued rid of the last acked element (the next append's
-     *  anchor, echoed from the ack) and `count` is the CLIENT'S OWN branch
-     *  length at that ack — the tail boundary the next append cuts at. `count`
-     *  is deliberately the client's branch length, NOT a server view count
-     *  (#8753 ④ removed that field from the wire): a fold collapses K covered
-     *  elements into one summary carrier, so a server view count SHRINKS while
-     *  the client's branch is untouched.
-     *  Cutting at the server's count would re-ship the fold's tail as "new"
-     *  (#8718 blocker — duplicate wire elements + duplicate ledger rows). The
-     *  client's branch length is fold-immune: the server records exactly what
-     *  the client ships, so after a 200 the server holds the client's first
-     *  `count` elements and the next append ships `entries.slice(count)`. */
-    private acks = new Map<string, { base: number; count: number }>();
-    /** sid -> the branch length (entries.length) of the OUTBOUND request
-     *  awaiting a response. A response only stamps state for a sid that actually
-     *  sent one (a concurrent legacy response never touches it); on 200 the
-     *  length is promoted to `acks.count` (the fold-immune tail boundary). */
-    private sent = new Map<string, number>();
+    /** sid -> the envelope tail the server last ACKED: `base` is the
+     *  server-issued rid of the last acked element — the next append's anchor
+     *  and base, echoed from the ack. The tail boundary itself is NOT stored
+     *  here anymore: #8915/#8923 locate it by reading the acp tag rid off the
+     *  branch messages (the last tagged message IS the boundary), so there is
+     *  no host message id / branch length to remember and no idless-""
+     *  sentinel to position around. */
+    private acks = new Map<string, { base: number }>();
+    /** sid -> a request whose envelope this client shaped is in flight. A
+     *  response only stamps state for a sid that actually sent one (a
+     *  concurrent legacy response never touches it). */
+    private sent = new Set<string>();
 
     constructor(private ackCap = 4096) {}
 
     /** The `x_bili_env` body field for the OUTBOUND request of `sid`, or
      *  undefined when there is nothing to send (no entries).
      *
-     * append when the acked element count is a real prefix of the branch and
-     * there are newer entries (anchorRid = the acked rid, the tail = the
-     * entries after the acked count, `base` = the acked rid echoed back for
-     * the server's divergence fence); "base" (#8753 ③) otherwise — the
-     * client's ENTIRE branch, no ack yet (fresh process after a restart, or
-     * first contact): the server resolves it in one request (empty ledger →
-     * the session's create; otherwise the branch must start with the
-     * recorded prefix up to the stored base and the remainder is appended).
-     * The client never emits `create` itself — per the owner ruling
-     * 2026-12-15 ("封死") create is the FIRST-MESSAGE bootstrap ONLY and the
-     * server 400s it on a non-empty ledger; the "base" handshake is the one
-     * bootstrap that works before AND after a restart, so a restart no
-     * longer spends the session. A branch that SHRANK past the acked
-     * boundary (compaction/fork) also rides "base": the server's prefix scan
-     * detects the divergence and 400s `envelope_base_mismatch` — surfaced
-     * visibly through `lastError`, never silently re-converged.
-     * The anchor is the server-issued rid (#8716), so this works for a
-     * client that has no msgid of its own. */
+     * With an ack (#8915/#8923): "append" — anchorRid/base = the acked rid
+     * (the server reconciles by rid), the tail = everything after the LAST
+     * message carrying an acp tag (the last recorded response — located by
+     * reading the tag rid off each branch message, compaction-proof because a
+     * tag is part of the message the host stored). An empty tail is the legal
+     * no-growth re-ask. When NO branch message carries a tag (host compaction
+     * folded the recorded response into a summary), the tail = the branch's
+     * LAST entry shipped as an ordinary new append — the anchor rid is still
+     * alive in the append-only ledger, the server appends the last entry and
+     * re-acks, and the session survives instead of riding the base handshake
+     * that 400s.
+     * Without an ack: "base" (#8753 ③) — the client's ENTIRE branch, no ack
+     * yet (fresh process after a restart, or first contact): the server
+     * resolves it in one request (empty ledger → the session's create;
+     * otherwise the branch must start with the recorded prefix up to the
+     * stored base and the remainder is appended). The client never emits
+     * `create` itself — per the owner ruling 2026-12-15 ("封死") create is
+     * the FIRST-MESSAGE bootstrap ONLY and the server 400s it on a non-empty
+     * ledger; the "base" handshake is the one bootstrap that works before AND
+     * after a restart. The anchor is the server-issued rid (#8716), so this
+     * works for a client that has no msgid of its own. */
     shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
         if (!sid || entries.length === 0) return undefined;
-        // Remember this request's branch length; on 200 it becomes the next
-        // append's tail boundary — the client's own fold-immune count (#8718),
-        // never the server's (possibly folded) view count.
-        this.sent.set(sid, entries.length);
+        // Mark this sid in flight; on 200 the ack's rid is promoted into the
+        // ack (the tail boundary needs no memory — it is read off the branch).
+        this.sent.add(sid);
         const ack = this.acks.get(sid);
-        if (ack !== undefined && ack.base > 0 && ack.count > 0) {
+        if (ack !== undefined && ack.base > 0) {
             // The anchor the server reconciles by is `base` (the server-issued
-            // rid).
-            if (ack.count < entries.length) {
-                // The branch GREW: ship the entries after the acked boundary.
-                const tail = entries.slice(ack.count);
+            // rid) — unchanged. #8915/#8923 redefine only the TAIL: cut it at
+            // the last message carrying an acp tag (the last recorded
+            // response). Scan from the tail — the boundary is the most recent
+            // one known. A tag is part of the stored message, so host
+            // compaction cannot move it the way a length / host-id boundary
+            // could.
+            let pos = -1;
+            for (let i = entries.length - 1; i >= 0; i--) {
+                if (readAcpTagRid(entries[i]!.msg) !== null) {
+                    pos = i;
+                    break;
+                }
+            }
+            if (pos >= 0) {
+                // Normal: ship everything after the last recorded response (an
+                // empty tail is the no-growth re-ask — the server rebuilds the
+                // acked prefix, re-asks the model, records nothing).
+                const tail = entries.slice(pos + 1);
                 return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: tail };
             }
-            if (ack.count === entries.length) {
-                // The branch did NOT grow — a retry after an empty/partial model
-                // response (the host re-asks with the same context, e.g. dsh's
-                // per-step loop after a 0-token completion). Ship an EMPTY-TAIL
-                // append: the server rebuilds the acked prefix, re-asks the
-                // model, records NOTHING and re-acks the same boundary. This is
-                // the no-growth path the 2026-12-15 create fence makes
-                // MANDATORY — a `create` here would 400 `envelope_create_not_first`
-                // on the live ledger and spend the session (owner ruling: create
-                // is the first-message bootstrap only). The boundary is unchanged
-                // (noteResponse promotes count = sentLen = the same length).
-                return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: [] };
-            }
-            // ack.count > entries.length — the branch SHRANK (client-side
-            // compaction / fork): it is no longer a prefix-extension of the
-            // acked boundary, so it cannot be appended. It rides the "base"
-            // handshake below: the server's prefix scan sees the divergence
-            // and 400s `envelope_base_mismatch` — the session is spent, a new
-            // sid is needed, and the fault is visible (no silent re-seed).
+            // NO branch message carries a tag — host compaction folded the
+            // recorded response into a summary and restructured the branch
+            // (#8915). Do NOT ride the base handshake: its prefix scan cannot
+            // match a restructured branch against the append-only ledger and
+            // 400s `envelope_base_mismatch`, spending the session. Ship the
+            // branch's LAST entry as an ordinary new append instead: the
+            // anchor rid is still alive (append-only), the last entry is an
+            // ordinary new message to the server, the server appends it and
+            // re-acks. The model keeps the full ledger; the session survives.
+            return { v: 1, cmd: "append", anchorRid: ack.base, base: ack.base, entries: entries.slice(entries.length - 1) };
         }
         return { v: 1, cmd: "base", entries };
     }
@@ -162,8 +232,9 @@ export class EnvelopeClientState {
 
     /** Record the ack from a response. Only consulted for the sid that just
      *  sent an envelope — a concurrent legacy response never stamps the state.
-     *  200 + well-formed ack → remember (base = the server-issued rid; count =
-     *  the client's branch length at send time, the fold-immune tail boundary).
+     *  200 + well-formed ack → remember (base = the server-issued rid of the
+     *  last acked element; the #8915/#8923 tail boundary is read off the
+     *  branch tags, not stored).
      *  A non-200 surfaces the fault via `lastError`; a malformed/missing ack
      *  (or a malformed base) on a 200 leaves the prior ack UNTOUCHED WITHOUT a
      *  `lastError` (a swallowed write or concurrent response is not a fault).
@@ -181,8 +252,7 @@ export class EnvelopeClientState {
      *  `envelope_reanchor` recurs visibly through `lastError` (no legacy
      *  escape hatch exists). */
     noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined): void {
-        const sentLen = this.sent.get(sid);
-        if (sentLen === undefined) return;
+        if (!this.sent.has(sid)) return;
         if (status !== 200) {
             this.sent.delete(sid);
             const fault = typeof headers?.["x-bili-env-fault"] === "string" ? headers["x-bili-env-fault"] : "";
@@ -236,8 +306,8 @@ export class EnvelopeClientState {
         const base = Number(ack);
         // The ack is the bare base rid (#8753 ④ removed the element-count
         // field — a server view observation the client never consumed). The
-        // boundary is the client's own branch length at this ack (`sentLen`),
-        // which a fold cannot shrink (#8718).
+        // #8915/#8923 tail boundary is read off the branch's acp tags next
+        // turn, so only the rid is promoted here.
         if (!Number.isInteger(base) || base <= 0) {
             // Well-formed envelope response with a malformed base: this WAS the
             // envelope dispatch, so consume `sent` — but KEEP the ack (#8738:
@@ -246,7 +316,7 @@ export class EnvelopeClientState {
             return;
         }
         this.sent.delete(sid);
-        this.acks.set(sid, { base, count: sentLen });
+        this.acks.set(sid, { base });
         this.lastError = "";
         if (this.acks.size > this.ackCap) {
             const oldest = this.acks.keys().next().value;

@@ -19,11 +19,18 @@
 > responses), not only the OpenAI lane. §2 carries the per-lane entry shapes;
 > §6 carries the per-host wiring status (scan 2026-12-05).
 >
-> **rid anchor (2026-12-15, #8716 / #8718):** the ack's anchor field is the
-> SERVER-ISSUED message number (`rid`) of the last recorded element, not the
-> ledger op seq; an append anchors on that rid (universal — a client with no
-> msgid of its own can still anchor) and cuts its tail at its OWN branch
-> length, which a fold cannot shrink. Entry shapes are unchanged (still v5
+> **rid anchor (2026-12-15, #8716 / #8718; tail boundary #8915 / #8923):** the ack's
+> anchor field is the SERVER-ISSUED message number (`rid`) of the last
+> recorded element, not the ledger op seq; an append anchors on that rid
+> (universal — a client with no msgid of its own can still anchor). The TAIL
+> boundary is read off the branch itself: every response the server recorded
+> carries its acp tag (#8856), and since #8923 that tag rides back on the
+> response wire, so the host stores it and replays it — the client cuts its
+> tail AFTER the last message carrying an acp tag (the last recorded
+> response), which a host compaction cannot move the way a branch length or
+> a client-remembered host id could. When NO branch message carries a tag
+> (compaction folded the recorded response into a summary), the branch's LAST
+> entry rides as an ordinary append. Entry shapes are unchanged (still v5
 > wire messages). See §2 `x_bili_env` and §3 invariants.
 
 The envelope turns "who am I / what did you already store from me" from a
@@ -229,12 +236,18 @@ sessions ship ONLY our fields — no vendor `messages`):
   `anchorId` (a client msgid, `""` when the client has none) rides along ONLY
   for the stage-0 incremental-pin handoff, which is msgid-anchored; it is
   the fallback anchor for a not-yet-upgraded server. The tail is cut at the
-  client's OWN branch length (the element count it acked last time), never
-  the server's view count — a fold shrinks the server's view but not the
-  client's branch, so cutting at the server's count would re-ship the
-  fold's tail (#8718). The tail length must match the wire elements
-  actually produced (an entry that canonicalizes to nothing is a
-  `400 envelope_malformed`).
+  last message carrying an acp tag (#8915 / #8923): every response the server
+  recorded carries its tag (#8856), and since #8923 the tag rides back on the
+  response wire so the host stores and replays it. The client scans the branch
+  from the tail for the first message whose leading text carries an acp tag
+  and ships everything AFTER it — a tag is part of the stored message, so a
+  host compaction that reorders or shortens the branch cannot move this
+  boundary the way a branch length or a client-remembered host id could. When
+  NO branch message carries a tag (compaction folded the recorded response
+  into a summary and restructured the branch), the branch's LAST entry ships
+  as an ordinary new append instead of the base handshake (#8915). The tail
+  length must match the wire elements actually produced (an entry that
+  canonicalizes to nothing is a `400 envelope_malformed`).
 - `x_bili_system`: the leading system/developer block as plain text.
   System content is host runtime state the ledger never stores (the ledger
   is conversation rows only), so it rides its own field — never as an
@@ -249,7 +262,7 @@ Headers:
 | Direction | Header | Meaning |
 |---|---|---|
 | req | `x-bili-plugin: <host>` | plugin identity marker (trust boundary) |
-| resp | `x-bili-ack: <base_rid>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it). #8753 ④ REMOVED the `count` field (it was a server view observation the client only format-checked, never consumed; #8756's rid-tag rendering supersedes element counting) — the ack is the bare base rid; the client's tail boundary is its own branch length, which a fold cannot shrink (#8718). Since #8821 the server emits this ack for **proxy (non-plugin) turns too** — a proxy full resend is split server-side into the same create+append record shape, so the ack (and the `sessions.egress_base_rid` it persists) keeps the base current for every mode; the proxy client just ignores the header |
+| resp | `x-bili-ack: <base_rid>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it). #8753 ④ REMOVED the `count` field (it was a server view observation the client only format-checked, never consumed; #8756's rid-tag rendering supersedes element counting) — the ack is the bare base rid; the client's tail boundary is read off the branch itself — the last message carrying an acp tag (#8915 / #8923; the tag rides back on the response wire, so the host stores and replays it) — so a host compaction that restructures the branch cannot move it. Since #8821 the server emits this ack for **proxy (non-plugin) turns too** — a proxy full resend is split server-side into the same create+append record shape, so the ack (and the `sessions.egress_base_rid` it persists) keeps the base current for every mode; the proxy client just ignores the header |
 | resp | `x-bili-env-fault: <code>` | hard 400 reason |
 
 400 codes: `envelope_reanchor` (the anchor is not in the server's live
@@ -298,11 +311,19 @@ The reference implementation is `src/agent/envelope-client.ts`
 for reviewers:
 
 1. **No ack yet → the `base` handshake — the client NEVER mints `create`.**
-   Concretely: append only when `ack.base > 0 && ack.count > 0 &&
-   ack.count < entries.length`, where `ack.count` is the client's OWN branch
-   length at the last ack (the fold-immune tail boundary, #8718); otherwise
-   (`base`, `create`, or a branch that shrank to/below the acked prefix) the
-   whole branch ships as `cmd: "base"` (#8753 ③). The server resolves it in
+   Concretely: with an ack (`ack.base > 0`) the client ships `append` — the
+   tail is cut at the LAST message carrying an acp tag (#8915 / #8923): the
+   client scans the branch from the tail for the first message whose leading
+   text carries an acp tag (the last recorded response; the tag is part of
+   the stored message, so a host compaction that reorders or shortens the
+   branch cannot move it the way a branch length or a remembered host id
+   could) → everything after it; when NO branch message carries a tag
+   (compaction folded the recorded response into a summary) → the branch's
+   LAST entry as an ordinary new append (the anchor rid is still alive in
+   the append-only ledger; the server appends and re-acks — the session
+   survives instead of riding a base handshake that 400s every turn). ONLY
+   with no ack (a fresh process after a restart) does the whole
+   branch ship as `cmd: "base"` (#8753 ③). The server resolves it in
    that one request: empty ledger → the session's create; non-empty → the
    branch must start with the recorded prefix up to the server-stored base
    (`sessions.egress_base_rid`) and the remainder is appended; divergence →
@@ -323,28 +344,44 @@ for reviewers:
    idempotently" contract is equally dead.
 2. **Append only when all hold**: the last response was `200` + a
    well-formed `x-bili-ack` (the bare `<base_rid>` with `base_rid > 0`), and
-   the acked element count is a real prefix of the branch (`0 < count <
-   entries.length`, so there is a non-empty tail). Then send `cmd: append`
-   with `anchorRid` (= the acked `base_rid`), the legacy `anchorId` (= the
-   msgid of `entries[count-1]`, `""` when it has none), and the tail
-   `entries.slice(count)` only.
-   - **Empty tail (`entries.length === ack.count`, zero NEW elements)**:
-     still `append` with `entries: []` — never `create`. The server has a
-     dedicated empty-tail exemption (`envelope.ts` `checkAppendReplay`:
-     `known === env.ids.length` is refused ONLY for a non-empty replay; an
-     empty tail is a no-op the acked boundary absorbs). This is the path a
-     stalled branch takes (dsh re-dispatches the same tail on a retry step):
-     a `create` here would be fenced on the live ledger and spend the
-     session, so the client MUST NOT fall through to create.
-   - **Branch SHRANK (`ack.count > entries.length`)**: the only case where
-     `append` is impossible (the anchor is past the branch end) — the whole
-     shrunken branch rides the `base` handshake, whose prefix scan sees the
-     divergence and answers `400 envelope_base_mismatch` on a live ledger.
-     That is deliberate: a shrank branch means the client's view and the
-     server's ledger irreconcilably diverged (compaction/fork outside the
-     protocol), the session is spent, and a new sid is the only way forward
-     — a silent re-anchor is refused (owner ruling 2026-12-04, #7884: NO
-     fallback).
+   the tail is locatable — it is read off the branch itself: everything after
+   the LAST message carrying an acp tag (#8915 / #8923, scanned from the
+   tail; the tag is part of the stored message), or, when no branch message
+   carries a tag, the branch's LAST entry. Then send `cmd: append` with
+   `anchorRid` (= the acked `base_rid`), `base` (= the same rid echoed for
+   the divergence fence), and the tail only.
+   - **Empty tail (zero NEW elements — the last tagged message IS the
+     branch's last element)**: still `append` with `entries: []` — never
+     `create`. The server has a dedicated empty-tail exemption (`envelope.ts`
+     `checkAppendReplay`: `known === env.ids.length` is refused ONLY for a
+     non-empty replay; an empty tail is a no-op the acked boundary absorbs).
+     This is the path a stalled branch takes (dsh re-dispatches the same tail
+     on a retry step): a `create` here would be fenced on the live ledger and
+     spend the session, so the client MUST NOT fall through to create.
+   - **No tagged message (host compaction folded the recorded response into a
+     summary, #8915)**: the tail is the branch's LAST entry, shipped as an
+     ordinary new append — the anchor rid is still alive in the append-only
+     ledger. When the last entry is one the server has never recorded (a
+     compaction summary, a new user/assistant message), the server appends it
+     and re-acks: the model keeps the full ledger and the session lives.
+     RESIDUAL (pinned against the real server in
+     `tests/envelope-compaction-e2e.test.ts`): a tail whose every id the
+     ledger already holds with no new part rows is a true replay and stays
+     fenced `400 envelope_reanchor` — including a pure idless `""` tail, which
+     `checkAppendReplay` cannot tell from an already-recorded one (`""` is a
+     class, not an identity) while the ledger holds any `""` row. The fault is
+     visible through `lastError` (never a silent re-seed) and heals the moment
+     the branch ends in a never-recorded entry again; it is never worse than
+     the pre-#8915 answer, which was a `base` handshake 400 that spent the
+     session. The fence's blind spot runs the other way too (pre-existing
+     since the #8804 msgid deprecation, not introduced here): every ledger row
+     records `msgid=""`, so a re-sent tail of REAL ids never matches `live`
+     and the "partial drift" early-return lets it through — a duplicate is
+     double-recorded rather than 400'd. Durable dedup needs a content/rid key
+     the deprecated `msgid` column no longer provides. The `base` handshake is
+     NO LONGER the shrunk-branch answer: its prefix scan cannot match a
+     restructured branch against the ledger and 400s `envelope_base_mismatch`
+     on every turn, spending the session — that was #8915's failure mode.
 3. **Any response that is not 200 + well-formed ack → KEEP the acked
    boundary and surface the fault (#8738).** The pre-#8738 "forget the
    anchor → next request is a `create`" self-heal was REMOVED on purpose:
@@ -380,10 +417,12 @@ for reviewers:
    `anchorRid` (the ack's first field, `base_rid`) AND as the append's
    `base` (#8753 ② — the server compares the echo against
    `sessions.egress_base_rid` and 400s `envelope_base_mismatch` on
-   divergence: a restarted/forked client reusing a spent session). The ack's
-   second field (the server's element count) is format-validated only — the
-   client's tail boundary is its OWN branch length, which a fold cannot
-   shrink (#8718). A missing ack is never an error: the client keeps the
+   divergence: a restarted/forked client reusing a spent session). The ack
+   is the bare rid (#8753 ④ removed the count field) — the client's tail
+   boundary is read off the branch itself: the LAST message carrying an acp
+   tag (#8915 / #8923; the tag rides back on the response wire, so the host
+   stores and replays it); a host compaction that restructures the
+   branch cannot move it. A missing ack is never an error: the client keeps the
    previous acked boundary and the next append converges; a client that lost
    the boundary entirely rides the `base` handshake instead (invariant 1).
 
@@ -525,6 +564,16 @@ An integration is "on" when:
   an EXPLICIT column, not derived from `egress_state`, so a future retract
   can re-point the base at an earlier message without touching the ledger
   derivation.
+  **Known limitation (#8915 scope)**: the id-cut boundary is in-memory per
+  client state machine. In-process hosts (dsh / pi / omp / opencode V1) keep
+  the ack across turns and are fully covered. opencode 2.x runs a FRESH CLI
+  process per turn (`opencode run -s ses_*`, #8753 ⑤), so it has no ack to
+  cut at: every turn rides the `base` handshake, which cannot match a
+  restructured (compacted) branch against the ledger prefix (runs < elements
+  → `400 envelope_base_mismatch`, every turn — the session still dies on
+  compaction). Covering it would need cross-process boundary persistence
+  (reverting #8753 ⑤) or a server-side tolerance for a short compacted
+  branch — both outside #8915's client-only, zero-server-change scope.
   | kimi / zcode | n/a | config-seam lanes (config.toml / provider-store rewrite) — no in-process body access, headers only; the full body reaches bili anyway and the egress ledger is built server-side |
   | claude / codex / MITM + launcher lanes | n/a | no in-process JS body seam (native binaries, or bili itself sits on the path); same server-side ledger coverage |
 - **Server-side changes**: alignment, ledger writes, ack/400 emission live
