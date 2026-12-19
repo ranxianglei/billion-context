@@ -104,8 +104,9 @@ Usage:
                                     (--full includes original messages; --output FILE;
                                     --jsonl renders a deterministic JSONL dump from the
                                     unified tables, falling back to the legacy tail)
-  bili sessions ls                  list persisted sessions: id, label, size (decoded
-                                    bytes), last-updated, storage status (active/archived)
+  bili sessions ls                  list persisted sessions: id, label, size (index.db
+                                    footprint; decoded bytes on legacy stores), last-
+                                    updated, storage status (active/archived)
   bili sessions rm <id>             delete one session outright — files + index.db rows,
                                     shared-content refs released; VACUUMs afterwards
                                     (--no-vacuum skips the shrink)
