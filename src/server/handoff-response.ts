@@ -330,7 +330,6 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 // updateEgressOrphanRowBytes replaces the row; on a
                                 // miss (row vanished) fall through to a plain append.
                                 if (earlyRid !== null && !earlyBound && m.contentType === "text") {
-                                    earlyBound = true;
                                     const updated = updateEgressOrphanRowBytes({
                                         store: egressStore,
                                         sessionId: session.id,
@@ -338,7 +337,15 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                         message: { ...m, id: base, orphan: true },
                                         nowMs,
                                     });
-                                    if (updated) { firstTextRid = earlyRid; firstTextTag = earlyTag; continue; }
+                                    // #8920 (review MEDIUM-1): mark the early row bound
+                                    // ONLY after the fold actually succeeded. Setting
+                                    // earlyBound before the (fallible) write meant a
+                                    // transient DB fault left earlyBound=true with the
+                                    // fold never applied, so the finally's foldEarly()
+                                    // no-op'd and the row stayed partial under a live
+                                    // wire tag. On a transient fault earlyBound stays
+                                    // false so foldEarly() retries the fold.
+                                    if (updated) { earlyBound = true; firstTextRid = earlyRid; firstTextTag = earlyTag; continue; }
                                     // #8920 (review MEDIUM #3): the early row vanished
                                     // between mint and save (store restart / rotation /
                                     // compaction). The wire tag (earlyTag) is now dead;
@@ -363,12 +370,6 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     } else if (captureRid === null) captureRid = recorded.rid;
                                 }
                             }
-                            // #8920 (early mint) safety net: if the early row was
-                            // minted but the loop did not adopt it, the reply's
-                            // identity is still the early rid — keep captureRid
-                            // non-null so the response-time fallback does not
-                            // double-record.
-                            if (earlyRid !== null && firstTextRid === null) { firstTextRid = earlyRid; firstTextTag = earlyTag; }
                         }
                     }
                 }
@@ -389,7 +390,22 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                     loggerLog("error", `[egress] reply capture FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
                     throw err;
                 }
+                // #8920 (review MEDIUM-1): non-invariant failures (transient DB
+                // faults like SQLite BUSY / disk-full) used to be swallowed with
+                // NO log — that silence is what made the dangling-wire-tag bug
+                // invisible. Log at warn so the degradation is observable; the
+                // reply path still never breaks (best-effort shadow lane).
+                loggerLog("warn", `[egress] reply capture degraded (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
             }
+            // #8920 (early mint) safety net: if the early row was minted but the
+            // loop did not adopt it — INCLUDING when the loop THREW mid-iteration
+            // (a transient DB fault on the fold) — the reply's identity is still
+            // the early rid. Keep captureRid non-null so the response-time
+            // fallback (captureRid === null → recordEgressReply) does not fire and
+            // retire the early row the wire tag points at. Moved OUT of the try so
+            // it survives a mid-loop throw (review MEDIUM-1): a partial-but-
+            // consistent row under a live tag beats a deleted row + dangling tag.
+            if (earlyRid !== null && firstTextRid === null) { firstTextRid = earlyRid; firstTextTag = earlyTag; }
             // The first text part's rid backs save()'s return and the fallback
             // gate below (first text wins over any later text part).
             if (firstTextRid !== null) captureRid = firstTextRid;

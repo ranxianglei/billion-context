@@ -333,6 +333,72 @@ test("#8920-14: interleaved request mid-stream — foldEarly STILL folds the ear
     assert.equal(tagRid(rowTag!), earlyRid, "the row's tag rid equals the early rid (wire tag stays valid)");
 });
 
+// #8920-15 — review MEDIUM-1 regression: a transient DB fault (e.g. SQLite BUSY /
+// disk-full) inside save()'s fold used to (a) set earlyBound=true BEFORE the
+// fallible update, so the finally's foldEarly() could never retry; and (b) skip the
+// safety net (it lived INSIDE the same try), leaving captureRid null so the
+// response-time fallback fired and RETIRED the early row the wire tag points at —
+// a dangling tag plus the full reply under an unannounced rid. Fix: earlyBound is
+// set only on success, the safety net moved OUT of the try, and non-invariant
+// faults are logged. Here the fold's U-append throws; save() must still return the
+// early rid, the early row must survive, and a later foldEarly() must repair it.
+test("#8920-15: transient db fault during save()'s fold — early row survives under the live wire tag, foldEarly retries to full text", () => {
+    const st = openStore();
+    const sid = "s-8920-db-fault";
+    const session = createSession(sid);
+    session.stats.requests = 1;
+    turn(st, sid, [M(H(5), "q")]);
+    const reply = createHandoffReply(session);
+    // First text chunk: mint the rid (partial row) — the wire tag goes out NOW.
+    reply.append("0", "text", "Hel");
+    const tag = reply.mintEarly();
+    assert.ok(tag !== null, "mintEarly minted a tag");
+    const earlyRid = tagRid(tag!);
+    assert.ok(earlyRid !== null && earlyRid > 0, `an early rid was issued: ${earlyRid}`);
+    reply.append("0", "text", "lo world");
+    // Patch the store so the NEXT U-op append (save's fold) throws a transient db
+    // fault. The mint's I-op appends already happened before the patch, so only the
+    // fold is affected; foldEarly() below runs with the patch restored.
+    const rec = st as unknown as Record<string, (...a: unknown[]) => unknown>;
+    const hadOwn = Object.prototype.hasOwnProperty.call(rec, "egressAppendTurn");
+    const origAppend = rec.egressAppendTurn;
+    let faulted = false;
+    rec.egressAppendTurn = ((...args: unknown[]) => {
+        const ops = args[1] as Array<{ type?: string }> | undefined;
+        if (!faulted && Array.isArray(ops) && ops.some((o) => o?.type === "U")) {
+            faulted = true;
+            throw new Error("SIMULATED db fault on update append");
+        }
+        return origAppend.apply(st, args as never[]);
+    }) as (...a: unknown[]) => unknown;
+    let saveThrew: unknown = null;
+    let capRid: number | null | undefined = null;
+    try { capRid = reply.save(); } catch (err) { saveThrew = err; }
+    if (hadOwn) rec.egressAppendTurn = origAppend;
+    else delete rec.egressAppendTurn;
+    // save() swallows the non-invariant fault (best-effort shadow lane) and the
+    // fold's U-append was actually reached.
+    assert.equal(saveThrew, null, "save swallows the transient db fault");
+    assert.equal(faulted, true, "the fold's U-append was reached and faulted");
+    // The safety net (now OUTSIDE the try) keeps captureRid = the early rid, so the
+    // response-time fallback never fires and the early row is NOT retired.
+    assert.equal(capRid, earlyRid, "save returns the early rid even after the fold faulted (safety net survives the throw)");
+    const rowAfterSave = st.egressStateView(sid).find((r) => r.rid === earlyRid);
+    assert.ok(rowAfterSave !== undefined, "the early row survives the fold fault (not retired) — wire tag stays valid");
+    assert.equal(reply.citation(), tag, "citation() still returns the early tag (ties the wire tag to the row)");
+    // earlyBound was NOT set (the update failed), so the finally's foldEarly() can
+    // retry: with the fault cleared, the fold now completes the row to full text.
+    reply.foldEarly();
+    const view = st.egressStateView(sid);
+    const row = view.find((r) => r.rid === earlyRid);
+    assert.ok(row !== undefined, "the early row is still present after the retry fold");
+    const rowText = JSON.parse(row!.bytes).text as string;
+    assert.ok(rowText.includes("Hello world"), `the retry fold completed the row to full text:\n${rowText.slice(0, 200)}`);
+    const rowTag = LEADING_ACP_TAG_RE.exec(rowText)?.[0] ?? null;
+    assert.ok(rowTag !== null, "the row carries a leading tag");
+    assert.equal(tagRid(rowTag!), earlyRid, "the row's tag rid equals the early rid (wire tag stays valid)");
+});
+
 // --- JSON wire: the tag is spliced onto the head of the protocol's text content ---
 
 test("#8920-4: prependAcpTagToWire splices the tag onto the head of the content (every protocol)", () => {
