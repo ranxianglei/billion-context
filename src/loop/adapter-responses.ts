@@ -10,6 +10,7 @@ import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFil
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData } from "../sse-util.js";
+import { prependResponsesTextTag, shiftResponsesCitation } from "../server/acp-tag-wire.js";
 import { extractResponsesTextTriggers, PROXY_TOOL_NAMES } from "../compress-tool.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type {
@@ -826,13 +827,17 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 const cite = (part: Record<string, unknown> | undefined, id: unknown, index: number, content: number) => {
                     const same = anchor.itemId !== undefined && id !== undefined ? anchor.itemId === id : anchor.outputIndex === index;
                     if (!same || anchor.contentIndex !== content || typeof part?.text !== "string" || !part.text) return false;
-                    part.text = anchor.tag + part.text;
+                    prependResponsesTextTag(part, anchor.tag);
                     return true;
                 };
                 const citeItem = (item: Record<string, unknown> | undefined, index: number) => item?.type === "message" &&
                     Array.isArray(item.content) && item.content.some((part, content) => part?.type === "output_text" && cite(part, item.id, index, content));
                 const index = Number(obj.output_index ?? 0);
                 const content = Number(obj.content_index ?? 0);
+                if (obj.type === "response.output_text.annotation.added") {
+                    const same = anchor.itemId !== undefined && obj.item_id !== undefined ? anchor.itemId === obj.item_id : anchor.outputIndex === index;
+                    return same && anchor.contentIndex === content && shiftResponsesCitation(obj.annotation, anchor.tag.length);
+                }
                 if (obj.type === "response.output_text.done") return cite(obj, obj.item_id, index, content);
                 if (obj.type === "response.content_part.done") {
                     const part = obj.part as Record<string, unknown> | undefined;

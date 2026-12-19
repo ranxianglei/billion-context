@@ -18,7 +18,8 @@ const first = "Hello ";
 const second = "from the upstream; this suffix makes the final token count differ.";
 const text = echo + first + second;
 const usage = { input_tokens: 10, output_tokens: 20 };
-const item = { type: "message", role: "assistant", id: "msg1", content: [{ type: "output_text", text }] };
+const annotation = { type: "url_citation", start_index: 0, end_index: 5, url: "https://example.test", title: "Example" };
+const item = { type: "message", role: "assistant", id: "msg1", content: [{ type: "output_text", text, annotations: [annotation] }] };
 const response = { id: "resp1", status: "completed", output: [item], usage };
 const choice = (delta: object, finish_reason: string | null = null) => ({ choices: [{ index: 0, delta, finish_reason }] });
 const google = (parts: object[], finishReason?: string) => ({ candidates: [{ index: 0, content: { role: "model", parts }, finishReason }], usageMetadata: { promptTokenCount: 10 } });
@@ -46,7 +47,8 @@ const cases = [
         end: [{ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: second },
             { type: "response.output_text.done", item_id: item.id, output_index: 0, content_index: 0, text },
             { type: "response.content_part.done", item_id: item.id, output_index: 0, content_index: 0, part: item.content[0] },
-            { type: "response.output_item.done", output_index: 0, item }, { type: "response.completed", response }],
+            { type: "response.output_item.done", output_index: 0, item }, { type: "response.completed", response },
+            { type: "response.output_text.annotation.added", item_id: item.id, output_index: 0, content_index: 0, annotation }],
     },
     {
         wire: "google", path: `/v1beta/models/${model}:generateContent`,
@@ -111,9 +113,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
         }
         res.writeHead(200, { "content-type": "text/event-stream" }).write(sse(fixture.start));
         releaseTail = () => {
-            const end = incompleteResponsesProjection && fixture.wire === "responses"
-                ? [fixture.end[1], fixture.end[2], { type: "response.completed", response: { ...response, output: [] } }]
-                : fixture.end;
+            const end = fixture.wire !== "responses" ? fixture.end : incompleteResponsesProjection
+                ? [fixture.end[1], fixture.end[2], { type: "response.completed", response: { ...response, output: [{ id: "reason1", type: "reasoning", summary: [], content: [] }] } }]
+                : [fixture.end[0], fixture.end[5], ...fixture.end.slice(1, 5)];
             res.write(sse(end));
         };
         releaseEof = () => res.end();
@@ -160,7 +162,12 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                 if (!stream) {
                     const body: unknown = await resp.json();
                     assert.ok(body && typeof body === "object" && !Array.isArray(body));
-                    checkRow(sid, visible(fixture.wire, body as Record<string, unknown>)[0]!, first + second);
+                    const tag = checkRow(sid, visible(fixture.wire, body as Record<string, unknown>)[0]!, first + second);
+                    if (fixture.wire === "responses") {
+                        const output = (body as typeof response).output[0].content[0];
+                        assert.equal(output.annotations[0].start_index, tag.length);
+                        assert.equal(output.annotations[0].end_index, tag.length + 5);
+                    }
                     return;
                 }
 
@@ -168,6 +175,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                 const decoder = new TextDecoder();
                 let buf = "";
                 let terminal = false;
+                const citationOffsets: number[][] = [];
                 const read = async () => {
                     const chunk = await reader.read();
                     buf += decoder.decode(chunk.value, { stream: !chunk.done });
@@ -178,6 +186,8 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         if (data === "[DONE]") terminal = true;
                         if (!data?.startsWith("{")) return [];
                         const event = JSON.parse(data);
+                        const ref = event.annotation ?? event.part?.annotations?.[0] ?? event.item?.content?.[0]?.annotations?.[0] ?? event.response?.output?.[0]?.content?.[0]?.annotations?.[0];
+                        if (ref) citationOffsets.push([ref.start_index, ref.end_index]);
                         if (event.type === "message_stop" || event.type === "response.completed" || event.candidates?.[0]?.finishReason) terminal = true;
                         return visible(fixture.wire, event).filter(Boolean);
                     }) };
@@ -204,6 +214,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         assert.deepEqual(tail.slice(1), fixture.wire === "responses" ? Array(4).fill(tag + first + second) : []);
                     }
                     checkRow(sid, tag + first + second, first + second);
+                    if (fixture.wire === "responses") {
+                        assert.deepEqual(citationOffsets, Array(incompleteResponsesProjection ? 1 : 4).fill([tag.length, tag.length + 5]));
+                    }
                     releaseEof();
                     while (!(await read()).done) { /* drain */ }
                 } finally { releaseEof(); reader.releaseLock(); }

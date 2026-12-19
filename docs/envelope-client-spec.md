@@ -96,6 +96,14 @@ copy, including during streaming. A transport hook or history sanitizer
 must not remove it. Bili's upstream echo filter runs before insertion of the
 new tag; it does not implement the host's display behavior.
 
+Host display audit: Pi exposes an assistant-only Markdown transformer;
+OMP exposes an assistant text renderer (subject to its extension renderer
+setting). dsh owns the assistant Markdown rendering in its chat UI. OpenCode
+does not expose a general assistant-prose renderer in its documented plugin
+API. Hosts without a display hook must do this in their own UI; the transport
+must keep returning the tag. These hooks identify where to implement the
+display contract, not which releases already hide the tag.
+
 | Relay path | JSON | Streaming |
 | --- | --- | --- |
 | Plugin/envelope, and prepared proxy without injected tools | `pipePluginJson`, including Google's streaming JSON array | `pipePluginChatWithStrip` (OpenAI, Anthropic, Google); `pipePluginResponsesWithStrip` (Responses) |

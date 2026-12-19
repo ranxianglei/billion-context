@@ -33,7 +33,7 @@ import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
-import { prependAcpTagToWire } from "./server/acp-tag-wire.js";
+import { prependAcpTagToWire, prependResponsesTextTag, shiftResponsesCitation } from "./server/acp-tag-wire.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -4910,17 +4910,41 @@ export async function pipePluginResponsesWithStrip(
     let buf = "";
     const acc: UsageSample = {};
     const replyItems = new Map<number, Record<string, unknown>>();
-    const replyTextSnapshots = new Map<number, Map<number, string>>();
+    const replyItemBytes = new Map<number, number>();
     let replyBytes = 0;
     let replyDropped = false;
     let sawReplyDelta = false;
+    const reserveReplyItem = (index: number, bytes: number): boolean => {
+        replyBytes += bytes - (replyItemBytes.get(index) ?? 0);
+        if (replyBytes > HANDOFF_REPLY_MAX_BYTES) {
+            replyDropped = true;
+            replyItems.clear();
+            replyItemBytes.clear();
+            reply?.discard();
+            return false;
+        }
+        replyItemBytes.set(index, bytes);
+        return true;
+    };
+    const mergeReplyItem = (previous: Record<string, unknown> | undefined, snapshot: Record<string, unknown>): Record<string, unknown> => {
+        if (previous?.type !== "message" || snapshot.type !== "message" || !Array.isArray(previous.content)) return snapshot;
+        const content = [...previous.content];
+        if (Array.isArray(snapshot.content)) {
+            snapshot.content.forEach((part, at) => { if (part != null) content[at] = part; });
+        }
+        return { ...previous, ...snapshot, content };
+    };
+    const saveReplySnapshot = (index: number, snapshot: Record<string, unknown>): void => {
+        const item = mergeReplyItem(replyItems.get(index), snapshot);
+        if (reserveReplyItem(index, Buffer.byteLength(JSON.stringify(item)))) replyItems.set(index, item);
+    };
     const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false): void => {
         if (!reply || replyDropped || !text) return;
         const index = Number(meta["output_index"] ?? 0);
         const existing = replyItems.get(index);
-        replyBytes += Buffer.byteLength(text) + (existing ? 0 : 128);
-        if (replyBytes > HANDOFF_REPLY_MAX_BYTES) { replyDropped = true; replyItems.clear(); reply.discard(); return; }
+        if (!reserveReplyItem(index, (replyItemBytes.get(index) ?? 128) + Buffer.byteLength(text))) return;
         const item = existing ?? (reasoning ? { type: "reasoning", summary: [] } : { type: "message", role: "assistant", content: [] });
+        item.id ??= meta.item_id;
         const field = reasoning ? "summary" : "content";
         const parts = (Array.isArray(item[field]) ? item[field] : []) as Array<{ type: string; text: string }>;
         const at = Number(meta[reasoning ? "summary_index" : "content_index"] ?? 0);
@@ -5105,7 +5129,7 @@ export async function pipePluginResponsesWithStrip(
             const sameItem = citedPart.itemId !== undefined && itemId !== undefined
                 ? citedPart.itemId === itemId : citedPart.output === out;
             if (!sameItem || citedPart.content !== at) return false;
-            slot.text = citedPart.tag + slot.text;
+            prependResponsesTextTag(slot, citedPart.tag);
             return true;
         };
         const citeItem = (item: Record<string, unknown> | undefined, out: number): boolean => {
@@ -5113,6 +5137,11 @@ export async function pipePluginResponsesWithStrip(
             return item.content.some((part, at) => (part?.type === "output_text" || part?.type === "text") && cite(part, out, at, item.id));
         };
         if (type === "response.output_text.done") return cite(ev, output, content, ev.item_id);
+        if (type === "response.output_text.annotation.added" && citedPart) {
+            const sameItem = citedPart.itemId !== undefined && ev.item_id !== undefined
+                ? citedPart.itemId === ev.item_id : citedPart.output === output;
+            return sameItem && citedPart.content === content && shiftResponsesCitation(ev.annotation, citedPart.tag.length);
+        }
         if (type === "response.content_part.done") {
             const part = ev.part as Record<string, unknown> | undefined;
             return part?.type === "output_text" && cite(part, output, content, ev.item_id);
@@ -5561,20 +5590,11 @@ export async function pipePluginResponsesWithStrip(
                             const part = evOut.part as Record<string, unknown> | undefined;
                             const text = type === "response.output_text.done" ? evOut.text : part?.type === "output_text" ? part.text : undefined;
                             if (type === "response.output_item.done" && evOut.item && typeof evOut.item === "object") {
-                                replyItems.set(output, evOut.item as Record<string, unknown>);
-                                replyTextSnapshots.delete(output);
+                                saveReplySnapshot(output, evOut.item as Record<string, unknown>);
                             } else if (typeof text === "string" && Number.isInteger(at) && at >= 0 && at <= 10000) {
-                                replyBytes += Buffer.byteLength(text) + 128;
-                                if (replyBytes > HANDOFF_REPLY_MAX_BYTES) {
-                                    replyDropped = true;
-                                    replyItems.clear();
-                                    replyTextSnapshots.clear();
-                                    reply.discard();
-                                } else {
-                                    const parts = replyTextSnapshots.get(output) ?? new Map<number, string>();
-                                    parts.set(at, text);
-                                    replyTextSnapshots.set(output, parts);
-                                }
+                                const content: unknown[] = [];
+                                content[at] = type === "response.content_part.done" ? part : { type: "output_text", text };
+                                saveReplySnapshot(output, { id: evOut.item_id ?? replyItems.get(output)?.id, type: "message", role: "assistant", content });
                             }
                         }
                         const doneText = responsesEventText(evOut, true);
@@ -5602,6 +5622,21 @@ export async function pipePluginResponsesWithStrip(
                     }
                     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
                         sawTerminal = true;
+                        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
+                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        if (hadEchoText) sawStrippedEcho = true;
+                        let rebuild = hadEchoText || retryRewritePending();
+                        const evOut = rebuild ? stripResponsesText(ev, dropEmission, requestText) : ev;
+                        const response = evOut.response as Record<string, unknown> | undefined;
+                        // Some providers send answer prose only in the final projection.
+                        if (type === "response.completed" && !answerProse.trim() && Array.isArray(response?.output)) {
+                            for (const item of response.output) {
+                                if (item?.type !== "message" || item.role !== "assistant" || !Array.isArray(item.content)) continue;
+                                for (const part of item.content) {
+                                    if ((part?.type === "output_text" || part?.type === "text") && typeof part.text === "string") answerProse += part.text;
+                                }
+                            }
+                        }
                         if (await retryEmptyTurn(type === "response.completed" ? "completed" : undefined)) {
                             // The retry took over: this attempt's held family and
                             // its own completion frame are dropped together. Arg
@@ -5612,7 +5647,8 @@ export async function pipePluginResponsesWithStrip(
                             heldEvents = [];
                             heldVisibleChars = 0;
                             replyItems.clear();
-                            replyTextSnapshots.clear();
+                            replyItemBytes.clear();
+                            replyBytes = 0;
                             continue;
                         }
                         const tailFrame = flushTail("");
@@ -5622,33 +5658,22 @@ export async function pipePluginResponsesWithStrip(
                         for (const held of heldEvents) await write(held);
                         heldEvents = [];
                         heldVisibleChars = 0;
-                        // The completion frame itself closes the turn: strip it if it
-                        // carries echoed text, rewrite retry ids onto the first attempt's.
-                        // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
-                        // Whole-field tool-call emission (m00885) — an absorb-instructed
-                        // turn may answer as prose; drop the span, not just the tags.
-                        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
-                        if (hadEchoText) sawStrippedEcho = true;
-                        let evOut = ev;
-                        let rebuild = hadEchoText || retryRewritePending();
-                        if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
                         rewriteRetryIds(evOut);
-                        if (type === "response.completed") {
-                            const response = evOut["response"] as Record<string, unknown> | undefined;
-                            // Some providers omit output_item.done and leave the
-                            // completed output empty. Their full text snapshots
-                            // still supersede accumulated deltas for the ledger.
-                            for (const [index, snapshots] of replyTextSnapshots) {
-                                const item = replyItems.get(index) ?? { type: "message", role: "assistant" };
-                                if (item.type !== "message") continue;
-                                const parts = Array.isArray(item.content) ? [...item.content] : [];
-                                for (const [at, text] of snapshots) parts[at] = { type: "output_text", text };
-                                replyItems.set(index, { ...item, content: parts.filter(Boolean) });
+                        if (type === "response.completed" && reply && !replyDropped) {
+                            // Full snapshots replace the parts they carry. Keep
+                            // previously delivered text when a projection omits it.
+                            const items = [...replyItems.entries()].sort(([a], [b]) => a - b);
+                            const output = Array.isArray(response?.output) ? [...response.output] : [];
+                            for (const [index, item] of items) {
+                                const byId = item.id == null ? -1 : output.findIndex((candidate) => candidate?.id === item.id && candidate.type === item.type);
+                                const positional = output[index];
+                                const at = byId >= 0 ? byId : positional?.type === item.type && (positional.id == null || item.id == null) ? index : -1;
+                                if (at < 0) {
+                                    output.splice(Math.min(index, output.length), 0, item);
+                                } else output[at] = mergeReplyItem(item, output[at]);
                             }
-                            const output = Array.isArray(response?.["output"]) && response["output"].length ? response["output"] : [...replyItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
-                            captureHandoffJson(reply, "responses", { ...response, output });
-                        } else reply?.discard();
+                            captureHandoffJson(reply, "responses", { ...response, output: output.map((item) => Array.isArray(item?.content) ? { ...item, content: item.content.filter(Boolean) } : item) });
+                        } else if (type !== "response.completed") reply?.discard();
                         // Hosts finish on this frame, before EOF settles billing and late usage.
                         if (session && acc.inputTokens !== undefined && acc.inputTokens > 0) {
                             const credit = session.stats.compressCreditTokens ?? 0;
@@ -5944,8 +5969,13 @@ export async function pipePluginJson(
         // feed it too, so a `:generateContent` turn also anchors
         // lastInputTokens for the nudge/fit decisions.
         if (session && !usage) {
-            const sample = googleUsageSample(json);
-            if (sample && sample.inputTokens !== undefined) {
+            const sample: UsageSample = {};
+            for (const chunk of (Array.isArray(json) ? json : [json])) {
+                if (!chunk || typeof chunk !== "object") continue;
+                const chunkSample = googleUsageSample(chunk);
+                if (chunkSample) mergeUsageSample(sample, chunkSample);
+            }
+            if (sample.inputTokens !== undefined) {
                 applyUsageSample(session, sample, protocol, upstreamOrigin);
                 markDirty(session);
                 sawInputSample = true;

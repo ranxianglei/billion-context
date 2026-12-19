@@ -178,7 +178,7 @@ test("#8932: identical replies get separate citations; saving one reply twice do
     assert.equal(tagRid(citation), secondRid);
     const rows = st.egressStateView(session.id).filter((row) => row.rid === firstRid || row.rid === secondRid);
     assert.equal(rows.length, 2);
-    assert.equal(st.egressStateMaxRid(session.id), secondRid);
+    assert.equal(st.egressStateMaxRid?.(session.id), secondRid);
 });
 
 // --- early mint (skeleton): the rid is minted at the FIRST chunk so the wire can
