@@ -740,8 +740,8 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             return buildToolCall(call);
         },
 
-        emitMarker(toolName, result) {
-            return buildContent(buildVisibilityMarker(toolName, result));
+        emitMarker(toolName, result, failed) {
+            return buildContent(buildVisibilityMarker(toolName, result, failed));
         },
 
         emitCompletion(opts?: EmitCompletionOpts) {
