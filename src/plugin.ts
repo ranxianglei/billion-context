@@ -4950,7 +4950,16 @@ export async function pipePluginResponsesWithStrip(
     };
     const saveReplySnapshot = (index: number, snapshot: Record<string, unknown>): void => {
         const item = mergeReplyItem(replyItems.get(index), snapshot, index);
-        if (reserveReplyItem(index, Buffer.byteLength(JSON.stringify(item)))) replyItems.set(index, item);
+        if (!reserveReplyItem(index, Buffer.byteLength(JSON.stringify(item)))) return;
+        replyItems.set(index, item);
+        // Done frames may be held until a terminal event. Keep an accepted
+        // revision before a later frame can overflow and fold the cited row.
+        if (item.type === "message" && item.role === "assistant" && citedPart && matchesReplyPart(citedPart, index, citedPart.content, item.id) && Array.isArray(item.content)) {
+            const part = item.content[citedPart.content];
+            if (isReplyTextPart(part) && typeof part.text === "string" && part.text) {
+                reply?.setText(`responses_${citedPart.output}_${citedPart.content}`, part.text);
+            }
+        }
     };
     const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false): void => {
         if (!reply || replyDropped || !text) return;
@@ -5162,7 +5171,9 @@ export async function pipePluginResponsesWithStrip(
             }
             if (!matchesReplyPart(citedPart, out, at, itemId)) return false;
             const text = slot.text || citedPart.text;
-            if (!replySaved && type !== "response.completed") reply?.setText(`responses_${citedPart.output}_${at}`, text);
+            if (!replySaved && type !== "response.completed" && type !== "response.incomplete" && type !== "response.failed") {
+                reply?.setText(`responses_${citedPart.output}_${at}`, text);
+            }
             if (reply?.discarded) { citedPart.text = ""; return false; }
             slot.text = text;
             citedPart.text = text;
@@ -5176,7 +5187,7 @@ export async function pipePluginResponsesWithStrip(
         if (type === "response.output_text.done") return cite(ev, output, content, ev.item_id);
         if (type === "response.content_part.done") {
             const part = ev.part as Record<string, unknown> | undefined;
-            return part?.type === "output_text" && cite(part, output, content, ev.item_id);
+            return isReplyTextPart(part) && cite(part, output, content, ev.item_id);
         }
         if (type === "response.output_item.done") return citeItem(ev.item as Record<string, unknown> | undefined, output);
         if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") {
@@ -5620,10 +5631,10 @@ export async function pipePluginResponsesWithStrip(
                             const output = Number(evOut.output_index ?? 0);
                             const at = Number(evOut.content_index ?? 0);
                             const part = evOut.part as Record<string, unknown> | undefined;
-                            const text = type === "response.output_text.done" ? evOut.text : part?.type === "output_text" ? part.text : undefined;
+                            const text = type === "response.output_text.done" ? evOut.text : isReplyTextPart(part) ? part?.text : undefined;
                             if (type === "response.output_item.done" && evOut.item && typeof evOut.item === "object") {
                                 saveReplySnapshot(output, evOut.item as Record<string, unknown>);
-                            } else if (typeof text === "string" && Number.isInteger(at) && at >= 0 && at <= 10000) {
+                            } else if ((type === "response.output_text.done" ? typeof text === "string" : isReplyTextPart(part)) && Number.isInteger(at) && at >= 0 && at <= 10000) {
                                 const content: unknown[] = [];
                                 content[at] = type === "response.content_part.done" ? part : { type: "output_text", text };
                                 saveReplySnapshot(output, { id: evOut.item_id ?? replyItems.get(output)?.id, type: "message", role: "assistant", content });
@@ -5691,7 +5702,7 @@ export async function pipePluginResponsesWithStrip(
                         heldEvents = [];
                         heldVisibleChars = 0;
                         rewriteRetryIds(evOut);
-                        if (type === "response.completed" && reply && !replyDropped && !reply.discarded) {
+                        if (!replySaved && (type === "response.completed" || citedPart) && reply && !replyDropped && !reply.discarded) {
                             // Full snapshots replace the parts they carry. Keep
                             // previously delivered text when a projection omits it.
                             const items = [...replyItems.entries()].sort(([a], [b]) => a - b);
@@ -5707,21 +5718,22 @@ export async function pipePluginResponsesWithStrip(
                             const textKeys = new Map<unknown, string>();
                             const captureOutput = output.map((item, index) => {
                                 if (item?.type !== "message" || !Array.isArray(item.content)) return item;
-                                // Compatible providers also use `text`; the
-                                // Responses codec reads canonical output_text.
-                                const clean = { ...item, content: (item.content as Record<string, unknown>[]).filter(Boolean).map((part) =>
-                                    part.type === "text" ? { ...part, type: "output_text" } : part) };
+                                const clean = { ...item, content: item.content.filter(Boolean) };
                                 const anchor = firstReplyPart;
                                 const isCited = anchor && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
                                 if (isCited) {
                                     textKeys.set(clean, `responses_${anchor.output}_${anchor.content}`);
                                 } else if (!anchor) {
-                                const at = item.content.findIndex((part: { type?: string; text?: string } | null | undefined) => isReplyTextPart(part) && typeof part?.text === "string" && part.text);
+                                    const at = item.content.findIndex((part: { type?: string; text?: string } | null | undefined) => isReplyTextPart(part) && typeof part?.text === "string" && part.text);
                                     if (at !== -1) textKeys.set(clean, `responses_${index}_${at}`);
                                 }
                                 return clean;
                             });
-                            captureHandoffJson(reply, "responses", { ...response, output: captureOutput }, textKeys);
+                            // Incomplete and failed replies only fold the published
+                            // row below, but still need the full snapshot size check.
+                            captureHandoffJson(reply, "responses", type === "response.completed"
+                                ? { ...response, output: captureOutput }
+                                : { output: captureOutput }, textKeys);
                             // A host may replace accumulated deltas with the terminal
                             // projection. Restore an omitted cited part there too.
                             if (response && citedPart && !reply.discarded) {

@@ -619,6 +619,7 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
     if (!reply) return;
     try {
         if (json.error || (protocol === "responses" && json.status && json.status !== "completed")) { reply.discard(); return; }
+        const normalizedTextKeys = responseTextKeys && new Map(responseTextKeys);
         let messages: CoreMessage[];
         if (protocol === "openai") {
             const message = (json.choices as Array<{ message?: unknown }> | undefined)?.[0]?.message;
@@ -626,7 +627,15 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
         } else if (protocol === "anthropic") {
             messages = anthropicToCore({ messages: [json] } as Parameters<typeof anthropicToCore>[0]).msgs;
         } else if (protocol === "responses") {
-            messages = responsesToCore({ input: json.output } as Parameters<typeof responsesToCore>[0]).msgs;
+            const items = Array.isArray(json.output) ? json.output.map((item: Record<string, unknown> | null) => {
+                if (item?.type !== "message" || item.role !== "assistant" || !Array.isArray(item.content)) return item;
+                if (!item.content.some((part) => part?.type === "text")) return item;
+                const normalized = { ...item, content: item.content.map((part) => part?.type === "text" ? { ...part, type: "output_text" } : part) };
+                const key = normalizedTextKeys?.get(item);
+                if (key !== undefined) normalizedTextKeys?.set(normalized, key);
+                return normalized;
+            }) : json.output;
+            messages = responsesToCore({ input: items } as Parameters<typeof responsesToCore>[0]).msgs;
         } else if (protocol === "google") {
             const firstContent = (chunk: Record<string, unknown>) => (chunk?.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
             let content = firstContent(json);
@@ -648,8 +657,8 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
             messages = googleToCore({ contents: [content] } as Parameters<typeof googleToCore>[0]).msgs;
         } else return;
         const assistant = messages.filter((m) => m.role === "assistant");
-        const keys = responseTextKeys && new Map(assistant.flatMap((m) => {
-            const key = m.contentType === "text" ? responseTextKeys.get((m as BiliMessage).rawResponsesItem) : undefined;
+        const keys = normalizedTextKeys && new Map(assistant.flatMap((m) => {
+            const key = m.contentType === "text" ? normalizedTextKeys.get((m as BiliMessage).rawResponsesItem) : undefined;
             return key === undefined ? [] : [[m, key] as const];
         }));
         reply.replace(assistant, keys);

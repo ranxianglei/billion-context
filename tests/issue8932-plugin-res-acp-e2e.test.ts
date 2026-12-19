@@ -102,6 +102,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
     let aliasResponsesProjection = false;
     let oversizedResponsesReply = false;
     let oversizedResponsesTerminal = false;
+    let oversizedResponsesError: "incomplete" | "failed" | undefined;
+    let oversizedResponsesDone = false;
+    let aliasResponsesJson = false;
     let reorderedResponsesProjection = false;
     let cutAfterTextDone = false;
     let incompleteTerminal = false;
@@ -125,7 +128,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
         const fixture = cases.find((c) => req.url === c.path || ("streamPath" in c && req.url === c.streamPath));
         if (!fixture) { res.writeHead(404).end(); return; }
         if (!JSON.parse(Buffer.concat(chunks).toString()).stream && !req.url?.includes(":streamGenerateContent")) {
-            const json = JSON.stringify(fixture.json);
+            const json = JSON.stringify(aliasResponsesJson ? { ...response, output: [
+                { ...item, content: [{ ...item.content[0], type: "text" }] }, terminalItem,
+            ] } : fixture.json);
             res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(json) }).end(json);
             return;
         }
@@ -141,9 +146,15 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                 ? [...fixture.end.slice(0, 4), { type: "response.completed", response: { ...response, output: [
                     { ...item, content: [...item.content, { type: "text", text: longDeltas.join("") }] },
                 ] } }]
+                : oversizedResponsesError
+                ? [{ type: `response.${oversizedResponsesError}`, response: { ...response, status: oversizedResponsesError, output: [
+                    { ...item, content: [...item.content, { type: "output_text", text: longDeltas.join("") }] },
+                ] } }]
+                : oversizedResponsesDone
+                ? [fixture.end[1], { ...fixture.end[1], content_index: 1, text: longDeltas.join("") }, fixture.end[4]]
                 : incompleteResponsesProjection
                 ? [fixture.end[0], { ...fixture.end[0], content_index: 1, delta: "ephemeral" },
-                    { ...fixture.end[1], text: "" }, { ...fixture.end[2], part: { type: "output_text", text: "" } },
+                    { ...fixture.end[1], text: "" }, { ...fixture.end[2], part: aliasResponsesProjection ? { type: "text", text: first + second } : { type: "output_text", text: "" } },
                     { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ type: aliasResponsesProjection ? "text" : "output_text", annotations: [annotation] }, { type: "output_text", text: "" }] }] } }]
                 : incompleteTerminal ? [{ type: "response.incomplete", response: { ...response, status: "incomplete" } }]
                 : cutAfterTextDone ? [fixture.end[1], { type: "response.output_item.added", output_index: 1, item: { ...terminalItem, content: [] } }]
@@ -187,14 +198,18 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             return tag[0];
         };
         for (const fixture of cases) for (const mode of ["JSON", "SSE", ...(fixture.wire === "responses"
-            ? ["SSE with partial projections", "SSE with aliased partial projection", "SSE past capture limit", "SSE with oversized terminal alias", "SSE with terminal-only preceding item", "SSE cut after text done", "SSE incomplete terminal"]
+            ? ["JSON with alias", "SSE with partial projections", "SSE with aliased partial projection", "SSE past capture limit", "SSE with oversized terminal alias", "SSE with oversized incomplete terminal", "SSE with oversized failed terminal", "SSE with oversized done", "SSE with terminal-only preceding item", "SSE cut after text done", "SSE incomplete terminal"]
             : fixture.wire === "openai" ? ["SSE cut after secondary finishes"] : [])]) {
             await t.test(`${fixture.wire} ${mode}`, async () => {
-                const stream = mode !== "JSON";
+                const stream = !mode.startsWith("JSON");
+                aliasResponsesJson = mode === "JSON with alias";
                 aliasResponsesProjection = mode === "SSE with aliased partial projection";
                 incompleteResponsesProjection = mode === "SSE with partial projections" || aliasResponsesProjection;
                 oversizedResponsesReply = mode === "SSE past capture limit";
                 oversizedResponsesTerminal = mode === "SSE with oversized terminal alias";
+                oversizedResponsesError = mode === "SSE with oversized incomplete terminal" ? "incomplete"
+                    : mode === "SSE with oversized failed terminal" ? "failed" : undefined;
+                oversizedResponsesDone = mode === "SSE with oversized done";
                 reorderedResponsesProjection = mode === "SSE with terminal-only preceding item";
                 cutAfterTextDone = mode === "SSE cut after text done";
                 incompleteTerminal = mode === "SSE incomplete terminal";
@@ -240,7 +255,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         if (ref) citationOffsets.push([ref.start_index, ref.end_index]);
                         const candidate = event.candidates?.[0];
                         const choice = event.choices?.[0];
-                        if (event.type === "message_stop" || event.type === "response.completed" || (candidate?.index === 0 && candidate.finishReason) || (choice?.index === 0 && choice.finish_reason)) terminal = true;
+                        if (event.type === "message_stop" || event.type === "response.completed" || (oversizedResponsesError && event.type === `response.${oversizedResponsesError}`) || (candidate?.index === 0 && candidate.finishReason) || (choice?.index === 0 && choice.finish_reason)) terminal = true;
                         return visible(fixture.wire, event).filter(Boolean);
                     }) };
                 };
@@ -287,9 +302,10 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         while (!(await read()).done) { /* drain */ }
                         return;
                     }
-                    if (oversizedResponsesTerminal) {
-                        assert.equal(tail.at(-2), first + second, "an oversized terminal projection is not tagged");
-                        checkRow(sid, tag + first + second, first + second);
+                    if (oversizedResponsesTerminal || oversizedResponsesError || oversizedResponsesDone) {
+                        assert.equal(tail.at(oversizedResponsesDone ? -1 : -2), first + second, "an oversized projection is not tagged");
+                        const stored = oversizedResponsesError ? first : first + second;
+                        checkRow(sid, tag + stored, stored);
                         releaseEof();
                         while (!(await read()).done) { /* drain */ }
                         return;
