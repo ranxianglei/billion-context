@@ -305,13 +305,20 @@ export async function probeIncrementalTurns(proxyBase: string, fetchImpl: typeof
  *  anthropicToCore can ingest? OpenAI-tool shapes (role:"tool"/"function",
  *  assistant.tool_calls, tool_call_id) are NOT convertible — the adapter
  *  falls back to a full resend for those conversations (correctness over
- *  savings). Content may be a string or a block array, both fine. */
+ *  savings). #8385: role:"system"/"developer" INSIDE the messages array is
+ *  likewise an OpenAI-family signal — Anthropic carries the system prompt as
+ *  a top-level field — so a pure-text OpenAI wire (system+user, no tool
+ *  fields yet) no longer misroutes into the anthropic lane. A genuine
+ *  anthropic mid-conversation system (legal only in constrained positions,
+ *  #4457/#5438) falls back to full resend: the safe direction. Content may
+ *  be a string or a block array, both fine. */
 export function wireMessagesLookAnthropic(messages: unknown): messages is IncrementalWireMessage[] {
     if (!Array.isArray(messages) || messages.length === 0) return false;
     for (const m of messages) {
         if (m === null || typeof m !== "object") return false;
         const msg = m as { role?: unknown; content?: unknown; tool_calls?: unknown; tool_call_id?: unknown };
         if (typeof msg.role !== "string" || msg.role === "tool" || msg.role === "function") return false;
+        if (msg.role === "system" || msg.role === "developer") return false;
         if (msg.tool_calls !== undefined || msg.tool_call_id !== undefined) return false;
         if (typeof msg.content !== "string" && !Array.isArray(msg.content)) return false;
     }
