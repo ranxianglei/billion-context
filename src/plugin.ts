@@ -8,7 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressTurn, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
+import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
 import { stampEgressSeqs, egressBlockLedgerFor } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
@@ -2163,6 +2163,11 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                     } catch (err) {
                         loggerLog("warn", `fork ${request.childConversationId}: seeding child egress_base_rid at the fork point failed: ${err instanceof Error ? err.message : String(err)} — the child's first envelope handshake will fall back to the live view walk`);
                     }
+                    // #8908: mark the child so its FIRST record leg re-anchors
+                    // (force-retires the copied parent tail). Self-limiting: the
+                    // record leg honours it only while egress_base_rid still equals
+                    // this fork point (the first ack moves it on).
+                    markForkReanchorPending(request.childConversationId, Number(ridMatch[1]));
                 }
             }
             recordPluginSession(request.childConversationId, child.id);
@@ -2897,6 +2902,7 @@ export async function handlePluginTool(
                         systemText,
                         nowMs: Date.now(),
                         armed: true,
+                        fold: true,
                         blockLedger: egressBlockLedgerFor(session),
                     });
                 }
