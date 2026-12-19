@@ -682,7 +682,8 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
 /** The ack the response carries: the bare `<base_rid>` (#8753 ④ — the
  *  element-count field is GONE: it was a server observation of the server's
  *  (possibly folded) view that the client only format-validated and never
- *  consumed; the client's tail boundary is its own branch length (#8718), and
+ *  consumed; the client's tail boundary is the last acp-tagged message in
+ *  the branch (#8915/#8923), and
  *  #8756's rid-tag rendering supersedes element counting altogether).
  *  base_rid (#8716) is the SERVER-ISSUED message number (rid) of the LAST
  *  non-system view element IN VIEW ORDER — the universal anchor a client echoes
