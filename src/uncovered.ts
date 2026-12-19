@@ -158,11 +158,26 @@ function windowsOf(spans: readonly { startRef: string; endRef: string }[]): Span
     const b = refNum(s.endRef);
     if (a > 0 && b > 0) out.push(a <= b ? [a, b] : [b, a]);
   }
-  return out;
+  out.sort((a, b) => a[0] - b[0]);
+  const merged: SpanWindow[] = [];
+  for (const [lo, hi] of out) {
+    const previous = merged[merged.length - 1];
+    if (previous && lo <= previous[1]) {
+      merged[merged.length - 1] = [previous[0], Math.max(previous[1], hi)];
+    } else merged.push([lo, hi]);
+  }
+  return merged;
 }
 
 function inAnyWindow(n: number, windows: readonly SpanWindow[]): boolean {
-  return windows.some(([lo, hi]) => n >= lo && n <= hi);
+  let lo = 0;
+  let hi = windows.length;
+  while (lo < hi) {
+    const middle = lo + Math.floor((hi - lo) / 2);
+    if (windows[middle][0] <= n) lo = middle + 1;
+    else hi = middle;
+  }
+  return lo > 0 && n <= windows[lo - 1][1];
 }
 
 /** #7463: one audit, two ledgers — the uncovered runs AND the protected
