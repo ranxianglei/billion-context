@@ -181,6 +181,41 @@ test("#8932: identical replies get separate citations; saving one reply twice do
     assert.equal(st.egressStateMaxRid?.(session.id), secondRid);
 });
 
+test("#8936: revising a saved capture preserves the published RID and existing tool row", () => {
+    for (const stream of [false, true]) {
+        const st = openStore();
+        const session = createSession(`s-8936-save-again-${stream}`);
+        session.stats.requests = 1;
+        turn(st, session.id, [M(H(5), "q")]);
+        const reply = createHandoffReply(session);
+        reply.append("0", "text", "before");
+        reply.tool("1", "example", "call_1", '{}');
+        const earlyTag = stream ? reply.mintEarly() : null;
+        const rid = reply.save();
+        const tag = reply.citation();
+        assert.ok(rid && tag);
+        if (stream) assert.equal(tag, earlyTag);
+        const maxRid = st.egressStateMaxRid?.(session.id);
+
+        reply.append("0", "text", " after");
+        assert.equal(reply.save(), rid);
+        assert.equal(reply.citation(), tag);
+        const row = st.egressStateView(session.id).find((row) => row.rid === rid);
+        assert.ok(row);
+        assert.equal(JSON.parse(row.bytes).text, `${tag}\nbefore after`);
+        assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
+
+        const toolRid = st.egressStateView(session.id).find((row) => row.rid > rid && JSON.parse(row.bytes).contentType === "tool-call")?.rid;
+        assert.ok(toolRid);
+        reply.tool("1", "example", "call_1", '{"value":1}');
+        assert.equal(reply.save(), rid);
+        const tool = st.egressStateView(session.id).find((row) => row.rid === toolRid);
+        assert.ok(tool);
+        assert.equal(JSON.parse(tool.bytes).text, '{"value":1}');
+        assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
+    }
+});
+
 // --- early mint (skeleton): the rid is minted at the FIRST chunk so the wire can
 //     prepend the tag in real time; save() folds the full reply into that SAME row ---
 

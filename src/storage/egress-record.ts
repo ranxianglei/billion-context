@@ -1439,7 +1439,7 @@ export function updateEgressOrphanRowBytes(args: {
             // Keep the early row's rid + msgid (the identity the wire tag already
             // points at); replace only the recorded bytes with the full reply.
             const old = JSON.parse(r.bytes) as { text?: string };
-            const tag = LEADING_ACP_TAG_RE.exec(old.text ?? "")?.[0];
+            const tag = args.message.contentType === "tool-call" ? undefined : LEADING_ACP_TAG_RE.exec(old.text ?? "")?.[0];
             // The first SSE frame already published this exact tag. In
             // particular its token count describes the record at mint time.
             const bytes = tag === undefined ? fullRow.bytes : JSON.stringify({

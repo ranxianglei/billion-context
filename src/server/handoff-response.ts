@@ -101,6 +101,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     let earlyRid: number | null = null;
     let earlyTag: string | null = null;
     let earlyBound = false;
+    // A capture part keeps its ledger identity across save() calls. Keys are
+    // local to this reply, so identical text in a new turn still gets a new RID.
+    const recordedParts = new Map<string, { rid: number; tag: string | null; message: CoreMessage }>();
     let saved = false;
     // #8936 (review fix): content changed since the last save() — any put()
     // (append/tool/replace) sets it. The saved gate below must not freeze the
@@ -307,7 +310,6 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // re-records the ledger rows exactly as pre-#8936.
             if (saved && !dirty) return;
             saved = true;
-            dirty = false;
             // Record-at-generation (#8452 h_ orphan): persist each reply message
             // into the egress flow NOW — before the client echoes it back — so the
             // rows exist with an empty msgid (the kernel h_… self-hash is forbidden
@@ -343,48 +345,37 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         const view = egressStore.egressStateView(session.id);
                         if (view.length > 0) {
                             const nowMs = Date.now();
-                            for (const entry of messages.values()) {
+                            for (const [key, entry] of messages) {
                                 const m = restampForJoin(protocol, entry.message);
                                 const base = baseIdOfCore(m);
                                 if (base === null) continue;
-                                // #8920 (early mint): the first text row was minted at
-                                // the first chunk (mintEarly records a PARTIAL row so
-                                // the wire can prepend the tag in real time). Fold the
-                                // FULL reply into that SAME row in place — a U that
-                                // rewrites the bytes, rid unchanged — instead of
-                                // appending: the RID-only diff binds by declared rid,
-                                // so an appended full row (same rid) would find the
-                                // early row already bound and enter FRESH under a new
-                                // rid, leaving the wire tag pointing at the partial row.
-                                // updateEgressOrphanRowBytes replaces the row; on a
-                                // miss (row vanished) fall through to a plain append.
-                                if (earlyRid !== null && !earlyBound && m.contentType === "text") {
-                                    const updated = updateEgressOrphanRowBytes({
+                                // Fold the first full text into its early row. On a
+                                // later save, revise the already recorded part in
+                                // place instead of allocating a second RID.
+                                const previous = recordedParts.get(key);
+                                const samePart = previous?.message.contentType === m.contentType ? previous : undefined;
+                                const existingRid: number | null = samePart?.rid ?? (m.contentType === "text" && firstTextRid === null ? earlyRid : null);
+                                const existingTag = samePart ? samePart.tag : earlyTag;
+                                let recorded: { rid: number; tag: string | null } | null = null;
+                                if (existingRid !== null) {
+                                    // Leave the early row eligible for finally's fold
+                                    // if the storage write throws.
+                                    if (existingRid === earlyRid) earlyBound = false;
+                                    const updated = samePart?.message === entry.message || updateEgressOrphanRowBytes({
                                         store: egressStore,
                                         sessionId: session.id,
-                                        rid: earlyRid,
+                                        rid: existingRid,
                                         message: { ...m, id: base, orphan: true },
                                         nowMs,
                                     });
-                                    // #8920 (review MEDIUM-1): mark the early row bound
-                                    // ONLY after the fold actually succeeded. Setting
-                                    // earlyBound before the (fallible) write meant a
-                                    // transient DB fault left earlyBound=true with the
-                                    // fold never applied, so the finally's foldEarly()
-                                    // no-op'd and the row stayed partial under a live
-                                    // wire tag. On a transient fault earlyBound stays
-                                    // false so foldEarly() retries the fold.
-                                    if (updated) { earlyBound = true; firstTextRid = earlyRid; firstTextTag = earlyTag; continue; }
-                                    // #8920 (review MEDIUM #3): the early row vanished
-                                    // between mint and save (store restart / rotation /
-                                    // compaction). The wire tag (earlyTag) is now dead;
-                                    // the fall-through below re-records the reply under a
-                                    // FRESH rid, so citation() will differ from the tag
-                                    // already on the wire. Log it loudly — a real
-                                    // divergence, never a silent skip.
-                                    loggerLog("warn", `[egress] early row ${earlyRid} vanished before save(); re-recording under a fresh rid — the wire tag for session ${session.id} is stale`);
+                                    if (updated) {
+                                        if (existingRid === earlyRid) earlyBound = true;
+                                        recorded = { rid: existingRid, tag: existingTag };
+                                    } else {
+                                        loggerLog("warn", `[egress] capture row ${existingRid} vanished before save() for session ${session.id}`);
+                                    }
                                 }
-                                const recorded = recordEgressGenerationOrphanEx({
+                                recorded ??= recordEgressGenerationOrphanEx({
                                     store: egressStore,
                                     sessionId: session.id,
                                     message: { ...m, id: base, orphan: true },
@@ -395,6 +386,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 // with. The first text part wins over later text
                                 // parts (it backs save()'s return + fallback gate).
                                 if (recorded !== null) {
+                                    recordedParts.set(key, { ...recorded, message: entry.message });
                                     if (m.contentType === "text") {
                                         if (firstTextRid === null) { firstTextRid = recorded.rid; firstTextTag = recorded.tag; }
                                     } else if (captureRid === null) captureRid = recorded.rid;
@@ -403,6 +395,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         }
                     }
                 }
+                dirty = false;
             } catch (err) {
                 // egress recording is best-effort (shadow lane, zero impact):
                 // a store or write failure must never break the reply path.
