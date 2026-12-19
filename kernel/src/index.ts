@@ -4,8 +4,6 @@ export type {
   Ports,
   CompressionCore,
   ProcessTurnInput,
-  FinalizeTurnInput,
-  FinalizeTurnResult,
   ApplyCompressionInput,
 } from "./compress.js";
 export {

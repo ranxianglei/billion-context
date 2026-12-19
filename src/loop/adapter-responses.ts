@@ -9,7 +9,7 @@ import { hashId, strippedResponseIdWarning } from "../util.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
-import { createSseFramer } from "../sse-util.js";
+import { createSseFramer, sseEventData } from "../sse-util.js";
 import { extractResponsesTextTriggers, PROXY_TOOL_NAMES } from "../compress-tool.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type {
@@ -785,6 +785,29 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
 
         emitText(delta) {
             return buildMessageItemSequence(proxyMessageItemId(outputIndex), outputIndex++, delta);
+        },
+        // #8920: splice the record-time acp tag into the first output_text.delta so it
+        // leads the item. Responses assembles content by output_index, so a separate
+        // emitText(tag) item would render AFTER the text (see core.ts flushOut).
+        // Limitation: this fixes the delta-accumulating view; the later .done events
+        // (output_text.done / content_part.done / output_item.done) still carry the
+        // untagged text — a client reading final text from those would need the tag
+        // spliced there too (follow-up, not the common streaming path).
+        spliceTagIntoFirstText(tag, frame) {
+            const s = frame.toString("utf8");
+            const data = sseEventData(s);
+            if (data === null) return null;
+            let obj;
+            try {
+                obj = JSON.parse(data) as Record<string, unknown>;
+            } catch {
+                return null;
+            }
+            if (obj?.type === "response.output_text.delta" && typeof obj.delta === "string") {
+                obj.delta = tag + obj.delta;
+                return rebuildResponsesEvent(obj.type as string, obj);
+            }
+            return null;
         },
 
         emitToolCall(call) {
