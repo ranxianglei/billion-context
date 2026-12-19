@@ -197,6 +197,9 @@ export type PluginContext = {
         register: (route: {
             kind: "exact" | "prefix";
             path: string;
+            // DSH 0.3+: WebAuthPolicy; omitted means "required" in 0.3 and is
+            // ignored by 0.2 hosts (their register keeps the route as-is).
+            auth?: "anonymous" | "required" | "deny";
             handler: (req: unknown, res: { writeHead: (status: number, headers?: Record<string, string>) => void; write?: (chunk: string | Uint8Array) => boolean; end: (body?: string | Uint8Array) => void }) => void | Promise<void>;
         }) => (() => void) | undefined;
     };
@@ -2243,6 +2246,11 @@ export async function apply(ctx: PluginContext): Promise<void> {
     const originRoute = {
         kind: "exact" as const,
         path: "/bili/origin",
+        // #8639: the settings client polls this probe on the dsh web origin;
+        // 0.3 defaults routes to "required", which 401s the probe for clients
+        // that lack dsh's peer auth. The response is the already-public
+        // snapshot (origin/relay/ctx-tab flags), never the admin relay.
+        auth: "anonymous" as const,
         handler: (_req: unknown, res: { writeHead: (status: number, headers?: Record<string, string>) => void; end: (body?: string) => void }): void => {
             const origin = currentOrigin();
             // #3373: relay mode ⇒ the client derives its base from the probe
@@ -2257,6 +2265,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
     const adminRelayRoute = {
         kind: "prefix" as const,
         path: "/__bili",
+        // #8639: keep the relay behind dsh's own peer auth. Its handler
+        // forwards to the loopback proxy admin gate and does not check the
+        // caller's Origin/loopback itself, so "anonymous" would expose admin.
+        auth: "required" as const,
         handler: (req: unknown, res: RelayRes): void | Promise<void> => relayAdminRequest(req, res),
     };
     // #4082: the positive attribution fix. dsh routes EVERY streaming model
