@@ -5099,6 +5099,12 @@ export async function pipePluginResponsesWithStrip(
     };
     let citedPart: { output: number; content: number; itemId: unknown; tag: string } | undefined;
     let firstReplyTextSeen = false;
+    // #8936 (review LOW-1): one save per stream, same gate as the chat pipe's
+    // saveReply. A rule-violating upstream that repeats response.completed
+    // would otherwise re-enter captureHandoffJson → replace() → save() with
+    // dirty content, and distinctGeneration:true would mint a second rid for
+    // identical content — a dangling ledger row the wire never references.
+    let replySaved = false;
     const citeEvent = (ev: Record<string, unknown>): boolean => {
         const type = ev.type;
         const output = Number(ev.output_index ?? 0);
@@ -5697,7 +5703,7 @@ export async function pipePluginResponsesWithStrip(
                         if (reply && (type === "response.completed" || citedPart)) {
                             if (citeEvent(evOut)) rebuild = true;
                         }
-                        if (type === "response.completed") reply?.save();
+                        if (type === "response.completed" && !replySaved) { replySaved = true; reply?.save(); }
                         await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n", false);
                         continue;
                     }
