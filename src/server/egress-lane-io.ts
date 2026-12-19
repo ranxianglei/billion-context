@@ -57,7 +57,7 @@ import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
-import type { BiliMessage } from "acp-kernel/wire";
+import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -184,16 +184,21 @@ export function egressAuthorityArmed(input: { sideRequest: boolean; pluginMode: 
 /** #8781 (owner task — server-issued row identity): the structural element a
  *  core id contributes to the swap-pairing key. The kernel content hash (h_)
  *  and the server-issued row id (r<rid>) BOTH demote to the "" sentinel, the
- *  same demotion buildEgressViewRows applies to their msgid. The swap pairs
- *  the flow's rebuilt base (bytes.id = r<rid>, or legacy h_) against the
- *  client's fresh cores (codec-minted h_); keying BOTH sides on "" (instead of
- *  on a volatile h_ that drifts with the derivation) makes the pairing survive
- *  the rewrite and aligns it with the diff side (egressStructKeys keys on
- *  row.msgid, which is "" for every idless row). A client/host id keys on
- *  itself, untouched. */
+ *  same demotion buildEgressViewRows applies to their msgid. On the egress
+ *  plane the codec mints a transient flow placeholder (`acp_flow`) instead of a
+ *  content hash — it demotes too, since the placeholder is server-side, not a
+ *  client identity. The swap pairs the flow's rebuilt base (bytes.id = r<rid>,
+ *  or legacy h_) against the client's fresh cores (codec-minted placeholder on
+ *  the egress plane, h_ off it); keying ALL THREE on "" (instead of on a
+ *  volatile id that drifts with the derivation) makes the pairing survive the
+ *  rewrite and aligns it with the diff side (egressStructKeys keys on row.msgid,
+ *  which is "" for every idless row). A client/host id keys on itself,
+ *  untouched. */
 function structElementOf(id: string): string {
     const element = elementOfCore(id).element;
-    return EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element) ? "" : element;
+    return EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element) || FLOW_PLACEHOLDER_RE.test(element)
+        ? ""
+        : element;
 }
 
 /** #8351: structural identity key for a WIRE message (BiliMessage). Positional
@@ -775,17 +780,21 @@ export function stampEgressRids(
     return touched ? out : (msgs as BiliMessage[]);
 }
 
-/** #8781 (owner task — server-issued row identity): rewrite a kernel
- *  content-hash id (an `h_` root, optionally `#pN`) to the server-issued row
- *  id `r<rid>`. ONLY `h_` roots are rewritten — a client/host id is the
- *  client's own identity and passes through byte-identical. Returns the SAME
- *  reference when there is nothing to rewrite (the reference-inequality
- *  discriminators in the lanes keep their meaning). The rid is the row's
- *  flow message number, minted by the prospective diff in stampEgressRids —
- *  "the number minted here IS the number recorded". */
+/** #8781 (owner task — server-issued row identity): rewrite the kernel's
+ *  transient message id to the server-issued row id `r<rid>`. On the egress
+ *  plane the codec mints a flow placeholder (`acp_flow`/`acp_flow_N`, see
+ *  kernel FLOW_PLACEHOLDER_RE) INSTEAD of a content hash — that placeholder is
+ *  the thing rewritten here. `h_` roots are rewritten too (defense-in-depth
+ *  for any off-plane/legacy path that reaches the egress plane). ONLY those
+ *  two shapes are rewritten — a client/host id is the client's own identity and
+ *  passes through byte-identical. Returns the SAME reference when there is
+ *  nothing to rewrite (the reference-inequality discriminators in the lanes
+ *  keep their meaning). The rid is the row's flow message number, minted by the
+ *  prospective diff in stampEgressRids — "the number minted here IS the number
+ *  recorded". */
 function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
     const { element, ordinal } = elementOfCore(m.id);
-    if (!EGRESS_H_ROOT_RE.test(element)) return m;
+    if (!EGRESS_H_ROOT_RE.test(element) && !FLOW_PLACEHOLDER_RE.test(element)) return m;
     const id = ordinal > 0 ? `r${rid}#p${ordinal}` : `r${rid}`;
     if (m.id === id) return m;
     return { ...m, id };

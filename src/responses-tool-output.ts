@@ -30,8 +30,8 @@ function outputText(parts: ResponseContentPart[]): string {
     return parts.filter((part) => part.type === "input_text").map((part) => part.text).join("\n");
 }
 
-export function responsesToCoreWithToolImages(body: ResponsesRequestBody): ResponsesProjection {
-    const projection = responsesToCore(body);
+export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?: { egressPlaneOn?: boolean }): ResponsesProjection {
+    const projection = responsesToCore(body, opts);
     // The layout supplies exact source ownership, including duplicate images.
     // Keep it on the core while it survives rendering; never guess ownership
     // later from text equality or the first image in a multipart carrier.
