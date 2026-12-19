@@ -99,6 +99,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
     let releaseEof = () => {};
     let incompleteResponsesProjection = false;
     let reorderedResponsesProjection = false;
+    let cutAfterTextDone = false;
     const sse = (frames: readonly unknown[]) => frames.map((f) => `data: ${typeof f === "string" ? f : JSON.stringify(f)}\n\n`).join("");
     const upstream = http.createServer(async (req, res) => {
         const chunks: Buffer[] = [];
@@ -119,6 +120,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
         releaseTail = () => {
             const end = fixture.wire !== "responses" ? fixture.end : incompleteResponsesProjection
                 ? [fixture.end[1], fixture.end[2], { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ ...item.content[0], text: "" }] }] } }]
+                : cutAfterTextDone ? [fixture.end[1], { type: "response.output_item.added", output_index: 1, item: { ...terminalItem, content: [] } }]
                 : reorderedResponsesProjection
                     ? [...fixture.end.slice(0, 4).map(atIndexOne), { type: "response.completed", response: { ...response, output: [terminalItem, item] } }]
                     : [fixture.end[0], fixture.end[5], ...fixture.end.slice(1, 5)];
@@ -154,11 +156,12 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             assert.equal(JSON.parse(row.bytes).text, `${tag[0]}\n${prose}`);
             return tag[0];
         };
-        for (const fixture of cases) for (const mode of fixture.wire === "responses" ? ["JSON", "SSE", "SSE with partial projections", "SSE with terminal-only preceding item"] : ["JSON", "SSE"]) {
+        for (const fixture of cases) for (const mode of fixture.wire === "responses" ? ["JSON", "SSE", "SSE with partial projections", "SSE with terminal-only preceding item", "SSE cut after text done"] : ["JSON", "SSE"]) {
             await t.test(`${fixture.wire} ${mode}`, async () => {
                 const stream = mode !== "JSON";
                 incompleteResponsesProjection = mode === "SSE with partial projections";
                 reorderedResponsesProjection = mode === "SSE with terminal-only preceding item";
+                cutAfterTextDone = mode === "SSE cut after text done";
                 const sid = `8932-${fixture.wire}-${mode.replaceAll(" ", "-")}`;
                 const path = stream && "streamPath" in fixture ? fixture.streamPath : fixture.path;
                 const msg = fixture.wire === "google" ? { role: "user", parts: [{ text: "hello" }] } : { role: "user", content: "hello" };
@@ -213,6 +216,19 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                     }
                     const tag = checkRow(sid, head, first);
                     releaseTail();
+                    if (cutAfterTextDone) {
+                        releaseEof();
+                        const tail: string[] = [];
+                        for (;;) {
+                            const chunk = await read();
+                            tail.push(...chunk.prose);
+                            if (chunk.done) break;
+                        }
+                        assert.deepEqual(tail, [tag + first + second]);
+                        assert.equal(terminal, false);
+                        checkRow(sid, tag + first + second, first + second);
+                        return;
+                    }
                     const tail: string[] = [];
                     while (!terminal) {
                         const chunk = await read();
