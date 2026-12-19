@@ -986,3 +986,56 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         await h.close(h.store);
     }
 });
+
+// #8876: the client-side compaction delivery gap. A host that compacts NATIVELY
+// (pi manual /compact, or auto-compact under ownsCompaction=false; opencode/omp
+// always) shrinks its branch below the acked prefix and reports the boundary via
+// /__bili/plugin/compact. Pre-fix the base handshake rejected the shortened
+// branch (400 envelope_base_mismatch, "the session is spent"). The fix: when a
+// compaction boundary is pending, that shrinkage is a FOLD — reconcile it into
+// the ledger instead of spending the session.
+test("#8876: a client-side fold (native compaction + reported boundary, then a re-sent SHORTENED branch) reconciles into the ledger instead of 400 envelope_base_mismatch", async () => {
+    const logs: string[] = [];
+    const FOLD_SUMMARY = "T13 fold summary: the host compacted natively. " + "q".repeat(64);
+    const h = await harness(logs);
+    try {
+        // Seed a 5-cell session — the acked prefix the base handshake aligns against.
+        await seedParent(h.base, "t13");
+        await settle(h.store, "t13");
+        const ustore = h.store.egressOpLogStore()!;
+        assert.equal(peekSession("t13")!.metadata.egressAuthority, true, "egress plane armed (precondition)");
+        const flowBefore = ustore.egressStateView("t13");
+        assert.ok(flowBefore.length >= 5, `seeded flow holds the cells (got ${flowBefore.length})`);
+
+        // The host compacts natively and reports the boundary through the plugin
+        // channel (markCompactionBoundary → compactionBoundary.pending=true). This
+        // is the signal that distinguishes a client-side fold from a restart/fork.
+        const compactRes = await fetch(`${h.origin}/__bili/plugin/compact`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ conversationId: "t13" }),
+        });
+        assert.equal(compactRes.status, 200, `the boundary report landed: ${compactRes.status}`);
+
+        // The host's branch SHRANK to head + fold summary + tail (3 cells). The
+        // client re-sends the folded branch. Force a base handshake (reset the
+        // client's ack state) so the whole shortened branch ships.
+        envState.delete("t13");
+        const foldedBranch = [HISTORY[0]!, { role: "assistant", content: FOLD_SUMMARY }, HISTORY[4]!];
+        // turn() asserts 200 — pre-fix this is the envelope_base_mismatch 400.
+        await turn(h.base, "t13", foldedBranch);
+        await settle(h.store, "t13");
+
+        // The ledger folded: head/tail live, the covered cells retired, summary live.
+        const flowAfter = ustore.egressStateView("t13");
+        const liveBytes = flowAfter.map((r) => r.bytes ?? "");
+        assert(liveBytes.some((b) => b.includes(FOLD_SUMMARY)), "the fold summary is live after the reconciliation");
+        assert(liveBytes.some((b) => b.includes(HISTORY[0]!.content)), "head cell survives the fold");
+        assert(liveBytes.some((b) => b.includes(HISTORY[4]!.content)), "tail cell survives the fold");
+        for (const gone of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) {
+            assert(!liveBytes.some((b) => b.includes(gone.content)), `covered cell retired by the fold: ${gone.content.slice(0, 24)}`);
+        }
+    } finally {
+        await h.close(h.store);
+    }
+});

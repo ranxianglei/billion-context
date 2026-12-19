@@ -64,12 +64,20 @@
  * lane instead of leaking a message-less body upstream).
  */
 
-import type { BiliMessage } from "acp-kernel/wire";
+import {
+  openaiToCore,
+  anthropicToCore,
+  googleToCore,
+  responsesToCore,
+  type BiliMessage,
+} from "acp-kernel/wire";
 import { log as loggerLog } from "../logger.js";
 import { runsOfIds, validateMsgIds, validateRunIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { featureEnabled } from "../rollout.js";
 import { getStore } from "../persist.js";
+import { peekSession } from "../session.js";
+import { recordEgressTurn } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import type { EgressBlockSnapshot } from "../storage/egress-block.js";
 
@@ -282,6 +290,7 @@ export function parseEnvelope(raw: unknown, sessionId: string): ResolvedEnvelope
             entries: kept,
         },
         sessionId,
+        "openai",
     );
 }
 
@@ -508,6 +517,69 @@ function readEgressBase(sessionId: string): number | null {
     try { return st.getEgressBaseRid(sessionId); } catch { return null; }
 }
 
+/** #8876: reconcile a client-side fold. The host compacted natively (manual
+ *  /compact, or auto-compact under ownsCompaction=false) and reported the
+ *  boundary via /__bili/plugin/compact → markCompactionBoundary. Its branch
+ *  then SHRINKS below the acked prefix, which the base handshake would
+ *  otherwise reject (envelope_base_mismatch, "the session is spent"). When a
+ *  compaction boundary is pending, that shrinkage is a FOLD, not a restart or
+ *  fork: fold the ledger to the branch the client just sent, re-anchor the
+ *  base, and consume the boundary. A genuinely diverged branch (no pending
+ *  boundary) still 400s — this never silently re-converges a restart. */
+function reconcileClientSideFold(sessionId: string, lane: EnvelopeLane, entries: readonly EnvelopeEntry[]): number {
+    const st = getStore()?.egressOpLogStore();
+    if (!st) reject(sessionId, "envelope_base_mismatch", "no egress store — cannot reconcile the client-side fold");
+    const egressPlaneOn = egressPlaneGateOn();
+    const msgs = entries.map((e) => e.msg);
+    let core: BiliMessage[];
+    if (lane === "openai") {
+        core = openaiToCore({ messages: msgs } as unknown as Parameters<typeof openaiToCore>[0], { egressPlaneOn }).msgs;
+    } else if (lane === "anthropic") {
+        core = anthropicToCore({ messages: msgs } as unknown as Parameters<typeof anthropicToCore>[0], { egressPlaneOn }).msgs;
+    } else if (lane === "google") {
+        core = googleToCore({ contents: msgs } as unknown as Parameters<typeof googleToCore>[0], { egressPlaneOn }).msgs;
+    } else {
+        core = responsesToCore({ input: msgs } as unknown as Parameters<typeof responsesToCore>[0], { egressPlaneOn }).msgs;
+    }
+    // The fold is about the conversation body; preserve the existing system
+    // row (the system prompt is orthogonal to the fold).
+    let systemText: string | undefined;
+    try {
+        const sysRow = st.egressStateView(sessionId).find((r) => r.msgid === "egress-system") as { bytes?: string } | undefined;
+        systemText = sysRow?.bytes;
+    } catch { /* no system row to preserve */ }
+    // Record the fold: prev=undefined reads the current view; reanchor=true
+    // force-retires the covered cells and enters the folded branch fresh
+    // (#8098 create re-anchor semantics); armed=false skips the D-gate (the
+    // #8887 compressTool booking is the armed path — a client-side fold has
+    // no block ledger to flank against).
+    recordEgressTurn({
+        store: st,
+        sessionId,
+        prev: undefined,
+        conversation: core as unknown as Parameters<typeof recordEgressTurn>[0]["conversation"],
+        systemText,
+        nowMs: Date.now(),
+        reanchor: true,
+        armed: false,
+    });
+    // Re-anchor the base to the folded branch's last element so the next
+    // turn's append aligns against the fold, not the pre-fold prefix.
+    const baseRid = currentBaseRid(sessionId);
+    if (baseRid > 0) {
+        try { st.setEgressBaseRid(sessionId, baseRid); } catch (err) {
+            loggerLog("warn", `[envelope][${sessionId}] persisting the fold base rid ${baseRid} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
+    // Consume the boundary so a replayed fold doesn't re-reconcile.
+    const session = peekSession(sessionId);
+    const boundary = session?.metadata?.compactionBoundary as { pending?: boolean } | undefined;
+    if (session && boundary) {
+        session.metadata.compactionBoundary = { ...boundary, pending: false };
+    }
+    return baseRid;
+}
+
 /** Base-echo consistency fence (owner ruling 2026-12-16 m02371: "服务端判断
  *  客户端的base和当前的base不同则400,防止重启复用会话或者fork会话"). The client
  *  saves the base from each response and echoes it on its next request; the
@@ -584,7 +656,7 @@ export function checkBaseMatches(env: Envelope, sessionId: string): void {
  *  normalization resolves prefix = the WHOLE branch → an empty-tail append →
  *  the replay fence's empty-tail exemption → the full prefix is rebuilt and
  *  re-stamped; the record diff converges to empty and the ack repeats. */
-export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedEnvelope {
+export function resolveBaseEnvelope(env: Envelope, sessionId: string, lane: EnvelopeLane): ResolvedEnvelope {
     if (env.cmd === "create" || env.cmd === "append") return { ...env, cmd: env.cmd };
     const st = getStore()?.egressOpLogStore();
     if (!st) reject(sessionId, "envelope_base_mismatch", "no egress store — cannot resolve the base handshake");
@@ -628,6 +700,18 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
     // as the tail, anchored on "".
     const runs = runsOfIds(env.ids);
     if (elements.length > 0 && runs.length < elements.length) {
+        // #8876: a branch that SHRANK while a compaction boundary is pending
+        // is a client-side fold (the host compacted natively and reported it
+        // via /__bili/plugin/compact), not a restart or fork. Reconcile it
+        // into the ledger instead of spending the session. A diverged branch
+        // with no pending boundary still 400s — never silently re-converged.
+        const boundarySession = peekSession(sessionId);
+        const boundary = boundarySession?.metadata?.compactionBoundary as { pending?: boolean } | undefined;
+        if (boundary?.pending) {
+            const foldBaseRid = reconcileClientSideFold(sessionId, lane, env.entries);
+            loggerLog("info", `[envelope][${sessionId}] client-side fold reconciled: branch shrank from ${elements.length} elements to ${runs.length}, base re-anchored to rid ${foldBaseRid}`);
+            return { cmd: "append", anchorRid: foldBaseRid, base: undefined, ids: [], entries: [] };
+        }
         reject(sessionId, "envelope_base_mismatch", `branch has ${runs.length} id-runs but the recorded prefix has ${elements.length} elements — the client restarted or forked this session`);
     }
     let cut = 0;
@@ -859,6 +943,7 @@ export function parseEnvelopeForLane(raw: unknown, lane: EnvelopeLane, sessionId
             entries: kept,
         },
         sessionId,
+        lane,
     );
 }
 
