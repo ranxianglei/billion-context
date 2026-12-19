@@ -333,33 +333,35 @@ export function planIngestDelta(
     boundary: { msgId: string; contentHash: string },
     hasRawTail: boolean,
     head?: { msgId: string } | null,
+    // #8403 observability: optional out-param capturing WHICH refusal fired
+    // when this returns null (log-only; callers that omit it are unaffected).
+    refusal?: { reason?: string },
 ): IngestPlan | null {
-    if (session.pluginSnapshot && session.pluginSnapshot.length > 0) return null;
+    const refuse = (reason: string): null => {
+        if (refusal) refusal.reason = reason;
+        return null;
+    };
+    if (session.pluginSnapshot && session.pluginSnapshot.length > 0) return refuse("plugin-snapshot");
     // #3301: an import payload would be skipped as "trusted prefix" here — force
     // the full path so its rows actually land.
-    if (session.decompositionLog && session.decompositionLog.length > 0) return null;
+    if (session.decompositionLog && session.decompositionLog.length > 0) return refuse("decomposition-log");
     const tail = session.lastMessages;
     const trustedLen = trustedTailSeqs.length;
-    if (
-        !tail ||
-        trustedLen === 0 ||
-        !Number.isSafeInteger(watermark) ||
-        watermark < 0 ||
-        // An equal-length tail is a VALID empty delta, but ONLY on the raw
-        // lineage: a caller passing the envelope's bounded folded RE-RENDER
-        // (no rawTail — e.g. the stale-convergence record(disk) path) may
-        // present the SAME identities in a DIFFERENT order (#2960 ⑤: the
-        // table holds the raw tail; the envelope re-renders it folded), and
-        // the boundary probe can match while the served view would stay on
-        // the raw ordering instead of the envelope render the disk record
-        // promised. Envelope renders must fall through to the full ingest,
-        // which rebuilds tailSeqs in the envelope's order.
-        (tail.length === trustedLen && !hasRawTail) ||
-        tail.length < trustedLen ||
-        trustedTailSeqs[trustedLen - 1] !== watermark
-    ) {
-        return null;
-    }
+    if (!tail) return refuse("no-tail");
+    if (trustedLen === 0) return refuse("empty-trusted-prefix");
+    if (!Number.isSafeInteger(watermark) || watermark < 0) return refuse("invalid-watermark");
+    // An equal-length tail is a VALID empty delta, but ONLY on the raw
+    // lineage: a caller passing the envelope's bounded folded RE-RENDER
+    // (no rawTail — e.g. the stale-convergence record(disk) path) may
+    // present the SAME identities in a DIFFERENT order (#2960 ⑤: the
+    // table holds the raw tail; the envelope re-renders it folded), and
+    // the boundary probe can match while the served view would stay on
+    // the raw ordering instead of the envelope render the disk record
+    // promised. Envelope renders must fall through to the full ingest,
+    // which rebuilds tailSeqs in the envelope's order.
+    if (tail.length === trustedLen && !hasRawTail) return refuse("equal-length-envelope-render");
+    if (tail.length < trustedLen) return refuse("tail-shorter-than-prefix");
+    if (trustedTailSeqs[trustedLen - 1] !== watermark) return refuse("watermark-tailseq-mismatch");
     // Boundary probe, content side: ONE serialization+hash of the tail slot
     // at the trusted prefix's end. Identities are content-derived and
     // unique within one conversion pass, so a match proves this tail slot
@@ -368,7 +370,7 @@ export function planIngestDelta(
     ingestSerializations.count++;
     // #3762: the stored boundary hash covers the MEDIA-SPLIT serialization;
     // split the probe the same way so image messages verify identically.
-    if (tail[trustedLen - 1].id !== boundary.msgId || splitMediaContent(probe).hash !== boundary.contentHash) return null;
+    if (tail[trustedLen - 1].id !== boundary.msgId || splitMediaContent(probe).hash !== boundary.contentHash) return refuse("boundary-identity-mismatch");
     // #3919 head probe: the positional assumption covers the whole trusted
     // prefix, but historically only its LAST slot was vouched for — a
     // rewrite of an older message below the boundary rode the delta until
@@ -378,7 +380,7 @@ export function planIngestDelta(
     // changes the id at zero serialization cost per save; mismatch fails
     // soft to the exact full path. Deeper same-id byte drift below the
     // boundary stays the sampled backstop's job (trade-off unchanged).
-    if (head !== undefined && head !== null && trustedLen > 1 && tail[0].id !== head.msgId) return null;
+    if (head !== undefined && head !== null && trustedLen > 1 && tail[0].id !== head.msgId) return refuse("head-identity-mismatch");
     const byRawRef = session.state.messageRefs.byRaw;
     const log: LogEntry[] = [];
     const appended: number[] = [];
