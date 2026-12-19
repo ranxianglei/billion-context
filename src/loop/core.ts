@@ -861,42 +861,39 @@ export async function* runCompressLoop(
     };
 
     try {
-        // #8920: buffer this turn's wire output. The exact record-time acp tag
-        // (tag number == the flow-table rid) only exists after save() runs at the
-        // END of the turn, but the tag must be prepended at the BEGINNING of the
-        // reply body — so the stream is held and flushed [tag-first] once the tag
-        // is known. The tag is the EXACT string minted into the flow-table row at
-        // record time (derived from the correct record-time stamp, NOT a serve-time
-        // re-stamp — #8856's retired path). firstTextBufIdx tracks the first text
-        // chunk so the tag lands at the head of the visible content, not ahead of
-        // reasoning/meta. Buffering does NOT clear on retry: the loop already yields
-        // every attempt's chunks, so flushing them all at the end matches that.
-        const outBuffer: Buffer[] = [];
-        let firstTextBufIdx = -1;
-        function* flushOut(tag: string | null): Generator<Buffer, void, undefined> {
-            if (tag !== null && tag !== "") {
-                const at = firstTextBufIdx >= 0 && firstTextBufIdx < outBuffer.length ? firstTextBufIdx : 0;
-                for (let i = 0; i < at; i++) yield outBuffer[i];
-                // #8920: block/item-structured wires (anthropic, responses) assemble
-                // content by block/item index — a fresh emitText(tag) block would render
-                // AFTER the text. Splice the tag into the first text delta so it leads.
-                // Stateless wires (openai/google) have no spliceTagIntoFirstText: their
-                // emitText(tag) frame arrives first and renders first (arrival order).
-                const spliced = adapter.spliceTagIntoFirstText && at < outBuffer.length
-                    ? adapter.spliceTagIntoFirstText(tag, outBuffer[at])
-                    : null;
-                if (spliced !== null) {
-                    yield spliced;
-                    for (let i = at + 1; i < outBuffer.length; i++) yield outBuffer[i];
-                } else {
+        // #8920 (early mint — no end-of-turn buffer): the record-time acp tag
+        // (tag number == the flow-table rid) is minted at the FIRST text chunk
+        // (reply.mintEarly records a partial row), so the tag can be spliced
+        // onto the first text frame and yielded IN REAL TIME — the client gets
+        // content as it streams instead of waiting for the whole turn (the old
+        // design buffered every frame until save() ran at end-of-turn, which
+        // held the first byte for the entire generation). save() later folds
+        // the FULL reply into that same row (updateEgressOrphanRowBytes — same
+        // rid), and the finally block folds it for turns that never reach save()
+        // (truncated / aborted / errors), so the row the wire tag points at
+        // always ends up holding what the client saw.
+        let firstTextFrameSent = false;
+        // Yield one text wire frame in real time. On the turn's FIRST text frame:
+        // mint the rid early, then land the tag either INSIDE this frame's body
+        // (block/item-structured wires — anthropic, responses — where a fresh
+        // leading frame would assemble AFTER the text) or as a leading frame
+        // (stateless wires — openai, google — arrival order is render order).
+        // A null mint (egress plane off / no store / recording fault) yields the
+        // frame untagged: a recording failure never breaks the response path.
+        function* emitTextFrameLive(frame: Buffer): Generator<Buffer, void, undefined> {
+            if (!firstTextFrameSent) {
+                firstTextFrameSent = true;
+                const tag = ctx.reply?.mintEarly() ?? null;
+                if (tag !== null && tag !== "") {
+                    const spliced = adapter.spliceTagIntoFirstText ? adapter.spliceTagIntoFirstText(tag, frame) : null;
+                    if (spliced !== null) {
+                        yield spliced;
+                        return;
+                    }
                     yield adapter.emitText(tag);
-                    for (let i = at; i < outBuffer.length; i++) yield outBuffer[i];
                 }
-            } else {
-                for (const c of outBuffer) yield c;
             }
-            outBuffer.length = 0;
-            firstTextBufIdx = -1;
+            yield frame;
         }
         for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
             if (signal?.aborted) break;
@@ -999,15 +996,13 @@ export async function* runCompressLoop(
                         if (!ctx.textProtocol && (ev.raw || ev.rawHandled)) {
                             recordReplyText("text", ev.delta);
                             if (ev.raw) {
-                                outBuffer.push(fwd(ev.raw, true));
-                                if (firstTextBufIdx < 0) firstTextBufIdx = outBuffer.length - 1;
+                                yield* emitTextFrameLive(fwd(ev.raw, true));
                             }
                         } else if (!ctx.textProtocol && round > 1 && ev.delta.length > 0) {
                             // raw-less round-2+ text — rebuild the wire frame from
                             // the delta (the adapter had no frame of its own).
                             recordReplyText("text", ev.delta);
-                            outBuffer.push(fwd(adapter.emitText(ev.delta), true));
-                            if (firstTextBufIdx < 0) firstTextBufIdx = outBuffer.length - 1;
+                            yield* emitTextFrameLive(fwd(adapter.emitText(ev.delta), true));
                         }
                     } else if (ev.kind === "reasoning") {
                         assistantReasoning += ev.delta;
@@ -1036,10 +1031,10 @@ export async function* runCompressLoop(
                         if (!ctx.textProtocol && !ev.withheld) {
                             if (ev.raw || ev.rawHandled) {
                                 recordReplyText("reasoning", ev.delta);
-                                if (ev.raw) outBuffer.push(fwd(ev.raw));
+                                if (ev.raw) yield fwd(ev.raw);
                             } else if (round > 1 && ev.delta.length > 0 && adapter.emitReasoning) {
                                 recordReplyText("reasoning", ev.delta);
-                                outBuffer.push(fwd(adapter.emitReasoning(ev.delta)));
+                                yield fwd(adapter.emitReasoning(ev.delta));
                             }
                         }
                     } else if (ev.kind === "redacted_thinking") {
@@ -1085,7 +1080,7 @@ export async function* runCompressLoop(
                         // the attempt ends, not per forwarded byte.
                         if (ev.thinkingStart) unsignedThinkingOnWire = true;
                         if (round === 1 || !ev.firstRoundOnly) {
-                            outBuffer.push(fwd(ev.chunk, false, ev.stateless === true));
+                            yield fwd(ev.chunk, false, ev.stateless === true);
                         }
                     }
                 }
@@ -1449,8 +1444,7 @@ export async function* runCompressLoop(
 
             if (ctx.textProtocol && resolvedText.length > 0) {
                 recordReplyText("text", resolvedText);
-                outBuffer.push(adapter.emitText(resolvedText));
-                if (firstTextBufIdx < 0) firstTextBufIdx = outBuffer.length - 1;
+                yield* emitTextFrameLive(adapter.emitText(resolvedText));
             }
 
             let realCalls = 0;
@@ -1493,7 +1487,7 @@ export async function* runCompressLoop(
                             ctx.log(`[acp-loop] suppressed duplicate ${call.name} status marker (identical failure repeated this request)`);
                         } else {
                             seenMarkers.add(markerKey);
-                            outBuffer.push(adapter.emitMarker(call.name, result.text));
+                            yield adapter.emitMarker(call.name, result.text);
                             streamedMarkers.push(buildVisibilityMarker(call.name, result.text));
                         }
                     }
@@ -1728,7 +1722,7 @@ export async function* runCompressLoop(
                 if (tc.passthrough) continue;
                 replyKind = undefined;
                 ctx.reply?.tool(`tool_${++replyPart}`, tc.name, tc.callId, tc.arguments);
-                outBuffer.push(adapter.emitToolCall(tc));
+                yield adapter.emitToolCall(tc);
             }
 
             // Re-request so the model receives the proxy-tool result and can
@@ -1750,15 +1744,15 @@ export async function* runCompressLoop(
                     const detail = streamError !== undefined ? `upstream stream error: ${streamError}` : "no completion event";
                     const msg = `upstream stream truncated (${detail}; round ${round}, ${partialText} text chars + ${partialReasoning} reasoning chars received)`;
                     ctx.log(`[acp-loop] round ${round}: ${msg}`);
-                    yield* flushOut(null);
+                    // #8920: frames already went out in real time; the finally
+                    // block folds whatever streamed into the early row.
                     yield adapter.emitError(msg);
                     return;
                 }
+                // #8920: save() folds the FULL reply into the early-minted row
+                // (same rid the wire already carries); the tag went out in real
+                // time at the first text frame — nothing left to flush here.
                 if (!truncatedDone && streamError === undefined && finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error" && !signal?.aborted) ctx.reply?.save();
-                // #8920: flush the buffered wire output with the record-time acp tag
-                // prepended at the head of the reply content. save() has just minted
-                // the row's rid, so citation() is the EXACT tag now in the flow table.
-                yield* flushOut(ctx.reply?.citation() ?? null);
                 // A passthrough round already streamed the upstream's own finish
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
                 // regenerated completion would duplicate them.
@@ -1773,7 +1767,8 @@ export async function* runCompressLoop(
             if (round >= MAX_LOOP_ROUNDS) {
                 ctx.log(`[acp-loop] round ${round} hit MAX_LOOP_ROUNDS; completing gracefully`);
                 loggerLog("warn", `[acp-loop] loop limit (${MAX_LOOP_ROUNDS}) reached; completing gracefully`);
-                yield* flushOut(ctx.reply?.citation() ?? null);
+                // #8920: frames already streamed; the finally block folds the
+                // streamed state into the early row (save() does not run here).
                 yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                 return;
             }
@@ -1821,7 +1816,8 @@ export async function* runCompressLoop(
                         : "receipt channel unavailable (" + ([threadContinue ? "threads-delta" : null, ctx.visibilityMarkers === false ? "visibility markers off" : null].filter(Boolean).join(", ")) + ")";
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round (${why}); completing after ${round} round(s) instead of re-requesting (#156/#4186/#5220)`);
                     loggerLog("warn", `[acp-loop] failed compress/decompress round at round ${round}; breaking early (${why}) (#156/#4186/#5220)`);
-                    yield* flushOut(ctx.reply?.citation() ?? null);
+                    // #8920: frames already streamed; the finally block folds the
+                    // streamed state into the early row (save() does not run here).
                     yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                     return;
                 }
@@ -1935,7 +1931,8 @@ export async function* runCompressLoop(
                         const msg = `${note}the follow-up request to the model failed (${TRANSPORT_FAILURE_LABELS[kind]}) before any response — your context is intact, resend your last message to continue`;
                         ctx.log(`[acp-loop] round ${round}: re-request transport failure (${kind}); ending turn in-band instead of throwing (#1453)`);
                         loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy)}`);
-                        yield* flushOut(null);
+                        // #8920: frames already streamed; the finally block folds
+                        // the streamed state into the early row.
                         yield adapter.emitError(msg);
                         return;
                     }
@@ -1964,14 +1961,16 @@ export async function* runCompressLoop(
                 const suffix = e.attempts > 1 ? ` after ${e.attempts} attempt(s)` : "";
                 ctx.log(`[acp-proxy: compress loop upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}]`);
                 loggerLog("error", `[acp-loop] upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}`);
-                yield* flushOut(null);
+                // #8920: frames already streamed; the finally block folds the
+                // streamed state into the early row.
                 yield adapter.emitError(`upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}`);
                 return;
             }
 
             if (!respResult.response.body) {
                 respResult.clearTimer();
-                yield* flushOut(null);
+                // #8920: frames already streamed; the finally block folds the
+                // streamed state into the early row.
                 yield adapter.emitError(`upstream error ${respResult.response.status}: empty response body`);
                 return;
             }
@@ -1983,6 +1982,17 @@ export async function* runCompressLoop(
         // Consumer return or a parser throw can bypass the per-attempt cleanup.
         // Adapters have released their readers; cancelling a closed body is a no-op.
         void currentUpstream.cancel().catch(() => {});
+        // #8920 (early mint): turns that never reach save() — truncated, aborted,
+        // MAX_LOOP_ROUNDS, upstream/transport errors — would otherwise leave the
+        // early row holding only the FIRST chunk's text while the client saw the
+        // whole stream. Fold whatever streamed into that row here (best-effort;
+        // foldEarly no-ops when save() already folded or nothing was minted).
+        try {
+            ctx.reply?.foldEarly();
+        } catch {
+            // A recording fault never breaks the response path; foldEarly already
+            // logs the loud citation-assertion case itself.
+        }
         // #2701: anthropic Threads — persist every response id observed this
         // turn (round 1's message_start id first, then one per internal
         // round) so an inbound continue targeting an id the PROXY itself

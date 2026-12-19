@@ -1464,6 +1464,58 @@ export function recordEgressGenerationOrphan(args: {
     return recorded === null ? null : recorded.rid;
 }
 
+/**
+ * #8920 (early mint — the skeleton's "update回来" half): REWRITE an existing
+ * orphan row's bytes IN PLACE, the counterpart to recordEgressGenerationOrphanEx
+ * for the streaming path. When the reply's rid is minted at the FIRST text chunk
+ * (mintEarly records a PARTIAL row so the wire can prepend the tag in real time
+ * instead of buffering the whole turn), the end-of-turn save() must fold the
+ * FULL reply into that SAME row. Appending would NOT do it: the RID-only diff
+ * (egress-state.ts 2026-12-18) binds a row by the rid its leading tag declares,
+ * so an appended full row (same declared rid) finds the early row already bound
+ * and enters FRESH under a NEW rid — the wire tag would then point at the
+ * partial early row while the full text landed on a different rid. This
+ * function instead REPLACES the row identified by `rid` (keeping its rid and
+ * msgid) so diffEgressView emits ONE U (rid unchanged, bytes partial→full),
+ * which stampEgressOpCitations then tags with that same rid.
+ *
+ * Returns true when the row was rewritten (or its bytes were already current),
+ * false when no live row carries `rid` (the caller then falls back to a plain
+ * append). Best-effort like the orphan recorder: a storage fault propagates only
+ * as an EgressInvariantFaultError (the owner's citation assertion); callers
+ * wrap in try/catch so a recording failure never breaks the response path.
+ */
+export function updateEgressOrphanRowBytes(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+    rid: number;
+    message: EgressSourceMsg;
+    nowMs: number;
+}): boolean {
+    const prev = args.store.egressStateView(args.sessionId);
+    const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
+    const fullRow = built[0];
+    if (fullRow === undefined) return false;
+    let found = false;
+    const next = prev.map((r) => {
+        if (r.rid === args.rid && !found) {
+            found = true;
+            // Keep the early row's rid + msgid (the identity the wire tag already
+            // points at); replace only the recorded bytes with the full reply.
+            return { ...fullRow, rid: args.rid, msgid: r.msgid };
+        }
+        return r;
+    });
+    if (!found) return false;
+    const maxRid = typeof args.store.egressStateMaxRid === "function" ? args.store.egressStateMaxRid(args.sessionId) : 0;
+    const ops = diffEgressView(prev, next, maxRid);
+    if (ops.length === 0) return true; // bytes already current — nothing to fold
+    stampEgressOpCitations(args.sessionId, ops);
+    assertEgressCitationInvariant(args.sessionId, ops);
+    args.store.egressAppendTurn(args.sessionId, ops, args.store.egressStateMaxSeq(args.sessionId), args.nowMs);
+    return true;
+}
+
 /** The block-plane half of a fold write (discussions/8312), computed BEFORE
  *  the write: the diff between the stored block replica and the snapshots
  *  the stamped view implies. `undefined` = the block plane is unreadable

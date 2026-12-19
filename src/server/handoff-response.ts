@@ -7,7 +7,7 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphanEx, EgressInvariantFaultError } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError } from "../storage/egress-record.js";
 import { egressPlaneGateOn } from "../knobs.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
@@ -92,6 +92,15 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     // wire can carry it back to the client (the client reads each message's rid
     // off the response instead of the flow table).
     let capturedCitationTag: string | null = null;
+    // #8920 (early mint — kill the end-of-turn streaming buffer): the rid/tag
+    // minted at the FIRST text chunk via mintEarly(), so the res wire can
+    // prepend the tag in real time instead of holding the whole turn until
+    // save(). earlyBound tracks whether save() has already prepended earlyTag
+    // onto the first text row (so the RID-only diff binds the full reply to the
+    // early row as a U — rid unchanged — instead of entering fresh + retiring).
+    let earlyRid: number | null = null;
+    let earlyTag: string | null = null;
+    let earlyBound = false;
     const discard = () => { discarded = true; messages.clear(); };
     const put = (key: string, message: CoreMessage, textBytes?: number, lastCodeUnit?: number) => {
         if (discarded) return;
@@ -131,6 +140,99 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // res wire stamps this onto the response so the client can read each
         // message's rid off the response instead of the flow table.
         citation(): string | null { return capturedCitationTag; },
+        // #8920 (early mint — kill the end-of-turn streaming buffer): mint the
+        // reply's rid at the FIRST text chunk instead of at save()/end-of-turn,
+        // so the res wire can prepend the tag in real time. The client then
+        // receives content immediately instead of waiting for the whole turn.
+        // Records the current (partial) first-text message as an orphan row and
+        // returns its tag. save() later binds the FULL reply onto this same row
+        // (prepending the tag so the RID-only diff sees the same rid → a U that
+        // rewrites the bytes, rid unchanged) instead of entering fresh + retiring.
+        // Idempotent: returns the already-minted tag. null when the egress plane
+        // is off / no store / no text part yet / a genuine recording fault.
+        mintEarly(): string | null {
+            if (earlyTag !== null) return earlyTag;
+            if (discarded || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return null;
+            if (!egressPlaneGateOn()) return null;
+            try {
+                const egressStore = getStore()?.egressOpLogStore?.();
+                if (egressStore == null) return null;
+                const view = egressStore.egressStateView(session.id);
+                if (view.length === 0) return null;
+                const nowMs = Date.now();
+                for (const entry of messages.values()) {
+                    const m = restampForJoin(protocol, entry.message);
+                    if (m.contentType !== "text") continue;
+                    const base = baseIdOfCore(m);
+                    if (base === null) continue;
+                    const recorded = recordEgressGenerationOrphanEx({
+                        store: egressStore,
+                        sessionId: session.id,
+                        message: { ...m, id: base, orphan: true },
+                        nowMs,
+                    });
+                    if (recorded !== null) {
+                        earlyRid = recorded.rid;
+                        earlyTag = recorded.tag;
+                        return earlyTag;
+                    }
+                }
+                return null;
+            } catch (err) {
+                if (err instanceof EgressInvariantFaultError) {
+                    loggerLog("error", `[egress] early mint FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
+                    throw err;
+                }
+                return null;
+            }
+        },
+        // #8920 (early mint — interrupted/failed turns): best-effort fold of the
+        // reply's CURRENT state into the early row. save() only runs on clean
+        // completions; a truncated / aborted / MAX_LOOP_ROUNDS / upstream-error
+        // turn never reaches it, and without this fold the early row would hold
+        // only the FIRST chunk's text while the client saw the whole stream —
+        // the row the wire tag points at would be garbage, and the next turn's
+        // echo reconciliation would never match it. runCompressLoop calls this
+        // from its finally (every exit shape). No-op when nothing was minted or
+        // save() already folded (earlyBound). Unlike save(), a citation-tag
+        // assertion fault is logged but NOT rethrown: this runs in a finally,
+        // where throwing would mask the turn's real exit (a clean return would
+        // become a throw, an in-flight error would be replaced) — the loud log
+        // line is the fault signal, and the fold is strictly best-effort.
+        foldEarly(): void {
+            if (earlyRid === null || earlyBound) return;
+            if (discarded || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            try {
+                if (!egressPlaneGateOn()) return;
+                const egressStore = getStore()?.egressOpLogStore?.();
+                if (egressStore == null) return;
+                const nowMs = Date.now();
+                for (const entry of messages.values()) {
+                    const m = restampForJoin(protocol, entry.message);
+                    if (m.contentType !== "text") continue;
+                    const base = baseIdOfCore(m);
+                    if (base === null) continue;
+                    if (updateEgressOrphanRowBytes({
+                        store: egressStore,
+                        sessionId: session.id,
+                        rid: earlyRid,
+                        message: { ...m, id: base, orphan: true },
+                        nowMs,
+                    })) {
+                        earlyBound = true;
+                        // The wire already carries earlyTag (spliced at the first
+                        // text frame); keep citation() consistent with the row.
+                        capturedCitationTag = earlyTag;
+                    }
+                    return;
+                }
+            } catch (err) {
+                if (err instanceof EgressInvariantFaultError) {
+                    loggerLog("error", `[egress] early fold FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
+                }
+                // best-effort: a recording fault never breaks the response path.
+            }
+        },
         save() {
             if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
             // Record-at-generation (#8452 h_ orphan): persist each reply message
@@ -172,6 +274,28 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 const m = restampForJoin(protocol, entry.message);
                                 const base = baseIdOfCore(m);
                                 if (base === null) continue;
+                                // #8920 (early mint): the first text row was minted at
+                                // the first chunk (mintEarly records a PARTIAL row so
+                                // the wire can prepend the tag in real time). Fold the
+                                // FULL reply into that SAME row in place — a U that
+                                // rewrites the bytes, rid unchanged — instead of
+                                // appending: the RID-only diff binds by declared rid,
+                                // so an appended full row (same rid) would find the
+                                // early row already bound and enter FRESH under a new
+                                // rid, leaving the wire tag pointing at the partial row.
+                                // updateEgressOrphanRowBytes replaces the row; on a
+                                // miss (row vanished) fall through to a plain append.
+                                if (earlyRid !== null && !earlyBound && m.contentType === "text") {
+                                    earlyBound = true;
+                                    const updated = updateEgressOrphanRowBytes({
+                                        store: egressStore,
+                                        sessionId: session.id,
+                                        rid: earlyRid,
+                                        message: { ...m, id: base, orphan: true },
+                                        nowMs,
+                                    });
+                                    if (updated) { firstTextRid = earlyRid; firstTextTag = earlyTag; continue; }
+                                }
                                 const recorded = recordEgressGenerationOrphanEx({
                                     store: egressStore,
                                     sessionId: session.id,
@@ -187,6 +311,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     } else if (captureRid === null) captureRid = recorded.rid;
                                 }
                             }
+                            // #8920 (early mint) safety net: if the early row was
+                            // minted but the loop did not adopt it, the reply's
+                            // identity is still the early rid — keep captureRid
+                            // non-null so the response-time fallback does not
+                            // double-record.
+                            if (earlyRid !== null && firstTextRid === null) { firstTextRid = earlyRid; firstTextTag = earlyTag; }
                         }
                     }
                 }

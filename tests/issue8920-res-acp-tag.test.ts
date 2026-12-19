@@ -157,6 +157,99 @@ test("#8920-2: reply.save() captures the record-time tag; citation() surfaces it
     assert.ok(rowText.startsWith(tag!), `the recorded row's text starts with citation()'s tag:\n${rowText.slice(0, 160)}`);
 });
 
+// --- early mint (skeleton): the rid is minted at the FIRST chunk so the wire can
+//     prepend the tag in real time; save() folds the full reply into that SAME row ---
+
+test("#8920-10: early mint + save folds the full reply into the early row in place (same rid, full text) — not a duplicate row", () => {
+    const st = openStore();
+    const sid = "s-8920-early-mint";
+    const session = createSession(sid);
+    session.stats.requests = 1;
+    turn(st, sid, [M(H(5), "q")]);
+    const reply = createHandoffReply(session);
+    // The first text chunk arrives: mint the rid NOW (partial content) so the wire
+    // can prepend the tag in real time instead of buffering the whole turn.
+    reply.append("0", "text", "Hel");
+    const tag = reply.mintEarly();
+    assert.ok(tag !== null, "mintEarly minted a tag");
+    assert.match(tag!, LEADING_ACP_TAG_RE, "the early tag is a full leading acp tag");
+    const earlyRid = tagRid(tag!);
+    assert.ok(earlyRid !== null && earlyRid > 0, `an early rid was issued: ${earlyRid}`);
+    // The early (partial) row is already in the flow at rid earlyRid.
+    const earlyRow = st.egressStateView(sid).find((r) => r.rid === earlyRid);
+    assert.ok(earlyRow !== undefined, "the early partial row landed in the flow");
+    // The rest of the reply streams in; save() must fold it into the SAME row.
+    reply.append("0", "text", "lo world");
+    const captureRid = reply.save();
+    assert.equal(captureRid, earlyRid, `save() returns the early rid unchanged (got ${captureRid})`);
+    assert.equal(reply.citation(), tag, "citation() is the early tag the wire prepends");
+    // Exactly ONE row holds the full reply text (a duplicate would mean the full
+    // reply appended a second row under a new rid instead of updating the early one).
+    const view = st.egressStateView(sid);
+    const fullRows = view.filter((r) => {
+        try { return typeof JSON.parse(r.bytes).text === "string" && (JSON.parse(r.bytes).text as string).includes("Hello world"); } catch { return false; }
+    });
+    assert.equal(fullRows.length, 1, `exactly one row holds the full reply, got ${fullRows.length}`);
+    // The early row survived (not retired) and now carries the FULL text + a tag
+    // whose rid is still earlyRid.
+    const row = view.find((r) => r.rid === earlyRid);
+    assert.ok(row !== undefined, "the early row (rid) is still in the view (not retired)");
+    const rowText = JSON.parse(row!.bytes).text as string;
+    assert.ok(rowText.includes("Hello world"), `the early row now holds the FULL text:\n${rowText.slice(0, 200)}`);
+    const rowTag = LEADING_ACP_TAG_RE.exec(rowText)?.[0] ?? null;
+    assert.ok(rowTag !== null, "the row carries a leading tag");
+    assert.equal(tagRid(rowTag!), earlyRid, "the row's tag rid equals the early rid (wire tag stays valid)");
+});
+
+// #8920-12 — the interrupted-turn twin of #8920-10. save() only runs on a CLEAN
+// completion; a truncated / aborted / MAX_LOOP_ROUNDS / upstream-error turn never
+// reaches it. Without foldEarly the early row would hold only the FIRST chunk's
+// text while the client saw the whole stream — the row the wire tag points at would
+// be garbage. runCompressLoop calls foldEarly from its finally (every exit shape),
+// so the early row must be UPDATED to the full streamed text in place (same rid).
+test("#8920-12: interrupted turn — foldEarly folds the FULL streamed text into the early row (same rid, one row); save() never ran", () => {
+    const st = openStore();
+    const sid = "s-8920-foldearly";
+    const session = createSession(sid);
+    session.stats.requests = 1;
+    turn(st, sid, [M(H(5), "q")]);
+    const reply = createHandoffReply(session);
+    // The first text chunk arrives: mintEarly records the PARTIAL row and hands the
+    // tag to the wire (this is what reaches the client in real time, mid-stream).
+    reply.append("0", "text", "Hel");
+    const tag = reply.mintEarly();
+    assert.ok(tag !== null, "mintEarly minted a tag at the first chunk");
+    const earlyRid = tagRid(tag!);
+    assert.ok(earlyRid !== null && earlyRid > 0, `an early rid was issued: ${earlyRid}`);
+    // The early (partial) row is already in the flow at rid earlyRid.
+    const earlyRow = st.egressStateView(sid).find((r) => r.rid === earlyRid);
+    assert.ok(earlyRow !== undefined, "the early partial row landed in the flow");
+    // More text streams in AFTER the mint (the turn is still running).
+    reply.append("0", "text", "lo world");
+    // The turn is INTERRUPTED: save() never runs. The finally calls foldEarly, which
+    // must UPDATE the early row to the full text — not leave the partial "Hel" behind,
+    // not append a second row.
+    reply.foldEarly();
+    const view = st.egressStateView(sid);
+    // Exactly ONE row holds the full reply text (a duplicate would mean foldEarly
+    // appended a second row instead of updating the early one in place).
+    const fullRows = view.filter((r) => {
+        try { return typeof JSON.parse(r.bytes).text === "string" && (JSON.parse(r.bytes).text as string).includes("Hello world"); } catch { return false; }
+    });
+    assert.equal(fullRows.length, 1, `exactly one row holds the full streamed text after foldEarly, got ${fullRows.length}`);
+    // The early row survived (not retired) and now carries the FULL text + a tag whose
+    // rid is still earlyRid.
+    const row = view.find((r) => r.rid === earlyRid);
+    assert.ok(row !== undefined, "the early row (rid) is still in the view (not retired)");
+    const rowText = JSON.parse(row!.bytes).text as string;
+    assert.ok(rowText.includes("Hello world"), `the early row now holds the FULL text (not the partial first chunk):\n${rowText.slice(0, 200)}`);
+    const rowTag = LEADING_ACP_TAG_RE.exec(rowText)?.[0] ?? null;
+    assert.ok(rowTag !== null, "the row carries a leading tag");
+    assert.equal(tagRid(rowTag!), earlyRid, "the row's tag rid equals the early rid (wire tag stays valid)");
+    // citation() reflects the early tag the wire already prepended.
+    assert.equal(reply.citation(), tag, "citation() is the early tag the wire prepends");
+});
+
 // --- JSON wire: the tag is spliced onto the head of the protocol's text content ---
 
 test("#8920-4: prependAcpTagToWire splices the tag onto the head of the content (every protocol)", () => {
@@ -254,7 +347,7 @@ async function drainStream(ctx: ReturnType<typeof makeCtx>, text: string): Promi
 }
 
 test("#8920-5: streaming — the record-time tag is flushed ahead of the first text chunk", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
     const out = await drainStream(makeCtx("s-8920-stream", reply), "Hello");
     // The tag rides as a JSON string value, so its quotes are escaped in the frame.
     const tagFrame = JSON.stringify(CITATION);
@@ -266,7 +359,7 @@ test("#8920-5: streaming — the record-time tag is flushed ahead of the first t
 });
 
 test("#8920-6: streaming — no tag is prepended when citation() is null (wire unchanged)", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => null } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => null, mintEarly: () => null, foldEarly: () => {} } as unknown as MockReply;
     const out = await drainStream(makeCtx("s-8920-stream-null", reply), "Hello");
     assert.ok(!out.includes(JSON.stringify(CITATION)), "no record-time tag when citation() is null");
     assert.ok(out.includes(JSON.stringify("Hello")), "the text content still streams");
@@ -284,7 +377,7 @@ test("#8920-7: streaming — a tag the model echoes from history is stripped; ex
     // A tag with a DIFFERENT rid than CITATION (m00006 vs m00007) so a surviving echo
     // is unambiguously detectable.
     const echoTag = '\x3cacp tokens="41" type="text"\x3em00006\x3c/acp\x3e';
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
     // The model emits the echoed tag (from history) followed by real content.
     const out = await drainStream(makeCtx("s-8920-stream-echo", reply), echoTag + "World");
     const tagFrame = JSON.stringify(CITATION);
@@ -356,7 +449,7 @@ function parseSseFrames(wire: string): Array<Record<string, unknown>> {
 }
 
 test("#8920-8: anthropic streaming — the tag is spliced into the first text block; it renders at the head, not as a trailing block", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
     const out = await drainWith(makeCtx("s-8920-anthropic", reply), anthropicSse("Hello"), createAnthropicAdapter({ model: "claude" }), { model: "claude", messages: [], stream: true, max_tokens: 10 });
     const blocks = new Map<number, string>();
     for (const obj of parseSseFrames(out)) {
@@ -373,7 +466,7 @@ test("#8920-8: anthropic streaming — the tag is spliced into the first text bl
 });
 
 test("#8920-9: responses streaming — the tag is spliced into the first output_text item; it renders at the head, not as a trailing item", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
     const out = await drainWith(makeCtx("s-8920-responses", reply), responsesSse("Hello"), createResponsesAdapter(), { model: "gpt", messages: [], stream: true });
     const items = new Map<number, string>();
     for (const obj of parseSseFrames(out)) {
@@ -386,4 +479,59 @@ test("#8920-9: responses streaming — the tag is spliced into the first output_
     const firstIdx = Math.min(...items.keys());
     assert.ok(items.get(firstIdx)!.startsWith(CITATION), `the first text item (output_index ${firstIdx}) starts with the record-time tag; got ${JSON.stringify(items.get(firstIdx)!.slice(0, 80))}`);
     assert.equal(items.size, 1, `the tag is spliced into the existing item, not emitted as a new trailing item (output indices: ${[...items.keys()].sort((a, b) => a - b).join(",")})`);
+});
+
+// --- streaming: real-time delivery (the early mint kills the end-of-turn buffer) --
+
+// #8920-11 — the whole point of the early-mint redesign: the client must receive text
+// IN REAL TIME, not wait for the whole turn. The OLD design buffered every wire frame
+// in outBuffer and flushed only at a turn exit (flushOut), so a long generation sent
+// the client ZERO bytes until it finished. This pins the fix: a text frame reaches the
+// consumer WHILE THE STREAM IS STILL OPEN (no finish, no [DONE], no close) — the
+// early-mint design yields it the moment the delta is parsed.
+test("#8920-11: streaming — the first text frame reaches the consumer BEFORE the stream ends (no end-of-turn buffer)", async () => {
+    const enc = new TextEncoder();
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const ctx = makeCtx("s-8920-realtime", reply);
+    const it = runCompressLoop(stream, ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())[Symbol.asyncIterator]();
+    const chunkFrame = (delta: Record<string, unknown>, finish: string | null, usage?: Record<string, unknown>) =>
+        enc.encode(`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "gpt", choices: [{ index: 0, delta, finish_reason: finish }], ...(usage ? { usage } : {}) })}\n\n`);
+    // A race that never leaves a pending timer behind (clearTimeout on settle).
+    const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T | "timeout"> => {
+        let t: ReturnType<typeof setTimeout> | undefined;
+        const guard = new Promise<"timeout">((r) => { t = setTimeout(() => r("timeout"), ms); });
+        return Promise.race([p, guard]).finally(() => clearTimeout(t));
+    };
+    let sawText = false;
+    try {
+        // A text delta arrives and the stream STAYS OPEN — exactly like a long
+        // generation mid-flight. The OLD design yields NOTHING here (it buffers every
+        // frame to the turn end); the early-mint design yields the tag + text frame.
+        ctrl.enqueue(chunkFrame({ content: "Hello" }, null));
+        // Pull frames (bounded) until the text lands. If the loop still buffered to the
+        // end of the turn, no frame ever arrives and the assert below fires.
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline && !sawText) {
+            const res = await withTimeout(it.next(), 1000);
+            if (res === "timeout" || res.done === true) break;
+            const s = (res.value as Buffer).toString("utf8");
+            if (s.includes(JSON.stringify("Hello"))) sawText = true;
+        }
+    } finally {
+        // Always finish + close the stream and drain, so the generator completes and
+        // releases resources even if the assertion below fails. A finish_reason + [DONE]
+        // gives a CLEAN completion (save() on the mock reply, no truncation retry).
+        try {
+            ctrl.enqueue(chunkFrame({}, "stop", { prompt_tokens: 5, completion_tokens: 1 }));
+            ctrl.enqueue(enc.encode("data: [DONE]\n\n"));
+            ctrl.close();
+        } catch { /* controller may already be closed or erroring */ }
+        for (let i = 0; i < 50; i++) {
+            const res = await withTimeout(it.next(), 500);
+            if (res === "timeout" || res.done === true) break;
+        }
+    }
+    assert.ok(sawText, "the text frame reached the consumer while the stream was still OPEN (no end-of-turn buffer)");
 });
