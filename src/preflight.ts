@@ -57,12 +57,12 @@ import { wrapV1Internal } from "./v1internal.js";
 
 export const MAX_PREFLIGHT_ROUNDS = 16;
 const CHUNK_FRACTION = 0.6;
-const MIN_CHUNK_TOKENS = 2000;
+export const MIN_CHUNK_TOKENS = 2000;
 const MIN_SUMMARY_CHARS = 50;
 // #1775: gap between joined chunk summaries ("\n\n") — subtracted when
 // spreading maxSummaryLength across chunks so the assembled candidate fits the
 // cap when every chunk lands exactly on its per-chunk budget.
-const SUMMARY_JOIN_GAP = 2;
+export const SUMMARY_JOIN_GAP = 2;
 // #853: thinking-on-by-default models spend the shared output budget on
 // reasoning_content before any answer text (observed ~9.5k reasoning tokens on
 // deepseek-flash, whose real output ceiling is 384k) — the old 8192 cap
@@ -765,7 +765,7 @@ export function splitSummaryContent(content: string, budget: number, countTokens
 // size, so every half fails identically). Cuts at a line boundary with a
 // marker, only if the result still passes the kernel's minSummaryLength gate;
 // null when the cap cannot carry a usable result (caller keeps the discard).
-function truncateSummaryToLimit(text: string, maxChars: number, minChars: number): string | null {
+export function truncateSummaryToLimit(text: string, maxChars: number, minChars: number): string | null {
     if (text.length <= maxChars) return text;
     const marker = "\n[truncated]";
     const room = maxChars - marker.length;

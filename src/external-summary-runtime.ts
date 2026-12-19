@@ -83,6 +83,20 @@ export class ConfiguredSummaryPlan {
         for (const item of batch.results) this.stats.attempts += item.attempts.length;
         return batch;
     }
+
+    /** #6945: the smallest per-call input budget across the chain's candidates
+     * (contextWindow − 256 − outputTokens, the exact headroom the HTTP guard
+     * enforces). Every parsed target carries explicit window/output numbers
+     * (defaults applied at parse), so a valid chain always yields a number.
+     * Callers subtract their own system-prompt tokens to get the content budget. */
+    minInputBudgetTokens(): number {
+        let budget = Number.POSITIVE_INFINITY;
+        for (const target of this.settings.targets) {
+            const candidate = target.contextWindow - 256 - target.outputTokens;
+            if (candidate < budget) budget = candidate;
+        }
+        return budget;
+    }
 }
 
 /** Build the per-request plan from the RESOLVED settings riding the request
