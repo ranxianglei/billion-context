@@ -157,6 +157,102 @@ test("#8920-2: reply.save() captures the record-time tag; citation() surfaces it
     assert.ok(rowText.startsWith(tag!), `the recorded row's text starts with citation()'s tag:\n${rowText.slice(0, 160)}`);
 });
 
+test("#8932: identical replies get separate citations; saving one reply twice does not allocate another", () => {
+    const st = openStore();
+    const session = createSession("s-8932-identical-replies");
+    session.stats.requests = 1;
+    turn(st, session.id, [M(H(5), "q")]);
+    const first = createHandoffReply(session);
+    first.append("0", "text", "same answer");
+    const firstRid = first.save();
+    assert.ok(firstRid);
+    first.save();
+
+    session.stats.requests++;
+    const second = createHandoffReply(session);
+    second.append("0", "text", "same answer");
+    const citation = second.mintEarly();
+    assert.ok(citation);
+    const secondRid = second.save();
+    assert.ok(secondRid && secondRid > firstRid);
+    assert.equal(tagRid(citation), secondRid);
+    const rows = st.egressStateView(session.id).filter((row) => row.rid === firstRid || row.rid === secondRid);
+    assert.equal(rows.length, 2);
+    assert.equal(st.egressStateMaxRid?.(session.id), secondRid);
+});
+
+test("#8936: revising a saved capture preserves the published RID and existing tool row", () => {
+    for (const stream of [false, true]) {
+        const st = openStore();
+        const session = createSession(`s-8936-save-again-${stream}`);
+        session.stats.requests = 1;
+        turn(st, session.id, [M(H(5), "q")]);
+        const reply = createHandoffReply(session);
+        reply.append("stream_text", "text", "before");
+        reply.tool("1", "example", "call_1", '{}');
+        const earlyTag = stream ? reply.mintEarly() : null;
+        const rid = reply.save();
+        const tag = reply.citation();
+        assert.ok(rid && tag);
+        if (stream) assert.equal(tag, earlyTag);
+        const maxRid = st.egressStateMaxRid?.(session.id);
+
+        reply.replace([
+            { id: "text", role: "assistant", contentType: "text", text: "before after" },
+            { id: "tool", role: "assistant", contentType: "tool-call", toolName: "example", toolCallId: "call_1", text: '{}' },
+        ]);
+        assert.equal(reply.save(), rid);
+        assert.equal(reply.citation(), tag);
+        const row = st.egressStateView(session.id).find((row) => row.rid === rid);
+        assert.ok(row);
+        assert.equal(JSON.parse(row.bytes).text, `${tag}\nbefore after`);
+        assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
+
+        const toolRid = st.egressStateView(session.id).find((row) => row.rid !== undefined && row.rid > rid && JSON.parse(row.bytes).contentType === "tool-call")?.rid;
+        assert.ok(toolRid);
+        reply.tool("1", "example", "call_1", '{"value":1}');
+        assert.equal(reply.save(), rid);
+        const tool = st.egressStateView(session.id).find((row) => row.rid === toolRid);
+        assert.ok(tool);
+        assert.equal(JSON.parse(tool.bytes).text, '{"value":1}');
+        assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
+    }
+});
+
+test("#8936: retrying a failed revision of a saved JSON reply does not allocate a second RID", (t) => {
+    const st = openStore();
+    const session = createSession("s-8936-save-revision-fault");
+    session.stats.requests = 1;
+    session.lastMessages = [{ id: H(5), role: "user", contentType: "text", text: "q" }];
+    turn(st, session.id, [M(H(5), "q")]);
+    const reply = createHandoffReply(session);
+    reply.append("text", "text", "before");
+    const rid = reply.save();
+    const tag = reply.citation();
+    assert.ok(rid && tag);
+    const maxRid = st.egressStateMaxRid?.(session.id);
+    const append = st.egressAppendTurn.bind(st);
+    let faulted = false;
+    t.mock.method(st, "egressAppendTurn", (...args: Parameters<typeof append>) => {
+        if (!faulted && args[1].some((op) => op.type === "U")) {
+            faulted = true;
+            throw new Error("SIMULATED db fault on update append");
+        }
+        return append(...args);
+    });
+
+    reply.append("text", "text", " after");
+    assert.equal(reply.save(), rid);
+    assert.equal(faulted, true);
+    assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
+    assert.equal(reply.save(), rid);
+    assert.equal(reply.citation(), tag);
+    const row = st.egressStateView(session.id).find((candidate) => candidate.rid === rid);
+    assert.ok(row);
+    assert.equal(JSON.parse(row.bytes).text, `${tag}\nbefore after`);
+    assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
+});
+
 // --- early mint (skeleton): the rid is minted at the FIRST chunk so the wire can
 //     prepend the tag in real time; save() folds the full reply into that SAME row ---
 
@@ -572,7 +668,7 @@ function responsesSse(text: string): ReadableStream<Uint8Array> {
         ev("response.output_text.done", { type: "response.output_text.done", item_id: "msg_1", output_index: 0, content_index: 0, text }),
         ev("response.content_part.done", { type: "response.content_part.done", item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text } }),
         ev("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", content: [{ type: "output_text", text }] } }),
-        ev("response.completed", { type: "response.completed", response: { id: "resp_1", status: "completed" } }),
+        ev("response.completed", { type: "response.completed", response: { id: "resp_1", status: "completed", output: [{ id: "msg_1", type: "message", role: "assistant", content: [{ type: "output_text", text }] }] } }),
     ]);
 }
 
@@ -628,6 +724,13 @@ test("#8920-9: responses streaming — the tag is spliced into the first output_
     const firstIdx = Math.min(...items.keys());
     assert.ok(items.get(firstIdx)!.startsWith(CITATION), `the first text item (output_index ${firstIdx}) starts with the record-time tag; got ${JSON.stringify(items.get(firstIdx)!.slice(0, 80))}`);
     assert.equal(items.size, 1, `the tag is spliced into the existing item, not emitted as a new trailing item (output indices: ${[...items.keys()].sort((a, b) => a - b).join(",")})`);
+    const frames = parseSseFrames(out);
+    const event = (type: string) => frames.find((frame) => frame.type === type);
+    assert.equal(event("response.output_text.done")?.text, CITATION + "Hello");
+    assert.deepEqual(event("response.content_part.done")?.part, { type: "output_text", text: CITATION + "Hello" });
+    const item = { id: "msg_1", type: "message", role: "assistant", content: [{ type: "output_text", text: CITATION + "Hello" }] };
+    assert.deepEqual(event("response.output_item.done")?.item, item);
+    assert.deepEqual((event("response.completed")?.response as { output?: unknown })?.output, [item]);
 });
 
 // --- streaming: real-time delivery (the early mint kills the end-of-turn buffer) --

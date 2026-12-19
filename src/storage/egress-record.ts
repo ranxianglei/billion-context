@@ -1310,6 +1310,8 @@ export function recordEgressGenerationOrphanEx(args: {
      *  an empty-msgid row with this id in bytes. */
     message: EgressSourceMsg;
     nowMs: number;
+    /** A new response occurrence needs its own RID, even for identical prose. */
+    distinctGeneration?: boolean;
 }): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);
     const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
@@ -1330,7 +1332,7 @@ export function recordEgressGenerationOrphanEx(args: {
         }
     })();
     const orphanIdNeedle = orphanId === null ? null : `"id":${JSON.stringify(orphanId)}`;
-    if (
+    if (!args.distinctGeneration &&
         prev.some(
             (r) =>
                 r.bytes === orphanRow.bytes ||
@@ -1356,10 +1358,8 @@ export function recordEgressGenerationOrphanEx(args: {
     // bytes. #8920 surfaces the tag so the res wire can carry it back to the
     // client — the client reads each message's rid off the response instead of
     // the flow table. The tag is EXTRACTED from the stamped bytes, not recomputed,
-    // so at record time the wire tag is byte-identical to the row's tag. (On the
-    // #8920 early-mint streaming path the row is re-stamped with the FULL text at
-    // fold time, so the wire tag's tokens= attribute then reflects the partial
-    // first-chunk text; rid/ref are unchanged and the client keys off the rid.)
+    // so the wire tag is byte-identical to the row's tag. On the #8920
+    // early-mint streaming path, folding the full reply keeps that first tag.
     // Returned so save() can tell whether the reply was captured (the
     // response-time recordEgressReply fallback fires only when this is null).
     // null when nothing was recorded (idempotent skip / empty row).
@@ -1409,8 +1409,8 @@ export function recordEgressGenerationOrphan(args: {
  * and enters FRESH under a NEW rid — the wire tag would then point at the
  * partial early row while the full text landed on a different rid. This
  * function instead REPLACES the row identified by `rid` (keeping its rid and
- * msgid) so diffEgressView emits ONE U (rid unchanged, bytes partial→full),
- * which stampEgressOpCitations then tags with that same rid.
+ * msgid) so diffEgressView emits ONE U (rid unchanged, bytes partial→full).
+ * Preserve the original citation prefix, including its mint-time token count.
  *
  * Returns true when the row was rewritten (or its bytes were already current),
  * false when no live row carries `rid` (the caller then falls back to a plain
@@ -1438,7 +1438,14 @@ export function updateEgressOrphanRowBytes(args: {
             found = true;
             // Keep the early row's rid + msgid (the identity the wire tag already
             // points at); replace only the recorded bytes with the full reply.
-            return { ...fullRow, rid: args.rid, msgid: r.msgid };
+            const old = JSON.parse(r.bytes) as { text?: string };
+            const tag = args.message.contentType === "tool-call" ? undefined : LEADING_ACP_TAG_RE.exec(old.text ?? "")?.[0];
+            // The first SSE frame already published this exact tag. In
+            // particular its token count describes the record at mint time.
+            const bytes = tag === undefined ? fullRow.bytes : JSON.stringify({
+                ...JSON.parse(fullRow.bytes), text: `${tag}\n${args.message.text ?? ""}`,
+            });
+            return { ...fullRow, bytes, rid: args.rid, msgid: r.msgid };
         }
         return r;
     });
