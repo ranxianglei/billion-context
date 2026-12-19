@@ -228,6 +228,18 @@ interface GuardParams {
     /** #1884: re-sign each rebuilt round before it hits the wire (armed
      *  re-sign lane only; undefined on unsigned traffic). */
     resign?: (headers: Record<string, string>, body: string | Buffer) => void;
+    /** #8937: reply capture for the guard's selected output. The buffered
+     *  non-reasoning items are only flushed at a clean stop, so capture +
+     *  save() happen then and the record-time tag rides the first prose. */
+    reply?: ReasoningGuardReply;
+}
+
+/** Minimal reply-writer surface (createHandoffReply in handoff-response.ts). */
+export interface ReasoningGuardReply {
+    append(key: string, contentType: "text" | "reasoning", text: string): void;
+    tool(key: string, toolName: string, toolCallId: string, text: string): void;
+    save(): unknown;
+    citation(): string | null;
 }
 
 interface FoldState {
@@ -413,7 +425,112 @@ function prepareNextRound(st: FoldState): void {
     st.usage = null;
 }
 
-function flushCleanStop(st: FoldState, res: SseSink): void {
+type BufferedEntry = FoldState["buffered"][number];
+
+function asRecords(v: unknown): Array<Record<string, unknown>> {
+    return Array.isArray(v) ? (v as Array<Record<string, unknown>>) : [];
+}
+
+function isAssistantMessage(item: Record<string, unknown>): boolean {
+    return item.type === "message" && (item.role === undefined || item.role === "assistant");
+}
+
+function textParts(item: Record<string, unknown>): Array<Record<string, unknown>> {
+    return asRecords(item.content).filter(
+        (part) => (part.type === "output_text" || part.type === "text") && typeof part.text === "string",
+    );
+}
+
+/** #8937: capture the guard's SELECTED output into the reply writer and
+ *  return its record-time tag. Selected = every reasoning item already
+ *  streamed into finalOutput plus this final round's buffered items;
+ *  buffered prose/tool items from continued (discarded) rounds were
+ *  dropped in prepareNextRound and never reach here. Encrypted reasoning
+ *  is not read or rewritten — only summary text is captured, mirroring
+ *  the plugin Responses pipe. Only a completed terminal captures, same
+ *  rule as the other pipes (incomplete/failed turns discard). */
+function captureSelected(st: FoldState, reply: ReasoningGuardReply | undefined): string | null {
+    if (!reply || st.terminal?.type !== "response.completed") return null;
+    let key = 0;
+    for (const item of st.finalOutput) {
+        if (item.type !== "reasoning") continue;
+        for (const part of asRecords(item.summary)) {
+            if (typeof part.text === "string" && part.text) reply.append(`guard_${key++}`, "reasoning", part.text);
+        }
+    }
+    for (const entry of st.buffered) {
+        const item = entry.item;
+        if (isAssistantMessage(item)) {
+            for (const part of textParts(item)) {
+                if (part.text) reply.append(`guard_${key++}`, "text", part.text as string);
+            }
+        } else if (item.type === "function_call") {
+            reply.tool(
+                `guard_${key++}`,
+                typeof item.name === "string" ? item.name : "",
+                typeof item.call_id === "string" ? item.call_id : "",
+                typeof item.arguments === "string" ? item.arguments : "",
+            );
+        }
+    }
+    reply.save();
+    const tag = reply.citation();
+    return tag !== null && tag !== "" ? tag : null;
+}
+
+/** #8937: splice the record-time tag onto the first emitted assistant
+ *  prose and every replacement snapshot of that same text part (done
+ *  events + the terminal output item, which shares entry.item). Initial
+ *  added snapshots stay untagged so delta accumulation cannot double it.
+ *  URL citation offsets shift by the tag length; a part object shared
+ *  across events is tagged once. */
+function tagFirstProse(st: FoldState, tag: string): void {
+    let target: { entry: BufferedEntry; contentIndex: number } | null = null;
+    for (const entry of st.buffered) {
+        if (!isAssistantMessage(entry.item)) continue;
+        const parts = asRecords(entry.item.content);
+        const contentIndex = parts.findIndex(
+            (part) => (part.type === "output_text" || part.type === "text") && typeof part.text === "string" && part.text.length > 0,
+        );
+        if (contentIndex !== -1) {
+            target = { entry, contentIndex };
+            break;
+        }
+    }
+    if (!target) return;
+    const taggedParts = new WeakSet<object>();
+    const tagPart = (part: Record<string, unknown>): void => {
+        if (taggedParts.has(part) || typeof part.text !== "string" || part.text.startsWith(tag)) return;
+        taggedParts.add(part);
+        part.text = tag + part.text;
+        for (const ann of asRecords(part.annotations)) {
+            if (ann.type !== "url_citation") continue;
+            if (typeof ann.start_index === "number") ann.start_index += tag.length;
+            if (typeof ann.end_index === "number") ann.end_index += tag.length;
+        }
+    };
+    // Terminal snapshot: entry.item is pushed into finalOutput verbatim.
+    tagPart(asRecords(target.entry.item.content)[target.contentIndex]!);
+    let deltaTagged = false;
+    for (const ev of target.entry.events) {
+        if (ev.content_index !== target.contentIndex && ev.type !== "response.output_item.done") continue;
+        if (ev.type === "response.output_text.delta" && !deltaTagged && typeof ev.delta === "string") {
+            ev.delta = tag + ev.delta;
+            deltaTagged = true;
+        } else if (ev.type === "response.output_text.done" && typeof ev.text === "string" && !ev.text.startsWith(tag)) {
+            ev.text = tag + ev.text;
+        } else if (ev.type === "response.content_part.done" && typeof ev.part === "object" && ev.part !== null) {
+            tagPart(ev.part as Record<string, unknown>);
+        } else if (ev.type === "response.output_item.done" && typeof ev.item === "object" && ev.item !== null) {
+            const part = asRecords((ev.item as Record<string, unknown>).content)[target.contentIndex];
+            if (part) tagPart(part);
+        }
+    }
+}
+
+function flushCleanStop(st: FoldState, res: SseSink, reply?: ReasoningGuardReply): void {
+    const tag = captureSelected(st, reply);
+    if (tag !== null) tagFirstProse(st, tag);
     for (const entry of st.buffered) {
         for (const ev of entry.events) {
             if ("output_index" in ev) ev.output_index = st.dsOI;
@@ -580,7 +697,7 @@ export async function runReasoningGuard(p: GuardParams): Promise<void> {
             result = contBody ? await consumeRound(contBody, st, p.res) : { error: "no_body" };
             continue;
         }
-        flushCleanStop(st, p.res);
+        flushCleanStop(st, p.res, p.reply);
         const usage = agentUsage(st.firstUsage, st.summedUsage, st.usage, true);
         finish(buildTerminalEvent({
             upstreamTerminal: st.terminal,
