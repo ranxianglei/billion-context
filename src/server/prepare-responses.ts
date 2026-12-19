@@ -29,7 +29,7 @@ import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } fro
 import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
-import { recordConflict } from "../conflict-watch.js";
+import { dshResendIsRekeyNotLanding, recordConflict } from "../conflict-watch.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { blockOpsEnabled, storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
@@ -565,7 +565,14 @@ export async function prepareResponses(
                 const missing = localGap.expected - localGap.matched;
                 const minMissing = dshHit ? DSH_LOCAL_COMPACTION_MIN_MISSING : CODEX_LOCAL_COMPACTION_MIN_MISSING;
                 if (missing >= minMissing && missing * 2 >= localGap.expected) {
-                    if (dshHit) {
+                    if (dshHit && dshResendIsRekeyNotLanding(msgs.length, knownIdsBeforeLocalCompact.size)) {
+                        // #8567: a flat-or-larger resend that merely lost covered ids is a
+                        // CLIENT id re-key (dsh re-serializes history across a mid-conversation
+                        // model switch), not a landed compaction — a real landing replays only
+                        // the recent tail around ONE checkpoint message. Granting the rebase here
+                        // destroys the fold state and every later round replays the raw transcript.
+                        log("info", `[${sessionId}] dsh checkpoint framing present but the resend did not shrink (${msgs.length}/${knownIdsBeforeLocalCompact.size} message(s) >= 75%) — client id re-key, not a native compaction landing; keeping ACP fold state and re-anchoring instead (#8567)`);
+                    } else if (dshHit) {
                         // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
                         if (dshAuthored) session.metadata.dshAuthoredCheckpointLanded = true;
                         recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
@@ -574,8 +581,10 @@ export async function prepareResponses(
                         recordConflict(session, "native-compaction", `codex local auto-compaction: ${missing}/${localGap.expected} covered id(s) replaced by the compacted history; rebasing ACP state (#2372)`);
                         log("warn", `[${sessionId}] codex local auto-compaction detected (${localGap.matched}/${localGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372)`);
                     }
-                    markNativeCompactionBoundary(session);
-                    reconcileNativeCompactionBoundary(session);
+                    if (!(dshHit && dshResendIsRekeyNotLanding(msgs.length, knownIdsBeforeLocalCompact.size))) {
+                        markNativeCompactionBoundary(session);
+                        reconcileNativeCompactionBoundary(session);
+                    }
                 }
             }
         }
