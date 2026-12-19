@@ -2123,10 +2123,59 @@ test("#4254: shell.overlay upstream-unavailable pill polls /__bili/upstreams, re
     assert.ok(txt.includes("×9"), "row shows the consecutive-failure tally");
     assert.ok(txt.includes("约 60s 后重试"), "open circuit surfaces the retry ETA (zh)");
     assert.ok(txt.includes("1 个上游不可用"), "singular header for one upstream");
+    const tree = m.component() as ElementNode;
+    const style = tree.props?.style as Record<string, unknown>;
+    const dismiss = findButton(tree);
+    assert.deepEqual(
+        { position: style.position, top: style.top, right: style.right, hasDismiss: dismiss !== undefined },
+        { position: "absolute", top: "var(--dsh-frame-overlay-top, 20px)", right: 16, hasDismiss: true },
+    );
+    assert.equal(dismiss?.props?.["aria-label"], "关闭上游告警");
+    (dismiss?.props?.onClick as () => void)();
+    assert.equal(m.component(), null, "the close button dismisses the current report");
+    intervals[0].fn();
+    await tick();
+    assert.equal(m.component(), null, "an unchanged poll does not resurrect a dismissed report");
     assert.equal(intervals.length, 1, "one poll loop while mounted");
     assert.equal(intervals[0].delay, 10000, "poll cadence is 10s");
     m.runCleanups();
     assert.deepEqual(intervals, [], "unmount cancels the poll loop");
+
+    // Dismiss identity is the INCIDENT (host|kind|errno), not the live tally: a
+    // growing failure count on the SAME downed upstream must not resurrect a
+    // dismissed banner — otherwise the close button is defeated while the upstream
+    // keeps failing in the pre-circuit window (where the count still increments).
+    let tally = 9;
+    const d = await mountClient({
+        __BILI__: { origin: ORIGIN },
+        fetch: async (url: string) => {
+            const u = String(url);
+            if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
+            if (u.endsWith("/__bili/upstreams")) {
+                tally += 1;
+                return { ok: true, json: async () => ({ upstreams: [{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: tally, firstSeen: 0, lastSeen: 0, circuit: null }] }) };
+            }
+            throw new Error(`unexpected fetch: ${u}`);
+        },
+        setTimeout,
+        clearTimeout,
+        setInterval: fakeSetInterval,
+        clearInterval: fakeClearInterval,
+    }, "shell.overlay");
+    d.resetHooks();
+    d.component();
+    await tick();
+    const dDismiss = findButton(d.component() as ElementNode);
+    assert.ok(dDismiss !== undefined, "banner renders with a close control before dismissal");
+    (dDismiss.props?.onClick as () => void)();
+    assert.equal(d.component(), null, "dismissed");
+    // The prior case's deepEqual(intervals, []) narrowed the shared array to
+    // never[] in the type system; this mount re-registered the sole poll loop.
+    const dPoll: () => void = (intervals as Array<{ id: number; delay: number; fn: () => void }>)[0].fn;
+    dPoll();
+    await tick();
+    assert.equal(d.component(), null, "a growing tally on the same incident does not resurrect the banner");
+    d.runCleanups();
 
     // Healthy: empty report ⇒ the banner dismisses (renders null).
     const h = await mountOverlay([]);
