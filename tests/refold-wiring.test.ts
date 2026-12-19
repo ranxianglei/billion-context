@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { resolveDecompress } from "../src/decompress-shared.ts";
 import { applyRanges } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
-import { createCore, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
+import { createCore, defaultConfig, defaultCountTokens, type Config, type CoreMessage } from "acp-kernel";
 import { getSession } from "../src/session.ts";
 
 /**
@@ -129,4 +129,66 @@ test("negative control: without the restore, re-compressing a consumed span is s
     assert.equal(after.summary, "First summary: messages 1-2 covered the initial phase in detail.", "summary untouched");
     assert.match(out, /already compressed/, `rejected with the already-compressed diagnostic: ${out}`);
     assert.ok(!/Compressed m00001–m00002 → 1 block\(s\)/.test(out), "no in-place update without the flag");
+});
+
+test("#8823 refusal receipt discloses the refold overlap with exact measured numbers", () => {
+    const { ctx, session, block } = compressARange();
+    resolveDecompress({ blockId: block.blockId }, ctx as never);
+    ctx.messages = [];
+    ctx.compressMessages = [];
+    const original = session.state.blocks.find((b) => b.blockId === block.blockId)!.summary;
+    const growSummary = "Refolded summary that is deliberately much longer than the one it replaces so the net context change goes negative.";
+    const prevTok = defaultCountTokens(original);
+    const growTok = defaultCountTokens(growSummary);
+    const delta = prevTok - growTok;
+    assert.ok(delta < 0, "setup: the refold must grow");
+    const out = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: growSummary }] }), ctx as never);
+    assert.equal(out.outcome, "refused");
+    // Exact model-visible string (§7.3: every number the model can anchor on
+    // is pinned): historical prefix untouched, then the #8823 overlap
+    // sentence inside the brackets, repeatGuard empty on first occurrence.
+    const expected = `[Compression refused: no net shrink — the summary you supplied is not smaller than the range it replaces (committing it would grow the context by ${-delta} token(s)). Nothing was folded: no block was created and the context prefix/cache were left untouched. Do not re-issue this same range and summary; supply a much shorter summary for the range, target a larger span so the summary shrinks it, or continue your task without compressing. Overlap: 1 touched block(s) replace existing summaries totalling ${prevTok} token(s) (refold delta ${delta} token(s) — refolding them with a longer summary contributes to the growth).]`;
+    assert.equal(out.text, expected);
+});
+
+test("#8823 pure new-fold refusal keeps the historical receipt byte-identical (no Overlap sentence)", () => {
+    const { core, config, session } = makeCtx();
+    const msgs: CoreMessage[] = [];
+    for (let i = 0; i < 12; i++) {
+        msgs.push({
+            id: `h_${i}`,
+            role: i % 2 === 0 ? "user" : "assistant",
+            contentType: "text",
+            text: `\x3cacp tokens="2K" type="text"\x3em${String(i + 1).padStart(5, "0")}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(3000)}`,
+        });
+    }
+    const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
+    session.state = turn.state;
+    const ctx = { core, config, messages: turn.messages, session, log: () => undefined };
+    const bloated = "Bloated summary. ".repeat(400);
+    const out = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: bloated }] }), ctx as never);
+    assert.equal(out.outcome, "refused", `bloated new fold must refuse: ${out.text}`);
+    assert.equal(out.reason, "gate:no-net-shrink");
+    assert.ok(!out.text.includes("Overlap:"), "no refold happened — no overlap sentence");
+    assert.ok(!out.text.includes("Negative-balance"), "single range — no per-range sentence");
+    assert.ok(out.text.endsWith("or continue your task without compressing.]"), `historical receipt ending intact: ${out.text}`);
+});
+
+test("#8823 mixed batch receipt names the negative range ordinally and discloses overlap", () => {
+    const { ctx, session, block } = compressARange();
+    resolveDecompress({ blockId: block.blockId }, ctx as never);
+    // messages stay on the wire view so the profitable m00003–m00004 new fold
+    // has material; the hugely growing refold of m00001–m00002 sinks the batch.
+    const growSummary = "Refolded summary that is deliberately enormous, far longer than the tiny summary it replaces, so this range nets deeply negative while its sibling range would profit. ".repeat(40);
+    const out = applyRanges(parseCompressInput({
+        content: [
+            { startId: "m00003", endId: "m00004", summary: "Tiny." },
+            { startId: "m00001", endId: "m00002", summary: growSummary },
+        ],
+    }), ctx as never);
+    assert.equal(out.outcome, "refused", `mixed batch must refuse all-or-nothing: ${out.text}`);
+    assert.equal(out.reason, "gate:no-net-shrink");
+    assert.match(out.text, /Negative-balance range\(s\): the 2nd range\(s\) you supplied net <= 0 token\(s\) while another range netted positive/);
+    assert.match(out.text, /Overlap: 1 touched block\(s\) replace existing summaries totalling \d+ token\(s\) \(refold delta -\d+ token\(s\) — refolding them with a longer summary contributes to the growth\)\./);
+    assert.equal(session.state.blocks.length, 1, "nothing committed — the profitable sibling did not land either");
 });
