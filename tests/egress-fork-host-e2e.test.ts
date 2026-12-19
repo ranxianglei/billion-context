@@ -34,7 +34,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
-import { _resetSessionsForTest, peekSession } from "../src/session.ts";
+import { _resetSessionsForTest, peekSession, preCompactionArchiveOf } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { setLogCapture } from "../src/logger.ts";
@@ -1054,6 +1054,60 @@ test("#8876: a client-side fold (native compaction + reported boundary, then a r
         for (const ref of pruned) {
             assert.ok(deadRefs!.includes(ref), `#3302: pruned ref ${ref} is tombstoned in deadRefs`);
         }
+    } finally {
+        await h.close(h.store);
+    }
+});
+
+// #8876 + review-A follow-up: the fold path must archive a compressTool block,
+// not just re-anchor the ledger. Pre-fix (boundary consumed during the handshake)
+// applyCompactionArchive early-returned, so a block whose sources left the
+// shortened history was never deactivated/archived. syncBlocks deactivates it
+// (covered ids gone, not a fresh fold), then applyCompactionArchive archives it.
+test("#8876 T14: a native fold over a compressTool block archives the block into preCompactionArchive (the fold path runs applyCompactionArchive, not just re-anchors)", async () => {
+    const logs: string[] = [];
+    const BLOCK_SUMMARY = "T14 block summary: folded the middle cells server-side. " + "z".repeat(64);
+    const NATIVE = "T14 native fold summary: the host compacted natively. " + "w".repeat(64);
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "t14");
+        await settle(h.store, "t14");
+        const ustore = h.store.egressOpLogStore()!;
+        assert.equal(peekSession("t14")!.metadata.egressAuthority, true, "egress plane armed (precondition)");
+
+        // Create a compressTool block (active, covering HISTORY[1..3]).
+        const snap0 = await snapshotFull(h.origin, "t14");
+        const r2 = snap0.orderedMessages[1]!.ref!;
+        const r4 = snap0.orderedMessages[3]!.ref!;
+        await compressTool(h.origin, "t14", r2, r4, BLOCK_SUMMARY, "call-t14-b1");
+        await settle(h.store, "t14");
+
+        const sessPre = peekSession("t14")!;
+        assert.ok(sessPre.state.blocks.length >= 1, `precondition: compressTool created a block (got ${sessPre.state.blocks.length})`);
+        const blockId = sessPre.state.blocks[0]!.blockId;
+        assert.ok(sessPre.state.blocks[0]!.active, "precondition: the block is active before the native fold");
+
+        // Report a host-native compaction boundary, then re-send the SHORTENED branch.
+        const compactRes = await fetch(`${h.origin}/__bili/plugin/compact`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ conversationId: "t14" }),
+        });
+        assert.equal(compactRes.status, 200, `the boundary report landed: ${compactRes.status}`);
+
+        envState.delete("t14");
+        const foldedBranch = [HISTORY[0]!, { role: "assistant", content: NATIVE }, HISTORY[4]!];
+        await turn(h.base, "t14", foldedBranch);
+        await settle(h.store, "t14");
+
+        // The fold happened: the native summary is live in the ledger.
+        const flowAfter = ustore.egressStateView("t14");
+        const liveBytes = flowAfter.map((r) => r.bytes ?? "");
+        assert(liveBytes.some((b) => b.includes(NATIVE)), "the native fold summary is live after the reconciliation");
+
+        // The block is ARCHIVED — applyCompactionArchive ran on the fold path.
+        const archive = preCompactionArchiveOf(peekSession("t14")!);
+        assert.ok(archive[blockId], `the compressTool block must be archived into preCompactionArchive on the native fold (archive keys=${JSON.stringify(Object.keys(archive))}, blockId=${blockId})`);
     } finally {
         await h.close(h.store);
     }
