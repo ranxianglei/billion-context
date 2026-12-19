@@ -175,18 +175,21 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         discarded = true;
         messages.clear();
     };
+    const messageSize = (message: CoreMessage, textBytes = Buffer.byteLength(message.text ?? "")): number =>
+        textBytes + Buffer.byteLength(message.toolName ?? "") + Buffer.byteLength(message.toolCallId ?? "") + 128;
     const put = (key: string, message: CoreMessage, textBytes?: number, lastCodeUnit?: number) => {
         if (discarded) return;
         const previous = messages.get(key);
         const text = message.text ?? "";
         const measuredTextBytes = textBytes ?? Buffer.byteLength(text);
-        const size = measuredTextBytes + Buffer.byteLength(message.toolName ?? "") + Buffer.byteLength(message.toolCallId ?? "") + 128;
+        const size = messageSize(message, measuredTextBytes);
         bytes += size - (previous?.bytes ?? 0);
         if (bytes > HANDOFF_REPLY_MAX_BYTES) { discard(); return; }
         messages.set(key, { message, bytes: size, textBytes: measuredTextBytes, lastCodeUnit: lastCodeUnit ?? text.charCodeAt(text.length - 1) });
         dirty = true;
     };
     return {
+        get discarded() { return discarded; },
         append(key: string, contentType: "text" | "reasoning", text: string) {
             if (!text || discarded) return;
             const previous = messages.get(key);
@@ -206,6 +209,17 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             put(key, { id: `reply_${key}`, role: "assistant", contentType: "text", text });
         },
         replace(next: CoreMessage[], keys?: ReadonlyMap<CoreMessage, string>) {
+            if (discarded) return;
+            let replacementBytes = 0;
+            for (const message of next) {
+                replacementBytes += messageSize(message);
+                if (replacementBytes > HANDOFF_REPLY_MAX_BYTES) {
+                    // Discard folds the previously captured prefix into the
+                    // published RID. It must run before clearing that prefix.
+                    discard();
+                    return;
+                }
+            }
             const previous = [...messages.entries()];
             messages.clear();
             bytes = 0;
@@ -605,6 +619,7 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
     if (!reply) return;
     try {
         if (json.error || (protocol === "responses" && json.status && json.status !== "completed")) { reply.discard(); return; }
+        const normalizedTextKeys = responseTextKeys && new Map(responseTextKeys);
         let messages: CoreMessage[];
         if (protocol === "openai") {
             const message = (json.choices as Array<{ message?: unknown }> | undefined)?.[0]?.message;
@@ -612,7 +627,15 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
         } else if (protocol === "anthropic") {
             messages = anthropicToCore({ messages: [json] } as Parameters<typeof anthropicToCore>[0]).msgs;
         } else if (protocol === "responses") {
-            messages = responsesToCore({ input: json.output } as Parameters<typeof responsesToCore>[0]).msgs;
+            const items = Array.isArray(json.output) ? json.output.map((item: Record<string, unknown> | null) => {
+                if (item?.type !== "message" || item.role !== "assistant" || !Array.isArray(item.content)) return item;
+                if (!item.content.some((part) => part?.type === "text")) return item;
+                const normalized = { ...item, content: item.content.map((part) => part?.type === "text" ? { ...part, type: "output_text" } : part) };
+                const key = normalizedTextKeys?.get(item);
+                if (key !== undefined) normalizedTextKeys?.set(normalized, key);
+                return normalized;
+            }) : json.output;
+            messages = responsesToCore({ input: items } as Parameters<typeof responsesToCore>[0]).msgs;
         } else if (protocol === "google") {
             const firstContent = (chunk: Record<string, unknown>) => (chunk?.candidates as Array<{ content?: unknown }> | undefined)?.[0]?.content;
             let content = firstContent(json);
@@ -634,8 +657,8 @@ export function captureHandoffJson(reply: HandoffReply | undefined, protocol: st
             messages = googleToCore({ contents: [content] } as Parameters<typeof googleToCore>[0]).msgs;
         } else return;
         const assistant = messages.filter((m) => m.role === "assistant");
-        const keys = responseTextKeys && new Map(assistant.flatMap((m) => {
-            const key = m.contentType === "text" ? responseTextKeys.get((m as BiliMessage).rawResponsesItem) : undefined;
+        const keys = normalizedTextKeys && new Map(assistant.flatMap((m) => {
+            const key = m.contentType === "text" ? normalizedTextKeys.get((m as BiliMessage).rawResponsesItem) : undefined;
             return key === undefined ? [] : [[m, key] as const];
         }));
         reply.replace(assistant, keys);

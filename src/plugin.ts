@@ -4918,6 +4918,8 @@ export async function pipePluginResponsesWithStrip(
     type ReplyPart = { output: number; content: number; itemId: unknown };
     let firstReplyPart: ReplyPart | undefined;
     let citedPart: (ReplyPart & { tag: string; text: string }) | undefined;
+    const isReplyTextPart = (part: { type?: unknown } | null | undefined): boolean =>
+        part?.type === "output_text" || part?.type === "text";
     const matchesReplyPart = (part: ReplyPart, output: number, content: number, itemId: unknown): boolean =>
         part.content === content && (part.itemId != null && itemId != null ? part.itemId === itemId : part.output === output);
     const reserveReplyItem = (index: number, bytes: number): boolean => {
@@ -4939,7 +4941,7 @@ export async function pipePluginResponsesWithStrip(
             snapshot.content.forEach((part, at) => {
                 if (part == null) return;
                 const prior = content[at];
-                content[at] = part.type === "output_text" && (part.text == null || part.text === "") && citedPart && matchesReplyPart(citedPart, output, at, snapshot.id)
+                content[at] = isReplyTextPart(part) && (part.text == null || part.text === "") && citedPart && matchesReplyPart(citedPart, output, at, snapshot.id)
                     ? { ...part, text: prior?.text || citedPart.text }
                     : part;
             });
@@ -4948,7 +4950,16 @@ export async function pipePluginResponsesWithStrip(
     };
     const saveReplySnapshot = (index: number, snapshot: Record<string, unknown>): void => {
         const item = mergeReplyItem(replyItems.get(index), snapshot, index);
-        if (reserveReplyItem(index, Buffer.byteLength(JSON.stringify(item)))) replyItems.set(index, item);
+        if (!reserveReplyItem(index, Buffer.byteLength(JSON.stringify(item)))) return;
+        replyItems.set(index, item);
+        // Done frames may be held until a terminal event. Keep an accepted
+        // revision before a later frame can overflow and fold the cited row.
+        if (item.type === "message" && item.role === "assistant" && citedPart && matchesReplyPart(citedPart, index, citedPart.content, item.id) && Array.isArray(item.content)) {
+            const part = item.content[citedPart.content];
+            if (isReplyTextPart(part) && typeof part.text === "string" && part.text) {
+                reply?.setText(`responses_${citedPart.output}_${citedPart.content}`, part.text);
+            }
+        }
     };
     const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false): void => {
         if (!reply || replyDropped || !text) return;
@@ -5118,10 +5129,48 @@ export async function pipePluginResponsesWithStrip(
     // dirty content, and distinctGeneration:true would mint a second rid for
     // identical content — a dangling ledger row the wire never references.
     let replySaved = false;
+    // The wire tagger mutates text and annotation offsets in place.
+    const copyReplyPart = (part: unknown): unknown => {
+        if (!part || typeof part !== "object") return part;
+        const copy = { ...part } as Record<string, unknown>;
+        if (Array.isArray(copy.annotations)) {
+            copy.annotations = copy.annotations.map((annotation) => annotation && typeof annotation === "object" ? { ...annotation } : annotation);
+        }
+        return copy;
+    };
+    const captureDoneEvent = (ev: Record<string, unknown>): void => {
+        if (replyDropped || reply?.discarded || replySaved) return;
+        const output = Number(ev.output_index ?? 0);
+        if (ev.type === "response.output_item.done" && ev.item && typeof ev.item === "object") {
+            const item = ev.item as Record<string, unknown>;
+            const snapshot = Array.isArray(item.content)
+                ? { ...item, content: item.content.map(copyReplyPart) }
+                : item;
+            saveReplySnapshot(output, snapshot);
+        } else if (ev.type === "response.output_text.done" || ev.type === "response.content_part.done") {
+            const at = Number(ev.content_index ?? 0);
+            if (!Number.isInteger(at) || at < 0 || at > 10000) return;
+            const part = ev.type === "response.content_part.done" ? ev.part as Record<string, unknown> | undefined
+                : typeof ev.text === "string" ? { type: "output_text", text: ev.text } : undefined;
+            if (!isReplyTextPart(part)) return;
+            const content: unknown[] = [];
+            content[at] = copyReplyPart(part);
+            saveReplySnapshot(output, { id: ev.item_id ?? replyItems.get(output)?.id, type: "message", role: "assistant", content });
+        }
+    };
     const citeEvent = (ev: Record<string, unknown>): boolean => {
         const type = ev.type;
         const output = Number(ev.output_index ?? 0);
         const content = Number(ev.content_index ?? 0);
+        if (type === "response.output_text.annotation.added" && citedPart) {
+            return matchesReplyPart(citedPart, output, content, ev.item_id) && shiftResponsesCitation(ev.annotation, citedPart.tag.length);
+        }
+        if (replyDropped || reply?.discarded) {
+            // The published RID now represents only the captured prefix.
+            // Forward upstream frames without manufacturing tagged snapshots.
+            if (citedPart) citedPart.text = "";
+            return false;
+        }
         if (type === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta) {
             if (citedPart && matchesReplyPart(citedPart, output, content, ev.item_id)) citedPart.text += ev.delta;
             if (firstReplyPart) return false;
@@ -5151,25 +5200,23 @@ export async function pipePluginResponsesWithStrip(
             }
             if (!matchesReplyPart(citedPart, out, at, itemId)) return false;
             const text = slot.text || citedPart.text;
+            if (!replySaved && type !== "response.completed" && type !== "response.incomplete" && type !== "response.failed") {
+                reply?.setText(`responses_${citedPart.output}_${at}`, text);
+            }
+            if (reply?.discarded) { citedPart.text = ""; return false; }
             slot.text = text;
             citedPart.text = text;
-            if (!replySaved && type !== "response.completed") reply?.setText(`responses_${citedPart.output}_${at}`, text);
             prependResponsesTextTag(slot, citedPart.tag);
             return true;
         };
         const citeItem = (item: Record<string, unknown> | undefined, out: number): boolean => {
             if (item?.type !== "message" || item.role !== "assistant" || !Array.isArray(item.content)) return false;
-            return item.content.some((part, at) => (part?.type === "output_text" || part?.type === "text") && cite(part, out, at, item.id));
+            return item.content.some((part, at) => isReplyTextPart(part) && cite(part, out, at, item.id));
         };
         if (type === "response.output_text.done") return cite(ev, output, content, ev.item_id);
-        if (type === "response.output_text.annotation.added" && citedPart) {
-            const sameItem = citedPart.itemId !== undefined && ev.item_id !== undefined
-                ? citedPart.itemId === ev.item_id : citedPart.output === output;
-            return sameItem && citedPart.content === content && shiftResponsesCitation(ev.annotation, citedPart.tag.length);
-        }
         if (type === "response.content_part.done") {
             const part = ev.part as Record<string, unknown> | undefined;
-            return part?.type === "output_text" && cite(part, output, content, ev.item_id);
+            return isReplyTextPart(part) && cite(part, output, content, ev.item_id);
         }
         if (type === "response.output_item.done") return citeItem(ev.item as Record<string, unknown> | undefined, output);
         if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") {
@@ -5180,7 +5227,11 @@ export async function pipePluginResponsesWithStrip(
     };
     const write = (s: string, cite = true): Promise<void> => {
         if (res.destroyed || res.writableEnded) return Promise.resolve();
-        if (reply && cite) s = mapReplyEvents(s, citeEvent);
+        if (reply && cite) s = mapReplyEvents(s, (event) => {
+            // Held done frames only affect the RID when released to the client.
+            captureDoneEvent(event);
+            return citeEvent(event);
+        });
         forwardedAny = true;
         if (!res.write(Buffer.from(s, "utf8"))) {
             return awaitDrain(res);
@@ -5609,19 +5660,6 @@ export async function pipePluginResponsesWithStrip(
                         let rebuild = hadEchoText || retryRewritePending();
                         if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
                         rewriteRetryIds(evOut);
-                        if (reply && !replyDropped) {
-                            const output = Number(evOut.output_index ?? 0);
-                            const at = Number(evOut.content_index ?? 0);
-                            const part = evOut.part as Record<string, unknown> | undefined;
-                            const text = type === "response.output_text.done" ? evOut.text : part?.type === "output_text" ? part.text : undefined;
-                            if (type === "response.output_item.done" && evOut.item && typeof evOut.item === "object") {
-                                saveReplySnapshot(output, evOut.item as Record<string, unknown>);
-                            } else if (typeof text === "string" && Number.isInteger(at) && at >= 0 && at <= 10000) {
-                                const content: unknown[] = [];
-                                content[at] = type === "response.content_part.done" ? part : { type: "output_text", text };
-                                saveReplySnapshot(output, { id: evOut.item_id ?? replyItems.get(output)?.id, type: "message", role: "assistant", content });
-                            }
-                        }
                         const doneText = responsesEventText(evOut, true);
                         heldVisibleChars += doneText.length;
                         answerProse += doneText;
@@ -5684,7 +5722,7 @@ export async function pipePluginResponsesWithStrip(
                         heldEvents = [];
                         heldVisibleChars = 0;
                         rewriteRetryIds(evOut);
-                        if (type === "response.completed" && reply && !replyDropped) {
+                        if (!replySaved && (type === "response.completed" || citedPart) && reply && !replyDropped && !reply.discarded) {
                             // Full snapshots replace the parts they carry. Keep
                             // previously delivered text when a projection omits it.
                             const items = [...replyItems.entries()].sort(([a], [b]) => a - b);
@@ -5706,22 +5744,30 @@ export async function pipePluginResponsesWithStrip(
                                 if (isCited) {
                                     textKeys.set(clean, `responses_${anchor.output}_${anchor.content}`);
                                 } else if (!anchor) {
-                                    const at = item.content.findIndex((part: { type?: string; text?: string } | null | undefined) => (part?.type === "output_text" || part?.type === "text") && typeof part.text === "string" && part.text);
+                                    const at = item.content.findIndex((part: { type?: string; text?: string } | null | undefined) => isReplyTextPart(part) && typeof part?.text === "string" && part.text);
                                     if (at !== -1) textKeys.set(clean, `responses_${index}_${at}`);
                                 }
                                 return clean;
                             });
-                            captureHandoffJson(reply, "responses", { ...response, output: captureOutput }, textKeys);
+                            // Incomplete and failed replies only fold the published
+                            // row below, but still need the full snapshot size check.
+                            captureHandoffJson(reply, "responses", type === "response.completed"
+                                ? { ...response, output: captureOutput }
+                                : { output: captureOutput }, textKeys);
                             // A host may replace accumulated deltas with the terminal
                             // projection. Restore an omitted cited part there too.
-                            if (response && citedPart) {
+                            if (response && citedPart && !reply.discarded) {
                                 const anchor = citedPart;
                                 const match = (item: Record<string, unknown> | undefined, index: number) =>
                                     item?.type === "message" && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
                                 const projected = Array.isArray(response.output) ? response.output : [];
-                                const projectedItem = projected.find(match);
-                                if (!projectedItem?.content?.[anchor.content]?.text && output.some(match)) {
+                                const projectedIndex = projected.findIndex(match);
+                                const mergedItem = output.find(match);
+                                if (mergedItem && projectedIndex < 0) {
                                     response.output = output;
+                                    rebuild = true;
+                                } else if (mergedItem && Array.isArray(mergedItem.content) && mergedItem.content.some((part: unknown, at: number) => part !== projected[projectedIndex]?.content?.[at])) {
+                                    response.output = projected.map((item, index) => index === projectedIndex ? mergedItem : item);
                                     rebuild = true;
                                 }
                             }
