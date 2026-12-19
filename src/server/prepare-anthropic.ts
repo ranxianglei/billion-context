@@ -301,14 +301,14 @@ export async function prepareAnthropic(
                 const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
                 const pg = wirePinGroups(prefix);
                 if (pg !== null) {
-                    const tailConv = anthropicToCore({ ...parsed, messages: entries });
+                    const tailConv = anthropicToCore({ ...parsed, messages: entries }, { egressPlaneOn: egressPlaneGateOn() });
                     envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
                 }
                 parsed.messages = [...coreToAnthropic(prefix), ...entries];
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.messages as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
-        const converted = anthropicToCore(parsed);
+        const converted = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         const cacheControls = converted.cacheControls;
         originalMessages = msgs;

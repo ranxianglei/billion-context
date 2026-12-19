@@ -83,13 +83,19 @@ const flowRows = (st: EgressOpLogStore, sid: string) =>
 
 /** The kernel h_ shape (deriveMessageId): "h_" + 16 hex. */
 const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
+/** #8908: the ingress rid tag — the kernel-visible citation tag carrying a row's
+ *  server-assigned rid (m<rid>). Production rows always carry it (assigned at
+ *  ingress before the kernel); these unit tests bypass ingress, so they stamp it
+ *  explicitly to exercise the rid-only binding. */
+const TAG = (rid: number, tokens = 177) =>
+    `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 
 test("record-at-generation: the orphan lands with an EMPTY msgid (no #8452 fault)", () => {
     const st = openStore();
     const sid = "s-orphan-record";
     // Generation: the client asked, the model answered. The answer is recorded
     // the instant it is minted — msgid empty, canonical id only in bytes.id.
-    turn(st, sid, [M("u1", "q"), orphan(H(5), "the answer")]);
+    turn(st, sid, [M("u1", TAG(1) + "q"), orphan(H(5), "the answer")]);
     const rows = flowRows(st, sid);
     const assistant = rows.find((r) => r.row_type === "I" && r.rid > 0 && r.msgid !== "");
     // The orphan row IS present, with msgid="" (blank) — it never carries h_.
@@ -103,12 +109,12 @@ test("reconcile: the echoed h_ row matches the recorded orphan — same row, no 
     const st = openStore();
     const sid = "s-orphan-reconcile";
     // Generation.
-    turn(st, sid, [M("u1", "q"), orphan(H(5), "the answer")]);
+    turn(st, sid, [M("u1", TAG(1) + "q"), orphan(H(5), "the answer")]);
     const before = flowRows(st, sid);
     // Echo: the client resends the conversation; the kernel re-mints H(5) from
     // the content and it arrives as the row's msgid. Without the reconcile this
     // h_ would reach the log and #8452 would 400 the whole request.
-    turn(st, sid, [M("u1", "q"), M(H(5), "the answer", "assistant")]);
+    turn(st, sid, [M("u1", TAG(1) + "q"), M(H(5), "the answer", "assistant")]);
     const after = flowRows(st, sid);
     // The echo added NO new flow rows: the orphan reconciled to the echoed row
     // (structural-key match, bytes identical → no op). No spurious U, no D.
@@ -119,12 +125,12 @@ test("reconcile: the echoed h_ row matches the recorded orphan — same row, no 
 test("reconcile: orphan bytes stay stable across a second echo (idempotent, still no fault)", () => {
     const st = openStore();
     const sid = "s-orphan-idempotent";
-    turn(st, sid, [M("u1", "q"), orphan(H(5), "the answer")]);
+    turn(st, sid, [M("u1", TAG(1) + "q"), orphan(H(5), "the answer")]);
     const before = flowRows(st, sid);
     // Two echoes (e.g. a retry) — both reconcile to the same orphan, neither
     // adds a row, neither faults.
-    turn(st, sid, [M("u1", "q"), M(H(5), "the answer", "assistant")]);
-    turn(st, sid, [M("u1", "q"), M(H(5), "the answer", "assistant")]);
+    turn(st, sid, [M("u1", TAG(1) + "q"), M(H(5), "the answer", "assistant")]);
+    turn(st, sid, [M("u1", TAG(1) + "q"), M(H(5), "the answer", "assistant")]);
     assert.equal(flowRows(st, sid).length, before.length);
 });
 
@@ -134,7 +140,7 @@ test("generation hook: recordEgressGenerationOrphan lands the reply as an empty-
     const st = openStore();
     const sid = "s-gen-hook-orphan";
     // First a normal request turn records the user message.
-    turn(st, sid, [M("u1", "q")]);
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
     // Generation: the server-minted reply is recorded the instant it is minted
     // (NOT via a client turn) — empty msgid, canonical id only in bytes.id.
     recordEgressGenerationOrphan({
@@ -152,7 +158,7 @@ test("generation hook: recordEgressGenerationOrphan lands the reply as an empty-
 test("generation hook: the echoed reply reconciles to the generated orphan (end-to-end, no fault)", () => {
     const st = openStore();
     const sid = "s-gen-hook-reconcile";
-    turn(st, sid, [M("u1", "q")]);
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
     recordEgressGenerationOrphan({
         store: st,
         sessionId: sid,
@@ -162,7 +168,7 @@ test("generation hook: the echoed reply reconciles to the generated orphan (end-
     const before = flowRows(st, sid);
     // Echo: the client resends the conversation; the kernel re-mints H(9) as the
     // row's msgid. The reconcile blanks it onto the recorded orphan — same row.
-    turn(st, sid, [M("u1", "q"), M(H(9), "the answer", "assistant")]);
+    turn(st, sid, [M("u1", TAG(1) + "q"), M(H(9), "the answer", "assistant")]);
     const after = flowRows(st, sid);
     assert.equal(after.length, before.length, `echo must reconcile silently, got new rows: ${JSON.stringify(after.slice(before.length))}`);
     for (const r of after) assert.ok(!r.msgid.startsWith("h_"), `h_ id leaked onto the log: ${r.msgid}`);
@@ -171,7 +177,7 @@ test("generation hook: the echoed reply reconciles to the generated orphan (end-
 test("generation hook: a save() retry does not duplicate the orphan (idempotent)", () => {
     const st = openStore();
     const sid = "s-gen-hook-idempotent";
-    turn(st, sid, [M("u1", "q")]);
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
     recordEgressGenerationOrphan({ store: st, sessionId: sid, message: orphan(H(9), "the answer"), nowMs: (now += 1_000) });
     const before = flowRows(st, sid);
     recordEgressGenerationOrphan({ store: st, sessionId: sid, message: orphan(H(9), "the answer"), nowMs: (now += 1_000) });
@@ -208,7 +214,7 @@ test("policy (#8751): a host session records a capture-time reply row (msgid=\"\
     const sid = session.id;
     session.stats.requests = 1;
     // Host request turn: the ledger now holds a host msgid (u1).
-    turn(st, sid, [M("u1", "q")]);
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
     const before = flowRows(st, sid);
     const reply = createHandoffReply(session);
     reply.append("0", "text", "the answer");
