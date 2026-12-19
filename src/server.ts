@@ -150,6 +150,7 @@ import {
     limitsReceiveBytes as knobLimitsReceiveBytes,
     limitsMaxMessages,
     limitsIngestBytes as knobLimitsIngestBytes,
+    egressPlaneGateOn,
     logRetentionPolicy as knobLogRetentionPolicy,
     noCompressPrompt as knobNoCompressPrompt,
     noInjectTool as knobNoInjectTool,
@@ -1614,7 +1615,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 log(
                     "info",
                     `[rollout] install ${rolloutId.slice(0, 8)} — ${gated
-                        .map((d) => `${d.feature}=${d.enabled ? "on" : "off"}(${d.source}, ${d.bucket}/${BP_MAX} vs ${d.percentBp}bp${d.base ? `, base ${d.base}` : ""})`)
+                        .map((d) => {
+                            if (d.feature === "egressPlane") return `egressPlane=${egressPlaneGateOn() ? "on" : "off"}(gate)`;
+                            return `${d.feature}=${d.enabled ? "on" : "off"}(${d.source}, ${d.bucket}/${BP_MAX} vs ${d.percentBp}bp${d.base ? `, base ${d.base}` : ""})`;
+                        })
                         .join(", ")}`,
                 );
             }
