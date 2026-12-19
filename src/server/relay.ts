@@ -2316,7 +2316,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 pluginBody = a;
                 dumpRaw = dumpStreamToFile(b, opts.dumpSse, `${Date.now()}-${safeSessionId(prepared.session.id)}-raw.sse`);
             }
-            if (prepared.stream) {
+            const googleJsonStream = prepared.protocol === "google" &&
+                (upstream.headers.get("content-type") ?? "").includes("application/json");
+            if (prepared.stream && !googleJsonStream) {
                 // #2328: what the pipes know about the upstream HTTP response —
                 // first attempt's status/content-type (a resolveFakeCompletion
                 // re-send is not reflected; the pipes' own diag says which

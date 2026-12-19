@@ -51,7 +51,7 @@ function foldBlock(tag: string, endRef: number, msgChars: number = 2000, log?: (
             id: `h_${tag}_${i}`,
             role: i % 2 === 0 ? "user" : "assistant",
             contentType: "text",
-            text: `\x3cacp tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(msgChars)}`,
+            text: `\x3cacp dir="req" tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(msgChars)}`,
         });
     }
     const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
@@ -78,7 +78,7 @@ function foldCcr() {
             id: `h_${i}`,
             role: i % 2 === 0 ? "user" : "assistant",
             contentType: "text",
-            text: `\x3cacp tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(2000)}`,
+            text: `\x3cacp dir="req" tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(2000)}`,
         });
     }
     const turn = core.processTurn({ messages: raw, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
@@ -265,7 +265,7 @@ test("#2204 endpoint: a failed export answers ok:true + outcome:failure (and suc
             id: `h_${i}`,
             role: i % 2 === 0 ? "user" : "assistant",
             contentType: "text",
-            text: `\x3cacp tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nEndpoint detail ${i}. ${"y".repeat(2000)}`,
+            text: `\x3cacp dir="req" tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nEndpoint detail ${i}. ${"y".repeat(2000)}`,
         });
     }
     const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });

@@ -58,7 +58,7 @@ const orphan = (id: string, text: string, role: "assistant" = "assistant") =>
     ({ ...M(id, text, role), orphan: true }) as EgressSourceMsg;
 /** The acp citation tag shape stampEgressOpCitations mints at record time (#8759, #8856) — the row's
  *  rid made visible on the wire. \x3c/\x3e escapes per the repo source rule. */
-const TAG = (rid: number, tokens = 177) => `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+const TAG = (rid: number, tokens = 177) => `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 
 let now = 1_000;
 function turn(
