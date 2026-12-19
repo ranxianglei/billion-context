@@ -705,26 +705,38 @@ export function buildAck(sessionId: string): string | undefined {
     // sitting at the front of the view, see its doc comment).
     const baseRid = currentBaseRid(sessionId);
     if (baseRid <= 0) return undefined;
-    // #8753 ①: persist the base on every successful ack — the client echoes
-    // this back on its next request and checkBaseMatches compares against the
-    // STORED value (sessions.egress_base_rid), not a re-derived one.
-    // The store demonstrably exists here (rows came from it), so a throw is a
-    // real write failure — surface it, never swallow silently (review #8753
-    // finding 3). Correctness holds either way, never silently wrong: while
-    // the stored base is still NULL the echo check skips and the handshake
-    // falls back to the live view walk; after a FAILED write on a session
-    // that already had one, the echo check compares the client's fresh echo
-    // against the stale stored value and 400s envelope_base_mismatch
-    // (visible) — the client drops its ack on that fault (review F2) and
-    // the next `base` handshake re-aligns from the recorded prefix. A
-    // persistently failing write therefore degrades the session to visible
-    // fault loops, never to a silent wrong base.
+    // #8833: building the ack does NOT persist the base. buildAck runs at
+    // prepare time, before the upstream reply exists; persisting here
+    // advanced the stored base on turns whose ack header never reached
+    // the client (aborted / model-switch / non-2xx), so the next append
+    // echoed the stale base it actually held and ate a spurious
+    // envelope_base_mismatch. The relay persists via persistAckBase at
+    // the moment it commits the ack header on a 2xx response — the same
+    // event the client records the ack from (200 + x-bili-ack).
+    return `${baseRid}`;
+}
+
+/** #8833: persist the acked base (sessions.egress_base_rid, #8753 ①) —
+ *  called by the relay ONLY when it commits the x-bili-ack header on a
+ *  2xx response, never at prepare time (see buildAck). A write failure is
+ *  warned, never swallowed silently: while the stored base is still NULL
+ *  the echo check skips and the handshake falls back to the live view
+ *  walk; after a FAILED write on a session that already had one, the
+ *  client's fresh echo compares against the stale stored value and 400s
+ *  envelope_base_mismatch (visible) — the client drops its ack on that
+ *  fault and the next `base` handshake re-aligns from the recorded
+ *  prefix. A persistently failing write therefore degrades the session
+ *  to visible fault loops, never to a silent wrong base. */
+export function persistAckBase(sessionId: string, ack: string): void {
+    const baseRid = Number(ack);
+    if (!Number.isInteger(baseRid) || baseRid <= 0) return;
+    const st = getStore()?.egressOpLogStore();
+    if (!st) return;
     try {
         st.setEgressBaseRid(sessionId, baseRid);
     } catch (err) {
         loggerLog("warn", `[envelope][${sessionId}] persisting the acked base rid ${baseRid} failed: ${err instanceof Error ? err.message : String(err)} — the echo check will fall back to the live view walk until it succeeds`);
     }
-    return `${baseRid}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
