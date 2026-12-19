@@ -42,7 +42,7 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, upsertEgressRows, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
@@ -107,202 +107,6 @@ export class EgressInvariantFaultError extends Error {
     }
 }
 
-// One warn per (session, element) for the D-gate's part-trim exemption
-// (T1 review finding 9).
-const EGRESS_PARTTRIM_LOGGED = new Set<string>();
-// #8098: one warn per (session, element) for the D-gate's compress-exchange
-// exemption — the kernel hides consumed compress calls once their fold
-// materializes (hideConsumedCompressCalls, #3769); the call/receipt rows
-// then D out of the recorded view. By design, not a deletion — but the
-// exemption must stay visible (T1 review finding 9).
-const EGRESS_COMPRESS_LOGGED = new Set<string>();
-// #8098: one warn per (session, element) for the D-gate's summary-carrier
-// exemption — carriers are the kernel's RENDERED projection of the block
-// ledger (reserved msgid prefix, client-unforgeable); fold reconciliation
-// re-derives the carrier set (a new fold supersedes/consolidates), so a
-// retired carrier D's out of the view without its content ever leaving the
-// ledger (flow is append-only, the block snapshot keeps the content).
-const EGRESS_CARRIER_LOGGED = new Set<string>();
-// #8439: one warn per (session, element) for the D-gate's hidden-compress-
-// exchange RESIDUE exemption — when the kernel hides a consumed compress
-// exchange (hideConsumedCompressCalls) the element's tool-call + receipt
-// retire, but a SPLIT element's non-tool head (reasoning/text) survives as
-// head-only residue (split→single is a structural shape change, so the diff
-// re-mints it under a fresh rid). When that residue leaves the view later
-// (#651 drops closed compress-turn reasoning; hosts trim volatile reasoning)
-// it matches no exemption — the exchange it belonged to retired batches
-// earlier. The exemption must stay visible (T1 review finding 9).
-const EGRESS_RESIDUE_LOGGED = new Set<string>();
-/** #8098: D-gate fault-path diagnostic log (one line per distinct deletion
- *  event; see the throw site in assertEgressOpsInvariants). */
-const EGRESS_FAULT_DIAG_LOGGED = new Set<string>();
-
-/** Parse a ledger row's bytes (normalized core JSON) — undefined on any
- *  parse failure (the row keeps its pre-#8098 behavior: no exemption). */
-function egressRowCore(bytes: string): Record<string, unknown> | undefined {
-    try {
-        const o: unknown = JSON.parse(bytes);
-        return typeof o === "object" && o !== null && !Array.isArray(o)
-            ? (o as Record<string, unknown>)
-            : undefined;
-    } catch {
-        return undefined;
-    }
-}
-
-/** #4289/#4307/#4521: every compress tool-result the proxy mints starts
- *  with one of these — success ("[Compressed …") or the refused / errored /
- *  no-op family. No other tool or client content can carry this shape (the
- *  receipt is the proxy tool's own message), so the prefix IS the identity. */
-const EGRESS_COMPRESS_RECEIPT_PREFIXES = [
-    "[Compressed",
-    "[Compression FAILED",
-    "[Compression refused",
-    "[Compression no-op",
-] as const;
-
-/** The compress-call half in any hosted dialect (#4289): the bare
- *  "compress" plus the MCP lanes' mcp__<server>__compress. Exported for the
- *  storage layer's flow probe (#8439) — the predicate must not drift. */
-export function egressIsCompressCallName(toolName: unknown): boolean {
-    return (
-        typeof toolName === "string" &&
-        (toolName === "compress" || /^mcp__[a-z0-9]+__compress$/i.test(toolName))
-    );
-}
-
-/** Per-D-run scan of the compress exchange the kernel hid: the call
- *  element's msgid (its thinking/text part rows carry no toolName — only the
- *  tool-call part does, so the element's other rows are matched by msgid) +
- *  the call ids (to pair a receipt whose call row sits OUTSIDE the run —
- *  covered by the fold, not D'd here). */
-function egressCompressExchangeOf(rows: readonly EgressViewRow[]): {
-    callMsgids: Set<string>;
-    callToolIds: Set<string>;
-} {
-    const callMsgids = new Set<string>();
-    const callToolIds = new Set<string>();
-    for (const r of rows) {
-        const c = egressRowCore(r.bytes);
-        if (!c) continue;
-        if (c.contentType === "tool-call" && egressIsCompressCallName(c.toolName)) {
-            callMsgids.add(r.msgid);
-            if (typeof c.toolCallId === "string" && c.toolCallId) callToolIds.add(c.toolCallId);
-        }
-    }
-    return { callMsgids, callToolIds };
-}
-
-/** True when the row is a hidden compress-exchange row: any row of the
- *  compress call element, or the receipt half (a receipt-prefix text, or a
- *  tool-result paired with a call id from the same run). */
-function egressIsCompressExchangeRow(
-    r: EgressViewRow,
-    ex: { callMsgids: Set<string>; callToolIds: Set<string> },
-): boolean {
-    if (ex.callMsgids.has(r.msgid)) return true;
-    const c = egressRowCore(r.bytes);
-    if (!c || c.contentType !== "tool-result") return false;
-    const text = c.text;
-    if (typeof text === "string" && EGRESS_COMPRESS_RECEIPT_PREFIXES.some((p) => text.startsWith(p))) {
-        return true;
-    }
-    return typeof c.toolCallId === "string" && ex.callToolIds.has(c.toolCallId);
-}
-
-/** #8098 (owner ruling 2026-12-02): the HARD ASSERTIONS on an armed turn's
- * op batch — every check runs BEFORE anything is written (the batch is
- * all-or-nothing; a fault throws and egressAppendTurn never runs):
- *
- *  U — retired as a CHECK here: recordEgressTurn's no-U drop (now
- *      unconditional after the #8767 freeze retirement) removes every
- *      non-system U before this gate runs, so there is nothing left to
- *      assert. The system row's U (the designed cache-anchor refresh) passes
- *      through untouched.
- *  D — a ledger row may vanish from the view ONLY under one of the eight
- *      designed shapes: (1) a fold covers its ELEMENT (any of the element's
- *      wire ids — the part-level #pN OR the bare msgid — sits in the
- *      in-memory kernel block set, active OR superseded this turn; the
- *      superseded block is still in the state on its supersede turn).
- *      Element granularity, not row granularity: the rendered carrier
- *      replaces the whole element, so a mid-element fold start retires the
- *      uncovered head/prefix parts too (#8152);
- *      (2) the turn is a reanchor (create = the client's fresh truth; the
- *      old rows retire by diff); (3) a FORK/BRANCH/TRUNCATE — the run
- *      reaches the end of the prev view (the client re-pointed the session
- *      at a branch point; everything after it retires as one suffix run,
- *      #7658 T2/T8); (4) a CLIENT-SIDE FOLD — the host folded its own state
- *      (pi compaction, src/plugin.ts:3714) and the new summary carrier is
- *      inserted exactly where the middle run retired (its I op's `after`
- *      points at the row just before the run, #7658 T5); (5) a COMPRESS
- *      EXCHANGE the kernel hid after its fold materialized
- *      (hideConsumedCompressCalls, #3769: the compress call message + its
- *      receipt D out uncovered by design — call element by msgid, receipt
- *      by the [Compressed / [Compression FAILED|refused|no-op prefixes
- *      #4289/#4307/#4521 or a toolCallId paired with the call in the same
- *      run; T3/T5 incidents, #8098); (6) a SUMMARY CARRIER row the kernel
- *      re-rendered away — the kernel renders block summaries as rows under
- *      its RESERVED msgid prefix (validateMsgIds rejects it, so a client
- *      can never mint or delete one); when fold reconciliation re-derives
- *      the carrier set (a new fold supersedes/consolidates), the retired
- *      carrier D's out of the view while its content stays in the ledger
- *      (flow is append-only, the block snapshot keeps it). The kernel's
- *      own invariant judge exempts carriers ("exempt carrier=N");
- *      (7) a RESIDUE of a compress exchange the kernel hid in an EARLIER
- *      batch (#8439: hideConsumedCompressCalls retired the call + receipt,
- *      but the element's non-tool head survived as head-only residue; when
- *      #651 or a client volatile-trim retires that head too, the exchange is
- *      NOT in this run, the element has no surviving siblings, and no fold
- *      block ever covered the caller — so (1)/(5) cannot fire. The element's
- *      OWN flow history proves it was a compress exchange (the store's
- *      egressCompressCallRecorded probe); a store without the probe keeps the
- *      pre-#8439 set and the residue faults loud, never silent). Content-
- *      derived h_
- *      rows are exempt too: they were recorded by a DEGRADED record-only
- *      turn (pin failure — the one sanctioned non-authority write) and
- *      retiring them when the host-id truth returns IS the designed
- *      convergence (without the exemption one bail turn would 500 forever:
- *      the h_ rows re-appear in prev every turn and can never re-enter the
- *      pinned view). Any other disappearance = a client deleting history it
- *      was told to keep → EgressInvariantFaultError (500).
- *  I — a content-derived h_ id entering a HOST-ID session is only an
- *      incident when it RE-MINTS an existing row: the h_ row's content
- *      deep-equals a prev row's content (modulo the id the kernel re-minted
- *      and the volatile sidecar) = the disconnect remint (#8098 incident 2)
- *      → EgressIdentityFaultError (400 → the client reanchors and the ledger
- *      keeps its host ids — the session is NOT re-based under hash ids).
- *      An h_ row with NO content twin in prev is a legitimate fold
- *      re-derivation (the fold changed the content — #7983 gate contract:
- *      "h_ rows appear ONLY where the fold compressed"). Pure h_ legacy
- *      sessions (no host id ever recorded) are exempt — the rollout gate is
- *      install-global, so generic clients keep working. */
-/** Volatile sidecar fields dropped by the h_ twin check (the record JSON's
- *  `id` plus the fields the kernel re-stamps per request — none of them is
- *  message content). */
-const EGRESS_SIDEKEY_DROP = new Set(["id", "wireIndex", "ts", "ledgerSeq"]);
-function egressStableStringify(v: unknown): string {
-    if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
-    if (Array.isArray(v)) return `[${v.map(egressStableStringify).join(",")}]`;
-    const rec = v as Record<string, unknown>;
-    return `{${Object.keys(rec).sort().map((k) => `${JSON.stringify(k)}:${egressStableStringify(rec[k])}`).join(",")}}`;
-}
-/** Canonical content key for the h_ twin check: parse the record JSON, drop
- *  the volatile id/sidecar fields, stable-stringify. Non-object bytes (the
- *  system row is raw text) have no key — they can never be an incident twin.
- *  Returns undefined when the bytes are not a parseable object record. */
-function egressContentKey(bytes: string): string | undefined {
-    if (typeof bytes !== "string" || bytes.length === 0 || bytes.charCodeAt(0) !== 123 /* '{' */) return undefined;
-    let obj: unknown;
-    try {
-        obj = JSON.parse(bytes);
-    } catch {
-        return undefined;
-    }
-    if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return undefined;
-    const rec = obj as Record<string, unknown>;
-    for (const k of EGRESS_SIDEKEY_DROP) delete rec[k];
-    return egressStableStringify(rec);
-}
 /** Pull the canonical content-hash id (`bytes.id`) out of a recorded row's
  *  bytes. Used by the identity-only reconcile pass (#8953): the bytes id is
  *  the row's identity handle — an `r<rid>` id binds an echoed row to its
@@ -441,11 +245,6 @@ function assertEgressOpsInvariants(
     ops: EgressOp[],
     reanchor: boolean,
     blockLedger: EgressBlockLedgerInput | undefined,
-    /** #8439: probe — true when the element (msgid) has a compress tool-call
-     *  row in the FLOW HISTORY (recorded in an earlier batch). Optional: a
-     *  store without the probe keeps the pre-#8439 exemption set (a residue
-     *  retirement then faults, loud rather than silent). */
-    compressResidue?: (msgid: string) => boolean,
 ): void {
     // Ruling 2026-12-18 (egress rid-only): a U row is an ERROR on armed lanes —
     // accepted rows are frozen; the only legitimate U is the system row (rid 0,
@@ -707,14 +506,6 @@ export interface EgressOpLogStore {
      *  host-id guard so a FOLD that retires the host-id rows cannot demote a
      *  host session back to idless (the view-based check forgets them). */
     egressHasHostMsgid?(sessionId: string): boolean;
-    /** #8439: does the element (msgid) have a compress tool-call row in the
-     *  flow HISTORY (an I row recorded in any earlier batch)? The D-gate's
-     *  residue exemption probes this to tell "head of an exchange the kernel
-     *  hid earlier" from "arbitrary row vanished". Optional: a store without
-     *  it keeps the pre-#8439 exemption set (a residue retirement then
-     *  faults — loud, never silent). The production UnifiedStore implements
-     *  it. */
-    egressCompressCallRecorded?(sessionId: string, msgid: string): boolean;
     /** 2026-11-27 (row ids): highest rid issued in the flow (0 = none) —
      *  the allocator a turn's diff continues from. Optional: a shim without
      *  rid support diffs from 0 (a single-writer test store). */
@@ -895,15 +686,18 @@ function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boo
 // echo carries the same content with a different (or absent) tag. The
 // no-U drop loop discards these anyway; the chain guard must not fault on
 // them (a chain-declaring resend against a tagged ledger would otherwise
-// fault 400 on every echoed row). Id equality is required: an id change is
-// isServerIdMigrationU's business (or a genuine fault). Unparseable bytes
-// are NOT exempt (egressRecordBytesContentEq returns false) — a corrupt
-// resend still faults loudly.
+// fault 400 on every echoed row). Id equality is enforced by
+// egressRecordBytesContentEq itself — it keeps the bytes' id field, so an id
+// change is NOT content-equal and falls to isServerIdMigrationU (or a genuine
+// fault). The separate msgid-column check is retired with #8960: rid is the
+// identity and the msgid column is write-once metadata, so a rid-only U may
+// carry a msgid that differs from the bound row without being a tag-only echo.
+// Unparseable bytes are NOT exempt (egressRecordBytesContentEq returns false)
+// — a corrupt resend still faults loudly.
 function isTagOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
     if (op.type !== "U") return false;
     const prevRow = prev.find((r) => r.rid === op.rid);
     if (prevRow === undefined) return false;
-    if (prevRow.msgid !== op.msgid) return false;
     return egressRecordBytesContentEq(prevRow.bytes, op.bytes);
 }
 
@@ -1196,9 +990,10 @@ export function recordEgressTurn(args: {
     // is NEVER traversed, so the old D-gate's "the client deleted history it
     // was told to keep" fault (#8098) is retired with it (issue #8908 pt 5).
     // Retirement (D) is produced ONLY by the compress fold (#8896). The rid
-    // allocation + the three binding guards (msgid agreement, #8841 direction,
-    // #8841 fork cutoff) mirror diffEgressView exactly, so the number the
-    // ingress leg handed the kernel IS the number this leg claims.
+    // allocation + the two binding guards (#8841 direction, #8841 fork cutoff)
+    // mirror diffEgressView exactly, so the number the ingress leg handed the
+    // kernel IS the number this leg claims. The msgid-agreement guard is retired
+    // with #8960 (rid is the identity; the msgid column is write-once metadata).
     //
     // The REANCHOR (envelope cmd=create) path keeps diffEgressView's
     // force-retire: a create round re-anchors the session, retiring the prior
@@ -1299,24 +1094,7 @@ export function recordEgressTurn(args: {
     // assertEgressOpsInvariants; D only fold-or-reanchor / h_ never into a
     // host-id session). A fault throws here and egressAppendTurn never runs.
     if (args.armed) {
-        // #8439: memoized lazy probe for the D-gate's residue exemption —
-        // only built when the store can answer; the flow is static during
-        // the assertion (the batch has not been appended yet), so memoizing
-        // is safe. The call goes through `store` (never a detached method
-        // reference — the store method reads `this.db`).
-        const compressResidue = store.egressCompressCallRecorded
-            ? (() => {
-                const cache = new Map<string, boolean>();
-                return (msgid: string): boolean => {
-                    const hit = cache.get(msgid);
-                    if (hit !== undefined) return hit;
-                    const value = store.egressCompressCallRecorded!(sessionId, msgid);
-                    cache.set(msgid, value);
-                    return value;
-                };
-            })()
-            : undefined;
-        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, compressResidue);
+        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger);
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
