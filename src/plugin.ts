@@ -4915,6 +4915,11 @@ export async function pipePluginResponsesWithStrip(
     let replyBytes = 0;
     let replyDropped = false;
     let sawReplyDelta = false;
+    type ReplyPart = { output: number; content: number; itemId: unknown };
+    let firstReplyPart: ReplyPart | undefined;
+    let citedPart: (ReplyPart & { tag: string; text: string }) | undefined;
+    const matchesReplyPart = (part: ReplyPart, output: number, content: number, itemId: unknown): boolean =>
+        part.content === content && (part.itemId != null && itemId != null ? part.itemId === itemId : part.output === output);
     const reserveReplyItem = (index: number, bytes: number): boolean => {
         replyBytes += bytes - (replyItemBytes.get(index) ?? 0);
         if (replyBytes > HANDOFF_REPLY_MAX_BYTES) {
@@ -4927,22 +4932,22 @@ export async function pipePluginResponsesWithStrip(
         replyItemBytes.set(index, bytes);
         return true;
     };
-    const mergeReplyItem = (previous: Record<string, unknown> | undefined, snapshot: Record<string, unknown>): Record<string, unknown> => {
+    const mergeReplyItem = (previous: Record<string, unknown> | undefined, snapshot: Record<string, unknown>, output: number): Record<string, unknown> => {
         if (previous?.type !== "message" || snapshot.type !== "message" || !Array.isArray(previous.content)) return snapshot;
         const content = [...previous.content];
         if (Array.isArray(snapshot.content)) {
             snapshot.content.forEach((part, at) => {
                 if (part == null) return;
                 const prior = content[at];
-                content[at] = part.type === "output_text" && part.text === "" && prior?.type === "output_text" && prior.text
-                    ? { ...part, text: prior.text }
+                content[at] = part.type === "output_text" && part.text === "" && citedPart && matchesReplyPart(citedPart, output, at, snapshot.id)
+                    ? { ...part, text: prior?.text || citedPart.text }
                     : part;
             });
         }
         return { ...previous, ...snapshot, content };
     };
     const saveReplySnapshot = (index: number, snapshot: Record<string, unknown>): void => {
-        const item = mergeReplyItem(replyItems.get(index), snapshot);
+        const item = mergeReplyItem(replyItems.get(index), snapshot, index);
         if (reserveReplyItem(index, Buffer.byteLength(JSON.stringify(item)))) replyItems.set(index, item);
     };
     const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false): void => {
@@ -5107,8 +5112,6 @@ export async function pipePluginResponsesWithStrip(
         buf = "";
         return true;
     };
-    let citedPart: { output: number; content: number; itemId: unknown; tag: string } | undefined;
-    let firstReplyPart: { output: number; content: number; itemId: unknown } | undefined;
     // #8936 (review LOW-1): one save per stream, same gate as the chat pipe's
     // saveReply. A rule-violating upstream that repeats response.completed
     // would otherwise re-enter captureHandoffJson → replace() → save() with
@@ -5120,21 +5123,22 @@ export async function pipePluginResponsesWithStrip(
         const output = Number(ev.output_index ?? 0);
         const content = Number(ev.content_index ?? 0);
         if (type === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta) {
+            if (citedPart && matchesReplyPart(citedPart, output, content, ev.item_id)) citedPart.text += ev.delta;
             if (firstReplyPart) return false;
             firstReplyPart = { output, content, itemId: ev.item_id };
             const tag = reply?.mintEarly(`responses_${output}_${content}`);
             if (!tag) return false;
-            citedPart = { output, content, itemId: ev.item_id, tag };
+            citedPart = { output, content, itemId: ev.item_id, tag, text: ev.delta };
             ev.delta = tag + ev.delta;
             return true;
         }
         const cite = (slot: Record<string, unknown> | undefined, out: number, at: number, itemId: unknown): boolean => {
-            if (!slot || typeof slot.text !== "string" || !slot.text) return false;
+            if (!slot || typeof slot.text !== "string") return false;
             if (!citedPart) {
+                if (!slot.text) return false;
                 firstReplyPart ??= { output: out, content: at, itemId };
                 const first = firstReplyPart;
-                const sameItem = first.itemId != null && itemId != null ? first.itemId === itemId : first.output === out;
-                if (!sameItem || first.content !== at) return false;
+                if (!matchesReplyPart(first, out, at, itemId)) return false;
                 // Some compatible providers send the answer only in a full
                 // text event; it is still the first prose the host receives.
                 if (!sawReplyDelta && type !== "response.completed") {
@@ -5143,12 +5147,13 @@ export async function pipePluginResponsesWithStrip(
                 }
                 const tag = reply?.mintEarly(`responses_${first.output}_${at}`);
                 if (!tag) return false;
-                citedPart = { ...first, tag };
+                citedPart = { ...first, tag, text: slot.text };
             }
-            const sameItem = citedPart.itemId !== undefined && itemId !== undefined
-                ? citedPart.itemId === itemId : citedPart.output === out;
-            if (!sameItem || citedPart.content !== at) return false;
-            if (!replySaved && type !== "response.completed") reply?.setText(`responses_${citedPart.output}_${at}`, slot.text);
+            if (!matchesReplyPart(citedPart, out, at, itemId)) return false;
+            const text = slot.text || citedPart.text;
+            slot.text = text;
+            citedPart.text = text;
+            if (!replySaved && type !== "response.completed") reply?.setText(`responses_${citedPart.output}_${at}`, text);
             prependResponsesTextTag(slot, citedPart.tag);
             return true;
         };
@@ -5690,7 +5695,7 @@ export async function pipePluginResponsesWithStrip(
                                 const at = byId >= 0 ? byId : positional?.type === item.type && (positional.id == null || item.id == null) ? index : -1;
                                 if (at < 0) {
                                     output.splice(Math.min(index, output.length), 0, item);
-                                } else output[at] = mergeReplyItem(item, output[at]);
+                                } else output[at] = mergeReplyItem(item, output[at], index);
                             }
                             const textKeys = new Map<unknown, string>();
                             const captureOutput = output.map((item, index) => {

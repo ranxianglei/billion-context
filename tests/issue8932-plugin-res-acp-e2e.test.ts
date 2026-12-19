@@ -121,7 +121,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
         res.writeHead(200, { "content-type": "text/event-stream" }).write(sse(reorderedResponsesProjection ? fixture.start.map(atIndexOne) : fixture.start));
         releaseTail = () => {
             const end = fixture.wire !== "responses" ? fixture.end : incompleteResponsesProjection
-                ? [fixture.end[1], { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ ...item.content[0], text: "" }] }] } }]
+                ? [fixture.end[0], { ...fixture.end[0], content_index: 1, delta: "ephemeral" },
+                    { ...fixture.end[1], text: "" }, { ...fixture.end[2], part: { type: "output_text", text: "" } },
+                    { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ ...item.content[0], text: "" }, { type: "output_text", text: "" }] }] } }]
                 : incompleteTerminal ? [{ type: "response.incomplete", response: { ...response, status: "incomplete" } }]
                 : cutAfterTextDone ? [fixture.end[1], { type: "response.output_item.added", output_index: 1, item: { ...terminalItem, content: [] } }]
                 : reorderedResponsesProjection
@@ -244,7 +246,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         tail.push(...chunk.prose);
                     }
                     if (incompleteResponsesProjection) {
-                        assert.deepEqual(tail, Array(2).fill(tag + first + second));
+                        assert.deepEqual(tail, [second, "ephemeral", ...Array(3).fill(tag + first + second)]);
                     } else if (reorderedResponsesProjection) {
                         const full = tag + first + second;
                         assert.deepEqual(tail, [second, full, full, full, terminalProse, full]);
@@ -252,7 +254,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         assert.equal(tail[0], second);
                         assert.deepEqual(tail.slice(1), fixture.wire === "responses" ? Array(4).fill(tag + first + second) : []);
                     }
-                    checkRow(sid, tag + first + second, first + second);
+                    // Responses' codec joins its two output_text slots with a newline.
+                    const projectedText = first + second + (incompleteResponsesProjection ? "\n" : "");
+                    checkRow(sid, tag + projectedText, projectedText);
                     if (reorderedResponsesProjection) {
                         const { rebuildAppendPrefix } = await import("../src/server/envelope.js");
                         const rid = refToIndex(LEADING_ACP_TAG_RE.exec(tag)![1]!);
