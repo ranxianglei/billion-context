@@ -233,7 +233,9 @@ const waitRows = async (b, pred, ms = 2000) => {
 // as an acp tag prefixed to the assistant text (wire-only; the recorded flow
 // bytes stay raw). These envelope legs assert the pass-through completion
 // itself, so strip that prefix before comparing. No-op when no tag is present.
-const stripEgressRidTag = (s) => typeof s === "string" ? s.replace(/^<acp tokens="[^"]*" type="text">m\d+<\/acp>\n/, "") : s;
+// #8948: the tag may carry dir="req"/"res" (kernel acpTag); the wire form has
+// no newline after the tag (the recorded bytes keep one) — both optional here.
+const stripEgressRidTag = (s) => typeof s === "string" ? s.replace(/^<acp(?: dir="(?:req|res)")? tokens="[^"]*" type="text">m\d+<\/acp>\n?/, "") : s;
 
 try {
   // ---- leg E0: control, gate off ------------------------------------------

@@ -91,7 +91,7 @@ const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user
  *  rid-only diff — the accepted proxy/idless-lane behavior. These tests model the
  *  tagged host-ledger lanes, where the deletion invariants must hold. */
 const TAG = (rid: number, tokens = 177) =>
-    `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+    `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 let now = 1_000;
 function turn(
     st: EgressOpLogStore,

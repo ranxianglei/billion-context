@@ -79,7 +79,7 @@ const M = (id: string, text: string, role = "user") => ({ id, role, contentType:
 // stamping — so to exercise the real rid-binding path (rather than the
 // untagged churn path) the rows are tagged here with the rid the diff will
 // assign them positionally on turn 1 (system=0, then 1,2,3… in order).
-const TAG = (rid: number, tokens = 177) => `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+const TAG = (rid: number, tokens = 177) => `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 
 test("buildEgressViewRows: deterministic, system row first, content-edit visible", () => {
     const conv = [M("a", "hello"), M("b", "world", "assistant")];
