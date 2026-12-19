@@ -303,20 +303,31 @@ test("laneMsgIdsForResponsesWire: opaque item (additional_tools) → bail", () =
     assert.equal(laneMsgIdsForResponsesWire(wire, branch), undefined);
 });
 
-// #8552 follow-up: the needSig signature gate is GONE — a reasoning item
-// pairs positionally with the assistant entry that owns its thinking, signed
-// or not. The old bail pin false-positived on models emitting UNSIGNED
-// thinking (qwen4-35b-a3b): the legitimate turn degraded to h_ ids and the
-// #8452 egress gate rejected it. An unsigned thinking-only entry still
-// yields no candidate at all (the keepSigned projection — structural bail,
-// covered by tests/pi-msgids-8098.test.ts).
-test("laneMsgIdsForResponsesWire: reasoning item rides the positional assistant candidate (no signature gate)", () => {
+// 10390b1 dropped the signed-thinking (needSig) drift gate: a reasoning item
+// now pairs POSITIONALLY onto the assistant entry that owns its thinking, even
+// when that entry's thinking is UNSIGNED (qwen4-35b-a3b). The old conservative
+// bail (undefined) false-positived on unsigned-thinking models and degraded the
+// whole turn to h_ → the #8452 egress gate rejected it (the dsh-responses red).
+test("laneMsgIdsForResponsesWire: reasoning item → pairs the owning asst entry (10390b1)", () => {
     const wire = [{ type: "reasoning", summary: [{ type: "summary_text", text: "hmm" }] }];
     const branch = [{ type: "message", id: "a1", message: { role: "assistant", content: [{ type: "text", text: "hmm" }] } }];
     assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["a1"]);
-    // Negative direction: no assistant candidate at all → structural bail.
-    const unsignedThinkingOnly = [{ type: "message", id: "a2", message: { role: "assistant", content: [{ type: "thinking", thinking: "t" }] } }];
-    assert.equal(laneMsgIdsForResponsesWire(wire, unsignedThinkingOnly), undefined);
+});
+
+// dsh-responses lane: a thinking-only assistant entry with UNSIGNED
+// thinking. The dsh wire still carries a reasoning item for it (qwen4-35b-a3b
+// emits unsigned thinking), so the dsh lane passes "keepAll" and the entry
+// stays in the candidate pool; the reasoning pairs onto it. Under the pi-lane
+// default "keepSigned" the unsigned entry is dropped (the pi responses
+// converter emits no reasoning item for an unsigned thinking-only entry) → the
+// reasoning slot has no candidate → the whole turn would bail to h_.
+test("laneMsgIdsForResponsesWire: keepAll keeps an unsigned thinking-only entry → reasoning pairs (issue 26)", () => {
+    const wire = [{ type: "reasoning", summary: [{ type: "summary_text", text: "hmm" }] }];
+    const branch = [{ type: "message", id: "a1", message: { role: "assistant", content: [{ type: "thinking", thinking: "hmm" }] } }];
+    // dsh lane (keepAll): the entry is kept, the reasoning pairs onto it.
+    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch, "keepAll"), ["a1"]);
+    // pi lane (keepSigned default): the unsigned entry is dropped → bail.
+    assert.equal(laneMsgIdsForResponsesWire(wire, branch), undefined);
 });
 
 test("coreAlignEnvelopeIds: responses 1:1 with lead system → element ids (lead dropped)", () => {

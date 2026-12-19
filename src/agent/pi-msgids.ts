@@ -290,6 +290,7 @@ type SlotSpec =
     | { kind: "skip" } // no journal source → null slot → bail
     | { kind: "fc" } // responses function_call item: the CALLS of the owning assistant entry
     | { kind: "srv" } // server-side opaque item (web_search_call, …) → derived stable id, no journal source
+    | { kind: "fcx" } // responses assistant text `message` continuing the preceding `reasoning` item (same store entry) → derived stable id, no new candidate
     | { kind: "inj" } // injected <system-reminder> user item: consume a user candidate when one sits at the walk head (durable carrier), else a derived stable id (wire-only injection — the dsh runtime-context case); never bails
     | { kind: "norm"; cls: CandidateCls; k: number }; // consume k candidates, stamp k slots
 
@@ -325,10 +326,16 @@ function walkSlots(
             slots.push(`bili-ps-${i}`);
             continue;
         }
-        if (spec.kind === "srv") {
-            // #IR-CB: server-side opaque item — no journal source, but a real
-            // wire element the envelope must cover 1:1. Stamp a derived stable
-            // id (NOT null) so the turn does not bail. The `-N` suffix keeps two
+        if (spec.kind === "srv" || spec.kind === "fcx") {
+            // #IR-CB: server-side opaque item (srv) — no journal source, but a
+            // real wire element the envelope must cover 1:1. issue-26
+            // follow-up (fcx): the responses converter splits one assistant
+            // entry's thinking+text into a `reasoning` item + a `message` item;
+            // the trailing text message has no journal source of its own (the
+            // reasoning already consumed the asst candidate), so it stamps a
+            // derived id instead of demanding a second candidate (which would
+            // null the slot and bail the turn to h_). Stamp a derived stable id
+            // (NOT null) so the turn does not bail. The `-N` suffix keeps two
             // byte-identical items distinct (coreAlignEnvelopeIds refuses
             // duplicates); occurrence order is stable on an append-only wire.
             const base = serverItemWireId(wire[i]);
@@ -364,7 +371,21 @@ function walkSlots(
         }
         if (spec.kind === "fc") {
             if (fcBudget > 0) {
-                slots.push(fcOwnerId); // null when the owner had no id
+                // issue-26 / #8558-followup: the owner's id is ALREADY stamped —
+                // either by the reasoning item that consumed the asst candidate
+                // (qwen4-35b-a3b emits unsigned thinking → a reasoning item even
+                // when the entry also carries tool calls), or by an earlier fc in
+                // this same budget. Re-stamping fcOwnerId here duplicates the id
+                // and coreAlignEnvelopeIds' uniqueness floor refuses the whole
+                // envelope → the turn degrades to h_ → the #8452 egress gate
+                // rejects it (the dsh-responses red). Each continuation fc is a
+                // distinct wire element with no journal source of its own, so it
+                // gets a derived stable id (the #IR-CB srv contract) instead of
+                // colliding with the owner's stamp.
+                const base = serverItemWireId(wire[i]);
+                const n = srvCounts.get(base) ?? 0;
+                srvCounts.set(base, n + 1);
+                slots.push(n === 0 ? base : `${base}-${n}`);
                 fcBudget -= 1;
             } else if (p < cands.length && cands[p].cls === "asst") {
                 const c = cands[p];
@@ -564,16 +585,29 @@ function isInjectedSystemReminderItem(it: Record<string, unknown>): boolean {
     return wireItemText(it).trimStart().startsWith("<system-reminder>");
 }
 
-export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): string[] | undefined {
+export function laneMsgIdsForResponsesWire(
+    input: unknown,
+    branch: unknown,
+    degenerate: "skip" | "keepSigned" | "keepAll" = "keepSigned",
+): string[] | undefined {
     if (!Array.isArray(input) || input.length === 0) return undefined;
     // #8098 (T1 review finding 6): non-object items are structurally
     // unalignable — bail instead of throwing out of the walker.
     for (const it of input) if (typeof it !== "object" || it === null) return undefined;
-    // Responses converter (openai-responses-shared.js): a thinkingSignature
-    // yields a reasoning item even for a thinking-only entry (the only block
-    // that can rescue an otherwise-empty entry) → keepSigned (T1 field
-    // finding F-DEGEN).
-    const cands = branchCandidates(branch, "keepSigned");
+    // Degenerate (thinking-only) assistant entries — the candidate pool must
+    // mirror the lane's CONVERTER element-emission rule, which differs per host:
+    //  - pi-stable responses converter (openai-responses-shared.js): a reasoning
+    //    item is pushed ONLY for a signature-bearing thinking block, so an
+    //    unsigned thinking-only entry produces NO wire element → keepSigned
+    //    (T1 field finding F-DEGEN). Keeping it would leave an unexplained
+    //    candidate and trip the leftover bail. This is the default (pi lane).
+    //  - dsh lane: its wire carries a reasoning item even for an UNSIGNED
+    //    thinking-only entry (qwen4-35b-a3b emits unsigned thinking; the entry
+    //    is a real wire element). Under keepSigned the pool drops it, the
+    //    reasoning slot nulls, the whole turn degrades to h_ and the #8452
+    //    egress gate rejects it — the dsh-responses red. The dsh lane therefore
+    //    passes "keepAll".
+    const cands = branchCandidates(branch, degenerate);
     if (cands === undefined) return undefined;
     const items = input as Record<string, unknown>[];
     const classify = (it: Record<string, unknown>, i: number): SlotSpec => {
@@ -608,7 +642,21 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
                 if (isInjectedSystemReminderItem(it)) return { kind: "inj" };
                 return { kind: "norm", cls: "user", k: 1 };
             }
-            if (role === "assistant") return { kind: "norm", cls: "asst", k: 1 };
+            if (role === "assistant") {
+                // issue-26 follow-up: the responses converter splits one
+                // assistant entry's thinking+text into a `reasoning` item
+                // followed by a `message` item. The reasoning consumes the asst
+                // candidate; the trailing text message has no journal source of
+                // its own — a second asst candidate does not exist, the slot
+                // nulls, and the whole turn bails to h_ (the #8452 egress gate
+                // then rejects; the dsh-responses red). A message item
+                // immediately following a reasoning item is the SAME assistant
+                // entry → derived stable id (the #IR-CB srv contract), exactly
+                // as the fc continuation does for tool calls.
+                const prev = i > 0 ? items[i - 1] : undefined;
+                if (isObj(prev) && prev.type === "reasoning") return { kind: "fcx" };
+                return { kind: "norm", cls: "asst", k: 1 };
+            }
             return { kind: "skip" };
         }
         if (type === "function_call" || type === "custom_tool_call") return { kind: "fc" };
