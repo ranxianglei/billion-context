@@ -5707,8 +5707,8 @@ export async function pipePluginResponsesWithStrip(
                             captureHandoffJson(reply, "responses", { ...response, output: captureOutput }, textKeys);
                             // A host may replace accumulated deltas with the terminal
                             // projection. Restore an omitted cited part there too.
-                            if (response && firstReplyPart) {
-                                const anchor = firstReplyPart;
+                            if (response && citedPart) {
+                                const anchor = citedPart;
                                 const match = (item: Record<string, unknown> | undefined, index: number) =>
                                     item?.type === "message" && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
                                 const projected = Array.isArray(response.output) ? response.output : [];
