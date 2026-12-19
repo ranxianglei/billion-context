@@ -376,6 +376,35 @@ def resolve_attach_lane_priority() -> List[str]:
     return out
 
 
+def resolve_recorded_mitm_domains(passed: List[str]) -> List[str]:
+    """#8748: the MITM whitelist a proxy we would spawn RECORDS in its instance file — mirrors
+    resolveRecordedMitmDomains (src/config.ts). The child merges billion-context.json
+    mitm.domains (first) with BILI_MITM_DOMAINS (our injected list, else the inherited env), and
+    records [] when MITM is off (BILI_MITM=0 / mitm.enabled=false). Discovery must compare a live
+    instance against THIS list, not the raw config.yaml hosts, or a configured mitm.domains makes
+    every hermes-lane instance (even our own) fail the shape check."""
+    try:
+        data = json.loads(config_file_path().read_text(encoding="utf-8"))
+    except Exception:
+        data = None
+    mitm = data.get("mitm") if isinstance(data, dict) else None
+    if not isinstance(mitm, dict):
+        mitm = {}
+    env_flag = os.environ.get("BILI_MITM")
+    enabled_flag = env_flag if env_flag is not None else ("0" if mitm.get("enabled") is False else "1")
+    if enabled_flag == "0":
+        return []
+    file_domains = mitm.get("domains")
+    if not isinstance(file_domains, list):
+        file_domains = []
+    effective = ",".join(passed) if passed else os.environ.get("BILI_MITM_DOMAINS", "")
+    out: List[str] = []
+    for d in [*file_domains, *(s.strip() for s in effective.split(","))]:
+        if isinstance(d, str) and d and d not in out:
+            out.append(d)
+    return out
+
+
 def register_watcher(origin: str) -> None:
     """Register this host pid as a watchdog owner of a shared proxy (#1199). The spawner's
     BILI_PARENT_PID watches only the FIRST session's process; without this, the shared proxy
@@ -589,7 +618,7 @@ def discover_instance(script: str, deadline: Optional[float] = None,
     if not candidates:
         return None
     fingerprint = _sha256_file(script)
-    want_domains = mitm_domains_from_config()
+    want_domains = resolve_recorded_mitm_domains(mitm_domains_from_config())
     foreign_lanes = resolve_attach_lane_priority()
     attach_external = resolve_attach_external()
     best_key: Optional[Tuple[int, int]] = None
