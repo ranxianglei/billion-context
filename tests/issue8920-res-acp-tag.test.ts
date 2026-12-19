@@ -157,6 +157,30 @@ test("#8920-2: reply.save() captures the record-time tag; citation() surfaces it
     assert.ok(rowText.startsWith(tag!), `the recorded row's text starts with citation()'s tag:\n${rowText.slice(0, 160)}`);
 });
 
+test("#8932: identical replies get separate citations; saving one reply twice does not allocate another", () => {
+    const st = openStore();
+    const session = createSession("s-8932-identical-replies");
+    session.stats.requests = 1;
+    turn(st, session.id, [M(H(5), "q")]);
+    const first = createHandoffReply(session);
+    first.append("0", "text", "same answer");
+    const firstRid = first.save();
+    assert.ok(firstRid);
+    first.save();
+
+    session.stats.requests++;
+    const second = createHandoffReply(session);
+    second.append("0", "text", "same answer");
+    const citation = second.mintEarly();
+    assert.ok(citation);
+    const secondRid = second.save();
+    assert.ok(secondRid && secondRid > firstRid);
+    assert.equal(tagRid(citation), secondRid);
+    const rows = st.egressStateView(session.id).filter((row) => row.rid === firstRid || row.rid === secondRid);
+    assert.equal(rows.length, 2);
+    assert.equal(st.egressStateMaxRid(session.id), secondRid);
+});
+
 // --- early mint (skeleton): the rid is minted at the FIRST chunk so the wire can
 //     prepend the tag in real time; save() folds the full reply into that SAME row ---
 
