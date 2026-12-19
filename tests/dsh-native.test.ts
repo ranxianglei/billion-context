@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import { pathToFileURL } from "node:url";
-import { apply, installDshIntercepts, planNativeDsh, shouldBootstrapNativeDsh, persistClientEvent, mediaBytesOfWireBody, bodyOverWindowDetail, _attributionHealthForTest, _resetAttributionHealthForTest, _registerStateForTest, _resetRegisterForTest, _setModelInfoForTest, _nativeStateForTest, _setSpawnForTest, _setThrewRetryForTest, _settleNativeForTest, _stateHeadersForTest, _stateRespawnForTest, _stateTakeoverGateForTest, _stateToolsReadyForTest, _stateBeforeSendForTest, _stateOnResponseForTest, _noteRoutedForTest, _resetRoutedForTest, _resetWebProfileWarningForTest, _resetNonWebTraceForTest, _resetTitlesForTest, _resetBodyParseStatsForTest, _bodyParseStatsForTest, _parsedBodyOnceForTest, type PluginContext } from "../src/agent/dsh-native.ts";
+import { apply, installDshIntercepts, planNativeDsh, shouldBootstrapNativeDsh, persistClientEvent, mediaBytesOfWireBody, bodyOverWindowDetail, _attributionHealthForTest, _resetAttributionHealthForTest, _registerStateForTest, _resetRegisterForTest, _setModelInfoForTest, _nativeStateForTest, _setSpawnForTest, _setThrewRetryForTest, _settleNativeForTest, _stateHeadersForTest, _stateRespawnForTest, _stateTakeoverGateForTest, _stateBypassForTest, _stateToolsReadyForTest, _stateBeforeSendForTest, _stateOnResponseForTest, _noteRoutedForTest, _resetRoutedForTest, _resetWebProfileWarningForTest, _resetNonWebTraceForTest, _resetTitlesForTest, _resetBodyParseStatsForTest, _bodyParseStatsForTest, _parsedBodyOnceForTest, type PluginContext } from "../src/agent/dsh-native.ts";
 import { nativeInterceptInstalled, _resetForTest as _resetFetchInterceptForTest, type NativeInterceptState } from "../src/agent/native-intercept.ts";
 import { nativeWebSocketInterceptInstalled, _resetForTest as _resetWsInterceptForTest } from "../src/agent/native-ws-intercept.ts";
 import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
@@ -641,6 +641,7 @@ function mockCtx() {
     // replayed through the same dynamic ctx.inject path production uses.
     let dshSessions: Map<string, { id: string }> | undefined = undefined;
     let dshTitleFold: ((id: string) => string | undefined) | undefined = undefined;
+    let biliContextFake: PluginContext["biliContext"] = undefined;
     type HostCtx = Parameters<typeof apply>[0];
     type HostListener = Parameters<NonNullable<PluginContext["on"]>>[1];
     const listeners: Record<string, HostListener[]> = {};
@@ -682,6 +683,7 @@ function mockCtx() {
             dshSessions = store;
             dshTitleFold = fold;
         },
+        setBiliContext: (svc: PluginContext["biliContext"]) => (biliContextFake = svc),
         inject: (deps: readonly string[], callback: (sub: HostCtx) => void) => {
             if (deps.includes("llm") && deps.includes("agentDefaultModel") && llm !== undefined && agentDefaultModel !== undefined) {
                 callback({ llm, agentDefaultModel } as HostCtx);
@@ -696,6 +698,11 @@ function mockCtx() {
                     if (dshTitleFold !== undefined) sub.sessionTitle = titleService;
                     callback(sub as HostCtx);
                 }
+            }
+            if (deps.includes("biliContext")) {
+                const sub: Partial<HostCtx> = {};
+                if (biliContextFake !== undefined) sub.biliContext = biliContextFake;
+                callback(sub as HostCtx);
             }
         },
         setModelServices: (l: typeof llm, a: typeof agentDefaultModel) => {
@@ -3737,5 +3744,88 @@ test("#5838: installDshIntercepts arms both egress legs (fetch + codex-responses
         assert.notEqual(g.WebSocket, FakeWs, "global WebSocket wrapped");
     } finally {
         restore();
+    }
+});
+
+// — M-1019 per-session bili bypass ————————————————————————————————
+
+test("M-1019: apply() arms bypassFor keyed on attribution + biliContext.enabled", async () => {
+    const proxy = await startMockProxy([]);
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-m1019-state-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-m1019-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, XDG_STATE_HOME: stateHome }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            _resetTitlesForTest();
+            const ctx = mockCtx();
+            ctx.setBiliContext({ enabled: (sid: string) => sid === "s-on" });
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "initial attach tool registration");
+            const bypass = _stateBypassForTest();
+            assert.ok(bypass !== undefined, "bypassFor installed");
+            ctx.setInitiator({ session: { id: "s-off" } });
+            assert.equal(await bypass("https://api.anthropic.com/v1/messages"), true, "opted-out session bypasses");
+            ctx.setInitiator({ session: { id: "s-on" } });
+            assert.equal(await bypass("https://api.anthropic.com/v1/messages"), false, "opted-in session stays on the compressed lane");
+            ctx.setInitiator(undefined);
+            assert.equal(await bypass("https://api.anthropic.com/v1/messages"), false, "unattributed dispatch never bypasses");
+        });
+    } finally {
+        proxy.close();
+        rmrf(stateHome);
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+        _resetTitlesForTest();
+    }
+});
+
+test("M-1019: without a biliContext service no session bypasses", async () => {
+    const proxy = await startMockProxy([]);
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-m1019-nosvc-state-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-m1019-nosvc-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, XDG_STATE_HOME: stateHome }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            _resetTitlesForTest();
+            const ctx = mockCtx();
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "initial attach tool registration");
+            const bypass = _stateBypassForTest();
+            assert.ok(bypass !== undefined, "bypassFor installed even without the service");
+            ctx.setInitiator({ session: { id: "s-off" } });
+            assert.equal(await bypass("https://api.anthropic.com/v1/messages"), false, "no service composed = pre-feature host, never bypasses");
+        });
+    } finally {
+        proxy.close();
+        rmrf(stateHome);
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+        _resetTitlesForTest();
+    }
+});
+
+test("M-1019: opted-out sessions never push their title to the proxy", async () => {
+    const names: NameCall[] = [];
+    const proxy = await startMockProxy([], undefined, names);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-m1019-title-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            _resetTitlesForTest();
+            const ctx = mockCtx();
+            ctx.setBiliContext({ enabled: (sid: string) => sid === "s-on" });
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration");
+            ctx.emit("session/event", { id: "s-off" }, { type: "session/title", data: { title: "Off Title", messageSeqs: [1], source: { kind: "user" } } });
+            ctx.emit("session/event", { id: "s-on" }, { type: "session/title", data: { title: "On Title", messageSeqs: [1], source: { kind: "user" } } });
+            await waitFor(() => names.length === 1, "title POST");
+            await new Promise((r) => setTimeout(r, 50));
+            assert.deepEqual(names, [{ conversationId: "s-on", name: "On Title" }], "only the opted-in session's title reaches the proxy");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+        _resetTitlesForTest();
     }
 });

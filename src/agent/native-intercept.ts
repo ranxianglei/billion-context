@@ -164,6 +164,22 @@ export interface NativeInterceptState {
      *  direct send. The optional body size lets the gate make that
      *  call without re-reading the request. */
     takeoverGate?: (url: string, body?: { bytes: number }, init?: RequestInit) => GateVerdict | Promise<GateVerdict>;
+    /** Per-session opt-out bypass (M-1019): consulted per model-shaped
+     *  request (raw model URL or already-routed /bili/ URL) BEFORE the tools
+     *  gate, takeoverGate, signed-request handling, beforeSend and
+     *  headersFor. Returning true sends the request untouched to the real
+     *  upstream - raw URLs via the plain chain send, routed URLs de-routed
+     *  to their embedded upstream - with no proxy traffic, no x-bili-*
+     *  stamps, no incremental/envelope transforms, and none of
+     *  directSendOrRefuse's local refusals (the host has positively
+     *  identified this dispatch as belonging to a session that opted out of
+     *  bili entirely, so even a native-compaction summarize call must reach
+     *  the provider instead of the #5686 local 422). The hook must fail open
+     *  (false) on any doubt; a throw is logged and treated as false.
+     *  Undefined (lanes that do not arm one) keeps dispatch byte-identical.
+     *  A bypassed send reports a by-design "direct" dispatch and never
+     *  flips the degraded-mode tracker. */
+    bypassFor?: (url: string, init?: RequestInit) => boolean | Promise<boolean>;
     /** How long a pre-ready model request waits for the bootstrap before
      *  falling back to a direct (uncompressed) send. */
     readyTimeoutMs?: number;
@@ -1969,6 +1985,23 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
         // routing is done, but plugin headers still decide wire vs plugin
         // mode — stamp and pass through untouched otherwise.
         const routedTarget = routedBiliModelUrl(url);
+        // M-1019 per-session opt-out: an opted-out session's dispatch never
+        // touches the proxy - not the tools gate, not the takeover gate, not
+        // stamping, not the compaction 422. Consulted only for model-shaped
+        // dispatches (routed or raw model URL); control-plane and registry
+        // traffic never reaches the hook.
+        if (state.bypassFor !== undefined && (routedTarget !== undefined || isModelApiUrl(url))) {
+            let bypass = false;
+            try {
+                bypass = await state.bypassFor(url, init);
+            } catch (err) {
+                logHostEvent("error", "[native-client]", `bili-native: bypassFor hook failed (${err instanceof Error ? err.message : String(err)}) - request continues on the normal lane`);
+            }
+            if (bypass) {
+                state.onDispatch?.(url, "direct");
+                return routedTarget !== undefined ? send(makeTarget(routedTarget), init) : send(input, init);
+            }
+        }
         if (routedTarget !== undefined) {
             // #1117: routing already happened (settings overlay), so an
             // unattributed caller cannot be refused here — mark it for
