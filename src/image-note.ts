@@ -12,6 +12,7 @@
 
 import type { CoreMessage } from "acp-kernel";
 import { parseDataUrl, type BiliMessage } from "acp-kernel/wire";
+import { messageImageBytes } from "./image-restore.js";
 import { decodeImageDims, googleMediaParts } from "./image-tokens.js";
 import { responsesToolImageParts } from "./responses-tool-output.js";
 
@@ -142,30 +143,35 @@ export function messageImages(m: CoreMessage): ImageRef[] {
 /** One placeholder per carried image: `[image: png 1024x768]`, degrading to
  *  `[image: png]` / `[image]` as detail becomes unavailable. Dimensions come
  *  from decodeImageDims (container-header scan only — no full decode). */
-export function imagePlaceholders(m: CoreMessage): string[] {
-    return messageImages(m).map((ref) => {
-        // #3398: opaque payloads have no pixels to describe — a distinct
-        // `[media: …]` marker so readers don't mistake them for restorable images.
-        if (ref.label && !ref.b64) return `[media: ${ref.label}]`;
-        let note = "";
-        if (ref.mediaType) note += ref.mediaType.includes("/") ? ref.mediaType.split("/").pop()! : ref.mediaType;
-        if (ref.b64) {
-            const dims = decodeImageDims(ref.b64);
-            if (dims) note += `${note ? " " : ""}${dims.w}x${dims.h}`;
-        }
-        return note ? `[image: ${note}]` : IMAGE_PLACEHOLDER;
-    });
+function imagePlaceholder(image: ImageRef, messageRef?: string): string {
+    const suffix = messageRef === undefined ? "" : ` · ${messageRef}`;
+    if (image.label && !image.b64) return `[media: ${image.label}${suffix}]`;
+    let note = image.mediaType?.split("/").pop() ?? "";
+    if (image.b64) {
+        const dims = decodeImageDims(image.b64);
+        if (dims) note += `${note ? " " : ""}${dims.w}x${dims.h}`;
+    }
+    return `[image${note ? `: ${note}` : ""}${suffix}]`;
 }
 
-/** #1995: summary-side placeholders with the message's mNNNNN ref appended
- *  (`[image: png 1024x768 · m00042]`). The fold's summary is what SURVIVES —
- *  once the range is compressed the live wire no longer carries these images,
- *  so recording the ref in the summary text is what tells a later turn that
- *  `decompress({ imageRef: "m00042" })` can pull the pixels back (the
- *  #2022 restore channel indexes by exactly this ref). `ref` undefined →
- *  plain placeholders (callers without a ref mapping degrade gracefully). */
+export function imagePlaceholders(m: CoreMessage): string[] {
+    return messageImages(m).map(image => imagePlaceholder(image));
+}
+
+/** The summarizer sees a description of every carried image or opaque media
+ *  part, annotated with its message ref when available (#781, #1995). */
 export function imagePlaceholdersForSummary(m: CoreMessage, ref: string | undefined): string[] {
-    const notes = imagePlaceholders(m);
-    if (ref === undefined) return notes;
-    return notes.map((n) => `${n.slice(0, -1)} · ${ref}]`);
+    return messageImages(m).map(image => imagePlaceholder(image, ref));
+}
+
+/** The restore footer names individual byte-backed images. A tool result can
+ *  carry several under one ref, interleaved with URLs or opaque media. */
+export function restorableImagePlaceholders(m: CoreMessage, ref: string | undefined): string[] {
+    if (!ref) return [];
+    // Google's inlineData also carries audio and documents. The other wire
+    // slots here explicitly denote images, including ones with a generic MIME.
+    const googleParts = (m as BiliMessage).rawGoogleParts;
+    return messageImageBytes(m)
+        .filter(image => image.bytes > 0 && (!googleParts || image.mediaType.startsWith("image/")))
+        .map(image => imagePlaceholder(image, ref));
 }

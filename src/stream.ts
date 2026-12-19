@@ -12,7 +12,7 @@ import { ONE_CALL_HINT } from "acp-kernel";
 import { adoptContentStore, contentStoreOf, ccrEnabled, drainPendingRetrievals, executeRetrieve, retrieveToolName } from "./store.js";
 import { recordThreadTail } from "./server/thread-tracking.js";
 import { peekStoredTailView } from "./persist.js";
-import { imagePlaceholdersForSummary } from "./image-note.js";
+import { restorableImagePlaceholders } from "./image-note.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -1638,7 +1638,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 for (const id of b.directMessageIds) {
                     const m = messagesById.get(id);
                     if (!m) continue;
-                    notes.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
+                    notes.push(...restorableImagePlaceholders(m, byRaw?.[id]));
                 }
                 if (notes.length > 0) {
                     b.summary = `${b.summary}\n\n[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
