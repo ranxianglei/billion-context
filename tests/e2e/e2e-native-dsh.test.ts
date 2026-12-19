@@ -751,16 +751,27 @@ if (checkOnly) {
       );
 
       // Acceptance #3: acp_status executed client-side, result re-sent.
-      const status = oracle.find((o) =>
-        o.toolResults.some((tr) => tr.name === "acp_status"),
+      // DSH >= 0.3.0 pins each step's tool declarations BEFORE the model call
+      // (ToolStep.capture), while the ACP tools are registered only once the
+      // proxy manifest arrives (R1 is held until then by the tools-ready
+      // gate). R1 therefore declares no ACP tool and the scripted first call
+      // is rejected as UNKNOWN_TOOL; R2+ declare and execute it. Real models
+      // cannot call a tool the step did not declare, so require a real status
+      // report among the re-sent acp_status results instead of the first one.
+      const statusResults = oracle.flatMap((o) =>
+        o.toolResults.filter((tr) => tr.name === "acp_status"),
       );
-      assert.ok(status, "acp_status must have been called and its result re-sent");
-      const statusResult = status.toolResults.find((tr) => tr.name === "acp_status");
-      assert.ok(statusResult, "acp_status tool result entry must exist");
-      assert.match(
-        statusResult.content,
-        /ACTIVE SURFACE[\s\S]*CONTEXT BREAKDOWN/,
-        "acp_status result must be the status report",
+      assert.ok(
+        statusResults.length >= 1,
+        "acp_status must have been called and its result re-sent",
+      );
+      assert.ok(
+        statusResults.some((tr) =>
+          /ACTIVE SURFACE[\s\S]*CONTEXT BREAKDOWN/.test(tr.content),
+        ),
+        `acp_status result must be the status report, got: ${statusResults
+          .map((tr) => tr.content.slice(0, 80))
+          .join(" | ")}`,
       );
 
       // Acceptance #4: compress really folded.
@@ -848,12 +859,17 @@ if (checkOnly) {
 
       const withAcp = oracle.filter((o) => ACP_TOOLS.every((name) => o.tools.includes(name)));
       assert.ok(withAcp.length >= 1, "Docker bili must expose the registered ACP tools");
-      const status = oracle.find((o) => o.toolResults.some((tr) => tr.name === "acp_status"));
-      assert.ok(status, "acp_status must have been called and its result re-sent through Docker bili");
-      const statusResult = status.toolResults.find((tr) => tr.name === "acp_status");
-      assert.match(
-        statusResult?.content ?? "",
-        /ACTIVE SURFACE[\s\S]*CONTEXT BREAKDOWN/,
+      const statusResults = oracle.flatMap((o) =>
+        o.toolResults.filter((tr) => tr.name === "acp_status"),
+      );
+      assert.ok(
+        statusResults.length >= 1,
+        "acp_status must have been called and its result re-sent through Docker bili",
+      );
+      assert.ok(
+        statusResults.some((tr) =>
+          /ACTIVE SURFACE[\s\S]*CONTEXT BREAKDOWN/.test(tr.content),
+        ),
         "acp_status result must be the live status report",
       );
 
