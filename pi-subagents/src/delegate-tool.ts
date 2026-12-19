@@ -934,8 +934,8 @@ function undeliveredNotice(excludeRunId?: string): string {
 interface HostNotificationState {
   /** Terminal runs awaiting their next commit boundary (revocable until then). */
   queue: DelegateRun[];
-  /** agent_start..agent_settled runs in flight on THIS host. */
-  activeRuns: number;
+  /** Whether this host has started running and not yet settled. */
+  agentBusy: boolean;
   /** Idle-tier flush already armed for this host. */
   flushScheduled: boolean;
 }
@@ -949,7 +949,7 @@ const knownHosts = new Set<ExtensionAPI>();
 function hostNotificationState(pi: ExtensionAPI): HostNotificationState {
   let st = hostNotificationStates.get(pi);
   if (!st) {
-    st = { queue: [], activeRuns: 0, flushScheduled: false };
+    st = { queue: [], agentBusy: false, flushScheduled: false };
     hostNotificationStates.set(pi, st);
     knownHosts.add(pi);
   }
@@ -960,7 +960,7 @@ function hostNotificationState(pi: ExtensionAPI): HostNotificationState {
  *  makeDelegateTool, which every delegate owner (the standalone factory AND
  *  each embedder) invokes at setup, so the hooks reach all wiring paths without
  *  any embedder-side change. Guarded per pi instance so repeated tool
- *  registration does not double-count host runs or double-register handlers. */
+ *  registration does not double-register handlers. */
 function ensureHostNotificationHandlers(pi: ExtensionAPI): void {
   // Tolerate a partial extension surface (some embedders/tests stub only the
   // methods they use): without lifecycle events we still deliver via the idle
@@ -969,11 +969,12 @@ function ensureHostNotificationHandlers(pi: ExtensionAPI): void {
   if (typeof pi.on !== "function") return;
   if (hostNotificationStates.has(pi)) return;
   const st = hostNotificationState(pi);
+  // Retries and continuations can emit multiple starts before the session settles.
   pi.on("agent_start", () => {
-    st.activeRuns += 1;
+    st.agentBusy = true;
   });
   pi.on("agent_settled", () => {
-    if (st.activeRuns > 0) st.activeRuns -= 1;
+    st.agentBusy = false;
     maybeFlushNotifications(pi);
   });
   // Busy-tier commit point: fires when a turn's tool execution finishes on
@@ -992,12 +993,11 @@ function ensureHostNotificationHandlers(pi: ExtensionAPI): void {
  *  the next turn boundary instead. */
 function maybeFlushNotifications(pi: ExtensionAPI): void {
   const st = hostNotificationState(pi);
-  if (st.activeRuns > 0) return;
-  if (st.flushScheduled) return;
+  if (st.agentBusy || st.flushScheduled) return;
   st.flushScheduled = true;
   const t = setTimeout(() => {
     st.flushScheduled = false;
-    flushHostNotifications(pi);
+    if (!st.agentBusy) flushHostNotifications(pi);
   }, 0);
   t.unref?.();
 }
