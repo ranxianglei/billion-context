@@ -2319,6 +2319,18 @@ type FileConfig = {
      *  File-only, no env var (#2030). */
     security?: {
         adminRelay?: boolean;
+        /** `adminRemote` (#8545, default false, fail-closed): lift the
+         *  loopback-only restriction on the /__bili/ + /__acp/ management
+         *  surface so a standalone proxy on a trusted LAN can open the panel
+         *  without an embedding host (adminRelay's relay entry). Host/Origin
+         *  trust widens to the machine's own interface addresses and hostname,
+         *  so DNS-rebinding protection (#115/#1537) is unchanged; the
+         *  anti-tunnel check (#409) and the Origin check stay as they are.
+         *  Enabling it means whoever can reach the port gets the FULL admin
+         *  surface — config editing and credential writes — so firewall the
+         *  network first.
+         *  File-only, no env var (#2030). */
+        adminRemote?: boolean;
     };
      /** Native-hook attach behavior.
       *  `attachExternal` (#1335): set `true` to let native hooks attach to
@@ -3205,6 +3217,12 @@ export function resolveNativeAttachLanePriority(): string[] {
  *  restart. */
 export function adminRelayEnabled(): boolean {
     return loadConfigFile().security?.adminRelay === true;
+}
+
+/** #8545: the admin-remote gate (fail-closed, default off). Read per use —
+ *  hot file edits apply without a restart, same as adminRelayEnabled. */
+export function adminRemoteEnabled(): boolean {
+    return loadConfigFile().security?.adminRemote === true;
 }
 
 /** #2877: the native-hook discovery policy. "own-lane" (default) rides only a
