@@ -87,12 +87,20 @@ export function extractConversationId(inner: Record<string, unknown>): string | 
     return m ? m[1] : null;
 }
 
+// Request types that denote the MAIN conversation loop (managed by the ACP
+// state machine). Everything else is a background utility call (checkpoint,
+// agent_monitoring, ...) and passes through verbatim. `custom_agent` is the
+// main loop when agy is started with `--agent <name>` (a custom agent from
+// .agents/agents/<name>.md): it must be managed exactly like `agent` (#8184),
+// not swept into the background-passthrough branch.
+const V1_MAIN_LOOP_REQUEST_TYPES = new Set(["agent", "custom_agent"]);
+
 // Background utility call → verbatim passthrough, never enters the ACP state
-// machine (#3129): requestType !== "agent", OR (no Conversation ID AND no tools
-// AND a flash-lite micro-model).
+// machine (#3129): requestType is not a main-loop type (agent/custom_agent),
+// OR (no Conversation ID AND no tools AND a flash-lite micro-model).
 export function isV1BackgroundSideRequest(meta: Record<string, unknown>, inner: Record<string, unknown>): boolean {
     const requestType = typeof meta.requestType === "string" ? meta.requestType : undefined;
-    if (requestType !== undefined && requestType !== "agent") return true;
+    if (requestType !== undefined && !V1_MAIN_LOOP_REQUEST_TYPES.has(requestType)) return true;
     if (extractConversationId(inner) !== null) return false;
     const tools = inner.tools;
     if (Array.isArray(tools) && tools.length > 0) return false;
