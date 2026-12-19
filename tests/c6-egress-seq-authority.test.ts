@@ -185,7 +185,11 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(blk.endSeq, 40, "block endSeq = flow rid of raw39 (m00039)");
 
         // --- (3) the flow bytes never carry a stamp
-        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000 });
+        // #8908: recording the FOLDED view is the compress-fold booking — the
+        // ONE writer that retires rows — so it takes the diff path (fold:true);
+        // the normal per-row upsert emits no D and would leave the 31 folded-away
+        // rows live (82 rows instead of 51).
+        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
         assert.equal(row2.length, 51, "system + 50 folded");
         const view = egressStateView(vd(), sid);
         const firstRow = view.find((r) => r.msgid === "raw0");
