@@ -4918,6 +4918,8 @@ export async function pipePluginResponsesWithStrip(
     type ReplyPart = { output: number; content: number; itemId: unknown };
     let firstReplyPart: ReplyPart | undefined;
     let citedPart: (ReplyPart & { tag: string; text: string }) | undefined;
+    const isReplyTextPart = (part: { type?: unknown } | null | undefined): boolean =>
+        part?.type === "output_text" || part?.type === "text";
     const matchesReplyPart = (part: ReplyPart, output: number, content: number, itemId: unknown): boolean =>
         part.content === content && (part.itemId != null && itemId != null ? part.itemId === itemId : part.output === output);
     const reserveReplyItem = (index: number, bytes: number): boolean => {
@@ -4939,7 +4941,7 @@ export async function pipePluginResponsesWithStrip(
             snapshot.content.forEach((part, at) => {
                 if (part == null) return;
                 const prior = content[at];
-                content[at] = part.type === "output_text" && (part.text == null || part.text === "") && citedPart && matchesReplyPart(citedPart, output, at, snapshot.id)
+                content[at] = isReplyTextPart(part) && (part.text == null || part.text === "") && citedPart && matchesReplyPart(citedPart, output, at, snapshot.id)
                     ? { ...part, text: prior?.text || citedPart.text }
                     : part;
             });
@@ -5119,6 +5121,12 @@ export async function pipePluginResponsesWithStrip(
     // identical content — a dangling ledger row the wire never references.
     let replySaved = false;
     const citeEvent = (ev: Record<string, unknown>): boolean => {
+        if (replyDropped || reply?.discarded) {
+            // The published RID now represents only the captured prefix.
+            // Forward upstream frames without manufacturing tagged snapshots.
+            citedPart = undefined;
+            return false;
+        }
         const type = ev.type;
         const output = Number(ev.output_index ?? 0);
         const content = Number(ev.content_index ?? 0);
@@ -5151,15 +5159,16 @@ export async function pipePluginResponsesWithStrip(
             }
             if (!matchesReplyPart(citedPart, out, at, itemId)) return false;
             const text = slot.text || citedPart.text;
+            if (!replySaved && type !== "response.completed") reply?.setText(`responses_${citedPart.output}_${at}`, text);
+            if (reply?.discarded) { citedPart = undefined; return false; }
             slot.text = text;
             citedPart.text = text;
-            if (!replySaved && type !== "response.completed") reply?.setText(`responses_${citedPart.output}_${at}`, text);
             prependResponsesTextTag(slot, citedPart.tag);
             return true;
         };
         const citeItem = (item: Record<string, unknown> | undefined, out: number): boolean => {
             if (item?.type !== "message" || item.role !== "assistant" || !Array.isArray(item.content)) return false;
-            return item.content.some((part, at) => (part?.type === "output_text" || part?.type === "text") && cite(part, out, at, item.id));
+            return item.content.some((part, at) => isReplyTextPart(part) && cite(part, out, at, item.id));
         };
         if (type === "response.output_text.done") return cite(ev, output, content, ev.item_id);
         if (type === "response.output_text.annotation.added" && citedPart) {
@@ -5684,7 +5693,7 @@ export async function pipePluginResponsesWithStrip(
                         heldEvents = [];
                         heldVisibleChars = 0;
                         rewriteRetryIds(evOut);
-                        if (type === "response.completed" && reply && !replyDropped) {
+                        if (type === "response.completed" && reply && !replyDropped && !reply.discarded) {
                             // Full snapshots replace the parts they carry. Keep
                             // previously delivered text when a projection omits it.
                             const items = [...replyItems.entries()].sort(([a], [b]) => a - b);
@@ -5700,13 +5709,16 @@ export async function pipePluginResponsesWithStrip(
                             const textKeys = new Map<unknown, string>();
                             const captureOutput = output.map((item, index) => {
                                 if (item?.type !== "message" || !Array.isArray(item.content)) return item;
-                                const clean = { ...item, content: item.content.filter(Boolean) };
+                                // Compatible providers also use `text`; the
+                                // Responses codec reads canonical output_text.
+                                const clean = { ...item, content: (item.content as Record<string, unknown>[]).filter(Boolean).map((part) =>
+                                    part.type === "text" ? { ...part, type: "output_text" } : part) };
                                 const anchor = firstReplyPart;
                                 const isCited = anchor && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
                                 if (isCited) {
                                     textKeys.set(clean, `responses_${anchor.output}_${anchor.content}`);
                                 } else if (!anchor) {
-                                    const at = item.content.findIndex((part: { type?: string; text?: string } | null | undefined) => (part?.type === "output_text" || part?.type === "text") && typeof part.text === "string" && part.text);
+                                const at = item.content.findIndex((part: { type?: string; text?: string } | null | undefined) => isReplyTextPart(part) && typeof part?.text === "string" && part.text);
                                     if (at !== -1) textKeys.set(clean, `responses_${index}_${at}`);
                                 }
                                 return clean;
@@ -5714,7 +5726,7 @@ export async function pipePluginResponsesWithStrip(
                             captureHandoffJson(reply, "responses", { ...response, output: captureOutput }, textKeys);
                             // A host may replace accumulated deltas with the terminal
                             // projection. Restore an omitted cited part there too.
-                            if (response && citedPart) {
+                            if (response && citedPart && !reply.discarded) {
                                 const anchor = citedPart;
                                 const match = (item: Record<string, unknown> | undefined, index: number) =>
                                     item?.type === "message" && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);

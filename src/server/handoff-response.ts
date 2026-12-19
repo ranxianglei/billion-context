@@ -187,6 +187,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         dirty = true;
     };
     return {
+        get discarded() { return discarded; },
         append(key: string, contentType: "text" | "reasoning", text: string) {
             if (!text || discarded) return;
             const previous = messages.get(key);
