@@ -33,6 +33,7 @@ import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
+import { prependAcpTagToWire } from "./server/acp-tag-wire.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -5822,12 +5823,20 @@ export async function pipePluginJson(
     }
     if (json && !res.destroyed) {
         captureHandoffJson(reply, protocol, json);
-        // #8759: save() still mints the reply's rid and records the captured row
-        // in the flow table. The serve-time wire stamp is retired — the reply body
-        // goes out clean, and the rid lives in the flow table (a row's acp tag is
-        // derived from that rid, not stamped onto the wire), so the client reads the
-        // rid from the flow table, not the reply.
+        // save() mints the reply's rid and records the captured row in the
+        // flow table, capturing the record-time acp tag for citation().
         reply?.save();
+        // #8932: carry that record-time tag back on the plugin JSON wire,
+        // mirroring the direct lane (relay.ts) — without it envelope hosts
+        // (dsh/pi/omp/opencode) never see the rid #8915 positions by. The
+        // tag comes from the recorded bytes via citation(), never a
+        // serve-time re-stamp (#8856). No tag (side request / egress off)
+        // leaves the body byte-identical below.
+        const acpCitationTag = reply?.citation();
+        if (acpCitationTag != null && acpCitationTag !== "") {
+            prependAcpTagToWire(json, protocol, acpCitationTag);
+            mutated = true;
+        }
     }
     if (mutated && json) {
         res.end(Buffer.from(JSON.stringify(json), "utf8"));
