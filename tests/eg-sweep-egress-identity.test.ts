@@ -645,7 +645,7 @@ test("C2 (KDD #25 gate): gc on a 7-table instance — the legacy CAS sweep is sk
         // Pre-gate this threw on the missing content table (the zero-ref
         // report) and the whole gc run aborted as a silent no-op.
         const r = store.gc({ archiveAfterDays: 30, archiveDir: join(dir, "gc"), now: Date.now() });
-        assert.deepEqual(r, { archived: 0, contentRowsDeleted: 0 }, "gc completes on a 7-table instance");
+        assert.deepEqual(r, { archived: 0, contentRowsDeleted: 0, failed: [] }, "gc completes on a 7-table instance");
         try { store.close(); } catch { /* already closed */ }
         // Legacy arm in the SAME directory (probe-first convergence brings
         // the 12 tables back): the sweep must run again and collect.

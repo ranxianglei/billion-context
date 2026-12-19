@@ -36,7 +36,7 @@
  */
 
 import type { Pool, PoolConnection, PoolOptions } from "mysql2/promise";
-import { mkdirSync, appendFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, appendFileSync, readFileSync, existsSync, statSync, truncateSync, createWriteStream } from "node:fs";
 import { join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, assertKvValueSize } from "./store.js";
@@ -674,14 +674,27 @@ export class MysqlBackend implements StorageBackend {
 
     /** Atomic refcount-aware CAS insert-or-bump. */
     private async putContent(c: PoolConnection | Pool, content: string, precomputedHash?: string): Promise<string> {
+        return (await this.putContentTracked(c, content, precomputedHash)).hash;
+    }
+
+    /** #8597: putContent plus whether the CAS row already existed before the
+     *  bump — same purpose as UnifiedStore.putContentTracked. A row (re)created
+     *  over a swept body starts at 1 + every surviving message reference, so a
+     *  reactivated fork's own row is never left uncounted. mysql2 reports
+     *  affectedRows 1 for a plain INSERT and 2 for the ON-DUPLICATE UPDATE
+     *  branch, so no extra round-trip (foundRows/CLIENT_FOUND_ROWS must stay
+     *  off, which the pool defaults to). */
+    private async putContentTracked(c: PoolConnection | Pool, content: string, precomputedHash?: string): Promise<{ hash: string; existed: boolean }> {
         const bytes = Buffer.from(content, "utf8");
         const hash = precomputedHash ?? sha256Hex(bytes);
-        await c.query(
-            "INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?) " +
+        const [res] = await c.query(
+            "INSERT INTO content (hash, byte_len, refcount, algo, bytes) " +
+                "SELECT ?, ?, 1 + (SELECT COUNT(*) FROM messages WHERE content_hash = ?), 'sha256', ? " +
                 "ON DUPLICATE KEY UPDATE refcount = refcount + 1",
-            [hash, bytes.byteLength, content],
+            [hash, bytes.byteLength, hash, content],
         );
-        return hash;
+        const affected = (res as { affectedRows?: number } | undefined)?.affectedRows ?? 0;
+        return { hash, existed: affected > 1 };
     }
 
     private async releaseContent(c: PoolConnection | Pool, hash: string | null): Promise<void> {
@@ -697,6 +710,12 @@ export class MysqlBackend implements StorageBackend {
         const list = rows as Row[];
         if (list.length === 0) return null;
         return str(list[0].bytes);
+    }
+
+    /** #8597: mysql twin of the sqlite probe — see UnifiedStore.contentExists. */
+    private async contentExists(c: PoolConnection | Pool, hash: string): Promise<boolean> {
+        const [rows] = await c.query("SELECT 1 AS n FROM content WHERE hash = ?", [hash]);
+        return (rows as Row[]).length > 0;
     }
 
     // --- ingest ------------------------------------------------------------
@@ -753,16 +772,18 @@ export class MysqlBackend implements StorageBackend {
                 messages = full.messages;
                 watermark = full.watermark;
                 if (opts?.completeLog === true && !(await this.hasLaneExtOn(c, s.sessionId))) {
-                    const incomingIds = new Set<string>();
+                    const incoming = new Map<string, (typeof messages)[number]>();
                     for (const m of messages) {
-                        incomingIds.add(`${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`);
+                        incoming.set(`${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`, m);
                     }
                     const staleRows = (await c.query(
-                        "SELECT seq, msg_id, identity, retired_at FROM messages WHERE session_id = ?",
+                        "SELECT seq, msg_id, identity, retired_at, content_hash AS content_hash FROM messages WHERE session_id = ?",
                         [s.sessionId],
                     )) as unknown as Row[][];
                     for (const row of staleRows[0]) {
-                        if (incomingIds.has(`${row.msg_id}\u0000${row.identity}`)) {
+                        const key = `${row.msg_id}\u0000${row.identity}`;
+                        const back = incoming.get(key);
+                        if (back !== undefined) {
                             // #4390 rewind-redo: reactivate the tombstone in place.
                             if (row.retired_at !== null && row.retired_at !== undefined) {
                                 await c.query("UPDATE messages SET retired_at = NULL WHERE session_id = ? AND seq = ?", [
@@ -858,12 +879,18 @@ export class MysqlBackend implements StorageBackend {
             await this.applyStateFieldsOn(c, s.sessionId, input.stateFields ?? {});
             const batchTs = Date.now(); // #4313: one sample per save batch
             for (const m of messages) {
-                const hash = await this.putContent(c, m.content, m.contentHash);
+                const put = await this.putContentTracked(c, m.content, m.contentHash);
+                const hash = put.hash;
                 const [res] = (await c.query(
                     "INSERT IGNORE INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     [s.sessionId, m.seq, m.msgId, m.ref, m.refNum, m.role, m.kind, hash, m.identity ?? identityOfStoredContent(m.content), typeof m.ts === "number" ? m.ts : batchTs],
                 )) as unknown as [{ affectedRows: number }, unknown];
                 if (res.affectedRows === 0) {
+                    // Idempotent re-receipt: undo the one ref this put claimed.
+                    // #8597: when the body had been reclaimed, the re-created
+                    // row was initialized at 1 + every surviving reference
+                    // (including this reactivating row) — the same undo leaves
+                    // it exact.
                     await this.releaseContent(c, hash);
                     // #4506: tombstone reactivation — restore media mappings
                     // + refcounts the retire released (idempotent upsert).
@@ -1685,10 +1712,13 @@ export class MysqlBackend implements StorageBackend {
                 [childId],
             )) as unknown as Row[][];
             if (num(alreadyRows[0].n) > 0) throw new Error("cloneSessionRows: conflicting fork lineage (child already has messages)");
+            // #8597: omit retired rows whose body gc reclaimed (SQLite twin
+            // — the fork has no readable projection to inherit).
             await conn.query(
                 `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
                  SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
-                 WHERE session_id = ? AND seq <= ?`,
+                 WHERE session_id = ? AND seq <= ?
+                   AND (retired_at IS NULL OR content_hash IN (SELECT hash FROM content))`,
                 [childId, parentId, throughSeq],
             );
             await conn.query(
@@ -2025,8 +2055,15 @@ export class MysqlBackend implements StorageBackend {
         // (sqlite twin) — without them a portable restore onto a rebuilt DB
         // silently drops all nine row-backed fields.
         const stateFields = await q("SELECT field, value_json FROM state_fields WHERE session_id = ?");
+        // #8597: omit retired rows whose body gc reclaimed (sqlite twin — a dump
+        // referencing a missing CAS hash would fail restore's strict check).
+        const archivedMessages: Row[] = [];
+        for (const m of messages) {
+            if (m.retired_at === null || m.retired_at === undefined || await this.contentExists(this.pool, str(m.content_hash))) archivedMessages.push(m);
+        }
+        const omittedRetiredRows = messages.length - archivedMessages.length;
         const wanted = new Set<string>();
-        for (const m of messages) wanted.add(str(m.content_hash));
+        for (const m of archivedMessages) wanted.add(str(m.content_hash));
         for (const mm of mediaMaps) wanted.add(str(mm.media_hash));
         for (const b of blocks) {
             wanted.add(str(b.summary_hash));
@@ -2037,54 +2074,78 @@ export class MysqlBackend implements StorageBackend {
             if (e.orig_hash !== null && e.orig_hash !== undefined) wanted.add(str(e.orig_hash));
         }
         for (const cp of checkpoints) if (num(cp.pinned) === 0) wanted.add(str(cp.state_hash));
-        const content: Record<string, string> = {};
-        for (const hash of wanted) {
-            const c = await this.getContent(this.pool, hash);
-            if (c !== null) content[hash] = c;
-        }
         mkdirSync(opts.archiveDir, { recursive: true });
-        // sqlite twin: appended as the last step inside the sweep
-        // transaction, so a failed sweep leaves no line for a session that
-        // is still active.
-        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, ccrEntries: ccr, sessionExt: ext, checkpoints, orphanBlocks, stateFields }) + "\n";
-        let contentRowsDeleted = 0;
-        await this.tx(async (c) => {
-            const rel: string[] = [];
-            for (const m of messages) rel.push(str(m.content_hash));
-            for (const mm of mediaMaps) rel.push(str(mm.media_hash));
-            for (const b of blocks) {
-                rel.push(str(b.summary_hash));
-                if (b.one_hash !== null && b.one_hash !== undefined) rel.push(str(b.one_hash));
-            }
-            for (const e of ccr) {
-                rel.push(str(e.content_hash));
-                if (e.orig_hash !== null && e.orig_hash !== undefined) rel.push(str(e.orig_hash));
-            }
-            for (const cp of checkpoints) {
-                if (num(cp.pinned) === 0) {
-                    rel.push(str(cp.state_hash));
-                    await c.query("DELETE FROM checkpoints WHERE cp_id = ?", [cp.cp_id]);
-                }
-            }
-            await c.query("DELETE FROM messages WHERE session_id = ?", [sessionId]);
-            await c.query("DELETE FROM message_media WHERE session_id = ?", [sessionId]);
-            await c.query("DELETE FROM blocks WHERE session_id = ?", [sessionId]);
-            await c.query("DELETE FROM dead_refs WHERE session_id = ?", [sessionId]);
-            await c.query("DELETE FROM refs WHERE session_id = ?", [sessionId]);
-            await c.query("DELETE FROM ccr_entries WHERE session_id = ?", [sessionId]);
-            await c.query("DELETE FROM orphan_blocks WHERE session_id = ?", [sessionId]);
-            // #6785 step 8: the row-backed kstate rows sweep with the archive
-            // (sqlite twin, store.ts archiveSession).
-            await c.query("DELETE FROM state_fields WHERE session_id = ?", [sessionId]);
-            await c.query("DELETE FROM session_ext WHERE session_id = ?", [sessionId]);
-            await c.query("UPDATE sessions SET status = 'archived' WHERE session_id = ?", [sessionId]);
-            for (const hash of rel) await this.releaseContent(c, hash);
-            // #4796 follow-up: scoped collection (see collectZeroRefIn) —
-            // the reported count is what THIS archive collected.
-            contentRowsDeleted = await this.collectZeroRefIn(c, rel);
-            appendFileSync(exportPath, archiveLine);
+        const archivedAt = Date.now();
+        const sizeBefore = existsSync(exportPath) ? statSync(exportPath).size : 0;
+        // #8597: the line is streamed in bounded parts (a whole-session dump as
+        // one string exceeds V8's max string length on big sessions). Written
+        // FIRST inside the sweep tx (sqlite twin) so it still carries the bodies
+        // the deletes below release; a failed sweep truncates the partial
+        // append back to its prior size.
+        const stream = createWriteStream(exportPath, { flags: "a" });
+        let lineClosed = false;
+        stream.on("error", () => { /* surfaces through the write/end callbacks */ });
+        const writePart = (part: string): Promise<void> => new Promise<void>((resolve, reject) => {
+            stream.write(part, (err?: Error | null) => (err ? reject(err) : resolve()));
         });
-        loggerLog("info", `[#3931] archived ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)`);
+        const emitLine = async (): Promise<void> => {
+            await writePart(`{"version":1,"sessionId":${JSON.stringify(sessionId)},"archivedAt":${archivedAt},"session":${JSON.stringify(row)},"content":{`);
+            let first = true;
+            for (const hash of wanted) {
+                const body = await this.getContent(this.pool, hash);
+                if (body === null) continue;
+                await writePart(`${first ? "" : ","}${JSON.stringify(hash)}:${JSON.stringify(body)}`);
+                first = false;
+            }
+            await writePart(`},"messages":${JSON.stringify(archivedMessages)},"mediaMaps":${JSON.stringify(mediaMaps)},"blocks":${JSON.stringify(blocks)},"refs":${JSON.stringify(refsRows)},"deadRefs":${JSON.stringify(deadRefs)},"ccrEntries":${JSON.stringify(ccr)},"sessionExt":${JSON.stringify(ext)},"checkpoints":${JSON.stringify(checkpoints)},"orphanBlocks":${JSON.stringify(orphanBlocks)},"stateFields":${JSON.stringify(stateFields)}}\n`);
+            await new Promise<void>((resolve, reject) => stream.end((err?: Error | null) => (err ? reject(err) : resolve())));
+            lineClosed = true;
+        };
+        let contentRowsDeleted = 0;
+        try {
+            await this.tx(async (c) => {
+                await emitLine();
+                const rel: string[] = [];
+                for (const m of archivedMessages) rel.push(str(m.content_hash));
+                for (const mm of mediaMaps) rel.push(str(mm.media_hash));
+                for (const b of blocks) {
+                    rel.push(str(b.summary_hash));
+                    if (b.one_hash !== null && b.one_hash !== undefined) rel.push(str(b.one_hash));
+                }
+                for (const e of ccr) {
+                    rel.push(str(e.content_hash));
+                    if (e.orig_hash !== null && e.orig_hash !== undefined) rel.push(str(e.orig_hash));
+                }
+                for (const cp of checkpoints) {
+                    if (num(cp.pinned) === 0) {
+                        rel.push(str(cp.state_hash));
+                        await c.query("DELETE FROM checkpoints WHERE cp_id = ?", [cp.cp_id]);
+                    }
+                }
+                await c.query("DELETE FROM messages WHERE session_id = ?", [sessionId]);
+                await c.query("DELETE FROM message_media WHERE session_id = ?", [sessionId]);
+                await c.query("DELETE FROM blocks WHERE session_id = ?", [sessionId]);
+                await c.query("DELETE FROM dead_refs WHERE session_id = ?", [sessionId]);
+                await c.query("DELETE FROM refs WHERE session_id = ?", [sessionId]);
+                await c.query("DELETE FROM ccr_entries WHERE session_id = ?", [sessionId]);
+                await c.query("DELETE FROM orphan_blocks WHERE session_id = ?", [sessionId]);
+                // #6785 step 8: the row-backed kstate rows sweep with the archive
+                // (sqlite twin, store.ts archiveSession).
+                await c.query("DELETE FROM state_fields WHERE session_id = ?", [sessionId]);
+                await c.query("DELETE FROM session_ext WHERE session_id = ?", [sessionId]);
+                await c.query("UPDATE sessions SET status = 'archived' WHERE session_id = ?", [sessionId]);
+                for (const hash of rel) await this.releaseContent(c, hash);
+                // #4796 follow-up: scoped collection (see collectZeroRefIn) —
+                // the reported count is what THIS archive collected.
+                contentRowsDeleted = await this.collectZeroRefIn(c, rel);
+            });
+        } catch (err) {
+            // #8597: drop the partially streamed line (sqlite twin rollback note).
+            if (!lineClosed) stream.destroy();
+            try { if (existsSync(exportPath)) truncateSync(exportPath, sizeBefore); } catch { /* best-effort */ }
+            throw err;
+        }
+        loggerLog("info", `[#3931] archived ${sessionId} → ${exportPath} (${contentRowsDeleted} content rows collected)${omittedRetiredRows > 0 ? `; omitted ${omittedRetiredRows} retired row(s) already reclaimed by gc` : ""}`);
         return { ok: true, exportPath, contentRowsDeleted };
     }
 
@@ -2263,10 +2324,11 @@ export class MysqlBackend implements StorageBackend {
         return { ok: true };
     }
 
-    async gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number }> {
+    async gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): Promise<{ archived: number; contentRowsDeleted: number; failed: { sessionId: string; error: string }[] }> {
         const now = opts.now ?? Date.now();
         let archived = 0;
         let contentRowsDeleted = 0;
+        const failed: { sessionId: string; error: string }[] = [];
         if (opts.archiveAfterDays > 0) {
             const cutoff = now - opts.archiveAfterDays * 86_400_000;
             const [stale] = (await this.pool.query(
@@ -2274,11 +2336,22 @@ export class MysqlBackend implements StorageBackend {
                 [cutoff],
             )) as unknown as Row[][];
             for (const s of stale) {
-                const r = await this.archiveSession(str(s.session_id), { archiveDir: opts.archiveDir });
-                if (r.ok) archived++;
-                if (r.contentRowsDeleted) contentRowsDeleted += r.contentRowsDeleted;
+                // #8597: sqlite twin — one session's archive failure must not
+                // abort the sweep; it stays active and retries next run.
+                try {
+                    const r = await this.archiveSession(str(s.session_id), { archiveDir: opts.archiveDir });
+                    if (r.ok) archived++;
+                    if (r.contentRowsDeleted) contentRowsDeleted += r.contentRowsDeleted;
+                } catch (err) {
+                    const error = err instanceof Error ? err.message : String(err);
+                    failed.push({ sessionId: str(s.session_id), error });
+                    loggerLog("warn", `[#8597] gc: archive failed for ${str(s.session_id)}: ${error}`);
+                }
             }
         }
+        // #8597: reclaimed retired-only bodies first — they are counted
+        // (refcount > 0), so the zero-ref sweep below cannot see them.
+        contentRowsDeleted += await this.collectRetiredOnlyContent();
         const [zero] = (await this.pool.query("SELECT COUNT(*) AS n FROM content WHERE refcount <= 0")) as unknown as Row[][];
         if (num(zero[0].n) > 0) {
             loggerLog("info", `[#4796] gc: collecting ${num(zero[0].n)} zero-ref content rows in batches of ${MYSQL_GC_ZERO_REF_BATCH}`);
@@ -2290,7 +2363,69 @@ export class MysqlBackend implements StorageBackend {
             await this.pool.query("OPTIMIZE TABLE messages");
             await this.pool.query("OPTIMIZE TABLE content");
         }
-        return { archived, contentRowsDeleted };
+        return { archived, contentRowsDeleted, failed };
+    }
+
+    /** #8597: mysql twin of UnifiedStore.collectRetiredOnlyContent — reclaim
+     *  CAS bodies whose every counted owner is a retired message row. Each
+     *  batch runs in its own READ COMMITTED transaction: the content row is
+     *  locked FOR UPDATE, so a concurrent bump/release is serialized against
+     *  the refcount equality check instead of racing it (the mysql async twin
+     *  CAN interleave, unlike sqlite's one synchronous statement burst); the
+     *  DELETE re-asserts equality AND requires no live row as the belt, and a
+     *  reactivation that slips in afterwards is recovered by the message loop
+     *  re-creating the body at 1 + surviving references. */
+    private async collectRetiredOnlyContent(): Promise<number> {
+        let deleted = 0;
+        let cursor = "";
+        const conn = await this.pool.getConnection();
+        try {
+            for (;;) {
+                await conn.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+                await conn.beginTransaction();
+                let pageDeleted = 0;
+                let rows: Row[] = [];
+                try {
+                    const [page] = (await conn.query(
+                        `SELECT content_hash AS hash, COUNT(*) AS n FROM messages
+                         WHERE retired_at IS NOT NULL AND content_hash > ?
+                         GROUP BY content_hash ORDER BY content_hash LIMIT ?`,
+                        [cursor, MYSQL_GC_ZERO_REF_BATCH],
+                    )) as unknown as Row[][];
+                    rows = page;
+                    for (const row of rows) {
+                        const hash = str(row.hash);
+                        const [owner] = (await conn.query("SELECT refcount FROM content WHERE hash = ? FOR UPDATE", [hash])) as unknown as Row[][];
+                        if (owner.length === 0) continue;
+                        const ref = num(owner[0].refcount);
+                        if (ref !== num(row.n)) continue;
+                        const [refs] = (await conn.query("SELECT COUNT(*) AS n FROM messages WHERE content_hash = ? AND retired_at IS NOT NULL", [hash])) as unknown as Row[][];
+                        const [live] = (await conn.query("SELECT COUNT(*) AS n FROM messages WHERE content_hash = ? AND retired_at IS NULL", [hash])) as unknown as Row[][];
+                        if (num(refs[0].n) !== ref || num(live[0].n) !== 0) continue;
+                        const [res] = (await conn.query(
+                            "DELETE FROM content WHERE hash = ? AND refcount = ? AND NOT EXISTS (SELECT 1 FROM messages WHERE content_hash = ? AND retired_at IS NULL)",
+                            [hash, ref, hash],
+                        )) as unknown as [{ affectedRows: number }, unknown];
+                        pageDeleted += res.affectedRows;
+                    }
+                    await conn.commit();
+                } catch (err) {
+                    try {
+                        await conn.rollback();
+                    } catch {
+                        /* connection-level failure — release below handles it */
+                    }
+                    throw err;
+                }
+                deleted += pageDeleted;
+                if (rows.length === 0) break;
+                cursor = str(rows[rows.length - 1].hash);
+                if (rows.length < MYSQL_GC_ZERO_REF_BATCH) break;
+            }
+        } finally {
+            conn.release();
+        }
+        return deleted;
     }
 
     /** #4796: batched zero-ref CAS collection — mysql counterpart of
@@ -2651,6 +2786,9 @@ export class MysqlBackend implements StorageBackend {
             }
         }
         for (const m of messages) {
+            // #8597: gc reclaims bodies owned only by retired rows; a reclaimed
+            // tombstone reads as "" and has no projection left to verify.
+            if (m.content === "" && m.retiredAt !== null) continue;
             checks++;
             const parsed = JSON.parse(m.content) as { id?: string; role?: string; contentType?: string };
             if (parsed.id !== m.msgId) return fail(`messages[${m.seq}].msg_id`, `${m.msgId} vs ${String(parsed.id)}`);
