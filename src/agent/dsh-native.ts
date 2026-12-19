@@ -527,6 +527,11 @@ const MODEL_INFO_CACHE_CAP = 32;
 // against its unconfigured fallback. A failed resolve now retries after this
 // cooldown instead of latching.
 const MODEL_INFO_RETRY_COOLDOWN_MS = 30_000;
+// #8199: how long the first send may wait for the host's model-info resolve
+// after an adapter update. A stalled resolver must not hold sends
+// indefinitely — the send proceeds headerless (proxy fallback window) and a
+// late result still warms the cache for the current adapter generation.
+const MODEL_INFO_RESOLVE_BUDGET_MS = 1500;
 function modelInfoRetryCooldownMs(): number {
     // BILI_MODEL_INFO_RETRY_MS: test hook to exercise the retry cadence without wall-clock waits.
     const raw = process.env.BILI_MODEL_INFO_RETRY_MS;
@@ -551,11 +556,19 @@ const MODEL_WINDOW_WARM_BACKOFF_MS = 100;
 const MODEL_WINDOW_WARM_BACKOFF_MAX_MS = 400;
 const modelInfo: {
     byKey: Map<string, ModelInfoEntry>;
-    refreshingKeys: Set<string>;
     retryAtByKey: Map<string, number>;
-    inflight: Map<string, Promise<void>>;
+    inflight: Map<string, { ready: Promise<void>; release: () => void }>;
     services?: { llm?: PluginContext["llm"]; agentDefaultModel?: PluginContext["agentDefaultModel"] };
-} = { byKey: new Map(), refreshingKeys: new Set(), retryAtByKey: new Map(), inflight: new Map() };
+} = { byKey: new Map(), retryAtByKey: new Map(), inflight: new Map() };
+
+// #8199: adapters-updated carries no provider id. Wake callers waiting
+// on the old adapter so they can join the current generation immediately.
+function invalidateModelInfo(): void {
+    modelInfo.byKey.clear();
+    modelInfo.retryAtByKey.clear();
+    for (const lookup of modelInfo.inflight.values()) lookup.release();
+    modelInfo.inflight = new Map();
+}
 
 function modelInfoKey(provider: string, model: string): string {
     return `${provider}\u0000${model}`;
@@ -661,8 +674,9 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     // a process blocks on the window instead of racing past it. The inflight map is
     // both the "already running" marker and the awaitable handle (replaces the old
     // refreshingKeys-only guard, which fire-and-forget left un-awaitable).
-    const inflight = modelInfo.inflight.get(key);
-    if (inflight !== undefined) return inflight;
+    const generation = modelInfo.inflight;
+    const inflight = generation.get(key);
+    if (inflight !== undefined) return inflight.ready;
     // The host registers llm as a service object, so resolveModelInfo needs its
     // receiver; called detached below, this threw
     // "Cannot read properties of undefined (reading 'resolveModelInfoFor')"
@@ -674,11 +688,19 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
         evictModelInfoEntries();
         return Promise.resolve();
     }
-    modelInfo.refreshingKeys.add(key);
     modelInfo.retryAtByKey.set(key, Date.now() + modelInfoRetryCooldownMs());
-    const flight = Promise.resolve()
+    // Bound the wait shared by all sends. The resolver may complete later,
+    // but it can publish limits only into the generation that started it.
+    let release!: () => void;
+    const ready = new Promise<void>(done => {
+        const timer = setTimeout(done, MODEL_INFO_RESOLVE_BUDGET_MS);
+        release = () => { clearTimeout(timer); done(); };
+    });
+    generation.set(key, { ready, release });
+    void Promise.resolve()
         .then(() => resolve(provider, model))
         .then((info) => {
+            if (generation !== modelInfo.inflight) return;
             // Per-key commit (#2381): the entry belongs to its OWN key, so a
             // model switch mid-resolve can no longer strand or clobber it —
             // stamping reads only the live request's key, and a switched-away
@@ -698,14 +720,16 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
             if (modelInfo.byKey.get(key)?.contextWindow !== undefined) modelInfo.retryAtByKey.delete(key);
         })
         .catch(() => {
+            if (generation !== modelInfo.inflight) return;
             // Resolution failed (transient catalog read, model offline): keep
             // the model id (usable for registry lookup) without window claims.
             modelInfo.byKey.set(key, { provider, model });
             evictModelInfoEntries();
         })
         .finally(() => {
-            modelInfo.refreshingKeys.delete(key);
-            modelInfo.inflight.delete(key);
+            release();
+            if (generation !== modelInfo.inflight) return;
+            generation.delete(key);
             const entry = modelInfo.byKey.get(key);
             if (entry !== undefined && origin !== undefined) {
                 void reportRuntimeInfo(origin, {
@@ -717,8 +741,7 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
                 }).catch(() => {});
             }
         });
-    modelInfo.inflight.set(key, flight);
-    return flight;
+    return ready;
 }
 
 // #5841: retry the window resolve until the cache holds a window or the retry
@@ -735,8 +758,14 @@ async function warmModelWindow(origin: string | undefined, target: { provider: s
     const deadline = Date.now() + MODEL_WINDOW_WARM_RETRY_BUDGET_MS;
     let backoff = MODEL_WINDOW_WARM_BACKOFF_MS;
     for (;;) {
+        const generation = modelInfo.inflight;
         await refreshModelInfo(origin, target, { force: true });
         if (modelInfo.byKey.get(key)?.contextWindow !== undefined) return;
+        // Invalidation wakes the waiters. A timed-out lookup, on the other
+        // hand, is still running and must not spend the retry budget again.
+        if (Date.now() >= deadline) return;
+        if (generation !== modelInfo.inflight) continue;
+        if (generation.has(key)) return;
         // No resolver to retry against (host has no llm service / no
         // resolveModelInfo): retrying cannot help, so stop instead of burning
         // the whole budget on a guaranteed failure.
@@ -2215,6 +2244,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         table.push({ kind: "global", name: "__BILI__", value: withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }) });
     });
 
+    ctx.on?.("llm/adapters-updated", invalidateModelInfo);
+
     // #2604: follow the host session name (dsh-session-title service). Every
     // titled session emits `session/title` (fallback creation, LLM acceptance,
     // user rename — latest-wins); `session/created` seeds resumed sessions
@@ -3458,9 +3489,7 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     register.lastRegistrationError = undefined;
     register.giveUpSeq = 0;
     regAdoptLogged = false;
-    modelInfo.byKey.clear();
-    modelInfo.refreshingKeys.clear();
-    modelInfo.retryAtByKey.clear();
+    invalidateModelInfo();
     modelInfo.services = undefined;
 }
 
