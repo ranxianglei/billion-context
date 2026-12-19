@@ -45,6 +45,7 @@
 import { diffEgressView, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
+import { isRecordedResponsesTurnSeparator } from "../turn-separator.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
@@ -103,6 +104,7 @@ const EGRESS_COMPRESS_LOGGED = new Set<string>();
 // re-derives the carrier set (a new fold supersedes/consolidates), so a
 // retired carrier D's out of the view without its content ever leaving the
 // ledger (flow is append-only, the block snapshot keeps the content).
+const EGRESS_SEPARATOR_LOGGED = new Set<string>();
 const EGRESS_CARRIER_LOGGED = new Set<string>();
 // #8439: one warn per (session, element) for the D-gate's hidden-compress-
 // exchange RESIDUE exemption — when the kernel hides a consumed compress
@@ -451,6 +453,17 @@ function assertEgressOpsInvariants(
         for (const r of rows) {
             if (typeof r.rid !== "number" || r.msgid === EGRESS_SYSTEM_MSGID) continue;
             if (EGRESS_H_ROOT_RE.test(r.msgid)) continue; // degraded-turn rows: free to retire
+            // #8645: ordering repair re-mints outbound markers on each turn.
+            // Exempt only this row, even when a client deletion shares its run.
+            if (r.partNum == null && isRecordedResponsesTurnSeparator(r.msgid, r.bytes)) {
+                const key = `${sessionId}\u0000${r.msgid}`;
+                if (!EGRESS_SEPARATOR_LOGGED.has(key)) {
+                    if (EGRESS_SEPARATOR_LOGGED.size >= 4096) EGRESS_SEPARATOR_LOGGED.clear();
+                    EGRESS_SEPARATOR_LOGGED.add(key);
+                    loggerLog("warn", `[storage] egress session=${sessionId}: ordering separator ${r.msgid} retired (rid ${r.rid})`);
+                }
+                continue;
+            }
             if (r.msgid.startsWith("acp_summary_")) {
                 // (e) SUMMARY CARRIER: kernel-minted row under the reserved
                 // msgid prefix (validateMsgIds rejects the prefix — a client

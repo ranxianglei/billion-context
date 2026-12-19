@@ -2,7 +2,8 @@ import type { CoreMessage } from "acp-kernel";
 
 /** The one canonical Responses separator literal. Text or shape alone never
  * proves producer ownership; the ordering module separately binds identity. */
-export const RESPONSES_TURN_SEPARATOR = "[The exchange between these two assistant turns was compressed.]";
+import { RESPONSES_TURN_SEPARATOR } from "../turn-separator.js";
+export { RESPONSES_TURN_SEPARATOR };
 
 /**
  * Validate the canonical serialized shape at an already-owned index: exactly

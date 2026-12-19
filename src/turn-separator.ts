@@ -15,6 +15,29 @@
  *  history. They are protocol-ordering artifacts, not compressible raw history:
  *  exclude them everywhere coverage is stored or compared. */
 export const RESPONSES_TURN_SEPARATOR_ID_PREFIX = "acp_turn_sep_";
+export const RESPONSES_TURN_SEPARATOR = "[The exchange between these two assistant turns was compressed.]";
+
+/** Keep field order stable: legacy egress rows store this exact JSON. */
+export function makeResponsesTurnSeparator(sequence: number) {
+    return {
+        id: `${RESPONSES_TURN_SEPARATOR_ID_PREFIX}${sequence}`,
+        role: "user",
+        contentType: "text",
+        text: RESPONSES_TURN_SEPARATOR,
+        rawResponsesItem: { type: "message", role: "user", content: RESPONSES_TURN_SEPARATOR },
+    } as const;
+}
+
+/** #8645: the prefix alone is legal in host ids. Match only the complete
+ * stored producer record, including its sidecar. Parsed wire items carry a
+ * wireIndex and cannot match, even with the same id and literal. */
+export function isRecordedResponsesTurnSeparator(id: string, bytes: string): boolean {
+    if (!isResponsesTurnSeparatorId(id)) return false;
+    const sequence = Number(id.slice(RESPONSES_TURN_SEPARATOR_ID_PREFIX.length));
+    return Number.isSafeInteger(sequence) && sequence > 0
+        && id === `${RESPONSES_TURN_SEPARATOR_ID_PREFIX}${sequence}`
+        && bytes === JSON.stringify(makeResponsesTurnSeparator(sequence));
+}
 
 export function isResponsesTurnSeparatorId(id: string): boolean {
     return id.startsWith(RESPONSES_TURN_SEPARATOR_ID_PREFIX);
