@@ -18,7 +18,7 @@ const M = (id: string, text: string, role: BiliMessage["role"] = "user"): BiliMe
 // rid-only ruling 2026-12-18: rows must carry their rid as a leading acp tag to be
 // stable across resends (the structural matching that pinned untagged rows is gone).
 const TAG = (rid: number, tokens = 177) =>
-  `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+  `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 
 function open() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-authority-"));
@@ -257,7 +257,7 @@ test("egress-lane-io: a NEW '' row beyond the recorded count swaps; echoed '' ro
         // #8856: the op-log bytes carry the record-time citation tag — the
         // echoed row serves the tagged ledger bytes (toolB = rid 3,
         // contentType tool-result → classifyType "tool", "toolB" → 2 tokens).
-        assert.ok(a2.swappedCore!.some((m) => m.text === `<acp tokens="2" type="tool">m00003</acp>\ntoolB`), "the echoed '' row serves the op-log bytes");
+        assert.ok(a2.swappedCore!.some((m) => m.text === `<acp dir="req" tokens="2" type="tool">m00003</acp>\ntoolB`), "the echoed '' row serves the op-log bytes");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.ok(rowsAfter.n > rowsBefore.n, `the flow advanced past the bootstrap rows (before: ${rowsBefore.n}, after: ${rowsAfter.n})`);
     } finally {
