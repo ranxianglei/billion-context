@@ -235,17 +235,19 @@ test("record-only: wire id re-minted onto a different (role,type) → fresh I un
     }
 });
 
-test("record-only: idless (h_) rows carry no rid identity → a resend enters fresh I, no D (#8908)", () => {
+test("record-only: idless (acp_flow placeholder) rows carry no rid identity → a resend enters fresh I, no D (#8908)", () => {
     const H = open();
     try {
         const S = "sess-u-drop";
         const store = H.store;
-        // h_-root ids demote to msgid "" (server-issued identity, #8514) and carry no
-        // rid tag — under rid-only they have no row identity, so even a resend of
-        // identical bytes enters as a fresh I. #8908 retired the normal-path D: the
-        // old rows are LEFT in the append-only flow (no D) and the resend enters as I.
-        const textA = { id: "h_000000000000000a", role: "assistant", contentType: "text", text: "aaa" };
-        const textB = { id: "h_000000000000000b", role: "assistant", contentType: "text", text: "bbb" };
+        // acp_flow placeholder ids demote to msgid "" (server-issued identity, #8514/#8781)
+        // and carry no rid tag — under rid-only they have no row identity, so even a
+        // resend of identical bytes enters as a fresh I. #8908 retired the normal-path
+        // D: the old rows are LEFT in the append-only flow (no D) and the resend enters
+        // as I. (#8953: the kernel mints acp_flow, never an h_ content hash, on the
+        // egress plane — the placeholder is the production idless identity.)
+        const textA = { id: "acp_flow", role: "assistant", contentType: "text", text: "aaa" };
+        const textB = { id: "acp_flow_1", role: "assistant", contentType: "text", text: "bbb" };
         const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [textA, textB], systemText: "SYS", nowMs: 1000 });
         recordEgressTurn({ store, sessionId: S, prev: view, conversation: [textA, textB], systemText: "SYS", nowMs: 2000 });
         const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
