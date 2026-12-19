@@ -81,6 +81,15 @@
    `cloudcode-pa` 名称在 `/v1internal:*` 上 400,#3129)加进 `"mitm".domains`
    并信任 bili 根 CA 即可。桌面端与 IDE 扩展共用同一条 language_server 通道;启动器只驱动
   CLI —— 桌面用户可手动导出 `CLOUD_CODE_URL`,或直接用上面的 MITM 配方。
+ - **本 lane 的消息身份仅增量**(2026-12-07 owner ruling)。v1internal wire
+   没有逐消息 id、也没有会话头(会话 UUID 在请求 body 里),没有"全量重发带
+   id"模式可退。bili 改为采集客户端自己的 append-only 转录
+   `<appData>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
+   (`src/identity-antigravity.ts`,车道表见 docs/identity-channels.md §2)。
+   对用户的影响:Antigravity 的 app-data 目录必须和代理在同一台机器上
+   (采集仅限回环);对齐是整轮全有全无——转录尾部对不上的那轮只丢本轮
+   pin(压缩本身不受影响)。step-type→role 映射是最佳猜测,待一次登录态
+   实测对真实 wire 复验。
 
 四者都没有 native 模式:均无环内工具注入接缝(gemini-cli 扩展只到自定义命令,
 fork 继承同一面;Antigravity 自带用户插件系统 —— `plugins/<name>/` 下的
