@@ -7,7 +7,7 @@ import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { ProxyOptions } from "../config.js";
 import { effectivePromptCacheRouting } from "../config.js";
 import { currentCalibrationFactor, hardenOpenaiAssistantContent, systemToUser } from "../util.js";
-import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
+import { clientConversationHeader, conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared } from "../server.js";
@@ -66,7 +66,8 @@ interface EgressRecordSourceMsg {
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
-import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
+import { DeltaReanchorError, PF_TAIL_IDS_HEADER, addStripCounts, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, rekeyWindowCores, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
+import { INCR_MIN_BODY_BYTES, advanceIncrWatermark, deleteIncrWatermark, incrSeedGet, incrSeedSet, tryInstallIncrWatermark, type IncrProbeHit, type IncrSeed } from "./egress-incremental.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
@@ -120,6 +121,7 @@ export async function prepareOpenai(
     bodyText?: string,
     bodyParseDeferred = false,
     isReprepare = false,
+    incrHit?: IncrProbeHit,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -215,6 +217,9 @@ export async function prepareOpenai(
     // create on a live ledger is fenced (envelope_create_not_first), so the
     // convergence path is a re-append, never a silent re-create.
     let egressRecordOk = false;
+    // #8966: hoisted from the authority seam below — the post-pairing view the
+    // incremental arm seeds/advances from (credited turns only).
+    let egressSwappedCore: CoreMessage[] | null = null;
     // The EXACT array fed to the outbound chain (post reasoning-drop / ccr /
     // image-rescale) — segment 3 records this, not processedMessages, so the
     // log view is position-for-position what outbound saw.
@@ -284,23 +289,70 @@ export async function prepareOpenai(
     //           flag off) or the lanes missed: the legacy path needs the whole
     //           array, parsed exactly once here. A throw equals the legacy
     //           parse failure (same catch in handle.ts).
+    // #8966: watermark key for this turn ("" = incremental maintenance
+    // ineligible: pf-lane hit, envelope lane, title-gen, small body, flag/gate
+    // off). activeIncr narrows as the commit branch below verifies or drops it.
+    const incrWmKey = wpOutcome?.hit === undefined && featureEnabled("egressIncrResend") && egressPlaneGateOn() && !isTitleGen && envRaw === undefined && bodyText !== undefined && bodyText.length >= INCR_MIN_BODY_BYTES
+        ? (clientConversationHeader(req.headers) ?? "").trim()
+        : "";
+    let activeIncr: IncrProbeHit | undefined = incrHit;
+    let incrSeed: IncrSeed | undefined;
+    let incrTurnStrip: RawStripCounts | undefined;
     if (wpOutcome?.hit) {
         wpHit = wpOutcome.hit;
         parsed = materializeDeferredBody(parsed, wpHit.fieldSpans.keys(), wpHit.windowMessages);
         inboundMessageCount = wpHit.totalT;
-    } else if (bodyParseDeferred && !Array.isArray(parsed.messages) && bodyText !== undefined) {
+    }
+    if (wpOutcome?.hit === undefined && activeIncr !== undefined) {
+        // #8966: the probe hit in handle.ts — commit it or fall back to the
+        // legacy full parse below (both fallbacks keep this turn byte-identical
+        // to the pre-#8966 path).
+        if (incrWmKey === "") {
+            // Maintenance-ineligible turn (pf-lane hit / envelope / title-gen):
+            // the probe's boundary claim is dropped; parse whole.
+            deleteIncrWatermark(activeIncr.key);
+            activeIncr = undefined;
+        } else {
+            const seed = incrSeedGet(session);
+            const bodyModel = typeof parsed.model === "string" ? parsed.model : "";
+            if (seed === undefined) {
+                log("info", `[${sessionId}] incr-resend miss (no-seed — restart or session recycle) — legacy full-parse this turn`);
+                deleteIncrWatermark(incrWmKey);
+                activeIncr = undefined;
+            } else if (bodyModel !== activeIncr.wm.model) {
+                log("info", `[${sessionId}] incr-resend miss (model-changed) — legacy full-parse this turn`);
+                deleteIncrWatermark(incrWmKey);
+                activeIncr = undefined;
+            } else {
+                incrSeed = seed;
+                parsed = materializeDeferredBody(parsed, activeIncr.wireOrder, activeIncr.tailMessages);
+                inboundMessageCount = activeIncr.tNew;
+                log("info", `[${sessionId}] incr-resend hit — parsed ${activeIncr.tailMessages.length} tail element(s) of ${activeIncr.tNew} total (prefix of ${activeIncr.wm.t} element(s) verified by the 64 KiB boundary window; full parse skipped)`);
+            }
+        }
+    }
+    if (wpOutcome?.hit === undefined && bodyParseDeferred && !Array.isArray(parsed.messages) && bodyText !== undefined) {
         const full = JSON.parse(bodyText) as OpenAIRequestBody;
         parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
         inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
     }
     // Full-body text for the whole-wire image accounting (window-only bodies
-    // would under-count pre-existing images).
-    const reserveBody: OpenAIRequestBody | string = wpHit !== undefined && wpFullText !== undefined ? wpFullText : parsed;
+    // would under-count pre-existing images). #8966: on an incremental hit the
+    // retained full body text feeds the accounting — a tail-only reserve would
+    // under-count pre-existing images, same as the pf lane's wpFullText.
+    const reserveBody: OpenAIRequestBody | string = activeIncr !== undefined && bodyText !== undefined ? bodyText : wpHit !== undefined && wpFullText !== undefined ? wpFullText : parsed;
     let wpSeedSystemText = "";
     let wpTurnStrip: RawStripCounts | undefined;
+    // #8966: on an incremental hit the walk runs over the TAIL only — the
+    // prefix counts ride the seed ledger (same accumulation as the pf lane).
+    if (activeIncr !== undefined) incrTurnStrip = stripRawStage(parsed, "openai");
     // On a watermark hit no walk runs this turn — the cached counts describe
     // the window's logical view, so report zero wall time for THIS turn (#6018).
-    const markerCounts = wpHit !== undefined ? { ...wpHit.markerCounts, strippedMs: 0 } : stripRawStage(parsed, "openai");
+    const markerCounts = wpHit !== undefined
+        ? { ...wpHit.markerCounts, strippedMs: 0 }
+        : incrTurnStrip !== undefined && incrSeed !== undefined
+            ? { ...addStripCounts(incrSeed.stripCounts, incrTurnStrip), strippedMs: 0 }
+            : stripRawStage(parsed, "openai");
     logRawStripCounts(markerCounts, log, sessionId);
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
@@ -384,7 +436,15 @@ export async function prepareOpenai(
         // OUT of the fold space: system content is host runtime state and
         // must not feed ids/fingerprints. Capture it and re-inject below —
         // otherwise the proxy would forward payloads without any system.
-        const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText } : openaiToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+        // #8966: on an incremental hit the conversation is the seed prefix +
+        // the re-keyed tail (the ONLY conversation bytes decoded this turn).
+        // The tail converts fragment-relative (h_ ids, wireIndex from 0)
+        // exactly like the pf lane's window — rekeyWindowCores restores the
+        // full-array ordinals the ledger/fold coverage expect.
+        const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText }
+            : activeIncr !== undefined && incrSeed !== undefined
+                ? { msgs: [...incrSeed.cores, ...rekeyWindowCores(openaiToCore(parsed).msgs, incrSeed.cores.length, incrSeed.cores)], systemText: incrSeed.systemText }
+                : openaiToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // The append's record form (ledger structure + tail) overrides the
         // re-canonicalized spliced view when the splice built one (see above) —
         // converted.systemText still comes from the spliced parse (x_bili_system hoist).
@@ -544,6 +604,7 @@ export async function prepareOpenai(
                 egressBaseSeq = auth.baseSeq;
                 egressBootstrap = auth.bootstrapping;
                 if (auth.swappedCore !== null) {
+                    egressSwappedCore = auth.swappedCore;
                     msgs = auth.swappedCore;
                     originalMessages = msgs;
                     egressSwapApplied = true;
@@ -1258,6 +1319,34 @@ export async function prepareOpenai(
                 // so the log simply stops advancing until the point is
                 // repaired (rebuild from the flow, or a fresh session).
                 log("warn", `[${sessionId}] egress op-log recording skipped this turn (corrupt log point — the log will NOT advance until the corruption is repaired; this turn serves the last healthy base): ${String(err)}`);
+            }
+        }
+    }
+    // #8966: incremental-arm maintenance. The seed and the boundary watermark
+    // advance ONLY on a credited turn — this turn's rows landed in the op-log
+    // (egressRecordOk) AND the authority seam swapped (egressSwappedCore). An
+    // uncredited turn leaves both untouched: the authority seam re-pairs the
+    // assembled view against the authoritative base every turn (pairing is the
+    // normalizer — a stale seed can never reach the kernel unpaired), and the
+    // watermark's boundary bytes remain a valid prefix of any future body from
+    // this client; the 64 KiB window re-verifies that on every probe.
+    if (incrWmKey !== "" && bodyText !== undefined) {
+        if (activeIncr !== undefined && incrSeed !== undefined) {
+            if (egressRecordOk && egressSwappedCore !== null) {
+                const newStrip = addStripCounts(incrSeed.stripCounts, incrTurnStrip ?? incrSeed.stripCounts);
+                incrSeedSet(session, { cores: egressSwappedCore, systemText: openaiSystemText, stripCounts: newStrip });
+                advanceIncrWatermark(incrWmKey, activeIncr);
+            } else {
+                log("debug", `[${sessionId}] incr-resend: turn not credited (recordOk=${egressRecordOk}, swapped=${egressSwappedCore !== null}) — seed/watermark held`);
+            }
+        } else if (egressRecordOk && egressSwappedCore !== null && Array.isArray(parsed.messages)) {
+            // Full-parse turn (set/reset): rebuild the seed from this turn's
+            // credited output and re-measure the boundary. This is the only
+            // kind of turn that pays the structural scan.
+            incrSeedSet(session, { cores: egressSwappedCore, systemText: openaiSystemText, stripCounts: markerCounts });
+            const incrInstalled = tryInstallIncrWatermark(incrWmKey, bodyText, typeof parsed.model === "string" ? parsed.model : "");
+            if (incrInstalled) {
+                log("info", `[${sessionId}] incr-resend: boundary watermark installed (t=${Array.isArray(parsed.messages) ? parsed.messages.length : "?"}) — the next resend with an identical prefix skips the full parse (#8966)`);
             }
         }
     }

@@ -79,6 +79,7 @@ import { prepareAnthropic } from "./prepare-anthropic.js";
 import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { DeltaReanchorError } from "./fastpath.js";
 import { synthesizeTopLevel } from "./fastpath-scan.js";
+import { INCR_MIN_BODY_BYTES, probeIncrResend, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { prepareOpenai } from "./prepare-openai.js";
@@ -780,6 +781,19 @@ async function handleRequest(
     // declaration in providers.json first (same model can have different
     // windows behind different relays), then the built-in table. Falls back to
     // the global env default if neither matches.
+    // #8966: incremental resend on the proxy channel. The client protocol is
+    // UNCHANGED — a proxy client keeps resending its whole accumulated history
+    // every turn. The server remembers, per conversation identity, the byte
+    // boundary of the last conversation element it served (egress-incremental):
+    // a resend whose prefix is byte-identical is verified with one 64 KiB
+    // window hash and only the NEW tail elements are parsed — the 100 MB-class
+    // prefix is never decoded into an object graph. Every miss falls back to
+    // the legacy full parse below, byte for byte.
+    let incrKey = "";
+    let incrHit: IncrProbeHit | undefined;
+    if (protocol === "openai" && wireFamily === null && bodyBuffer.length >= INCR_MIN_BODY_BYTES && featureEnabled("egressIncrResend") && egressPlaneGateOn()) {
+        incrKey = (clientConversationHeader(req.headers) ?? "").trim();
+    }
     // Parse body once and reuse everywhere (fixes duplicate JSON.parse).
     let parsed: unknown = null;
     let bodyText: string | undefined;
@@ -818,6 +832,21 @@ async function handleRequest(
                 : "";
             const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
             if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
+        }
+        // #8966: probe the remembered boundary BEFORE the legacy parse. A hit
+        // synthesizes the body from the verified scalar spans + the parsed tail
+        // (no full scan, no full parse); a miss leaves the legacy path below
+        // untouched. Identity safety (#7857): the probe only runs with a client
+        // conversation header, so conversationSignalOpenai never falls to the
+        // first-user-message fingerprint the synthesized body cannot produce.
+        if (incrKey !== "" && !bodyParseDeferred && bodyText !== undefined) {
+            const probe = probeIncrResend(incrKey, bodyText);
+            if (probe !== undefined) {
+                parsed = probe.synthBody;
+                bodyParseDeferred = true;
+                deferredMsgCount = probe.tNew;
+                incrHit = probe;
+            }
         }
         if (!bodyParseDeferred) {
             try {
@@ -940,7 +969,7 @@ async function handleRequest(
     // prepare-openai (pluginMode + !titleGen) remains authoritative. A deferred
     // parse keeps the text regardless: the conversation array exists nowhere
     // else, and the gate in prepare-openai may still be closed for this request.
-    if (!(protocol === "openai" && featureEnabled("pluginFullResendWatermark")) && !bodyParseDeferred) bodyText = undefined;
+    if (!(protocol === "openai" && featureEnabled("pluginFullResendWatermark")) && !bodyParseDeferred && incrKey === "") bodyText = undefined;
     // #903: inbound message count for the per-request cost line — messages
     // (anthropic/openai) or input (responses); null when the body has neither.
     // A deferred body carries the count the span scan measured.
@@ -3612,7 +3641,7 @@ async function handleRequest(
                     const preparedOut = protocol === "anthropic"
                         ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, isReprepare)
                         : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, isReprepare)
+                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, isReprepare, incrHit)
                           : responsesCompact
                             // #618: when no bili compaction item is present,
                             // prepareResponsesCompact falls back to the raw bodyBuffer —

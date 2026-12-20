@@ -76,6 +76,17 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // tail form, so deleting it here would entangle the tail path; defer.
     // See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     pluginFullResendWatermark: { percent: 0 },
+    // #8966: incremental resend on the proxy channel. A proxy client keeps
+    // resending its whole accumulated history every turn; the server remembers
+    // the byte boundary of the last conversation element it served, so a
+    // resend with a byte-identical prefix is verified with one 64 KiB window
+    // hash and ONLY the new tail elements are parsed — the 100 MB-class prefix
+    // is never decoded into an object graph. The client protocol is unchanged;
+    // every verification miss falls back to the legacy full parse, byte for
+    // byte. Requires the egress plane (the seed/record seam is the normalizer).
+    // Default 0% — force on with `rollout.features.egressIncrResend: true` or
+    // `BILI_ROLLOUT_EGRESS_INCR_RESEND=1`.
+    egressIncrResend: { percent: 0 },
     // #4804 WS delta continuation: codex/opencode WebSocket clients that keep a
     // previous_response_id checkpoint stop reconstructing full history on every
     // turn — the session augments the delta with the server-committed previous

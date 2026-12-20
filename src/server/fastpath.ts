@@ -460,7 +460,7 @@ export function evaluateWatermarkFastpath(
  *    through untouched.
  *  - wireIndex += k — exactly the index the legacy full-body parse stamped.
  */
-function rekeyWindowCores(
+export function rekeyWindowCores(
     cores: readonly CoreMessage[],
     k: number,
     prefix: readonly CoreMessage[],
@@ -530,7 +530,7 @@ function parseElementSlices(bodyText: string, spans: readonly RawSpan[]): unknow
     }
 }
 
-function addStripCounts(a: RawStripCounts, b: RawStripCounts): RawStripCounts {
+export function addStripCounts(a: RawStripCounts, b: RawStripCounts): RawStripCounts {
     return {
         panels: a.panels + b.panels,
         statusBodies: a.statusBodies + b.statusBodies,
