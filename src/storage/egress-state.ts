@@ -777,12 +777,27 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
  *  direction, #8841 fork cutoff) mirror diffEgressView exactly so the two paths
  *  can never diverge on WHICH row a rid binds. The msgid-agreement guard is
  *  retired with #8960: rid is the identity, the msgid column is write-once
- *  metadata and is not part of the binding. */
+ *  metadata and is not part of the binding.
+ *
+ *  #8960 POSITION matching (owner ruling 2026-12-20): a TAIL request row that
+ *  carries NO rid evidence (no declared acp tag, no server-issued r<rid>) is
+ *  bound by POSITION, not by any client-chosen id or content hash. "Tail" = the
+ *  row sits after the last rid-bearing row of the conversation — the unconfirmed
+ *  tail the client re-sends because its success response (which would have
+ *  carried the rid) never arrived. The i-th such row pairs with the first
+ *  still-unbound prev request row; CONTENT confirms (contentEq, modulo the
+ *  record-time tag layer): equal → absorbed (no op); changed → the row enters
+ *  FRESH (I). The position path NEVER emits a U — a positional bind is an
+ *  identity guess, and guessing an edit out of it is exactly the corruption
+ *  #8960 retires; an edit reaches a U only through the rid path (a declared tag
+ *  / r<rid>), which the armed gate then adjudicates. msgid / h_ content
+ *  fallbacks stay retired: a forked session's changed msgids and a byte-edited
+ *  row's changed h_ hash can no longer hijack a bind. */
 export function upsertEgressRows(
     prev: EgressViewRow[],
     next: EgressViewRow[],
     ridHighWater = 0,
-    opts?: { matchCutoffRid?: number },
+    opts?: { matchCutoffRid?: number; contentEq?: (a: string, b: string) => boolean },
 ): EgressOp[] {
     // Rid allocation over prev (identical frontier walk to diffEgressView):
     // prev rows keep their rids; the counter ends above every number ever
@@ -817,7 +832,34 @@ export function upsertEgressRows(
     const consumed = new Set<number>();
     const ops: EgressOp[] = [];
     let last: number | null = null;
-    for (const r of next) {
+    // #8960 position-matching precomputation (tail request rows with no rid).
+    // lastRidIdx = the last next row carrying rid evidence (a declared acp tag
+    // or a server-issued r<rid>). A no-rid request row at an index AFTER it is the
+    // unconfirmed TAIL — the client re-sent it because the success response that
+    // would have carried its rid never arrived. With no rid-bearing row at all (a
+    // fully stateless re-send) lastRidIdx stays -1 and every no-rid request row
+    // is tail.
+    let lastRidIdx = -1;
+    for (let i = 0; i < next.length; i++) {
+        const rr = next[i];
+        if (rr.msgid === EGRESS_SYSTEM_MSGID) continue;
+        if (rr.declaredRid !== undefined || (typeof rr.rid === "number" && rr.rid >= 1)) lastRidIdx = i;
+    }
+    // prev request rows in ledger order — the position targets. Carriers
+    // (acp_summary_*) and non-req rows are excluded: a carrier is a fold artifact
+    // bound by its server-reserved msgid, never by position (the carrier rebind
+    // is a separate, deferred concern — issue #8960 discussion).
+    const prevReqs: EgressViewRow[] = [];
+    for (const r of prev) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+        if (r.msgid.startsWith("acp_summary_")) continue;
+        if (typeof r.rid !== "number" || r.rid < 1) continue;
+        if ((r.direction ?? "req") !== "req") continue;
+        prevReqs.push(r);
+    }
+    let posPtr = 0;
+    for (let ri = 0; ri < next.length; ri++) {
+        const r = next[ri];
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             // System row (rid 0): the positional carrier, never retired. A
             // changed system text emits its U — the armed gate's only allowed U.
@@ -872,6 +914,45 @@ export function upsertEgressRows(
             }
         }
         if (bound) continue;
+        // #8960 position matching — TAIL request row with NO rid evidence. This
+        // row carries no declared acp tag and no server-issued r<rid> (bindRid is
+        // undefined), it is a request, it is not a fold carrier, and it sits after
+        // the last rid-bearing row (ri > lastRidIdx): the unconfirmed tail the
+        // client re-sent because the response carrying its rid never arrived. Bind
+        // it by POSITION to the first still-unbound prev request row; CONTENT
+        // confirms (contentEq, modulo the record-time tag layer). Equal → absorbed
+        // (no op — the echoed tail row IS the recorded one). Anything else → fresh
+        // (I). The position path NEVER emits a U: a positional bind is an identity
+        // guess, and guessing an edit out of it is the corruption #8960 retires —
+        // an edit reaches a U only through the rid path, which the armed gate then
+        // adjudicates. The pointer advances only on a successful absorb; a
+        // mismatched prev row is left unbound (skipping it to a later row would be
+        // content-guessing, #8953). msgid / h_ never participate: a forked
+        // session's changed msgids and a byte-edited row's changed hash cannot
+        // hijack this bind.
+        if (
+            (bindRid === undefined || bindRid < 1) &&
+            (r.direction ?? "req") === "req" &&
+            !r.msgid.startsWith("acp_summary_") &&
+            ri > lastRidIdx
+        ) {
+            while (posPtr < prevReqs.length && consumed.has(prevReqs[posPtr].rid!)) posPtr++;
+            const match = posPtr < prevReqs.length ? prevReqs[posPtr] : undefined;
+            const cut = opts?.matchCutoffRid;
+            const cutOk = cut === undefined || cut <= 0 || typeof match?.rid !== "number" || match.rid <= cut;
+            if (
+                match !== undefined &&
+                match.partNum === r.partNum &&
+                cutOk &&
+                (opts?.contentEq !== undefined ? opts.contentEq(match.bytes, r.bytes) : match.bytes === r.bytes)
+            ) {
+                r.rid = match.rid;
+                consumed.add(match.rid!);
+                last = match.rid!;
+                posPtr++;
+                continue; // absorbed — the re-sent tail row IS the recorded row, no op
+            }
+        }
         // Fresh row (unbound, or a bind a guard rejected): I above the frontier.
         // The prev counterpart is NOT retired — the upsert emits no D (#8908:
         // D comes only from the compress fold).
