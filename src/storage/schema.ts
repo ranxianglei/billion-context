@@ -531,6 +531,16 @@ CREATE TABLE IF NOT EXISTS egress_state (
     role TEXT,
     ts INTEGER,
     sys_in TEXT,
+    -- #8949 (owner ruling): the BIRTH (I) op's payload, verbatim —
+    -- {after, tokens, type, role, ts, sysIn}. egress_state is the SNAPSHOT:
+    -- it must stay recoverable from the flow and drop nothing, so the op
+    -- metadata rides along UNFILTERED (copy the payload field, never pick
+    -- keys). The typed columns above track CURRENT values (a U edits
+    -- role/sys_in); this column preserves the BIRTH metadata — notably the
+    -- "after" anchor — that no typed column carries. Nullable at the schema
+    -- level ONLY so the integrity fixtures can plant orphan rows; every real
+    -- writer populates it (the rebuild path throws rather than store NULL).
+    payload TEXT,
     bytes TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, rid)
@@ -636,6 +646,10 @@ CREATE TABLE IF NOT EXISTS egress_block_state (
     op_seq INTEGER NOT NULL,
     flow_op_seq INTEGER NOT NULL DEFAULT 0,
     payload TEXT NOT NULL,
+    -- #8949 (owner ruling): the state is a lossless snapshot of the block flow
+    -- rows — the kstate residual that rides every flow row rides the state row
+    -- too. Nothing useful is dropped; the snapshot stays recoverable to the flow.
+    kstate_json TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, block_id)
 );
@@ -822,7 +836,10 @@ export function migrateSchema(db: {
     // `direction` column (source direction decided at record time — no more
     // inferring it from the msgid "" sentinel or from a diff). Same
     // never-shipped rule: a table without the column is old shape.
-    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || !egressCols.includes("direction") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+    // 2026-12-20 (#8949): egress_state gained the verbatim `payload` column
+    // (the birth-I op metadata — the snapshot drops nothing). A state table
+    // without it is old shape — same never-shipped drop + recreate.
+    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || !egressCols.includes("direction") || !egressCols.includes("payload") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
         || (egressFlowCols.length > 0 && (!egressFlowCols.includes("type") || !egressFlowCols.includes("direction")))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
@@ -858,7 +875,7 @@ export function migrateSchema(db: {
     // CHECK still names the retired 'B'. Never-shipped dev tables; a dev DB
     // with any of them is dropped and recreated (one step, same #7574
     // rule). Data loss is the accepted dev cost.
-    if (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || (blockStateCols.length > 0 && !blockStateCols.includes("pos")) || blockFlowSql.includes("'B'")) {
+    if (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || (blockStateCols.length > 0 && (!blockStateCols.includes("pos") || !blockStateCols.includes("kstate_json"))) || blockFlowSql.includes("'B'")) {
         db.transaction(() => {
             db.exec("DROP TABLE IF EXISTS egress_block_flow");
             db.exec("DROP TABLE IF EXISTS egress_block_state");
