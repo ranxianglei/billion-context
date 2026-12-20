@@ -1717,13 +1717,15 @@ async function handleRequest(
         // their own |aux: lane (zcode-memory pattern); subagents via
         // sub_task="agent_sub_<type>" get their own |sub: lane (#970
         // convention). Responses wire only. Verified against worker-runtime
-        // 1.1.112 (verify-closed.md §2); the old "plain subagents carry no
+        // 1.1.112 (minified source, inspected 2026-12-20); the old "plain subagents carry no
         // wire marker" line was a 1.1.95 field mix-up.
+        const qoderRequestSetId = req.headers["x-request-set-id"];
         const qoderSideTask = protocol === "responses"
             ? qoderSideTaskConversation(
                 (responsesIdentity?.value
                     ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader)) ?? "",
                 parsed,
+                typeof qoderRequestSetId === "string" ? qoderRequestSetId : undefined,
             )
             : undefined;
         const auxSidecar = zcodeMemory ?? qoderSideTask;

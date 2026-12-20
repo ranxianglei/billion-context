@@ -1,7 +1,7 @@
 // #7439 worklist — Qoder side-task sidecar (src/session-id.ts qoderSideTaskConversation).
 // Qoder's side tasks reuse the parent x-session-id and carry their task type
 // only in the Responses body metadata.business_type. The verified wire values
-// (worker-runtime 1.1.112, verify-closed.md §2) are webfetch_summary /
+// (worker-runtime 1.1.112, minified source inspected 2026-12-20) are webfetch_summary /
 // hook_prompt / prompt_suggestion; the server gives each its own
 // `|aux:qoder-<type>` lane (the zcode-memory pattern) so a side task does not
 // merge into the parent conversation. #8974: the same runtime stamps every
@@ -36,7 +36,7 @@ test("qoder side task keys its own |aux: lane off body metadata.business_type", 
 });
 
 test("#8974: agent_summary is a task_id value, never a business_type — not in the side set", () => {
-    // verify-closed.md §2 (worker-runtime 1.1.112): "agent_summary" only ever
+    // worker-runtime 1.1.112 (minified source): "agent_summary" only ever
     // appears as a task_id (the routing id the runtime attaches to
     // prompt_suggestion / webfetch side tasks). The old set member was a field
     // conflation from the 1.1.95 survey — no capture showed it on the wire as
@@ -98,6 +98,29 @@ test("#8974: qoder subagent (metadata.sub_task=agent_sub_*) gets its own |sub: l
     assert.equal(qoderSideTaskConversation("q", { metadata: { sub_task: "agent_sub_" } }), undefined);
     assert.equal(qoderSideTaskConversation("q", { metadata: { sub_task: "agent_sub_../../evil" } }), undefined);
     assert.equal(qoderSideTaskConversation("q", { metadata: { sub_task: 42 } }), undefined);
+});
+
+test("#8974 review F1: same-type qoder subagents disambiguate by X-Request-Set-Id, not just type", () => {
+    // Two `explore` subagents under one parent — concurrent (parallel Task calls)
+    // or sequential — are distinct logical conversations. Qoder stamps each
+    // execution with a fresh X-Request-Set-Id (randomUUID at createForSubagent,
+    // stable across that execution's rounds), so the lane disambiguates by it;
+    // a type-only key would merge them (the #8974 bug class, sub-vs-sub).
+    const exploreA = qoderSideTaskConversation("q", { metadata: { sub_task: "agent_sub_explore" } }, "rs-exec-aaa");
+    const exploreB = qoderSideTaskConversation("q", { metadata: { sub_task: "agent_sub_explore" } }, "rs-exec-bbb");
+    assert.equal(exploreA, "q|sub:agent_sub_explore:rs-exec-aaa");
+    assert.equal(exploreB, "q|sub:agent_sub_explore:rs-exec-bbb");
+    assert.notEqual(exploreA, exploreB, "two same-type subagents must not share a lane");
+    // The SAME execution (same request-set-id) stays on one lane across rounds.
+    assert.equal(
+        qoderSideTaskConversation("q", { metadata: { sub_task: "agent_sub_explore" } }, "rs-exec-aaa"),
+        exploreA,
+    );
+    // Malformed / absent request-set-id → type-only lane (the verified runtime
+    // always sends it for subagent executions; the fallback only covers a
+    // malformed or absent header).
+    assert.equal(qoderSideTaskConversation("q", { metadata: { sub_task: "agent_sub_explore" } }, "../evil"), "q|sub:agent_sub_explore");
+    assert.equal(qoderSideTaskConversation("q", { metadata: { sub_task: "agent_sub_explore" } }), "q|sub:agent_sub_explore");
 });
 
 test("non-qoder type / missing marker / non-object body → no sidecar", () => {

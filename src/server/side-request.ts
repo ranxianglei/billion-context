@@ -671,11 +671,14 @@ export function isOpencodeTitleRequest(protocol: string | null, parsed: unknown)
 //  - "web_search_tool": the WebSearch tool's model sub-call
 //    (tool/handlers/websearch.ts:123 metadata.querySource; request at
 //    :90-107) — same shared session id, auxiliaryModelOptions budget.
-// Deliberately NOT gated (known vocabulary at a4b44451, no #8974 evidence,
-// join with evidence): goal_summary_title (title-generation-sidecar.ts:53 —
-// same sidecar path, wire presence unverified), web_fetch_processing
-// (webfetch-processing.ts:57), project_memory_recall, input_prediction,
-// git_commit_message, workspace_generate_text,
+// Deliberately NOT gated (known vocabulary at a4b44451, held pending wire
+// evidence): goal_summary_title — source-wise it is session_title under a
+// different label (goal-summary-title.ts:269 calls the SAME
+// generateTitleCandidate sidecar: same createRuntimeModel session inheritance,
+// tools:[], host-sized budget), so it would pollute main identically; it stays
+// out only until a capture confirms it rides the proxy. Also ungated:
+// web_fetch_processing (webfetch-processing.ts:57), project_memory_recall,
+// input_prediction, git_commit_message, workspace_generate_text,
 // provider_settings_connectivity. "main_turn"/"subagent"/"workflow_child"
 // are real agent turns (turn-model-step-usage.ts:55-60 querySourceForTask —
 // subagent/workflow turns mint FRESH x-session-ids and ride their own

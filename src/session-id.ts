@@ -144,12 +144,12 @@ export function zcodeMemoryConversation(parent: string, headers: Record<string, 
  *  so a subagent stops merging into the parent. The business_type and sub_task
  *  values are Qoder-specific, so applying this to any Responses-wire request
  *  is safe. */
-// #8974: the verified worker-runtime 1.1.112 sends exactly these three
-// business_type values (verify-closed.md §2). "agent_summary" is dropped, not
-// kept for older versions: no capture ever showed it as a business_type — in
-// the verified runtime it is only a task_id value.
+// #8974: the verified worker-runtime 1.1.112 (minified source, inspected
+// 2026-12-20) sends exactly these three business_type values. "agent_summary"
+// is dropped, not kept for older versions: no capture ever showed it as a
+// business_type — in the verified runtime it is only a task_id value.
 const QODER_SIDE_TASK_TYPES = new Set(["webfetch_summary", "hook_prompt", "prompt_suggestion"]);
-export function qoderSideTaskConversation(parent: string, body: unknown): string | undefined {
+export function qoderSideTaskConversation(parent: string, body: unknown, requestSetId?: string): string | undefined {
     const metadata = (body as { metadata?: unknown } | undefined)?.metadata;
     if (typeof metadata !== "object" || metadata === null) return undefined;
     const m = metadata as Record<string, unknown>;
@@ -172,6 +172,17 @@ export function qoderSideTaskConversation(parent: string, body: unknown): string
     // which is the pre-#8974 behavior.
     const subTask = m.sub_task;
     if (typeof subTask === "string" && /^agent_sub_[A-Za-z0-9_-]{1,64}$/.test(subTask)) {
+        // Review F1: a type-only key would merge two same-type subagents of one
+        // parent (two `explore` Tasks, concurrent or sequential) into a single
+        // shared session — the #8974 bug class, sub-vs-sub. Qoder stamps every
+        // subagent execution with a fresh X-Request-Set-Id (a randomUUID minted
+        // at createForSubagent, stable across that execution's rounds — verified
+        // in worker-runtime 1.1.112), so disambiguate the lane by it. The
+        // type-only lane below covers only the absent/malformed-header case (the
+        // verified runtime always sends it for subagent executions).
+        if (typeof requestSetId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(requestSetId)) {
+            return `${parent}|sub:${subTask}:${requestSetId}`;
+        }
         return `${parent}|sub:${subTask}`;
     }
     return undefined;
@@ -593,8 +604,10 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  * A request splits only when BOTH signals say subagent (header present AND
  * no main prefix in system). Failure modes degrade in the safe direction:
  * if a future Claude Code rewords its main prompts, subagents stop being
- * split (back to today's serial behavior) — the main session can never be
- * mis-split, because its prefixes are the gate and its system legitimately
+ * split (back to today's serial behavior). The main session is not mis-split
+ * by injected text: the prefixes are the gate, and the #5724a SDK-tail
+ * exception (#8974 review F2) scans only the opening paragraph, so body-
+ * injected context cannot flip the veto even though the system legitimately
  * mutates turn to turn without ever losing the prefix block.
  *
  * Split sessions keep per-subagent compression state (a subagent is its own
@@ -657,7 +670,18 @@ export function claudeSubagentAgentId(
     const isMain = systemBlocks.some((block) => {
         const t = block.trimStart();
         if (!MAIN_SYSTEM_PREFIXES.some((p) => t.startsWith(p))) return false;
-        return !t.includes(CLAUDE_AGENT_SDK_SYSTEM_TAIL);
+        // Review F2: scan the SDK tail only in the OPENING paragraph (before the
+        // first blank line; the first line when the block has none). The SDK
+        // declaration is that opening line, so SDK subagents are still caught,
+        // but context injected later in the body (--append-system-prompt, an
+        // output style, injected context) can no longer flip the veto and demote
+        // a real main session into a sub lane.
+        const blank = t.indexOf("\n\n");
+        const firstNl = t.indexOf("\n");
+        const opening = blank === -1
+            ? (firstNl === -1 ? t : t.slice(0, firstNl))
+            : t.slice(0, blank);
+        return !opening.includes(CLAUDE_AGENT_SDK_SYSTEM_TAIL);
     });
     if (isMain) return undefined;
     return agentId ?? parentId;

@@ -161,6 +161,25 @@ test("#5724a: SDK subagent splits even though its system opens with a main prefi
     );
 });
 
+test("#8974 review F2: a main block carrying the SDK tail deep in its BODY stays main", () => {
+    // The SDK-tail exception scans only the OPENING paragraph (before the first
+    // blank line). Context injected later in the body (--append-system-prompt,
+    // an output style, injected context) must not flip the veto and demote a
+    // real CLI-main session into a sub lane — the failure direction would be
+    // main-session data loss.
+    const mainBlockWithTailInBody = [
+        "You are Claude Code, Anthropic's official CLI for Claude.\n\nInjected context body. Later on, the phrase running within the Claude Agent SDK appears here as ordinary text, not as the opening SDK declaration.",
+    ];
+    // agent-id header present (as from the 2nd CLI-main request onward), no
+    // request-class header (claude < 2.1.330, or the env off). The opening line
+    // is a main prefix and carries NO SDK tail, so this stays main.
+    assert.equal(
+        claudeSubagentAgentId({ "x-claude-code-agent-id": SUB_AGENT }, mainBlockWithTailInBody),
+        undefined,
+        "SDK tail only in the body (not the opening paragraph) must not demote main",
+    );
+});
+
 test("claudeRequestClassOf: validates the per-task label against the known set", () => {
     for (const v of ["main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"]) {
         assert.equal(claudeRequestClassOf({ "x-claude-code-request-class": v }), v, `accepts ${v}`);
