@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -64,9 +64,11 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, planProxyCreateAppend, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids } from "./egress-lane-io.js";
+import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
+import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
@@ -110,6 +112,7 @@ export async function prepareOpenai(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
+    internalFallback: boolean,
     upstreamOrigin: string,
     nativeWindow: number,
     reasoning: CompressReasoningConfig | undefined,
@@ -119,6 +122,7 @@ export async function prepareOpenai(
     bodyText?: string,
     bodyParseDeferred = false,
     isReprepare = false,
+    incrHit?: IncrProbeHit,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -177,7 +181,10 @@ export async function prepareOpenai(
         parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
         inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
     }
-    ++session.stats.requests;
+    // #8970 「不收」: while a turn's res is not done its req rows are pending
+    // (deferred booking). A resend of the SAME request (same conversation
+    // tail) is a resend, not a new turn — reject it; the original turn owns
+    // the booking and its save() flushes req+res atomically. Before the
     let openaiSystemText = "";
     let sysNotes: string[] = [];
     let openaiOutboundSystem: string | undefined;
@@ -204,11 +211,11 @@ export async function prepareOpenai(
     let egressBootstrap = false;
     let egressArmed = false;
     let egressServedFromLog = false;
-    // #8821: the proxy (no x-bili-plugin) full-resend turn's server-side
-    // create/append split. Undefined for plugin turns (they carry their own
-    // envelope cmd) and for title-gen / non-record turns. Set on the first
-    // record attempt so the reanchor flag and the ack agree on the cmd.
-    let proxyEgressCmd: "create" | "append" | undefined;
+    // #8970: the pending req batch handle this turn's reply flushes at
+    // res-done (deferred booking). Set by the recordEgressTurn deferTo
+    // closures below; travels to createHandoffReply via Prepared.
+    let preparedEgressHandle: EgressPendingTurn | undefined;
+    let egressPendingMaxRid: number | undefined;
     // #8718 (Review B major): stamp the envelope ack only when this turn's rows
     // landed in the op-log. The record paths below swallow a concurrent-write /
     // corrupt-log failure (warn + keep the legacy outbound) — stamping an ack
@@ -252,6 +259,18 @@ export async function prepareOpenai(
     // overrides the dsh default — #3401); alias kept for the remaining reads.
     const laneDecisions = resolveLaneDecisions({ protocol: "openai", pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
 
+    // #8966 egress-plane incremental-resend arm (rid-anchored; anonymous/idle
+    // proxy channel). The handle.ts probe located the fork anchor by the echoed
+    // ACP rid tag and left the conversation array as a null marker; assemble the
+    // core from the ledger prefix + the decoded delta tail. undefined => the
+    // incremental path does not APPLY (no hit, preflight re-prepare, internal
+    // fallback, or no store) — the legacy full parse below runs, byte-identical
+    // to the pre-#8966 behavior. Once engaged, an assemble failure THROWS
+    // IncrementalResendError (no silent full-parse fallback).
+    let incrView: IncrAssembledView | undefined;
+    if (incrHit !== undefined) {
+        incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+    }
     // #5403/#5418 watermark fastpath (rollout-gated; plugin lane only): a
     // verified hit ASSERTS the re-sent prefix is unchanged, so this turn skips
     // the full-body re-strip/re-convert below — the prefix view comes from the
@@ -292,20 +311,47 @@ export async function prepareOpenai(
         wpHit = wpOutcome.hit;
         parsed = materializeDeferredBody(parsed, wpHit.fieldSpans.keys(), wpHit.windowMessages);
         inboundMessageCount = wpHit.totalT;
-    } else if (bodyParseDeferred && !Array.isArray(parsed.messages) && bodyText !== undefined) {
-        const full = JSON.parse(bodyText) as OpenAIRequestBody;
-        parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
-        inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
+    } else if (incrView !== undefined) {
+        // #8966: the conversation rides the assembled ledger-prefix + delta-tail
+        // view (converted below); the re-sent body is never fully decoded.
+        inboundMessageCount = incrView.seedCount + incrView.tailCount;
+    } else if (bodyParseDeferred && !Array.isArray(parsed.messages)) {
+        // Legacy: bodyText is the in-memory full body. Streaming incr arm: the
+        // probe left bodyText undefined and retained the real bytes in its body
+        // source (off-heap Buffer) — decode from there so a re-prepare / internal-
+        // fallback turn still materializes the conversation (never the marker).
+        const text = bodyText !== undefined ? bodyText : incrHit !== undefined ? await incrHit.body.fullText() : undefined;
+        if (text !== undefined) {
+            const full = JSON.parse(text) as OpenAIRequestBody;
+            parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
+            inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
+        }
     }
     // Full-body text for the whole-wire image accounting (window-only bodies
     // would under-count pre-existing images).
-    const reserveBody: OpenAIRequestBody | string = wpHit !== undefined && wpFullText !== undefined ? wpFullText : parsed;
+    const reserveBody: OpenAIRequestBody | string = wpHit !== undefined && wpFullText !== undefined ? wpFullText : incrHit !== undefined ? await incrHit.body.imageReserveText("openai") : parsed;
     let wpSeedSystemText = "";
     let wpTurnStrip: RawStripCounts | undefined;
     // On a watermark hit no walk runs this turn — the cached counts describe
     // the window's logical view, so report zero wall time for THIS turn (#6018).
     const markerCounts = wpHit !== undefined ? { ...wpHit.markerCounts, strippedMs: 0 } : stripRawStage(parsed, "openai");
     logRawStripCounts(markerCounts, log, sessionId);
+    // #8970 MEDIUM-NEW: egressTailKey must be computed AFTER stripRawStage -
+    // an overflow-refold re-prepare reuses the same (already stripped) parsed
+    // body, so a pre-strip tailKey differs between run 1 and run 2 and the
+    // refold migration misses (stale book + leaked refolded batch). Mirrors responses.
+    // stats.requests bump: a rejected request must not disturb any state the
+    // in-flight turn's reply guards watch.
+    const egressTailKey = JSON.stringify(parsed.messages ?? null);
+    // isReprepare skips: a server-side re-prepare (overflow refold) carries
+    // the same tail and would match its OWN pending.
+    // envRaw === undefined: envelope turns book immediately (no pending) and
+    // run their own checkAppendReplay - the deferred resend matcher is
+    // non-envelope only (#8970).
+    if (!isReprepare && envRaw === undefined && findEgressPendingResend(sessionId, egressTailKey)) {
+        throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
+    }
+    ++session.stats.requests;
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
@@ -388,7 +434,10 @@ export async function prepareOpenai(
         // OUT of the fold space: system content is host runtime state and
         // must not feed ids/fingerprints. Capture it and re-inject below —
         // otherwise the proxy would forward payloads without any system.
-        const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText } : openaiToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+        const converted = incrView !== undefined
+            ? { msgs: incrView.core, systemText: incrView.systemText }
+            : wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText }
+            : openaiToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // The append's record form (ledger structure + tail) overrides the
         // re-canonicalized spliced view when the splice built one (see above) —
         // converted.systemText still comes from the spliced parse (x_bili_system hoist).
@@ -495,16 +544,16 @@ export async function prepareOpenai(
         // the host echoing the server's conversation, so a divergent slot is
         // server-side drift (a tampered or lagging view), not a client edit;
         // legitimate client edits go through the egress update API
-        // (discussions/7439 ruling 5). Scope (#8880, owner decision
-        // 2026-12-18 — "egress single channel"): the PLUGIN lane is the ONE
-        // armed channel that runs this seam end-to-end (kernel input +
+        // (discussions/7439 ruling 5). Scope (#8964, superseding the #8880
+        // "egress single channel" plugin-only posture): plugin AND anonymous
+        // proxy/idle lanes alike arm this seam end-to-end (kernel input +
         // outbound), so on a faithful echo the kernel eats the log view + the
-        // fresh tail — never the raw resend. The ANONYMOUS proxy/idless lane
-        // (no plugin identity anywhere) is RECORD-ONLY (unarmed): the kernel
-        // eats its own bytes. The old
+        // fresh tail — never the raw resend; only internal-fallback lanes
+        // (memory / degraded / pi-subagent / compression-proxy) stay unarmed
+        // record-only. The old
         // worry that a swapped-in replay view
         // would double-fold the kernel's own output is answered by the
-        // machinery the plugin lane already runs in production: fold state
+        // machinery this seam already runs in production: fold state
         // lives in the block ledger (session.state/blockContents, persisted
         // for every egress-on session by #8453) and the fold carrier rows
         // are exempted from the diff gate. The unpairable degrade (legacy)
@@ -533,7 +582,7 @@ export async function prepareOpenai(
         // is on: a healthy log swap makes the client's degraded bytes inert
         // (existing rows keep their ledger ids), and the I-gate 400s a
         // content remint instead of recording it.
-        egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, pluginMode });
+        egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback });
         if (egressArmed) {
             // The single shared authority seam (egress-lane-io): latch,
             // recover, hard-fail, bootstrap / swap / legacy — one code path
@@ -548,9 +597,22 @@ export async function prepareOpenai(
                 egressBaseSeq = auth.baseSeq;
                 egressBootstrap = auth.bootstrapping;
                 if (auth.swappedCore !== null) {
-                    msgs = auth.swappedCore;
-                    originalMessages = msgs;
-                    egressSwapApplied = true;
+                    if (incrView !== undefined) {
+                        // #8966 incremental lane: the core is ALREADY authoritative —
+                        // seed rows are ledger bytes (rebuildCoreFromLog), the tail is
+                        // new client bytes. The armed swap's arrival-order pairing
+                        // misaligns on interleaved res rows (it drops assistant replies
+                        // and duplicates user turns; proven in tests/verify-b2.test.ts),
+                        // so skip the byte replacement — it is a no-op for an
+                        // authoritative core anyway — but mark the swap applied so the
+                        // record leg still records this turn's tail.
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    } else {
+                        msgs = auth.swappedCore;
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    }
                 }
             }
         }
@@ -929,21 +991,7 @@ export async function prepareOpenai(
         if (!isTitleGen && egressPlaneGateOn() && !(egressArmed && !egressSwapApplied)) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                // #8821: the proxy full-resend turn is split server-side into
-                // the plugin mode's create+append record shape (empty ledger →
-                // create, otherwise append anchored at the current base rid).
-                // The split is purely the server's record-side unification —
-                // the proxy client still transparently resends the full context.
                 try {
-                    // #8821: the plan runs INSIDE the try so a corrupt op-log
-                    // degrades exactly like a pre-split turn — the catch below
-                    // keeps legacy (kernel output + system injection still run),
-                    // instead of the plan's egressStateView throwing out to the
-                    // outer catch that would forward the client's raw resend with
-                    // no injection (a silent 200 degradation, review #8824).
-                    if (!pluginMode && proxyEgressCmd === undefined) {
-                        proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
-                    }
                     const view = recordEgressTurn({
                         store: st,
                         sessionId,
@@ -955,6 +1003,22 @@ export async function prepareOpenai(
                         blockLedger: egressBlockLedgerFor(session),
                         armed: egressArmed,
                         reanchor: envDebug?.cmd === "create",
+                        // #8921 (source-based): the kernel's own truncation latch → rids, so the
+                        // armed U-gate exempts the kernel's emergency truncation by provenance.
+                        truncatedRids: egressTruncationRids(session.state),
+                        // #8970: defer the append — the batch is buffered as
+                        // this turn's pending and flushes at res-done (save()).
+                        deferTo: envRaw === undefined ? (batch) => {
+                            // #8970 (review HIGH-1): overflow refold re-prepares the
+                            // SAME round — migrate the pending in place so the reply's
+                            // handle stays valid; a non-reprepare same-tail register is
+                            // the TOCTOU resend (register's eviction drops the stale one).
+                            const migrated = isReprepare ? migrateEgressPendingForRefold(sessionId, egressTailKey, batch) : undefined;
+                            preparedEgressHandle = migrated ?? registerEgressPending(sessionId, batch, egressTailKey);
+                            let maxRid: number | undefined;
+                            for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
+                            egressPendingMaxRid = maxRid;
+                        } : undefined,
                     });
                     egressRecordOk = true;
                     const reb = rebuildOutboundFromLog(view);
@@ -969,10 +1033,6 @@ export async function prepareOpenai(
                     // next turn, #8738 — no silent re-anchor; 500 = a
                     // server-side record regression — a loud failure).
                     if (err instanceof EgressIdentityFaultError) {
-                        // #8552: refine to envelope_required when this turn carried NO
-                        // client id channel (no envelope, no biliMsgIds) — the host id
-                        // seam bailed. A turn that DID offer a channel keeps egress_identity.
-                        assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) }, err.message);
                         throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
                     }
                     if (err instanceof EgressInvariantFaultError) {
@@ -1094,6 +1154,11 @@ export async function prepareOpenai(
             attachedRetrievalNoteIds = retrNotes.map((n) => n.id);
         }
     } catch (err) {
+        // #8970 (review ISSUE-1): a hard fault rethrown below kills prepare
+        // before any reply/finalizeStream can settle the deferred batch; drop
+        // it here so the client's retry of the same tail is not blocked by a
+        // zombie pending until restart.
+        if (preparedEgressHandle !== undefined) { clearEgressPending(preparedEgressHandle); preparedEgressHandle = undefined; }
         // #6181 B1: the R3 identity fault is a HARD reject, not a degrade —
         // rethrow it to the server funnel (400 + x-bili-snapshot:identity)
         // BEFORE the generic 503; zero kernel side effects by construction
@@ -1112,6 +1177,18 @@ export async function prepareOpenai(
         // generic forward below would serve the client's bytes on a regression.
         if (err instanceof EgressInvariantFaultError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        // #8966 F-C: an ENGAGED incremental turn never decoded the client body
+        // (parsed is the synth null-marker), so rebuiltMessages is null here and
+        // "forwarding unchanged" would emit messages:null upstream. Re-decode the
+        // client's real bytes (the body the probe retained) so the forward is the
+        // client's conversation instead of a null marker.
+        if (incrHit !== undefined && !Array.isArray(rebuiltMessages)) {
+            // Strip the re-decoded bytes so echoed ACP panels / marker reports
+            // can't leak upstream — same #7884 invariant as the F-B re-decode.
+            const reb = JSON.parse(await incrHit.body.fullText()) as OpenAIRequestBody;
+            stripRawStage(reb, "openai");
+            rebuiltMessages = reb.messages;
+        }
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
     }
@@ -1233,30 +1310,21 @@ export async function prepareOpenai(
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
-                // #8821: fallback record path — compute the proxy split if the
-                // primary path (above) didn't. The primary runs its plan inside
-                // its own try, so a primary plan that threw (corrupt log) leaves
-                // proxyEgressCmd undefined and we re-plan here — degrading to
-                // "no ack" rather than leaking a raw forward.
-                if (!pluginMode && proxyEgressCmd === undefined) {
-                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
-                }
                 recordEgressTurn({
                     store: st,
                     sessionId,
                     prev: egressBaseRows ?? undefined,
                     baseSeq: egressBaseSeq,
-                    // #8781: never record UNSTAMPED codec output. On the egress
-                    // plane its ids are the transient `acp_flow` placeholder; if
-                    // the kernel transform failed (processedMessages empty) and
-                    // the primary never set egressRecordSource, the old fallback
-                    // would persist placeholder bytes.id into the ledger — which
-                    // then faults every armed turn after (a placeholder-era U op
-                    // is no h_→r<rid> migration the chain guard recognises).
-                    // Stamp them to the server-issued r<rid> with the SAME
-                    // prospective diff the primary uses, so the ledger only ever
-                    // sees r<rid>. (isServerIdMigrationU accepting placeholder
-                    // oldId is the backstop.) No-op when the plane is off.
+                    // #8949: never record UNSTAMPED codec output. On the egress
+                    // plane its ids are the "" birth handle; if the kernel
+                    // transform failed (processedMessages empty) and the primary
+                    // never set egressRecordSource, the old fallback would
+                    // persist "" bytes.id into the ledger — a row with no server
+                    // identity to bind back by. Stamp them to the server-issued
+                    // r<rid> with the SAME prospective diff the primary uses, so
+                    // the ledger only ever sees r<rid>. (isServerIdMigrationU
+                    // accepting ""/placeholder/h_ oldId is the backstop.) No-op
+                    // when the plane is off.
                     conversation:
                         egressRecordSource ??
                         (processedMessages.length > 0
@@ -1267,6 +1335,22 @@ export async function prepareOpenai(
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // #8921 (source-based): the kernel's own truncation latch → rids, so the
+                    // armed U-gate exempts the kernel's emergency truncation by provenance.
+                    truncatedRids: egressTruncationRids(session.state),
+                    // #8970: defer the append — the batch is buffered as this
+                    // turn's pending and flushes at res-done (save()).
+                    deferTo: envRaw === undefined ? (batch) => {
+                        // #8970 (review HIGH-1): overflow refold re-prepares the SAME
+                        // round — migrate the pending in place so the reply's handle stays
+                        // valid; a non-reprepare same-tail register is the TOCTOU resend
+                        // (register's eviction drops the stale one).
+                        const migrated = isReprepare ? migrateEgressPendingForRefold(sessionId, egressTailKey, batch) : undefined;
+                        preparedEgressHandle = migrated ?? registerEgressPending(sessionId, batch, egressTailKey);
+                        let maxRid: number | undefined;
+                        for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
+                        egressPendingMaxRid = maxRid;
+                    } : undefined,
                 });
                 egressRecordOk = true;
             }
@@ -1274,10 +1358,6 @@ export async function prepareOpenai(
             // #8098: hard-assertion faults propagate (400 → reanchor; 500 =
             // server-side record regression — never the warn-and-keep going).
             if (err instanceof EgressIdentityFaultError) {
-                // #8552: refine to envelope_required when this turn carried NO client
-                // id channel (no envelope, no biliMsgIds); a turn that offered one keeps
-                // egress_identity (the id was lost, not absent).
-                assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) }, err.message);
                 throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
             }
             if (err instanceof EgressInvariantFaultError) {
@@ -1324,14 +1404,22 @@ export async function prepareOpenai(
     // AND this turn's rows actually landed in the op-log (egressRecordOk): a
     // swallowed record failure must not advance the client's tail boundary past
     // unrecorded elements. The watermark headers (if any) ride alongside.
-    // #8821: the proxy turn gets the ack too — the client never reads it, but
-    // the server-side egress_base_rid pointer (persisted by the relay when
-    // the ack is delivered on a 2xx, #8868) stays current.
-    if ((envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk) {
-        const ack = buildAck(sessionId);
+    // The armed authority turn (plugin AND proxy alike) gets the ack; the
+    // server-side egress_base_rid pointer is persisted by the relay when the
+    // ack is delivered on a 2xx (#8868), not here. Internal fallback lanes
+    // are unarmed and do not ack.
+    if (egressArmed && egressRecordOk) {
+        // #8970 ISSUE-2 (narrow, self-healing - no code fix): the pending-aware
+        // base can name a rid that is not booked yet (a deferred turn still in
+        // flight, or one that failed and dropped its pending). A mixed-mode
+        // envelope append anchoring on that rid gets a RETRYABLE
+        // envelope_reanchor (checkAppendAnchor) - the client keeps its acked
+        // boundary and re-syncs; the next booked turn re-acks via buildAck and a
+        // stale echo converges as envelope_base_mismatch. Never terminal.
+        const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, egressPendingHandle: preparedEgressHandle, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, envDebug, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
 }
 
 /** Append the ephemeral nudge to a Gemini `contents` array. Gemini is

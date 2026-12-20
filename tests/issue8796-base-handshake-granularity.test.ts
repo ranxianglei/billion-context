@@ -383,12 +383,12 @@ test("#8796 the idless '' slot still wildcards, and the tail cut aligns past a f
         const S = "s8796-idless";
         seedSession(dir, S);
         // An idless req row (a captured tool result the host never gave an
-        // id to) recorded under the "" msgid slot. #8953: the egress-plane
-        // parser mints an acp_flow placeholder for an idless body (never an
-        // empty/h_ id), and buildEgressViewRows demotes it to the "" identity —
-        // which is what the client's idless entry wildcards against.
+        // id to) recorded under the "" msgid slot. #8949: the egress-plane
+        // codec mints "" for an idless body (never an h_ id), and
+        // buildEgressViewRows keeps the "" identity — which is what the
+        // client's idless entry wildcards against.
         record(store, S, [
-            M("acp_flow", "tool output", "tool"),
+            M("", "tool output", "tool"),
             M("mA", "part zero", "assistant"),
             M("mA#p1", "part one", "assistant"),
             M("mA#p2", "part two", "assistant"),

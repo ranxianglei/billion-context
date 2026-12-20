@@ -15,6 +15,13 @@ process.env.BILI_RECEIVE_BODY_BYTES = "104857600";
 process.env.BILI_DECODED_BODY_BYTES = "209715200";
 process.env.BILI_OUTBOUND_BODY_BYTES = "104857600";
 
+// #8966 direction 3: the #619 verbatim relay these tests exercise is now NON-EG
+// behavior. With the egress plane ON (the default since the 2026-12-09 owner
+// ruling) a body bili cannot decode is a strict 400, never relayed — that strict
+// path is covered by tests/eg-mode-strict-decode.test.ts. Pin the plane OFF so
+// the #619 cases below exercise the lenient relay they document.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 type Captured = { url: string; headers: http.IncomingHttpHeaders; body: Buffer };
 
 function listen(server: http.Server): Promise<void> {
@@ -26,9 +33,11 @@ function close(server: http.Server): Promise<void> {
     return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }
 
-// #619: an undecodable content-encoding body must not 400 in bili - relay the
-// original bytes verbatim so the upstream, not bili, handles the failure.
-test("undecodable content-encoding body is forwarded verbatim instead of 400", async () => {
+// #619 (egress plane OFF — pinned above): an undecodable content-encoding body
+// must not 400 in bili - relay the original bytes verbatim so the upstream, not
+// bili, handles the failure. (Egress plane ON is a strict 400; see the sibling
+// file tests/eg-mode-strict-decode.test.ts.)
+test("undecodable content-encoding body is forwarded verbatim instead of 400 (egress plane OFF)", async () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const captured: Captured[] = [];

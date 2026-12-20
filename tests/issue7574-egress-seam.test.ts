@@ -170,23 +170,23 @@ test("another request on the same session recorded first: this turn is served, n
     assert.equal(st.rows.length, 4, "nothing was written on top of the other request's turn");
 });
 
-test("one arming rule for the single egress channel: plane on, not a side request, plugin identity", () => {
-    // Single egress channel (the idless/proxy channels are removed): a turn
-    // arms ONLY when the plane is on, it is not a side request, AND the session
-    // carries a plugin identity. Anonymous proxy/idless turns are UNARMED
-    // record-only — the kernel eats the client's raw bytes, the server does NOT
-    // convert full→delta for them, and they never touch the authority seam.
-    // Internal fallback lanes that carry a plugin identity but are NOT the
-    // session's echoed conversation (pi subagent #2268, degraded zombie #2155,
-    // compression proxy #4855, memory workers) also stay unarmed record-only.
-    const armed = (input: { sideRequest: boolean; pluginMode: boolean }) => egressAuthorityArmed(input);
-    assert.equal(armed({ sideRequest: false, pluginMode: true }), true, "a plugin session arms — full→delta happens server-side");
-    assert.equal(armed({ sideRequest: true, pluginMode: true }), false, "a title request (or any side request) never touches the log");
-    assert.equal(armed({ sideRequest: false, pluginMode: false }), false, "an anonymous proxy/idless turn is record-only — the proxy channel is gone");
+test("one arming rule for all four lanes: plane on, not a side request, not an internal fallback", () => {
+    // #8964: one egress authority seam for the plugin AND proxy conversation
+    // lanes alike — a turn arms when the plane is on, it is not a side request,
+    // and it is NOT an internal fallback lane. Full→delta (server-side record +
+    // swap) now happens for plugin AND proxy; the #8880 "idless/proxy retire to
+    // record-only" split is reversed. Internal fallback lanes (pi subagent
+    // #2268, degraded zombie #2155, compression proxy #4855, memory workers)
+    // stay unarmed: they do not carry the session's echoed conversation, so
+    // position-pairing would feed the model wrong bytes.
+    const armed = (input: { sideRequest: boolean; internalFallback: boolean }) => egressAuthorityArmed(input);
+    assert.equal(armed({ sideRequest: false, internalFallback: false }), true, "a plugin OR proxy conversation turn arms — full→delta happens server-side for both");
+    assert.equal(armed({ sideRequest: true, internalFallback: false }), false, "a title request (or any side request) never touches the log");
+    assert.equal(armed({ sideRequest: false, internalFallback: true }), false, "an internal fallback lane never arms — position-pairing would feed wrong bytes");
     // "plane off" must be forced, not "unset": unset resolves against the
     // code default (0) AND any local config file — env "0" wins over both.
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
-    assert.equal(armed({ sideRequest: false, pluginMode: true }), false, "plane off: nothing arms");
+    assert.equal(armed({ sideRequest: false, internalFallback: false }), false, "plane off: nothing arms");
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 });
 
