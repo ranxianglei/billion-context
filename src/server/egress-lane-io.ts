@@ -552,6 +552,10 @@ export function recordEgressTurnSafely(
           *  egressTruncationRids). Forwarded to recordEgressTurn so the armed
           *  U-gate exempts the kernel's own truncation by provenance. */
         truncatedRids?: ReadonlySet<number>;
+        /** #8970: passed straight to recordEgressTurn — when present, the
+          * append is DEFERRED (the batch is buffered as the turn's pending;
+          * save() flushes it at res-done). */
+        deferTo?: Parameters<typeof recordEgressTurn>[0]["deferTo"];
     },
 ): EgressViewRow[] | null {
     try {
@@ -568,6 +572,7 @@ export function recordEgressTurnSafely(
             reanchor: args.reanchor,
             chainDeclared: args.chainDeclared,
             truncatedRids: args.truncatedRids,
+            deferTo: args.deferTo,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity

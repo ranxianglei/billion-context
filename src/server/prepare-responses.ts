@@ -57,6 +57,7 @@ import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.j
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
@@ -92,7 +93,6 @@ export async function prepareResponses(
     // protocols ride the single id protocol). Entries are RESPONSES wire
     // items (message items + function_call/function_call_output typed items).
     const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
-    ++session.stats.requests;
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
     let reasoningPlan = new Set<string>();
@@ -207,6 +207,31 @@ export async function prepareResponses(
 
     const markerCounts = stripRawStage(parsed, "responses");
     logRawStripCounts(markerCounts, log, sessionId);
+
+    // #8970 「不收」: while a turn's res is not done its req rows are pending
+    // (deferred booking). A resend of the SAME request (same conversation
+    // tail) is a resend, not a new turn — reject it; the original turn owns
+    // the booking and its save() flushes req+res atomically. Before the
+    // stats.requests bump: a rejected request must not disturb any state the
+    // in-flight turn's reply guards watch. isReprepare skips the check — a
+    // server-side re-prepare (overflow refold) carries the same tail and
+    // would match its OWN pending. Keyed AFTER the parsed.input mutations
+    // above (compaction-item replace / normalize / sanitize / whitespace-drop /
+    // raw-stage strip) so an overflow-refold re-prepare — which re-prepares the
+    // SAME mutated object — recomputes an identical key and the migration
+    // matches (review MEDIUM-2).
+    const egressTailKey = JSON.stringify(parsed.input ?? null);
+    // envRaw === undefined: envelope turns book immediately (no pending) and
+    // run their own checkAppendReplay - the deferred resend matcher is
+    // non-envelope only (#8970).
+    if (!isReprepare && envRaw === undefined && findEgressPendingResend(sessionId, egressTailKey)) {
+        throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
+    }
+    // #8970: the pending req batch handle this turn's reply flushes at
+    // res-done (deferred booking).
+    let preparedEgressHandle: EgressPendingTurn | undefined;
+    let egressPendingMaxRid: number | undefined;
+    ++session.stats.requests;
 
     // zed cloud wire: the response is NDJSON byte-passthrough, so an in-stream
     // acp loop is structurally unreachable (same reasoning as DSH #3177) — the
@@ -771,6 +796,19 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     // #8921 (source-based): the kernel's own truncation latch → rids, so the
                     // armed U-gate exempts the kernel's emergency truncation by provenance.
                     truncatedRids: egressTruncationRids(session.state),
+                    // #8970: defer the append — the batch is buffered as this
+                    // turn's pending and flushes at res-done (save()).
+                    deferTo: envRaw === undefined ? (batch) => {
+                        // #8970 (review HIGH-1): overflow refold re-prepares the SAME
+                        // round — migrate the pending in place so the reply's handle stays
+                        // valid; a non-reprepare same-tail register is the TOCTOU resend
+                        // (register's eviction drops the stale one).
+                        const migrated = isReprepare ? migrateEgressPendingForRefold(sessionId, egressTailKey, batch) : undefined;
+                        preparedEgressHandle = migrated ?? registerEgressPending(sessionId, batch, egressTailKey);
+                        let maxRid: number | undefined;
+                        for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
+                        egressPendingMaxRid = maxRid;
+                    } : undefined,
                 });
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
@@ -919,6 +957,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         }
         transformOk = true;
     } catch (err) {
+        // #8970 (review ISSUE-1): a hard fault rethrown below kills prepare
+        // before any reply/finalizeStream can settle the deferred batch; drop
+        // it here so the client's retry of the same tail is not blocked by a
+        // zombie pending until restart.
+        if (preparedEgressHandle !== undefined) { clearEgressPending(preparedEgressHandle); preparedEgressHandle = undefined; }
         // #6181 B1: the R3 identity fault is a HARD reject, not a degrade —
         // rethrow it to the server funnel (400 + x-bili-snapshot:identity)
         // BEFORE the generic 503; zero kernel side effects by construction
@@ -1103,12 +1146,20 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             // The armed authority turn (plugin AND proxy alike) gets the ack; the
             // server-side egress_base_rid pointer (buildAck's setEgressBaseRid) stays
             // current. Internal fallback lanes are unarmed and do not ack.
-            const ack = egressArmed && egressRecordOk ? buildAck(sessionId) : undefined;
+            // #8970 ISSUE-2 (narrow, self-healing - no code fix): the pending-aware
+            // base can name a rid that is not booked yet (a deferred turn still in
+            // flight, or one that failed and dropped its pending). A mixed-mode
+            // envelope append anchoring on that rid gets a RETRYABLE
+            // envelope_reanchor (checkAppendAnchor) - the client keeps its acked
+            // boundary and re-syncs; the next booked turn re-acks via buildAck and a
+            // stale echo converges as envelope_base_mismatch. Never terminal.
+            const ack = egressArmed && egressRecordOk ? buildAck(sessionId, egressPendingMaxRid) : undefined;
             return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
         })(),
         envDebug,
         systemNotes: sysNotes,
         protocol: "responses",
+        egressPendingHandle: preparedEgressHandle,
         stream,
         compressInjected: injectTools && !isCompactionTrigger,
         pluginMode,

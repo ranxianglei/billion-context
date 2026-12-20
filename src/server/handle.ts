@@ -52,6 +52,7 @@ import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from ".
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
 import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
 import { resetThreadTailTracking } from "./thread-tracking.js";
+import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
 import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
@@ -3892,6 +3893,11 @@ async function handleRequest(
                             }
                         }
                         logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0);
+                        // #8970 round-3 F-1: preflight fail-fast bails before forward(), so the relay
+                        // wrapper's finalizeStream never runs. Clear the deferred pending here or it leaks
+                        // as a zombie that 400-blocks (egress_resend_in_flight) the same tail on the
+                        // client's retry until restart - the ISSUE-1 class on a post-prepare verdict path.
+                        if (prepared?.egressPendingHandle !== undefined) clearEgressPending(prepared.egressPendingHandle);
                         return null;
                     }
                     prepared = outcome;
