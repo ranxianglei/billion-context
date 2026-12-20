@@ -735,11 +735,21 @@ async function handleRequest(
                 if (decoded.decoded) delete req.headers["content-encoding"];
             } catch (decErr) {
                 if (decErr instanceof DecompressedTooLargeError || decErr instanceof IngestBodyTooLargeError || decErr instanceof DecodedRequestBusyError || decodingSignal.aborted) throw decErr;
-                // #619: bili can't decode this content-encoding -> don't 400. Drop
-                // protocol so the request falls to the verbatim passthrough below,
-                // relaying the ORIGINAL still-encoded bytes (the reassignment never
-                // ran and the content-encoding header stays intact) so the upstream
-                // applies its own decode - mirroring the JSON.parse path.
+                if (egressPlaneGateOn()) {
+                    // #8966 direction 3 — eg mode (egress plane ON) is STRICT, no
+                    // fallback (永不回退): a body bili cannot decode is a 400, never
+                    // relayed raw. The streaming lane already 400s on a decompression
+                    // failure at ANY size, so the 1 MiB streaming floor must not decide
+                    // here whether a corrupt body is rejected or silently relayed —
+                    // under the egress plane the upstream could not attribute relayed
+                    // bytes to any rid anyway. (Non-eg keeps the #619 lenient relay.)
+                    throw decErr; // outer catch maps a generic decode failure to 400 invalid_request
+                }
+                // #619 (egress plane OFF): bili can't decode this content-encoding ->
+                // don't 400. Drop protocol so the request falls to the verbatim
+                // passthrough below, relaying the ORIGINAL still-encoded bytes (the
+                // reassignment never ran and the content-encoding header stays intact)
+                // so the upstream applies its own decode - mirroring the JSON.parse path.
                 protocol = null;
                 log("warn", `decode body failed (${String(decErr)}) - forwarding raw body verbatim to ${maskUrlsInText(upstreamOrigin)}`);
             }
@@ -2260,6 +2270,16 @@ async function handleRequest(
         // /acp diagnostics and fall through to processTurn so this session
         // establishes its own ownership state. Decisive verbatim passthrough
         // stays reserved for the x-bili-hop header (above).
+        //
+        // #8966 note (streaming / armed path): when the body streamed through
+        // streamReadBody, `bodyBuffer` is an empty placeholder and `parsed` is the
+        // incremental lane's synthetic stand-in (messages=null), so
+        // detectAcpArtifacts below reads nothing and returns null — the advisory
+        // chain verdict is simply not recorded for armed requests. That is correct,
+        // not a gap to close: an armed request echoes a ledger rid, i.e. it is
+        // ledger-echoed traffic carrying bili's OWN compression history back, so a
+        // "foreign chain" verdict would be a false positive. The verdict is
+        // advisory-only anyway (#1357: it never changes processing).
         if (artifactSeed) {
             const artifactKind = detectAcpArtifacts(bodyBuffer, parsed);
             // #1197: a cooperative plugin announces itself with x-bili-plugin —
