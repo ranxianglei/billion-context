@@ -207,7 +207,7 @@ export async function prepareResponses(
         }
     }
 
-    const markerCounts = stripRawStage(parsed, "responses");
+    let markerCounts = stripRawStage(parsed, "responses");
     logRawStripCounts(markerCounts, log, sessionId);
 
     // zed cloud wire: the response is NDJSON byte-passthrough, so an in-stream
@@ -343,10 +343,14 @@ export async function prepareResponses(
         // prefix via coreToResponses + the decoded tail. The seed is the
         // ledger's authoritative bytes, so prefix churn on the wire is
         // irrelevant — only the rid anchor and the decoded tail matter.
+        let egressIncrActive = false;
         if (incrHit !== undefined) {
             const incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
             if (incrView === undefined) {
                 parsed = JSON.parse(incrHit.bodyText) as ResponsesRequestBody;
+                // F-B (reviewer A2): re-strip the re-decoded full body (the initial
+                // stripRawStage ran on the null-marker synth, a no-op).
+                markerCounts = stripRawStage(parsed, "responses");
             } else {
                 try {
                     const { prefix } = rebuildAppendPrefix(sessionId, incrHit.anchorRid);
@@ -361,8 +365,11 @@ export async function prepareResponses(
                     if (newEnvRecordMsgs !== undefined) envRecordMsgs = newEnvRecordMsgs;
                     parsed = { ...parsed, input: newInput } as unknown as ResponsesRequestBody;
                     inboundMessageCount = prefix.length + incrView.tailCount;
+                    egressIncrActive = true;
                 } catch {
                     parsed = JSON.parse(incrHit.bodyText) as ResponsesRequestBody;
+                    // F-B (reviewer A2): re-strip the re-decoded full body.
+                    markerCounts = stripRawStage(parsed, "responses");
                 }
             }
         }
@@ -524,9 +531,21 @@ export async function prepareResponses(
             if (st) {
                 egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
                 if (egressArmed && egressAuth.swappedCore !== null) {
-                    msgs = egressAuth.swappedCore;
-                    originalMessages = msgs;
-                    egressSwapApplied = true;
+                    if (egressIncrActive) {
+                        // #8966 incremental lane: core already authoritative (seed =
+                        // ledger bytes, tail = new client bytes). The armed swap's
+                        // arrival-order pairing misaligns on interleaved res rows
+                        // (drops assistant replies, duplicates user turns; see
+                        // tests/verify-b2.test.ts), so skip byte replacement — a no-op
+                        // for an authoritative core — but mark applied so the record
+                        // leg still records this turn's tail.
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    } else {
+                        msgs = egressAuth.swappedCore;
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    }
                 }
             }
         }

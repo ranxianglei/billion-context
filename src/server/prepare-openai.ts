@@ -562,9 +562,22 @@ export async function prepareOpenai(
                 egressBaseSeq = auth.baseSeq;
                 egressBootstrap = auth.bootstrapping;
                 if (auth.swappedCore !== null) {
-                    msgs = auth.swappedCore;
-                    originalMessages = msgs;
-                    egressSwapApplied = true;
+                    if (incrView !== undefined) {
+                        // #8966 incremental lane: the core is ALREADY authoritative —
+                        // seed rows are ledger bytes (rebuildCoreFromLog), the tail is
+                        // new client bytes. The armed swap's arrival-order pairing
+                        // misaligns on interleaved res rows (it drops assistant replies
+                        // and duplicates user turns; proven in tests/verify-b2.test.ts),
+                        // so skip the byte replacement — it is a no-op for an
+                        // authoritative core anyway — but mark the swap applied so the
+                        // record leg still records this turn's tail.
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    } else {
+                        msgs = auth.swappedCore;
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    }
                 }
             }
         }

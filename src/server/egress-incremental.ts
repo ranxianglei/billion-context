@@ -43,6 +43,7 @@ import type { EgressOpLogStore } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { scanMessagesSpans, type FastpathScanResult, type RawSpan } from "./fastpath-scan.js";
 import { rekeyWindowCores } from "./fastpath.js";
+import { stripRawStage } from "../marker/engine.js";
 import type { WireProtocol } from "../util.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 
@@ -490,8 +491,17 @@ export function assembleIncrementalView(opts: {
 
     const tailSpans = hit.elementSpans.slice(hit.anchorIndex + 1);
     if (tailSpans.length === 0 || tailSpans.length > INCR_MAX_TAIL_ELEMENTS) return null;
-    const tailArray = parseTailElements(hit.bodyText, tailSpans, hit.arrayKey);
-    if (tailArray === null) return null;
+    const rawTailArray = parseTailElements(hit.bodyText, tailSpans, hit.arrayKey);
+    if (rawTailArray === null) return null;
+
+    // F-B (reviewer A2): legacy convention — strip ACP status panels / marker
+    // artifacts from the delta tail BEFORE conversion (the pf-lane does the same,
+    // fastpath.ts:376). Without this a pasted marker report in the tail leaks to
+    // the model AND is recorded into the ledger, violating the #7884
+    // post-strip-ledger invariant. stripRawStage mutates the fragment array.
+    const tailFrag: Record<string, unknown> = { [hit.arrayKey]: rawTailArray };
+    stripRawStage(tailFrag, hit.protocol);
+    const tailArray = (tailFrag[hit.arrayKey] as unknown[] | undefined) ?? rawTailArray;
 
     const conv = convertTail(hit.protocol, tailArray);
     if (conv === null) return null;
@@ -504,7 +514,16 @@ export function assembleIncrementalView(opts: {
         return null;
     }
 
-    const rekeyed = rekeyWindowCores(conv.msgs, seed.length, seed);
+    // F-A (reviewer A2): k MUST be the WIRE-ELEMENT offset of the first tail
+    // element (anchorIndex + 1), NOT seed.length (a CORE count). They diverge
+    // whenever the wire carries a leading system/developer element (openai
+    // hoists it to systemText but the wire ordinal still counts it) or any
+    // multi-core wire element (anthropic tool_use blocks, google multi-part,
+    // openai image arrays). A wrong k shifts every tail wireIndex, and since the
+    // record leg persists converted.msgs (wireIndex included), the corruption is
+    // written to the ledger and re-enters the next turn's seed — self-perpetuating.
+    // Matches the pf-lane K semantics (fastpath.ts:348, K = head wire-element count).
+    const rekeyed = rekeyWindowCores(conv.msgs, hit.anchorIndex + 1, seed);
     return {
         core: [...seed, ...rekeyed],
         seed,

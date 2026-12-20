@@ -171,7 +171,7 @@ export async function prepareGoogle(
     // #2798: google previously only stripped chain carriers — panels, status
     // marker lines and report bodies rode the rebuild unseen (the old generic
     // walk cannot read content.parts). stripRawStage owns the google walk.
-    const markerCounts = stripRawStage(parsed, "google");
+    let markerCounts = stripRawStage(parsed, "google");
     logRawStripCounts(markerCounts, log, sessionId);
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
@@ -226,6 +226,10 @@ export async function prepareGoogle(
                 // probe left a null conversation marker, so re-decode the real
                 // body before the legacy conversion below.
                 parsed = JSON.parse(incrHit.bodyText) as GoogleRequestBody;
+                // F-B (reviewer A2): re-strip the re-decoded full body (the initial
+                // stripRawStage ran on the null-marker synth, a no-op) so echoed ACP
+                // panels / marker reports can't leak to the model or the ledger.
+                markerCounts = stripRawStage(parsed, "google");
             } else {
                 inboundMessageCount = incrView.seedCount + incrView.tailCount;
             }
@@ -339,9 +343,21 @@ export async function prepareGoogle(
             if (st) {
                 egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
                 if (egressArmed && egressAuth.swappedCore !== null) {
-                    msgs = egressAuth.swappedCore;
-                    originalMessages = msgs;
-                    egressSwapApplied = true;
+                    if (incrView !== undefined) {
+                        // #8966 incremental lane: core already authoritative (seed =
+                        // ledger bytes, tail = new client bytes). The armed swap's
+                        // arrival-order pairing misaligns on interleaved res rows
+                        // (drops assistant replies, duplicates user turns; see
+                        // tests/verify-b2.test.ts), so skip byte replacement — a no-op
+                        // for an authoritative core — but mark applied so the record
+                        // leg still records this turn's tail.
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    } else {
+                        msgs = egressAuth.swappedCore;
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    }
                 }
             }
         }
