@@ -35,7 +35,7 @@ import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
-import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
+import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
 import { preferKiroConversationIdentity } from "../kiro.js";
 import { personaConversationOrder, type SessionOrderResolution } from "../session-resolve.js";
 
@@ -1640,12 +1640,23 @@ async function handleRequest(
         const anthropicSignal = protocol === "anthropic"
             ? conversationSignalAnthropic(parsed as AnthropicRequestBody, convHeader)
             : "";
+        // #8982 kimi: the anthropic lane carries no conversation header, but
+        // kimi stamps the session id into the body (metadata.user_id = cacheKey
+        // = sessionId) plus X-Msh-Client-Metadata.agent_role. Promote the body
+        // id for main roles only — subagents share the parent's sessionId, so
+        // they keep the content fingerprint (already distinct per task). Gated
+        // on the kimi-specific header → no other anthropic client is affected.
+        const kimiBodyUserId = protocol === "anthropic" && !convHeader
+            ? kimiMetadataUserId(req.headers, parsed)
+            : undefined;
         const anthropicIdentity = protocol === "anthropic"
             ? preferZedThreadIdIdentity(
                   preferPromptCacheKeyIdentity(
                       convHeader
                           ? { value: anthropicSignal, source: "header" as const, clientProvided: true }
-                          : { value: anthropicSignal, source: "content-fingerprint" as const, clientProvided: false },
+                          : kimiBodyUserId
+                              ? { value: kimiBodyUserId, source: "metadata-session" as const, clientProvided: true }
+                              : { value: anthropicSignal, source: "content-fingerprint" as const, clientProvided: false },
                       parsed as { prompt_cache_key?: unknown },
                   ),
                   zedThreadId,
