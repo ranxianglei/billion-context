@@ -234,6 +234,11 @@ export async function prepareGoogle(
                 markerCounts = stripRawStage(parsed, "google");
             } else {
                 inboundMessageCount = incrView.seedCount + incrView.tailCount;
+                // #8966: re-materialize the null-marker synth with the decoded
+                // tail (mirror the anthropic lane) so any downstream wire reader
+                // of parsed.contents sees an array, not null. The prefix rides
+                // the ledger; only the decoded tail is re-attached here.
+                parsed = { ...parsed, contents: incrView.tailArray as unknown as GoogleRequestBody["contents"] } as GoogleRequestBody;
             }
         }
         const coreOut = incrView !== undefined

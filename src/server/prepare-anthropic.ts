@@ -331,6 +331,13 @@ export async function prepareAnthropic(
                 markerCounts = stripRawStage(parsed, "anthropic");
             } else {
                 inboundMessageCount = incrView.seedCount + incrView.tailCount;
+                // #8966: the probe left a null conversation marker (the whole
+                // point — the prefix is never re-decoded). Re-materialize the
+                // tail so downstream wire readers that consume parsed.messages
+                // (ensureUserTail's clientMessages #5604, warnAnthropicThinkingPairs
+                // #2864) see an array instead of null. The prefix rides the
+                // ledger; only the decoded tail is re-attached here.
+                parsed = { ...parsed, messages: incrView.tailArray as unknown as AnthropicRequestBody["messages"] } as AnthropicRequestBody;
             }
         }
         const converted = incrView !== undefined
