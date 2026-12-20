@@ -158,13 +158,13 @@ function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: strin
  *  as identity anchor: a declared chain turn whose record would rewrite or
  *  retire ledger rows) recovery = resend the full input without
  *  previous_response_id — the ledger is untouched.
- *  `envelope_required` (#8552): a recordable plugin-mode turn reached the
- *  egress record with NEITHER an x_bili_env envelope NOR the legacy biliMsgIds
- *  carrier — the host id seam bailed and the kernel fell back to a content
- *  hash. This is the CLEAR form of an egress_identity fault whose cause is a
- *  missing id channel (vs. an id that was sent and lost). recovery = the
- *  client must attach an id channel (envelope or biliMsgIds); the ledger is
- *  untouched.
+ *  `envelope_required` (RETIRED by #8964, 2026-12-20): formerly a recordable
+ *  plugin-mode turn that reached the egress record with NEITHER an x_bili_env
+ *  envelope NOR the legacy biliMsgIds carrier was rejected with this fault.
+ *  #8964 made the envelope an OPTIONAL input — a turn with no id channel is
+ *  simply inferred, never rejected — so nothing throws this fault anymore.
+ *  The name stays in the union only because it is a wire-visible
+ *  x-bili-env-fault value (an older server may still emit it).
  *  `envelope_create_not_first` (owner ruling 2026-12-15 "封死"): a `create`
  *  arrived for a session whose egress ledger is already non-empty — create
  *  is the FIRST-MESSAGE bootstrap only, and a create on a live ledger would
