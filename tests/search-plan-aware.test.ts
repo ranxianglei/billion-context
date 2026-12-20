@@ -35,7 +35,7 @@ function makeMsgs(n: number): CoreMessage[] {
         id: `h_${i}`,
         role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
         contentType: "text" as const,
-        text: `\x3cacp tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(2000)}`,
+        text: `\x3cacp dir="req" tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(2000)}`,
     }));
 }
 

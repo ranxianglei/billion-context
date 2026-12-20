@@ -18,7 +18,7 @@ const M = (id: string, text: string, role: BiliMessage["role"] = "user"): BiliMe
 // rid-only ruling 2026-12-18: rows must carry their rid as a leading acp tag to be
 // stable across resends (the structural matching that pinned untagged rows is gone).
 const TAG = (rid: number, tokens = 177) =>
-  `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+  `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 
 function open() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-authority-"));
@@ -147,6 +147,10 @@ test("egressAuthorityProbe: identity + order + sampled-byte rows (#3617 both dir
 // and idless conversations are recorded with the placeholder id "" — it is NOT a
 // client-asserted identity, so several rows legitimately share it. The probe's
 // order check must not read an in-order echo of such rows as a reorder.
+// #8949: on the egress plane the codec mints "" for an idless body (the
+// acp_flow placeholder and the #8953 bytes-id rejection are retired together —
+// an identity-less row is a birth, never a fault). The fixtures carry the
+// production "" id directly; the probe's duplicate-id semantics are unchanged.
 const toolMsg = (id: string, text: string): BiliMessage => ({ id, role: "tool", contentType: "tool-result", text });
 
 test("egressAuthorityProbe: duplicate server-issued ids echoed in order pass (#opencodeeg flow-freeze)", () => {
@@ -257,7 +261,7 @@ test("egress-lane-io: a NEW '' row beyond the recorded count swaps; echoed '' ro
         // #8856: the op-log bytes carry the record-time citation tag — the
         // echoed row serves the tagged ledger bytes (toolB = rid 3,
         // contentType tool-result → classifyType "tool", "toolB" → 2 tokens).
-        assert.ok(a2.swappedCore!.some((m) => m.text === `<acp tokens="2" type="tool">m00003</acp>\ntoolB`), "the echoed '' row serves the op-log bytes");
+        assert.ok(a2.swappedCore!.some((m) => m.text === `<acp dir="req" tokens="2" type="tool">m00003</acp>\ntoolB`), "the echoed '' row serves the op-log bytes");
         const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         assert.ok(rowsAfter.n > rowsBefore.n, `the flow advanced past the bootstrap rows (before: ${rowsBefore.n}, after: ${rowsAfter.n})`);
     } finally {

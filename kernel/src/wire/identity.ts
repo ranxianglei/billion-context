@@ -89,32 +89,32 @@ export function __setMessageIdSaltForTests(salt: string | null): void {
     idSalt = salt;
 }
 
-/** #8781 — egress-plane row identity is the flow rid, never a content hash.
+/** #8949 (retires the #8781 transport placeholder) — egress-plane row identity
+ *  is the flow rid, never a content hash and never a codec-minted placeholder.
  *
  * On the egress plane a row's stable identity is the flow-assigned rid
- * (serialized as `r<rid>` once the host stamps it). Minting an `h_` content
- * hash for id-less messages there is wrong twice over: the hash is unstable
- * (any byte change re-mints it → churn) and it competes with the rid as a
- * second identity source. So when `egressPlaneOn` is set, the codec does NOT
- * derive a content hash at all — it returns this fixed base and lets the
- * per-pass ClusterCounter hand out distinct positional ordinals
- * (`acp_flow`, `acp_flow_1`, …). The id is a TRANSPORT PLACEHOLDER only: it
- * carries no identity and is never persisted. The host's prospective egress
- * diff (which matches rows structurally, independent of message id) predicts
- * each row's rid and `stampEgressRids` rewrites the placeholder to `r<rid>`
- * before the kernel ever sees it. Client-supplied ids win over the
- * placeholder via the normal msgid-pin path.
+ * (serialized as `r<rid>` once the host stamps it). So when `egressPlaneOn` is
+ * set the codec mints NO id at all: it returns "" (the kernel's "no identity
+ * yet" marker — `assignRefs` skips id-less rows, and KDD #1's order ladder is
+ * the identity path for them), and the host's ingress leg (`ingressEgressRows`
+ * → `withServerRowId`) stamps every row `r<rid>` with the rid it dispatches.
+ * The old #8781 `acp_flow` placeholder existed only to keep the pre-rid window
+ * crash-free; #8949 closes that window by making the empty id legal end to
+ * end: a row whose stamp never happens (e.g. the egress store is unavailable)
+ * now reaches the kernel as "" and simply carries no ref this turn, instead
+ * of tripping the refs tripwire and failing the whole request. Client-
+ * supplied ids still win via the normal msgid-pin path.
  *
  * Off the egress plane behaviour is unchanged: content-addressed `h_` ids,
  * because those lanes have no rid to defer to.
  */
-export const FLOW_PLACEHOLDER_BASE = "acp_flow";
 
-/** Matches a positional egress-plane placeholder minted by
- *  `deriveCanonicalMessageId` under `egressPlaneOn` (base plus any
- *  ClusterCounter `_N` ordinal). Host-side code uses this to recognise
- *  placeholders for rewrite/demotion; it must NEVER match a client id
- *  (the `acp_flow` prefix is reserved in the host msgid pin). */
+/** Matches the LEGACY `acp_flow` positional placeholder shape (#8781, minted
+ *  by `deriveCanonicalMessageId` under `egressPlaneOn` until #8949 retired
+ *  it). Host-side code uses this to recognise and demote/repair rows written
+ *  by pre-retirement builds (stored bytes, fold-state anchors, the migration
+ *  backstop in egress-record); new rows never carry it. It must never match a
+ *  client id — no host mints the `acp_flow` shape. */
 export const FLOW_PLACEHOLDER_RE = /^acp_flow(?:_\d+)?$/;
 
 export function deriveCanonicalMessageId(
@@ -123,7 +123,9 @@ export function deriveCanonicalMessageId(
   text: string,
   options: { toolName?: string; mediaFingerprint?: string; egressPlaneOn?: boolean } = {},
 ): string {
-  if (options.egressPlaneOn) return FLOW_PLACEHOLDER_BASE;
+  // #8949: on the plane the host stamps `r<rid>` at ingress — the codec
+  // mints no id ("" = no identity yet; see the doc above FLOW_PLACEHOLDER_RE).
+  if (options.egressPlaneOn) return "";
   const seed =
     `${idSalt ? idSalt + "|" : ""}${role}|${contentType}||${options.toolName ?? ""}|${text}` +
     (options.mediaFingerprint !== undefined ? `|${options.mediaFingerprint}` : "");
