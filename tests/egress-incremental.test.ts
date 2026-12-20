@@ -1,10 +1,11 @@
 // #8966 egress-plane incremental-resend arm — rid-anchored.
 //
-// Covers the probe (rid anchor location + gates + fail-soft) and the ledger
-// assembly (seed-from-ledger + decoded tail), for all four wire protocols.
-// The anchor is the server-issued ACP rid tag the client echoed back — NEVER a
-// byte prefix. Every non-certain checkpoint must degrade to the legacy full
-// parse (null / undefined), byte-identical to pre-#8966 behavior.
+// Covers the probe (rid anchor location + role/uniqueness/envelope/identity
+// gates + fail-soft) and the ledger assembly (seed-from-ledger + decoded tail),
+// for all four wire protocols. The anchor is the server-issued ACP rid tag the
+// client echoed back — NEVER a byte prefix. Every non-certain checkpoint must
+// degrade to the legacy full parse (null / undefined), byte-identical to
+// pre-#8966 behavior.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -22,7 +23,6 @@ import {
 } from "../src/server/egress-incremental.ts";
 import { egressAppendTurn, egressFlowWalkBack, egressStateAt, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
-import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import * as fs from "node:fs";
@@ -35,6 +35,7 @@ process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "legacy";
 
 const LOG = (): ((level: string, msg: string) => void) => () => {};
+type Proto = "openai" | "anthropic" | "google" | "responses";
 
 // --- body builders -----------------------------------------------------------
 
@@ -55,6 +56,28 @@ function googleBody(contents: unknown[], extra: Record<string, unknown> = {}): s
 }
 function responsesBody(input: unknown[], extra: Record<string, unknown> = {}): string {
     return JSON.stringify({ model: "test-model", input, ...extra });
+}
+
+/** A user turn element in the protocol's wire shape. */
+function userEl(p: Proto, text: string): unknown {
+    if (p === "google") return { role: "user", parts: [{ text }] };
+    if (p === "anthropic") return { role: "user", content: [{ type: "text", text }] };
+    return { role: "user", content: text };
+}
+/** A server-reply element carrying a value-start res citation tag. The role is
+ *  the protocol's server-reply role (model on google, assistant elsewhere) so
+ *  anchorElementIsServerReply accepts it. */
+function resEl(p: Proto, rid: number, text: string): unknown {
+    const tag = resContent(rid, text);
+    if (p === "google") return { role: "model", parts: [{ text: tag }] };
+    if (p === "anthropic") return { role: "assistant", content: [{ type: "text", text: tag }] };
+    return { role: "assistant", content: tag };
+}
+function bodyFor(p: Proto, els: unknown[], extra: Record<string, unknown> = {}): string {
+    if (p === "openai") return openaiBody(els, extra);
+    if (p === "anthropic") return anthropicBody(els, extra);
+    if (p === "google") return googleBody(els, extra);
+    return responsesBody(els, extra);
 }
 
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
@@ -82,6 +105,7 @@ test("probe: openai locates the last value-start res tag as the rid anchor", () 
     assert.equal(r.hit.total, 3);
     assert.equal(r.hit.arrayKey, "messages");
     assert.equal(r.hit.protocol, "openai");
+    assert.equal(r.hit.bodySystemText, "", "no leading system in the body");
     // synth carries the decoded scalars, conversation array = null marker
     assert.equal(r.synth.model, "test-model");
     assert.equal(r.synth.messages, null);
@@ -90,7 +114,6 @@ test("probe: openai locates the last value-start res tag as the rid anchor", () 
 test("probe: a model echo of a res tag mid-text is NOT an anchor (value-start only)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
-        // res tag here is value-start (the real anchor)
         { role: "assistant", content: resContent(2, "world") },
         // a later element whose text MENTIONS a res tag mid-text (preceded by a
         // space, not the opening quote) — must be skipped, not taken as anchor
@@ -127,6 +150,43 @@ test("probe: anchor on the LAST element (empty tail) -> null", () => {
     assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true, featureOn: true }), null);
 });
 
+test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is rejected", () => {
+    // The real reply (assistant, rid 2) is followed by a USER element whose
+    // content OPENS with a value-start copy of a res tag. If the probe anchored
+    // on that quote, every message between the real reply and the quote would be
+    // silently dropped. Two guards must each catch it:
+    //  (a) uniqueness: two value-start tags carrying the SAME rid -> reject.
+    const dup = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: resContent(2, "quoting the bot verbatim") },
+        { role: "user", content: "third" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true, featureOn: true }), null,
+        "a duplicated res rid (the real reply + a quote) is ambiguous -> reject");
+    //  (b) role: the LAST value-start res tag sits on a non-assistant element.
+    const roleBad = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: resContent(5, "a tool result opening with a stray res tag") },
+        { role: "user", content: "third" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true, featureOn: true }), null,
+        "the anchored element must BE the server reply (assistant), not a user quote");
+});
+
+test("probe: A#F3/B#6 — an envelope body (x_bili_env) never takes the incr arm", () => {
+    const body = openaiBody(
+        [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: resContent(2, "world") },
+            { role: "user", content: "third" },
+        ],
+        { x_bili_env: { cmd: "append", anchorRid: 2, entries: [] } },
+    );
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true, featureOn: true }), null,
+        "the envelope lane has its own splice pipeline; incr must not arm on it");
+});
+
 test("probe: gates off / lane owned / small body / oversized tail -> null", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
@@ -139,7 +199,6 @@ test("probe: gates off / lane owned / small body / oversized tail -> null", () =
     assert.equal(probeIncrResend({ gate: baseGate({ pluginLane: true }), bodyText: body, gateOn: true, featureOn: true }), null, "plugin lane");
     assert.equal(probeIncrResend({ gate: baseGate({ responsesCompact: true }), bodyText: body, gateOn: true, featureOn: true }), null, "compact passthrough");
     assert.equal(probeIncrResend({ gate: baseGate({ bodyBytes: INCR_MIN_BODY_BYTES - 1 }), bodyText: body, gateOn: true, featureOn: true }), null, "below the 1MiB floor");
-    // oversized tail
     const many = [{ role: "user", content: "hello" }, { role: "assistant", content: resContent(2, "world") }];
     for (let i = 0; i < INCR_MAX_TAIL_ELEMENTS + 1; i++) many.push({ role: "user", content: "x" + i });
     assert.equal(probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true, featureOn: true }), null, "tail over the cap");
@@ -166,6 +225,38 @@ test("probe: #7857 identity — prompt_cache_key alone is a safe identity when n
     const r = probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true, featureOn: true });
     assert.ok(r !== null, "a prompt_cache_key is a scanned top-level string identity");
     assert.equal(r.hit.anchorRid, 2);
+});
+
+test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the ledger's", () => {
+    // openai: the leading system/developer run is decoded from the messages array.
+    const o = openaiBody([
+        { role: "system", content: "SYS" },
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const ro = probeIncrResend({ gate: baseGate(), bodyText: o, gateOn: true, featureOn: true });
+    assert.ok(ro !== null);
+    assert.equal(ro.hit.bodySystemText, "SYS", "openai leading system decoded into bodySystemText");
+    assert.equal(ro.hit.anchorIndex, 2, "system(0) user(1) assistant(2)");
+    // google: the top-level systemInstruction is read off the synth.
+    const g = googleBody([
+        { role: "user", parts: [{ text: "hello" }] },
+        { role: "model", parts: [{ text: resContent(2, "world") }] },
+        { role: "user", parts: [{ text: "third" }] },
+    ], { systemInstruction: { parts: [{ text: "SYS" }] } });
+    const rg = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: g, gateOn: true, featureOn: true });
+    assert.ok(rg !== null);
+    assert.equal(rg.hit.bodySystemText, "SYS", "google systemInstruction decoded into bodySystemText");
+    // anthropic + responses keep their live system in their own prepare leg -> "".
+    const a = anthropicBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ], { system: "SYS" });
+    const ra = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: a, gateOn: true, featureOn: true });
+    assert.ok(ra !== null);
+    assert.equal(ra.hit.bodySystemText, "", "anthropic system is handled by its prepare leg, not bodySystemText");
 });
 
 test("probe: all four protocols resolve their conversation array key", () => {
@@ -219,7 +310,7 @@ function coreRow(rid: number, id: string, role: "user" | "assistant", text: stri
 }
 const systemRow = (text: string): MockRow => ({ rid: 0, msgid: "egress-system", partNum: 0, tokens: 1, type: "system", bytes: text, role: "system", direction: "req" });
 
-function hitFrom(body: string, protocol: IncrGate["protocol"] = "openai"): IncrProbeHit {
+function hitFrom(body: string, protocol: Proto = "openai"): IncrProbeHit {
     const r = probeIncrResend({ gate: baseGate({ protocol }), bodyText: body, gateOn: true, featureOn: true });
     assert.ok(r !== null, "probe must hit to build a test hit");
     return r.hit;
@@ -233,8 +324,11 @@ test("assemble: seed comes from the ledger, tail is decoded — prefix churn is 
         coreRow(2, "a2", "assistant", "world", "res"),
     ];
     // body: the client RE-SERIALIZED the prefix differently (whitespace/key
-    // order churn) but echoed the res tag; the new turn is appended.
+    // order churn) but echoed the res tag; the new turn is appended. A leading
+    // system element feeds bodySystemText (A#F1: systemText is the CURRENT body
+    // system, not the ledger row).
     const body = openaiBody([
+        { role: "system", content: "SYS" },
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
         { role: "user", content: "third" },
@@ -247,7 +341,24 @@ test("assemble: seed comes from the ledger, tail is decoded — prefix churn is 
     assert.equal(v.core.length, 3);
     assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
     assert.deepEqual(v.core.map((m) => m.role), ["user", "assistant", "user"]);
-    assert.equal(v.systemText, "SYS", "system text comes from the ledger system row");
+    assert.equal(v.systemText, "SYS", "systemText is the CURRENT body system (A#F1), decoded from the leading run");
+});
+
+test("assemble: all four protocols decode their tail and rekey onto the ledger seed", () => {
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    for (const proto of ["openai", "anthropic", "google", "responses"] as const) {
+        const body = bodyFor(proto, [userEl(proto, "hello"), resEl(proto, 2, "world"), userEl(proto, "third")]);
+        const hit = hitFrom(body, proto);
+        const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() });
+        assert.ok(v !== null, `${proto}: assemble must succeed`);
+        assert.equal(v.seedCount, 2, `${proto}: seed = ledger rows 0..anchor`);
+        assert.equal(v.tailCount, 1, `${proto}: one tail element`);
+        assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"], `${proto}: seed+tail rebuilds the conversation`);
+    }
 });
 
 test("assemble: a STALE anchor (not the ledger's last res rid) -> null", () => {
@@ -257,7 +368,6 @@ test("assemble: a STALE anchor (not the ledger's last res rid) -> null", () => {
         coreRow(2, "a2", "assistant", "world", "res"),
         coreRow(4, "a4", "assistant", "newer", "res"),
     ];
-    // body echoes the OLDER res tag (rid 2), but the ledger's last res is rid 4
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -275,7 +385,6 @@ test("assemble: anchor rid is not a res row in the ledger -> null", () => {
         coreRow(1, "u1", "user", "hello", "req"),
         coreRow(2, "a2", "assistant", "world", "res"),
     ];
-    // body's last res tag is rid 7, which the ledger never issued
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -289,8 +398,7 @@ test("assemble: anchor rid is not a res row in the ledger -> null", () => {
     assert.equal(v, null, "an anchor rid absent from the ledger degrades to legacy");
 });
 
-test("assemble: empty seed (anchor is the ledger's first content row, nothing before it but system) -> still assembles", () => {
-    // anchor res is the FIRST content row; seed = [that res row] only
+test("assemble: empty seed (anchor is the ledger's first content row) -> still assembles", () => {
     const rows = [
         systemRow("SYS"),
         coreRow(2, "a2", "assistant", "world", "res"),
@@ -313,7 +421,6 @@ test("assemble: a tail carrying system content -> null (anchor mis-placed)", () 
         coreRow(1, "u1", "user", "hello", "req"),
         coreRow(2, "a2", "assistant", "world", "res"),
     ];
-    // openai: a system message AFTER the anchor — the tail would carry system
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -326,7 +433,6 @@ test("assemble: a tail carrying system content -> null (anchor mis-placed)", () 
 });
 
 test("assemble: ledger store unavailable (egressStateView throws) -> null", () => {
-    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
     const boom = { egressStateView: () => { throw new Error("db down"); } } as unknown as EgressOpLogStore;
     const body = openaiBody([
         { role: "user", content: "hello" },
@@ -383,51 +489,87 @@ function close(H: Harness): void {
     fs.rmSync(H.dir, { recursive: true, force: true });
 }
 
-test("integration: a recorded turn's last res rid anchors a re-sent body; seed+tail rebuilds the full conversation", () => {
+/** Record turn 1 (user hello + assistant world res) and return the ledger's last
+ *  res rid — the number the client will echo back on the next turn. */
+function recordTurn1(H: Harness, S: string): number {
+    const turn1: BiliMessage[] = [
+        { id: "u1", role: "user", contentType: "text", text: "hello" } as BiliMessage,
+        { id: "a2", role: "assistant", contentType: "text", text: "world", direction: "res" } as BiliMessage,
+    ];
+    const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: turn1, systemText: "SYS", nowMs: 1000 });
+    let lastResRid = -1;
+    for (const r of view) if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) lastResRid = r.rid;
+    assert.ok(lastResRid >= 1, "the recorded turn must have issued a res rid");
+    return lastResRid;
+}
+
+const stripLead = (t: string): string => t.replace(/^<acp\b[^>]*>[^<]*<\/acp>\n/, "");
+
+test("integration(openai): a recorded turn's last res rid anchors a re-sent body; seed+tail rebuilds the conversation", () => {
     const H = open();
     try {
-        const S = "sess-incr-1";
-        // Turn 1: the server records [user hello, assistant world(res)] with a system.
-        const turn1: BiliMessage[] = [
-            { id: "u1", role: "user", contentType: "text", text: "hello" } as BiliMessage,
-            { id: "a2", role: "assistant", contentType: "text", text: "world", direction: "res" } as BiliMessage,
-        ];
-        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: turn1, systemText: "SYS", nowMs: 1000 });
-        // Read the ledger's LAST res rid (the number the client will echo back).
-        let lastResRid = -1;
-        for (const r of view) if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) lastResRid = r.rid;
-        assert.ok(lastResRid >= 1, "the recorded turn must have issued a res rid");
-
-        // Turn 2 body: the proxy client re-sends the FULL conversation, echoing the
-        // server's last reply (with its res tag) and appending a new user turn.
-        // Pad past the 1MiB floor so the probe's size gate is honestly satisfied.
+        const S = "sess-incr-openai";
+        const lastResRid = recordTurn1(H, S);
+        // Turn 2 body: the proxy client re-sends the FULL conversation, echoing
+        // the server's last reply (res tag) and appending a new user turn. The
+        // leading system element feeds bodySystemText. Pad past the 1MiB floor.
         const pad = "x".repeat(INCR_MIN_BODY_BYTES);
         const body = openaiBody([
+            { role: "system", content: "SYS" },
             { role: "user", content: "hello" },
             { role: "assistant", content: resContent(lastResRid, "world") },
             { role: "user", content: pad },
             { role: "user", content: "third" },
         ]);
         assert.ok(body.length >= INCR_MIN_BODY_BYTES, "the body must honestly clear the 1MiB floor");
-
         const probe = probeIncrResend({ gate: baseGate({ bodyBytes: Buffer.byteLength(body) }), bodyText: body, gateOn: true, featureOn: true });
         assert.ok(probe !== null, "the probe must arm on the echoed res tag");
         assert.equal(probe.hit.anchorRid, lastResRid);
-
         const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
         assert.ok(v !== null, "the ledger assembly must succeed against the real ledger");
-        // The assembled core = ledger seed (hello, world) + decoded tail (pad, third).
         // The ledger seed rows carry the record-time egress-citation ACP tag
-        // (stampEgressOpCitations); the live pipeline strips those via stripAcpTags
-        // on the incoming-history path, so assert on the tag-stripped content.
-        const stripLead = (t: string): string => t.replace(/^<acp\b[^>]*>[^<]*<\/acp>\n/, "");
+        // (stampEgressOpCitations); assert on the tag-stripped content.
         const texts = v.core.map((m) => (typeof m.text === "string" ? stripLead(m.text) : ""));
         assert.equal(texts[0], "hello");
         assert.equal(texts[1], "world");
         assert.equal(texts[texts.length - 1], "third", "the new user turn is the tail");
-        assert.equal(v.systemText, "SYS");
+        assert.equal(v.systemText, "SYS", "systemText is the current body system");
         assert.ok(v.core.length >= 4, "seed + tail spans the whole conversation");
     } finally {
         close(H);
+    }
+});
+
+test("integration: all four protocols record -> re-send -> probe -> assemble end to end", () => {
+    for (const proto of ["openai", "anthropic", "google", "responses"] as const) {
+        const H = open();
+        try {
+            const S = `sess-incr-${proto}`;
+            const lastResRid = recordTurn1(H, S);
+            // re-sent body: echo the res tag on a server-reply element, pad past
+            // the floor, append a new user turn. No leading system needed for the
+            // core assertion (anthropic/responses keep system in their prepare leg;
+            // openai/google bodySystemText is covered by the unit tests above).
+            const pad = "x".repeat(INCR_MIN_BODY_BYTES);
+            const body = bodyFor(proto, [
+                userEl(proto, "hello"),
+                resEl(proto, lastResRid, "world"),
+                userEl(proto, pad),
+                userEl(proto, "third"),
+            ]);
+            assert.ok(body.length >= INCR_MIN_BODY_BYTES, `${proto}: body clears the floor`);
+            const probe = probeIncrResend({ gate: baseGate({ protocol: proto, bodyBytes: Buffer.byteLength(body) }), bodyText: body, gateOn: true, featureOn: true });
+            assert.ok(probe !== null, `${proto}: probe arms on the echoed res tag`);
+            assert.equal(probe.hit.anchorRid, lastResRid, `${proto}: anchor is the recorded res rid`);
+            const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
+            assert.ok(v !== null, `${proto}: ledger assembly succeeds`);
+            const texts = v.core.map((m) => (typeof m.text === "string" ? stripLead(m.text) : ""));
+            assert.equal(texts[0], "hello", `${proto}: seed starts with the ledger user turn`);
+            assert.equal(texts[1], "world", `${proto}: seed includes the ledger res turn`);
+            assert.equal(texts[texts.length - 1], "third", `${proto}: the new user turn is the tail`);
+            assert.ok(v.core.length >= 4, `${proto}: seed + tail spans the conversation`);
+        } finally {
+            close(H);
+        }
     }
 });
