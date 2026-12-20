@@ -400,7 +400,12 @@ export function probeFromScan(opts: {
     if (!anchorElementIsServerReply(body, view.messageSpans[anchorIndex], gate.protocol)) return null;
 
     const tailCount = view.total - (anchorIndex + 1);
-    if (tailCount <= 0 || tailCount > INCR_MAX_TAIL_ELEMENTS) return null;
+    // #8994: tailCount===0 (the anchor IS the last body element — an empty delta,
+    // e.g. a continue/re-ask where the conversation ends on the last server reply)
+    // is NOT a rejection. Rejecting it sent the truncated [anchor] body to the full
+    // parse, silently dropping the whole prefix (rule 0). An empty tail is served by
+    // assemble as the ledger seed alone. Only an oversized tail bails.
+    if (tailCount > INCR_MAX_TAIL_ELEMENTS) return null;
 
     // A#F1 / B#3: serve the CURRENT body system (the client's), not the ledger's
     // system row (the previous turn's post-injection outbound, which would freeze
@@ -595,8 +600,11 @@ export function assembleIncrementalView(opts: {
     }
 
     const tailSpans = hit.elementSpans.slice(hit.anchorIndex + 1);
-    if (tailSpans.length === 0 || tailSpans.length > INCR_MAX_TAIL_ELEMENTS) {
-        throw new IncrementalResendError(`incremental resend: delta tail element count ${tailSpans.length} is out of the engaged range (1..${INCR_MAX_TAIL_ELEMENTS})`);
+    // #8994: tailSpans.length===0 = empty delta (the anchor is the last element) —
+    // a valid continue/re-ask, served as the ledger seed with an empty tail. Only
+    // an oversized tail is out of the engaged range.
+    if (tailSpans.length > INCR_MAX_TAIL_ELEMENTS) {
+        throw new IncrementalResendError(`incremental resend: delta tail element count ${tailSpans.length} is out of the engaged range (0..${INCR_MAX_TAIL_ELEMENTS})`);
     }
     const rawTailArray = parseTailElements(hit.body, tailSpans, hit.arrayKey);
     if (rawTailArray === null) {
@@ -674,6 +682,14 @@ export function tryAssembleIncrView(opts: {
 }): IncrAssembledView | undefined {
     const { incrHit, st, sessionId, log } = opts;
     if (incrHit === undefined) return undefined;
-    if (st === null) return undefined;
+    // #8994 rule 0: the probe engaged (incrHit defined) but the egress store is
+    // unavailable — the prefix CANNOT be rebuilt from the ledger. Returning
+    // undefined here made the lane silently full-parse the (possibly truncated)
+    // [anchor+delta] body, dropping the prefix history. Fail LOUD: a store-down
+    // turn cannot be booked anyway, and a loud 500 is correct where a silent
+    // history drop is not. (Same IncrementalResendError path as a stale anchor.)
+    if (st === null) {
+        throw new IncrementalResendError("incremental resend: egress op-log store unavailable — cannot rebuild the prefix (no silent full-parse fallback)");
+    }
     return assembleIncrementalView({ hit: incrHit, st, sessionId, log });
 }

@@ -143,12 +143,14 @@ test("probe: a dir=req tag is not an anchor (only res replies anchor)", () => {
     assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
 });
 
-test("probe: anchor on the LAST element (empty tail) -> null", () => {
+test("probe: anchor on the LAST element (empty tail) -> ARMS with an empty tail (#8994 — assemble serves the ledger seed, no silent full-parse)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "an anchored empty tail arms (rejecting it sent the truncated [anchor] body to the full parse, dropping the prefix — rule 0)");
+    assert.equal(r.hit.anchorRid, 2);
 });
 
 test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is rejected", () => {
@@ -482,7 +484,7 @@ test("assemble: ledger store unavailable (egressStateView throws) -> throws Incr
 
 // --- tryAssembleIncrView: lane-side entry guards -----------------------------
 
-test("tryAssemble: undefined hit / null store -> undefined; reprepare / internal-fallback ASSEMBLE (#8994 rule 0 — no silent full-parse fallback)", () => {
+test("tryAssemble: undefined hit -> undefined; null store -> THROW; reprepare / internal-fallback ASSEMBLE (#8994 rule 0 — no silent full-parse fallback)", () => {
     const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
     const st = mockStore(rows);
     const body = openaiBody([
@@ -493,7 +495,14 @@ test("tryAssemble: undefined hit / null store -> undefined; reprepare / internal
     const hit = hitFrom(body);
     const base = { isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() };
     assert.equal(tryAssembleIncrView({ ...base, incrHit: undefined }), undefined, "no hit");
-    assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, st: null }), undefined, "store unavailable");
+    // #8994 rule 0: a probe-engaged hit with an unavailable store must FAIL LOUD
+    // (throw), not return undefined — undefined would send the lane to silently
+    // full-parse the (possibly truncated) [anchor+delta] body, dropping the prefix.
+    assert.throws(
+        () => tryAssembleIncrView({ ...base, incrHit: hit, st: null }),
+        IncrementalResendError,
+        "store unavailable -> loud throw, not silent full-parse",
+    );
     // #8994 rule 0: a re-prepare or internal-fallback turn no longer bails to
     // the caller's full parse — for a truncated [anchor+delta] body that would
     // silently drop every message before the anchor (the model loses the whole
@@ -607,6 +616,37 @@ test("integration(openai): a recorded turn's last res rid anchors a re-sent body
         assert.equal(texts[texts.length - 1], "third", "the new user turn is the tail");
         assert.equal(v.systemText, "SYS", "systemText is the current body system");
         assert.ok(v.core.length >= 4, "seed + tail spans the whole conversation");
+    } finally {
+        close(H);
+    }
+});
+
+test("integration(openai): empty delta (the anchor IS the last element) -> arms + assembles the ledger seed, no silent history loss (#8994 MAJOR-1)", () => {
+    const H = open();
+    try {
+        const S = "sess-incr-emptydelta";
+        const lastResRid = recordTurn1(H, S);
+        // A continue/re-ask whose conversation ends on the last server reply: the
+        // client ships [system, user hello, assistant(res) anchor] with NO new user
+        // turn after the anchor — an empty delta. Before #8994 the probe rejected
+        // tailCount=0, the lane full-parsed this TRUNCATED body, and the model
+        // silently lost the whole prefix. Now the probe arms and assemble serves
+        // the ledger seed alone (the prefix comes from the ledger, not the body).
+        const body = openaiBody([
+            { role: "system", content: "SYS" },
+            { role: "user", content: "hello" },
+            { role: "assistant", content: resContent(lastResRid, "world") },
+        ]);
+        const probe = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+        assert.ok(probe !== null, "an anchored empty delta arms (tailCount=0 is no longer a rejection)");
+        assert.equal(probe.hit.anchorRid, lastResRid);
+        const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
+        assert.ok(v !== null, "the empty-delta assemble succeeds against the real ledger");
+        const texts = v.core.map((m) => (typeof m.text === "string" ? stripLead(m.text) : ""));
+        assert.equal(texts[0], "hello", "the prefix is recovered from the ledger, not the truncated body");
+        assert.equal(texts[1], "world", "the ledger res turn is the seed");
+        assert.ok(v.core.length >= 2, "the seed alone spans the recorded conversation");
+        assert.equal(v.systemText, "SYS", "systemText is the current body system");
     } finally {
         close(H);
     }
