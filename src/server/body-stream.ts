@@ -67,7 +67,7 @@ import {
 // last-wins; the arrayKey's element spans reset on each new occurrence.
 // ---------------------------------------------------------------------------
 
-export interface SpanScanResult {
+interface SpanScanResult {
     readonly total: number;
     readonly messageSpans: Array<{ start: number; end: number }>;
     readonly fieldSpans: Map<string, { start: number; end: number }>;
@@ -818,7 +818,7 @@ export interface StreamedBody {
     dispose(): void;
 }
 
-export type StreamReadResult =
+type StreamReadResult =
     | { kind: "ok"; body: StreamedBody }
     | { kind: "anomaly"; rawBytes: number; materializeRaw(): Promise<Buffer>; dispose(): void };
 

@@ -94,7 +94,7 @@ export interface IncrBodySource {
 }
 
 /** Wrap an in-memory string as an IncrBodySource (legacy full-parse path). */
-export function legacyIncrBodySource(text: string): IncrBodySource {
+function legacyIncrBodySource(text: string): IncrBodySource {
     return {
         totalBytes: Buffer.byteLength(text, "utf8"),
         sliceText: (start, end) => text.slice(start, end),
