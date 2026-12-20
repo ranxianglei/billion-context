@@ -925,11 +925,11 @@ function egressEchoContentEq(a: string, b: string): boolean {
         // rule (a)) instead of faulting the armed U-check. This is NOT the
         // content-guessing #8953 retired: the row still binds by identity
         // (declaredRid / r<rid>), and any real content drift still fails the
-        // comparison and reaches the armed gate. EGRESS_SIDEKEY_DROP already
-        // names exactly these fields for the h_ twin check.
-        delete rec.wireIndex;
-        delete rec.ts;
-        delete rec.ledgerSeq;
+        // comparison and reaches the armed gate. Iterate the shared
+        // EGRESS_SIDEKEY_DROP set (minus `id`, handled conditionally above) so
+        // this comparison stays in lockstep with the h_ twin check if a
+        // volatile sidecar field is ever added to the set.
+        for (const k of EGRESS_SIDEKEY_DROP) if (k !== "id") delete rec[k];
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
         return JSON.stringify(rec);
