@@ -130,6 +130,13 @@ const WAIVERS = new Map([
     // itself), so the export stays for declaration emit. Remove when IdRun
     // gains a nominal cross-file import.
     ["src/msgid-pin.ts", new Set(["IdRun"])],
+    // #8966 incremental resend arm: IncrWatermark/IncrScalarSpan are the
+    // byte-boundary shapes carried by the EXPORTED IncrProbeHit (and the
+    // EXPORTED advanceIncrWatermark's param); prepare-openai.ts consumes them
+    // structurally off probe.wm / probe.scalarSpansNew (no nominal import of
+    // either), so the exports stay for declaration emit. Same shape as the
+    // IdRun and egress-transform waivers above.
+    ["src/server/egress-incremental.ts", new Set(["IncrWatermark", "IncrScalarSpan"])],
 ]);
 
 const findings = [];
