@@ -30,10 +30,8 @@ const openaiBody = (messages: unknown[], extra: Record<string, unknown> = {}): s
     JSON.stringify({ model: "test-model", messages, ...extra });
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
     protocol: "openai",
-    bodyBytes: INCR_MIN_BODY_BYTES,
     hasIdentity: true,
     pfOwned: false,
-    pluginLane: false,
     responsesCompact: false,
     ...over,
 });
@@ -71,7 +69,7 @@ async function streamOnce(body: Buffer | string, headers: Record<string, string>
 test("streaming(identity): probeStreamedBody === probeIncrResend on the same body", async () => {
     const body = bigBody();
     const bodyBytes = Buffer.byteLength(body, "utf8");
-    const gate = baseGate({ bodyBytes });
+    const gate = baseGate();
     const legacy = probeIncrResend({ gate, bodyText: body, gateOn: true });
     assert.ok(legacy !== null, "legacy probe arms");
     const streamed = await streamOnce(body, { "content-length": String(bodyBytes), "x-bili-conversation": "conv-1" });
@@ -100,7 +98,7 @@ test("streaming(gzip): decompresses in-flight and matches the legacy probe", asy
     const body = bigBody();
     const bodyBytes = Buffer.byteLength(body, "utf8");
     const gz = zlib.gzipSync(body);
-    const gate = baseGate({ bodyBytes });
+    const gate = baseGate();
     const legacy = probeIncrResend({ gate, bodyText: body, gateOn: true });
     assert.ok(legacy !== null);
     const streamed = await streamOnce(gz, {
@@ -123,7 +121,7 @@ test("streaming(gzip): decompresses in-flight and matches the legacy probe", asy
 test("streaming(zstd): non-stream-decompressable coding decodes whole into an off-heap Buffer and matches the legacy probe", { skip: typeof zlib.createZstdDecompress !== "function" }, async () => {
     const body = bigBody();
     const bodyBytes = Buffer.byteLength(body, "utf8");
-    const gate = baseGate({ bodyBytes });
+    const gate = baseGate();
     const legacy = probeIncrResend({ gate, bodyText: body, gateOn: true });
     assert.ok(legacy !== null);
     const z = zlib.zstdCompressSync(Buffer.from(body, "utf8"));

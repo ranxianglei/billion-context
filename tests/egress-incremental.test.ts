@@ -85,10 +85,8 @@ function bodyFor(p: Proto, els: unknown[], extra: Record<string, unknown> = {}):
 
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
     protocol: "openai",
-    bodyBytes: INCR_MIN_BODY_BYTES,
     hasIdentity: true,
     pfOwned: false,
-    pluginLane: false,
     responsesCompact: false,
     ...over,
 });
@@ -198,9 +196,8 @@ test("probe: gates off / lane owned / small body / oversized tail -> null", () =
     ]);
     assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: false }), null, "egress plane gate off");
     assert.equal(probeIncrResend({ gate: baseGate({ pfOwned: true }), bodyText: body, gateOn: true }), null, "pf lane owns it");
-    assert.equal(probeIncrResend({ gate: baseGate({ pluginLane: true }), bodyText: body, gateOn: true }), null, "plugin lane");
     assert.equal(probeIncrResend({ gate: baseGate({ responsesCompact: true }), bodyText: body, gateOn: true }), null, "compact passthrough");
-    assert.equal(probeIncrResend({ gate: baseGate({ bodyBytes: INCR_MIN_BODY_BYTES - 1 }), bodyText: body, gateOn: true }), null, "below the 1MiB floor");
+    assert.ok(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }) !== null, "a body below the old 1MiB floor now arms (floor retired #8994)");
     const many = [{ role: "user", content: "hello" }, { role: "assistant", content: resContent(2, "world") }];
     for (let i = 0; i < INCR_MAX_TAIL_ELEMENTS + 1; i++) many.push({ role: "user", content: "x" + i });
     assert.equal(probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }), null, "tail over the cap");
@@ -591,7 +588,7 @@ test("integration(openai): a recorded turn's last res rid anchors a re-sent body
             { role: "user", content: "third" },
         ]);
         assert.ok(body.length >= INCR_MIN_BODY_BYTES, "the body must honestly clear the 1MiB floor");
-        const probe = probeIncrResend({ gate: baseGate({ bodyBytes: Buffer.byteLength(body) }), bodyText: body, gateOn: true });
+        const probe = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
         assert.ok(probe !== null, "the probe must arm on the echoed res tag");
         assert.equal(probe.hit.anchorRid, lastResRid);
         const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
@@ -627,7 +624,7 @@ test("integration: all four protocols record -> re-send -> probe -> assemble end
                 userEl(proto, "third"),
             ]);
             assert.ok(body.length >= INCR_MIN_BODY_BYTES, `${proto}: body clears the floor`);
-            const probe = probeIncrResend({ gate: baseGate({ protocol: proto, bodyBytes: Buffer.byteLength(body) }), bodyText: body, gateOn: true });
+            const probe = probeIncrResend({ gate: baseGate({ protocol: proto }), bodyText: body, gateOn: true });
             assert.ok(probe !== null, `${proto}: probe arms on the echoed res tag`);
             assert.equal(probe.hit.anchorRid, lastResRid, `${proto}: anchor is the recorded res rid`);
             const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });

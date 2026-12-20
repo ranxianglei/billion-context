@@ -167,7 +167,6 @@ export interface IncrProbeResult {
  *  free of request/header plumbing. */
 export interface IncrGate {
     readonly protocol: WireProtocol;
-    readonly bodyBytes: number;
     /** A client-conversation header is present — the ledger/session key is
      *  only safe with one (#7857). The probe additionally accepts a
      *  prompt_cache_key (a scanned top-level string) when this is false. */
@@ -175,10 +174,6 @@ export interface IncrGate {
     /** true when the pf-lane already owns this request (x-bili-pf-* headers):
      *  the two deferred lanes must not double-arm. */
     readonly pfOwned: boolean;
-    /** true when this is a cooperative-plugin request (x-bili-plugin marker).
-     *  #8966 targets the ANONYMOUS/idle proxy channel; the plugin lane has its
-     *  own pf fastpath, so the two must not double-arm. */
-    readonly pluginLane: boolean;
     /** true when this is the verbatim /responses/compact passthrough. */
     readonly responsesCompact: boolean;
 }
@@ -348,8 +343,7 @@ export function probeFromScan(opts: {
 }): IncrProbeResult | null {
     const { gate, gateOn, view, tags, body, imageProbeHit } = opts;
     if (!gateOn) return null;
-    if (gate.pfOwned || gate.pluginLane || gate.responsesCompact) return null;
-    if (gate.bodyBytes < INCR_MIN_BODY_BYTES) return null;
+    if (gate.pfOwned || gate.responsesCompact) return null;
     if (view.total === 0) return null;
 
     const arrayKey = incrArrayKey(gate.protocol);
@@ -442,8 +436,7 @@ export function probeIncrResend(opts: {
 }): IncrProbeResult | null {
     const { gate, bodyText, gateOn } = opts;
     if (!gateOn) return null;
-    if (gate.pfOwned || gate.pluginLane || gate.responsesCompact) return null;
-    if (gate.bodyBytes < INCR_MIN_BODY_BYTES) return null;
+    if (gate.pfOwned || gate.responsesCompact) return null;
     const arrayKey = incrArrayKey(gate.protocol);
     const scan = scanMessagesSpans(bodyText, "all", arrayKey);
     if (scan === null || scan.total === 0) return null;

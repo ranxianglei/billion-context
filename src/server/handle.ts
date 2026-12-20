@@ -935,10 +935,8 @@ async function handleRequest(
             const incrResult = streamScan
                 ? probeStreamedBody(streamScan, streamed, protocol, {
                     protocol,
-                    bodyBytes: bodyLen,
                     hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: false,
-                    pluginLane: false,
                     responsesCompact: false,
                 })
                 : null;
@@ -1015,10 +1013,8 @@ async function handleRequest(
             const incrResult = probeIncrResend({
                 gate: {
                     protocol,
-                    bodyBytes: bodyBuffer.length,
                     hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: pfProto,
-                    pluginLane: req.headers["x-bili-plugin"] !== undefined,
                     responsesCompact,
                 },
                 bodyText,

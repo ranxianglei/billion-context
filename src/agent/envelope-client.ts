@@ -117,6 +117,23 @@ function extractText(msg: Record<string, unknown>): string | undefined {
     return undefined;
 }
 
+/** The index of the LAST element of `conv` carrying the server's reply tag
+ *  (`dir="res"`), or -1 when none does. This is the anchor for the client-side
+ *  full→incremental conversion (#8994): the element it names — and everything
+ *  after it — is shipped; the prefix before it stays in the server's ledger.
+ *  The anchor lives IN the conversation (its acp tag), so a restarted client
+ *  re-derives it from the conversation it already holds — no ack, no on-disk
+ *  boundary state (idless, mirroring the proxy channel). */
+export function findLastResTagIndex(conv: readonly unknown[]): number {
+    for (let i = conv.length - 1; i >= 0; i--) {
+        const el = conv[i];
+        if (el === null || typeof el !== "object") continue;
+        const info = tagInfo({ id: "", msg: el });
+        if (info !== undefined && info.dir === "res") return i;
+    }
+    return -1;
+}
+
 export class EnvelopeClientState {
     /** sid -> the last server-confirmed rid (the `x-bili-ack` value). The next
      *  append anchors on it and echoes it as `base`. There is NO client-side
@@ -129,6 +146,13 @@ export class EnvelopeClientState {
     private sent = new Set<string>();
 
     constructor(private ackCap = 4096) {}
+
+    /** Mark `sid` as in-flight so the next response stamps its state
+     *  (#8994: the incremental body no longer rides an envelope, but the
+     *  fault-observability seam — lastError — still keys off a real send). */
+    markSent(sid: string): void {
+        this.sent.add(sid);
+    }
 
     /** The `x_bili_env` body field for the OUTBOUND request of `sid`, or
      *  undefined when there is nothing to send (no entries).
