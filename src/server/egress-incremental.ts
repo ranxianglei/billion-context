@@ -72,10 +72,10 @@ export interface ResTag {
  * The body a probe / assembly slices. Two implementations:
  *  - legacyIncrBodySource(text): the pre-streaming path, offsets are UTF-16
  *    code units into `text` (what scanMessagesSpans produces).
- *  - the streaming SpillBodySource (body-stream.ts): offsets are BYTE offsets
+ *  - the streaming BufferBodySource (body-stream.ts): offsets are BYTE offsets
  *    into the decompressed body (what StreamSpanScanner produces); sliceText
- *    reads the range back from the on-disk spill so the prefix never enters the
- *    heap (#8966 direction 4 — 边读边丢).
+ *    reads the range off the off-heap Buffer so the prefix is never built into a
+ *    heap object graph (#8966 direction 4 — 边读边丢, off-heap not on-disk).
  * Every consumer below goes through sliceText/fullText, never a raw string, so
  * both sources are byte-identical for their own offset space.
  */

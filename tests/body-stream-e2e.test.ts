@@ -1,9 +1,9 @@
 // End-to-end streaming-pipeline equivalence tests for #8966 directions 1/4:
 // streamReadBody (prefix never enters the heap) + scanStreamed +
 // probeStreamedBody must produce the SAME incremental-resend probe result as
-// the legacy full-buffer probeIncrResend path, and SpillBodySource must round-
+// the legacy full-buffer probeIncrResend path, and BufferBodySource must round-
 // trip the decompressed bytes exactly. Also exercises evaluateStreamCandidate's
-// gate and the gzip decompression leg.
+// gate and the gzip + zstd decompression legs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
@@ -22,6 +22,7 @@ import {
     INCR_MIN_BODY_BYTES,
     type IncrGate,
 } from "../src/server/egress-incremental.ts";
+import type { WireProtocol } from "../src/util.ts";
 
 const resContent = (rid: number, text: string, tokens = 1): string =>
     acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + String.fromCharCode(10) + text;
@@ -58,13 +59,13 @@ function mockReq(body: Buffer | string, headers: Record<string, string>): any {
     return req;
 }
 
-async function streamOnce(body: Buffer | string, headers: Record<string, string>): Promise<StreamedBody> {
+async function streamOnce(body: Buffer | string, headers: Record<string, string>, protocol: WireProtocol = "openai"): Promise<StreamedBody> {
     const req = mockReq(body, headers);
     const ac = new AbortController();
-    const res = await streamReadBody(req, { decodingSignal: ac.signal, admission: { observe: () => {} } });
-    assert.equal(res.kind, "ok", "streamReadBody must not anomaly on clean input");
-    if (res.kind !== "ok") throw new Error("unreachable");
-    return res.body;
+    // streamReadBody returns the StreamedBody directly — the anomaly union is gone
+    // (issue #8966 direction 1 removed the verbatim-relay fallback). The byte-level
+    // scan is FUSED into this single pass: decompression + scan together, off-heap.
+    return await streamReadBody(protocol, req, { decodingSignal: ac.signal, admission: { observe: () => {} } });
 }
 
 test("streaming(identity): probeStreamedBody === probeIncrResend on the same body", async () => {
@@ -110,10 +111,36 @@ test("streaming(gzip): decompresses in-flight and matches the legacy probe", asy
     assert.equal(streamed.decoded, true, "gzip: decoded flag set");
     assert.equal(streamed.rawBytes, gz.length, "gzip: raw bytes == compressed length");
     assert.equal(streamed.decompressedBytes, bodyBytes, "gzip: decompressed bytes == original length");
-    assert.equal(await streamed.body.fullText(), body, "gzip: SpillBodySource yields the ORIGINAL bytes");
+    assert.equal(await streamed.body.fullText(), body, "gzip: BufferBodySource yields the ORIGINAL bytes");
     const scan = scanStreamed(streamed, "openai");
     const probe = probeStreamedBody(scan, streamed, "openai", gate);
     assert.ok(probe !== null, "gzip stream arms");
+    assert.equal(probe.hit.anchorRid, legacy.hit.anchorRid);
+    assert.equal(probe.hit.total, legacy.hit.total);
+    streamed.dispose();
+});
+
+test("streaming(zstd): non-stream-decompressable coding decodes whole into an off-heap Buffer and matches the legacy probe", { skip: typeof zlib.createZstdDecompress !== "function" }, async () => {
+    const body = bigBody();
+    const bodyBytes = Buffer.byteLength(body, "utf8");
+    const gate = baseGate({ bodyBytes });
+    const legacy = probeIncrResend({ gate, bodyText: body, gateOn: true });
+    assert.ok(legacy !== null);
+    const z = zlib.zstdCompressSync(Buffer.from(body, "utf8"));
+    const streamed = await streamOnce(z, {
+        "content-encoding": "zstd",
+        "content-length": String(z.length),
+        "x-bili-conversation": "conv-1",
+    }, "openai");
+    assert.equal(streamed.decoded, true, "zstd: decoded flag set");
+    assert.equal(streamed.rawBytes, z.length, "zstd: raw bytes == compressed length");
+    assert.equal(streamed.decompressedBytes, bodyBytes, "zstd: decompressed bytes == original length");
+    // The whole compressed body accumulated off-heap, then decodeRequestBody
+    // produced the decompressed Buffer in ONE shot (no streaming decoder, no disk).
+    assert.equal(await streamed.body.fullText(), body, "zstd: BufferBodySource yields the ORIGINAL bytes");
+    const scan = scanStreamed(streamed, "openai");
+    const probe = probeStreamedBody(scan, streamed, "openai", gate);
+    assert.ok(probe !== null, "zstd stream arms");
     assert.equal(probe.hit.anchorRid, legacy.hit.anchorRid);
     assert.equal(probe.hit.total, legacy.hit.total);
     streamed.dispose();
@@ -169,8 +196,11 @@ test("evaluateStreamCandidate: excludes each disqualifier", () => {
     assert.equal(mk({ tunnel: true }), false, "tunnel excluded");
     assert.equal(mk({ declaredWire: "commandcode" }), false, "commandcode excluded");
     assert.equal(mk({ contentLength: 1024 }), false, "below the 1MiB floor excluded");
-    assert.equal(mk({ contentEncoding: "zstd" }), false, "zstd excluded");
-    assert.equal(mk({ contentEncoding: "gzip, br" }), false, "multi-coding chain excluded");
+    // issue #8966 direction 1: EVERY content-encoding now streams. Streamable
+    // codings (gzip/x-gzip/br/identity) decompress+scan in one pass; non-streamable
+    // ones (zstd/deflate/multi-coding) decompress whole into an off-heap Buffer.
+    assert.equal(mk({ contentEncoding: "zstd" }), true, "zstd streams (whole-decode off-heap)");
+    assert.equal(mk({ contentEncoding: "gzip, br" }), true, "multi-coding chain streams (whole-decode)");
     assert.equal(mk({ urlPath: "/v1internal:streamGenerateContent" }), false, "v1internal excluded");
     assert.equal(mk({ contentLength: undefined }), true, "chunked/unknown size streamable");
 });

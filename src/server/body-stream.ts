@@ -4,14 +4,17 @@
 // On a 100MB-class body the legacy path holds the entire raw + decompressed
 // body in the heap AND builds a full UTF-16 string (2x bytes) before the probe
 // can look at it. This pipeline instead:
-//   1. streams the request through the decompressor, spilling raw + decompressed
-//      bytes to temp files (disk, not heap — 边读边丢),
+//   1. streams the request through the decompressor and accumulates the
+//      DECOMPRESSED bytes in an OFF-HEAP Buffer (node Buffer = external memory,
+//      never the V8 heap, never a temp file — the resident-bytes trade the
+//      operator accepted over SSD wear for zstd-class bodies),
 //   2. runs byte-level mirrors of the legacy scanners (span scan, res-tag scan,
-//      image probe, artifact-seed) over the decompressed stream — each an exact
-//      mirror proved by fuzz tests in tests/body-stream.test.ts,
+//      image probe, artifact-seed) IN THE SAME PASS over the decompressed stream —
+//      each an exact mirror proved by fuzz tests in tests/body-stream.test.ts,
 //   3. at EOF runs the rid-anchored probe (probeFromScan) over the scanned view:
-//      ARMED => the lane prepare reads only the delta tail from the spill (the
-//      prefix never enters memory); NOT ARMED => materialize + legacy path.
+//      ARMED => the lane prepare parses only the delta tail from the Buffer (the
+//      prefix is never built into a heap object graph); NOT ARMED => the caller
+//      parses the retained Buffer (legacy path).
 //
 // Byte-vs-UTF-16 offset equivalence: every span boundary and scanner decision
 // character is ASCII; UTF-8 lead/continuation bytes (>=0x80) never collide with
@@ -20,10 +23,7 @@
 // string-level original. Byte scanner spans are BYTE offsets; the IncrBodySource
 // they feed slices the same byte ranges of the decompressed stream.
 
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createGunzip, createBrotliDecompress } from "node:zlib";
 import { promises, Transform, Writable } from "node:stream";
 import type { IncomingMessage, OutgoingHttpHeaders } from "node:http";
@@ -45,7 +45,7 @@ import { BILI_PLUGIN_BYPASS_HEADER, BILI_PASSTHROUGH_HEADER } from "../util.js";
 import { BodyTooLargeError, isCountTokensRequest, headerValue } from "../server.js";
 import { BILI_HOP_HEADER } from "./context-window.js";
 import { isV1InternalPath } from "../v1internal.js";
-import { DecompressedTooLargeError } from "../content-encoding.js";
+import { DecompressedTooLargeError, decodeRequestBody } from "../content-encoding.js";
 import {
     limitsReceiveBytes as knobLimitsReceiveBytes,
     limitsDecodedBytes as knobLimitsDecodedBytes,
@@ -652,63 +652,43 @@ export class StreamImageProbe {
 }
 
 // ---------------------------------------------------------------------------
-// SpillBodySource — IncrBodySource backed by the decompressed spill file.
-// sliceText/materialize read byte ranges straight off disk; the prefix never
-// enters the heap (issue #8966 direction 4). imageHit is set by pass 2 (the
-// image probe) before the lane prepare consumes imageReserveText.
+// BufferBodySource — IncrBodySource backed by the off-heap decompressed Buffer.
+// sliceText/materialize read byte ranges straight off the Buffer (external
+// memory — never the V8 heap, never a temp file); the prefix is never built into
+// a heap object graph (issue #8966 direction 4). imageHit is set by the fused
+// scan in streamReadBody before the lane prepare consumes imageReserveText.
 // ---------------------------------------------------------------------------
 
-class SpillBodySource implements IncrBodySource {
+class BufferBodySource implements IncrBodySource {
     readonly totalBytes: number;
     imageHit = false;
-    private readonly spillPath: string;
-    private fd: number;
+    private readonly buf: Buffer;
     private disposed = false;
-    constructor(spillPath: string, totalBytes: number, fd: number) {
-        this.spillPath = spillPath;
-        this.totalBytes = totalBytes;
-        this.fd = fd;
-    }
-    private readAll(): Buffer {
-        const buf = Buffer.allocUnsafe(this.totalBytes);
-        let off = 0;
-        while (off < this.totalBytes) {
-            const n = fs.readSync(this.fd, buf, off, this.totalBytes - off, off);
-            if (n <= 0) break;
-            off += n;
-        }
-        return off === this.totalBytes ? buf : buf.subarray(0, off);
+    constructor(buf: Buffer) {
+        this.buf = buf;
+        this.totalBytes = buf.length;
     }
     sliceText(start: number, end: number): string {
         const len = end - start;
         if (len <= 0) return "";
-        const buf = Buffer.allocUnsafe(len);
-        const n = fs.readSync(this.fd, buf, 0, len, start);
-        return buf.subarray(0, n).toString("utf8");
+        return this.buf.subarray(start, end).toString("utf8");
     }
-    /** The open read fd (for the pass-2 scanner loop). */
-    readFd(): number { return this.fd; }
     /** Read up to len bytes at absolute offset off (for the tag resolver). */
     readWindow(off: number, len: number): Buffer {
         if (len <= 0) return Buffer.alloc(0);
-        const buf = Buffer.allocUnsafe(len);
-        const n = fs.readSync(this.fd, buf, 0, len, off);
-        return n === len ? buf : buf.subarray(0, Math.max(0, n));
+        return this.buf.subarray(off, Math.min(off + len, this.buf.length));
     }
     async fullText(): Promise<string> {
-        return this.readAll().toString("utf8");
+        return this.buf.toString("utf8");
     }
     async materialize(): Promise<Buffer> {
-        return this.readAll();
+        return this.buf;
     }
     async imageReserveText(_protocol: WireProtocol): Promise<string> {
         return this.imageHit ? await this.fullText() : "";
     }
     dispose(): void {
-        if (this.disposed) return;
         this.disposed = true;
-        try { fs.closeSync(this.fd); } catch { /* already closed */ }
-        try { fs.unlinkSync(this.spillPath); } catch { /* already gone */ }
     }
 }
 
@@ -732,9 +712,11 @@ function selectProbeView(sb: StreamSpanScanner): ProbeScanView | null {
 // ---------------------------------------------------------------------------
 // evaluateStreamCandidate — the pre-read gate. Conservative by construction:
 // every input is url/header/opts-only (no body), and ANY uncertainty returns
-// false => the legacy full-buffer path runs byte-identically. Streaming only
-// engages for a single streamable content-encoding (identity/gzip/x-gzip/br),
-// a known-large (or chunked-unknown) POST on one of the four incremental
+// false => the legacy full-buffer path runs byte-identically. EVERY content-
+// encoding engages (issue #8966 direction 1): streamable codings
+// (identity/gzip/x-gzip/br) decompress+scan in one pass; non-streamable ones
+// (deflate/zstd/multi-coding) decompress whole into an off-heap Buffer. A
+// known-large (or chunked-unknown) POST on one of the four incremental
 // protocols, with none of the lane/passthrough/hop/bypass/plugin/pf/zed/
 // v1internal/count-tokens/commandcode/tunnel/resign exclusions and the egress
 // plane + ingest knobs in their default states.
@@ -752,8 +734,6 @@ export interface StreamCandidateInfo {
     tunnel: boolean;
     req: IncomingMessage;
 }
-
-const STREAMABLE_ENCODINGS = new Set(["", "identity", "none", "gzip", "x-gzip", "br"]);
 
 function isZedCandidate(urlPath: string, rewrittenUrl: string | undefined): boolean {
     let zedPath = urlPath;
@@ -784,12 +764,9 @@ export function evaluateStreamCandidate(info: StreamCandidateInfo): boolean {
     // The ingest cap (when an operator enables it) needs countImagesInRawBody over
     // the WHOLE decoded body; default 0 (#7426) => no cap => streamable.
     if (knobLimitsIngestBytes() !== 0) return false;
-    // Single streamable coding only (deflate's InflateRaw fallback and zstd's
-    // whole-buffer frame pre-validation, and multi-coding chains, stay legacy).
-    const enc = (info.contentEncoding ?? "").split(",").map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0 && s !== "identity" && s !== "none");
-    if (enc.length > 1) return false;
-    const single = enc.length === 0 ? "identity" : enc[0];
-    if (!STREAMABLE_ENCODINGS.has(single === "identity" || single === "none" ? "identity" : single)) return false;
+    // Every content-encoding streams now (issue #8966 direction 1): streamable
+    // codings (identity/gzip/x-gzip/br) decompress+scan in one pass; non-streamable
+    // ones (deflate/zstd/multi-coding) decompress whole into an off-heap Buffer.
     // Size gate: only bodies that could reach the incremental probe's 1 MiB floor
     // (or an unknown/chunked size, which we cannot rule out) are worth streaming.
     if (info.contentLength !== undefined && info.contentLength < INCR_MIN_BODY_BYTES) return false;
@@ -797,14 +774,15 @@ export function evaluateStreamCandidate(info: StreamCandidateInfo): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// streamReadBody — pass 1. Streams the request through the decompressor,
-// spilling raw + decompressed bytes to temp files (边读边丢: the prefix never
-// enters the heap), computing the wire hash + artifact-seed latch and enforcing
-// the receive/decode caps and the large-decode admission budget exactly as the
-// legacy readBody + decodeRequestBody path does. Cap/busy errors THROW (the
-// caller's catch maps them to 413/503); a decompressor failure on otherwise
-// streamable data returns an "anomaly" handle so the caller can run the #619
-// verbatim-raw fallback with the original still-encoded bytes.
+// streamReadBody — single-pass inbound reader (issue #8966 directions 1/4).
+// Streams the request through the decompressor and accumulates the DECOMPRESSED
+// bytes in an OFF-HEAP Buffer (node Buffer = external memory, not the V8 heap and
+// not subject to GC pressure — the resident-bytes trade the operator accepted for
+// zstd-class bodies), feeding the three byte-level scanners IN THE SAME PASS for
+// streamable codings. No temp file, no second read-back pass. Cap/busy errors and
+// decompressor failures THROW (the caller's catch maps them to 413/503/400); there
+// is NO verbatim-raw fallback (永不回退). The protocol is resolved by the caller
+// BEFORE the read so the scan can arm the right arrayKey/image literals.
 // ---------------------------------------------------------------------------
 
 export interface StreamedBody {
@@ -813,168 +791,145 @@ export interface StreamedBody {
     readonly wireHash: string;
     readonly artifactSeed: boolean;
     readonly decoded: boolean;
-    readonly body: SpillBodySource;
+    readonly body: BufferBodySource;
+    /** The finished byte-level scan (view/tags/image probe/top-level fields),
+     *  computed inside streamReadBody so the inbound stream is traversed once. */
+    readonly scan: StreamScanResult;
+    /** The protocol the scan was armed with (=== the caller's resolved protocol). */
+    readonly scanProtocol: WireProtocol;
     materialize(): Promise<Buffer>;
     dispose(): void;
 }
 
-type StreamReadResult =
-    | { kind: "ok"; body: StreamedBody }
-    | { kind: "anomaly"; rawBytes: number; materializeRaw(): Promise<Buffer>; dispose(): void };
-
-interface StreamCounters {
-    rawSize: number;
-    decSize: number;
-}
-
-class RawSpillTransform extends Transform {
-    constructor(private readonly fd: number, private readonly counters: StreamCounters) {
-        super();
-    }
-    _transform(chunk: Buffer, _enc: BufferEncoding, cb: (err?: Error) => void): void {
-        this.counters.rawSize += chunk.length;
-        const limit = knobLimitsReceiveBytes();
-        if (this.counters.rawSize > limit) {
-            cb(new BodyTooLargeError(limit));
-            return;
-        }
-        try { fs.writeSync(this.fd, chunk); } catch (e) { cb(e as Error); return; }
-        this.push(chunk);
-        cb();
-    }
-}
-
-class DecSpillWritable extends Writable {
-    constructor(
-        private readonly fd: number,
-        private readonly counters: StreamCounters,
-        private readonly sha: ReturnType<typeof createHash>,
-        private readonly artifact: StreamArtifactSeed,
-        private readonly admission: { observe(bytes: number): void },
-        private readonly decoding: boolean,
-    ) {
-        super();
-    }
-    _write(chunk: Buffer, _enc: BufferEncoding, cb: (err?: Error) => void): void {
-        this.counters.decSize += chunk.length;
-        const limit = knobLimitsDecodedBytes();
-        if (this.counters.decSize > limit) {
-            cb(new DecompressedTooLargeError(limit));
-            return;
-        }
-        try {
-            fs.writeSync(this.fd, chunk);
-            this.sha.update(chunk);
-            this.artifact.feed(chunk);
-            if (this.decoding) this.admission.observe(this.counters.decSize);
-        } catch (e) { cb(e as Error); return; }
-        cb();
-    }
-}
-
 export async function streamReadBody(
+    protocol: WireProtocol,
     req: IncomingMessage,
     opts: { decodingSignal: AbortSignal; admission: { observe(bytes: number): void } },
-): Promise<StreamReadResult> {
+): Promise<StreamedBody> {
     const rawHeader = (headerValue(req, "content-encoding") ?? "").trim().toLowerCase();
-    const codings = rawHeader.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
-    const decoding = codings.length > 0; // identity/empty => no decompression
-    const rawSpillPath = path.join(os.tmpdir(), `bili-body-raw-${randomUUID()}.spill`);
-    const decSpillPath = decoding ? path.join(os.tmpdir(), `bili-body-dec-${randomUUID()}.spill`) : rawSpillPath;
-    const rawFd = fs.openSync(rawSpillPath, "w");
-    const decFd = decoding ? fs.openSync(decSpillPath, "w") : rawFd;
-    const counters: StreamCounters = { rawSize: 0, decSize: 0 };
+    const codings = rawHeader.split(",").map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0 && s !== "identity" && s !== "none");
+    const decoding = codings.length > 0;
+    // Outermost coding applies last on decode. A single gzip/x-gzip/br (or none)
+    // streams and scans in one pass; anything else (deflate/zstd/multi-coding)
+    // decompresses whole into an off-heap Buffer (issue #8966 direction 1/4).
+    const single = decoding ? codings[codings.length - 1] : "";
+    const streamable = codings.length <= 1 && (!decoding || single === "gzip" || single === "x-gzip" || single === "br");
+
+    // The three byte-level scanners, armed with the caller-resolved protocol so the
+    // scan runs in the SAME pass as the decompression (no second read-back).
+    const scanner = new StreamSpanScanner(incrArrayKey(protocol));
+    const tagScanner = new StreamTagScanner();
+    const imageProbe = new StreamImageProbe(protocol);
     const sha = createHash("sha256");
     const artifact = new StreamArtifactSeed();
+    const decChunks: Buffer[] = [];
+    const decLimit = knobLimitsDecodedBytes();
+    const recvLimit = knobLimitsReceiveBytes();
+    let rawSize = 0;
+    let decSize = 0;
 
-    const cleanupSpills = (): void => {
-        try { fs.closeSync(decFd); } catch { /* already */ }
-        if (decoding) { try { fs.closeSync(rawFd); } catch { /* already */ } }
-        try { fs.unlinkSync(decSpillPath); } catch { /* already */ }
-        if (decoding) { try { fs.unlinkSync(rawSpillPath); } catch { /* already */ } }
+    // Feed one decompressed chunk to the scanners + wire hash + artifact latch.
+    const scanDec = (chunk: Buffer, absStart: number): void => {
+        scanner.feed(chunk);
+        tagScanner.feed(chunk, absStart);
+        imageProbe.feed(chunk);
     };
 
-    let decoder: ReturnType<typeof createGunzip> | undefined;
-    if (decoding) {
-        const single = codings[codings.length - 1]; // outermost applies last on decode; gate allows only one
-        decoder = single === "br" ? createBrotliDecompress() : createGunzip();
-    }
-
-    const decWritable = new DecSpillWritable(decFd, counters, sha, artifact, opts.admission, decoding);
     // Abort wiring: destroy the request stream so the pipeline unwinds; the
-    // caller's catch maps decodingSignal.aborted to a clean return (mirrors the
-    // legacy decodeRequestBody signal path without leaning on pipeline's option
-    // overload, which the @types pipeline signatures do not expose for these
-    // stream combinations).
+    // caller's catch maps decodingSignal.aborted to a clean return.
     const onAbort = (): void => { req.destroy(opts.decodingSignal.reason); };
     if (opts.decodingSignal.aborted) onAbort();
     else opts.decodingSignal.addEventListener("abort", onAbort, { once: true });
-    try {
-        if (decoding && decoder) {
-            const rawTransform = new RawSpillTransform(rawFd, counters);
-            // promises.pipeline: the callback-less stream.pipeline(...) form is
-            // rejected by some Node runtimes (ERR_INVALID_ARG_TYPE on the trailing
-            // stream); the promises form is version-stable and returns a Promise.
-            await promises.pipeline(req, rawTransform, decoder, decWritable);
-        } else {
-            // identity: raw == dec, single spill; mirror legacy which observes the
-            // TOTAL once at EOF (#5794) rather than per chunk.
-            await promises.pipeline(req, new IdentityCountWritable(counters, sha, artifact, decFd));
-        }
-    } catch (err) {
-        // Cap / busy / abort errors propagate verbatim (caller maps to 413/503/return).
-        if (err instanceof BodyTooLargeError || err instanceof DecompressedTooLargeError
-            || (err instanceof Error && err.name === "DecodedRequestBusyError")
-            || opts.decodingSignal.aborted) {
-            cleanupSpills();
-            throw err;
-        }
-        // Decompressor failure on streamable data => #619 anomaly: keep the raw
-        // spill so the caller can forward the ORIGINAL still-encoded bytes.
-        try { fs.closeSync(decFd); } catch { /* already */ }
-        if (decoding) { try { fs.closeSync(rawFd); } catch { /* already */ } }
-        try { fs.unlinkSync(decSpillPath); } catch { /* already */ }
-        const rawBytes = counters.rawSize;
-        return {
-            kind: "anomaly",
-            rawBytes,
-            materializeRaw: async () => {
-                const buf = Buffer.allocUnsafe(rawBytes);
-                let off = 0;
-                const rfd = fs.openSync(rawSpillPath, "r");
-                try {
-                    while (off < rawBytes) {
-                        const n = fs.readSync(rfd, buf, off, rawBytes - off, off);
-                        if (n <= 0) break;
-                        off += n;
-                    }
-                } finally { fs.closeSync(rfd); }
-                return off === rawBytes ? buf : buf.subarray(0, off);
+
+    let finalBuf: Buffer;
+    if (!decoding) {
+        // identity: raw == dec. Single sink counts both caps, accumulates + scans.
+        const idSink = new Writable({
+            write(chunk: Buffer, _enc, cb) {
+                rawSize += chunk.length;
+                if (rawSize > recvLimit) { cb(new BodyTooLargeError(recvLimit)); return; }
+                const absStart = decSize;
+                decSize += chunk.length;
+                if (decSize > decLimit) { cb(new DecompressedTooLargeError(decLimit)); return; }
+                decChunks.push(chunk);
+                sha.update(chunk);
+                artifact.feed(chunk);
+                scanDec(chunk, absStart);
+                cb();
             },
-            dispose: () => { try { fs.unlinkSync(rawSpillPath); } catch { /* already */ } },
-        };
+        });
+        try {
+            // promises.pipeline: the callback-less stream.pipeline(...) form is
+            // rejected by some Node runtimes; the promises form is version-stable.
+            await promises.pipeline(req, idSink);
+        } catch (err) { throw err; } // cap/abort/decompress all THROW — no fallback (永不回退)
+        opts.admission.observe(decSize); // identity: observe the TOTAL once at EOF (#5794)
+        finalBuf = Buffer.concat(decChunks, decSize);
+    } else if (streamable) {
+        // Streaming decompression + fused scan. Decompressed bytes accumulate in an
+        // off-heap chunk array (never the V8 heap, never a temp file).
+        const decoder = single === "br" ? createBrotliDecompress() : createGunzip();
+        const rawCount = new Transform({
+            transform(chunk: Buffer, _enc, cb) {
+                rawSize += chunk.length;
+                if (rawSize > recvLimit) { cb(new BodyTooLargeError(recvLimit)); return; }
+                cb(null, chunk);
+            },
+        });
+        const decSink = new Writable({
+            write(chunk: Buffer, _enc, cb) {
+                const absStart = decSize;
+                decSize += chunk.length;
+                if (decSize > decLimit) { cb(new DecompressedTooLargeError(decLimit)); return; }
+                decChunks.push(chunk);
+                sha.update(chunk);
+                artifact.feed(chunk);
+                scanDec(chunk, absStart);
+                opts.admission.observe(decSize); // decoding: observe per chunk (cumulative)
+                cb();
+            },
+        });
+        try {
+            await promises.pipeline(req, rawCount, decoder, decSink);
+        } catch (err) { throw err; } // cap/busy/abort/decompress all THROW — no fallback
+        opts.admission.observe(decSize); // EOF total (idempotent)
+        finalBuf = Buffer.concat(decChunks, decSize);
+    } else {
+        // Non-streamable (deflate/zstd/multi-coding): accumulate the compressed
+        // bytes off-heap, then decompress WHOLE into an off-heap Buffer.
+        const rawChunks: Buffer[] = [];
+        const rawAccum = new Writable({
+            write(chunk: Buffer, _enc, cb) {
+                rawSize += chunk.length;
+                if (rawSize > recvLimit) { cb(new BodyTooLargeError(recvLimit)); return; }
+                rawChunks.push(chunk);
+                cb();
+            },
+        });
+        try {
+            await promises.pipeline(req, rawAccum);
+        } catch (err) { throw err; }
+        const compressed = Buffer.concat(rawChunks, rawSize);
+        const r = await decodeRequestBody(rawHeader, compressed, decLimit, {
+            signal: opts.decodingSignal,
+            onBytes: (bytes) => opts.admission.observe(bytes),
+        });
+        finalBuf = r.body;
+        sha.update(finalBuf);
+        artifact.feed(finalBuf);
+        scanDec(finalBuf, 0); // fused scan over the decompressed Buffer (in memory)
+        decSize = finalBuf.length;
     }
 
-    // Clean EOF: observe the total once (idempotent for the decoding path, which
-    // already observed per chunk; the identity path's only observe — #5794).
-    opts.admission.observe(counters.decSize);
-    // Reviewer B #2 (CRITICAL fd/disk leak): the write fds are dead once
-    // promises.pipeline resolved — every chunk was writeSync'd synchronously inside
-    // the transforms. Close them BEFORE unlinking / opening the read fd. Otherwise
-    // the decode path leaks 2 fds and the identity path 1 per request (EMFILE under
-    // proxy load), and unlinking a file while its write fd is still open leaves the
-    // inode (full spill size: ~150MB for a 100MB turn) unreclaimed in /tmp until
-    // process exit. cleanupSpills() only runs on the cap/busy/abort path; the
-    // anomaly branch closes its own fds; the SUCCESS path closed NEITHER.
-    try { fs.closeSync(decFd); } catch { /* already */ }
-    if (decoding) { try { fs.closeSync(rawFd); } catch { /* already */ } }
-    if (decoding) { try { fs.unlinkSync(rawSpillPath); } catch { /* already */ } }
-
-    const readFd = fs.openSync(decSpillPath, "r");
-    const decompressedBytes = counters.decSize;
+    scanner.finish();
+    const view = selectProbeView(scanner);
+    const topLevelFields = scanner.topLevelFields();
+    const tags = view === null ? [] : resolveResTags(tagScanner.candidates, decSize, (o, len) => finalBuf.subarray(o, Math.min(o + len, finalBuf.length)));
+    const body = new BufferBodySource(finalBuf);
+    body.imageHit = imageProbe.hit;
+    const scan: StreamScanResult = { view, tags, imageProbeHit: imageProbe.hit, topLevelFields };
     const wireHash = sha.digest("hex");
     const artifactSeed = artifact.hit;
-    const body = new SpillBodySource(decSpillPath, decompressedBytes, readFd);
     let disposed = false;
     const dispose = (): void => {
         if (disposed) return;
@@ -982,60 +937,23 @@ export async function streamReadBody(
         body.dispose();
     };
     return {
-        kind: "ok",
-        body: {
-            rawBytes: counters.rawSize,
-            decompressedBytes,
-            wireHash,
-            artifactSeed,
-            decoded: decoding,
-            body,
-            materialize: () => body.materialize(),
-            dispose,
-        },
+        rawBytes: rawSize,
+        decompressedBytes: decSize,
+        wireHash,
+        artifactSeed,
+        decoded: decoding,
+        body,
+        scan,
+        scanProtocol: protocol,
+        materialize: () => body.materialize(),
+        dispose,
     };
 }
 
-class IdentityCountWritable extends Writable {
-    constructor(
-        private readonly counters: StreamCounters,
-        private readonly sha: ReturnType<typeof createHash>,
-        private readonly artifact: StreamArtifactSeed,
-        private readonly fd: number,
-    ) {
-        super();
-    }
-    _write(chunk: Buffer, _enc: BufferEncoding, cb: (err?: Error) => void): void {
-        this.counters.rawSize += chunk.length;
-        this.counters.decSize += chunk.length;
-        const limit = knobLimitsReceiveBytes();
-        if (this.counters.decSize > limit) {
-            // identity: raw == dec, so the receive cap and the decode cap are the
-            // same number; mirror readBody's BodyTooLargeError on the raw size.
-            cb(new BodyTooLargeError(limit));
-            return;
-        }
-        const decLimit = knobLimitsDecodedBytes();
-        if (this.counters.decSize > decLimit) {
-            cb(new DecompressedTooLargeError(decLimit));
-            return;
-        }
-        try {
-            fs.writeSync(this.fd, chunk);
-            this.sha.update(chunk);
-            this.artifact.feed(chunk);
-        } catch (e) { cb(e as Error); return; }
-        cb();
-    }
-}
-
 // ---------------------------------------------------------------------------
-// probeStreamedBody — pass 2 (runs after protocol resolution). Re-reads the
-// decompressed spill, feeds the three byte-level scanners, resolves the res
-// tags, selects the probe view, and runs the shared probeFromScan core. Sets
-// the SpillBodySource imageHit before the lane prepare can consume
-// imageReserveText. Returns null when the scan is invalid or the probe does not
-// arm (the caller then materializes + runs the legacy parse).
+// StreamScanResult — the finished byte-level scan. streamReadBody computes it in
+// the SAME pass as the decompression (issue #8966 direction 1): no second read,
+// no temp file. The decompressed bytes live in an off-heap Buffer (BufferBodySource).
 // ---------------------------------------------------------------------------
 
 export interface StreamScanResult {
@@ -1051,40 +969,13 @@ export interface StreamScanResult {
 }
 
 /**
- * scanStreamed — pass 2a. Re-reads the decompressed spill and feeds the three
- * byte-level scanners. Runs ONCE per streamed request, after protocol resolution
- * and BEFORE the early-hold model consultation (the model supplier reads
- * view.fieldSpans). Synchronous (fs.readSync). Any read error fails soft to a
- * null view (=> legacy path).
+ * scanStreamed — repackage the scan streamReadBody already computed in the same
+ * pass as the decompression (issue #8966 direction 1). The byte-level scanners
+ * ran inside streamReadBody; there is no second read. The `protocol` argument is
+ * kept for call-site compatibility and must equal streamed.scanProtocol.
  */
-export function scanStreamed(streamed: StreamedBody, protocol: WireProtocol): StreamScanResult {
-    const arrayKey = incrArrayKey(protocol);
-    const scanner = new StreamSpanScanner(arrayKey);
-    const tagScanner = new StreamTagScanner();
-    const imageProbe = new StreamImageProbe(protocol);
-    const CH = 1 << 20; // 1 MiB read chunks
-    const buf = Buffer.allocUnsafe(CH);
-    let off = 0;
-    try {
-        while (off < streamed.decompressedBytes) {
-            const n = fs.readSync(streamed.body.readFd(), buf, 0, CH, off);
-            if (n <= 0) break;
-            const chunk = buf.subarray(0, n);
-            scanner.feed(chunk);
-            tagScanner.feed(chunk, off);
-            imageProbe.feed(chunk);
-            off += n;
-        }
-    } catch {
-        // any read error => fail-soft => null view => legacy path
-        return { view: null, tags: [], imageProbeHit: false, topLevelFields: null };
-    }
-    scanner.finish();
-    const view = selectProbeView(scanner);
-    const topLevelFields = scanner.topLevelFields();
-    const tags = view === null ? [] : resolveResTags(tagScanner.candidates, streamed.decompressedBytes, (o, len) => streamed.body.readWindow(o, len));
-    streamed.body.imageHit = imageProbe.hit;
-    return { view, tags, imageProbeHit: imageProbe.hit, topLevelFields };
+export function scanStreamed(streamed: StreamedBody, _protocol: WireProtocol): StreamScanResult {
+    return streamed.scan;
 }
 
 /**

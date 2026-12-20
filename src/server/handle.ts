@@ -416,7 +416,6 @@ async function handleRequest(
     // a placeholder and the real bytes live on a disk spill (prefix never in heap);
     // ensureBodyBuffer() materializes on demand for the non-armed / relay paths.
     let streamed: StreamedBody | undefined;
-    let streamAnomaly = false;
     let streamScan: StreamScanResult | undefined;
     let urlPath: string;
     let responsesCompact: boolean;
@@ -458,8 +457,8 @@ async function handleRequest(
         streamed = undefined;
         streamScan = undefined;
     };
-    // #8966: decoded body length — streamed => decompressed spill size, legacy/anomaly
-    // => bodyBuffer.length. On the streamed path bodyBuffer is an EMPTY placeholder,
+    // #8966: decoded body length — streamed => decompressed size, legacy =>
+    // bodyBuffer.length. On the streamed path bodyBuffer is an EMPTY placeholder,
     // so every "is there a body" gate in protocol resolution must consult this
     // instead of bodyBuffer.length. (Reviewer A #1: otherwise bodyBuffer.length===0
     // forces protocol=null for every streamed request, the incremental arm never
@@ -472,10 +471,39 @@ async function handleRequest(
         route = resolveUpstream(opts, req.url ?? "", req);
         // #8966 direction 1/4: the streaming gate is pure url/header/opts (no
         // body), evaluated BEFORE the read. A qualifying request streams through
-        // the decompressor straight to a disk spill; any uncertainty => legacy.
+        // the decompressor with the byte-level scan fused into the SAME pass (the
+        // decompressed bytes land in an off-heap Buffer); any uncertainty => legacy.
         const gateTarget = (route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${urlPath}`)
             .replace(/^mitm:\/\//, "https://");
         const gateDeclared = matchModelEndpoint(opts.modelEndpoints, gateTarget);
+        // #8966 direction 1: the streaming scanner needs the wire protocol UP FRONT
+        // (arrayKey + image-probe are protocol-specific), so resolve it BEFORE the
+        // body read with a faithful mirror of the resolution below. The zed cloud
+        // probe is omitted on purpose — the gate excludes zed (isZedCandidate), so it
+        // never fires on a streamed request. A streamed request always carries a body,
+        // so the bodySizeOf()>0 gates below are assumed true here. For a non-empty
+        // streamed body this returns EXACTLY the protocol the resolution below sets.
+        const resolveStreamProtocol = (): WireProtocol | null => {
+            if (route?.explicitProtocol !== undefined) return route.explicitProtocol;
+            const declProt = resolveDeclaredProtocol(opts.routes, route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${url}`);
+            if (declProt !== undefined) return declProt;
+            const decl = matchModelEndpoint(opts.modelEndpoints, gateTarget);
+            if (decl !== undefined) return decl.wire === "commandcode" ? "openai" : decl.wire;
+            let zedPath = urlPath;
+            if (route?.rewrittenUrl !== undefined) {
+                try { zedPath = new URL(route.rewrittenUrl).pathname; } catch { zedPath = ""; }
+            }
+            return zedPath.endsWith("/chat/completions") || zedPath.endsWith("/llm_raw_chat")
+                ? "openai"
+                : zedPath.endsWith("/v1/messages") || zedPath.endsWith("/messages")
+                  ? "anthropic"
+                  : zedPath.endsWith("/responses") || responsesCompact
+                    ? "responses"
+                    : googlePathKind(zedPath) !== null
+                      ? "google"
+                      : null;
+        };
+        const streamProtocol = resolveStreamProtocol();
         const clHeader = req.headers["content-length"];
         const clParsed = typeof clHeader === "string" ? Number.parseInt(clHeader, 10)
             : Array.isArray(clHeader) ? Number.parseInt(clHeader[0] ?? "", 10) : Number.NaN;
@@ -491,31 +519,24 @@ async function handleRequest(
             tunnel: route?.tunnel === true,
             req,
         });
-        if (streamCandidate) {
-            const s = await streamReadBody(req, { decodingSignal, admission });
-            if (s.kind === "anomaly") {
-                // decompressor failed on streamable data => #619: forward the
-                // ORIGINAL still-encoded bytes, drop protocol below.
-                try {
-                    bodyBuffer = await s.materializeRaw();
-                } finally {
-                    // Reviewer B: unlink the raw spill even if the read throws, or a
-                    // raw-body-sized temp file leaks (dispose is otherwise skipped).
-                    s.dispose();
-                }
-                inboundBytes = bodyBuffer.length;
-                streamAnomaly = true;
-            } else {
-                streamed = s.body;
-                bodyBuffer = Buffer.alloc(0); // placeholder; materialized on demand
-                inboundBytes = s.body.rawBytes;
-                // Mirror the legacy decode block's header hygiene: once the body is
-                // decompressed in-flight, the content-encoding token no longer
-                // describes bodyBuffer, so drop it (the legacy path deletes it at
-                // the same point). An anomaly keeps the header (raw bytes forwarded).
-                if (s.body.decoded) delete req.headers["content-encoding"];
-                res.on("close", () => { streamed?.dispose(); });
-            }
+        // #8966 direction 1/4: a qualifying request streams through the decompressor
+        // with the byte-level scan fused into the SAME pass (issue #8966: 解压+字节扫描
+        // 一遍走完). The decompressed bytes accumulate in an OFF-HEAP Buffer (never a
+        // temp file, never the V8 heap). Non-stream-decompressable codings (zstd /
+        // deflate / multi-coding) decompress whole into the same off-heap Buffer.
+        // NO fallback (永不回退): a decompression failure throws => the catch below maps
+        // it to 400/413/503 — the #619 verbatim-relay anomaly path is gone. An unknown
+        // wire protocol (streamProtocol===null) is NOT streamed: the incremental arm
+        // could not run anyway, so the legacy full-buffer path handles it.
+        if (streamCandidate && streamProtocol !== null) {
+            streamed = await streamReadBody(streamProtocol, req, { decodingSignal, admission });
+            bodyBuffer = Buffer.alloc(0); // placeholder; materialized on demand
+            inboundBytes = streamed.rawBytes;
+            // Mirror the legacy decode block's header hygiene: once the body is
+            // decompressed in-flight, the content-encoding token no longer describes
+            // bodyBuffer, so drop it (the legacy path deletes it at the same point).
+            if (streamed.decoded) delete req.headers["content-encoding"];
+            res.on("close", () => { streamed?.dispose(); });
         } else {
             bodyBuffer = await readBody(req);
             inboundBytes = bodyBuffer.length;
@@ -661,17 +682,12 @@ async function handleRequest(
         // body holds none, so this is the only source for every model-keyed
         // decision on that wire.
         vertexModel = protocol === "anthropic" ? vertexAnthropicModelFromPath(urlPath) : undefined;
-        // #8966 direction 1/4: a streaming decompressor failure on otherwise
-        // streamable data is the #619 case — forward the ORIGINAL still-encoded
-        // bytes (content-encoding header intact) and drop the protocol so the
-        // request falls to the verbatim passthrough below.
-        if (streamAnomaly) {
-            protocol = null;
-            log("warn", `streaming body decode failed - forwarding raw body verbatim to ${maskUrlsInText(upstreamOrigin)}`);
-        }
-        // #8966: scan the streamed spill ONCE — after protocol resolution (the
-        // arrayKey depends on it) and before the early-hold model consultation
-        // (the model supplier reads this scan). The probe below reuses it.
+        // #8966 direction 1: the byte-level scan was fused into streamReadBody (the
+        // decompression pass) — there is no second read. Repackage it here for the
+        // early-hold model consultation (the model supplier reads
+        // streamScan.topLevelFields) and the probe below. Runs only when the final
+        // protocol resolved non-null; for a streamed body that protocol equals the one
+        // the scan used (resolveStreamProtocol mirrors it), so the byte offsets agree.
         if (streamed && protocol !== null) {
             streamScan = scanStreamed(streamed, protocol);
         }
@@ -810,7 +826,7 @@ async function handleRequest(
         requestModel: googleModel ?? vertexModel ?? (() => {
             // #8966: a streamed body's model comes from the single scan's top-level
             // field spans (mirrors scanRequestModel: last top-level "model" string,
-            // only on a structurally complete object); legacy/anomaly use the body.
+            // only on a structurally complete object); the legacy path uses the body.
             const scan = streamScan;
             if (scan && streamed) {
                 const mspan = scan.topLevelFields?.get("model");
