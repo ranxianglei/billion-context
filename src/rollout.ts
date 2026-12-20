@@ -139,6 +139,18 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // byte-identically; eg-on on → the envelope is THE id protocol. GA:
     // percent 100, so the gate reduces to eg-on (no second cohort to ramp).
     pluginEnvelope: { percent: 100 },
+    // Anchor-body mode (#8989): the plugin lane stops stamping x_bili_env and
+    // forwards its conversation as a PLAIN body — the exact shape the proxy
+    // channel already sends. This puts BOTH channels on ONE resend detector
+    // (the content tailKey + deferred booking, #8970) instead of the envelope's
+    // structural fences (checkAppendReplay), which is the whole point of the
+    // unification: a non-envelope client has no rid while a request is in
+    // flight, so only a content hash can judge "is this a resend?". The server
+    // already handles a plugin-lane plain body (it infers the anchor from the
+    // rid tags it stamped on the response); the envelope path stays additive
+    // for old clients. Default 0 = gray-release knob; env
+    // BILI_ROLLOUT_PLUGIN_ANCHOR_BODY=1 forces it on per install.
+    pluginAnchorBody: { percent: 0 },
     // #5403 family, delta arm: the client sends body.messages as the NEW
     // elements [stampT .. T-1] ONLY (the anchor stays in the ledger) plus
     // x-bili-pf-count = T and x-bili-pf-tail-ids (width L+1 = anchor + the

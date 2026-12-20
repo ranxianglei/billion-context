@@ -316,7 +316,15 @@ export function createEnvelopeAttach(): EnvelopeAttach {
             // off sends the envelope-only minimal body (no vendor messages)
             // into the legacy path, which dies upstream (the 2026-11-30
             // 502 field report). Silent: steady-state for gate-off installs.
-            if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return undefined;
+            if (!egressPlaneGateOn()) return undefined;
+            // Anchor-body mode (#8989): stop stamping the envelope; forward the
+            // conversation as a PLAIN body so the plugin lane rides the proxy's
+            // resend detector (content tailKey + deferred booking) — the
+            // unification. The server infers the anchor from the rid tags it
+            // stamped on the response; no x_bili_env is sent. Checked before the
+            // envelope gate so the gray-release flag fully replaces the envelope.
+            if (featureEnabled("pluginAnchorBody")) return payload;
+            if (!featureEnabled("pluginEnvelope")) return undefined;
             // 4-LANE (2026-12-04): the envelope rides every wire the host
             // speaks. An UNDETECTABLE body is a real miss (past the gate
             // the host asked for a stamp — record it).
