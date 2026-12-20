@@ -1,15 +1,18 @@
-// #8949 (test-side stopgap for the class-A chain; the durable retirement is tracked in the issue): when the egress plane gate is ON, every
-// SessionStore must hand out a USABLE egress op-log store.
+// #8950 (test-side stopgap; #8949 retired the underlying placeholder tripwire
+// but the store-availability need stands): when the egress plane gate is ON,
+// every SessionStore must hand out a USABLE egress op-log store.
 //
 // Why: production always runs the egress plane with unified storage available
 // (the plugin lane's shadow replica), so getStore().egressOpLogStore() is
 // non-null there. The test corpus instead builds `new SessionStore({ enabled:
 // false })` in hundreds of suites → egressOpLogStore() returns null →
-// stampEgressRids/ingressEgressRows no-op → the codecs' `acp_flow` flow
-// placeholders reach the ARMED kernel → the refs.ts tripwire throws
-// "rid-channel identity violation" → the whole turn degrades to passthrough
-// (messageRefs empty, compress refuses every range, nudge not injected,
-// lastInputTokens 0). ~600 CI tests were red from this one chain.
+// stampEgressRids/ingressEgressRows no-op → the codecs' "" ids (#8949: the
+// placeholder is retired) reach the ARMED kernel unstamped → every row carries
+// no identity this turn (messageRefs empty, compress refuses every range,
+// nudge not injected, lastInputTokens 0). Before #8949's retirement the same
+// chain additionally hard-failed the whole turn on the refs.ts placeholder
+// tripwire (~600 CI tests were red from it); the preload keeps the stamp leg
+// functional so the test corpus exercises the stamped production shape.
 //
 // What this preload does: for every SessionStore whose real op-log store is
 // unavailable, hand out a per-instance ephemeral SQLite-backed UnifiedStore —

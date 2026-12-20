@@ -62,6 +62,14 @@ export interface BiliMessage extends CoreMessage {
    *  behavior. Optional:
    *  converters adopt it incrementally; absence means "unknown". */
   wireIndex?: number;
+  /** Anthropic: this message's client cache breakpoint (the wire
+   *  cache_control value), carried on the message so it survives id
+   *  minting, ingress stamping (acp_flow -> r<rid>) and every compression
+   *  transform. The sidecar cacheControls map is keyed by the codec's MINTED
+   *  id, which on the egress plane collapses to "" and never matches the
+   *  stamped r<rid> -- so the map alone drops every client breakpoint (owner
+   *  #8949 comment). A per-message sidecar has no key to lose. */
+  cacheControl?: unknown;
   /** Anthropic thinking signature. Anthropic verifies thinking+signature
    *  pairs; without it the request is rejected. Stored alongside the
    *  reasoning text so coreToAnthropic can reattach it. */
