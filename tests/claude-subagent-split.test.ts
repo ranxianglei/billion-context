@@ -180,6 +180,33 @@ test("#8974 review F2: a main block carrying the SDK tail deep in its BODY stays
     );
 });
 
+test("#8974 review F2 addendum: VS Code harness shape — parent survives via its second main-prefix block, subagent splits", () => {
+    // The retired #4352 field test pinned that VS Code 2.1.307 sends the SAME
+    // first system block (the SDK-tail opening) for the parent AND every
+    // subagent — only the second block differs. So the tail marks the harness
+    // family, not subagent-hood; the parent must not be mis-split.
+    const SHARED = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+    // Parent: second block is a main prefix → survives the veto → stays main
+    // even with agent-id headers present (as from the 2nd request onward).
+    const VS_CODE_PARENT = [SHARED, "You are an interactive agent that helps users with software engineering tasks."];
+    assert.equal(claudeSubagentAgentId(subagentHeaders, VS_CODE_PARENT), undefined, "VS Code parent (SHARED + interactive-agent second block) stays main");
+    // Subagent: second block is its agent definition (no main prefix) → no main
+    // block → splits.
+    const VS_CODE_SUB = [SHARED, "You are a file search specialist for codebases."];
+    assert.equal(claudeSubagentAgentId(subagentHeaders, VS_CODE_SUB), SUB_AGENT, "VS Code subagent (SHARED + agent-definition second block) splits");
+    // Residual (pinned semantics): a main session whose system is ONLY the
+    // shared harness block + agent-id headers would be mis-split. The #4352
+    // field shape always carries the parent's second main-prefix block, so
+    // this does not arise in the pinned shape; #7439 request-class=main is the
+    // reliable override.
+    assert.equal(claudeSubagentAgentId(subagentHeaders, [SHARED]), SUB_AGENT, "[SHARED]-only system splits (residual limitation)");
+    assert.equal(
+        claudeSubagentAgentId({ "x-claude-code-agent-id": SUB_AGENT, "x-claude-code-request-class": "main" }, [SHARED]),
+        undefined,
+        "request-class=main rescues the [SHARED]-only residual",
+    );
+});
+
 test("claudeRequestClassOf: validates the per-task label against the known set", () => {
     for (const v of ["main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"]) {
         assert.equal(claudeRequestClassOf({ "x-claude-code-request-class": v }), v, `accepts ${v}`);

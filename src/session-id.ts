@@ -597,18 +597,26 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  *    background job…", "You are a file search specialist for…", …) — no
  *    stable positive marker exists across agent types, so the check is
  *    negative: none of the main prefixes may match. Exception (#5724a): the
- *    Claude Agent SDK opens subagent systems with the "You are Claude Code…"
- *    line too, but such a block carries the SDK tail — it is the subagent
- *    harness and never counts as main.
+ *    Claude Agent SDK / VS Code harness opens BOTH the parent's and every
+ *    subagent's system with the same "You are Claude Code… running within the
+ *    Claude Agent SDK" block (#4352 field shape, VS Code 2.1.307), so a block
+ *    carrying that tail never counts as a main prompt by itself. The main
+ *    session is still identified by its own second main-prefix block (the
+ *    parent's "You are an interactive agent…" survives; the subagent's
+ *    agent-definition block does not), so only the subagent splits.
  *
  * A request splits only when BOTH signals say subagent (header present AND
  * no main prefix in system). Failure modes degrade in the safe direction:
  * if a future Claude Code rewords its main prompts, subagents stop being
- * split (back to today's serial behavior). The main session is not mis-split
- * by injected text: the prefixes are the gate, and the #5724a SDK-tail
- * exception (#8974 review F2) scans only the opening paragraph, so body-
- * injected context cannot flip the veto even though the system legitimately
- * mutates turn to turn without ever losing the prefix block.
+ * split (back to today's serial behavior). Body-injected text cannot flip
+ * the veto either: the #5724a SDK-tail exception (#8974 review F2) scans only
+ * the opening paragraph, so --append-system-prompt / output-style / injected
+ * context later in the block cannot demote a real main session. Residual: a
+ * main session whose system is ONLY the shared harness block (no second
+ * main-prefix block) and still carries agent-id headers would be mis-split;
+ * the #4352 field shape always carries the parent's second main-prefix block,
+ * so this does not arise in the pinned shape, and the reliable override if it
+ * ever does is #7439 x-claude-code-request-class=main.
  *
  * Split sessions keep per-subagent compression state (a subagent is its own
  * conversation; isolation matches the codex #316/#150 semantics) and get
@@ -619,10 +627,16 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  */
 const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive agent"] as const;
 
-// #5724a: system-text tail that identifies the Claude Agent SDK variant of
-// the "You are Claude Code…" opening. Under the SDK the agent-id headers are
-// only stamped while a subagent context is active, so a block carrying this
-// tail is the subagent harness, not the main prompt.
+// #5724a: system-text tail that identifies the Claude Agent SDK / VS Code
+// harness family's "You are Claude Code…" opening. NOT subagent-exclusive:
+// the retired #4352 field test pinned that VS Code 2.1.307 sends this exact
+// first block for the parent AND every subagent (only the second block
+// differs). So the tail marks the harness family, never subagent-hood by
+// itself — excluding it only stops the shared opening from counting as a main
+// prompt on its own. A main session is still identified by its own second
+// main-prefix block (the parent's "You are an interactive agent…" survives; a
+// subagent's agent-definition block carries no main prefix, so only the
+// subagent lacks a main block and splits). See claudeSubagentAgentId.
 const CLAUDE_AGENT_SDK_SYSTEM_TAIL = "running within the Claude Agent SDK";
 
 /** #7439: claude-code ≥2.1.330 sends a per-task class header
@@ -663,10 +677,13 @@ export function claudeSubagentAgentId(
     const reqClass = claudeRequestClassOf(headers);
     if (reqClass === "subagent") return agentId ?? parentId;
     if (reqClass === "main") return undefined;
-    // #5724a: the prefix veto applies to the CLI's main prompts only. A block
-    // carrying the SDK tail is the Claude Agent SDK subagent harness (under
-    // the SDK the agent-id headers checked above are only stamped while a
-    // subagent context is active), so it never vetoes the split.
+    // #5724a: the shared SDK/VS Code harness opening (the tail below) is sent
+    // by the parent AND every subagent alike (#4352 field shape), so it does
+    // not count as a main prompt by itself. A main session is still identified
+    // by its own main-prefix block — the parent's second "You are an
+    // interactive agent…" block survives the veto, while a subagent's second
+    // block is its agent definition (no main prefix), so only the subagent
+    // lacks a main block and splits.
     const isMain = systemBlocks.some((block) => {
         const t = block.trimStart();
         if (!MAIN_SYSTEM_PREFIXES.some((p) => t.startsWith(p))) return false;
