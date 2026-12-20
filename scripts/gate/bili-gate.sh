@@ -161,6 +161,7 @@ RUN+=(-e MODEL1_BASE_URL="$M1_URL" -e MODEL1_MODEL="$M1_MODEL" -e MODEL1_API_KEY
   -e GATE_CONCURRENT="${GATE_CONCURRENT:-1}" \
   -e GATE_P_CONC="${GATE_P_CONC:-4}" -e GATE_R_CONC="${GATE_R_CONC:-2}" \
   -e GATE_TURN_ALIGNED="${GATE_TURN_ALIGNED:-}" \
+  -e GATE_ENVELOPE_DEBUG="${GATE_ENVELOPE_DEBUG:-}" \
   -v bili-gate-npm-cache:/root/.npm \
   -v "$OUT_DIR:/work" \
   -e GATE_REV="$REV" -e GATE_SKIP="$SKIP" -e GATE_KEEP="$KEEP" \

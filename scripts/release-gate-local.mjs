@@ -653,7 +653,7 @@ async function main() {
       const preflightHit = /preflight compressing/.test(s2);
       record("A", "nudge injected (hard)", nudgeHit, nudgeHit ? "nudge INJECT" : "no nudge INJECT line — preflight must not substitute");
       record("A", "preflight engaged", preflightHit, preflightHit ? "preflight compressing" : "no preflight compressing line");
-      // Model-nondeterminism guard : an empty or off-target
+      // Model-nondeterminism guard: an empty or off-target
       // final with the marker byte-verified in the folded state is a flaky
       // answer, not a fold defect — retry once before a red.
       let s07Final = t2.final;
