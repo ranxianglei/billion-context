@@ -1216,17 +1216,16 @@ export async function prepareOpenai(
                     sessionId,
                     prev: egressBaseRows ?? undefined,
                     baseSeq: egressBaseSeq,
-                    // #8781: never record UNSTAMPED codec output. On the egress
-                    // plane its ids are the transient `acp_flow` placeholder; if
-                    // the kernel transform failed (processedMessages empty) and
-                    // the primary never set egressRecordSource, the old fallback
-                    // would persist placeholder bytes.id into the ledger — which
-                    // then faults every armed turn after (a placeholder-era U op
-                    // is no h_→r<rid> migration the chain guard recognises).
-                    // Stamp them to the server-issued r<rid> with the SAME
-                    // prospective diff the primary uses, so the ledger only ever
-                    // sees r<rid>. (isServerIdMigrationU accepting placeholder
-                    // oldId is the backstop.) No-op when the plane is off.
+                    // #8949: never record UNSTAMPED codec output. On the egress
+                    // plane its ids are the "" birth handle; if the kernel
+                    // transform failed (processedMessages empty) and the primary
+                    // never set egressRecordSource, the old fallback would
+                    // persist "" bytes.id into the ledger — a row with no server
+                    // identity to bind back by. Stamp them to the server-issued
+                    // r<rid> with the SAME prospective diff the primary uses, so
+                    // the ledger only ever sees r<rid>. (isServerIdMigrationU
+                    // accepting ""/placeholder/h_ oldId is the backstop.) No-op
+                    // when the plane is off.
                     conversation:
                         egressRecordSource ??
                         (processedMessages.length > 0

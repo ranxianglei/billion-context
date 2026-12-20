@@ -388,14 +388,14 @@ function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: 
         // #8953 (owner ruling 2026-12-19): identity is the ONLY absorption
         // channel — the three content-guessing fallbacks are gone.
         const bid = egressRowBytesId(row.bytes);
-        if (bid === undefined && row.msgid === "") {
-            // No identity at all: no rid tag, no bytes id, no client msgid.
-            // A row like this has no business in the echo stream — throwing
-            // beats recording a row the ledger can never locate (#8953 point 3).
-            throw new EgressIdentityFaultError(
-                `session ${sessionId}: echo row carries no identity at all (no rid tag, no bytes id, msgid "") — refusing to record or guess which row it is (#8953)`,
-            );
-        }
+        // #8949: a row with NO identity at all (no rid tag, no bytes id, no
+        // client msgid) is no longer a fault — the codec mints "" on the plane
+        // (the retired acp_flow placeholder's role), and such a row is a BIRTH:
+        // it flows to the diff as an ordinary new entry, numbered fresh above
+        // the frontier. It is still never content-absorbed (absorption stays
+        // rid-only: declaredRid above, r<rid> below) — #8953's no-guessing rule
+        // is unchanged; only the "identity-less row is a hard fault" clause is
+        // retired together with the placeholder it existed to catch.
         if (bid !== undefined && EGRESS_H_ROOT_RE.test(bid)) {
             // #8953 point 1: an h_ content-hash id in the echo stream means the
             // identity chain broke — ingress stamps r<rid>, never h_. Hard
@@ -624,14 +624,13 @@ export function buildEgressViewRows(
         // pass through unchanged. #8804 retired the recordEgressTurn pre-check
         // that used to 400 a degraded turn on a host-id ledger: row identity
         // is the rid alone, so there is no second identity left to re-base.
-        // #8781: on the egress plane the codec mints a transient flow
-        // placeholder (`acp_flow`) instead of a content hash — the kernel no
-        // longer dispatches an h_ when the plane is on. The placeholder is a
-        // server-side transport id, not a client identity, so it demotes to ""
-        // exactly like the h_ it replaced. A legacy h_ root and the
-        // server-issued r<rid> element demote the same way (stampEgressRids
-        // rewrites placeholder/h_ to r<rid>, and that r<rid> is never a client
-        // msgid either).
+        // #8949: on the egress plane the codec mints NO id ("" — the retired
+        // #8781 acp_flow placeholder's role); an "" element demotes to "" the
+        // natural way (msgid = elementId = ""). The legacy arms stay for
+        // pre-retirement stored bytes: a legacy placeholder, an h_ root, and
+        // the server-issued r<rid> element all demote to "" explicitly
+        // (stampEgressRids rewrites placeholder/h_ to r<rid>, and that r<rid>
+        // is never a client msgid either).
         const msgid =
             EGRESS_H_ROOT_RE.test(elementId) || EGRESS_R_ROOT_RE.test(elementId) || FLOW_PLACEHOLDER_RE.test(elementId)
                 ? ""
@@ -847,11 +846,13 @@ export function sanitizeEgressIdentityMetadata(metadata: Record<string, unknown>
 // migration is not exempted and the armed U check faults 500 on every resend.
 const MIGRATION_H_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?(?:#p\d+)?$/;
 const MIGRATION_R_ID_RE = /^r[1-9]\d*(?:#p\d+)?$/;
-// #8781: on the egress plane the kernel mints the transient flow placeholder
-// (`acp_flow`) instead of an h_ content hash, and that placeholder migrates to
-// the flow row id r<rid> exactly like a legacy h_ row. Accept the `#pN` part
-// suffix here (same reason as MIGRATION_H_ID_RE above) so a multi-part
-// placeholder row is exempt too; the base FLOW_PLACEHOLDER_RE has no #pN arm.
+// #8781: on the egress plane the kernel used to mint the transient flow
+// placeholder (`acp_flow`) instead of an h_ content hash, and that placeholder
+// migrates to the flow row id r<rid> exactly like a legacy h_ row. Accept the
+// `#pN` part suffix here (same reason as MIGRATION_H_ID_RE above) so a
+// multi-part placeholder row is exempt too; the base FLOW_PLACEHOLDER_RE has
+// no #pN arm. #8949: legacy — post-retirement rows carry "" or r<rid>; the arm
+// stays for placeholder-era ledger rows (see isServerIdMigrationU).
 const MIGRATION_PLACEHOLDER_ID_RE = /^acp_flow(?:_\d+)?(?:#p\d+)?$/;
 
 function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
@@ -875,7 +876,11 @@ function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boo
     // A placeholder→rid rewrite is the same identity unification #8781 mandates,
     // so it must be exempt exactly like h_→rid; otherwise a placeholder-era row
     // faults every armed turn after it (permanent 500, no self-heal).
-    if (typeof oldId !== "string" || (!MIGRATION_H_ID_RE.test(oldId) && !MIGRATION_PLACEHOLDER_ID_RE.test(oldId))) return false;
+    // #8949: "" (the post-retirement birth handle, where the placeholder used
+    // to sit) gets the same exemption — a ""→r<rid> change is a row receiving
+    // its server identity for the first time, the same identity-only change
+    // class; without it a leaked ""-era row faults every armed turn after it.
+    if (typeof oldId !== "string" || (oldId !== "" && !MIGRATION_H_ID_RE.test(oldId) && !MIGRATION_PLACEHOLDER_ID_RE.test(oldId))) return false;
     if (typeof newId !== "string" || !MIGRATION_R_ID_RE.test(newId)) return false;
     const oldRest = { ...(oldObj as Record<string, unknown>) };
     const newRest = { ...(newObj as Record<string, unknown>) };

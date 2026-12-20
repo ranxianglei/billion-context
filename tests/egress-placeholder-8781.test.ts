@@ -4,10 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-    deriveCanonicalMessageId,
-    FLOW_PLACEHOLDER_BASE,
     FLOW_PLACEHOLDER_RE,
-    anthropicToCore,
     type BiliMessage,
 } from "acp-kernel/wire";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -19,14 +16,19 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 
 const CONTENT_HASH_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
 
-// #8781 (redo — the owner rejected #8832's host-side masking as 掩耳盗铃): the
-// kernel must stop DISPATCHING h_ content hashes on the egress plane at the
-// SOURCE (the codec), not have the host rewrite them afterwards. On the plane
-// the codec mints a transient positional flow placeholder (`acp_flow`); the
-// host's prospective diff rewrites it to the flow rid (`r<rid>`). This test
-// pins the kernel-side change: the placeholder is minted instead of h_, it is
-// rewritten to r<rid> (and demoted to the "" msgid sentinel) on the way to the
-// ledger, and the off-plane path is untouched.
+// #8781 made the kernel stop DISPATCHING h_ content hashes on the egress
+// plane: the codec minted a transient positional placeholder (`acp_flow`)
+// and the host rewrote it to the flow rid (`r<rid>`) at ingress. #8949 then
+// retired the placeholder itself — the codec now mints "" (no identity yet)
+// and the host stamps every row `r<rid>` before the kernel sees it (pinned in
+// tests/issue8949-acp-flow-retirement.test.ts).
+//
+// What remains of the placeholder is a DATA shape, and that is what this file
+// pins: placeholder-era bytes in the ledger (older builds wrote them), the
+// migration backstop that keeps them from bricking armed sessions, and the
+// ordinal/part machinery that still renders them. The ""-era backstop lives
+// here too — it is the same first-time-identity assignment, one generation
+// later.
 
 // ── store harness (mirrors tests/egress-kernel-no-h-8832 / -kernel-no-h-8781) ──
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -65,85 +67,12 @@ function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: 
 }
 type StampMsgs = Parameters<typeof stampEgressRids>[2];
 
-test("#8781 deriveCanonicalMessageId: egressPlaneOn mints the acp_flow placeholder, never h_", () => {
-    // Off-plane: unchanged content-addressed h_ behaviour.
-    const off = deriveCanonicalMessageId("user", "text", "hello");
-    assert.match(off, CONTENT_HASH_RE, `off-plane id must be an h_ content hash, got ${off}`);
-
-    // On-plane: the transient placeholder, NOT an h_ hash.
-    const on = deriveCanonicalMessageId("user", "text", "hello", { egressPlaneOn: true });
-    assert.equal(on, FLOW_PLACEHOLDER_BASE, "on-plane id must be the flow placeholder base");
-    assert.equal(FLOW_PLACEHOLDER_RE.test(on), true);
-    assert.equal(CONTENT_HASH_RE.test(on), false, "the placeholder must not look like an h_ hash");
-
-    // The flag is what switches it — same inputs, different flag.
-    assert.notEqual(on, off);
-    assert.equal(deriveCanonicalMessageId("user", "text", "hello", { egressPlaneOn: false }), off);
-
-    // The placeholder regex matches the base and any ClusterCounter ordinal.
-    assert.equal(FLOW_PLACEHOLDER_RE.test("acp_flow"), true);
-    assert.equal(FLOW_PLACEHOLDER_RE.test("acp_flow_1"), true);
-    assert.equal(FLOW_PLACEHOLDER_RE.test("acp_flow_42"), true);
-    // …and nothing else (a client id, an h_ hash, an r<rid>, a prefixed id).
-    assert.equal(FLOW_PLACEHOLDER_RE.test("acp_flowish"), false);
-    assert.equal(FLOW_PLACEHOLDER_RE.test(off), false);
-    assert.equal(FLOW_PLACEHOLDER_RE.test("r12"), false);
-    assert.equal(FLOW_PLACEHOLDER_RE.test("client-1"), false);
-});
-
-test("#8781 ClusterCounter disambiguates repeated placeholders into distinct positional ids", () => {
-    // The codec derives the base then runs it through ClusterCounter.next; with
-    // the placeholder base every id-less message shares the base, so the
-    // counter must hand out `acp_flow`, `acp_flow_1`, `acp_flow_2`, … — unique
-    // ids so the kernel's per-id maps don't collide on the egress plane.
-    const base = deriveCanonicalMessageId("user", "text", "same", { egressPlaneOn: true });
-    const ids: string[] = [];
-    const counts = new Map<string, number>();
-    for (let i = 0; i < 3; i++) {
-        const n = counts.get(base) ?? 0;
-        counts.set(base, n + 1);
-        ids.push(n === 0 ? base : `${base}_${n}`);
-    }
-    assert.deepEqual(ids, ["acp_flow", "acp_flow_1", "acp_flow_2"]);
-    for (const id of ids) {
-        assert.equal(FLOW_PLACEHOLDER_RE.test(id), true, `${id} must be a placeholder`);
-        assert.equal(CONTENT_HASH_RE.test(id), false);
-    }
-});
-
-test("#8781 anthropicToCore: egressPlaneOn mints placeholders for every id-less message, off-plane keeps h_", () => {
-    const body = {
-        model: "claude-test",
-        max_tokens: 64,
-        messages: [
-            { role: "user", content: [{ type: "text", text: "first" }] },
-            { role: "assistant", content: [{ type: "text", text: "second" }] },
-            { role: "user", content: [{ type: "text", text: "third" }] },
-        ],
-    };
-
-    const on = anthropicToCore(body as never, { egressPlaneOn: true });
-    assert.ok(on.msgs.length >= 3);
-    for (const m of on.msgs) {
-        assert.equal(FLOW_PLACEHOLDER_RE.test(m.id), true, `on-plane message id must be a placeholder, got ${m.id}`);
-        assert.equal(CONTENT_HASH_RE.test(m.id), false, `no h_ may be dispatched on the egress plane, got ${m.id}`);
-    }
-    // ids are unique (the counter disambiguated).
-    assert.equal(new Set(on.msgs.map((m) => m.id)).size, on.msgs.length);
-    // cacheControls (when present) are keyed by the minted id — same shape rule.
-    for (const key of on.cacheControls.keys()) assert.equal(FLOW_PLACEHOLDER_RE.test(key), true);
-
-    const off = anthropicToCore(body as never);
-    for (const m of off.msgs) {
-        assert.equal(CONTENT_HASH_RE.test(m.id), true, `off-plane message id must be an h_ hash, got ${m.id}`);
-    }
-});
-
-test("#8781 placeholder ordinal machinery: renderCoreId/elementOfCore round-trip and buildEgressViewRows part demotion", () => {
+test("#8949 part machinery (legacy): renderCoreId/elementOfCore round-trip and buildEgressViewRows part demotion", () => {
     // A split placeholder part renders as `<base>#p<ordinal>`; elementOfCore
     // recovers the base + ordinal. withServerRowId keys off the BASE, so a
-    // part placeholder rewrites to `r<rid>#p<ordinal>` (covered end-to-end in
-    // the stampEgressRids test below); here we pin the ordinal math directly.
+    // legacy part placeholder still rewrites to `r<rid>#p<ordinal>` (the
+    // FLOW_PLACEHOLDER_RE arm of the stamp stays as data repair); here we pin
+    // the ordinal math directly.
     const partId = renderCoreId("acp_flow", 3);
     assert.equal(partId, "acp_flow#p3");
     const parsed = elementOfCore(partId);
@@ -168,60 +97,77 @@ test("#8781 placeholder ordinal machinery: renderCoreId/elementOfCore round-trip
     assert.equal((rows[0] as { partNum?: number }).partNum, 2, "the part ordinal rides as partNum");
 });
 
-test("#8781 buildEgressViewRows: a placeholder msgid demotes to the \"\" sentinel; bytes keep the full id", () => {
+test("#8949 buildEgressViewRows: legacy placeholder rows and \"\" rows demote to the \"\" sentinel; bytes keep the full id", () => {
     const rows = buildEgressViewRows(
         [
             { id: "acp_flow", role: "user", contentType: "text", text: "a" },
             { id: "acp_flow_1", role: "assistant", contentType: "text", text: "b" },
-            { id: "client-9", role: "user", contentType: "text", text: "c" },
+            { id: "", role: "user", contentType: "text", text: "c" },
+            { id: "client-9", role: "user", contentType: "text", text: "d" },
         ] as unknown as BiliMessage[],
         undefined,
     );
-    assert.equal(rows.length, 3);
-    // The placeholder rows demote to the "" msgid sentinel (a server id never
-    // rides the msgid column); the client row keeps its id.
+    assert.equal(rows.length, 4);
+    // The legacy placeholder rows demote to the "" msgid sentinel (a server id
+    // never rides the msgid column); a "" row has no msgid to begin with; the
+    // client row keeps its id.
     assert.equal(rows[0].msgid, "", "placeholder root must demote to the \"\" sentinel");
     assert.equal(rows[1].msgid, "", "placeholder _N must demote to the \"\" sentinel");
-    assert.equal(rows[2].msgid, "client-9", "a client id passes through");
-    // The recorded bytes keep the FULL id (the placeholder here; r<rid> after
+    assert.equal(rows[2].msgid, "", "a \"\" row carries no msgid");
+    assert.equal(rows[3].msgid, "client-9", "a client id passes through");
+    // The recorded bytes keep the FULL id (placeholder-era bytes; r<rid> after
     // the stamp) — egressRowPinId / the serve path read it back from bytes.
     assert.equal((JSON.parse(rows[0].bytes) as { id: string }).id, "acp_flow");
-    assert.equal((JSON.parse(rows[2].bytes) as { id: string }).id, "client-9");
+    assert.equal((JSON.parse(rows[2].bytes) as { id: string }).id, "");
+    assert.equal((JSON.parse(rows[3].bytes) as { id: string }).id, "client-9");
 });
 
-test("#8781 stampEgressRids: an end-to-end placeholder conversation is rewritten to r<rid> with no h_ left", () => {
+test("#8949 stampEgressRids: a \"\" conversation is stamped r<rid>; legacy placeholder input is stamped too (defense in depth)", () => {
     const st = openStore();
-    const sid = "sess-8781-placeholder";
+    const sid = "sess-8949-stamp";
 
-    // Record the placeholder conversation FIRST so the materialized view holds
-    // the rows; the prospective diff in stampEgressRids then PINS onto those
-    // rids (byte-identical resend) instead of minting fresh ones — exactly the
-    // record-then-stamp order the #8832 test pins for h_ roots.
-    const msgs = [M("acp_flow", "hello"), M("acp_flow_1", "world", "assistant")];
+    // Record the ""-minted conversation FIRST so the materialized view holds
+    // the rows; the per-row pass in stampEgressRids then PINS onto those rids
+    // (byte-identical resend) instead of minting fresh ones — exactly the
+    // record-then-stamp order the #8832 test pinned for h_ roots.
+    const msgs = [M("", "hello"), M("", "world", "assistant")];
     turn(st, sid, msgs, { systemText: "" });
 
     const out = stampEgressRids(st, sid, msgs as unknown as StampMsgs, undefined);
     assert.equal(out.length, 2);
     for (const m of out) {
-        assert.equal(FLOW_PLACEHOLDER_RE.test(m.id), false, `placeholder must be rewritten, got ${m.id}`);
-        assert.equal(CONTENT_HASH_RE.test(m.id), false, `no h_ may survive the stamp, got ${m.id}`);
+        assert.equal(FLOW_PLACEHOLDER_RE.test(m.id), false, "no placeholder may survive the stamp");
+        assert.equal(CONTENT_HASH_RE.test(m.id), false, "no h_ may survive the stamp");
         assert.match(m.id, /^r[1-9]\d*$/, `each row must carry a server-issued r<rid>, got ${m.id}`);
         assert.ok(typeof (m as unknown as { ledgerSeq?: number }).ledgerSeq === "number");
     }
 
     // Idempotent: re-stamping the already-rewritten conversation is a no-op
-    // (the r<rid> roots are not placeholders/h_, so withServerRowId passes them).
+    // (the r<rid> roots are not ""/placeholders/h_, so withServerRowId passes
+    // them through).
     const again = stampEgressRids(st, sid, out as unknown as StampMsgs, undefined);
     assert.equal(again[0].id, out[0].id);
     assert.equal(again[1].id, out[1].id);
+
+    // Legacy placeholder rows (written by pre-#8949 builds) are still stamped
+    // — the FLOW_PLACEHOLDER_RE arm of withServerRowId stays as data repair.
+    const st2 = openStore();
+    const sid2 = "sess-8949-legacy-stamp";
+    const legacy = [M("acp_flow", "hello"), M("acp_flow_1", "world", "assistant")];
+    turn(st2, sid2, legacy, { systemText: "" });
+    const out2 = stampEgressRids(st2, sid2, legacy as unknown as StampMsgs, undefined);
+    for (const m of out2) {
+        assert.equal(FLOW_PLACEHOLDER_RE.test(m.id), false, `placeholder must be rewritten, got ${m.id}`);
+        assert.match(m.id, /^r[1-9]\d*$/, `each legacy row must carry a server-issued r<rid>, got ${m.id}`);
+    }
 });
 
-test("#8781 migration backstop: a placeholder-era ledger row does not brick an armed session (placeholder→r<rid> U is exempt like h_→r<rid>)", () => {
+test("#8949 migration backstop: placeholder-era AND \"\"-era ledger rows do not brick an armed session", () => {
     const st = openStore();
-    const sid = "s-8781-migration-backstop";
+    const sid = "s-8949-migration-backstop";
     // Turn 1 lands the conversation while its ids are still the transient
-    // placeholder — the shape the pre-fix openai fallback (or any other leak
-    // path) would persist: ledger rows with bytes.id = acp_flow*, msgid = "".
+    // placeholder — the shape a pre-#8949 build persisted: ledger rows with
+    // bytes.id = acp_flow*, msgid = "".
     turn(st, sid, [M("acp_flow", "q"), M("acp_flow_1", "a", "assistant")], { systemText: "" });
     const rowsBefore = dbOf(st)
         .prepare("SELECT rid, msgid, bytes FROM egress_state WHERE session_id = ? AND rid > 0 ORDER BY rid")
@@ -235,11 +181,32 @@ test("#8781 migration backstop: a placeholder-era ledger row does not brick an a
     // ARMED session. The diff pairs each row structurally (msgid "" both sides)
     // and the id-only change is a U op: old bytes.id = placeholder, new = r<rid>.
     // isServerIdMigrationU must exempt it — a placeholder→rid rewrite is the
-    // SAME identity unification #8781 mandates as h_→rid. Without the exemption
+    // SAME identity unification #8781 mandated as h_→rid. Without the exemption
     // the armed fault gate 500s this turn AND every later one (permanent brick,
     // no self-heal). With it, the no-U contract drops the U and the ledger stands.
     assert.doesNotThrow(
         () => turn(st, sid, [M("r1", "q"), M("r2", "a", "assistant")], { systemText: "", armed: true }),
         "a placeholder→r<rid> id-only migration must be exempt, not fault an armed session",
+    );
+
+    // The ""-era variant (post-#8949 leak shape): turn 1 lands rows with
+    // bytes.id = "" (the codec's no-identity marker reaching the record leg —
+    // only reachable if the stamp leg missed the row), turn 2 assigns the
+    // first identity. ""→r<rid> is first-time identity assignment, the same
+    // class as h_→rid / acp_flow→rid — isServerIdMigrationU must exempt it too.
+    const st2 = openStore();
+    const sid2 = "s-8949-empty-era-backstop";
+    turn(st2, sid2, [M("", "q"), M("", "a", "assistant")], { systemText: "" });
+    const emptyRows = dbOf(st2)
+        .prepare("SELECT rid, msgid, bytes FROM egress_state WHERE session_id = ? AND rid > 0 ORDER BY rid")
+        .all(sid2) as Array<{ rid: number; msgid: string; bytes: string }>;
+    assert.equal(emptyRows.length, 2, "setup: two \"\"-era rows landed");
+    for (const r of emptyRows) {
+        assert.equal(r.msgid, "");
+        assert.equal((JSON.parse(r.bytes) as { id: string }).id, "", "setup: bytes.id is the empty marker");
+    }
+    assert.doesNotThrow(
+        () => turn(st2, sid2, [M("r1", "q"), M("r2", "a", "assistant")], { systemText: "", armed: true }),
+        "a \"\"→r<rid> first-identity assignment must be exempt, not fault an armed session",
     );
 });

@@ -147,12 +147,11 @@ test("egressAuthorityProbe: identity + order + sampled-byte rows (#3617 both dir
 // and idless conversations are recorded with the placeholder id "" — it is NOT a
 // client-asserted identity, so several rows legitimately share it. The probe's
 // order check must not read an in-order echo of such rows as a reorder.
-// #8781/#8953: on the egress plane the kernel mints the `acp_flow` placeholder for
-// an idless body (never an empty id), and the record path's identity check
-// (#8953) rejects a row with NO bytes id at all. The fixtures carry the production
-// placeholder id; buildEgressViewRows still demotes it to the "" msgid sentinel, so
-// the probe's duplicate-id semantics are unchanged.
-const toolMsg = (id: string, text: string): BiliMessage => ({ id: id === "" ? "acp_flow" : id, role: "tool", contentType: "tool-result", text });
+// #8949: on the egress plane the codec mints "" for an idless body (the
+// acp_flow placeholder and the #8953 bytes-id rejection are retired together —
+// an identity-less row is a birth, never a fault). The fixtures carry the
+// production "" id directly; the probe's duplicate-id semantics are unchanged.
+const toolMsg = (id: string, text: string): BiliMessage => ({ id, role: "tool", contentType: "tool-result", text });
 
 test("egressAuthorityProbe: duplicate server-issued ids echoed in order pass (#opencodeeg flow-freeze)", () => {
     const base = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")];
