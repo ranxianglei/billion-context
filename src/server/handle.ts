@@ -1230,16 +1230,10 @@ async function handleRequest(
     const throttleModel = v1Model ?? googleModel ?? vertexModel ?? bodyModel;
     if (parsed !== null) {
         const p = typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
-        // An envelope conversation (x_bili_env, discussions/7978, 4-lane)
-        // has NO vendor conversation field — the conversation rides the
-        // envelope itself, and the lane's prepare-* splices it back into
-        // the wire before the kernel runs. Relaying it verbatim here would
-        // skip the whole envelope/egress pipeline. Per-lane vendor field:
-        // openai/anthropic = `messages`, responses = `input`, google =
-        // `contents` (a string input is also a valid responses body — the
-        // envelope check precedes the shape check, so only NON-envelope
-        // string bodies hit the verbatim relay as before).
-        const envelopeConversation = p !== undefined && "x_bili_env" in p;
+        // Per-lane vendor conversation field: openai/anthropic = `messages`,
+        // responses = `input`, google = `contents` (a string input is also a
+        // valid responses body — the shape check below treats a string value
+        // as "no conversation array", so it hits the verbatim relay).
         const vendorField = protocol === "responses" ? "input" : protocol === "google" ? "contents" : "messages";
         const noVendorConversation = !p || (p[vendorField] !== null && typeof p[vendorField] !== "string" && !Array.isArray(p[vendorField]));
         // Responses-shape exceptions: /responses/compact and chain
@@ -1249,7 +1243,7 @@ async function handleRequest(
         // continuations are parsed by prepareResponses). Relaying them
         // verbatim here would skip all of that.
         const responsesOwnsShape = protocol === "responses" && (responsesCompact || typeof p?.previous_response_id === "string");
-        if (!envelopeConversation && !responsesOwnsShape && noVendorConversation) {
+        if (!responsesOwnsShape && noVendorConversation) {
             const relayKey = `${upstreamOrigin}${urlPath}`;
             if (!nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
@@ -3347,31 +3341,6 @@ async function handleRequest(
             }
             sideBody = scrubCompatDrop(sideBody, compatDropPaths, log);
             sideBody = scrubMsgIdFields(sideBody, log);
-            // #6880 + envelope (egressplane gate finding 2026-12-05): a side
-            // request that still carries the envelope fields (clients must
-            // not attach them on declared-purpose dispatches — dsh-native
-            // skips them) has no splice on this lane: the side lane is
-            // passthrough. Strip both bili-only carriers before the relay so
-            // the upstream never sees them; the minimal body then carries no
-            // vendor conversation and the upstream rejects it loudly, by
-            // design (loud failure beats a silent leak of internal fields).
-            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-                && ("x_bili_env" in parsed || "x_bili_system" in parsed)) {
-                // Re-serialize from the post-scrub buffer, not the pre-scrub
-                // `parsed`: scrubCompatDrop/scrubMsgIdFields removed fields
-                // from their own copies, and spreading the original object
-                // would resurrect them (the #6539/#1757 contract — bili-internal
-                // fields never reach the upstream).
-                let cur: unknown = parsed;
-                try { cur = JSON.parse(sideBody.toString("utf8")); } catch { /* sideBody unparseable: keep the pre-scrub object */ }
-                if (cur !== null && typeof cur === "object" && !Array.isArray(cur)) {
-                    const stripped = { ...(cur as Record<string, unknown>) };
-                    delete stripped["x_bili_env"];
-                    delete stripped["x_bili_system"];
-                    sideBody = Buffer.from(JSON.stringify(stripped));
-                    log("warn", `[${session.id}] side request carried the envelope field — stripped before relay (no vendor conversation left; the upstream rejects it by design)`);
-                }
-            }
             // Gemini and Vertex encode stream mode in the path rather than the body.
             const requestStream = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
                 && "stream" in parsed && parsed.stream === true;
@@ -3699,18 +3668,6 @@ async function handleRequest(
             // #5683: this round's merged three-level compress settings, captured
             // so the post-prepare gate stamp below can read the policy knobs.
             let preparedCs: CompressSettings | undefined;
-            // #8452 fold-rebuild identity: an envelope (x_bili_env) session's
-            // conversation rides entirely under the envelope field, and
-            // stripEnvelopeField DELETES it from the shared parsed body during
-            // the first prepare. When a server-side preflight fold later
-            // triggers a re-prepare (runPrepare -> runPrepareInner), the shared
-            // body no longer carries the envelope, so the pin handoff is
-            // skipped and the kernel re-derives content-hash (h_) ids -> the
-            // #8452 egress_identity gate rejects the fold write and the fold
-            // never persists. Capture the envelope before the first strip and
-            // re-inject it on a re-prepare so the fold turn re-pins the client
-            // host ids (the bottom line: keep real msgids, never mint h_).
-            let envelopeReplay: { env: unknown; sys: string | undefined } | undefined;
             // #8469: the wire's declared msg ids are captured here because the
             // fold/overflow re-prepare re-runs prepare against the SAME `parsed`,
             // and the first prepare strips MSG_IDS_BODY_FIELD from it. Without a
@@ -3810,23 +3767,6 @@ async function handleRequest(
                         session.incomingImageIndex = undefined;
                     }
                     const work = parsed;
-                    // #8452 fold-rebuild identity: capture the envelope on the
-                    // first prepare (before any lane strips it off the shared
-                    // body); on a re-prepare (server-side preflight fold),
-                    // re-inject it and clear the spliced `messages` so the
-                    // lane's envelope splice re-runs and re-pins the client
-                    // host ids instead of re-deriving h_ content hashes.
-                    if (isReprepare) {
-                        if (envelopeReplay !== undefined && work !== null && typeof work === "object") {
-                            const w = work as Record<string, unknown>;
-                            w["x_bili_env"] = envelopeReplay.env;
-                            if (envelopeReplay.sys !== undefined) w["x_bili_system"] = envelopeReplay.sys;
-                            delete w["messages"];
-                        }
-                    } else if (work !== null && typeof work === "object" && "x_bili_env" in work) {
-                        const w = work as Record<string, unknown>;
-                        envelopeReplay = { env: w["x_bili_env"], sys: w["x_bili_system"] as string | undefined };
-                    }
                     // #3211: pair this request's per-route k̂ calibration policy
                     // (providers[<key>].calibration) onto the session so the NEXT
                     // usage settle applies it at k̂ publication time — same

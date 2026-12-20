@@ -2204,12 +2204,6 @@ export type Prepared = {
      *  count, for client-side watermark convergence). The relay's 2xx path
      *  merges them onto the upstream response headers. */
     responseExtraHeaders?: Record<string, string>;
-    /** Envelope (discussions/7978): the request's x_bili_env identity for the
-     *  egress_debug ids plane. The field is stripped from the outbound body during
-     *  prepare (never forwarded upstream), so the relay cannot regex it out of
-     *  the wire — the lane hands it over here. Identity only (cmd + anchorRid +
-     *  entry count), no message payloads. */
-     envDebug?: { cmd: "create" | "append"; anchorRid?: number; entries: number };
      /** #8100: the count of the CLIENT's original body msgid field
       *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
       *  the egress_debug ids plane. The field is stripped from the outbound

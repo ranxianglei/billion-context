@@ -479,27 +479,6 @@ test("google + header: DISCARDS and arms (google lane under discard; incrArrayKe
     streamed.dispose();
 });
 
-test("x_bili_env field (envelope marker): never activates (envelope guard, pre-known)", async () => {
-    const bodyStr = JSON.stringify({
-        model: "test-model",
-        x_bili_env: "env-1",
-        messages: [
-            { role: "system", content: "SYS" },
-            { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
-            { role: "assistant", content: resContent(7, "world") },
-            { role: "user", content: "third" },
-        ],
-    });
-    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
-    assert.equal(streamed.body.discardedBody, undefined, "envSeen blocks activation");
-    assert.equal(streamed.residentBytes, streamed.decompressedBytes, "envelope field: full retention");
-    const scan = scanStreamed(streamed);
-    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({  }));
-    assert.equal(probe, null, "probe rejects envelope-carrying bodies (fieldSpans.has(x_bili_env))");
-    assert.equal(await streamed.body.fullText(), bodyStr, "full retention -> legacy parse intact");
-    streamed.dispose();
-});
-
 test("role-gate (class 4): res tag ONLY in a user element -> no slide, full retention, legacy 200 path intact", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },

@@ -466,7 +466,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
          *  lane owns (marker header) is never re-stamped; the ws handshake's
          *  bodyless synthetic request degrades at the empty-text check. */
         const maybeAttachEnvelope = async (e: V2HttpRequestEvent): Promise<void> => {
-            if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return;
+            if (!egressPlaneGateOn()) return;
             const sid = typeof e.sessionID === "string" ? e.sessionID : "";
             if (sid.length === 0) return;
             // opencode's session-title dispatch is a SIDE request on the server (x-bili-plugin-agent:
@@ -523,7 +523,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             replaceRequestPayload(e, JSON.stringify(env));
             if (!envelopeStampedSids.has(sid)) {
                 envelopeStampedSids.add(sid);
-                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (minimal body) — the server pins from the envelope; legacy x-bili-msg-ids header stays inert`);
+                logHostEvent("info", "[native-client]", `[bili-opencode] incremental: forwarding [anchor+delta] (minimal body) — the server anchors from the ledger; legacy x-bili-msg-ids header stays inert`);
             }
         };
 

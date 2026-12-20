@@ -631,27 +631,7 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, 
     try {
         if (parsedWire !== null && typeof parsedWire === "object") {
             const wire = parsedWire as Record<string, unknown>;
-            // #8841: the x_bili_env envelope carries the conversation in
-            // `entries[].msg` (plus system blocks on `x_bili_system`) and has NO
-            // vendor `messages`/`input`/`contents` array — reading those yielded
-            // `comparableHistory(undefined)` = false, so EVERY envelope session was
-            // judged non-text-comparable and fork refused with 409 "multimodal or
-            // opaque content cannot be compared by text". Read the envelope's own
-            // payload instead; fall back to the legacy fields for non-envelope bodies.
-            const env = wire.x_bili_env;
-            const entries = env !== null && typeof env === "object"
-                ? (env as Record<string, unknown>).entries
-                : undefined;
-            if (Array.isArray(entries)) {
-                const sys = wire.x_bili_system;
-                const sysMsgs = Array.isArray(sys) ? sys : sys !== undefined && sys !== null ? [sys] : [];
-                textComparable = comparableHistory([
-                    ...sysMsgs,
-                    ...entries.map((e) => (e !== null && typeof e === "object" ? (e as Record<string, unknown>).msg : undefined)),
-                ]);
-            } else {
-                textComparable = comparableHistory(wire.messages ?? wire.input ?? wire.contents);
-            }
+            textComparable = comparableHistory(wire.messages ?? wire.input ?? wire.contents);
         }
     } catch {
         textComparable = false;

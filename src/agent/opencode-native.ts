@@ -371,7 +371,7 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
             init.body = JSON.stringify(env);
             if (!v1EnvelopeStampedSids.has(sid)) {
                 v1EnvelopeStampedSids.add(sid);
-                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (anthropic/openai wire) — legacy x-bili-msg-ids stamp disabled for this conversation`);
+                logHostEvent("info", "[native-client]", `[bili-opencode] incremental: forwarding [anchor+delta] (anthropic/openai wire) — legacy x-bili-msg-ids stamp disabled for this conversation`);
             }
             return;
         }

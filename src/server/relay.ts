@@ -952,9 +952,7 @@ async function forwardCapturedInner(
     // is a SEPARATE plane: body biliMsgIds (MSG_IDS_BODY_FIELD) is a BODY
     // field (count only — it is stripped before forwarding), x-bili-pf-tail-ids
     // / x-bili-branch-
-    // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
-    // in prepare so it arrives via Prepared.envDebug (cmd/anchorRid/entry
-    // count) plus its x-bili-ack reply header. Never folded into the header
+    // ids are HEADERS. Never folded into the header
     // JSON. Evidence table: never pruned, and this must NEVER break the
     // request path.
     let egDebugRowId = 0;
@@ -980,11 +978,6 @@ async function forwardCapturedInner(
             if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
             const branch = req.headers["x-bili-branch-ids"];
             if (typeof branch === "string" && branch.length > 0) idsObj["hdr.x-bili-branch-ids"] = branch;
-            // Envelope (discussions/7978): x_bili_env is a BODY field stripped
-            // during prepare (never forwarded upstream), so the regex above
-            // can never see it — the prepare lane hands its identity over via
-            // Prepared.envDebug. Identity only: cmd + anchorRid + entry count.
-            if (prepared?.envDebug !== undefined) idsObj["body.x_bili_env"] = prepared.envDebug;
             // The matching ack (x-bili-ack, bili→client) is built at prepare
             // time and rides responseExtraHeaders — the upstream reply never
             // carries it, so it is recorded here too (it is the fence the

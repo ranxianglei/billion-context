@@ -3214,7 +3214,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 init.body = JSON.stringify(env);
                 if (envelopeStampedFor !== attr.sid) {
                     envelopeStampedFor = attr.sid;
-                    persistClientEvent(`dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`);
+                    persistClientEvent(`dsh-incremental: forwarding [anchor+delta] on ${fmt} wire — no envelope; legacy msg-id stamp disabled for this session`);
                 }
                 return;
             }
