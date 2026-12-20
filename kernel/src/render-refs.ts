@@ -70,10 +70,12 @@ const GT = "\x3e";
 const TAG_OPEN = LT + "acp ";
 const TAG_CLOSE = LT + "/acp" + GT;
 
-export function acpTag(ref: string, tokens: number, type: string, ts?: number): string {
+export function acpTag(ref: string, tokens: number, type: string, ts?: number, dir?: "req" | "res"): string {
   return (
     TAG_OPEN +
-    'tokens="' +
+    'dir="' +
+    (dir ?? "req") +
+    '" tokens="' +
     formatTokens(tokens) +
     '" type="' +
     type +

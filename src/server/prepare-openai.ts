@@ -46,7 +46,7 @@ import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } f
 import { SessionStore } from "../persist.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
-import { assertEnvelopeRequiredForRecord, buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { applyImageRescalePass } from "../image-rescale.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
@@ -64,7 +64,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, planProxyCreateAppend, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -110,6 +110,7 @@ export async function prepareOpenai(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
+    internalFallback: boolean,
     upstreamOrigin: string,
     nativeWindow: number,
     reasoning: CompressReasoningConfig | undefined,
@@ -204,11 +205,6 @@ export async function prepareOpenai(
     let egressBootstrap = false;
     let egressArmed = false;
     let egressServedFromLog = false;
-    // #8821: the proxy (no x-bili-plugin) full-resend turn's server-side
-    // create/append split. Undefined for plugin turns (they carry their own
-    // envelope cmd) and for title-gen / non-record turns. Set on the first
-    // record attempt so the reanchor flag and the ack agree on the cmd.
-    let proxyEgressCmd: "create" | "append" | undefined;
     // #8718 (Review B major): stamp the envelope ack only when this turn's rows
     // landed in the op-log. The record paths below swallow a concurrent-write /
     // corrupt-log failure (warn + keep the legacy outbound) — stamping an ack
@@ -495,16 +491,16 @@ export async function prepareOpenai(
         // the host echoing the server's conversation, so a divergent slot is
         // server-side drift (a tampered or lagging view), not a client edit;
         // legitimate client edits go through the egress update API
-        // (discussions/7439 ruling 5). Scope (#8880, owner decision
-        // 2026-12-18 — "egress single channel"): the PLUGIN lane is the ONE
-        // armed channel that runs this seam end-to-end (kernel input +
+        // (discussions/7439 ruling 5). Scope (#8964, superseding the #8880
+        // "egress single channel" plugin-only posture): plugin AND anonymous
+        // proxy/idle lanes alike arm this seam end-to-end (kernel input +
         // outbound), so on a faithful echo the kernel eats the log view + the
-        // fresh tail — never the raw resend. The ANONYMOUS proxy/idless lane
-        // (no plugin identity anywhere) is RECORD-ONLY (unarmed): the kernel
-        // eats its own bytes. The old
+        // fresh tail — never the raw resend; only internal-fallback lanes
+        // (memory / degraded / pi-subagent / compression-proxy) stay unarmed
+        // record-only. The old
         // worry that a swapped-in replay view
         // would double-fold the kernel's own output is answered by the
-        // machinery the plugin lane already runs in production: fold state
+        // machinery this seam already runs in production: fold state
         // lives in the block ledger (session.state/blockContents, persisted
         // for every egress-on session by #8453) and the fold carrier rows
         // are exempted from the diff gate. The unpairable degrade (legacy)
@@ -533,7 +529,7 @@ export async function prepareOpenai(
         // is on: a healthy log swap makes the client's degraded bytes inert
         // (existing rows keep their ledger ids), and the I-gate 400s a
         // content remint instead of recording it.
-        egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, pluginMode });
+        egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback });
         if (egressArmed) {
             // The single shared authority seam (egress-lane-io): latch,
             // recover, hard-fail, bootstrap / swap / legacy — one code path
@@ -929,21 +925,7 @@ export async function prepareOpenai(
         if (!isTitleGen && egressPlaneGateOn() && !(egressArmed && !egressSwapApplied)) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                // #8821: the proxy full-resend turn is split server-side into
-                // the plugin mode's create+append record shape (empty ledger →
-                // create, otherwise append anchored at the current base rid).
-                // The split is purely the server's record-side unification —
-                // the proxy client still transparently resends the full context.
                 try {
-                    // #8821: the plan runs INSIDE the try so a corrupt op-log
-                    // degrades exactly like a pre-split turn — the catch below
-                    // keeps legacy (kernel output + system injection still run),
-                    // instead of the plan's egressStateView throwing out to the
-                    // outer catch that would forward the client's raw resend with
-                    // no injection (a silent 200 degradation, review #8824).
-                    if (!pluginMode && proxyEgressCmd === undefined) {
-                        proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
-                    }
                     const view = recordEgressTurn({
                         store: st,
                         sessionId,
@@ -972,10 +954,6 @@ export async function prepareOpenai(
                     // next turn, #8738 — no silent re-anchor; 500 = a
                     // server-side record regression — a loud failure).
                     if (err instanceof EgressIdentityFaultError) {
-                        // #8552: refine to envelope_required when this turn carried NO
-                        // client id channel (no envelope, no biliMsgIds) — the host id
-                        // seam bailed. A turn that DID offer a channel keeps egress_identity.
-                        assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) }, err.message);
                         throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
                     }
                     if (err instanceof EgressInvariantFaultError) {
@@ -1236,14 +1214,6 @@ export async function prepareOpenai(
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
-                // #8821: fallback record path — compute the proxy split if the
-                // primary path (above) didn't. The primary runs its plan inside
-                // its own try, so a primary plan that threw (corrupt log) leaves
-                // proxyEgressCmd undefined and we re-plan here — degrading to
-                // "no ack" rather than leaking a raw forward.
-                if (!pluginMode && proxyEgressCmd === undefined) {
-                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
-                }
                 recordEgressTurn({
                     store: st,
                     sessionId,
@@ -1280,10 +1250,6 @@ export async function prepareOpenai(
             // #8098: hard-assertion faults propagate (400 → reanchor; 500 =
             // server-side record regression — never the warn-and-keep going).
             if (err instanceof EgressIdentityFaultError) {
-                // #8552: refine to envelope_required when this turn carried NO client
-                // id channel (no envelope, no biliMsgIds); a turn that offered one keeps
-                // egress_identity (the id was lost, not absent).
-                assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) }, err.message);
                 throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
             }
             if (err instanceof EgressInvariantFaultError) {
@@ -1330,10 +1296,10 @@ export async function prepareOpenai(
     // AND this turn's rows actually landed in the op-log (egressRecordOk): a
     // swallowed record failure must not advance the client's tail boundary past
     // unrecorded elements. The watermark headers (if any) ride alongside.
-    // #8821: the proxy turn gets the ack too — the client never reads it, but
-    // the server-side egress_base_rid pointer (buildAck's setEgressBaseRid)
-    // stays current, completing the create+append unification.
-    if ((envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk) {
+    // The armed authority turn (plugin AND proxy alike) gets the ack; the
+    // server-side egress_base_rid pointer (buildAck's setEgressBaseRid) stays
+    // current. Internal fallback lanes are unarmed and do not ack.
+    if (egressArmed && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }

@@ -88,7 +88,7 @@ test("folded session: save() records the reply once (capture orphan only, no _1 
 
     const rows = emptyRows(st, sid);
     assert.equal(rows.length, 1, `expected exactly ONE '' reply row, got ${rows.length}: ids=${JSON.stringify(rows.map((r) => JSON.parse(r.bytes).id))}`);
-    assert.deepEqual(rows.map((r) => JSON.parse(r.bytes).text), [`<acp tokens="3" type="text">m00002</acp>\nthe answer`], "#8856: the recorded reply bytes carry the record-time tag (owner assertion #1)");
+    assert.deepEqual(rows.map((r) => JSON.parse(r.bytes).text), [`<acp dir="res" tokens="3" type="text">m00002</acp>\nthe answer`], "#8856: the recorded reply bytes carry the record-time tag (owner assertion #1)");
     assert.equal(rows[0]!.rid, captureRid, "the single row carries the rid save() returned");
 });
 

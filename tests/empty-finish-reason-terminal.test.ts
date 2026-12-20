@@ -13,7 +13,7 @@ import type { Session } from "../src/session.ts";
 
 const LT = "\x3c";
 const GT = "\x3e";
-const TAG = `${LT}acp tokens="2" type="text"${GT}m00045${LT}/acp${GT}`;
+const TAG = `${LT}acp dir="req" tokens="2" type="text"${GT}m00045${LT}/acp${GT}`;
 const T1 = `${LT}acp tokens=`;
 const T2 = `"2" type="text">${"m000"}`;
 const T3 = `45${LT}/acp${GT}`;

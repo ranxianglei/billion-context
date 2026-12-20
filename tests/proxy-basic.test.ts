@@ -200,7 +200,7 @@ test("deriveSessionIdOpenai is stable for same first-user content", () => {
 
 test("ACP tag regex strips tag prefix from tool-call arguments", () => {
     const ACP_TAG_RE = /^\x3cacp [^>]*\x3e[^\x3c]*\x3c\/acp\x3e\n?/;
-    const tagged = '\x3cacp tokens="50" type="bash"\x3em00005\x3c/acp\x3e\n{"command":"echo hello"}';
+    const tagged = '\x3cacp dir="req" tokens="50" type="bash"\x3em00005\x3c/acp\x3e\n{"command":"echo hello"}';
     const stripped = tagged.replace(ACP_TAG_RE, "");
     assert.equal(stripped, '{"command":"echo hello"}');
 });

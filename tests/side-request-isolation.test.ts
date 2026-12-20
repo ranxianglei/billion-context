@@ -903,7 +903,7 @@ test("e2e: side request response still gets render-tag stripping (#460 contract)
         // Side request whose stream echoes a render tag (a model echoing the
         // compressed history into a title). The strip pipes must still run for
         // side requests — kernel state untouched, response hygiene intact.
-        const tagged = `title: ${LT}acp tokens="12" type="text"${GT}m00009${LT}/acp${GT}ok`;
+        const tagged = `title: ${LT}acp dir="req" tokens="12" type="text"${GT}m00009${LT}/acp${GT}ok`;
         const sse =
             `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m1", role: "assistant", usage: { input_tokens: SIDE_INPUT_TOKENS } } })}\n\n` +
             `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: tagged } })}\n\n` +

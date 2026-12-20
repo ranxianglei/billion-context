@@ -46,7 +46,7 @@ import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectGoogleTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
@@ -88,6 +88,7 @@ export async function prepareGoogle(
     log: (level: string, msg: string) => void,
     session: Session,
     pluginMode: boolean,
+    internalFallback: boolean,
     nativeWindow: number,
     model: string | undefined,
     stream: boolean,
@@ -135,11 +136,9 @@ export async function prepareGoogle(
     // boundary and re-appends the tail next turn → self-heal (create is fenced
     // on a non-empty ledger, so re-append — not re-create — is the recovery).
     let egressRecordOk = false;
-    // #8821: the proxy (no x-bili-plugin) full-resend turn's server-side
-    // create/append split. Undefined for plugin turns / title-gen. Set on the
-    // first record attempt so the reanchor flag and the ack agree. Function
-    // scope (like egressRecordOk) so BOTH the record block and the ack see it.
-    let proxyEgressCmd: "create" | "append" | undefined;
+    // #8964: function-level so the ack (outside the request try-block below) can read it;
+    // the armed flag itself is set inside the try via egressAuthorityArmed(...).
+    let egressArmed = false;
     let toolsOut: GoogleTool[] | undefined = parsed.tools;
 
     const genConfig = parsed.generationConfig;
@@ -303,14 +302,13 @@ export async function prepareGoogle(
         // let the kernel eat client bytes on recorded-only turns). Unreadable
         // flow → hard fail (reject), never a silent legacy run.
         let egressAuth: EgressAuthorityOutcome | null = null;
-        let egressArmed = false;
         let egressSwapApplied = false;
         if (!isTitleGen && egressPlaneGateOn()) {
-            // Single egress channel (#8880): only the PLUGIN lane arms the
-            // authority seam. Anonymous proxy/idless turns are unarmed
-            // record-only (the kernel runs on their bytes, the permissive diff
-            // still records).
-            egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, pluginMode });
+            // One egress seam for every lane (#8964): plugin AND anonymous
+            // proxy/idle alike arm it; only internal-fallback lanes (memory /
+            // degraded / pi-subagent / compression-proxy) stay unarmed
+            // record-only (the permissive diff still records them).
+            egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -572,12 +570,6 @@ export async function prepareGoogle(
             // unadvanced). Skip the write; the turn keeps its default
             // outbound and the retry self-heals.
             if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
-                // #8821: the proxy full-resend turn is split server-side into
-                // the plugin mode's create+append record shape (empty ledger →
-                // create, otherwise append anchored at the current base rid).
-                if (!pluginMode && proxyEgressCmd === undefined) {
-                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
-                }
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
@@ -587,9 +579,6 @@ export async function prepareGoogle(
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
-                    // #8552: pass the client-identity channel state so the record catch can
-                    // refine egress_identity → envelope_required when this turn had NO channel.
-                    idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
                     // #8921 (source-based): the kernel's own truncation latch → rids, so the
                     // armed U-gate exempts the kernel's emergency truncation by provenance.
                     truncatedRids: egressTruncationRids(session.state),
@@ -709,10 +698,10 @@ export async function prepareGoogle(
     // boundary and re-appends (#8738 keeps the ack; a create on a live ledger is
     // fenced — never a silent re-create).
     let googleResponseHeaders: Record<string, string> | undefined;
-    // #8821: the proxy turn gets the ack too — the client never reads it, but
-    // the server-side egress_base_rid pointer (buildAck's setEgressBaseRid)
-    // stays current, completing the create+append unification.
-    if ((envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk) {
+    // The armed authority turn (plugin AND proxy alike) gets the ack; the
+    // server-side egress_base_rid pointer (buildAck's setEgressBaseRid) stays
+    // current. Internal fallback lanes are unarmed and do not ack.
+    if (egressArmed && egressRecordOk) {
         const ack = buildAck(sessionId);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }

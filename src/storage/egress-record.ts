@@ -304,11 +304,11 @@ function egressContentKey(bytes: string): string | undefined {
     return egressStableStringify(rec);
 }
 /** Pull the canonical content-hash id (`bytes.id`) out of a recorded row's
- *  bytes. Used by the record-at-generation reconcile pass: an orphan row is
- *  stored with an EMPTY msgid but its canonical id in bytes.id, so when the
- *  client echoes the row back the kernel-minted `h_…` msgid can be matched
- *  against this value and blanked. Returns undefined for non-object bytes
- *  (the system row) or rows without a string id. */
+ *  bytes. Used by the identity-only reconcile pass (#8953): the bytes id is
+ *  the row's identity handle — an `r<rid>` id binds an echoed row to its
+ *  ledger row, an `h_` id is a hard fault (broken identity chain), and a
+ *  missing id means the row carries no identity at all. Returns undefined for
+ *  non-object bytes (the system row) or rows without a string id. */
 function egressRowBytesId(bytes: string): string | undefined {
     if (typeof bytes !== "string" || bytes.length === 0 || bytes.charCodeAt(0) !== 123 /* '{' */) return undefined;
     let obj: unknown;
@@ -321,69 +321,117 @@ function egressRowBytesId(bytes: string): string | undefined {
     const id = (obj as Record<string, unknown>).id;
     return typeof id === "string" && id.length > 0 ? id : undefined;
 }
-/** The ClusterCounter-suffix-free BASE of a kernel h_ id: `h_<16hex>[_N]` →
- *  `h_<16hex>`. The generation-side orphan records the BASE id (baseIdOfCore),
- *  while the echoed row's msgid carries whatever `_<N>` ordinal the next
- *  converter pass assigned over the WHOLE resent conversation — the two counts
- *  need not agree, so the reconcile compares BASES. The base is a content
- *  hash, so base-matching is content-exact (distinct content → distinct base);
- *  the `_<N>` suffix only ever disambiguates duplicate content. */
-const EGRESS_H_BASE_RE = /^(h_[0-9a-f]{16})(?:_\d+)?$/;
-function egressHBase(id: string): string {
-    const m = EGRESS_H_BASE_RE.exec(id);
-    return m !== null ? m[1]! : id;
-}
-/** Record-at-generation reconcile pass. An assistant response recorded the
- *  moment it was generated (before the client ever sees it) is stored with an
- *  EMPTY msgid — the server has no client identity for it yet, and the
- *  kernel's self-generated `h_…` content-hash id is forbidden on the op log
- *  (#8452). When the NEXT turn echoes that row back, the kernel mints its
- *  `h_…` id from the content and the client sends it as the row's msgid. This
- *  pass blanks that echoed msgid WHEN — and ONLY when — it equals the
- *  bytes.id of a recorded empty-msgid orphan: the structural-key match then
- *  treats the echoed row as the SAME row (no spurious U/I), and the `h_…` id
- *  never reaches the log. Narrow by construction: an echoed `h_…` with no
- *  recorded orphan counterpart is left untouched, so the #8098-7/-8 hard
- *  fault (a degraded/disconnected turn's self-hash with nothing to reconcile
- *  against) still fires downstream.
- * 2026-12-16 (#8774): the `direction` column now carries the req/res meaning
- * EXPLICITLY — the msgid "" sentinel means only "no client identity" (a
- * server-generated orphan AND an idless client row alike). This pass stays
- * exactly as narrow as before: an idless lane's rows carry no client identity to match on (#8856: their text now carries the record-time rid tag too, but a text tag is server metadata, not an identity channel),
- * so bytes.id remains the only handle that recognizes an echoed row — and it
- * must keep matching BOTH kinds (narrowing it to 'res' rows would fault every
- * idless session's echo with a 400). The matched row keeps the orphan's
- * recorded direction ('res') — the diff emits no op for it, so a row's birth
- * direction is never rewritten. Mutates `next` in place. */
-function reconcileEchoedOrphans(prev: EgressViewRow[], next: EgressViewRow[]): void {
-    // #8908 (rid-only identity): the echoed orphan's msgid is DEMOTED TO "" by
-    // buildEgressViewRows (an h_ elementId never survives to the row's msgid),
-    // so the old msgid-based match no longer fires. Match by the canonical
-    // bytes.id (the content hash, the orphan's only handle) instead and ADOPT the
-    // recorded orphan's rid AND direction, so the rid-only upsert binds the echoed
-    // row back to the SAME row (bytes equal → no op). The direction must be adopted
-    // too: a server-minted reply is recorded 'res' (orphan), but the client's echo
-    // arrives as an ordinary assistant message buildEgressViewRows stamps 'req' —
-    // without adopting 'res' the bind's direction guard rejects it and the echo
-    // re-enters fresh. The h_ id still never reaches the log.
-    const orphansByHBase = new Map<string, { rid: number; direction: "req" | "res" }>();
+/** #8953 (owner ruling 2026-12-19): identity-only absorption — no content
+ *  guessing, no orphan pool. A resent entry is absorbed back onto its ledger
+ *  row ONLY through a server identity channel: the leading rid tag
+ *  (declaredRid) or a server-issued `r<rid>` bytes.id — content is used solely
+ *  as a CONFIRMATION (drift → not absorbed). The three content-guessing
+ *  fallbacks are retired:
+ *   - the h_ fingerprint "orphan pool" and the h_ full-table content match: an
+ *     h_ id in the echo stream means the identity chain broke (ingress stamps
+ *     r<rid>, never h_) → hard fault, never a guess at which row it is;
+ *   - the client-id absorption branch: a client id is not a server identity —
+ *     such rows flow to the diff as ordinary entries.
+ *  A row with NO identity at all (no rid tag, no bytes id) is a hard fault too:
+ *  the ledger never receives a "looks successful" row it cannot locate. The
+ *  matched row keeps the recorded direction — the diff emits no op for it, so
+ *  a row's birth direction is never rewritten. Mutates `next` in place. */
+function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: EgressViewRow[]): void {
+    const prevByRid = new Map<number, EgressViewRow>();
     for (const row of prev) {
-        if (row.msgid === "" && typeof row.rid === "number" && row.rid >= 1) {
-            const bid = egressRowBytesId(row.bytes);
-            if (bid !== undefined) orphansByHBase.set(egressHBase(bid), { rid: row.rid, direction: row.direction ?? "res" });
-        }
+        if (typeof row.rid === "number" && row.rid >= 1 && !prevByRid.has(row.rid)) prevByRid.set(row.rid, row);
     }
-    if (orphansByHBase.size === 0) return;
+    // Owner directive 2026-12-19 (no echo in the ledger): a row that comes back
+    // declaring its rid in the leading tag — or an untagged full-resend row
+    // whose content equals a live row once the tag layer and the server-managed
+    // id are ignored — IS that live row. Adopt the recorded row's identity
+    // (rid, msgid, direction) AND bytes, so the rid-only upsert sees an
+    // identical row and emits nothing: the echoed prefix is cut away by rid,
+    // only the fresh tail enters.
+    const consumedPrev = new Set<number>();
     for (const row of next) {
-        if (row.msgid === EGRESS_SYSTEM_MSGID || row.declaredRid !== undefined) continue;
-        const bid = egressRowBytesId(row.bytes);
-        if (bid === undefined || !EGRESS_H_ROOT_RE.test(bid)) continue;
-        const orphan = orphansByHBase.get(egressHBase(bid));
-        if (orphan !== undefined) {
-            row.msgid = "";
-            row.rid = orphan.rid;
-            row.direction = orphan.direction;
+        if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
+        if (row.declaredRid !== undefined) {
+            const hit = prevByRid.get(row.declaredRid);
+            if (hit === undefined || consumedPrev.has(hit.rid!) || hit.msgid === EGRESS_SYSTEM_MSGID) continue;
+            // #8908 migration (review Finding 1): a res row recorded BEFORE the
+            // `dir` attribute carries a dir-less tag; echoed back it computes
+            // direction "req" (buildEgressViewRows), so the direction guard below
+            // would reject it and re-record a duplicate res row. A row that
+            // DECLARES a res ledger row's rid and content-matches it IS that res
+            // row coming home — absorb it (adopt 'res'). A req migration's ledger
+            // row is 'req', so it is NOT absorbed here and still reaches the diff
+            // as a U op (#8781 convergence guarantee preserved).
+            if (hit.direction === "res" && egressEchoContentEq(hit.bytes, row.bytes)) {
+                row.rid = hit.rid;
+                row.msgid = hit.msgid;
+                row.direction = hit.direction;
+                row.bytes = hit.bytes;
+                consumedPrev.add(hit.rid!);
+                continue;
+            }
+            if (hit.direction !== undefined && row.direction !== undefined && hit.direction !== row.direction) continue;
+            // #8908: ONLY a res echo is absorbed here. A req row coming back
+            // (including a legacy h_→r<rid> id migration) is a real event the
+            // diff must handle (a U op, exempted by isServerIdMigrationU) — not
+            // an echo to swallow. Absorbing req rows would erase the migration U
+            // and break the #8781 convergence guarantee.
+            if (row.direction !== "res") continue;
+            if (!egressEchoContentEq(hit.bytes, row.bytes)) continue;
+            row.rid = hit.rid;
+            row.msgid = hit.msgid;
+            row.direction = hit.direction ?? row.direction;
+            row.bytes = hit.bytes;
+            consumedPrev.add(hit.rid!);
+            continue;
         }
+        // #8953 (owner ruling 2026-12-19): identity is the ONLY absorption
+        // channel — the three content-guessing fallbacks are gone.
+        const bid = egressRowBytesId(row.bytes);
+        if (bid === undefined && row.msgid === "") {
+            // No identity at all: no rid tag, no bytes id, no client msgid.
+            // A row like this has no business in the echo stream — throwing
+            // beats recording a row the ledger can never locate (#8953 point 3).
+            throw new EgressIdentityFaultError(
+                `session ${sessionId}: echo row carries no identity at all (no rid tag, no bytes id, msgid "") — refusing to record or guess which row it is (#8953)`,
+            );
+        }
+        if (bid !== undefined && EGRESS_H_ROOT_RE.test(bid)) {
+            // #8953 point 1: an h_ content-hash id in the echo stream means the
+            // identity chain broke — ingress stamps r<rid>, never h_. Hard
+            // fault; the retired "orphan pool" never guessed the row back.
+            throw new EgressIdentityFaultError(
+                `session ${sessionId}: echo row carries a content-hash id (${bid}) — row identity is the server-issued r<rid>; an h_ means the identity chain broke and there is no fingerprint fallback (#8953)`,
+            );
+        }
+        // #8908 requirement 2.3 (server split-accept located BY RID, never
+        // "一股脑全收"): a resend is absorbed ONLY when it carries a
+        // server-issued `r<rid>` id, content used solely as confirmation. A
+        // client id (u1), a flow placeholder (acp_flow), or any other id marks
+        // a NEW message flowing to the diff; content-matching those would
+        // swallow a fresh row that merely duplicates an existing line's text
+        // (a user repeating "yes", re-reading the same file, an identical tool
+        // result), corrupting it (old id + doubled tag) or silently dropping it
+        // (ledger/host divergence → a later base handshake 400s the session).
+        if (bid !== undefined && EGRESS_R_ROOT_RE.test(bid)) {
+            // Server-issued r<rid>: bind to THAT exact ledger row by rid, confirm
+            // by content (drift → not absorbed). Keeps the #8781 h_→r<rid> id
+            // migration exemption (its incoming row carries r<rid>).
+            const hit = prevByRid.get(Number(bid.slice(1)));
+            if (hit !== undefined && hit.msgid !== EGRESS_SYSTEM_MSGID && !consumedPrev.has(hit.rid!) && egressEchoContentEq(hit.bytes, row.bytes)) {
+                row.rid = hit.rid;
+                row.msgid = hit.msgid;
+                row.direction = hit.direction ?? row.direction;
+                row.bytes = hit.bytes;
+                consumedPrev.add(hit.rid!);
+            }
+        }
+        // #8953 point 2: a client-id row (u1, a1, …) gets NO special absorption —
+        // it flows to the diff as an ordinary entry (the per-row upsert binds by
+        // rid; a fresh client-id row records fresh). A placeholder-id row
+        // (acp_flow…) keeps its placeholder handle and also flows to the diff as
+        // a new row (Finding 2: a genuinely new row duplicating existing text is
+        // recorded fresh, never content-absorbed).
     }
 }
 function assertEgressOpsInvariants(
@@ -513,6 +561,17 @@ function egressDeclaredRid(text: string): number | undefined {
     return typeof rid === "number" && Number.isInteger(rid) && rid >= 1 ? rid : undefined;
 }
 
+/** Owner directive 2026-12-19: the leading acp tag carries the row's direction
+ *  (`dir="res"` on server-captured response rows; absent / `dir="req"` on
+ *  request rows). An echoed line that still carries its `dir="res"` tag is a
+ *  response row coming back — the server reads the direction off the tag so
+ *  the echo binds the res row instead of re-entering as a request row. */
+function egressDeclaredDirection(text: string): "req" | "res" | undefined {
+    const m = LEADING_ACP_TAG_RE.exec(text);
+    if (m === null) return undefined;
+    return /\bdir="res"/.test(m[0]) ? "res" : /\bdir="req"/.test(m[0]) ? "req" : undefined;
+}
+
 /** Build this turn's view rows: [system?] + one row per conversation
  * message. Deterministic over (ids, roles, texts): same inputs → same rows
  * (byte-equal), which is what makes the next diff sparse. `tokens` is a
@@ -605,6 +664,16 @@ export function buildEgressViewRows(
         // id, an h_ fingerprint, or an acp_flow placeholder leave rid unset and
         // enter fresh. partNum (`#pN`) is already split off by elementOfCore.
         const serverRid = EGRESS_R_ROOT_RE.test(elementId) ? Number(elementId.slice(1)) : undefined;
+        const declaredRid = egressDeclaredRid(text);
+        const declaredDir = egressDeclaredDirection(text);
+        // Owner directive 2026-12-19 (#8908): ONLY a res row's bytes id is
+        // canonicalized to `r<rid>` (a res row's identity is its rid, never a
+        // content hash). A req row keeps the id the client/kernel gave it — a
+        // legacy h_ fingerprint must survive so the #8781 h_→r<rid> id
+        // migration still records as a U (exempted, not faulted).
+        if (declaredRid !== undefined && msgid === "" && !m.orphan && declaredDir === "res") {
+            (record as { id?: unknown }).id = `r${declaredRid}`;
+        }
         rows.push({
             // Record-at-generation orphans carry NO msgid (the client has not
             // echoed them yet; the `h_…` self-hash is forbidden on the log by
@@ -623,12 +692,12 @@ export function buildEgressViewRows(
             // from the msgid "" sentinel (that sentinel means only "no client
             // identity"): the server capture path (orphan) produces 'res',
             // everything the client sent is 'req'.
-            direction: m.direction ?? (m.orphan ? "res" : "req"),
+            direction: m.direction ?? (m.orphan ? "res" : declaredDir ?? "req"),
             // #8774: the rid this row's text DECLARES in its own leading acp
             // tag (the tag stampEgressOpCitations mints from the row's rid at
             // record time — #8759, #8856). Transient — never recorded: the
             // diff's rid-first pass reads it before any content comparison.
-            declaredRid: egressDeclaredRid(text),
+            declaredRid,
             bytes: JSON.stringify(record),
         });
     }
@@ -926,6 +995,27 @@ function egressStripLeadingTagText(text: string): string {
     }
 }
 
+/** Echo comparison: content-equal ignoring the tag layer AND the server-managed
+ *  id (h_ / acp_flow / r<rid>) — an echoed line re-hashed by the kernel differs
+ *  from the ledger row only in that transient fingerprint (a res row's id is
+ *  r<rid>; the echo's is whatever the kernel minted). */
+function egressEchoContentEq(a: string, b: string): boolean {
+    const normalize = (raw: string): string | undefined => {
+        let p: unknown;
+        try { p = JSON.parse(raw); } catch { return undefined; }
+        if (typeof p !== "object" || p === null || Array.isArray(p)) return undefined;
+        const rec = { ...(p as Record<string, unknown>) };
+        const id = rec.id;
+        if (typeof id === "string" && (EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
+        const t = rec.text;
+        if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
+        return JSON.stringify(rec);
+    };
+    const na = normalize(a);
+    const nb = normalize(b);
+    return na !== undefined && nb !== undefined && na === nb;
+}
+
 /** Two recorded rows' bytes are CONTENT-equal when their JSON objects agree
  *  after every leading citation tag is stripped from the text — the tag layer
  *  (additive, record-time, this server's own) never counts as content drift.
@@ -974,6 +1064,14 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
             );
         }
         const rec = egressParseOpRecord(sessionId, op);
+        // Owner directive (2026-12-19): a res row's identity is the server
+        // rid (`r<rid>`), never a content hash — the h_ fingerprint the
+        // reply capture used to carry in bytes.id is rewritten here, the one
+        // place where the row's rid is known.
+        const dir: "req" | "res" = op.type === "I" && op.direction === "res" ? "res" : "req";
+        if (dir === "res" && typeof rec.id === "string" && rec.id !== `r${op.rid}`) {
+            rec.id = `r${op.rid}`;
+        }
         // #8856 exemption: a tool-call core's text IS its wire arguments —
         // every wire parser sets it that way (kernel/src/wire/openai.ts emits
         // `arguments: m.text`; the responses/anthropic/google parsers do the
@@ -984,10 +1082,14 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         if (rec.contentType === "tool-call") continue;
         const text = typeof rec.text === "string" ? rec.text : "";
         const leading = LEADING_ACP_TAG_RE.exec(text);
-        if (leading !== null && refToIndex(leading[1]!) === op.rid) continue; // already canonical — byte-identical
+        // Already canonical: same rid and the right direction. A req tag without
+        // a dir attribute (rows recorded before the dir attribute existed) is
+        // still canonical — never restamp a frozen row (that would be a U).
+        if (leading !== null && refToIndex(leading[1]!) === op.rid && (dir === "req" || leading[0].includes(`dir="res"`))) continue;
+        const body = leading !== null && refToIndex(leading[1]!) === op.rid ? text.slice(leading[0].length) : text;
         const ref = indexToRef(op.rid);
-        const tokens = defaultCountTokens(text) + thinkingTokenValue(rec.thinkingTokens as number | undefined);
-        const stampedText = `${acpTag(ref, tokens, classifyType(rec as unknown as CoreMessage))}\n${text}`;
+        const tokens = defaultCountTokens(body) + thinkingTokenValue(rec.thinkingTokens as number | undefined);
+        const stampedText = `${acpTag(ref, tokens, classifyType(rec as unknown as CoreMessage), undefined, dir)}\n${body}`;
         op.bytes = JSON.stringify({ ...rec, text: stampedText });
         if (op.type === "I") op.tokens = Math.max(1, Math.ceil(stampedText.length / 4));
     }
@@ -1109,11 +1211,10 @@ export function recordEgressTurn(args: {
     // (client msgid pinned onto rows vs server rid). Row identity is the rid
     // alone now; buildEgressViewRows demotes hash ids to the "" sentinel.
     const next = buildEgressViewRows(conversation, systemText);
-    // Record-at-generation reconcile: blank an echoed `h_…` msgid that matches
-    // a previously recorded empty-msgid orphan (bytes.id) so it stays the same
-    // row and the self-hash never reaches the op log (#8452). Narrow — only
-    // rows with a recorded orphan counterpart.
-    reconcileEchoedOrphans(prev, next);
+    // #8953 identity-only reconcile: absorb a resend onto its ledger row by rid
+    // ONLY (leading rid tag or r<rid> bytes.id, content as confirmation). An h_
+    // id or an identity-less row is a hard fault — no content-guessing fallback.
+    reconcileEchoedOrphans(sessionId, prev, next);
     // #8767 (owner ruling 2026-12-17): the ledger freeze (applyEgressFreeze)
     // is retired — row identity is the rid alone. The diff's rid-first pass
     // (#8774) + structural matching locate the rows; the no-U contract below
@@ -1337,17 +1438,18 @@ export function recordEgressTurn(args: {
 /** Record-at-generation seam: persist a server-generated assistant response
  *  into the egress flow the moment it is minted — before the client echoes it
  *  back. The row lands with an empty msgid (the kernel `h_…` self-hash is
- *  forbidden on the log by #8452), the canonical content hash living only in
- *  `bytes.id`. The next turn's `reconcileEchoedOrphans` matches the echoed
- *  `h_…` row to this orphan by content and blanks it, so the response never
- *  faults on the identity guard and never duplicates a row.
+ *  forbidden on the log by #8452); the stamp pass canonicalizes its bytes.id
+ *  to the server-issued `r<rid>`, so the next turn's echo comes back carrying
+ *  that rid and `reconcileEchoedOrphans` binds it BY RID (content as
+ *  confirmation only, #8953) — the response never faults on the identity
+ *  guard and never duplicates a row.
  *
  *  Appends a single row on top of the current flow view; it deliberately does
  *  NOT run the turn invariants (the row is new and an empty msgid already
- *  passes #8452). Idempotency is the reconcile's job (the echoed row matches
- *  this orphan), not this function's. Throws only on a genuine storage fault;
- *  callers wrap in try/catch so a recording failure never breaks the response
- *  path. */
+ *  passes #8452). Idempotency is the stamp pass's content-equality check (a
+ *  re-save of the same reply is skipped), not this function's. Throws only on
+ *  a genuine storage fault; callers wrap in try/catch so a recording failure
+ *  never breaks the response path. */
 export function recordEgressGenerationOrphanEx(args: {
     store: EgressOpLogStore;
     sessionId: string;
@@ -1371,22 +1473,13 @@ export function recordEgressGenerationOrphanEx(args: {
     // tag, the retry's freshly-built row does not; equality ignores the tag
     // layer. The id needle keeps the scan cheap (string includes over the
     // view); content equality only runs on id-matching rows.
-    const orphanId = (() => {
-        try {
-            const parsed = JSON.parse(orphanRow.bytes) as { id?: unknown };
-            return typeof parsed.id === "string" ? parsed.id : null;
-        } catch {
-            return null;
-        }
-    })();
-    const orphanIdNeedle = orphanId === null ? null : `"id":${JSON.stringify(orphanId)}`;
+    // The stored row's id was rewritten to `r<rid>` at stamp time (owner
+    // directive 2026-12-19: a res row's identity is its rid), so the retry's
+    // content compare ignores the server-managed id (egressEchoContentEq).
+    // distinctGeneration (#8944): a new response occurrence needs its own RID
+    // even for identical prose — skip the idempotency skip then.
     if (!args.distinctGeneration &&
-        prev.some(
-            (r) =>
-                r.bytes === orphanRow.bytes ||
-                (orphanIdNeedle !== null && r.bytes.includes(orphanIdNeedle) && egressRecordBytesContentEq(r.bytes, orphanRow.bytes)),
-        )
-    ) {
+        prev.some((r) => r.bytes === orphanRow.bytes || egressEchoContentEq(r.bytes, orphanRow.bytes))) {
         return null;
     }
     const before = args.beforeRid === undefined ? prev.length : prev.findIndex((row) => row.rid === args.beforeRid);
@@ -1480,7 +1573,7 @@ export function updateEgressOrphanRowBytes(args: {
     nowMs: number;
 }): boolean {
     const prev = args.store.egressStateView(args.sessionId);
-    const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
+    const built = buildEgressViewRows([{ ...args.message, id: `r${args.rid}`, orphan: true }], undefined);
     const fullRow = built[0];
     if (fullRow === undefined) return false;
     let found = false;

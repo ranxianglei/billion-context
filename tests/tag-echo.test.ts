@@ -13,7 +13,7 @@ import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { degenerateTurnWarning, isMaxOutputReason } from "../src/degenerate-turn.ts";
 
-const TAG = (ref: string, tokens = 177) => `\x3cacp tokens="${tokens}" type="text">${ref}\x3c/acp>`;
+const TAG = (ref: string, tokens = 177) => `\x3cacp dir="req" tokens="${tokens}" type="text">${ref}\x3c/acp>`;
 const LT = "\x3c";
 const OPEN = `${LT}acp `;
 const CLOSE = `${LT}/acp>`;
@@ -114,7 +114,7 @@ test("stripAcpTags: long paired content keeps content, strips tags", () => {
 // tail as content instead of holding/dropping it.
 test("stripAcpTags: malformed close (missing >) does not eat following content (#644)", () => {
     const content = "这是真实的正文内容，不应被过滤器吃掉。".repeat(12);
-    const malformed = `${LT}acp tokens="245" type="text">m01998${LT}/acp` + content;
+    const malformed = `${LT}acp dir="req" tokens="245" type="text">m01998${LT}/acp` + content;
     const out = stripAcpTags(malformed);
     // #2862 behavior change (was: ref+close survived as visible residue):
     // the attested echo makes the ref glued to the unterminated close head a
@@ -125,7 +125,7 @@ test("stripAcpTags: malformed close (missing >) does not eat following content (
 
 test("streaming filter matches stripAcpTags for a malformed close at every split position (#644)", () => {
     const content = "这是真实的正文内容，不应被过滤器吃掉。".repeat(12);
-    const full = `${LT}acp tokens="245" type="text">m01998${LT}/acp` + content;
+    const full = `${LT}acp dir="req" tokens="245" type="text">m01998${LT}/acp` + content;
     const expected = stripAcpTags(full);
     for (let split = 0; split <= full.length; split++) {
         const f = createTagEchoFilter();
@@ -147,7 +147,7 @@ test("stripAcpTags: short truncated close at end is still dropped (#644 bound)",
 // bug on their own — this is the shape that ate the real prose.
 test("stripAcpTags: malformed close with trailing space does not eat following content (#644 incident shape)", () => {
     const content = "这是真实的正文内容，不应被过滤器吃掉。".repeat(12);
-    const malformed = `${LT}acp tokens="245" type="text">m01998${LT}/acp ` + content;
+    const malformed = `${LT}acp dir="req" tokens="245" type="text">m01998${LT}/acp ` + content;
     const out = stripAcpTags(malformed);
     // Same #2862 evolution as the no-whitespace variant above.
     assert.equal(out, " " + content, "dead unit dies whole; real content survives byte-exact");
@@ -155,7 +155,7 @@ test("stripAcpTags: malformed close with trailing space does not eat following c
 
 test("streaming filter matches stripAcpTags for the incident-shape malformed close at every split position (#644)", () => {
     const content = "这是真实的正文内容，不应被过滤器吃掉。".repeat(12);
-    const full = `${LT}acp tokens="245" type="text">m01998${LT}/acp ` + content;
+    const full = `${LT}acp dir="req" tokens="245" type="text">m01998${LT}/acp ` + content;
     const expected = stripAcpTags(full);
     for (let split = 0; split <= full.length; split++) {
         const f = createTagEchoFilter();
@@ -176,7 +176,7 @@ test("streaming filter matches stripAcpTags for every split position", () => {
         `first ${TAG("m1")} mid prose ${TAG("m2")} last`,
         `好的 ${TAG("m00155")}${TAG("m00155", 44)}${TAG("m00156", 33)} 另外 5 < 6 成立${TAG("m00157")}完毕`,
         `typo ${LT}acpi tokens="36" type="text"\x3em00473${LT}/acpi\x3e tail`,
-        `mixed ${LT}acp tokens="36" type="text"\x3em00473${LT}/acip\x3e tail`,
+        `mixed ${LT}acp dir="req" tokens="36" type="text"\x3em00473${LT}/acip\x3e tail`,
         `rev ${LT}apic tokens="9" type="text"\x3em001${LT}/acp\x3e tail`,
         `safe #include ${LT}acpi/acpi.h\x3e and ${LT}caption\x3ex${LT}/caption\x3e ${LT}app id="1"\x3erun${LT}/app\x3e`,
         `${OPEN}tokens="1" type="text">${"Z".repeat(30)}${CLOSE}`,
@@ -552,9 +552,9 @@ test("streaming strips a nested bare open inside an attrs payload like whole-tex
 test("streaming matches whole-text for nested structures inside attrs payloads (#4169)", () => {
     const shapes = [
         `A ${OPEN}tokens="1" type="text">x${LT}acp>y${CLOSE}z${CLOSE}B.`,
-        `A ${OPEN}tokens="1" type="text">x${LT}acp tokens="2">y${CLOSE}z${CLOSE}B.`,
+        `A ${OPEN}tokens="1" type="text">x${LT}acp dir="req" tokens="2">y${CLOSE}z${CLOSE}B.`,
         `A ${OPEN}tokens="1" type="text">${LT}acp>m00001${CLOSE}${CLOSE}B.`,
-        `A ${OPEN}tokens="1" type="text">x${LT}acp tokens="2 y${CLOSE}z`,
+        `A ${OPEN}tokens="1" type="text">x${LT}acp dir="req" tokens="2 y${CLOSE}z`,
     ];
     for (const full of shapes) {
         const expected = stripAcpTags(full);
@@ -671,7 +671,7 @@ test("mayStartRenderTag engages on complete tags and tag-head tails, not prose",
 
 test("stripAcpTags removes typo'd acplike render tags (#673)", () => {
     assert.equal(stripAcpTags(`${LT}acpi tokens="36" type="text"\x3em00473${LT}/acpi\x3e`), "");
-    assert.equal(stripAcpTags(`before ${LT}acp tokens="2" type="text"\x3em00473${LT}/acip\x3e after`), "before  after");
+    assert.equal(stripAcpTags(`before ${LT}acp dir="req" tokens="2" type="text"\x3em00473${LT}/acip\x3e after`), "before  after");
     for (const name of ["acpi", "acip", "apic", "cap", "cpa", "pac", "pca"]) {
         assert.equal(stripAcpTags(`${LT}${name} tokens="1" type="text"\x3em00473${LT}/${name}\x3e`), "", name);
     }
@@ -1067,9 +1067,9 @@ test("#2348 pain-point corpus: zero markup reaches the client; stream == whole-t
 // mode, not just the strip: output must equal the clean truth byte-for-byte.
 test("#2348 self-closing forms keep all following prose byte-for-byte (pre-fix swallow-loss mode)", () => {
     const cases: Array<[string, string]> = [
-        ["attr-selfclose mid-prose", `先说结论：缓存层没问题。\n\n${LT}acp tokens="12" type="text"/\x3e\n\n真正的原因在序列化那一环，下面展开。`],
+        ["attr-selfclose mid-prose", `先说结论：缓存层没问题。\n\n${LT}acp dir="req" tokens="12" type="text"/\x3e\n\n真正的原因在序列化那一环，下面展开。`],
         ["bare selfclose line-head", `${LT}acp/\x3e\n第二点，重试风暴来自上游限流而不是本地。`],
-        ["mixed shapes one message", `核对完毕。\n${LT}acp tokens="38" string="true"\x3em00282${LT}/acp\x3e \n中间还夹了一个 ${LT}acp tokens="0" type="text"/\x3e 之类的残留。\n总之结论不变：先修序列化。`],
+        ["mixed shapes one message", `核对完毕。\n${LT}acp dir="req" tokens="38" string="true"\x3em00282${LT}/acp\x3e \n中间还夹了一个 ${LT}acp dir="req" tokens="0" type="text"/\x3e 之类的残留。\n总之结论不变：先修序列化。`],
         ["H-class attr drift", `${LT}acp test="m00430"/\x3e\n收到，继续执行。`],
     ];
     for (const [label, input] of cases) {
