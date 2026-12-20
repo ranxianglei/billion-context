@@ -810,9 +810,20 @@ export function upsertEgressRows(
             prevByRid.set(r.rid, r);
         }
     }
+    // #8970: positional tail binding. The non-system prev rows in conversation
+    // order. A next row with NO rid signal at all (no declared acp tag, no
+    // server-issued r<rid>) is a resend whose element id changed; when the
+    // ledger row at the SAME position is still unconsumed, it IS that row's
+    // previous version. Bind by position (same rid, bytes swap -> U), never by
+    // msgid — the client edited the row and re-sent it, and a resend must not
+    // mint a second number for the same slot. Direction + fork-cutoff guards
+    // still apply; only the msgid guard is relaxed (owner: dedup by ORDER, not
+    // by msgid/hash). Rows with a rid signal keep the strict msgid bind above.
+    const prevNS: EgressViewRow[] = prev.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
     const consumed = new Set<number>();
     const ops: EgressOp[] = [];
     let last: number | null = null;
+    let nextNS = 0;
     for (const r of next) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             // System row (rid 0): the positional carrier, never retired. A
@@ -832,6 +843,8 @@ export function upsertEgressRows(
             last = 0;
             continue;
         }
+        const idx = nextNS;
+        nextNS++;
         // Bind by rid: the declared acp tag first, else the server-issued
         // r<rid> the ingress stamped. No rid → the row enters fresh (I).
         const bindRid = r.declaredRid ?? r.rid;
@@ -858,6 +871,41 @@ export function upsertEgressRows(
                     last = boundRid;
                     if (existing.bytes !== r.bytes) {
                         const u: UpdateOp = { type: "U", rid: boundRid, msgid: r.msgid, bytes: r.bytes };
+                        if (r.role !== undefined) u.role = r.role;
+                        ops.push(u);
+                    }
+                    bound = true;
+                }
+            }
+        }
+        // #8970: positional tail binding. A row with NO rid signal at all
+        // (bindRid === undefined — no declared acp tag, no server-issued r<rid>)
+        // is a resend whose element id changed. When the ledger row at the SAME
+        // conversation position is still unconsumed, it IS that row's previous
+        // version: bind by position (same rid, bytes swap -> U). This is the
+        // owner's "dedup by ORDER, not msgid/hash" — the msgid guard above is
+        // deliberately NOT applied here (the edit changed the id), but the
+        // direction + fork-cutoff guards still are. Rows that carry a rid signal
+        // never reach this branch, so forged/stale tags, trims and appends keep
+        // their strict bind / fresh-I behavior.
+        if (!bound && bindRid === undefined) {
+            const cand = idx < prevNS.length ? prevNS[idx] : undefined;
+            if (cand !== undefined && !consumed.has(cand.rid!)) {
+                const pd = cand.direction;
+                const cut = opts?.matchCutoffRid;
+                const dirOk = pd === undefined || r.direction === undefined || pd === r.direction;
+                const cutOk = cut === undefined || cut <= 0 || typeof cand.rid !== "number" || cand.rid <= cut;
+                if (dirOk && cutOk) {
+                    const boundRid = cand.rid!;
+                    r.rid = boundRid;
+                    consumed.add(boundRid);
+                    last = boundRid;
+                    if (cand.bytes !== r.bytes) {
+                        // msgid is immutable per rid — egressReplay cross-checks it
+                        // (a U naming a different msgid than the stored row is
+                        // corruption). The edit changes CONTENT, never the ledger
+                        // identity, so the U must name the STORED msgid.
+                        const u: UpdateOp = { type: "U", rid: boundRid, msgid: cand.msgid, bytes: r.bytes };
                         if (r.role !== undefined) u.role = r.role;
                         ops.push(u);
                     }
