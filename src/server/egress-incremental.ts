@@ -570,10 +570,12 @@ export class IncrementalResendError extends Error {
  * #8991: a read of bytes the streaming pipeline already dropped. Fail-closed
  * (rule 0): once the prefix is gone, the paths that would silently re-parse
  * the whole body (fullText / materialize) throw instead of serving stale or
- * partial bytes. The caller's generic error funnel maps it to a 4xx, exactly
- * like a malformed body. Defined HERE (not body-stream.ts) because the lane's
- * own readers need the instanceof check without a circular import —
- * body-stream.ts imports this module, never the other way round.
+ * partial bytes. The dispatch funnel maps it to a HARD 400 (non-retryable
+ * client-body condition, x-bili-egress: discarded) — never the retryable
+ * 502/503 class, because the bytes are gone and retrying can never succeed.
+ * Defined HERE (not body-stream.ts) because the lane's own readers need the
+ * instanceof check without a circular import — body-stream.ts imports this
+ * module, never the other way round.
  */
 export class DiscardedBodyError extends Error {
     constructor(message: string) {
@@ -700,7 +702,18 @@ export function tryAssembleIncrView(opts: {
 }): IncrAssembledView | undefined {
     const { incrHit, isReprepare, internalFallback, st, sessionId, log } = opts;
     if (incrHit === undefined) return undefined;
-    if (st === null) return undefined;
+    if (st === null) {
+        // #8991 MAJOR-3: a discarded body has no full text to re-parse, and
+        // with no store there is no ledger to re-assemble from either — the
+        // lanes' documented "no store -> full re-decode" branch is IMPOSSIBLE
+        // here. Fail loud (hard 400 via the dispatch funnel) instead of letting
+        // the lane throw an opaque fullText error later. Non-discarded bodies
+        // keep the old skip (the legacy full parse still works for them).
+        if (incrHit.body.discardedBody === true) {
+            throw new DiscardedBodyError("incremental body prefix discarded, but no egress store is available to re-assemble from");
+        }
+        return undefined;
+    }
     // A discarded body (#8991) has no full text to re-parse — the prefix bytes are
     // gone. A refold / internal-fallback turn re-assembles from the CURRENT ledger
     // + the retained tail window instead of the legacy full-parse path. Fail-closed:
