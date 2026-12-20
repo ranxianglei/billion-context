@@ -2475,6 +2475,10 @@ type FileConfig = {
          *  relays); requests without an identifiable model remain credential-wide, and recognized KeyRing markers keep
          *  their own semantics in both modes. */
         throttle429Scope?: "credential" | "model";
+        /** Opt-in #5221 workaround: restart the proxy (same build) after a host network
+         *  change settles so a fresh process re-reads the system resolver. Default false;
+         *  env BILI_NETWORK_CHANGE_RESTART wins. */
+        restartOnNetworkChange?: boolean;
         /** Per-compress shrink steering factor in (0,1] (was BILI_MAX_SHRINK_PER_COMPRESS; default unset). */
         maxShrinkPerCompress?: number;
         /** Outbound proxy keep-alive ceiling, 0 for one-shot (was BILI_PROXY_KEEPALIVE_MAX_MS; default 55000). */
