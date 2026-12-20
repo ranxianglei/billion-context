@@ -192,23 +192,21 @@ test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5
         );
         assert.ok(store!.snapPinLiveIds("conv-armed").length > flowLedgerAfterT2.length, "the flow ledger kept growing while the projection froze");
 
-        // 3. Unpinned control (2026-12-10 amendment — server-issued
-        //    identity): the seam never logs egress-authority (pinned-lane
-        //    only), and a plain ANONYMOUS no-id session now RECORDS. The
-        //    2026-12-09 ruling failed the whole request at the h_ write gate;
-        //    the fix maps the kernel's content-hash id to the server-issued ""
-        //    identity — the rid IS the message number. The turn succeeds, the
-        //    rows land under msgid "", and no host id is invented.
+        // 3. Idless control (#8964): the authority seam is NO LONGER pinned-lane
+        //    only — a plain ANONYMOUS no-id session is ARMED too (full→delta for
+        //    proxy/idle, same as the plugin lane). The turn records under the
+        //    server-issued "" identity (the 2026-12-10 amendment: no host id is
+        //    invented), AND now logs egress-authority because the seam serves it.
         //    ANONYMOUS (no x-bili-plugin) is required: a pluginMode request
         //    (x-bili-plugin) that sends no ids is a lost-id bug the identity
-        //    floor rejects (egress-identity-floor.test.ts case 1), so the
-        //    idless-records control must declare no capability.
+        //    floor rejects (egress-identity-floor.test.ts case 1), so this
+        //    control declares no capability.
         const r3 = await post("conv-plain", [msg("user", 0)], undefined, { anonymous: true });
         assert.equal(r3.status, 200, `a plain no-id client under the egress plane must record under the server-issued identity (got ${r3.status}: ${r3.body.slice(0, 200)})`);
         assert.ok(r3.headers.get("x-bili-env-fault") !== "egress_identity", `no egress identity fault — the idless turn records now (got ${r3.headers.get("x-bili-env-fault")})`);
         assert.ok(
-            !logs.some((l) => l.includes("conv-plain") && l.includes("egress-authority")),
-            "the authority seam is pinned-lane only — no egress-authority log for an unpinned session",
+            logs.some((l) => l.includes("conv-plain") && l.includes("egress-authority")),
+            "#8964: an anonymous (idless) session is ARMED too — the authority seam logs egress-authority for it (full→delta for proxy/idle as well)",
         );
         assert.ok(flowRows("conv-plain") > 0, `the idless turn recorded — a plain client is no longer dropped (got ${flowRows("conv-plain")} rows)`);
 
