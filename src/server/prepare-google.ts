@@ -304,10 +304,10 @@ export async function prepareGoogle(
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
         if (!isTitleGen && egressPlaneGateOn()) {
-            // Single egress channel (#8880): only the PLUGIN lane arms the
-            // authority seam. Anonymous proxy/idless turns are unarmed
-            // record-only (the kernel runs on their bytes, the permissive diff
-            // still records).
+            // One egress seam for every lane (#8964): plugin AND anonymous
+            // proxy/idle alike arm it; only internal-fallback lanes (memory /
+            // degraded / pi-subagent / compression-proxy) stay unarmed
+            // record-only (the permissive diff still records them).
             egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,

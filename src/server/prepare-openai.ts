@@ -491,16 +491,16 @@ export async function prepareOpenai(
         // the host echoing the server's conversation, so a divergent slot is
         // server-side drift (a tampered or lagging view), not a client edit;
         // legitimate client edits go through the egress update API
-        // (discussions/7439 ruling 5). Scope (#8880, owner decision
-        // 2026-12-18 — "egress single channel"): the PLUGIN lane is the ONE
-        // armed channel that runs this seam end-to-end (kernel input +
+        // (discussions/7439 ruling 5). Scope (#8964, superseding the #8880
+        // "egress single channel" plugin-only posture): plugin AND anonymous
+        // proxy/idle lanes alike arm this seam end-to-end (kernel input +
         // outbound), so on a faithful echo the kernel eats the log view + the
-        // fresh tail — never the raw resend. The ANONYMOUS proxy/idless lane
-        // (no plugin identity anywhere) is RECORD-ONLY (unarmed): the kernel
-        // eats its own bytes. The old
+        // fresh tail — never the raw resend; only internal-fallback lanes
+        // (memory / degraded / pi-subagent / compression-proxy) stay unarmed
+        // record-only. The old
         // worry that a swapped-in replay view
         // would double-fold the kernel's own output is answered by the
-        // machinery the plugin lane already runs in production: fold state
+        // machinery this seam already runs in production: fold state
         // lives in the block ledger (session.state/blockContents, persisted
         // for every egress-on session by #8453) and the fold carrier rows
         // are exempted from the diff gate. The unpairable degrade (legacy)
