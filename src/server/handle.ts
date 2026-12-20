@@ -79,6 +79,7 @@ import { prepareAnthropic } from "./prepare-anthropic.js";
 import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { DeltaReanchorError } from "./fastpath.js";
 import { synthesizeTopLevel } from "./fastpath-scan.js";
+import { probeIncrResend, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { prepareOpenai } from "./prepare-openai.js";
@@ -785,6 +786,10 @@ async function handleRequest(
     let bodyText: string | undefined;
     let bodyParseDeferred = false;
     let deferredMsgCount = 0;
+    // #8966: set when the rid-anchored incremental probe arms; carried into the
+    // lane prepare so it can decode only the delta tail instead of the whole
+    // re-sent conversation. Undefined => legacy full parse.
+    let incrHit: IncrProbeHit | undefined;
     if (protocol && bodyBuffer.length > 0) {
         bodyText = bodyBuffer.toString("utf8");
         // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
@@ -818,6 +823,37 @@ async function handleRequest(
                 : "";
             const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
             if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
+        }
+        // #8966 egress-plane incremental-resend arm (rid-anchored). The proxy
+        // channel (no plugin handshake, no envelope) re-sends the FULL
+        // conversation every turn; on a 100MB-class body the legacy path below
+        // JSON.parses all of it each turn. This probe locates the fork anchor
+        // by the server-issued ACP rid tag the client echoed back — NEVER by
+        // byte prefix, which churns — so the lane prepare can take the prefix
+        // from the egress ledger and decode ONLY the delta tail. Every
+        // checkpoint that is not certain (no anchor, stale anchor, oversized
+        // tail, no safe identity) returns null and falls through to the legacy
+        // full parse below, byte-identical to the pre-#8966 behavior.
+        if (!bodyParseDeferred && protocol !== null) {
+            const incrResult = probeIncrResend({
+                gate: {
+                    protocol,
+                    bodyBytes: bodyBuffer.length,
+                    hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
+                    pfOwned: pfProto,
+                    pluginLane: req.headers["x-bili-plugin"] !== undefined,
+                    responsesCompact,
+                },
+                bodyText,
+                gateOn: egressPlaneGateOn(),
+                featureOn: featureEnabled("egressIncrResend"),
+            });
+            if (incrResult !== null) {
+                incrHit = incrResult.hit;
+                parsed = incrResult.synth;
+                bodyParseDeferred = true;
+                deferredMsgCount = incrResult.hit.total;
+            }
         }
         if (!bodyParseDeferred) {
             try {
@@ -3607,18 +3643,18 @@ async function handleRequest(
                         // v1internal dialect the model rides in the envelope meta
                         // instead of the path — fall back to it so Prepared carries
                         // a real model (the loop's synthetic frames read it back).
-                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, isReprepare);
+                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, isReprepare, incrHit);
                     }
                     const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, isReprepare)
+                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, isReprepare, incrHit)
                         : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, isReprepare)
+                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, isReprepare, incrHit)
                           : responsesCompact
                             // #618: when no bili compaction item is present,
                             // prepareResponsesCompact falls back to the raw bodyBuffer —
                             // forward it unchanged (byte-identical passthrough).
                             ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
-                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, isReprepare);
+                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, isReprepare, incrHit);
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.

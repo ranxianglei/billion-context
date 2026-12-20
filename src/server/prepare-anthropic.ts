@@ -55,6 +55,7 @@ import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
@@ -80,10 +81,11 @@ export async function prepareAnthropic(
     resolvedModel?: string,
     decide?: DecideConfig,
     isReprepare = false,
+    incrHit?: IncrProbeHit,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
-    const inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
+    let inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
     // #4491: bili-namespaced msgid channel. Stripped UNCONDITIONALLY — the real
     // upstream must never see a field it doesn't know (same discipline as
     // prompt_cache_key below); pinning happens after core conversion, gated.
@@ -307,7 +309,35 @@ export async function prepareAnthropic(
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.messages as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
-        const converted = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+        // #8966 egress-plane incremental-resend arm (rid-anchored; anonymous/
+        // idle proxy channel). The handle.ts probe located the fork anchor by the
+        // echoed ACP rid tag and left the conversation array as a null marker;
+        // assemble the core from the ledger prefix + the decoded delta tail.
+        // undefined => the legacy full parse below runs (byte-identical).
+        let incrView: IncrAssembledView | undefined;
+        if (incrHit !== undefined) {
+            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+            if (incrView === undefined) {
+                // Assembly bailed (stale/absent anchor, internal turn, ...): the
+                // probe left a null conversation marker, so re-decode the real
+                // body before the legacy conversion below.
+                parsed = JSON.parse(incrHit.bodyText) as AnthropicRequestBody;
+            } else {
+                inboundMessageCount = incrView.seedCount + incrView.tailCount;
+            }
+        }
+        const converted = incrView !== undefined
+            ? {
+                msgs: incrView.core,
+                // anthropicToCore's Flat carries no systemText (the Anthropic
+                // system rides a top-level field, which the synth already has);
+                // the only extra output is the cache-control map, re-derived from
+                // the decoded tail. On the egress plane the tail core ids are
+                // acp_flow placeholders that rekeyWindowCores leaves untouched, so
+                // the re-derived keys stay aligned with the assembled core tail.
+                cacheControls: anthropicToCore({ ...parsed, messages: incrView.tailArray } as unknown as AnthropicRequestBody, { egressPlaneOn: egressPlaneGateOn() }).cacheControls,
+            }
+            : anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         const cacheControls = converted.cacheControls;
         originalMessages = msgs;

@@ -67,6 +67,7 @@ import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-se
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
+import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
@@ -120,6 +121,7 @@ export async function prepareOpenai(
     bodyText?: string,
     bodyParseDeferred = false,
     isReprepare = false,
+    incrHit?: IncrProbeHit,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -248,6 +250,15 @@ export async function prepareOpenai(
     // overrides the dsh default — #3401); alias kept for the remaining reads.
     const laneDecisions = resolveLaneDecisions({ protocol: "openai", pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
 
+    // #8966 egress-plane incremental-resend arm (rid-anchored; anonymous/idle
+    // proxy channel). The handle.ts probe located the fork anchor by the echoed
+    // ACP rid tag and left the conversation array as a null marker; assemble the
+    // core from the ledger prefix + the decoded delta tail. undefined => the
+    // legacy full parse below runs, byte-identical to the pre-#8966 behavior.
+    let incrView: IncrAssembledView | undefined;
+    if (incrHit !== undefined) {
+        incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+    }
     // #5403/#5418 watermark fastpath (rollout-gated; plugin lane only): a
     // verified hit ASSERTS the re-sent prefix is unchanged, so this turn skips
     // the full-body re-strip/re-convert below — the prefix view comes from the
@@ -288,6 +299,10 @@ export async function prepareOpenai(
         wpHit = wpOutcome.hit;
         parsed = materializeDeferredBody(parsed, wpHit.fieldSpans.keys(), wpHit.windowMessages);
         inboundMessageCount = wpHit.totalT;
+    } else if (incrView !== undefined) {
+        // #8966: the conversation rides the assembled ledger-prefix + delta-tail
+        // view (converted below); the re-sent body is never fully decoded.
+        inboundMessageCount = incrView.seedCount + incrView.tailCount;
     } else if (bodyParseDeferred && !Array.isArray(parsed.messages) && bodyText !== undefined) {
         const full = JSON.parse(bodyText) as OpenAIRequestBody;
         parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
@@ -295,7 +310,7 @@ export async function prepareOpenai(
     }
     // Full-body text for the whole-wire image accounting (window-only bodies
     // would under-count pre-existing images).
-    const reserveBody: OpenAIRequestBody | string = wpHit !== undefined && wpFullText !== undefined ? wpFullText : parsed;
+    const reserveBody: OpenAIRequestBody | string = wpHit !== undefined && wpFullText !== undefined ? wpFullText : incrHit !== undefined ? incrHit.bodyText : parsed;
     let wpSeedSystemText = "";
     let wpTurnStrip: RawStripCounts | undefined;
     // On a watermark hit no walk runs this turn — the cached counts describe
@@ -384,7 +399,10 @@ export async function prepareOpenai(
         // OUT of the fold space: system content is host runtime state and
         // must not feed ids/fingerprints. Capture it and re-inject below —
         // otherwise the proxy would forward payloads without any system.
-        const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText } : openaiToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+        const converted = incrView !== undefined
+            ? { msgs: incrView.core, systemText: incrView.systemText }
+            : wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText }
+            : openaiToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // The append's record form (ledger structure + tail) overrides the
         // re-canonicalized spliced view when the splice built one (see above) —
         // converted.systemText still comes from the spliced parse (x_bili_system hoist).

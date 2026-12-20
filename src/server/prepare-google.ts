@@ -47,6 +47,7 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-respon
 import { injectGoogleTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
@@ -97,6 +98,7 @@ export async function prepareGoogle(
     req: http.IncomingMessage,
     decide?: DecideConfig,
     isReprepare = false,
+    incrHit?: IncrProbeHit,
 ): Promise<Prepared> {
     const sessionId = session.id;
     ++session.stats.requests;
@@ -117,7 +119,7 @@ export async function prepareGoogle(
     // protocols ride the single id protocol). Entries are GOOGLE wire
     // contents (role user|model, parts[]).
     const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
-    const inboundMessageCount = Array.isArray(parsed.contents) ? parsed.contents.length : 1;
+    let inboundMessageCount = Array.isArray(parsed.contents) ? parsed.contents.length : 1;
     let googleClientSystem = "";
     let sysNotes: string[] = [];
     let googleOutboundSystem: string | undefined;
@@ -211,7 +213,26 @@ export async function prepareGoogle(
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.contents as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
-        const coreOut = googleToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+        // #8966 egress-plane incremental-resend arm (rid-anchored; anonymous/
+        // idle proxy channel). The handle.ts probe located the fork anchor by the
+        // echoed ACP rid tag and left the conversation array as a null marker;
+        // assemble the core from the ledger prefix + the decoded delta tail.
+        // undefined => the legacy full parse below runs (byte-identical).
+        let incrView: IncrAssembledView | undefined;
+        if (incrHit !== undefined) {
+            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+            if (incrView === undefined) {
+                // Assembly bailed (stale/absent anchor, internal turn, ...): the
+                // probe left a null conversation marker, so re-decode the real
+                // body before the legacy conversion below.
+                parsed = JSON.parse(incrHit.bodyText) as GoogleRequestBody;
+            } else {
+                inboundMessageCount = incrView.seedCount + incrView.tailCount;
+            }
+        }
+        const coreOut = incrView !== undefined
+            ? { msgs: incrView.core, systemText: incrView.systemText }
+            : googleToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : coreOut.msgs;
         const systemText = coreOut.systemText;
         googleClientSystem = systemText;

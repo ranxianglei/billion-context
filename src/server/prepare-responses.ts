@@ -60,6 +60,7 @@ import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordEgr
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -81,9 +82,10 @@ export async function prepareResponses(
     billingUpstream?: string,
     decide?: DecideConfig,
     isReprepare = false,
+    incrHit?: IncrProbeHit,
 ): Promise<Prepared> {
     const sessionId = session.id;
-    const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
+    let inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
     const stream = parsed.stream === true;
     // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
     // UNCONDITIONALLY (upstream must never see them) + the same gate-off
@@ -328,6 +330,37 @@ export async function prepareResponses(
                 parsed.input = [...coreToResponses(prefix), ...entries];
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
+        }
+        // #8966 incremental resend (anonymous/idle proxy channel): the body
+        // re-sends the FULL conversation and the legacy path JSON.parses all of
+        // it (100MB-class, synchronous, blocks the event loop). The probe
+        // located the last server-reply (res) rid anchor and decoded ONLY the
+        // delta tail after it; the authoritative prefix comes from the ledger.
+        // The responses outbound is wire-PROJECTION-driven (rebuiltInput =
+        // patchResponsesInput(projection, laneCore)), so a tail-only projection
+        // would drop the prefix from the upstream outbound — rebuild a FULL wire
+        // exactly like the envelope append splice above (proven path): ledger
+        // prefix via coreToResponses + the decoded tail. The seed is the
+        // ledger's authoritative bytes, so prefix churn on the wire is
+        // irrelevant — only the rid anchor and the decoded tail matter.
+        if (incrHit !== undefined) {
+            const incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+            if (incrView === undefined) {
+                parsed = JSON.parse(incrHit.bodyText) as ResponsesRequestBody;
+            } else {
+                try {
+                    const { prefix } = rebuildAppendPrefix(sessionId, incrHit.anchorRid);
+                    const pg = wirePinGroups(prefix);
+                    const tailConv = responsesToCore({ ...parsed, input: incrView.tailArray as ResponseInputItem[] }, { egressPlaneOn: egressPlaneGateOn() });
+                    if (pg !== null) {
+                        envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
+                    }
+                    parsed = { ...parsed, input: [...coreToResponses(prefix), ...(incrView.tailArray as ResponseInputItem[])] } as unknown as ResponsesRequestBody;
+                    inboundMessageCount = prefix.length + incrView.tailCount;
+                } catch {
+                    parsed = JSON.parse(incrHit.bodyText) as ResponsesRequestBody;
+                }
+            }
         }
         const projection = responsesToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
