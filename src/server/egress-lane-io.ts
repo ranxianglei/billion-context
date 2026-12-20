@@ -51,7 +51,7 @@
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
-import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
+import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
@@ -151,34 +151,27 @@ export interface EgressAuthorityOutcome {
 }
 
 /** The ONE arming rule of the authority seam — the plane is on for this
- * install, the request is not a side request (title generation and the other
- * small utility calls share the session's history but are not the
- * conversation), and the turn belongs to the PLUGIN lane (pluginMode): the
- * one and only channel of an egress-ON install.
+ *  install, the request is not a side request (title generation and the other
+ *  small utility calls share the session's history but are not the
+ *  conversation), and the turn is NOT an internal fallback lane. Every
+ *  conversation channel of an egress-ON install — the plugin lane AND the
+ *  anonymous proxy/idle lane alike — runs this one seam end-to-end: the
+ *  kernel eats the ledger-rebuilt prefix + the client's fresh tail
+ *  (full→delta server-side), whether or not the turn carries an x-bili-env
+ *  envelope. There is a single authority mechanism; the envelope is an
+ *  optional input, not a requirement.
  *
- * The idless / anonymous-proxy channel is RETIRED (owner decision
- * 2026-12-18, "egress single channel"): a bare proxy request that resolves
- * no plugin identity (no plugin agent, no memory/qoder sidecar, no
- * compression-proxy) is NO LONGER armed. It runs the pre-flip record-only
- * behavior — kernel input = its own bytes, record = the permissive diff —
- * exactly like the internal fallback lanes below. An egress-ON install
- * therefore has a single authority channel (the plugin lane, whose full
- * resend the seam demotes to identity/order + fresh-tail bytes — full→delta
- * server-side, with or without x-bili-env); there is no second proxy/idless
- * authority channel and no surgery contract.
- *
- * The INTERNAL fallback lanes are deliberately NOT armed: the pi subagent
- * compression channel (#2268), the degraded zombie lane (#2155), the
- * compression-proxy channel (#4855) and the memory worker all fail
- * pluginMode — their payloads are not the session's echoed conversation (a
- * subagent's own history, a synthetic compression payload), and
- * position-pairing them against the session's log would feed the wrong bytes
- * to the model (PR #8854 review P0-2/P1-1). They keep the record-only
- * behavior: kernel input = their own bytes, record = the permissive diff. A
- * side request or a plane-off install is likewise unarmed (recorded when the
- * log exists). */
-export function egressAuthorityArmed(input: { sideRequest: boolean; pluginMode: boolean }): boolean {
-    return egressPlaneGateOn() && !input.sideRequest && input.pluginMode;
+ *  The INTERNAL fallback lanes are deliberately NOT armed: the pi subagent
+ *  compression channel (#2268), the degraded zombie lane (#2155), the
+ *  compression-proxy channel (#4855) and the memory worker (zcodeMemory) —
+ *  their payloads are not the session's echoed conversation (a subagent's own
+ *  history, a synthetic compression payload), and position-pairing them
+ *  against the session's log would feed the wrong bytes to the model (PR
+ *  #8854 review P0-2/P1-1). They keep the record-only behavior: kernel input
+ *  = their own bytes, record = the permissive diff. A side request or a
+ *  plane-off install is likewise unarmed (recorded when the log exists). */
+export function egressAuthorityArmed(input: { sideRequest: boolean; internalFallback: boolean }): boolean {
+    return egressPlaneGateOn() && !input.sideRequest && !input.internalFallback;
 }
 
 /** #8781 (owner task — server-issued row identity): the structural element a
@@ -273,55 +266,6 @@ export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput |
         : undefined;
 }
 
-/** #8821 — server-side create+append split for a proxy full-resend turn.
- *
- *  The proxy mode's CLIENT protocol is unchanged: the client transparently
- *  resends the full context every turn (no envelope, no x-bili-plugin). What
- *  #8821 retires is the "send everything, every turn" framing on the SERVER:
- *  bili now splits that full resend into the plugin mode's create+append
- *  record shape, so every mode records through ONE interface and the op-log
- *  carries the same sparse create/append semantics regardless of the wire:
- *
- *    - empty ledger (no client rows yet) → CREATE: the whole resend is the
- *      session's first branch. The record path (recordEgressTurn) diffs the
- *      resend against the empty view and emits an all-I batch — the natural
- *      create. No reanchor flag is involved: a proxy turn never declares a
- *      client `create` (there is no envelope), and the unarmed record reads a
- *      fresh view, so the flag would be a no-op at best and a force-retire
- *      hazard at worst (a concurrent reply-record committing between the plan
- *      read and the record read would have its rows retired and re-inserted).
- *    - non-empty ledger → APPEND: the resend's echoed prefix binds to the
- *      existing rows and only the fresh tail enters as new rows. The diff's
- *      rid-first + structural passes derive the tail from the full resend;
- *      the ack the lane then emits (buildAck) carries the anchor rid.
- *
- *  The client never sees this split — it is purely the server's record-side
- *  unification onto the plugin interface ("在服务端自己调用插件模式的接口").
- *  The returned command is the lane's record-side marker: a proxy turn sets
- *  it, which is what lets the ack fire for proxy (the plugin turn's marker is
- *  the inbound envelope itself).
- *
- *  SCOPE (#8880, owner decision 2026-12-18 — "egress single channel"): the
- *  proxy/idle lane is RECORD-ONLY (unarmed) — it is no longer an authority
- *  channel, so this split is purely record-side bookkeeping: an anonymous
- *  full resend still records through the same create/append interface (the
- *  op-log carries uniform sparse semantics regardless of the wire, and the
- *  ack still fires), but the kernel eats the client's own bytes (no swap, no
- *  surgery). The plugin lane is the single armed authority channel; the
- *  egress update API (discussions/7439 ruling 5) remains the legitimate edit
- *  path for identity-carrying clients. */
-export function planProxyCreateAppend(args: {
-    store: EgressOpLogStore;
-    sessionId: string;
-}): "create" | "append" {
-    const view = args.store.egressStateView(args.sessionId);
-    // CREATE when the ledger has no client rows yet (empty, or system-rows-only:
-    // the latched system row is not a conversation branch to append to). The
-    // anchor rid is NOT computed here — the record path derives it from the
-    // diff and the lane's ack (buildAck → currentBaseRid) carries it; returning
-    // one here would be a value no caller reads and a second store read.
-    return view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID) ? "append" : "create";
-}
 
 /** #B3: the EgressIdentityInput the lane seam derives from the live Session
  *  (KDD #25). Extracted so the title-refresh re-upsert after deriveTitle
@@ -580,14 +524,6 @@ export function recordEgressTurnSafely(
           *  chainDeclared. An unverifiable chain declaration whose record would
           *  rewrite or retire ledger rows faults 400 + chain_anchor_unresolved. */
         chainDeclared?: boolean;
-        /** #8552 (owner ruling 2026-12-14): the client-identity channel state of
-          *  THIS turn, so the record catch can refine an egress_identity fault to
-          *  the clear `envelope_required` when the turn carried NO id channel
-          *  (no x_bili_env envelope, no biliMsgIds). `pluginMode` is the lane's
-          *  plugin flag (proxy mode is exempt); hasEnvelope/hasMsgIds are computed
-          *  by the lane from its envRaw/incomingMsgIds. Undefined = the caller did
-          *  not provide it → keep egress_identity (backward compatible). */
-        idChannel?: { pluginMode: boolean; hasEnvelope: boolean; hasMsgIds: boolean };
     },
 ): EgressViewRow[] | null {
     try {
@@ -611,12 +547,6 @@ export function recordEgressTurnSafely(
         // (#8738 — no silent re-anchor; a create on a live ledger is fenced). An
         // invariant fault is a server-side regression → loud 500.
         if (err instanceof EgressIdentityFaultError) {
-            // #8552: refine to envelope_required when this turn carried NO client
-            // id channel (no envelope, no biliMsgIds) — the host id seam bailed. A
-            // turn that offered a channel keeps egress_identity (id lost, not absent).
-            if (args.idChannel) {
-                assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode: args.idChannel.pluginMode, hasEnvelope: args.idChannel.hasEnvelope, hasMsgIds: args.idChannel.hasMsgIds }, err.message);
-            }
             throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
         }
         // 2026-12-10 (owner ruling — previous_response_id as anchor): the chain
