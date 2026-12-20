@@ -46,7 +46,7 @@ import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectGoogleTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
@@ -579,6 +579,9 @@ export async function prepareGoogle(
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // #8921 (source-based): the kernel's own truncation latch → rids, so the
+                    // armed U-gate exempts the kernel's emergency truncation by provenance.
+                    truncatedRids: egressTruncationRids(session.state),
                 });
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {

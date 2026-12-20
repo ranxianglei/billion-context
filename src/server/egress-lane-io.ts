@@ -58,6 +58,11 @@ import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
+// #8921 (source-based): refToIndex maps a kernel message ref (m<ledgerSeq>)
+// back to its rid; CompressionState carries the kernel's emergency-truncation
+// latch. Both come from the kernel's own public entry (no cycle — the kernel
+// never imports server code).
+import { refToIndex, type CompressionState } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -487,6 +492,24 @@ export function resolveEgressAuthority(args: {
     return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
 }
 
+/** #8921 (source-based): map the kernel's OWN emergency-truncation latch to the
+ *  set of ledger rids it declared clipped. The latch (session.state.emergency
+ *  TruncateLatch) is the kernel's authoritative record of every message it
+ *  clipped this session — {ref: m<ledgerSeq>, text: post-clip text}. On the
+ *  egress plane a message's ref IS its rid (m<rid>, #4316 layer 3), so
+ *  refToIndex(clip.ref) gives the rid. The armed U-gate then exempts a U on
+ *  such a rid BY PROVENANCE (the kernel said it clipped this row), never by
+ *  inspecting the bytes. Exported so each prepare lane can pass
+ *  `egressTruncationRids(session.state)` into its record call. */
+export function egressTruncationRids(state: CompressionState | undefined): ReadonlySet<number> {
+    const rids = new Set<number>();
+    for (const clip of state?.emergencyTruncateLatch ?? []) {
+        const idx = refToIndex(clip.ref);
+        if (idx !== null) rids.add(idx);
+    }
+    return rids;
+}
+
 /** #8312 (the table-as-input-domain flip): the RECORD half of the seam in
  *  its post-flip shape. The flipped lanes swap PRE-kernel (resolveEgress
  * Authority above), so what gets recorded is the KERNEL'S OUTPUT — and the
@@ -524,6 +547,11 @@ export function recordEgressTurnSafely(
           *  chainDeclared. An unverifiable chain declaration whose record would
           *  rewrite or retire ledger rows faults 400 + chain_anchor_unresolved. */
         chainDeclared?: boolean;
+        /** #8921 (source-based): the ledger rids the kernel's emergency-truncation
+          *  latch declared it clipped this session (from session.state via
+          *  egressTruncationRids). Forwarded to recordEgressTurn so the armed
+          *  U-gate exempts the kernel's own truncation by provenance. */
+        truncatedRids?: ReadonlySet<number>;
     },
 ): EgressViewRow[] | null {
     try {
@@ -539,6 +567,7 @@ export function recordEgressTurnSafely(
             armed: args.armed,
             reanchor: args.reanchor,
             chainDeclared: args.chainDeclared,
+            truncatedRids: args.truncatedRids,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
