@@ -83,6 +83,23 @@ export function recordConflict(session: Session, kind: ConflictKind, detail: str
 // unannounced-rewrite tier even with a non-zero stale refusal counter.
 const DSH_COMPACTION_LANDING_MAX_INCOMING_RATIO = 0.75;
 
+/** #8567 (via #3806/#3814): the same landing-vs-re-key discriminator, exposed
+ *  for the four host-native compensation detectors (prepare-openai.ts,
+ *  prepare-anthropic.ts, prepare-google.ts, prepare-responses.ts). A real
+ *  landed client compaction replaces a span with ONE checkpoint message, so
+ *  the replay that carries the checkpoint is noticeably SMALLER than the ids
+ *  bili already knows (#2709: 41%/49%). A flat-or-larger resend that merely
+ *  LOST covered ids is a client id re-key — dsh re-serializes history across a
+ *  mid-conversation model switch (no compaction happened) — and must NOT be
+ *  granted the native-compaction rebase: rebasing/session-reset there wipes
+ *  the fold state and every subsequent round replays the raw transcript,
+ *  which is the #8567 context-length 400 (1564333 tokens of messages on a
+ *  255K-window model). Returns false when no pre-turn id map exists (nothing
+ *  to compare against, so the existing evidence decides). */
+export function dshResendIsRekeyNotLanding(resentMessageCount: number, knownBeforeCount: number): boolean {
+    return knownBeforeCount > 0 && resentMessageCount >= knownBeforeCount * DSH_COMPACTION_LANDING_MAX_INCOMING_RATIO;
+}
+
 interface RewriteFingerprint {
     incomingTotal: number;
     knownBefore: number;

@@ -38,7 +38,7 @@ import { filterDeadRanges } from "../dead-ranges.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js";
-import { dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
+import { dshNativeCompactionWitness, dshResendIsRekeyNotLanding, recordConflict } from "../conflict-watch.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning } from "../strict-echo.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage, type RawStripCounts } from "../marker/engine.js";
@@ -617,15 +617,24 @@ export async function prepareOpenai(
             if (dshGap && (carriesDshLocalCompactionSummary(msgs, knownRefsBefore) || carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore))) {
                 const missing = dshGap.expected - dshGap.matched;
                 if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
-                    // #3733: a checkpoint carrying our <bili-snapshot v1 …/> tag is one
-                    // WE authored (answered locally at the #1729 guard) — same rebase
-                    // as a foreign one, but recorded + logged as the intended event.
-                    const authored = carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore);
-                    if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
-                    recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
-                    log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
-                    markNativeCompactionBoundary(session);
-                    dshRebased = reconcileNativeCompactionBoundary(session);
+                    // #8567: a flat-or-larger resend that merely lost covered ids is
+                    // a CLIENT id re-key (dsh re-serializes history across a mid-conversation
+                    // model switch), not a landed compaction — a real landing replays only
+                    // the recent tail around ONE checkpoint message. Granting the rebase here
+                    // destroys the fold state and every later round replays the raw transcript.
+                    if (dshResendIsRekeyNotLanding(msgs.length, knownRefsBefore.size)) {
+                        log("info", `[${sessionId}] dsh checkpoint framing present but the resend did not shrink (${msgs.length}/${knownRefsBefore.size} message(s) >= 75%) — client id re-key, not a native compaction landing; keeping ACP fold state and re-anchoring instead (#8567)`);
+                    } else {
+                        // #3733: a checkpoint carrying our <bili-snapshot v1 …/> tag is one
+                        // WE authored (answered locally at the #1729 guard) — same rebase
+                        // as a foreign one, but recorded + logged as the intended event.
+                        const authored = carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore);
+                        if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
+                        recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
+                        log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
+                        markNativeCompactionBoundary(session);
+                        dshRebased = reconcileNativeCompactionBoundary(session);
+                    }
                 }
             }
         }

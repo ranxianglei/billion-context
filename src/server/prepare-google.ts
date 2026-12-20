@@ -23,7 +23,7 @@ import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompac
 import { getStore } from "../persist.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
-import { recordConflict } from "../conflict-watch.js";
+import { dshResendIsRekeyNotLanding, recordConflict } from "../conflict-watch.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, RULE_TOOL_GOOGLE, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
@@ -373,13 +373,22 @@ export async function prepareGoogle(
             if (dshGap && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs))) {
                 const missing = dshGap.expected - dshGap.matched;
                 if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
-                    // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
-                    const authored = carriesBiliSnapshotCheckpoint(msgs);
-                    if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
-                    recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
-                    log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
-                    markNativeCompactionBoundary(session);
-                    reconcileNativeCompactionBoundary(session);
+                    // #8567: a flat-or-larger resend that merely lost covered ids is
+                    // a CLIENT id re-key (dsh re-serializes history across a mid-conversation
+                    // model switch), not a landed compaction — a real landing replays only
+                    // the recent tail around ONE checkpoint message. Granting the rebase here
+                    // destroys the fold state and every later round replays the raw transcript.
+                    if (dshResendIsRekeyNotLanding(msgs.length, knownRefsBefore.size)) {
+                        log("info", `[${sessionId}] dsh checkpoint framing present but the resend did not shrink (${msgs.length}/${knownRefsBefore.size} message(s) >= 75%) — client id re-key, not a native compaction landing; keeping ACP fold state and re-anchoring instead (#8567)`);
+                    } else {
+                        // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
+                        const authored = carriesBiliSnapshotCheckpoint(msgs);
+                        if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
+                        recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
+                        log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
+                        markNativeCompactionBoundary(session);
+                        reconcileNativeCompactionBoundary(session);
+                    }
                 }
             }
         }
