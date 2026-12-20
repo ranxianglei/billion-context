@@ -189,8 +189,8 @@ export function egressAuthorityArmed(input: { sideRequest: boolean; internalFall
  *  against the client's fresh cores (codec-minted "" on the egress plane, h_
  *  off it); keying all of these on "" (instead of on a volatile id that drifts
  *  with the derivation) makes the pairing survive the rewrite and aligns it
- *  with the diff side (egressStructKeys keys on row.msgid, which is "" for
- *  every idless row). A client/host id keys on itself, untouched. */
+ *  with the diff side (idless rows key on "" there too). A client/host id
+ *  keys on itself, untouched. */
 function structElementOf(id: string): string {
     const element = elementOfCore(id).element;
     return EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element) || FLOW_PLACEHOLDER_RE.test(element)
@@ -225,8 +225,8 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
             ? message.toolCallId
             : null;
-        // Same call/result family split as egressStructKeys (the diff side)
-        // — both sides must key identity exactly the same (see its comment).
+        // Same call/result family split as the diff side — both sides must
+        // key identity exactly the same.
         if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
@@ -743,8 +743,8 @@ function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
  *
  *   - a row whose leading acp tag (declaredRid) or server-issued `r<rid>` id
  *     (serverRid, recovered by buildEgressViewRows) names a LIVE row binds to
- *     that rid. The same three guards upsertEgressRows uses (msgid agreement,
- *     #8841 direction, #8841 fork cutoff) are applied HERE so the number the
+ *     that rid. The same two guards upsertEgressRows uses (#8841
+ *     direction, #8841 fork cutoff) are applied HERE so the number the
  *     kernel sees IS the number the record leg will claim — the two legs can
  *     never diverge on which row a rid binds.
  *   - any other row is a fresh row and takes the next number above the frontier
@@ -801,14 +801,13 @@ export function ingressEgressRows(
         const bindRid = forceRetire ? undefined : (row.declaredRid ?? row.rid);
         const existing = bindRid !== undefined && bindRid >= 1 ? liveByRid.get(bindRid) : undefined;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
-            // Same guards as upsertEgressRows — a binding must agree on msgid,
+            // Same guards as upsertEgressRows — rid-only binding (no msgid agreement),
             // never cross directions (#8841), never bind a post-fork occurrence
             // (#8841). A rejected bind falls through to a fresh number.
-            const msgidOk = existing.msgid === row.msgid;
             const pd = existing.direction;
             const dirOk = pd === undefined || row.direction === undefined || pd === row.direction;
             const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number" || existing.rid <= cut;
-            if (msgidOk && dirOk && cutOk) {
+            if (dirOk && cutOk) {
                 n = existing.rid!;
                 consumed.add(n);
             } else {

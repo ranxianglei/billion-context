@@ -14,7 +14,6 @@ import {
     egressMaterializeState,
     egressStateAt,
     egressStateRead,
-    egressStructKeys,
     type EgressViewRow,
 } from "../src/storage/egress-state.ts";
 import { egressPointFork } from "../src/storage/egress-block.ts";
@@ -200,27 +199,6 @@ test("#8351 order B: trimming reasoning then renumbering does not orphan the rec
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
     }
-});
-
-test("#8351 structural keys ignore part ordinals but preserve single-vs-split shape", () => {
-    const row = (msgid: string, partNum: number | undefined, contentType: string, toolCallId?: string): EgressViewRow => ({
-        msgid,
-        ...(partNum === undefined ? {} : { partNum }),
-        tokens: 1,
-        type: "text",
-        role: "assistant",
-        bytes: JSON.stringify({ id: partNum === undefined ? msgid : `${msgid}#p${partNum}`, contentType, ...(toolCallId ? { toolCallId } : {}) }),
-    });
-    const before = [row("m2", undefined, "reasoning"), row("m2", 1, "text"), row("m2", 2, "tool-call", "call_c2")];
-    const after = [row("m2", undefined, "text"), row("m2", 1, "tool-call", "call_c2")];
-    const beforeKeys = egressStructKeys(before);
-    const afterKeys = egressStructKeys(after);
-    assert.equal(afterKeys[0], beforeKeys[1], "text identity does not depend on the removed reasoning part");
-    assert.equal(afterKeys[1], beforeKeys[2], "tool identity does not depend on the removed reasoning part");
-
-    const single = egressStructKeys([row("m2", undefined, "text")]);
-    const split = egressStructKeys([row("m2", undefined, "text"), row("m2", 1, "text")]);
-    assert.notEqual(single[0], split[0], "a one-row element becoming parts remains a structural change");
 });
 
 test("#8351 flow type is populated for I, U and single-type D", () => {

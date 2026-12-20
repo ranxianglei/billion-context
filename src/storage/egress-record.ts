@@ -42,7 +42,7 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, upsertEgressRows, egressReplay, egressStructKeys, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
@@ -137,30 +137,6 @@ const EGRESS_RESIDUE_LOGGED = new Set<string>();
  *  event; see the throw site in assertEgressOpsInvariants). */
 const EGRESS_FAULT_DIAG_LOGGED = new Set<string>();
 
-/** Parse a ledger row's bytes (normalized core JSON) — undefined on any
- *  parse failure (the row keeps its pre-#8098 behavior: no exemption). */
-function egressRowCore(bytes: string): Record<string, unknown> | undefined {
-    try {
-        const o: unknown = JSON.parse(bytes);
-        return typeof o === "object" && o !== null && !Array.isArray(o)
-            ? (o as Record<string, unknown>)
-            : undefined;
-    } catch {
-        return undefined;
-    }
-}
-
-/** #4289/#4307/#4521: every compress tool-result the proxy mints starts
- *  with one of these — success ("[Compressed …") or the refused / errored /
- *  no-op family. No other tool or client content can carry this shape (the
- *  receipt is the proxy tool's own message), so the prefix IS the identity. */
-const EGRESS_COMPRESS_RECEIPT_PREFIXES = [
-    "[Compressed",
-    "[Compression FAILED",
-    "[Compression refused",
-    "[Compression no-op",
-] as const;
-
 /** The compress-call half in any hosted dialect (#4289): the bare
  *  "compress" plus the MCP lanes' mcp__<server>__compress. Exported for the
  *  storage layer's flow probe (#8439) — the predicate must not drift. */
@@ -169,45 +145,6 @@ export function egressIsCompressCallName(toolName: unknown): boolean {
         typeof toolName === "string" &&
         (toolName === "compress" || /^mcp__[a-z0-9]+__compress$/i.test(toolName))
     );
-}
-
-/** Per-D-run scan of the compress exchange the kernel hid: the call
- *  element's msgid (its thinking/text part rows carry no toolName — only the
- *  tool-call part does, so the element's other rows are matched by msgid) +
- *  the call ids (to pair a receipt whose call row sits OUTSIDE the run —
- *  covered by the fold, not D'd here). */
-function egressCompressExchangeOf(rows: readonly EgressViewRow[]): {
-    callMsgids: Set<string>;
-    callToolIds: Set<string>;
-} {
-    const callMsgids = new Set<string>();
-    const callToolIds = new Set<string>();
-    for (const r of rows) {
-        const c = egressRowCore(r.bytes);
-        if (!c) continue;
-        if (c.contentType === "tool-call" && egressIsCompressCallName(c.toolName)) {
-            callMsgids.add(r.msgid);
-            if (typeof c.toolCallId === "string" && c.toolCallId) callToolIds.add(c.toolCallId);
-        }
-    }
-    return { callMsgids, callToolIds };
-}
-
-/** True when the row is a hidden compress-exchange row: any row of the
- *  compress call element, or the receipt half (a receipt-prefix text, or a
- *  tool-result paired with a call id from the same run). */
-function egressIsCompressExchangeRow(
-    r: EgressViewRow,
-    ex: { callMsgids: Set<string>; callToolIds: Set<string> },
-): boolean {
-    if (ex.callMsgids.has(r.msgid)) return true;
-    const c = egressRowCore(r.bytes);
-    if (!c || c.contentType !== "tool-result") return false;
-    const text = c.text;
-    if (typeof text === "string" && EGRESS_COMPRESS_RECEIPT_PREFIXES.some((p) => text.startsWith(p))) {
-        return true;
-    }
-    return typeof c.toolCallId === "string" && ex.callToolIds.has(c.toolCallId);
 }
 
 /** #8098 (owner ruling 2026-12-02): the HARD ASSERTIONS on an armed turn's
@@ -948,15 +885,13 @@ function isKernelTruncationU(op: EgressOp, truncatedRids: ReadonlySet<number> | 
 // echo carries the same content with a different (or absent) tag. The
 // no-U drop loop discards these anyway; the chain guard must not fault on
 // them (a chain-declaring resend against a tagged ledger would otherwise
-// fault 400 on every echoed row). Id equality is required: an id change is
-// isServerIdMigrationU's business (or a genuine fault). Unparseable bytes
-// are NOT exempt (egressRecordBytesContentEq returns false) — a corrupt
-// resend still faults loudly.
+// fault 400 on every echoed row). Unparseable bytes are NOT exempt
+// (egressRecordBytesContentEq returns false) — a corrupt resend still
+// faults loudly.
 function isTagOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
     if (op.type !== "U") return false;
     const prevRow = prev.find((r) => r.rid === op.rid);
     if (prevRow === undefined) return false;
-    if (prevRow.msgid !== op.msgid) return false;
     return egressRecordBytesContentEq(prevRow.bytes, op.bytes);
 }
 
@@ -1289,7 +1224,7 @@ export function recordEgressTurn(args: {
     // is NEVER traversed, so the old D-gate's "the client deleted history it
     // was told to keep" fault (#8098) is retired with it (issue #8908 pt 5).
     // Retirement (D) is produced ONLY by the compress fold (#8896). The rid
-    // allocation + the three binding guards (msgid agreement, #8841 direction,
+    // allocation + the two binding guards (#8841 direction,
     // #8841 fork cutoff) mirror diffEgressView exactly, so the number the
     // ingress leg handed the kernel IS the number this leg claims.
     //

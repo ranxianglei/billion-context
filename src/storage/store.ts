@@ -2226,37 +2226,6 @@ export class UnifiedStore {
             // #7577: collect the transcript-resolved coordinates per block so
             // the egress block recorder (below) can build self-contained
             // snapshots without re-reading the egress flow view.
-            // #7439 follow-up (C6): for egress-on sessions the op log IS the
-            // transcript — these sessions stop extending the frozen messages
-            // table, so bounds bind to the flow's canonical 1-based message
-            // numbers (the kernel's ledgerSeq/ref space; stamps come from
-            // stampEgressSeqs, the same numbering). Parsed ONCE per save.
-            let egressNum: Map<string, number> | null = null;
-            const flowBoundsForCovered = (payloadJson: string): [number, number] => {
-                if (egressNum === null) {
-                    try {
-                        const m = new Map<string, number>();
-                        for (const r of egressStateView(this.db, s.sessionId)) {
-                            if (typeof r.rid === "number" && r.rid > 0 && r.msgid !== EGRESS_SYSTEM_MSGID) m.set(r.msgid, r.rid);
-                        }
-                        egressNum = m;
-                    } catch {
-                        egressNum = new Map(); // corrupt/absent flow: no claim, never fail the save
-                    }
-                }
-                let lo = Number.POSITIVE_INFINITY;
-                let hi = -1;
-                try {
-                    const cov = JSON.parse(payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                    for (const id of [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])]) {
-                        const n = egressNum.get(id);
-                        if (n === undefined) continue;
-                        if (n < lo) lo = n;
-                        if (n > hi) hi = n;
-                    }
-                } catch { /* malformed payload: keep the no-claim sentinel */ }
-                return hi < 0 ? [-1, -1] : [lo, hi];
-            };
             const blockCoords = new Map<string, { startSeq: number; endSeq: number; startMsgid: string | null; endMsgid: string | null }>();
             for (const b of input.blocks) {
                 if (skipIncomingBlocks) continue;
@@ -2275,12 +2244,13 @@ export class UnifiedStore {
                 let bStartSeq: number;
                 let bEndSeq: number;
                 if (egressOn) {
-                    // Proven (kernel-attested, 1-based flow space) FIRST: a
-                    // flow fold D's its covered ids in the SAME turn, so the
-                    // flow read cannot see them — the kernel's own attested
-                    // bound is the exact one. Then the flow view (pre-arm
-                    // imported blocks whose covered messages are still live),
-                    // then the honest no-claim sentinel.
+                    // Proven (kernel-attested, 1-based flow space): a flow fold D's its
+                    // covered ids in the SAME turn, so the flow read cannot see them; the
+                    // kernel's own attested bound is the exact one. A block without
+                    // attested bounds gets the honest no-claim sentinel. The flow-view
+                    // bridge is retired (2026-12-21, owner ruling: egress-on does not
+                    // support pre-arm/legacy sessions; off-to-on auto-migration is a
+                    // separate future feature, not this bridge).
                     const ps = b.provenStartSeq;
                     const pe = b.provenEndSeq;
                     const provenOk = typeof ps === "number" && typeof pe === "number"
@@ -2289,7 +2259,8 @@ export class UnifiedStore {
                         bStartSeq = ps;
                         bEndSeq = pe;
                     } else {
-                        [bStartSeq, bEndSeq] = flowBoundsForCovered(b.payloadJson);
+                        bStartSeq = -1;
+                        bEndSeq = -1;
                     }
                 } else {
                     [bStartSeq, bEndSeq] = boundsForCovered(b.payloadJson);

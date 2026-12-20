@@ -10,9 +10,10 @@
  *   - a prev row the client trimmed is NEVER traversed and emits NO D — D is
  *     produced only by the compress fold (#8896), so the D-gate's "client
  *     deleted history it was told to keep" fault is retired (issue #8908 pt 5);
- *   - the three binding guards mirror diffEgressView exactly (msgid agreement,
- *     #8841 direction, #8841 fork cutoff) — a rejected bind enters fresh, it
- *     does not corrupt the state;
+ *   - the binding guards mirror diffEgressView exactly (#8841 direction,
+ *     #8841 fork cutoff) — a rejected bind enters fresh, it does not corrupt
+ *     the state. (The msgid-agreement cross-check is RETIRED 2026-12-20:
+ *     rid-only binding — rid IS the identity, msgid no longer gates a bind.);
  *   - reply rows allocated after the kernel start above the request-row rids
  *     the ingress leg already stamped (those are above the store frontier but
  *     not yet in the DB), so a reply I never reuses a request row's number.
@@ -169,16 +170,20 @@ test("#8841 fork cutoff: a rid past the fork point does not bind → fresh I", (
     assert.equal(countType(ops, "I"), 1);
 });
 
-test("msgid mismatch (forged/stale tag) → fresh I, never a corrupting U", () => {
-    // A tag whose rid points at a live row with a DIFFERENT msgid.
+test("rid-only binding: a msgid mismatch no longer prevents the bind — the row binds by rid and emits U", () => {
+    // A tag whose rid points at a live row with a DIFFERENT msgid. Under the
+    // retired msgid cross-check this would NOT bind (fresh I). Under rid-only
+    // binding (rid IS the identity) it binds by rid: bytes differ, so it emits
+    // U on the existing rid 5 — never a new number.
     const prev = [stampedRow(5, '{"id":"r5","role":"user","text":"a"}')];
     const next = [freshRow('{"id":"","role":"user","text":"b"}', { declaredRid: 5 })];
     // Force a msgid disagreement: give prev a non-empty msgid that next lacks.
     prev[0].msgid = "host-x";
     next[0].msgid = "";
     const ops = upsertEgressRows(prev, next, 5);
-    assert.equal(countType(ops, "U"), 0, "msgid mismatch must not bind");
-    assert.equal(countType(ops, "I"), 1);
+    assert.equal(countType(ops, "U"), 1, "rid-only: the row binds by rid despite the msgid mismatch");
+    assert.equal(countType(ops, "I"), 0);
+    assert.equal((ops[0] as UpdateOp).rid, 5, "the bind keeps the existing rid (no new number)");
 });
 
 test("reply rows allocate ABOVE the ingress-stamped request rids (no number reuse)", () => {
