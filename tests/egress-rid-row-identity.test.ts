@@ -441,6 +441,26 @@ test("stampEgressRids: the create/reanchor round mints the rids the record will 
     assert.deepEqual(retired.map((m) => m.ledgerSeq), [3, 4], "reanchor: the stamp mints the fresh rids the record will use");
 });
 
+test("#9013 ingressEgressRows: the fork case binds by rid ALONE on the stamp leg — a reminted id never mints a phantom number (the two legs agree)", () => {
+    const st = openStore();
+    const sid = "s-ingress-fork-9013";
+    // The ledger holds a row at rid 5 under the host's element id.
+    const view: EgressViewRow[] = [
+        { msgid: EGRESS_SYSTEM_MSGID, tokens: 1, type: "system", bytes: "sys", rid: 0, direction: "req" },
+        { msgid: "host-x", tokens: 3, type: "text", bytes: JSON.stringify({ id: "host-x", role: "user", contentType: "text", text: "hello" }), rid: 5, direction: "req", opSeq: 2 },
+    ];
+    const mockStore = { egressStateView: () => view, egressStateMaxRid: () => 5 } as unknown as Parameters<typeof stampEgressRids>[0];
+    type StampMsgs = Parameters<typeof stampEgressRids>[2];
+    // The fork re-sends the SAME row (same rid tag 5) under a fresh element id.
+    // The record leg (upsertEgressRows) binds it by rid; the stamp leg MUST
+    // agree. Before #9013 the msgid-agreement guard here diverged from the
+    // record leg and minted a phantom ledgerSeq the ledger never claimed — the
+    // kernel prompt then cited a number the ledger did not serve.
+    const reminted = [M("child-x", TAG(5) + "hello")] as unknown as StampMsgs;
+    const stamped = stampEgressRids(mockStore, sid, reminted, undefined);
+    assert.equal(stamped[0]!.ledgerSeq, 5, "the reminted row binds the EXISTING rid 5 — no phantom number");
+});
+
 test("chain guard: the server-driven reanchor round is exempt — a create carrying previous_response_id re-prepares (retire + re-record) instead of faulting chain_anchor_unresolved (review B Minor-1)", () => {
     const st = openStore();
     const sid = "s-chain-reanchor";

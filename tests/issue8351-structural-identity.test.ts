@@ -18,7 +18,7 @@ import {
 } from "../src/storage/egress-state.ts";
 import { egressPointFork } from "../src/storage/egress-block.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
-import { recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
+import { biliStructKeys, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 
 const quiet = () => {};
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
@@ -201,6 +201,30 @@ test("#8351 order B: trimming reasoning then renumbering does not orphan the rec
     }
 });
 
+// #9013: the ledger-side pairing (egressStructKeys, keyed on row.msgid) is
+// RETIRED — the diff binds by rid alone. The #8351 structural-identity
+// guarantee now lives entirely in the swap layer's biliStructKeys (the only
+// structural pairing left), so this test pins it there, on wire messages.
+test("#8351 structural keys ignore part ordinals but preserve single-vs-split shape", () => {
+    const before = [
+        message("m2", "assistant", "reasoning", "THINKING"),
+        message("m2#p1", "assistant", "text", "TEXT"),
+        message("m2#p2", "assistant", "tool-call", "CALL", { toolCallId: "call_c2" }),
+    ];
+    const after = [
+        message("m2", "assistant", "text", "TEXT"),
+        message("m2#p1", "assistant", "tool-call", "CALL", { toolCallId: "call_c2" }),
+    ];
+    const beforeKeys = biliStructKeys(before);
+    const afterKeys = biliStructKeys(after);
+    assert.equal(afterKeys[0], beforeKeys[1], "text identity does not depend on the removed reasoning part");
+    assert.equal(afterKeys[1], beforeKeys[2], "tool identity does not depend on the removed reasoning part");
+
+    const single = biliStructKeys([message("m2", "assistant", "text", "TEXT")]);
+    const split = biliStructKeys([message("m2", "assistant", "text", "TEXT"), message("m2#p1", "assistant", "text", "TEXT")]);
+    assert.notEqual(single[0], split[0], "a one-row element becoming parts remains a structural change");
+});
+
 test("#8351 flow type is populated for I, U and single-type D", () => {
     const H = open();
     const sessionId = "issue8351-types";
@@ -213,7 +237,10 @@ test("#8351 flow type is populated for I, U and single-type D", () => {
     try {
         recordTurn(H.store, sessionId, [taggedUser]);
         recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [taggedUser], systemText: "sys-updated", nowMs: Date.now() });
-        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: "sys-updated", nowMs: Date.now() });
+        // #8908: the record path (upsert) never emits D — retirement rides the
+        // compress fold or a reanchor turn. This test pins the D TYPE, so its
+        // retiring turn must reanchor (the user row leaves the view).
+        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: "sys-updated", reanchor: true, nowMs: Date.now() });
 
         const flow = readFlow(H.db, sessionId);
         const insertTypes = flow.filter((row) => row.row_type === "I").map((row) => row.type);
@@ -233,7 +260,9 @@ test("#8351 mixed-type D remains NULL instead of guessing one type", () => {
     const t = incidentTurns();
     try {
         recordTurn(H.store, sessionId, [t.user, t.call, t.receipt]);
-        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: undefined, nowMs: Date.now() });
+        // #8908: D is produced only by the fold or a reanchor turn (the record
+        // path upserts, never retires) — the empty turn here must reanchor.
+        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: undefined, reanchor: true, nowMs: Date.now() });
         const deleted = readFlow(H.db, sessionId).find((row) => row.row_type === "D");
         assert.ok(deleted);
         assert.equal(deleted.type, null);

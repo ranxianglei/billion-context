@@ -10,10 +10,9 @@
  *   - a prev row the client trimmed is NEVER traversed and emits NO D — D is
  *     produced only by the compress fold (#8896), so the D-gate's "client
  *     deleted history it was told to keep" fault is retired (issue #8908 pt 5);
- *   - the binding guards mirror diffEgressView exactly (#8841 direction,
- *     #8841 fork cutoff) — a rejected bind enters fresh, it does not corrupt
- *     the state. (The msgid-agreement cross-check is RETIRED 2026-12-20:
- *     rid-only binding — rid IS the identity, msgid no longer gates a bind.);
+ *   - the three binding guards mirror diffEgressView exactly (msgid agreement,
+ *     #8841 direction, #8841 fork cutoff) — a rejected bind enters fresh, it
+ *     does not corrupt the state;
  *   - reply rows allocated after the kernel start above the request-row rids
  *     the ingress leg already stamped (those are above the store frontier but
  *     not yet in the DB), so a reply I never reuses a request row's number.
@@ -147,7 +146,7 @@ test("system row: unchanged → no op; changed → U at rid 0", () => {
     assert.equal(ops.length, 1);
     const u = ops[0] as UpdateOp;
     assert.equal(u.rid, 0, "system row is the rid-0 sentinel");
-    assert.equal(u.msgid, EGRESS_SYSTEM_MSGID);
+    // #9013: the U carries no msgid — rid 0 IS the system sentinel address.
 });
 
 test("#8841 direction guard: a req rid does not bind a res row → fresh I", () => {
@@ -170,20 +169,19 @@ test("#8841 fork cutoff: a rid past the fork point does not bind → fresh I", (
     assert.equal(countType(ops, "I"), 1);
 });
 
-test("rid-only binding: a msgid mismatch no longer prevents the bind — the row binds by rid and emits U", () => {
-    // A tag whose rid points at a live row with a DIFFERENT msgid. Under the
-    // retired msgid cross-check this would NOT bind (fresh I). Under rid-only
-    // binding (rid IS the identity) it binds by rid: bytes differ, so it emits
-    // U on the existing rid 5 — never a new number.
+test("#9013 rid-only bind: a re-rendered slot with a different (or no) msgid binds by its rid tag — one +U, never a fresh I", () => {
+    // The fork case the issue was filed for: the child's clean context
+    // re-renders the same row under a different msgid (or an idless client has
+    // none) — the server-stamped rid tag survives. rid is the sole identity:
+    // the row binds to rid 5, its bytes update, and no second row enters.
     const prev = [stampedRow(5, '{"id":"r5","role":"user","text":"a"}')];
-    const next = [freshRow('{"id":"","role":"user","text":"b"}', { declaredRid: 5 })];
-    // Force a msgid disagreement: give prev a non-empty msgid that next lacks.
     prev[0].msgid = "host-x";
+    const next = [stampedRow(5, '{"id":"r5","role":"user","text":"b"}', { declaredRid: 5 })];
     next[0].msgid = "";
     const ops = upsertEgressRows(prev, next, 5);
-    assert.equal(countType(ops, "U"), 1, "rid-only: the row binds by rid despite the msgid mismatch");
-    assert.equal(countType(ops, "I"), 0);
-    assert.equal((ops[0] as UpdateOp).rid, 5, "the bind keeps the existing rid (no new number)");
+    assert.equal(countType(ops, "U"), 1, "the rid tag binds — msgid disagreement never blocks the bind (#9013)");
+    assert.equal(countType(ops, "I"), 0, "the row is not re-entered as fresh");
+    assert.equal((ops[0] as { rid: number }).rid, 5);
 });
 
 test("reply rows allocate ABOVE the ingress-stamped request rids (no number reuse)", () => {
@@ -318,9 +316,11 @@ test("the fold-owned carrier produces NO op of any type (I, U, or D) across turn
         ];
         const frontier = Math.max(...ledger.map(r => r.rid ?? 0));
         const ops = upsertEgressRows(ledger, next, frontier);
+        const carrierRid = ledger.find(r => r.type === "acp_summary")?.rid;
         const carrierTouched = ops.filter(o => {
             if (o.type === "D") return false;
-            return o.msgid === carrierMsgid || (o.type === "I" && (o as InsertOp).typeTag === "acp_summary");
+            // #9013: a U carries no msgid — match the carrier's U by its rid.
+            return (o.type === "U" && o.rid === carrierRid) || (o.type === "I" && (o.msgid === carrierMsgid || o.typeTag === "acp_summary"));
         });
         assert.equal(carrierTouched.length, 0, `turn ${turn}: the carrier must produce no op of any type, got ${JSON.stringify(ops)}`);
         assert.equal(countType(ops, "D"), 0, `turn ${turn}: the record-leg upsert never emits D (only the fold does, #8908)`);
