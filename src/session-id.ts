@@ -133,31 +133,48 @@ export function zcodeMemoryConversation(parent: string, headers: Record<string, 
     return `${parent}|aux:zcode-memory:${query}`;
 }
 
-/** #7439 worklist — Qoder side tasks (agent summary / webfetch summary / hook
- *  prompt) reuse the parent `x-session-id` and carry their task type only in the
- *  Responses body `metadata.business_type`. Give each side task its own `|aux:`
- *  lane so it does not merge into the parent conversation (same pattern as
- *  zcodeMemoryConversation above). Plain Task subagents carry no wire marker (a
- *  fresh `x-request-set-id` only) and are unfixable here. The business_type
- *  values are Qoder-specific, so applying this to any Responses-wire request is
- *  safe. */
-const QODER_SIDE_TASK_TYPES = new Set(["agent_summary", "webfetch_summary", "hook_prompt"]);
+/** #7439 worklist — Qoder side tasks reuse the parent `x-session-id` and carry
+ *  their task type only in the Responses body `metadata.business_type`. Give
+ *  each side task its own `|aux:` lane so it does not merge into the parent
+ *  conversation (same pattern as zcodeMemoryConversation above). #8974: the
+ *  verified worker-runtime 1.1.112 also stamps every request a subagent makes
+ *  with `metadata.sub_task="agent_sub_<type>"` while keeping the parent
+ *  `x-session-id` — the old survey line `plain Task subagents carry no wire
+ *  marker` is obsolete. Those get a `|sub:` lane (the #970 claude convention)
+ *  so a subagent stops merging into the parent. The business_type and sub_task
+ *  values are Qoder-specific, so applying this to any Responses-wire request
+ *  is safe. */
+// #8974: the verified worker-runtime 1.1.112 sends exactly these three
+// business_type values (verify-closed.md §2). "agent_summary" is dropped, not
+// kept for older versions: no capture ever showed it as a business_type — in
+// the verified runtime it is only a task_id value.
+const QODER_SIDE_TASK_TYPES = new Set(["webfetch_summary", "hook_prompt", "prompt_suggestion"]);
 export function qoderSideTaskConversation(parent: string, body: unknown): string | undefined {
     const metadata = (body as { metadata?: unknown } | undefined)?.metadata;
     if (typeof metadata !== "object" || metadata === null) return undefined;
     const m = metadata as Record<string, unknown>;
     const bt = m.business_type;
-    if (typeof bt !== "string" || !QODER_SIDE_TASK_TYPES.has(bt)) return undefined;
-    // Two side tasks of the SAME business_type under one parent are distinct
-    // logical conversations. Disambiguate with the per-task id from the body
-    // (same pattern as zcodeMemoryConversation's x-query-id) so GA-on (which
-    // retires the in-lane content-guessed split) does not merge them; fall back
-    // to the type-only lane when the id is absent or malformed.
-    const taskId = m.task_id;
-    if (typeof taskId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(taskId)) {
-        return `${parent}|aux:qoder-${bt}:${taskId}`;
+    if (typeof bt === "string" && QODER_SIDE_TASK_TYPES.has(bt)) {
+        // Two side tasks of the SAME business_type under one parent are distinct
+        // logical conversations. Disambiguate with the per-task id from the body
+        // (same pattern as zcodeMemoryConversation's x-query-id) so GA-on (which
+        // retires the in-lane content-guessed split) does not merge them; fall back
+        // to the type-only lane when the id is absent or malformed.
+        const taskId = m.task_id;
+        if (typeof taskId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(taskId)) {
+            return `${parent}|aux:qoder-${bt}:${taskId}`;
+        }
+        return `${parent}|aux:qoder-${bt}`;
     }
-    return `${parent}|aux:qoder-${bt}`;
+    // #8974 subagent marker: the runtime writes the agent type into
+    // metadata.sub_task as "agent_sub_<type>" (e.g. agent_sub_explore).
+    // Anything outside that marker shape is left to merge into the parent,
+    // which is the pre-#8974 behavior.
+    const subTask = m.sub_task;
+    if (typeof subTask === "string" && /^agent_sub_[A-Za-z0-9_-]{1,64}$/.test(subTask)) {
+        return `${parent}|sub:${subTask}`;
+    }
+    return undefined;
 }
 
 /** #1106/#1102: whether the Responses-wire instructions fingerprint should
@@ -568,7 +585,10 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  *    subagent's system blocks are its agent definition ("This session is a
  *    background job…", "You are a file search specialist for…", …) — no
  *    stable positive marker exists across agent types, so the check is
- *    negative: none of the main prefixes may match.
+ *    negative: none of the main prefixes may match. Exception (#5724a): the
+ *    Claude Agent SDK opens subagent systems with the "You are Claude Code…"
+ *    line too, but such a block carries the SDK tail — it is the subagent
+ *    harness and never counts as main.
  *
  * A request splits only when BOTH signals say subagent (header present AND
  * no main prefix in system). Failure modes degrade in the safe direction:
@@ -585,6 +605,12 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  * agents, curl) are untouched.
  */
 const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive agent"] as const;
+
+// #5724a: system-text tail that identifies the Claude Agent SDK variant of
+// the "You are Claude Code…" opening. Under the SDK the agent-id headers are
+// only stamped while a subagent context is active, so a block carrying this
+// tail is the subagent harness, not the main prompt.
+const CLAUDE_AGENT_SDK_SYSTEM_TAIL = "running within the Claude Agent SDK";
 
 /** #7439: claude-code ≥2.1.330 sends a per-task class header
  *  `x-claude-code-request-class` (main / subagent / workflow / compaction /
@@ -624,9 +650,14 @@ export function claudeSubagentAgentId(
     const reqClass = claudeRequestClassOf(headers);
     if (reqClass === "subagent") return agentId ?? parentId;
     if (reqClass === "main") return undefined;
+    // #5724a: the prefix veto applies to the CLI's main prompts only. A block
+    // carrying the SDK tail is the Claude Agent SDK subagent harness (under
+    // the SDK the agent-id headers checked above are only stamped while a
+    // subagent context is active), so it never vetoes the split.
     const isMain = systemBlocks.some((block) => {
         const t = block.trimStart();
-        return MAIN_SYSTEM_PREFIXES.some((p) => t.startsWith(p));
+        if (!MAIN_SYSTEM_PREFIXES.some((p) => t.startsWith(p))) return false;
+        return !t.includes(CLAUDE_AGENT_SDK_SYSTEM_TAIL);
     });
     if (isMain) return undefined;
     return agentId ?? parentId;

@@ -641,6 +641,71 @@ export function isOpencodeTitleRequest(protocol: string | null, parsed: unknown)
     return OPENCODE_TITLE_FRAME_PREFIXES.some((prefix) => t.startsWith(prefix));
 }
 
+// #8974: zcode's side-request recognizer. Unlike the shape-driven sidecars
+// above, zcode stamps its OWN request-purpose attribution on EVERY model
+// request — the x-zcode-query-source header (adapters/src/model/runner-
+// attribution.ts: createModelRequestAttributionHeaders emits it from
+// statusContext.querySource, gated by /^[A-Za-z0-9_.:-]{1,128}$/u). So the
+// caller needs NO separate client gate: the header is zcode's own wire
+// signal, the same trust tier as codebuddyCompactionSidecar's x-compaction
+// and grokAuxSidecar's x-grok-session-id (#6884: "the same trust tier as
+// the roster itself").
+//
+// Value set: an explicit ALLOWLIST of the three side values the #8974
+// evidence pins — NOT a blocklist of main values. A blocklist would demote
+// every FUTURE zcode query-source value to the verbatim side lane the moment
+// zcode mints one (the a4b44451 vocabulary already carries a dozen values,
+// and querySourceForTask mints main-turn labels from task types), silently
+// stripping compression from real turns. The allowlist only grows with
+// traffic/code evidence (KDD #9 evidence-permitlist discipline).
+//  - "session_title": the title sidecar (core/src/runtime/methods/title-
+//    generation-sidecar.ts:52 SESSION_TITLE_QUERY_SOURCE, used at
+//    session-title.ts:230,240). It shares the MAIN session's x-session-id
+//    (title-generation-sidecar.ts:130-137: createRuntimeModel(this, ...)
+//    inherits statusContext.sessionId) with maxOutputTokens=min(5000, model
+//    max) (auxiliary-model-options.ts) — far above SIDE_REQUEST_MAX_TOKENS,
+//    so the budget rung never sees it. This is the #8974 pollution.
+//  - "compact": the compaction summarizer (compact-active.ts:298,392,444,482
+//    querySource "compact"; the summary request at :402-427) — same shared
+//    session id, window-proportional output budget (well above 200).
+//  - "web_search_tool": the WebSearch tool's model sub-call
+//    (tool/handlers/websearch.ts:123 metadata.querySource; request at
+//    :90-107) — same shared session id, auxiliaryModelOptions budget.
+// Deliberately NOT gated (known vocabulary at a4b44451, no #8974 evidence,
+// join with evidence): goal_summary_title (title-generation-sidecar.ts:53 —
+// same sidecar path, wire presence unverified), web_fetch_processing
+// (webfetch-processing.ts:57), project_memory_recall, input_prediction,
+// git_commit_message, workspace_generate_text,
+// provider_settings_connectivity. "main_turn"/"subagent"/"workflow_child"
+// are real agent turns (turn-model-step-usage.ts:55-60 querySourceForTask —
+// subagent/workflow turns mint FRESH x-session-ids and ride their own
+// sessions); "project_memory_extract" belongs to zcodeMemoryConversation
+// (src/session-id.ts:126), which keys it onto its own |aux:zcode-memory:
+// lane — complementary, and must stay out of the side lane.
+//
+// NO #546 no-tools veto here, unlike the shape-driven sidecars above: the
+// veto discriminates BODY shapes, and the evidence pins tools on two of the
+// three allowlisted values — compact resends the main loop's tool catalog on
+// purpose for prefix-cache alignment (compact-active.ts:286-289 comment,
+// :422 tools: prepared.request.tools), and the web-search sub-call carries
+// its single provider-native search contract (websearch.ts:100
+// tools:[createProviderNativeWebSearchContract(input)]; :180-200
+// executionMode "providerNative" — the provider executes it, never the
+// client). A blanket veto would miss every legitimate compact/web-search
+// request. The header value IS the identification, and the main-turn paths
+// can never emit an allowlisted value.
+const ZCODE_AUX_QUERY_SOURCES: ReadonlySet<string> = new Set([
+    "session_title",
+    "compact",
+    "web_search_tool",
+]);
+
+export function isZcodeAuxRequest(headers: Record<string, string | string[] | undefined>): boolean {
+    const source = headers["x-zcode-query-source"];
+    if (typeof source !== "string") return false;
+    return ZCODE_AUX_QUERY_SOURCES.has(source);
+}
+
 // #2170 measure 1: the two lane gates extracted from src/server.ts so they have
 // ONE home and an exhaustive truth-table test. They are PURE — the two effects
 // that guard demotion (detectAcpArtifacts' full-history re-encode and the

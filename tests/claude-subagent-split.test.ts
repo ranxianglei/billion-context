@@ -138,6 +138,29 @@ test("claudeSubagentAgentId: two-signal discrimination (headers + main system pr
     assert.equal(claudeSubagentAgentId(subagentHeaders, ["  You are Claude Code..."]), undefined, "main prefix matched after leading whitespace");
 });
 
+test("#5724a: SDK subagent splits even though its system opens with a main prefix", () => {
+    // The Claude Agent SDK stamps subagent requests with the agent-id header
+    // AND opens the system with the SDK variant of the main prompt: "You are
+    // Claude Code, …, running within the Claude Agent SDK." Pre-fix the prefix
+    // check vetoed the split and SDK subagents collapsed into the parent
+    // session key.
+    const SDK_SUB_SYSTEM = ["You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."];
+    assert.equal(claudeSubagentAgentId(subagentHeaders, SDK_SUB_SYSTEM), SUB_AGENT, "SDK subagent (agent-id header + SDK system variant) must split");
+    assert.equal(claudeSubagentSplit(SESSION, subagentHeaders, SDK_SUB_SYSTEM), SUB_SESSION, "the split namespace is the same shape as the CLI subagent lane");
+    // Negative direction (#3617): the SDK text alone never mints a split —
+    // under the SDK the agent-id headers are only stamped while a subagent
+    // context is active, so an SDK main turn (no agent headers) stays main.
+    assert.equal(claudeSubagentAgentId(sessionHeaders, SDK_SUB_SYSTEM), undefined, "SDK main turn (no agent headers) stays main");
+    assert.equal(claudeSubagentSplit(SESSION, sessionHeaders, SDK_SUB_SYSTEM), SESSION, "no agent headers → no split namespace");
+    // The #7439 request-class label still takes precedence over the SDK-tail
+    // exception: an explicit class=main suppresses the split.
+    assert.equal(
+        claudeSubagentAgentId({ "x-claude-code-agent-id": SUB_AGENT, "x-claude-code-request-class": "main" }, SDK_SUB_SYSTEM),
+        undefined,
+        "class=main suppresses even the SDK-tail exception",
+    );
+});
+
 test("claudeRequestClassOf: validates the per-task label against the known set", () => {
     for (const v of ["main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"]) {
         assert.equal(claudeRequestClassOf({ "x-claude-code-request-class": v }), v, `accepts ${v}`);
