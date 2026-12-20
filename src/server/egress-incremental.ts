@@ -138,8 +138,8 @@ export interface IncrProbeHit {
     /** Raw span of every top-level element, in wire order. */
     readonly elementSpans: readonly RawSpan[];
     /** The body source the prepare leg slices the tail from. Legacy path:
-     *  an in-memory string (UTF-16 offsets). Streaming path: a disk spill
-     *  (byte offsets) so the prefix never enters the heap. */
+     *  an in-memory string (UTF-16 offsets). Streaming path: an off-heap
+     *  Buffer (byte offsets) so the prefix never enters the V8 heap. */
     readonly body: IncrBodySource;
     /** true when the streaming image probe matched an image marker — the lane
      *  then reserves the exact image count from the full body; a miss reserves
@@ -523,8 +523,8 @@ export interface IncrAssembledView {
     /** The decoded delta tail (raw wire elements, conversation array order).
      *  Lanes whose conversion yields more than {msgs, systemText} (anthropic's
      *  cacheControls, responses' layout/systemParts) re-derive those from this.
-     *  On the egress plane the tail core ids are acp_flow placeholders that
-     *  rekeyWindowCores leaves untouched, so re-derived maps stay key-aligned. */
+     *  On the egress plane the tail core ids are "" (id-less since #8949), a
+     *  shape rekeyWindowCores passes through, so re-derived maps stay key-aligned. */
     readonly tailArray: unknown[];
     readonly tailCount: number;
     readonly seedCount: number;

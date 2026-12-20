@@ -370,9 +370,9 @@ export async function prepareAnthropic(
                 // anthropicToCore's Flat carries no systemText (the Anthropic
                 // system rides a top-level field, which the synth already has);
                 // the only extra output is the cache-control map, re-derived from
-                // the decoded tail. On the egress plane the tail core ids are
-                // acp_flow placeholders that rekeyWindowCores leaves untouched, so
-                // the re-derived keys stay aligned with the assembled core tail.
+                // the decoded tail. On the egress plane the tail core ids are ""
+                // (id-less since #8949), a shape rekeyWindowCores passes through,
+                // so the re-derived keys stay aligned with the assembled core tail.
                 cacheControls: anthropicToCore({ ...parsed, messages: incrView.tailArray } as unknown as AnthropicRequestBody, { egressPlaneOn: egressPlaneGateOn() }).cacheControls,
             }
             : anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });

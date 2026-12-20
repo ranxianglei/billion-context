@@ -318,7 +318,7 @@ export async function prepareOpenai(
     } else if (bodyParseDeferred && !Array.isArray(parsed.messages)) {
         // Legacy: bodyText is the in-memory full body. Streaming incr arm: the
         // probe left bodyText undefined and retained the real bytes in its body
-        // source (disk spill) — decode from there so a re-prepare / internal-
+        // source (off-heap Buffer) — decode from there so a re-prepare / internal-
         // fallback turn still materializes the conversation (never the marker).
         const text = bodyText !== undefined ? bodyText : incrHit !== undefined ? await incrHit.body.fullText() : undefined;
         if (text !== undefined) {
