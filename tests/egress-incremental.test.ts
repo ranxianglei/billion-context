@@ -484,7 +484,7 @@ test("assemble: ledger store unavailable (egressStateView throws) -> throws Incr
 
 // --- tryAssembleIncrView: lane-side entry guards -----------------------------
 
-test("tryAssemble: undefined hit -> undefined; null store -> THROW; reprepare / internal-fallback ASSEMBLE (#8994 rule 0 — no silent full-parse fallback)", () => {
+test("tryAssemble: undefined hit -> undefined; null store -> THROW; reprepare ASSEMBLE; internal-fallback full-parse skip (#8991/#8994)", () => {
     const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
     const st = mockStore(rows);
     const body = openaiBody([
@@ -503,14 +503,16 @@ test("tryAssemble: undefined hit -> undefined; null store -> THROW; reprepare / 
         IncrementalResendError,
         "store unavailable -> loud throw, not silent full-parse",
     );
-    // #8994 rule 0: a re-prepare or internal-fallback turn no longer bails to
-    // the caller's full parse — for a truncated [anchor+delta] body that would
-    // silently drop every message before the anchor (the model loses the whole
-    // prefix). It re-runs the assemble against the CURRENT ledger instead; a
-    // stale anchor throws IncrementalResendError (loud) rather than serving a
-    // truncated history.
+    // #8994 rule 0: a NORMAL-lane re-prepare no longer bails to the caller's
+    // full parse — for a truncated [anchor+delta] body that would silently drop
+    // every message before the anchor. It re-runs the assemble against the
+    // CURRENT ledger instead; a stale anchor throws IncrementalResendError (loud).
     assert.ok(tryAssembleIncrView({ ...base, incrHit: hit, isReprepare: true }) !== undefined, "re-prepare assembles (no silent full-parse fallback)");
-    assert.ok(tryAssembleIncrView({ ...base, incrHit: hit, internalFallback: true }) !== undefined, "internal fallback assembles (no silent full-parse fallback)");
+    // #8991: an internalFallback lane (zcode memory / degraded / subagent /
+    // compression-proxy) carries a payload that is NOT the session's echoed
+    // conversation, so assembling it from the session ledger would be wrong —
+    // its full-parse skip is preserved (undefined -> caller full-parses).
+    assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, internalFallback: true }), undefined, "internal fallback keeps its full-parse skip (#8991 non-session payload)");
     const v = tryAssembleIncrView({ ...base, incrHit: hit });
     assert.ok(v !== null && v !== undefined, "the armed path assembles");
 });

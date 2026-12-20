@@ -3332,7 +3332,10 @@ async function handleRequest(
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
             // #1897: a demoted request was mutated (tools stripped) — re-serialize
             // the parsed body so the leak is actually gone from the wire.
-            await ensureBodyBuffer(); // #8966: streamed body must be real bytes on the auxiliary wire; a demoted request re-serializes from parsed and ignores it
+            // #8991: only the passthrough branch re-serializes bodyBuffer — the
+            // demotedSide branch builds sideBody from parsed (JSON.stringify) and
+            // must NOT materialize a discarded body (Reviewer A B1 class 9).
+            if (!demotedSide) await ensureBodyBuffer(); // #8966: streamed body must be real bytes on the auxiliary wire
             let sideBody = scrubAnthropicPck(protocol, demotedSide ? Buffer.from(JSON.stringify(parsed)) : bodyBuffer, log);
             const sideInput = (parsed as ResponsesRequestBody).input;
             if (protocol === "responses" && Array.isArray(sideInput)) {
