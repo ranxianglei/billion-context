@@ -489,7 +489,6 @@ export function resolveResTags(
     readWindow: (off: number, len: number) => Buffer,
 ): ResTag[] | null {
     const tags: ResTag[] = [];
-    const closeTag = Buffer.from("</acp>", "utf8");
     for (const idx of candidates) {
         const remaining = decBytes - idx;
         const len = Math.min(TAG_RESOLVE_WINDOW, remaining);
@@ -508,7 +507,7 @@ export function resolveResTags(
         }
         const attrs = win.subarray(0, close).toString("utf8");
         if (!RES_DIR_ATTR_RE.test(attrs)) continue; // fully readable, not a res tag (legacy sees the same)
-        const refEnd = win.indexOf(closeTag, close);
+        const refEnd = win.indexOf(TAG_CLOSE_BYTES, close);
         if (refEnd < 0) {
             // dir="res" but no '</acp>' in the window. Same window-limited logic: a
             // whole-remainder read means legacy skips it too; a window-limited read may
@@ -776,10 +775,23 @@ class DiscardController {
 
     private readonly arrayKey: string;
     private readonly pinLeading: boolean; // openai: bodySystemText reads the leading run
+    private readonly pckCountsAsIdentity: boolean; // google does NOT promote pck (B3#F1)
+    private readonly serverReplyRole: string; // mirror anchorElementIsServerReply
 
     constructor(protocol: WireProtocol, identityHeaderKnown: boolean) {
         this.arrayKey = incrArrayKey(protocol);
         this.pinLeading = protocol === "openai";
+        // MAJOR-2: mirror probeFromScan's identity rule exactly — google refuses
+        // prompt_cache_key-alone bodies (B3#F1 cross-conversation collision
+        // guard), so a google body must NEVER activate on pck alone: discarding
+        // bytes for a body the probe categorically will not arm would turn a
+        // master-200 legacy parse into a 4xx.
+        this.pckCountsAsIdentity = protocol !== "google";
+        // Reviewer A B1 class 4 / fix (c): only slide onto elements the probe
+        // would accept as an anchor — a res tag quoted inside a user element
+        // (pasted transcripts, side-request context) must never trigger a
+        // discard the probe will reject.
+        this.serverReplyRole = protocol === "google" ? "model" : "assistant";
         this.identityKnown = identityHeaderKnown;
     }
 
@@ -852,7 +864,12 @@ class DiscardController {
         for (const [key, span] of scanner.fieldSpans) {
             if (this.seenFields.has(key)) continue;
             this.seenFields.add(key);
-            if (key === "x_bili_env") this.envSeen = true;
+            // Reviewer A B1 fix (b): an envelope field halts ALL further discard
+            // (activation AND slides). Envelope bodies are rejected by the probe
+            // (fieldSpans.has(x_bili_env)); the x-bili-plugin stream gate keeps
+            // conforming envelope traffic out of this controller, so this only
+            // bounds non-conforming hybrids — limit the damage, fail soft.
+            if (key === "x_bili_env") { this.envSeen = true; this.stopped = true; }
             if (key === this.arrayKey) continue;
             this.pinSpan(span.start, span.end);
             if (key === "prompt_cache_key") {
@@ -899,8 +916,18 @@ class DiscardController {
             const sp = this.findElementContaining(this.lastTagPos, scanner);
             if (sp !== null) {
                 this.lastTagPos = -1;
-                this.maybeActivate();
-                if (this.activated) this.slide(sp.start, scanner);
+                // Reviewer A B1 fix (c): role-gate the slide. The probe anchors on
+                // the LAST res tag and requires that element to be a server reply
+                // (anchorElementIsServerReply). Sliding onto a user element that
+                // merely QUOTES a tag (pasted transcripts, side-request context)
+                // would discard bytes for a body the probe rejects — so only
+                // slide onto elements the probe would accept as an anchor. A
+                // skipped slide degrades to full retention (safe: the legacy path
+                // still parses); a later server-reply tag slides normally.
+                if (this.elementIsServerReply(sp)) {
+                    this.maybeActivate();
+                    if (this.activated) this.slide(sp.start, scanner);
+                }
             }
             // Still open: elements close in order — retry on a later chunk.
         }
@@ -967,10 +994,12 @@ class DiscardController {
     private maybeActivate(): void {
         if (this.activated || this.stopped || this.envSeen) return;
         // Identity: conversation header (known pre-read) or a completed
-        // prompt_cache_key. Size floor: the decoded byte count is authoritative —
-        // a body the probe would reject for size never activates (no 4xx where
-        // legacy would parse).
-        const identity = this.identityKnown || this.pckKnown;
+        // prompt_cache_key — EXCEPT google, which does not promote pck to
+        // identity (B3#F1; probeFromScan refuses pck-alone google bodies), so
+        // pck never activates there (MAJOR-2). Size floor: the decoded byte
+        // count is authoritative — a body the probe would reject for size never
+        // activates (no 4xx where legacy would parse).
+        const identity = this.identityKnown || (this.pckCountsAsIdentity && this.pckKnown);
         if (!identity || this.decBytes < INCR_MIN_BODY_BYTES) return;
         this.activated = true;
     }
@@ -992,12 +1021,22 @@ class DiscardController {
         while (this.roleChecked < ms.length) {
             const span = ms[this.roleChecked];
             const raw = this.readRetained(span.start, span.end - span.start);
-            if (raw === null) { this.runEnded = true; return; }
+            if (raw === null) { this.pinSpan(span.start, span.end); this.runEnded = true; return; }
             let role: unknown;
             try {
                 const el: unknown = JSON.parse(raw.toString("utf8"));
                 role = el !== null && typeof el === "object" && "role" in el ? (el as Record<string, unknown>).role : undefined;
-            } catch { this.runEnded = true; return; }
+            } catch {
+                // MAJOR-4: PIN the unparseable element before ending the run.
+                // Without the pin a later slide would discard it, and
+                // extractBodySystemText's DiscardedBodyError break would then
+                // arm with a TRUNCATED system prompt (silent wrongness). Pinned,
+                // the lane re-parse hits the SyntaxError and rejects to the
+                // legacy full parse — exactly master's behavior.
+                this.pinSpan(span.start, span.end);
+                this.runEnded = true;
+                return;
+            }
             if (role === "system" || role === "developer") {
                 this.pinSpan(span.start, span.end);
                 this.roleChecked++;
@@ -1017,6 +1056,22 @@ class DiscardController {
             if (sp.start <= pos && pos < sp.end) return sp;
         }
         return null;
+    }
+
+    /** Mirror of anchorElementIsServerReply (egress-incremental.ts): the probe
+     *  anchors on the LAST res tag and requires its element to be a server
+     *  reply. An unparseable/unreadable element is treated as NOT a server
+     *  reply (the probe would reject it too) — the slide is skipped, bytes stay
+     *  resident (safe degradation to full retention). */
+    private elementIsServerReply(sp: { start: number; end: number }): boolean {
+        const raw = this.readRetained(sp.start, sp.end - sp.start);
+        if (raw === null) return false;
+        try {
+            const el: unknown = JSON.parse(raw.toString("utf8"));
+            return el !== null && typeof el === "object" && (el as Record<string, unknown>).role === this.serverReplyRole;
+        } catch {
+            return false;
+        }
     }
 
     private slide(target: number, scanner: StreamSpanScanner): void {

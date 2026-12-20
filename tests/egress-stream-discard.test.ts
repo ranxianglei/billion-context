@@ -18,6 +18,7 @@ import {
     scanResTags,
     tryAssembleIncrView,
     DiscardedBodyError,
+    IncrementalResendError,
     INCR_MIN_BODY_BYTES,
     type IncrGate,
 } from "../src/server/egress-incremental.ts";
@@ -66,9 +67,9 @@ const chunkedReq = (body: string | Buffer, headers: Record<string, string>): any
     return req;
 };
 
-const streamOnceReq = async (req: any): Promise<StreamedBody> => {
+const streamOnceReq = async (req: any, protocol: WireProtocol = "openai"): Promise<StreamedBody> => {
     const ac = new AbortController();
-    return await streamReadBody("openai", req, { decodingSignal: ac.signal, admission: { observe: () => { /* noop */ } } });
+    return await streamReadBody(protocol, req, { decodingSignal: ac.signal, admission: { observe: () => { /* noop */ } } });
 };
 
 // A body that MUST discard: 1MiB+ lead element, then a res tag deep inside.
@@ -398,9 +399,13 @@ test("refold on a discarded body: fresh assemble from ledger + retained window",
     }
 });
 
-test("zstd (non-streamable coding): never discards, full off-heap as today", async () => {
-    const zlibMod = await import("node:zlib") as { zstdCompressSync?: (buf: Buffer) => Buffer };
-    if (typeof zlibMod.zstdCompressSync !== "function") { console.log("zstd not available, skip"); return; }
+// NIT-4: runner-level skip so a coverage gap is VISIBLE (console.log+return
+// passes as "ok" and hides the gap from the CI summary).
+const zlibForSkip = await import("node:zlib") as { zstdCompressSync?: (buf: Buffer) => Buffer };
+const ZSTD_OK = typeof zlibForSkip.zstdCompressSync === "function";
+
+test("zstd (non-streamable coding): never discards, full off-heap as today", { skip: ZSTD_OK ? false : "node build lacks zstdCompressSync" }, async () => {
+    const zlibMod = zlibForSkip as { zstdCompressSync: (buf: Buffer) => Buffer };
     const bodyStr = discardBody();
     const compressed = zlibMod.zstdCompressSync(Buffer.from(bodyStr, "utf8"));
     // Binary-safe request: chunkedReq would round-trip through utf8 and corrupt.
@@ -420,6 +425,143 @@ test("zstd (non-streamable coding): never discards, full off-heap as today", asy
     assert.deepEqual(scan.tags, scanResTags(bodyStr));
     const probe = probeStreamedBody(scan, streamed, "openai", baseGate({ bodyBytes: Buffer.byteLength(bodyStr) }));
     assert.ok(probe !== null);
+    assert.equal(probe!.hit.anchorRid, 7);
+    streamed.dispose();
+});
+
+test("google + prompt_cache_key only: NEVER discards (probe refuses pck-alone; B3#F1)", async () => {
+    const contents = [
+        { role: "user", parts: [{ text: "x".repeat(INCR_MIN_BODY_BYTES) }] },
+        { role: "model", parts: [{ text: resContent(7, "world") }] },
+        { role: "user", parts: [{ text: "third" }] },
+    ];
+    const bodyStr = JSON.stringify({ model: "test-model", prompt_cache_key: "sess-google", contents });
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, {}), "google");
+    assert.equal(streamed.body.discardedBody, undefined, "google+pck never activates the discard (MAJOR-2)");
+    assert.equal(streamed.residentBytes, streamed.decompressedBytes, "google+pck: full retention");
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google", bodyBytes: Buffer.byteLength(bodyStr), hasIdentity: false }));
+    assert.equal(probe, null, "google+pck-alone probe refusal (unchanged)");
+    streamed.dispose();
+});
+
+test("google + header: DISCARDS and arms (google lane under discard; incrArrayKey=contents)", async () => {
+    const contents = [
+        { role: "user", parts: [{ text: "x".repeat(INCR_MIN_BODY_BYTES) }] },
+        { role: "model", parts: [{ text: resContent(7, "world") }] },
+        { role: "user", parts: [{ text: "third" }] },
+    ];
+    const bodyStr = JSON.stringify({ model: "test-model", contents });
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }), "google");
+    assert.equal(streamed.body.discardedBody, true, "google+header activates the discard");
+    assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "google: resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google", bodyBytes: Buffer.byteLength(bodyStr), hasIdentity: true }));
+    assert.ok(probe !== null, "google probe arms");
+    assert.equal(probe!.hit.anchorRid, 7);
+    streamed.dispose();
+});
+
+test("x_bili_env field (envelope marker): never activates (envelope guard, pre-known)", async () => {
+    const bodyStr = JSON.stringify({
+        model: "test-model",
+        x_bili_env: "env-1",
+        messages: [
+            { role: "system", content: "SYS" },
+            { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+            { role: "assistant", content: resContent(7, "world") },
+            { role: "user", content: "third" },
+        ],
+    });
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
+    assert.equal(streamed.body.discardedBody, undefined, "envSeen blocks activation");
+    assert.equal(streamed.residentBytes, streamed.decompressedBytes, "envelope field: full retention");
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({ bodyBytes: Buffer.byteLength(bodyStr) }));
+    assert.equal(probe, null, "probe rejects envelope-carrying bodies (fieldSpans.has(x_bili_env))");
+    assert.equal(await streamed.body.fullText(), bodyStr, "full retention -> legacy parse intact");
+    streamed.dispose();
+});
+
+test("role-gate (class 4): res tag ONLY in a user element -> no slide, full retention, legacy 200 path intact", async () => {
+    const bodyStr = openaiBody([
+        { role: "system", content: "SYS" },
+        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "user", content: "quoted: " + resContent(7, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
+    assert.equal(streamed.body.discardedBody, undefined, "role-gate: no discard when the only tag is in a user element");
+    assert.equal(streamed.residentBytes, streamed.decompressedBytes, "role-gate: full retention");
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({ bodyBytes: Buffer.byteLength(bodyStr) }));
+    assert.equal(probe, null, "probe rejects: anchor element is a user role (anchorElementIsServerReply false)");
+    assert.equal(await streamed.body.fullText(), bodyStr, "full retention -> legacy parse intact (master 200 path)");
+    streamed.dispose();
+});
+
+test("st === null + discarded body: tryAssembleIncrView throws DiscardedBodyError (loud, not opaque fullText)", async () => {
+    const bodyStr = discardBody();
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({ bodyBytes: Buffer.byteLength(bodyStr) }));
+    assert.ok(probe !== null, "sanity: arms");
+    assert.equal(probe!.hit.body.discardedBody, true);
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: probe!.hit, isReprepare: true, internalFallback: false, st: null, sessionId: "s-no-store", log: quiet }),
+        DiscardedBodyError,
+        "no store + discarded -> loud typed error (dispatch funnel maps it to a hard 400)",
+    );
+    streamed.dispose();
+});
+
+test("refold on a discarded body with a STALE anchor: fresh assemble throws IncrementalResendError (parity with first prepare)", async () => {
+    const { dir, store } = openStore();
+    try {
+        const sid = "discard-stale-1";
+        recordEgressTurnSafely(store, sid, {
+            prev: undefined, baseSeq: 0,
+            conversation: [msg("u1", "user", "first"), msg("a1", "assistant", "res one", "res"), msg("u2", "user", "second"), msg("a2", "assistant", "res two", "res")],
+            systemText: "sys", log: quiet, armed: true,
+        });
+        const bodyStr = openaiBody([
+            { role: "user", content: "first" },
+            { role: "assistant", content: resContent(2, "res one") },
+            { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+            { role: "assistant", content: resContent(4, "res two") },
+            { role: "user", content: "tail" },
+        ]);
+        const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
+        const scan = scanStreamed(streamed);
+        const hit = probeStreamedBody(scan, streamed, "openai", baseGate({ bodyBytes: Buffer.byteLength(bodyStr) }))!.hit;
+        assert.equal(hit.anchorRid, 4);
+        const staleHit = { ...hit, anchorRid: 2 };
+        assert.throws(
+            () => tryAssembleIncrView({ incrHit: staleHit, isReprepare: true, internalFallback: false, st: store, sessionId: sid, log: quiet }),
+            IncrementalResendError,
+            "stale anchor at refold -> IncrementalResendError (same as first prepare; #8966 doctrine)",
+        );
+        streamed.dispose();
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("anthropic: DISCARDS and arms (anthropic lane under discard; arrayKey=messages)", async () => {
+    const bodyStr = JSON.stringify({
+        model: "claude-test",
+        messages: [
+            { role: "user", content: [{ type: "text", text: "x".repeat(INCR_MIN_BODY_BYTES) }] },
+            { role: "assistant", content: [{ type: "text", text: resContent(7, "world") }] },
+            { role: "user", content: [{ type: "text", text: "third" }] },
+        ],
+    });
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }), "anthropic");
+    assert.equal(streamed.body.discardedBody, true, "anthropic activates the discard");
+    assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "anthropic: resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "anthropic", baseGate({ protocol: "anthropic", bodyBytes: Buffer.byteLength(bodyStr), hasIdentity: true }));
+    assert.ok(probe !== null, "anthropic probe arms");
     assert.equal(probe!.hit.anchorRid, 7);
     streamed.dispose();
 });
