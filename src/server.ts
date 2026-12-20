@@ -111,7 +111,7 @@ import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInf
 import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
 import { tcpConnectable } from "./liveness.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
-import { computeAnthropicMessageMarks, stampAnthropicSystemCacheControl, anthropicToolsCarryCacheControl } from "./loop/cache-control.js";
+import { computeAnthropicMessageMarks, stampAnthropicSystemCacheControl, anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars } from "./loop/cache-control.js";
 import { reconcileSystemAnchor } from "./system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "./strict-echo.js";
 export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput };
@@ -3331,7 +3331,11 @@ export function prepareCountTokens(
         // ("" = no identity yet, the retired acp_flow placeholder's role)
         // instead of an h_ content hash; stampEgressRids below stamps it to
         // the prospective r<rid> before the kernel sees it.
-        const { msgs, cacheControls } = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+        // #8949: the codec's cacheControls map is keyed by the minted id, which
+        // collapses to "" on the egress plane; the breakpoints ride the
+        // per-message cacheControl sidecar instead (rebuilt below from the
+        // stamped ids). Destructure msgs only.
+        const { msgs } = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // Read-only preview: same render strategy as the anthropic main lane
         // (#8523), so the returned count matches what is actually forwarded.
         // #8949 follow-up: the plane is ARMED here (egressPlaneOn) and an idless
@@ -3342,7 +3346,7 @@ export function prepareCountTokens(
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
-        const rebuiltMessages = coreToAnthropic(stripped, cacheControls);
+        const rebuiltMessages = coreToAnthropic(stripped, clientCacheControlsFromSidecars(stripped));
         log("info", `[${sessionId}] count_tokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);
         const rebuilt: AnthropicRequestBody = { ...parsed, messages: rebuiltMessages };
         delete (rebuilt as Record<string, unknown>).prompt_cache_key;

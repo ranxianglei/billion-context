@@ -538,6 +538,14 @@ export interface EgressSourceMsg {
      *  every other row 'req'. Like `orphan`, a recording hint — stripped
      *  from the recorded bytes, never serialized. */
     direction?: EgressDirection;
+    /** #8949: this message's client cache breakpoint (the wire cache_control),
+     *  carried on the message by the codec so it survives id stamping. A
+     *  volatile per-request decoration — like ledgerSeq/orphan/direction, a
+     *  recording hint: stripped from the recorded bytes, never serialized. If
+     *  it rode into bytes, a moving breakpoint would rewrite old rows' bytes
+     *  (a phantom whole-flow U) and pollute the content identity. The outbound
+     *  map is rebuilt from the live messages' sidecars, not from these bytes. */
+    cacheControl?: unknown;
 }
 
 /** #8774: the leading acp citation tag a message's text may carry — the
@@ -607,13 +615,20 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
         // #8774: direction is a RECORDING hint like orphan/ledgerSeq — the
         // recorded bytes must stay byte-identical to what the serve path
         // rebuilds, so it never rides into bytes.
         delete (record as { direction?: string }).direction;
+        // #8949: cache_control is a volatile per-request decoration (the codec
+        // rides it on the message so it survives stamping). Stripped from the
+        // recorded bytes like ledgerSeq/orphan/direction — a moving breakpoint
+        // must never rewrite a row's bytes (phantom U) nor pollute the content
+        // identity. The outbound map is rebuilt from the live messages'
+        // sidecars (clientCacheControlsFromSidecars), not from these bytes.
+        delete (record as { cacheControl?: unknown }).cacheControl;
         // Path A (discussions/7836): the STORED msgid is the element id — the
         // client-facing identity, one per message — not the per-core #pN id.
         // The kernel core KEEPS its #pN id (compression/CCR need per-core
