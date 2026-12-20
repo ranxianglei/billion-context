@@ -35,6 +35,7 @@ import {
     egressStateView,
     egressStateAt,
     egressFork,
+    egressMaterializeState,
     egressFlowWalkBack,
     egressStateRead,
     EgressStateCorruptError,
@@ -739,6 +740,43 @@ test("fork: whole-table copy — the child inherits the parent number space and 
         const none = egressFork(H.db, "stranger", C);
         assert.equal(none, 0, "fork from a session without egress rows is a no-op");
         assert.throws(() => egressFork(H.db, P, P), /conflicting fork lineage/);
+    } finally {
+        close(H);
+    }
+});
+
+test("#8949: the fork copies the state snapshot's payload verbatim — the child never drops the birth metadata", () => {
+    const H = open();
+    try {
+        const P = "fork-payload-p", C = "fork-payload-c";
+        seedAppend(H.db, P, [
+            { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 1, typeTag: "text", bytes: "h_a" },
+            { type: "I", direction: "req", rid: 2, msgid: "b", after: 1, tokens: 1, typeTag: "text", bytes: "h_b" },
+        ], 1_000);
+        egressFork(H.db, P, C);
+        const payloads = (sid: string) => (H.db.prepare("SELECT payload FROM egress_state WHERE session_id = ? ORDER BY rid").all(sid) as Array<{ payload: string | null }>).map((r) => r.payload);
+        assert.ok(payloads(C).every((p) => p != null), "every child state row carries a payload (the fork copied it, never dropped)");
+        assert.deepEqual(payloads(C), payloads(P), "child payloads == parent payloads, verbatim");
+    } finally {
+        close(H);
+    }
+});
+
+test("#8949: the rebuild path (egressMaterializeState) carries the birth-I payload into the snapshot — recovery never drops the op metadata", () => {
+    const H = open();
+    try {
+        const S = "sess-materialize";
+        seedAppend(H.db, S, [
+            { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 3, typeTag: "text", role: "user", bytes: "h_a" },
+            { type: "I", direction: "req", rid: 2, msgid: "b", after: 1, tokens: 4, typeTag: "text", role: "assistant", bytes: "h_b" },
+        ], 1_000);
+        // rebuild from the flow (delete + re-materialize), exactly as recovery does
+        const maxOp = (H.db.prepare("SELECT MAX(op_seq) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
+        egressMaterializeState(H.db, S, egressStateAt(H.db, S, maxOp), 2_000);
+        const nulls = (H.db.prepare("SELECT COUNT(*) AS n FROM egress_state WHERE session_id = ? AND payload IS NULL").get(S) as { n: number }).n;
+        assert.equal(nulls, 0, "the rebuild never writes a NULL payload");
+        const a = JSON.parse((H.db.prepare("SELECT payload FROM egress_state WHERE session_id = ? AND rid = 1").get(S) as { payload: string }).payload);
+        assert.deepEqual(a, { after: null, tokens: 3, type: "text", role: "user" }, "the rebuilt row carries its birth-I payload, after anchor and all");
     } finally {
         close(H);
     }
