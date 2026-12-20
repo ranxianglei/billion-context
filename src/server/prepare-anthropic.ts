@@ -34,7 +34,7 @@ import { detectGenerationBoundary } from "../generation-boundary.js";
 import { attachSubagentSessions } from "../subagent-sessions.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper, extractBillingAttributionBlock } from "../preflight.js";
 import { dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
-import { anthropicToolsCarryCacheControl, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
+import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
@@ -309,7 +309,6 @@ export async function prepareAnthropic(
         }
         const converted = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
-        const cacheControls = converted.cacheControls;
         originalMessages = msgs;
         // Envelope checks (same contract as the openai lane).
         if (env !== undefined) {
@@ -705,7 +704,12 @@ export async function prepareAnthropic(
         // STABLE message — ephemeral tails (retrievals/sysNotes/nudge/id note)
         // never carry a breakpoint. Client-managed controls (message blocks,
         // tools entries — WC-010's combined budget) pass through untouched.
-        anthropicCacheMarks = cacheControls.size > 0 || anthropicToolsCarryCacheControl(parsed.tools)
+        // #8949: rebuild the client's breakpoint map from the per-message
+        // sidecar against the outbound (stamped) ids — the codec's map is keyed
+        // by the minted id, which collapses to "" on the egress plane and never
+        // matches r<rid>, dropping every client breakpoint.
+        const clientControls = clientCacheControlsFromSidecars(processedMessages as BiliMessage[]);
+        anthropicCacheMarks = clientControls.size > 0 || anthropicToolsCarryCacheControl(parsed.tools)
             ? undefined
             : computeAnthropicMessageMarks(processedMessages as { id?: string }[], attachedRetrievals.length, session);
         // #6861: a client-managed session's moving breakpoints are pinned
@@ -721,9 +725,9 @@ export async function prepareAnthropic(
         if (clientManaged) {
             const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools));
             const liveIds = new Set(processedMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0));
-            clientCacheControls = pinClientMessageMarks(cacheControls, liveIds, session, messageCap);
+            clientCacheControls = pinClientMessageMarks(clientControls, liveIds, session, messageCap);
         } else {
-            clientCacheControls = cacheControls;
+            clientCacheControls = clientControls;
         }
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
