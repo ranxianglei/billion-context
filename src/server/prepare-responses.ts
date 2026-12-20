@@ -60,7 +60,7 @@ import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTru
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER, rebuildAppendPrefix, restampTailCores } from "./envelope.js";
 import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 
 export async function prepareResponses(
@@ -88,13 +88,7 @@ export async function prepareResponses(
     const sessionId = session.id;
     let inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
     const stream = parsed.stream === true;
-    // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
-    // UNCONDITIONALLY (upstream must never see them) + the same gate-off
-    // drift 400 as every other lane. This lane ACCEPTS the envelope — the
-    // v1 "OpenAI lane only" guard is gone (2026-12-04 owner ruling: all four
-    // protocols ride the single id protocol). Entries are RESPONSES wire
-    // items (message items + function_call/function_call_output typed items).
-    const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
+    // envelope retired (#8994): the turn is an ordinary request body; no envelope to strip.
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
     let reasoningPlan = new Set<string>();
@@ -223,10 +217,7 @@ export async function prepareResponses(
     // SAME mutated object — recomputes an identical key and the migration
     // matches (review MEDIUM-2).
     const egressTailKey = JSON.stringify(parsed.input ?? null);
-    // envRaw === undefined: envelope turns book immediately (no pending) and
-    // run their own checkAppendReplay - the deferred resend matcher is
-    // non-envelope only (#8970).
-    if (!isReprepare && envRaw === undefined && findEgressPendingResend(sessionId, egressTailKey)) {
+    if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
     }
     // #8970: the pending req batch handle this turn's reply flushes at
@@ -280,7 +271,6 @@ export async function prepareResponses(
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     // #7064 §8 phase 2: x-bili-msgid-mode signal (set after stage 0 below).
     let msgidModeHeaders: Record<string, string> | undefined;
-    let envDebug: { cmd: "create" | "append"; anchorRid?: number; entries: number } | undefined;
     try {
         // [#1638] Position-preserve mid-history system/developer items for
         // plugin agents and native Codex. Both append developer
@@ -332,30 +322,10 @@ export async function prepareResponses(
         // byte-exact) + the tail. x_bili_system becomes parsed.instructions
         // (the lane's native system carrier). Legacy bodies (input present)
         // flow through untouched.
-        const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "responses", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorRid: env.anchorRid, entries: env.ids.length };
-        // Append-only override for the RECORD form (see the openai lane):
-        // ledger prefix cores (element structure + client ids intact) + the
-        // tail cores canonicalized alone — never the re-canonicalized
-        // spliced wire (it would collapse the prefix's separate elements
-        // and re-mint their client ids on every append).
+        // RECORD form override: the #8966 incremental arm below sets this from
+        // the ledger prefix + decoded tail (responses outbound is wire-
+        // projection-driven, so the prefix must ride the wire).
         let envRecordMsgs: BiliMessage[] | undefined;
-        if (env !== undefined && (!Array.isArray(parsed.input) || (parsed.input as unknown[]).length === 0)) {
-            if (envSysText !== undefined) parsed.instructions = envSysText;
-            const entries = env.entries.map((e) => e.msg as unknown as ResponseInputItem);
-            if (env.cmd === "create") {
-                parsed.input = entries;
-            } else {
-                const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
-                const pg = wirePinGroups(prefix);
-                if (pg !== null) {
-                    const tailConv = responsesToCore({ ...parsed, input: entries }, { egressPlaneOn: egressPlaneGateOn() });
-                    envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
-                }
-                parsed.input = [...coreToResponses(prefix), ...entries];
-            }
-            log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
-        }
         // #8966 incremental resend (anonymous/idle proxy channel): the body
         // re-sends the FULL conversation and the legacy path JSON.parses all of
         // it (100MB-class, synchronous, blocks the event loop). The probe
@@ -431,23 +401,6 @@ export async function prepareResponses(
         let { msgs } = projection;
         if (envRecordMsgs !== undefined) msgs = envRecordMsgs;
         originalMessages = msgs;
-        // Envelope checks (same contract as the openai lane).
-        if (env !== undefined) {
-            // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
-            // ONLY — a non-empty ledger is a hard 400; skipped for the internal
-            // re-prepare (#8452) exactly like the replay fence below.
-            if (!isReprepare) checkCreateNotFirst(env, sessionId);
-            // Base-echo consistency fence (owner ruling 2026-12-16 m02371): the
-            // client's echoed base must match the server's current base, else the
-            // client restarted/forked → 400. Skipped for the internal re-prepare.
-            if (!isReprepare) checkBaseMatches(env, sessionId);
-            checkAppendAnchor(env, sessionId);
-            // #8452 fold-rebuild: skip the replay fence for the internal
-            // post-fold re-prepare (same envelope, tail already recorded);
-            // a genuine client replay stays fenced.
-            if (!isReprepare) checkAppendReplay(env, sessionId);
-            log("info", `[${sessionId}] envelope: ${env.cmd} anchorRid=${env.anchorRid ?? "-"} entries=${env.ids.length}`);
-        }
         // Mode 2 (#8276): responses-lane WIRE-NATIVE identity. No client-pushed
         // identity arrived (no biliMsgIds body field, no envelope) — lift the
         // stable ids codex mints on every wire element straight off the wire,
@@ -590,7 +543,7 @@ export async function prepareResponses(
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -841,7 +794,6 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create",
                     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
                     // declaration rides the body; the storage layer faults it
                     // (400 + chain_anchor_unresolved, nothing recorded) when
@@ -855,7 +807,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     truncatedRids: egressTruncationRids(session.state),
                     // #8970: defer the append — the batch is buffered as this
                     // turn's pending and flushes at res-done (save()).
-                    deferTo: envRaw === undefined ? (batch) => {
+                    deferTo: (batch) => {
                         // #8970 (review HIGH-1): overflow refold re-prepares the SAME
                         // round — migrate the pending in place so the reply's handle stays
                         // valid; a non-reprepare same-tail register is the TOCTOU resend
@@ -865,7 +817,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                         let maxRid: number | undefined;
                         for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
                         egressPendingMaxRid = maxRid;
-                    } : undefined,
+                    },
                 });
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
@@ -1221,15 +1173,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             // current. Internal fallback lanes are unarmed and do not ack.
             // #8970 ISSUE-2 (narrow, self-healing - no code fix): the pending-aware
             // base can name a rid that is not booked yet (a deferred turn still in
-            // flight, or one that failed and dropped its pending). A mixed-mode
-            // envelope append anchoring on that rid gets a RETRYABLE
-            // envelope_reanchor (checkAppendAnchor) - the client keeps its acked
-            // boundary and re-syncs; the next booked turn re-acks via buildAck and a
-            // stale echo converges as envelope_base_mismatch. Never terminal.
+            // flight, or one that failed and dropped its pending). buildAck advances
+            // the base over the pending max (#8994 idless flow anchors on res-tags,
+            // no envelope echo), so a stale anchor converges on the next booked turn.
+            // Never terminal.
             const ack = egressArmed && egressRecordOk ? buildAck(sessionId, egressPendingMaxRid) : undefined;
             return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
         })(),
-        envDebug,
         systemNotes: sysNotes,
         protocol: "responses",
         egressPendingHandle: preparedEgressHandle,

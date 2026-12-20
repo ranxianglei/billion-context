@@ -85,10 +85,8 @@ function bodyFor(p: Proto, els: unknown[], extra: Record<string, unknown> = {}):
 
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
     protocol: "openai",
-    bodyBytes: INCR_MIN_BODY_BYTES,
     hasIdentity: true,
     pfOwned: false,
-    pluginLane: false,
     responsesCompact: false,
     ...over,
 });
@@ -145,12 +143,14 @@ test("probe: a dir=req tag is not an anchor (only res replies anchor)", () => {
     assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
 });
 
-test("probe: anchor on the LAST element (empty tail) -> null", () => {
+test("probe: anchor on the LAST element (empty tail) -> ARMS with an empty tail (#8994 — assemble serves the ledger seed, no silent full-parse)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "an anchored empty tail arms (rejecting it sent the truncated [anchor] body to the full parse, dropping the prefix — rule 0)");
+    assert.equal(r.hit.anchorRid, 2);
 });
 
 test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is rejected", () => {
@@ -198,9 +198,8 @@ test("probe: gates off / lane owned / small body / oversized tail -> null", () =
     ]);
     assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: false }), null, "egress plane gate off");
     assert.equal(probeIncrResend({ gate: baseGate({ pfOwned: true }), bodyText: body, gateOn: true }), null, "pf lane owns it");
-    assert.equal(probeIncrResend({ gate: baseGate({ pluginLane: true }), bodyText: body, gateOn: true }), null, "plugin lane");
     assert.equal(probeIncrResend({ gate: baseGate({ responsesCompact: true }), bodyText: body, gateOn: true }), null, "compact passthrough");
-    assert.equal(probeIncrResend({ gate: baseGate({ bodyBytes: INCR_MIN_BODY_BYTES - 1 }), bodyText: body, gateOn: true }), null, "below the 1MiB floor");
+    assert.ok(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }) !== null, "a body below the old 1MiB floor now arms (floor retired #8994)");
     const many = [{ role: "user", content: "hello" }, { role: "assistant", content: resContent(2, "world") }];
     for (let i = 0; i < INCR_MAX_TAIL_ELEMENTS + 1; i++) many.push({ role: "user", content: "x" + i });
     assert.equal(probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }), null, "tail over the cap");
@@ -485,7 +484,7 @@ test("assemble: ledger store unavailable (egressStateView throws) -> throws Incr
 
 // --- tryAssembleIncrView: lane-side entry guards -----------------------------
 
-test("tryAssemble: undefined hit / reprepare / internal fallback / null store -> undefined", () => {
+test("tryAssemble: undefined hit -> undefined; null store -> THROW; reprepare ASSEMBLE; internal-fallback full-parse skip (#8991/#8994)", () => {
     const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
     const st = mockStore(rows);
     const body = openaiBody([
@@ -496,9 +495,24 @@ test("tryAssemble: undefined hit / reprepare / internal fallback / null store ->
     const hit = hitFrom(body);
     const base = { isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() };
     assert.equal(tryAssembleIncrView({ ...base, incrHit: undefined }), undefined, "no hit");
-    assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, isReprepare: true }), undefined, "re-prepare re-decodes the real body");
-    assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, internalFallback: true }), undefined, "internal fallback turn");
-    assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, st: null }), undefined, "store unavailable");
+    // #8994 rule 0: a probe-engaged hit with an unavailable store must FAIL LOUD
+    // (throw), not return undefined — undefined would send the lane to silently
+    // full-parse the (possibly truncated) [anchor+delta] body, dropping the prefix.
+    assert.throws(
+        () => tryAssembleIncrView({ ...base, incrHit: hit, st: null }),
+        IncrementalResendError,
+        "store unavailable -> loud throw, not silent full-parse",
+    );
+    // #8994 rule 0: a NORMAL-lane re-prepare no longer bails to the caller's
+    // full parse — for a truncated [anchor+delta] body that would silently drop
+    // every message before the anchor. It re-runs the assemble against the
+    // CURRENT ledger instead; a stale anchor throws IncrementalResendError (loud).
+    assert.ok(tryAssembleIncrView({ ...base, incrHit: hit, isReprepare: true }) !== undefined, "re-prepare assembles (no silent full-parse fallback)");
+    // #8991: an internalFallback lane (zcode memory / degraded / subagent /
+    // compression-proxy) carries a payload that is NOT the session's echoed
+    // conversation, so assembling it from the session ledger would be wrong —
+    // its full-parse skip is preserved (undefined -> caller full-parses).
+    assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, internalFallback: true }), undefined, "internal fallback keeps its full-parse skip (#8991 non-session payload)");
     const v = tryAssembleIncrView({ ...base, incrHit: hit });
     assert.ok(v !== null && v !== undefined, "the armed path assembles");
 });
@@ -591,7 +605,7 @@ test("integration(openai): a recorded turn's last res rid anchors a re-sent body
             { role: "user", content: "third" },
         ]);
         assert.ok(body.length >= INCR_MIN_BODY_BYTES, "the body must honestly clear the 1MiB floor");
-        const probe = probeIncrResend({ gate: baseGate({ bodyBytes: Buffer.byteLength(body) }), bodyText: body, gateOn: true });
+        const probe = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
         assert.ok(probe !== null, "the probe must arm on the echoed res tag");
         assert.equal(probe.hit.anchorRid, lastResRid);
         const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
@@ -604,6 +618,37 @@ test("integration(openai): a recorded turn's last res rid anchors a re-sent body
         assert.equal(texts[texts.length - 1], "third", "the new user turn is the tail");
         assert.equal(v.systemText, "SYS", "systemText is the current body system");
         assert.ok(v.core.length >= 4, "seed + tail spans the whole conversation");
+    } finally {
+        close(H);
+    }
+});
+
+test("integration(openai): empty delta (the anchor IS the last element) -> arms + assembles the ledger seed, no silent history loss (#8994 MAJOR-1)", () => {
+    const H = open();
+    try {
+        const S = "sess-incr-emptydelta";
+        const lastResRid = recordTurn1(H, S);
+        // A continue/re-ask whose conversation ends on the last server reply: the
+        // client ships [system, user hello, assistant(res) anchor] with NO new user
+        // turn after the anchor — an empty delta. Before #8994 the probe rejected
+        // tailCount=0, the lane full-parsed this TRUNCATED body, and the model
+        // silently lost the whole prefix. Now the probe arms and assemble serves
+        // the ledger seed alone (the prefix comes from the ledger, not the body).
+        const body = openaiBody([
+            { role: "system", content: "SYS" },
+            { role: "user", content: "hello" },
+            { role: "assistant", content: resContent(lastResRid, "world") },
+        ]);
+        const probe = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+        assert.ok(probe !== null, "an anchored empty delta arms (tailCount=0 is no longer a rejection)");
+        assert.equal(probe.hit.anchorRid, lastResRid);
+        const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
+        assert.ok(v !== null, "the empty-delta assemble succeeds against the real ledger");
+        const texts = v.core.map((m) => (typeof m.text === "string" ? stripLead(m.text) : ""));
+        assert.equal(texts[0], "hello", "the prefix is recovered from the ledger, not the truncated body");
+        assert.equal(texts[1], "world", "the ledger res turn is the seed");
+        assert.ok(v.core.length >= 2, "the seed alone spans the recorded conversation");
+        assert.equal(v.systemText, "SYS", "systemText is the current body system");
     } finally {
         close(H);
     }
@@ -627,7 +672,7 @@ test("integration: all four protocols record -> re-send -> probe -> assemble end
                 userEl(proto, "third"),
             ]);
             assert.ok(body.length >= INCR_MIN_BODY_BYTES, `${proto}: body clears the floor`);
-            const probe = probeIncrResend({ gate: baseGate({ protocol: proto, bodyBytes: Buffer.byteLength(body) }), bodyText: body, gateOn: true });
+            const probe = probeIncrResend({ gate: baseGate({ protocol: proto }), bodyText: body, gateOn: true });
             assert.ok(probe !== null, `${proto}: probe arms on the echoed res tag`);
             assert.equal(probe.hit.anchorRid, lastResRid, `${proto}: anchor is the recorded res rid`);
             const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });

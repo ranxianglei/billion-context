@@ -935,10 +935,8 @@ async function handleRequest(
             const incrResult = streamScan
                 ? probeStreamedBody(streamScan, streamed, protocol, {
                     protocol,
-                    bodyBytes: bodyLen,
                     hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: false,
-                    pluginLane: false,
                     responsesCompact: false,
                 })
                 : null;
@@ -975,7 +973,7 @@ async function handleRequest(
         // with it off the fastpath gate in prepareOpenai can never open, so
         // deferring would only move the same parse later.
         const pfProto = req.headers["x-bili-pf-count"] !== undefined || req.headers["x-bili-pf-delta"] !== undefined || req.headers["x-bili-pf-tail-ids"] !== undefined;
-        if (protocol === "openai" && wireFamily === null && pfProto && bodyBuffer.length >= 1048576 && featureEnabled("pluginFullResendWatermark")) {
+        if (protocol === "openai" && wireFamily === null && pfProto && bodyBuffer.length >= 1048576 && featureEnabled("pluginFullResendWatermark") && !egressPlaneGateOn()) {
             const scanCounts = { total: 0 };
             const synth = synthesizeTopLevel(bodyText, scanCounts);
             // #7857 review: deferral must not break conversation identity. With
@@ -1015,10 +1013,8 @@ async function handleRequest(
             const incrResult = probeIncrResend({
                 gate: {
                     protocol,
-                    bodyBytes: bodyBuffer.length,
                     hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
-                    pfOwned: pfProto,
-                    pluginLane: req.headers["x-bili-plugin"] !== undefined,
+                    pfOwned: pfProto && !egressPlaneGateOn(), // #8994: pf forced off under eg mode
                     responsesCompact,
                 },
                 bodyText,
@@ -1157,7 +1153,7 @@ async function handleRequest(
     // prepare-openai (pluginMode + !titleGen) remains authoritative. A deferred
     // parse keeps the text regardless: the conversation array exists nowhere
     // else, and the gate in prepare-openai may still be closed for this request.
-    if (!(protocol === "openai" && featureEnabled("pluginFullResendWatermark")) && !bodyParseDeferred) bodyText = undefined;
+    if (!(protocol === "openai" && featureEnabled("pluginFullResendWatermark") && !egressPlaneGateOn()) && !bodyParseDeferred) bodyText = undefined;
     // #903: inbound message count for the per-request cost line — messages
     // (anthropic/openai) or input (responses); null when the body has neither.
     // A deferred body carries the count the span scan measured.
