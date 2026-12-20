@@ -293,3 +293,32 @@ test("a fold session does NOT accumulate carriers across turns (#9003) — every
     assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier across 5 turns, got ${ledger.filter(r => r.type === "acp_summary").length}`);
     assert.equal(ledger.filter(r => r.type === "text").length, 6, "the real row + 5 new messages");
 });
+
+test("the fold-owned carrier produces NO op of any type (I, U, or D) across turns — booked once by the fold, the record-leg upsert never touches it (#9003)", () => {
+    const carrierMsgid = "acp_summary_b1";
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    let ledger: EgressViewRow[] = [
+        { rid: 4, msgid: "", tokens: 3, type: "text", bytes: '{"id":"r4","role":"user","text":"a"}', role: "user", direction: "req" },
+        { rid: 5, msgid: carrierMsgid, tokens: 10, type: "acp_summary", bytes: carrierBytes, role: "system", direction: "req" },
+    ];
+    const echo = (r: EgressViewRow): EgressViewRow => ({ ...r, declaredRid: r.rid });
+    for (let turn = 0; turn < 4; turn++) {
+        const afterFold = ledger.filter(r => typeof r.rid === "number" && r.rid > 5);
+        const next: EgressViewRow[] = [
+            echo(ledger.find(r => r.rid === 4)!),
+            carrierRow(carrierMsgid, carrierBytes),
+            ...afterFold.map(echo),
+            freshRow(`{"id":"","role":"user","text":"m${turn}"}`),
+        ];
+        const frontier = Math.max(...ledger.map(r => r.rid ?? 0));
+        const ops = upsertEgressRows(ledger, next, frontier);
+        const carrierTouched = ops.filter(o => {
+            if (o.type === "D") return false;
+            return o.msgid === carrierMsgid || (o.type === "I" && (o as InsertOp).typeTag === "acp_summary");
+        });
+        assert.equal(carrierTouched.length, 0, `turn ${turn}: the carrier must produce no op of any type, got ${JSON.stringify(ops)}`);
+        assert.equal(countType(ops, "D"), 0, `turn ${turn}: the record-leg upsert never emits D (only the fold does, #8908)`);
+        ledger = egressReplay(ledger, ops, "s");
+    }
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, "exactly one carrier survives every turn");
+});

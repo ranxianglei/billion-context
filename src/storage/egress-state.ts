@@ -814,7 +814,10 @@ export function upsertEgressRows(
             if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
                 prevByRid.set(r.rid, r);
             }
-            if (r.msgid !== "" && !prevByMsgid.has(r.msgid)) prevByMsgid.set(r.msgid, r);
+            // Last-wins on a duplicate msgid: a fork can book the same kernel id
+            // (acp_summary_bN) on two branches; the row a re-rendered carrier must
+            // re-bind to is the most-recently booked one (#9003).
+            if (r.msgid !== "") prevByMsgid.set(r.msgid, r);
         }
     }
     const consumed = new Set<number>();
