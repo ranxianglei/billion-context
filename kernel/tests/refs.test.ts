@@ -164,3 +164,43 @@ test("parseBoundary accepts widened refs and keeps block refs unchanged (#483)",
   // Block refs were never width-coupled to message refs.
   assert.equal(parseBoundary("b3")!.kind, "block");
 });
+
+// #8797 tripwire: gated on the egress plane being ON (Config.egressPlaneOn,
+// host-injected). Off-plane, ledgerSeq also gets stamped by the incremental
+// lane / msgid pin, so h_ + ledgerSeq is the NORMAL state there — the
+// tripwire must stay dormant.
+test("#8797 tripwire fires on h_ ids only while the egress plane is on", () => {
+  const H = "h_a1b2c3d4e5f60718";
+  const opts = { existing: emptyRefMap(), nextIndex: 1 };
+  // Plane ON: an h_ id is a rid-channel identity violation, with or without
+  // a ledgerSeq riding along.
+  assert.throws(
+    () => assignRefs([msg(H)], { ...opts, egressPlaneOn: true }),
+    /rid-channel identity violation.*content hash on the egress plane/,
+  );
+  assert.throws(
+    () => assignRefs([{ ...msg(H), ledgerSeq: 1 }], { ...opts, egressPlaneOn: true }),
+    /rid-channel identity violation/,
+  );
+  assert.throws(
+    () => assignRefs([msg(`${H}_2`)], { ...opts, egressPlaneOn: true }),
+    /rid-channel identity violation/,
+  );
+  // Plane ON, non-content-hash ids: unaffected.
+  const ok = assignRefs([msg("r1234567890ab"), msg("msg_client_1")], { ...opts, egressPlaneOn: true });
+  assert.equal(ok.newlyAssigned, 2);
+  // Plane OFF / unset: h_ + ledgerSeq is the normal off-plane state — no throw.
+  assignRefs([{ ...msg(H), ledgerSeq: 1 }], { ...opts, egressPlaneOn: false });
+  assignRefs([{ ...msg(H), ledgerSeq: 1 }], opts);
+});
+
+test("#8797 tripwire never sees skipped messages (retrieved injections)", () => {
+  const H = "h_a1b2c3d4e5f60718";
+  const res = assignRefs([{ id: `acp_retrieved_${H}`, role: "user", contentType: "text", text: "x" }], {
+    existing: emptyRefMap(),
+    nextIndex: 1,
+    egressPlaneOn: true,
+    shouldSkip: (m) => m.id.startsWith("acp_retrieved_"),
+  });
+  assert.equal(res.newlyAssigned, 0);
+});

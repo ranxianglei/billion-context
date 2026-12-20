@@ -270,7 +270,7 @@ test("#2483 openai lane default: assistant text is tagged (behavior unchanged)",
         assert.equal(res.status, 200);
         assert.equal(seen.length, 1);
         const a = chatAssistantText(seen[0]!);
-        assert.ok(a.startsWith("<acp tokens="), `default strategy tags assistant text, got: ${JSON.stringify(a.slice(0, 40))}`);
+        assert.ok(a.startsWith("<acp dir=\"req\" tokens="), `default strategy tags assistant text, got: ${JSON.stringify(a.slice(0, 40))}`);
         assert.ok(a.includes("hi there"), "original text survives after the tag");
         assert.ok(chatSystemText(seen[0]!).includes("NEVER echo"), "tags-only prohibition rides along by default");
     } finally {
@@ -316,7 +316,7 @@ test("#2483 google lane default: model text is tagged (behavior unchanged)", asy
         assert.equal(res.status, 200);
         assert.equal(seen.length, 1);
         const t = googleModelText(seen[0]!);
-        assert.ok(t.startsWith("<acp tokens="), `default strategy tags model text, got: ${JSON.stringify(t.slice(0, 40))}`);
+        assert.ok(t.startsWith("<acp dir=\"req\" tokens="), `default strategy tags model text, got: ${JSON.stringify(t.slice(0, 40))}`);
         assert.ok(t.includes("hi there"), "original text survives after the tag");
         assert.ok(googleSystemText(seen[0]!).includes("NEVER echo"), "tags-only prohibition rides along by default");
     } finally {
@@ -365,7 +365,7 @@ test("#8523 anthropic lane default: plain-text tool_result is tagged", async () 
         assert.equal(res.status, 200);
         assert.equal(seen.length, 1);
         const tr = anthropicToolResultText(seen[0]!);
-        assert.ok(tr.startsWith("<acp tokens="), `default strategy tags tool_result, got: ${JSON.stringify(tr.slice(0, 40))}`);
+        assert.ok(tr.startsWith("<acp dir=\"req\" tokens="), `default strategy tags tool_result, got: ${JSON.stringify(tr.slice(0, 40))}`);
         assert.ok(tr.includes("sunny and 20C"), "original tool_result text survives after the tag");
     } finally {
         await harness.stop();
@@ -414,7 +414,7 @@ test("#8523 responses lane default: plain-string tool output is tagged", async (
         assert.equal(res.status, 200);
         assert.equal(seen.length, 1);
         const out = responsesToolOutputText(seen[0]!);
-        assert.ok(out.startsWith("<acp tokens="), `default strategy tags tool output, got: ${JSON.stringify(out.slice(0, 40))}`);
+        assert.ok(out.startsWith("<acp dir=\"req\" tokens="), `default strategy tags tool output, got: ${JSON.stringify(out.slice(0, 40))}`);
         assert.ok(out.includes("sunny and 20C"), "original tool output text survives after the tag");
         assert.equal(responsesToolCallArguments(seen[0]!), "{\"loc\":\"SF\"}", "function_call arguments stay byte-exact");
     } finally {

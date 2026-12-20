@@ -36,6 +36,7 @@ export function rebuildCompressionState(
   const refResult = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: highestUsedIndex(state.messageRefs) + 1,
+    egressPlaneOn: config.egressPlaneOn,
     shouldSkip: (m) => m.id.startsWith(RETRIEVED_ID_PREFIX),
   });
   let working: CompressionState = { ...state, messageRefs: refResult.map };

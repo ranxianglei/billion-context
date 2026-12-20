@@ -1,4 +1,4 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, parseStoredPlaceholder, prune } from "acp-kernel";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, isRenderedSummaryMessage, parseStoredPlaceholder, prune } from "acp-kernel";
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
@@ -8,7 +8,8 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { stampEgressSeqs } from "./server/egress-lane-io.js";
+import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
+import { stampEgressSeqs, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
@@ -32,6 +33,7 @@ import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
+import { prependAcpTagToWire, prependResponsesTextTag, shiftResponsesCitation } from "./server/acp-tag-wire.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -624,17 +626,37 @@ interface PluginWireMetadata {
 
 /** Capture the raw request's snapshot evidence before prepare mutates its
  *  parsed view. Only these scalars need to survive forwarding. */
-export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown): PluginWireMetadata {
+export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, precomputedWireHash?: string): PluginWireMetadata {
     let textComparable = false;
     try {
         if (parsedWire !== null && typeof parsedWire === "object") {
             const wire = parsedWire as Record<string, unknown>;
-            textComparable = comparableHistory(wire.messages ?? wire.input ?? wire.contents);
+            // #8841: the x_bili_env envelope carries the conversation in
+            // `entries[].msg` (plus system blocks on `x_bili_system`) and has NO
+            // vendor `messages`/`input`/`contents` array — reading those yielded
+            // `comparableHistory(undefined)` = false, so EVERY envelope session was
+            // judged non-text-comparable and fork refused with 409 "multimodal or
+            // opaque content cannot be compared by text". Read the envelope's own
+            // payload instead; fall back to the legacy fields for non-envelope bodies.
+            const env = wire.x_bili_env;
+            const entries = env !== null && typeof env === "object"
+                ? (env as Record<string, unknown>).entries
+                : undefined;
+            if (Array.isArray(entries)) {
+                const sys = wire.x_bili_system;
+                const sysMsgs = Array.isArray(sys) ? sys : sys !== undefined && sys !== null ? [sys] : [];
+                textComparable = comparableHistory([
+                    ...sysMsgs,
+                    ...entries.map((e) => (e !== null && typeof e === "object" ? (e as Record<string, unknown>).msg : undefined)),
+                ]);
+            } else {
+                textComparable = comparableHistory(wire.messages ?? wire.input ?? wire.contents);
+            }
         }
     } catch {
         textComparable = false;
     }
-    return { wireHash: createHash("sha256").update(rawWire).digest("hex"), textComparable };
+    return { wireHash: precomputedWireHash ?? createHash("sha256").update(rawWire).digest("hex"), textComparable };
 }
 
 /** Keep the last prepare()'s view for a plugin session so tool-API execution
@@ -1586,37 +1608,41 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
         return null;
     }
-    // #8751: capture-time reply rows (msgid="") are server replies recorded at
-    // generation time. They are NOT part of the client's conversation and carry
-    // no kernel ref (never presented to the kernel — refs are minted only for
-    // request messages during prepare), so forkSnapshot's ref check would 409
-    // the whole snapshot route on them. NOT every "" row is a capture row,
-    // though: tool-continuation "" rows (tool-call / tool-result, the 2026-12-10
-    // stale-harvest exemption) ARE presented request messages and carry kernel
-    // refs — #8751 review MINOR-5: keep them, or this source desyncs from
-    // pluginSnapshot (which includes them) and a degenerate fork silently drops
-    // tool history. So only the un-echoed capture reply rows stay out, told
-    // apart by content shape (the same isToolForm the record path and the
-    // citation overlay use). This keeps the op-log source consistent with the
-    // in-memory pluginSnapshot, which deliberately never appends the reply
-    // (handoff-response save()). The client's conversation is the host-msgid
-    // rows plus tool continuations; only the trailing un-echoed capture row
-    // stays out of the fork identity source.
-    const conversation = view.filter((r) => {
-        if (r.msgid !== "") return true;
-        try {
-            const m = JSON.parse(r.bytes) as { contentType?: string; role?: string; tool_calls?: unknown[] };
-            return (
-                m.contentType === "tool-call" ||
-                m.contentType === "tool-result" ||
-                m.role === "tool" ||
-                (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
-            );
-        } catch {
-            return false; // not core JSON — not a tool continuation either
-        }
+    // #8841: the fork source must be the kernel's DENSE conversation, aligned to
+    // the kernel's live ref map — not a direction-filtered subset. The kernel
+    // numbers EVERY conversation message by r<rid> (messageRefs: m0000N <-> rN),
+    // INCLUDING assistant replies the client echoed back (each occupies its own
+    // ref). The flow stores request rows with those stamped r<rid> ids, but
+    // capture rows (server replies recorded at generation time, #8452/#8751)
+    // store a content-hash id (h_...) instead, and an UN-echoed capture was never
+    // presented to the kernel so it has no r<rid> ref at all.
+    //
+    // The previous attempt dropped every 'res' row to dodge the byRaw 409 -- but
+    // an echoed assistant reply IS a kernel conversation message, so dropping it
+    // punched a hole in the ref sequence (m00001, m00003, m00005 ...) and every
+    // compress range spanning the hole died on "refs no longer back any visible
+    // message". Align instead of exclude: keep a flow row iff the kernel knows its
+    // r<rid> id, and re-key the row's id to that r<rid>. Un-echoed captures (no
+    // r<rid> ref) drop out; echoed replies stay as the dense conversation messages
+    // they are, so the ref sequence has no gaps.
+    const byRaw = session.state.messageRefs.byRaw;
+    // #8887: a rendered summary carrier (flow type "acp_summary", id acp_summary_bN) is a
+    // first-class member of a folded conversation, but assignRefs never issues it a ref
+    // (kernel ccr: "no ref is ever assigned"), so it has NO r<rid> entry in byRaw. Keep it
+    // beside the ref-backed rows, else a folded parent loses its summary on the fork
+    // identity path (the carrier row would be filtered out and the fold invisible to fork).
+    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
+    if (conversation.length === 0) return null;
+    const rebuilt = rebuildCoreFromLog(conversation);
+    if (!rebuilt) return null;
+    return rebuilt.map((m, i) => {
+        // The carrier keeps its kernel identity (acp_summary_bN) — never re-key it to
+        // r<rid>: it has no rid-backed ref, and re-keying would mint a fake identity that
+        // forkSnapshot's byRaw check would then reject.
+        if (conversation[i]!.type === "acp_summary") return m;
+        const kernelId = `r${conversation[i]!.rid}`;
+        return m.id === kernelId ? m : { ...m, id: kernelId };
     });
-    return conversation.length > 0 ? rebuildCoreFromLog(conversation) : null;
 }
 
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
@@ -1624,7 +1650,23 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
  *  this helper (the fork route used to compute the first two links on its
  *  own and null-slice when only the op-log fallback had a source). */
 function forkSourceOf(session: Session, source?: CoreMessage[] | null): CoreMessage[] | null {
-    return source ?? session.pluginSnapshot ?? reconstructRawTailForFork(session) ?? egressOpLogSource(session);
+    if (source != null) return source;
+    if (session.metadata.egressAuthority === true) {
+        // #8841: on the egress plane the op-log IS the normative fork identity —
+        // it is the only source whose ids agree with the kernel's live byRaw
+        // map (the flow stores stamped r<rid> ids; the in-memory pluginSnapshot
+        // is a MIX of r<rid> swap-hit ids and h_ new-message ids that never got
+        // stamped, so forkSnapshot's byRaw[m.id] check 409s on the h_ rows).
+        // The op-log source is the replicated flow/state tables rebuilt verbatim
+        // (issue spec #2: "fork 完全走复制 oplog ... 从表重建"), with the
+        // in-memory snapshot and the raw-tail reconstruction kept only as
+        // fallbacks for the cases where the op-log is legitimately unavailable:
+        // a child whose flow has not been copied yet (childRevision read in
+        // handlePluginFork before publishForkSession) and a corrupted/capped
+        // parent whose op-log read throws or is empty.
+        return egressOpLogSource(session) ?? session.pluginSnapshot ?? reconstructRawTailForFork(session);
+    }
+    return session.pluginSnapshot ?? reconstructRawTailForFork(session) ?? egressOpLogSource(session);
 }
 
 function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
@@ -1655,6 +1697,13 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     if (Object.entries(store.byHash).some(([hash, text]) => !indexedHashes.has(hash) || typeof text !== "string" || createHash("sha256").update(text, "utf8").digest("hex") !== hash)) throw new Error("CCR original payload/index inconsistent");
     if (Object.entries(store.byRef).some(([ref, entry]) => typeof store.byHash[entry.hash] !== "string" || (session.state.messageRefs.byRaw[entry.rawId] !== undefined && (session.state.messageRefs.byRaw[entry.rawId] !== ref || session.state.messageRefs.byRef[ref] !== entry.rawId)))) throw new Error("CCR original alias inconsistent");
     const orderedMessages = messages.map((m, i): ForkIdentity => {
+        // #8887: a rendered summary carrier (acp_summary_bN, role "system") is a kernel
+        // view artifact — assignRefs never issues it a ref (kernel ccr), so it is not
+        // citable and has no byRaw entry. It is a first-class member of a folded
+        // conversation; carry it with a null ref exactly like the BLOCKED_REF case.
+        if (isRenderedSummaryMessage(m)) {
+            return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
+        }
         const ref = session.state.messageRefs.byRaw[m.id];
         // #2620: protected tool calls/results map to the kernel BLOCKED sentinel by design
         // (kernel assignRefs) — no numeric ref exists and byRef never holds it, so the
@@ -2083,6 +2132,45 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
             await publishForkSession(child, parent.id);
+            // #8841: the child's envelope base is the FORK POINT, not the end of
+            // the copied parent flow. publishForkSession replicates the parent's
+            // WHOLE flow verbatim (ruling 7439), so without this the child's
+            // sessions.egress_base_rid stays NULL and its first `base` handshake
+            // falls back to currentBaseRid = the last copied row = the parent's
+            // TAIL. A mid-history fork's branch (fork prefix + new) is then
+            // shorter than the rebuilt prefix -> 400 envelope_base_mismatch
+            // ("prefix has N element(s) but branch has only M id-run(s)"). Seed
+            // the child's stored base at the last forked row so the handshake
+            // rebuilds exactly the fork prefix (egressFlowRowsUpToRid returns the
+            // 'req' rows up to it) and the child's first turn retires the dropped
+            // tail — the self-heal the fork e2e describes. The fork point rid is
+            // read off the aligned source id (r<rid>, the kernel-numbered flow rid);
+            // a non-aligned fallback source (h_/host id) simply does not match and
+            // the base stays NULL (non-egress sessions never read it).
+            if (prefix.length > 0) {
+                const forkPointRawId = prefix[prefix.length - 1]!.rawId;
+                const ridMatch = typeof forkPointRawId === "string" ? /^r(\d+)$/.exec(forkPointRawId) : null;
+                if (ridMatch) {
+                    try {
+                        // The egress op-log store is keyed by CONVERSATION id
+                        // (the x-bili-plugin-conversation header / the id the
+                        // envelope handshake and egressStateView read), NOT the
+                        // child Session's internal UUID (child.id). recordPluginSession
+                        // maps childConversationId -> child.id; the sessions table
+                        // row (and its egress_base_rid) lives under the conversation
+                        // id. Seeding child.id would UPDATE 0 rows and the handshake
+                        // would fall back to currentBaseRid (the parent tail).
+                        getStore()?.egressOpLogStore()?.setEgressBaseRid(request.childConversationId, Number(ridMatch[1]));
+                    } catch (err) {
+                        loggerLog("warn", `fork ${request.childConversationId}: seeding child egress_base_rid at the fork point failed: ${err instanceof Error ? err.message : String(err)} — the child's first envelope handshake will fall back to the live view walk`);
+                    }
+                    // #8908: mark the child so its FIRST record leg re-anchors
+                    // (force-retires the copied parent tail). Self-limiting: the
+                    // record leg honours it only while egress_base_rid still equals
+                    // this fork point (the first ack moves it on).
+                    markForkReanchorPending(request.childConversationId, Number(ridMatch[1]));
+                }
+            }
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the
@@ -2728,7 +2816,28 @@ export async function handlePluginTool(
                 // registered into new blocks' coverage and read back as
                 // permanent drift against the client's unchanged history
                 // (same split as the relay loop ctx).
-                compressMessages: mem && mem.original.length > 0 ? stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, mem.original) : undefined,
+                compressMessages: (() => {
+                    // #8841: on an egress session the remembered raw window
+                    // (mem.original = the swap result) carries PRE-RECORD ids for
+                    // the messages that joined the conversation after the last
+                    // snapshot — the flow stores them as r<rid>, but the window
+                    // still holds their content-hash id, so stampEgressSeqs cannot
+                    // match them and the kernel treats those refs as dangling
+                    // ("no longer back any visible message") and refuses any range
+                    // spanning them. Read the normative post-record flow instead:
+                    // the same dense, kernel-aligned conversation (r<rid> ids, no
+                    // un-echoed capture rows) the fork identity source uses, so the
+                    // compress visible set agrees with the kernel's live ref map.
+                    // Non-egress sessions keep the raw window (the #2627 split:
+                    // never fold against the processed outbound view, which on the
+                    // Responses wire carries synthetic acp_turn_sep_* separators).
+                    const egressSource = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
+                    const src = egressSource && egressSource.length > 0
+                        ? egressSource
+                        : (mem && mem.original.length > 0 ? mem.original : undefined);
+                    if (!src || src.length === 0) return undefined;
+                    return stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, src);
+                })(),
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);
@@ -2745,6 +2854,65 @@ export async function handlePluginTool(
                 // Credit was already applied to lastInputTokens by the tool; do not net it twice.
                 const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) + restoredInjections.reduce((sum, p) => sum + countMessageTokens(p.injection), 0) : 0;
                 recordContextObservation(session, Math.max(0, before.tokens - creditDelta) + restoredTokens, "estimate");
+            }
+            // #8887: a compress on an egress-plane session folds the branch, but the fold must be
+            // booked into the flow table HERE — not deferred to the next model turn. The kernel
+            // updates session.state (applyCompression); re-render the folded conversation from the
+            // same dense op-log source the fold ran against, and record it now, atomically with the
+            // eg block ledger. compress produces the D-run (retired cells) + the fresh summary I; U
+            // is never produced by compress — the diff turns an I into a U only when a row's bytes
+            // change. Without this the fold is invisible to the flow until a later turn resends the
+            // folded branch (which an envelope client never does), so the summary never lands.
+            if (session.metadata.egressAuthority === true
+                && (toolResult.outcome === "applied" || toolResult.outcome === "partial")
+                && (toolResult.blocksCreated ?? 0) > 0) {
+                const foldStore = getStore()?.egressOpLogStore();
+                const foldSrc = egressOpLogSource(session);
+                if (foldStore && foldSrc && foldSrc.length > 0) {
+                    const foldMessages = stampEgressSeqs(foldStore, session.id, foldSrc);
+                    const turn = deps.core.processTurn({
+                        messages: foldMessages,
+                        state: session.state,
+                        config: ccrLoopConfig(session, effectiveConfig(session, deps.config)),
+                        tokenCount: statusInputBaseline(session),
+                        renderTags: "none",
+                        contentStore: contentStoreOf(session),
+                    });
+                    session.state = turn.state;
+                    const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
+                    // armed: the booking is guarded by the D-gate, not record-only — an unguarded
+                    // write path defeats the gate's whole purpose (owner ruling 2026-12-19: a write
+                    // path that skips the invariant check is no write path). The booking's op shape
+                    // passes the D-gate's PER-OP exemptions that fire BEFORE any msgid matching: a
+                    // middle D-run with the carrier I inserted exactly where the run retired is
+                    // exempt (b) flanked-by-carrier, and a tail fold is exempt (a) suffix-run. The
+                    // #8804 msgid="" demoted-row concern (h_-root demotion blanks the msgid, and the
+                    // coverage exemption matches by msgid) never reaches those rows here — (a)/(b)
+                    // continue the op before the per-row msgid loop. End-to-end proof: the fork e2e
+                    // suite (T12 + the passing T's) runs armed and stays green.
+                    // No try/catch here: a booking failure (including a genuine D-gate fault) propagates
+                    // to the handler's outer catch and surfaces as a 500. Degrading to the old deferred
+                    // booking would hide a broken receipt behind a warn — the fold is already committed
+                    // in session.state, so the error must be loud, not swallowed (owner ruling
+                    // 2026-12-19, AGENTS.md rule 0).
+                    recordEgressTurn({
+                        store: foldStore,
+                        sessionId: session.id,
+                        prev: undefined,
+                        conversation: turn.messages as unknown as EgressSourceMsg[],
+                        systemText,
+                        nowMs: Date.now(),
+                        armed: true,
+                        fold: true,
+                        blockLedger: egressBlockLedgerFor(session),
+                        // #8921: the fold booking re-renders the conversation through the
+                        // kernel, whose emergency-truncation latch clips old large tool
+                        // outputs — a clipped row's U is server-side rendering, exempt by
+                        // provenance (the latch's rids), never by bytes. Without this the
+                        // armed U-gate 500s on the issue's own reproduction path.
+                        truncatedRids: egressTruncationRids(session.state),
+                    });
+                }
             }
             return toolResult;
         });
@@ -3596,7 +3764,34 @@ export async function pipePluginChatWithStrip(
         const s = streams.get(`${field}:${index}`);
         return s ? s.filter.flush() : "";
     };
-    const write = (s: string) => {
+    let firstReplyTextSeen = false;
+    let replySaved = false;
+    const saveReply = () => {
+        if (replySaved || sawReplyError) return;
+        replySaved = true;
+        reply?.save();
+    };
+    const write = (s: string, terminal = false) => {
+        if (reply && !firstReplyTextSeen) {
+            s = mapReplyEvents(s, (ev) => {
+                if (firstReplyTextSeen) return false;
+                const slot = chatCitationSlot(ev, protocol);
+                if (!slot) return false;
+                firstReplyTextSeen = true;
+                const [carrier, field] = slot;
+                // A signed Gemini answer part is opaque. Do not move its
+                // row's citation onto a later, unrelated part.
+                if (protocol === "google" && carrier.thoughtSignature) return false;
+                const tag = reply.mintEarly();
+                if (!tag) return false;
+                carrier[field] = tag + String(carrier[field]);
+                return true;
+            });
+        }
+        // A host can start its next turn as soon as it reads the terminal
+        // event. Finalize the ledger before writing that event, after tails
+        // have been captured and any first-text citation minted.
+        if (terminal) saveReply();
         if (res.destroyed || res.writableEnded) return;
         forwardedAny = true;
         if (!res.write(Buffer.from(s, "utf8"))) {
@@ -3716,7 +3911,7 @@ export async function pipePluginChatWithStrip(
             // render-tag tail on each event, releasing fragments before they can be
             // recognized and silently disabling stripping.
             if (ch && typeof ch["finish_reason"] === "string" && ch["finish_reason"] !== "") {
-                finalFinishReason = ch["finish_reason"] as string;
+                if ((ch.index ?? ci) === 0) finalFinishReason = ch["finish_reason"];
                 isTerminal = true;
             }
             const d = ch?.["delta"];
@@ -3889,12 +4084,23 @@ export async function pipePluginChatWithStrip(
                 if (tcName === COMPRESS_TOOL_NAME) heldCompressBlocks.set(blockIndex, { id: tcId, frags: 0, json: "" });
             } else if (bt === "thinking" || bt === "redacted_thinking") sawThinking = true;
             const field = bt === "thinking" ? "thinking" : bt === "text" ? "text" : undefined;
+            const drain = anyPending() ? flushTails() : "";
+            // A compatible provider may start a text block with nonempty
+            // prose. Filter it with the same state as its following deltas.
+            if (bt === "text" && typeof cb?.text === "string" && cb.text) {
+                const index = typeof ev.index === "number" ? ev.index : 0;
+                const [clean, changed] = pushField("text", index, cb.text);
+                appendReply("text", index, clean);
+                visibleTextChars += clean.length;
+                answerProse += clean;
+                return drain + (changed ? rebuildEvent(rawEvent, { ...ev, content_block: { ...cb, text: clean } }) : rawEvent + "\n\n");
+            }
             if (field && typeof cb?.[field] === "string") {
                 appendReply(field, typeof ev["index"] === "number" ? ev["index"] : 0, cb[field]);
             }
-            // #2248: raw exit — content_block_start payloads never enter the filter.
+            // #2248: raw exit for non-prose starts.
             auditRawForward(rawEvent);
-            return anyPending() ? flushTails() + rawEvent + "\n\n" : rawEvent + "\n\n";
+            return drain + rawEvent + "\n\n";
         }
         if (ev["type"] === "content_block_stop") {
             const stopIndex = typeof ev["index"] === "number" ? ev["index"] : 0;
@@ -4048,9 +4254,11 @@ export async function pipePluginChatWithStrip(
                 // Gemini's terminal event IS this chunk — the client throws when
                 // a stream ends without one, so `lastChunkMeta` carries it for
                 // the synthetic tail (see syntheticTail).
-                finalFinishReason = cand["finishReason"] as string;
-                sawTerminal = true;
-                lastChunkMeta = { ...lastChunkMeta, finishReason: finalFinishReason };
+                if ((cand.index ?? ci) === 0) {
+                    finalFinishReason = cand["finishReason"] as string;
+                    sawTerminal = true;
+                    lastChunkMeta = { ...lastChunkMeta, finishReason: finalFinishReason };
+                }
                 isTerminal = true;
             }
             const content = cand["content"];
@@ -4218,7 +4426,7 @@ export async function pipePluginChatWithStrip(
                         diagEvents++;
                         diagPushType("[DONE]");
                         sawTerminal = true;
-                        await write(flushTails() + rawEvent + "\n\n");
+                        await write(flushTails() + rawEvent + "\n\n", true);
                         continue;
                     }
                     let ev: Record<string, unknown>;
@@ -4267,7 +4475,8 @@ export async function pipePluginChatWithStrip(
                     else if (protocol === "openai") {
                         const choices = ev["choices"];
                         if (Array.isArray(choices)) {
-                            for (const c of choices) {
+                            for (const [i, c] of choices.entries()) {
+                                if ((c?.index ?? i) !== 0) continue;
                                 const fr = c && typeof c === "object" ? (c as Record<string, unknown>)["finish_reason"] : undefined;
                                 if (typeof fr === "string" && fr.length > 0) {
                                     finalFinishReason = fr;
@@ -4283,7 +4492,8 @@ export async function pipePluginChatWithStrip(
                         // to the same value below).
                         const candidates = ev["candidates"];
                         if (Array.isArray(candidates)) {
-                            for (const c of candidates) {
+                            for (const [i, c] of candidates.entries()) {
+                                if ((c?.index ?? i) !== 0) continue;
                                 const fr = c && typeof c === "object" ? (c as Record<string, unknown>)["finishReason"] : undefined;
                                 if (typeof fr === "string" && fr.length > 0) {
                                     finalFinishReason = fr;
@@ -4306,7 +4516,7 @@ export async function pipePluginChatWithStrip(
                     // count before the turn may be called empty. The event's output is
                     // dropped only when the retry takes the turn over.
                     if (turnTerminal !== undefined && (await retryEmptyTurn(turnTerminal))) continue;
-                    if (out.length > 0) await write(offsetRetryIndices(out));
+                    if (out.length > 0) await write(offsetRetryIndices(out), sawTerminal || (protocol === "openai" && turnTerminal !== undefined));
                 }
             }
             if (done) break;
@@ -4340,7 +4550,7 @@ export async function pipePluginChatWithStrip(
         // never "is the client socket still open?". pi's client hangs up the
         // moment it holds the terminal frame, so gating this save on client
         // liveness dropped every pi reply from the handoff render.
-        if (sawTerminal && !sawReplyError) reply?.save();
+        if (sawTerminal) saveReply();
         if (truncated) {
             reply?.discard();
             // #721 → #2563: the client still owns the stream from here.
@@ -4356,13 +4566,18 @@ export async function pipePluginChatWithStrip(
         maybeWarnNamelessToolCalls();
         maybeSummarizeStrips();
         settleWitnesses();
+        // #8856 (review P1-1): the owner's citation-tag assertion is a hard fault —
+        // rethrow it before the misattribution branches below (which read any throw
+        // as "upstream read failed" and would send an in-band truncation signal).
+        // The top-level handler answers the fault loudly instead.
+        if (e instanceof EgressInvariantFaultError) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
             if (session) noteAbortedTurn(session);
             // A terminal already arrived before the client left: the reply is
             // complete, so it still belongs in the handoff snapshot.
-            if (sawTerminal && !sawReplyError) reply?.save();
+            if (sawTerminal) saveReply();
             return;
         }
         // #721: upstream read failed while the client is still connected —
@@ -4382,6 +4597,7 @@ export async function pipePluginChatWithStrip(
         emitUpstreamTruncation(res, protocol, finalFinishReason !== undefined, log, buildTruncationDiag("read-error", e), transparentTruncationApplies(session));
         return;
     } finally {
+        reply?.foldEarly();
         reader.releaseLock();
         res.end();
     }
@@ -4701,26 +4917,77 @@ export async function pipePluginResponsesWithStrip(
     let buf = "";
     const acc: UsageSample = {};
     const replyItems = new Map<number, Record<string, unknown>>();
+    const replyItemBytes = new Map<number, number>();
     let replyBytes = 0;
     let replyDropped = false;
+    let sawReplyDelta = false;
+    type ReplyPart = { output: number; content: number; itemId: unknown };
+    let firstReplyPart: ReplyPart | undefined;
+    let citedPart: (ReplyPart & { tag: string; text: string }) | undefined;
+    const isReplyTextPart = (part: { type?: unknown } | null | undefined): boolean =>
+        part?.type === "output_text" || part?.type === "text";
+    const matchesReplyPart = (part: ReplyPart, output: number, content: number, itemId: unknown): boolean =>
+        part.content === content && (part.itemId != null && itemId != null ? part.itemId === itemId : part.output === output);
+    const reserveReplyItem = (index: number, bytes: number): boolean => {
+        replyBytes += bytes - (replyItemBytes.get(index) ?? 0);
+        if (replyBytes > HANDOFF_REPLY_MAX_BYTES) {
+            replyDropped = true;
+            replyItems.clear();
+            replyItemBytes.clear();
+            reply?.discard();
+            return false;
+        }
+        replyItemBytes.set(index, bytes);
+        return true;
+    };
+    const mergeReplyItem = (previous: Record<string, unknown> | undefined, snapshot: Record<string, unknown>, output: number): Record<string, unknown> => {
+        if (previous?.type !== "message" || snapshot.type !== "message" || !Array.isArray(previous.content)) return snapshot;
+        const content = [...previous.content];
+        if (Array.isArray(snapshot.content)) {
+            snapshot.content.forEach((part, at) => {
+                if (part == null) return;
+                const prior = content[at];
+                content[at] = isReplyTextPart(part) && (part.text == null || part.text === "") && citedPart && matchesReplyPart(citedPart, output, at, snapshot.id)
+                    ? { ...part, text: prior?.text || citedPart.text }
+                    : part;
+            });
+        }
+        return { ...previous, ...snapshot, content };
+    };
+    const saveReplySnapshot = (index: number, snapshot: Record<string, unknown>): void => {
+        const item = mergeReplyItem(replyItems.get(index), snapshot, index);
+        if (!reserveReplyItem(index, Buffer.byteLength(JSON.stringify(item)))) return;
+        replyItems.set(index, item);
+        // Done frames may be held until a terminal event. Keep an accepted
+        // revision before a later frame can overflow and fold the cited row.
+        if (item.type === "message" && item.role === "assistant" && citedPart && matchesReplyPart(citedPart, index, citedPart.content, item.id) && Array.isArray(item.content)) {
+            const part = item.content[citedPart.content];
+            if (isReplyTextPart(part) && typeof part.text === "string" && part.text) {
+                reply?.setText(`responses_${citedPart.output}_${citedPart.content}`, part.text);
+            }
+        }
+    };
     const appendReplyDelta = (meta: Record<string, unknown>, text: string, reasoning = false): void => {
         if (!reply || replyDropped || !text) return;
         const index = Number(meta["output_index"] ?? 0);
         const existing = replyItems.get(index);
-        replyBytes += Buffer.byteLength(text) + (existing ? 0 : 128);
-        if (replyBytes > HANDOFF_REPLY_MAX_BYTES) { replyDropped = true; replyItems.clear(); reply.discard(); return; }
+        if (!reserveReplyItem(index, (replyItemBytes.get(index) ?? 128) + Buffer.byteLength(text))) return;
         const item = existing ?? (reasoning ? { type: "reasoning", summary: [] } : { type: "message", role: "assistant", content: [] });
+        item.id ??= meta.item_id;
         const field = reasoning ? "summary" : "content";
         const parts = (Array.isArray(item[field]) ? item[field] : []) as Array<{ type: string; text: string }>;
         const at = Number(meta[reasoning ? "summary_index" : "content_index"] ?? 0);
         if (!Number.isInteger(at) || at < 0 || at > 10000) { replyDropped = true; replyItems.clear(); reply.discard(); return; }
+        if (!reasoning) {
+            sawReplyDelta = true;
+            reply.append(`responses_${index}_${at}`, "text", text);
+        }
         const part = parts[at] ?? { type: reasoning ? "summary_text" : "output_text", text: "" };
         part.text += text;
         parts[at] = part;
         item[field] = parts;
         replyItems.set(index, item);
     };
-    let replyCompleted = false;
     // #2328 Q2/Q4 — see the chat-pipe twin.
     let diagEvents = 0;
     let diagBytes = 0;
@@ -4862,8 +5129,115 @@ export async function pipePluginResponsesWithStrip(
         buf = "";
         return true;
     };
-    const write = (s: string): Promise<void> => {
+    // #8936 (review LOW-1): one save per stream, same gate as the chat pipe's
+    // saveReply. A rule-violating upstream that repeats response.completed
+    // would otherwise re-enter captureHandoffJson → replace() → save() with
+    // dirty content, and distinctGeneration:true would mint a second rid for
+    // identical content — a dangling ledger row the wire never references.
+    let replySaved = false;
+    // The wire tagger mutates text and annotation offsets in place.
+    const copyReplyPart = (part: unknown): unknown => {
+        if (!part || typeof part !== "object") return part;
+        const copy = { ...part } as Record<string, unknown>;
+        if (Array.isArray(copy.annotations)) {
+            copy.annotations = copy.annotations.map((annotation) => annotation && typeof annotation === "object" ? { ...annotation } : annotation);
+        }
+        return copy;
+    };
+    const captureDoneEvent = (ev: Record<string, unknown>): void => {
+        if (replyDropped || reply?.discarded || replySaved) return;
+        const output = Number(ev.output_index ?? 0);
+        if (ev.type === "response.output_item.done" && ev.item && typeof ev.item === "object") {
+            const item = ev.item as Record<string, unknown>;
+            const snapshot = Array.isArray(item.content)
+                ? { ...item, content: item.content.map(copyReplyPart) }
+                : item;
+            saveReplySnapshot(output, snapshot);
+        } else if (ev.type === "response.output_text.done" || ev.type === "response.content_part.done") {
+            const at = Number(ev.content_index ?? 0);
+            if (!Number.isInteger(at) || at < 0 || at > 10000) return;
+            const part = ev.type === "response.content_part.done" ? ev.part as Record<string, unknown> | undefined
+                : typeof ev.text === "string" ? { type: "output_text", text: ev.text } : undefined;
+            if (!isReplyTextPart(part)) return;
+            const content: unknown[] = [];
+            content[at] = copyReplyPart(part);
+            saveReplySnapshot(output, { id: ev.item_id ?? replyItems.get(output)?.id, type: "message", role: "assistant", content });
+        }
+    };
+    const citeEvent = (ev: Record<string, unknown>): boolean => {
+        const type = ev.type;
+        const output = Number(ev.output_index ?? 0);
+        const content = Number(ev.content_index ?? 0);
+        if (type === "response.output_text.annotation.added" && citedPart) {
+            return matchesReplyPart(citedPart, output, content, ev.item_id) && shiftResponsesCitation(ev.annotation, citedPart.tag.length);
+        }
+        if (replyDropped || reply?.discarded) {
+            // The published RID now represents only the captured prefix.
+            // Forward upstream frames without manufacturing tagged snapshots.
+            if (citedPart) citedPart.text = "";
+            return false;
+        }
+        if (type === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta) {
+            if (citedPart && matchesReplyPart(citedPart, output, content, ev.item_id)) citedPart.text += ev.delta;
+            if (firstReplyPart) return false;
+            firstReplyPart = { output, content, itemId: ev.item_id };
+            const tag = reply?.mintEarly(`responses_${output}_${content}`);
+            if (!tag) return false;
+            citedPart = { output, content, itemId: ev.item_id, tag, text: ev.delta };
+            ev.delta = tag + ev.delta;
+            return true;
+        }
+        const cite = (slot: Record<string, unknown> | undefined, out: number, at: number, itemId: unknown): boolean => {
+            if (!slot || (slot.text != null && typeof slot.text !== "string")) return false;
+            if (!citedPart) {
+                if (typeof slot.text !== "string" || !slot.text) return false;
+                firstReplyPart ??= { output: out, content: at, itemId };
+                const first = firstReplyPart;
+                if (!matchesReplyPart(first, out, at, itemId)) return false;
+                // Some compatible providers send the answer only in a full
+                // text event; it is still the first prose the host receives.
+                if (!sawReplyDelta && type !== "response.completed") {
+                    reply?.append(`responses_${out}_${at}`, "text", slot.text);
+                    sawReplyDelta = true;
+                }
+                const tag = reply?.mintEarly(`responses_${first.output}_${at}`);
+                if (!tag) return false;
+                citedPart = { ...first, tag, text: slot.text };
+            }
+            if (!matchesReplyPart(citedPart, out, at, itemId)) return false;
+            const text = slot.text || citedPart.text;
+            if (!replySaved && type !== "response.completed" && type !== "response.incomplete" && type !== "response.failed") {
+                reply?.setText(`responses_${citedPart.output}_${at}`, text);
+            }
+            if (reply?.discarded) { citedPart.text = ""; return false; }
+            slot.text = text;
+            citedPart.text = text;
+            prependResponsesTextTag(slot, citedPart.tag);
+            return true;
+        };
+        const citeItem = (item: Record<string, unknown> | undefined, out: number): boolean => {
+            if (item?.type !== "message" || item.role !== "assistant" || !Array.isArray(item.content)) return false;
+            return item.content.some((part, at) => isReplyTextPart(part) && cite(part, out, at, item.id));
+        };
+        if (type === "response.output_text.done") return cite(ev, output, content, ev.item_id);
+        if (type === "response.content_part.done") {
+            const part = ev.part as Record<string, unknown> | undefined;
+            return isReplyTextPart(part) && cite(part, output, content, ev.item_id);
+        }
+        if (type === "response.output_item.done") return citeItem(ev.item as Record<string, unknown> | undefined, output);
+        if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") {
+            const response = ev.response as Record<string, unknown> | undefined;
+            return Array.isArray(response?.output) && response.output.some((item, at) => citeItem(item, at));
+        }
+        return false;
+    };
+    const write = (s: string, cite = true): Promise<void> => {
         if (res.destroyed || res.writableEnded) return Promise.resolve();
+        if (reply && cite) s = mapReplyEvents(s, (event) => {
+            // Held done frames only affect the RID when released to the client.
+            captureDoneEvent(event);
+            return citeEvent(event);
+        });
         forwardedAny = true;
         if (!res.write(Buffer.from(s, "utf8"))) {
             return awaitDrain(res);
@@ -5292,7 +5666,6 @@ export async function pipePluginResponsesWithStrip(
                         let rebuild = hadEchoText || retryRewritePending();
                         if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
                         rewriteRetryIds(evOut);
-                        if (reply && type === "response.output_item.done" && evOut["item"] && typeof evOut["item"] === "object") replyItems.set(Number(evOut["output_index"] ?? 0), evOut["item"] as Record<string, unknown>);
                         const doneText = responsesEventText(evOut, true);
                         heldVisibleChars += doneText.length;
                         answerProse += doneText;
@@ -5318,6 +5691,21 @@ export async function pipePluginResponsesWithStrip(
                     }
                     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
                         sawTerminal = true;
+                        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
+                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        if (hadEchoText) sawStrippedEcho = true;
+                        let rebuild = hadEchoText || retryRewritePending();
+                        const evOut = rebuild ? stripResponsesText(ev, dropEmission, requestText) : ev;
+                        const response = evOut.response as Record<string, unknown> | undefined;
+                        // Some providers send answer prose only in the final projection.
+                        if (type === "response.completed" && !answerProse.trim() && Array.isArray(response?.output)) {
+                            for (const item of response.output) {
+                                if (item?.type !== "message" || item.role !== "assistant" || !Array.isArray(item.content)) continue;
+                                for (const part of item.content) {
+                                    if ((part?.type === "output_text" || part?.type === "text") && typeof part.text === "string") answerProse += part.text;
+                                }
+                            }
+                        }
                         if (await retryEmptyTurn(type === "response.completed" ? "completed" : undefined)) {
                             // The retry took over: this attempt's held family and
                             // its own completion frame are dropped together. Arg
@@ -5328,6 +5716,8 @@ export async function pipePluginResponsesWithStrip(
                             heldEvents = [];
                             heldVisibleChars = 0;
                             replyItems.clear();
+                            replyItemBytes.clear();
+                            replyBytes = 0;
                             continue;
                         }
                         const tailFrame = flushTail("");
@@ -5337,31 +5727,69 @@ export async function pipePluginResponsesWithStrip(
                         for (const held of heldEvents) await write(held);
                         heldEvents = [];
                         heldVisibleChars = 0;
-                        // The completion frame itself closes the turn: strip it if it
-                        // carries echoed text, rewrite retry ids onto the first attempt's.
-                        // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
-                        // Whole-field tool-call emission (m00885) — an absorb-instructed
-                        // turn may answer as prose; drop the span, not just the tags.
-                        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
-                        if (hadEchoText) sawStrippedEcho = true;
-                        let evOut = ev;
-                        let rebuild = hadEchoText || retryRewritePending();
-                        if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
                         rewriteRetryIds(evOut);
-                        if (type === "response.completed") {
-                            const response = evOut["response"] as Record<string, unknown> | undefined;
-                            const output = Array.isArray(response?.["output"]) && response["output"].length ? response["output"] : [...replyItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
-                            captureHandoffJson(reply, "responses", { ...response, output });
-                            replyCompleted = true;
-                        } else reply?.discard();
+                        if (!replySaved && (type === "response.completed" || citedPart) && reply && !replyDropped && !reply.discarded) {
+                            // Full snapshots replace the parts they carry. Keep
+                            // previously delivered text when a projection omits it.
+                            const items = [...replyItems.entries()].sort(([a], [b]) => a - b);
+                            const output = Array.isArray(response?.output) ? [...response.output] : [];
+                            for (const [index, item] of items) {
+                                const byId = item.id == null ? -1 : output.findIndex((candidate) => candidate?.id === item.id && candidate.type === item.type);
+                                const positional = output[index];
+                                const at = byId >= 0 ? byId : positional?.type === item.type && (positional.id == null || item.id == null) ? index : -1;
+                                if (at < 0) {
+                                    output.splice(Math.min(index, output.length), 0, item);
+                                } else output[at] = mergeReplyItem(item, output[at], index);
+                            }
+                            const textKeys = new Map<unknown, string>();
+                            const captureOutput = output.map((item, index) => {
+                                if (item?.type !== "message" || !Array.isArray(item.content)) return item;
+                                const clean = { ...item, content: item.content.filter(Boolean) };
+                                const anchor = firstReplyPart;
+                                const isCited = anchor && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
+                                if (isCited) {
+                                    textKeys.set(clean, `responses_${anchor.output}_${anchor.content}`);
+                                } else if (!anchor) {
+                                    const at = item.content.findIndex((part: { type?: string; text?: string } | null | undefined) => isReplyTextPart(part) && typeof part?.text === "string" && part.text);
+                                    if (at !== -1) textKeys.set(clean, `responses_${index}_${at}`);
+                                }
+                                return clean;
+                            });
+                            // Incomplete and failed replies only fold the published
+                            // row below, but still need the full snapshot size check.
+                            captureHandoffJson(reply, "responses", type === "response.completed"
+                                ? { ...response, output: captureOutput }
+                                : { output: captureOutput }, textKeys);
+                            // A host may replace accumulated deltas with the terminal
+                            // projection. Restore an omitted cited part there too.
+                            if (response && citedPart && !reply.discarded) {
+                                const anchor = citedPart;
+                                const match = (item: Record<string, unknown> | undefined, index: number) =>
+                                    item?.type === "message" && (anchor.itemId != null && item.id != null ? anchor.itemId === item.id : anchor.output === index);
+                                const projected = Array.isArray(response.output) ? response.output : [];
+                                const projectedIndex = projected.findIndex(match);
+                                const mergedItem = output.find(match);
+                                if (mergedItem && projectedIndex < 0) {
+                                    response.output = output;
+                                    rebuild = true;
+                                } else if (mergedItem && Array.isArray(mergedItem.content) && mergedItem.content.some((part: unknown, at: number) => part !== projected[projectedIndex]?.content?.[at])) {
+                                    response.output = projected.map((item, index) => index === projectedIndex ? mergedItem : item);
+                                    rebuild = true;
+                                }
+                            }
+                        }
                         // Hosts finish on this frame, before EOF settles billing and late usage.
                         if (session && acc.inputTokens !== undefined && acc.inputTokens > 0) {
                             const credit = session.stats.compressCreditTokens ?? 0;
                             recordContextObservation(session, Math.max(0, acc.inputTokens - credit), credit > 0 ? "estimate" : "usage");
                             markDirty(session);
                         }
-                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n");
+                        if (reply && (type === "response.completed" || citedPart)) {
+                            if (citeEvent(evOut)) rebuild = true;
+                        }
+                        if (type !== "response.completed") reply?.discard();
+                        if (type === "response.completed" && !replySaved) { replySaved = true; reply?.save(); }
+                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n", false);
                         continue;
                     }
                     if (type === "response.output_text.delta" && typeof ev["delta"] === "string") {
@@ -5397,13 +5825,14 @@ export async function pipePluginResponsesWithStrip(
                         visibleTextChars += clean.length;
                         proseAcc += clean;
                         answerProse += clean;
-                        appendReplyDelta(ev, clean);
                         if (clean === delta && !retryRewritePending()) {
+                            appendReplyDelta(ev, clean);
                             await write(rawEvent + "\n\n");
                             continue;
                         }
                         const rebuilt = { ...ev, delta: clean };
                         rewriteRetryIds(rebuilt);
+                        appendReplyDelta(rebuilt, clean);
                         await write(rebuildEvent(rawEvent, rebuilt));
                         continue;
                     }
@@ -5441,8 +5870,6 @@ export async function pipePluginResponsesWithStrip(
         maybeSummarizeStrips();
         settleUsage();
         settleWitnesses();
-        // Same rule as the chat pipe: upstream completion decides, not the socket.
-        if (replyCompleted) reply?.save();
         // #721 → #2563: never leave the stream hanging on a missing done-family
         // event. Permitlist hosts (pi) get the raw cut for their native
         // classifier; everyone else gets the in-band error frame.
@@ -5455,12 +5882,13 @@ export async function pipePluginResponsesWithStrip(
         settleUsage();
         maybeSummarizeStrips();
         settleWitnesses();
+        // #8856 (review P1-1): same rule as the chat pipe — the owner's
+        // citation-tag assertion is a hard fault, never an upstream-read failure.
+        if (e instanceof EgressInvariantFaultError) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.
             if (session) noteAbortedTurn(session);
-            // Completed turn, dead socket: keep the reply for the handoff render.
-            if (replyCompleted) reply?.save();
             return;
         }
         // #721: upstream read failed while the client is still connected —
@@ -5478,8 +5906,38 @@ export async function pipePluginResponsesWithStrip(
         emitUpstreamTruncation(res, "responses", false, log, buildTruncationDiag("read-error", e), transparentTruncationApplies(session));
         return;
     } finally {
+        reply?.foldEarly();
         reader.releaseLock();
         res.end();
+    }
+}
+
+// The pipes can release a batch of synthetic tails, held snapshots and raw
+// events at once. Splice only at the final write, after filtering and retry
+// reframing, without changing the captured text or counting the tag as prose.
+function mapReplyEvents(frames: string, edit: (event: Record<string, unknown>) => boolean): string {
+    return frames.split("\n\n").map((raw) => {
+        const data = raw.split("\n").filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+        if (!data.trimStart().startsWith("{")) return raw;
+        let event: Record<string, unknown>;
+        try { event = JSON.parse(data); } catch { return raw; }
+        return edit(event) ? rebuildEvent(raw, event).slice(0, -2) : raw;
+    }).join("\n\n");
+}
+
+function chatCitationSlot(event: Record<string, unknown>, protocol: string): [Record<string, unknown>, string] | undefined {
+    if (protocol === "anthropic") {
+        const part = (event.type === "content_block_delta" ? event.delta : event.type === "content_block_start" ? event.content_block : undefined) as Record<string, unknown> | undefined;
+        if ((part?.type === "text_delta" || part?.type === "text") && typeof part.text === "string" && part.text) return [part, "text"];
+    } else if (protocol === "google") {
+        const candidate = Array.isArray(event.candidates) && event.candidates.find((c, i) => (c?.index ?? i) === 0);
+        const parts = candidate?.content?.parts;
+        const part = Array.isArray(parts) && parts.find((p) => p?.thought !== true && typeof p?.text === "string" && p.text);
+        if (part) return [part, "text"];
+    } else if (protocol === "openai") {
+        const choice = Array.isArray(event.choices) && event.choices.find((c, i) => (c?.index ?? i) === 0);
+        if (typeof choice?.delta?.content === "string" && choice.delta.content) return [choice.delta, "content"];
     }
 }
 
@@ -5617,8 +6075,13 @@ export async function pipePluginJson(
         // feed it too, so a `:generateContent` turn also anchors
         // lastInputTokens for the nudge/fit decisions.
         if (session && !usage) {
-            const sample = googleUsageSample(json);
-            if (sample && sample.inputTokens !== undefined) {
+            const sample: UsageSample = {};
+            for (const chunk of (Array.isArray(json) ? json : [json])) {
+                if (!chunk || typeof chunk !== "object") continue;
+                const chunkSample = googleUsageSample(chunk);
+                if (chunkSample) mergeUsageSample(sample, chunkSample);
+            }
+            if (sample.inputTokens !== undefined) {
                 applyUsageSample(session, sample, protocol, upstreamOrigin);
                 markDirty(session);
                 sawInputSample = true;
@@ -5653,12 +6116,9 @@ export async function pipePluginJson(
     }
     if (json && !res.destroyed) {
         captureHandoffJson(reply, protocol, json);
-        // #8759: save() still mints the reply's rid and records the captured row
-        // in the flow table. The serve-time wire stamp is retired — the reply body
-        // goes out clean, and the rid lives in the flow table (a row's acp tag is
-        // derived from that rid, not stamped onto the wire), so the client reads the
-        // rid from the flow table, not the reply.
         reply?.save();
+        const tag = reply?.citation();
+        if (tag && prependAcpTagToWire(json, protocol, tag)) mutated = true;
     }
     if (mutated && json) {
         res.end(Buffer.from(JSON.stringify(json), "utf8"));
