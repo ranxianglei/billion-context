@@ -172,7 +172,7 @@ function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: strin
  *  fires create after turn 1 lands here). No recovery exists by design: the
  *  session is spent, the host mints a new sid. The ledger is untouched. */
 export class EnvelopeRejectError extends Error {
-    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved" | "envelope_required" | "envelope_create_not_first" | "envelope_base_mismatch", detail: string) {
+    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved" | "envelope_required" | "envelope_create_not_first" | "envelope_base_mismatch" | "egress_resend_in_flight", detail: string) {
         super(`${sessionId}: ${fault} — ${detail}`);
         this.name = "EnvelopeRejectError";
     }
@@ -652,18 +652,24 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
  *  of the view — so the max rid can belong to a row that is not last, and
  *  anchoring there would truncate the append's rebuilt prefix to the carrier
  *  alone, silently dropping every live row after it (#8718). */
-export function buildAck(sessionId: string): string | undefined {
+export function buildAck(sessionId: string, pendingMaxRid?: number): string | undefined {
     const st = getStore()?.egressOpLogStore();
     if (!st) return undefined;
-    const view = st.egressStateView(sessionId);
-    const rows = view.filter((r) => r.msgid !== "egress-system");
-    if (rows.length === 0) return undefined;
+    // #8970: with deferred req booking this turn's rows are NOT in the live
+    // view yet — they land at the res-done flush. The ack candidate is the
+    // max of the live view's last req rid and the pending batch's last req
+    // rid; without the pending term the ack never advances, the client's
+    // next append anchors a stale rid, and a fold retiring that rid makes
+    // the session unreanchorable. The old rows.length===0 early-return is
+    // subsumed by the baseRid<=0 check below (an empty live view with a
+    // pending batch still owes the client its first ack — master issued it
+    // because master booked at prepare time).
+    const baseRid = Math.max(currentBaseRid(sessionId), pendingMaxRid ?? 0);
+    if (baseRid <= 0) return undefined;
     // The anchor is the rid of the LAST element IN VIEW ORDER (so the next
     // append's rebuilt prefix spans the whole view) — currentBaseRid is the
     // single definition (NOT the max rid; a fold carrier can hold the max while
     // sitting at the front of the view, see its doc comment).
-    const baseRid = currentBaseRid(sessionId);
-    if (baseRid <= 0) return undefined;
     // #8753 ①: persist the base on every successful ack — the client echoes
     // this back on its next request and checkBaseMatches compares against the
     // STORED value (sessions.egress_base_rid), not a re-derived one.
