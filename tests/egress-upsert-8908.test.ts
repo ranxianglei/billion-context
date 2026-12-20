@@ -24,6 +24,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
     upsertEgressRows,
+    diffEgressView,
     egressReplay,
     EGRESS_SYSTEM_MSGID,
     type EgressOp,
@@ -345,4 +346,50 @@ test("duplicate carrier msgid (fork): a re-rendered carrier re-binds to the MOST
     assert.equal(i.typeTag, "text", "the one op is the new message, not a carrier");
     assert.equal(i.after, 50, "last-wins: rows after the carrier anchor on the most-recently booked carrier rid, not the stale one");
     assert.equal(i.rid, 51, "the new message takes the number above the frontier");
+});
+
+test("an UNBOOKED carrier (a fold path that does not book: preflight / loop-core / empty-ledger first turn) enters ONCE as a fresh I — it must never vanish from ledger/wire (egress-serve byte identity) — and every later turn skips it (#9003 follow-up)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // Turn 1: empty ledger, the carrier is in next, nobody booked it yet.
+    const ops1 = upsertEgressRows([], [carrierRow("acp_summary_b1", carrierBytes)], 0);
+    assert.equal(countType(ops1, "I"), 1, `the unbooked carrier must book once as a fresh I, got ${JSON.stringify(ops1)}`);
+    assert.equal((ops1[0] as InsertOp).typeTag, "acp_summary");
+    let ledger = egressReplay([], ops1, "s");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, "the carrier is on the ledger from turn 1");
+    // Turn 2+: now in prevByMsgid → skipped; only genuinely-new rows enter.
+    let carrierOps = 0;
+    for (let turn = 0; turn < 3; turn++) {
+        const next: EgressViewRow[] = [
+            carrierRow("acp_summary_b1", carrierBytes),
+            freshRow(`{"id":"","role":"user","text":"m${turn}"}`),
+        ];
+        const frontier = Math.max(...ledger.map(r => r.rid ?? 0));
+        const ops = upsertEgressRows(ledger, next, frontier);
+        carrierOps += ops.filter(o => o.type === "I" && (o as InsertOp).typeTag === "acp_summary").length;
+        ledger = egressReplay(ledger, ops, "s");
+    }
+    assert.equal(carrierOps, 0, "once booked, the carrier never re-enters — the accumulation fix holds for the fall-through path too");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier across turns, got ${ledger.filter(r => r.type === "acp_summary").length}`);
+    assert.equal(ledger.filter(r => r.type === "text").length, 3, "the 3 new messages");
+});
+
+test("a fold booking AFTER the upsert already booked an unbooked carrier converges to ONE carrier row — diffEgressView retires the upsert-booked row and enters the fold's own; no duplicate ever lands on the wire (#9003 follow-up)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // The upsert booked the carrier (fresh I) on a path where the fold did not.
+    const ops1 = upsertEgressRows([], [
+        stampedRow(4, '{"id":"r4","role":"user","text":"a"}'),
+        carrierRow("acp_summary_b1", carrierBytes),
+    ], 0);
+    let ledger = egressReplay([], ops1, "s");
+    // Later the MCP compress fold books the SAME carrier (fold:true → diffEgressView).
+    const next: EgressViewRow[] = [
+        stampedRow(4, '{"id":"r4","role":"user","text":"a"}', { declaredRid: 4 }),
+        carrierRow("acp_summary_b1", carrierBytes),
+    ];
+    const frontier = Math.max(...ledger.map(r => r.rid ?? 0));
+    const ops2 = diffEgressView(ledger, next, frontier, {});
+    ledger = egressReplay(ledger, ops2, "s");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier after the fold converges, got ${ledger.filter(r => r.type === "acp_summary").length}: ${JSON.stringify(ledger.map(r => [r.type, r.rid, r.msgid]))}`);
+    assert.equal(countType(ops2, "I"), 1, "the fold enters its own carrier");
+    assert.equal(countType(ops2, "D"), 1, "the fold retires the upsert-booked carrier row (the D-gate's flanked-by-carrier exemption)");
 });
