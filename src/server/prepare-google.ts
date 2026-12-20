@@ -47,7 +47,7 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-respon
 import { injectGoogleTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
+import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
@@ -222,9 +222,11 @@ export async function prepareGoogle(
         if (incrHit !== undefined) {
             incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
             if (incrView === undefined) {
-                // Assembly bailed (stale/absent anchor, internal turn, ...): the
-                // probe left a null conversation marker, so re-decode the real
-                // body before the legacy conversion below.
+                // The incremental path does not APPLY (reprepare, internal
+                // fallback, or no store): the probe left a null conversation
+                // marker, so re-decode the real body before the legacy
+                // conversion below. (An ENGAGED assemble failure throws
+                // IncrementalResendError; it does not reach this branch.)
                 parsed = JSON.parse(incrHit.bodyText) as GoogleRequestBody;
                 // F-B (reviewer A2): re-strip the re-decoded full body (the initial
                 // stripRawStage ran on the null-marker synth, a no-op) so echoed ACP
@@ -698,7 +700,18 @@ export async function prepareGoogle(
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
+        // #8966: an ENGAGED incremental-resend assemble failure is a hard fail
+        // (500 + x-bili-egress: incremental) — NOT a silent forward of the
+        // half-built body (rebuiltContents would stay the null-marker empty []).
+        if (err instanceof IncrementalResendError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        // #8966 F-C: an ENGAGED incremental turn never decoded the client body
+        // (parsed.contents is the null-marker), so rebuiltContents stays the
+        // empty [] init and "forwarding unchanged" would emit contents:[] (an
+        // empty conversation). Re-decode the client's real contents.
+        if (incrHit !== undefined && rebuiltContents.length === 0) {
+            rebuiltContents = (JSON.parse(incrHit.bodyText) as GoogleRequestBody).contents;
+        }
         processedMessages = [];
     }
 

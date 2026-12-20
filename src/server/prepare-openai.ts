@@ -1124,6 +1124,14 @@ export async function prepareOpenai(
         // generic forward below would serve the client's bytes on a regression.
         if (err instanceof EgressInvariantFaultError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        // #8966 F-C: an ENGAGED incremental turn never decoded the client body
+        // (parsed is the synth null-marker), so rebuiltMessages is null here and
+        // "forwarding unchanged" would emit messages:null upstream. Re-decode the
+        // client's real bytes (the body the probe retained) so the forward is the
+        // client's conversation instead of a null marker.
+        if (incrHit !== undefined && !Array.isArray(rebuiltMessages)) {
+            rebuiltMessages = (JSON.parse(incrHit.bodyText) as OpenAIRequestBody).messages;
+        }
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
     }

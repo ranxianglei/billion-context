@@ -503,6 +503,35 @@ test("tryAssemble: undefined hit / reprepare / internal fallback / null store ->
     assert.ok(v !== null && v !== undefined, "the armed path assembles");
 });
 
+test("tryAssemble: an ENGAGED assemble failure PROPAGATES IncrementalResendError (not undefined) — the lane hard-fail rethrow depends on this", () => {
+    // The lane prepare functions call tryAssembleIncrView inside their broad
+    // kernel-transform catch. Round-4 BUG-1 was that the catch swallowed
+    // IncrementalResendError (not on the rethrow list) and forwarded a
+    // half-built body (google contents:[], responses input:null, anthropic
+    // TypeError). The fix is the catch rethrow in all three lanes; this test
+    // pins the OTHER half of the chain: once engaged, a failure must surface
+    // as a THROW from tryAssembleIncrView (never undefined, which the lane
+    // misreads as "not applicable" and full-parses). Stale anchor = engaged fail.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(4, "a4", "assistant", "newer", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 2, "probe armed on the echoed rid 2");
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "engaged failure propagates as a throw out of the lane-side entry",
+    );
+});
+
 // --- integration: real ledger, real body, full probe -> assemble --------------
 
 interface Harness {

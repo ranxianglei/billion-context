@@ -988,7 +988,19 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
+        // #8966: an ENGAGED incremental-resend assemble failure is a hard fail
+        // (500 + x-bili-egress: incremental) — NOT a silent forward of the
+        // half-built body (rebuiltInput would stay the null-marker, forwarding
+        // input: null). Also revives the round-4 wire-rebuild throw above.
+        if (err instanceof IncrementalResendError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        // #8966 F-C: an ENGAGED incremental turn never decoded the client body
+        // into rebuiltInput (parsed.input is the null-marker at the time
+        // rebuiltInput was bound), so "forwarding unchanged" would emit
+        // input:null. Re-decode the client's real input.
+        if (incrHit !== undefined && !Array.isArray(rebuiltInput) && typeof rebuiltInput !== "string") {
+            rebuiltInput = (JSON.parse(incrHit.bodyText) as ResponsesRequestBody).input;
+        }
         processedMessages = [];
     }
 

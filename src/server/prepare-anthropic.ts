@@ -55,7 +55,7 @@ import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
+import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
@@ -318,9 +318,11 @@ export async function prepareAnthropic(
         if (incrHit !== undefined) {
             incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
             if (incrView === undefined) {
-                // Assembly bailed (stale/absent anchor, internal turn, ...): the
-                // probe left a null conversation marker, so re-decode the real
-                // body before the legacy conversion below.
+                // The incremental path does not APPLY (reprepare, internal
+                // fallback, or no store): the probe left a null conversation
+                // marker, so re-decode the real body before the legacy
+                // conversion below. (An ENGAGED assemble failure throws
+                // IncrementalResendError; it does not reach this branch.)
                 parsed = JSON.parse(incrHit.bodyText) as AnthropicRequestBody;
                 // F-B (reviewer A2): the initial stripRawStage ran on the null-marker
                 // synth (a no-op); re-strip the re-decoded full body so echoed ACP
@@ -937,7 +939,18 @@ export async function prepareAnthropic(
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
+        // #8966: an ENGAGED incremental-resend assemble failure is a hard fail
+        // (500 + x-bili-egress: incremental) — NOT a silent forward of the
+        // half-built body (rebuiltMessages would stay null → TypeError below).
+        if (err instanceof IncrementalResendError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        // #8966 F-C: an ENGAGED incremental turn never decoded the client body
+        // (parsed is the synth null-marker), so rebuiltMessages is null here and
+        // "forwarding unchanged" would emit messages:null upstream. Re-decode the
+        // client's real bytes (the body the probe retained).
+        if (incrHit !== undefined && !Array.isArray(rebuiltMessages)) {
+            rebuiltMessages = (JSON.parse(incrHit.bodyText) as AnthropicRequestBody).messages;
+        }
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
     }

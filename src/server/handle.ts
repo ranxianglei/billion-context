@@ -830,10 +830,13 @@ async function handleRequest(
         // JSON.parses all of it each turn. This probe locates the fork anchor
         // by the server-issued ACP rid tag the client echoed back — NEVER by
         // byte prefix, which churns — so the lane prepare can take the prefix
-        // from the egress ledger and decode ONLY the delta tail. Every
-        // checkpoint that is not certain (no anchor, stale anchor, oversized
-        // tail, no safe identity) returns null and falls through to the legacy
-        // full parse below, byte-identical to the pre-#8966 behavior.
+        // from the egress ledger and decode ONLY the delta tail. Every probe
+        // checkpoint that is not certain (no anchor, ambiguous anchor, oversized
+        // tail, no safe identity, wrong lane) returns null and falls through to
+        // the legacy full parse below, byte-identical to the pre-#8966 behavior.
+        // (A stale/absent anchor is detected later, at assemble time, where it
+        // THROWS IncrementalResendError — the probe only checks the anchor is
+        // present, unique, and a server-reply element.)
         // B#1: countTokens is a consumer of the (possibly synthesized) body
         // that the other deferred-body consumers already exclude; a >1MiB
         // countTokens body carrying an echoed res tag would otherwise arm the
