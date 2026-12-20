@@ -498,8 +498,10 @@ export async function prepareResponses(
         if (!egressSide && egressPlaneGateOn()) {
             // One egress seam for every lane (#8964): plugin AND anonymous
             // proxy/idle alike arm it; only internal-fallback lanes (memory /
-            // degraded / pi-subagent / compression-proxy) stay unarmed
-            // record-only (the permissive diff still records them).
+            // degraded / compression-proxy) stay unarmed record-only (the
+            // permissive diff still records them; the pi-subagent channel is
+            // armed since #9006 — its payload is the child session's own
+            // echoed conversation).
             egressArmed = egressAuthorityArmed({ sideRequest: egressSide, internalFallback });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,

@@ -423,8 +423,9 @@ export async function prepareOpenai(
         // proxy/idle lanes alike arm this seam end-to-end (kernel input +
         // outbound), so on a faithful echo the kernel eats the log view + the
         // fresh tail — never the raw resend; only internal-fallback lanes
-        // (memory / degraded / pi-subagent / compression-proxy) stay unarmed
-        // record-only. The old
+        // (memory / degraded / compression-proxy) stay unarmed record-only
+        // (the pi-subagent channel is armed since #9006 — its payload is the
+        // child session's own echoed conversation). The old
         // worry that a swapped-in replay view
         // would double-fold the kernel's own output is answered by the
         // machinery this seam already runs in production: fold state

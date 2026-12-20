@@ -166,15 +166,19 @@ export interface EgressAuthorityOutcome {
  *  envelope. There is a single authority mechanism; the envelope is an
  *  optional input, not a requirement.
  *
- *  The INTERNAL fallback lanes are deliberately NOT armed: the pi subagent
- *  compression channel (#2268), the degraded zombie lane (#2155), the
- *  compression-proxy channel (#4855) and the memory worker (zcodeMemory) —
- *  their payloads are not the session's echoed conversation (a subagent's own
- *  history, a synthetic compression payload), and position-pairing them
- *  against the session's log would feed the wrong bytes to the model (PR
- *  #8854 review P0-2/P1-1). They keep the record-only behavior: kernel input
- *  = their own bytes, record = the permissive diff. A side request or a
- *  plane-off install is likewise unarmed (recorded when the log exists). */
+ *  The INTERNAL fallback lanes are deliberately NOT armed: the degraded
+ *  zombie lane (#2155), the compression-proxy channel (#4855) and the memory
+ *  worker (zcodeMemory) — their payloads are not the session's echoed
+ *  conversation (a synthetic extraction payload, a host whose toolset is
+ *  deferred server-side), and position-pairing them against the session's log
+ *  would feed the wrong bytes to the model (PR #8854 review P0-2/P1-1). They
+ *  keep the record-only behavior: kernel input = their own bytes, record = the
+ *  permissive diff. The pi-subagent fallback channel (#2268) IS armed (#9006):
+ *  a child carries its own conversation key, session and ledger, and its host
+ *  replays the child's own accumulated history — the payload IS the session's
+ *  echoed conversation, so the pairing premise holds against the child's OWN
+ *  log. A side request or a plane-off install is likewise unarmed (recorded
+ *  when the log exists). */
 export function egressAuthorityArmed(input: { sideRequest: boolean; internalFallback: boolean }): boolean {
     return egressPlaneGateOn() && !input.sideRequest && !input.internalFallback;
 }
