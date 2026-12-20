@@ -120,8 +120,10 @@ export function assignRefs(
     // content churn. Fail loud instead (the egress lane must stamp rid
     // identity upstream). Gated on egressPlaneOn: ledgerSeq is ALSO stamped
     // off-plane (incremental lane, msgid pin), where h_ + ledgerSeq is the
-    // normal state, not a violation — only the plane being ON makes an h_ id
-    // here a rid-channel identity violation.
+    // normal state, not a violation — only the plane being ON makes these ids
+    // a violation here. (#8949 retired the sibling acp_flow-placeholder arm:
+    // the codec now emits "" on the plane, and an unstamped "" row simply
+    // carries no ref this turn instead of being a violation.)
     if (options.egressPlaneOn === true && CONTENT_HASH_ID_RE.test(message.id)) {
       throw new Error(
         `rid-channel identity violation: message id ${message.id} is a content hash on the egress plane; the egress plane must stamp rid identity (not h_) (#8797)`,

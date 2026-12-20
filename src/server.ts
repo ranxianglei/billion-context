@@ -53,6 +53,8 @@ import { prepareOpenai } from "./server/prepare-openai.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google.js";
 import { prepareResponses, prepareResponsesCompact } from "./server/prepare-responses.js";
 import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
+import { stampEgressRids } from "./server/egress-lane-io.js";
+import { type EgressPendingTurn } from "./server/egress-pending.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
 export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, shouldInjectPromptCacheKey } from "./server/prepare-responses.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
@@ -110,7 +112,7 @@ import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInf
 import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
 import { tcpConnectable } from "./liveness.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
-import { computeAnthropicMessageMarks, stampAnthropicSystemCacheControl, anthropicToolsCarryCacheControl } from "./loop/cache-control.js";
+import { computeAnthropicMessageMarks, stampAnthropicSystemCacheControl, anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars } from "./loop/cache-control.js";
 import { reconcileSystemAnchor } from "./system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "./strict-echo.js";
 export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput };
@@ -173,6 +175,7 @@ import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snap
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
+import { IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
 
 // #1086/#1218: the per-session chain-verdict memory moved to plugin.ts
@@ -883,9 +886,33 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // a D outside fold/reanchor) — a loud 500, never the generic
             // forward-on-client-bytes degrade.
             if (err instanceof EgressInvariantFaultError) {
+                // #8856: the owner's citation-tag assertion is a hard invariant — a
+                // breach means a flow row's bytes carry no acp tag (or one whose rid
+                // != the row's rid). This branch returns BEFORE the generic error log
+                // below, so without this line a systematic assertion regression would
+                // 500 every turn with zero server trace (the client sees a clean 500,
+                // but there is nothing to diagnose). Mirrors the EnvelopeReject
+                // observability gate above (#8117); err.message already carries the
+                // session id (egress-record.ts assert/stamp throw sites).
+                loggerLog("error", `[egress] citation-tag invariant breach: ${err.message}${err.stack ? `\n${err.stack}` : ""}`);
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "invariant" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_invariant_fault" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #8966: the incremental-resend arm is ENGAGED (the probe located a
+            // rid anchor) but the ledger assembly failed — a loud 500, never the
+            // generic forward-on-client-bytes degrade. The arm has NO fallback by
+            // design (AGENTS.md rule 0), so this is the intended error surface;
+            // mirrors the egress hard-failure handlers above.
+            if (err instanceof IncrementalResendError) {
+                loggerLog("error", `[egress] incremental-resend assembly failed: ${err.message}${err.stack ? `\n${err.stack}` : ""}`);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "incremental" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_incremental_failed" } }));
                 } else {
                     res.end();
                 }
@@ -2265,6 +2292,10 @@ export type Prepared = {
      *  retry wrapper, the compress loop, and every usage-sniffing pipe; the
      *  #460 strip pipes in forward() run with session=undefined. */
     sidePassthrough?: boolean;
+    /** #8970: this turn's deferred req batch — the pending handle the
+     *  relay's reply flushes at res-done (save()). Undefined = legacy
+     *  immediate-booking turns (title generation, forge paths) — unchanged. */
+    egressPendingHandle?: EgressPendingTurn;
     /** Set when a codex native-compaction request was intercepted and a
      *  success response was forged locally (BILI_CODEX_COMPACT=intercept +
      *  gate passed). forward() serves `body` without contacting upstream. */
@@ -3317,13 +3348,27 @@ export function prepareCountTokens(
 ): Prepared {
     const sessionId = session.id;
     try {
-        const { msgs, cacheControls } = anthropicToCore(parsed);
+        // #8949: thread the egress-plane flag so an idless body mints NO id
+        // ("" = no identity yet, the retired acp_flow placeholder's role)
+        // instead of an h_ content hash; stampEgressRids below stamps it to
+        // the prospective r<rid> before the kernel sees it.
+        // #8949: the codec's cacheControls map is keyed by the minted id, which
+        // collapses to "" on the egress plane; the breakpoints ride the
+        // per-message cacheControl sidecar instead (rebuilt below from the
+        // stamped ids). Destructure msgs only.
+        const { msgs } = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // Read-only preview: same render strategy as the anthropic main lane
         // (#8523), so the returned count matches what is actually forwarded.
-        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
+        // #8949 follow-up: the plane is ARMED here (egressPlaneOn) and an idless
+        // body arrives with no id. Stamp the prospective r<rid> first so the
+        // preview counts what the plane would actually serve — and so every
+        // row sits in the r<rid> citation space the kernel renders. No-op when
+        // the plane is off.
+        const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
-        const rebuiltMessages = coreToAnthropic(stripped, cacheControls);
-        log("info", `[${sessionId}] count_tokens pruned: ${msgs.length} → ${stripped.length} msgs`);
+        const rebuiltMessages = coreToAnthropic(stripped, clientCacheControlsFromSidecars(stripped));
+        log("info", `[${sessionId}] count_tokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);
         const rebuilt: AnthropicRequestBody = { ...parsed, messages: rebuiltMessages };
         delete (rebuilt as Record<string, unknown>).prompt_cache_key;
         delete (rebuilt as Record<string, unknown>)[MSG_IDS_BODY_FIELD]; // #6539: egress hygiene
@@ -3332,7 +3377,7 @@ export function prepareCountTokens(
             body: JSON.stringify(rebuilt),
             session,
             processedMessages: [],
-            originalMessages: msgs,
+            originalMessages: stampedMsgs,
             protocol: "anthropic",
             stream: false,
             compressInjected: false,
