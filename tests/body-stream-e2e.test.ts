@@ -77,7 +77,7 @@ test("streaming(identity): probeStreamedBody === probeIncrResend on the same bod
     const streamed = await streamOnce(body, { "content-length": String(bodyBytes), "x-bili-conversation": "conv-1" });
     assert.equal(streamed.decompressedBytes, bodyBytes, "identity: dec bytes == raw bytes");
     assert.equal(streamed.decoded, false, "identity: not decoded");
-    const scan = scanStreamed(streamed, "openai");
+    const scan = scanStreamed(streamed);
     assert.ok(scan.view !== null, "streaming scan produces a probe view");
     const probe = probeStreamedBody(scan, streamed, "openai", gate);
     assert.ok(probe !== null, "streaming probe arms on the echoed res tag");
@@ -112,7 +112,7 @@ test("streaming(gzip): decompresses in-flight and matches the legacy probe", asy
     assert.equal(streamed.rawBytes, gz.length, "gzip: raw bytes == compressed length");
     assert.equal(streamed.decompressedBytes, bodyBytes, "gzip: decompressed bytes == original length");
     assert.equal(await streamed.body.fullText(), body, "gzip: BufferBodySource yields the ORIGINAL bytes");
-    const scan = scanStreamed(streamed, "openai");
+    const scan = scanStreamed(streamed);
     const probe = probeStreamedBody(scan, streamed, "openai", gate);
     assert.ok(probe !== null, "gzip stream arms");
     assert.equal(probe.hit.anchorRid, legacy.hit.anchorRid);
@@ -138,7 +138,7 @@ test("streaming(zstd): non-stream-decompressable coding decodes whole into an of
     // The whole compressed body accumulated off-heap, then decodeRequestBody
     // produced the decompressed Buffer in ONE shot (no streaming decoder, no disk).
     assert.equal(await streamed.body.fullText(), body, "zstd: BufferBodySource yields the ORIGINAL bytes");
-    const scan = scanStreamed(streamed, "openai");
+    const scan = scanStreamed(streamed);
     const probe = probeStreamedBody(scan, streamed, "openai", gate);
     assert.ok(probe !== null, "zstd stream arms");
     assert.equal(probe.hit.anchorRid, legacy.hit.anchorRid);
@@ -165,7 +165,6 @@ test("evaluateStreamCandidate: arms a qualifying request", () => {
         responsesCompact: false,
         passthroughMark: false,
         declaredWire: undefined,
-        contentEncoding: undefined,
         contentLength: INCR_MIN_BODY_BYTES,
         tunnel: false,
         req,
@@ -181,7 +180,6 @@ test("evaluateStreamCandidate: excludes each disqualifier", () => {
         responsesCompact: false,
         passthroughMark: false,
         declaredWire: undefined,
-        contentEncoding: undefined,
         contentLength: INCR_MIN_BODY_BYTES,
         tunnel: false,
     };
@@ -196,11 +194,10 @@ test("evaluateStreamCandidate: excludes each disqualifier", () => {
     assert.equal(mk({ tunnel: true }), false, "tunnel excluded");
     assert.equal(mk({ declaredWire: "commandcode" }), false, "commandcode excluded");
     assert.equal(mk({ contentLength: 1024 }), false, "below the 1MiB floor excluded");
-    // issue #8966 direction 1: EVERY content-encoding now streams. Streamable
-    // codings (gzip/x-gzip/br/identity) decompress+scan in one pass; non-streamable
-    // ones (zstd/deflate/multi-coding) decompress whole into an off-heap Buffer.
-    assert.equal(mk({ contentEncoding: "zstd" }), true, "zstd streams (whole-decode off-heap)");
-    assert.equal(mk({ contentEncoding: "gzip, br" }), true, "multi-coding chain streams (whole-decode)");
+    // issue #8966 direction 1: EVERY content-encoding streams — the gate no longer
+    // inspects content-encoding at all (it is not a StreamCandidateInfo field). The
+    // streamable/non-streamable decompress+scan property is verified end-to-end in
+    // the streamReadBody tests (gzip one-pass + zstd whole-decode off-heap).
     assert.equal(mk({ urlPath: "/v1internal:streamGenerateContent" }), false, "v1internal excluded");
     assert.equal(mk({ contentLength: undefined }), true, "chunked/unknown size streamable");
 });

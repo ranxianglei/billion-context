@@ -254,10 +254,39 @@ test("StreamTagScanner+resolveResTags === scanResTags (fuzz)", () => {
         const ts = new StreamTagScanner();
         feedAll(ts, text, 1 + (seed % 5));
         const bytes = Buffer.from(text, "utf8");
-        const got = resolveResTags(ts.candidates, bytes.length, (off, len) => bytes.subarray(off, Math.min(off + len, bytes.length)))
-            .map((t) => ({ rid: t.rid, pos: t.pos }));
+        const resolved = resolveResTags(ts.candidates, bytes.length, (off, len) => bytes.subarray(off, Math.min(off + len, bytes.length)));
+        // Short fuzz bodies (< 8 KiB) are never window-limited, so the resolver must
+        // not hit its fail-closed (null) path here — parity with legacy scanResTags.
+        if (resolved === null) assert.fail("seed " + seed + ": short body must never be window-limited");
+        const got = resolved.map((t) => ({ rid: t.rid, pos: t.pos }));
         assert.deepEqual(got, want, "seed " + seed + " text " + JSON.stringify(text));
     }
+});
+
+test("resolveResTags fails closed on window-limited candidates (Reviewer B #1)", () => {
+    const Q = String.fromCharCode(34);
+    const readWin = (buf: Buffer) => (off: number, len: number): Buffer => buf.subarray(off, Math.min(off + len, buf.length));
+    // In-window value-start res tag (offset 1 = the '<' of <acp, right after the
+    // opening quote) resolves exactly as legacy scanResTags does.
+    const normal = Buffer.from(Q + "<acp dir=" + Q + "res" + Q + ">m42</acp>", "utf8");
+    assert.deepEqual(resolveResTags([1], normal.length, readWin(normal)), [{ rid: 42, pos: 1 }],
+        "in-window res tag resolves");
+    // Window-limited: the candidate's '>' lies beyond the 8 KiB resolve window (the
+    // body continues past it). We cannot prove it is not a res tag, so the resolver
+    // FAILS CLOSED (null) instead of silently skipping it — the caller nulls the
+    // probe view and the legacy path handles the body. This closes the fail-open gap
+    // where a later res tag beyond the window was skipped, letting a stale or
+    // ambiguity-duplicate anchor arm where legacy rejects.
+    const filler = "x".repeat(9000); // >> 8 KiB of attrs before the '>'
+    const limited = Buffer.from(Q + "<acp dir=" + Q + "res" + Q + filler + ">m42</acp>", "utf8");
+    assert.equal(resolveResTags([1], limited.length, readWin(limited)), null,
+        "window-limited res candidate fails closed (null)");
+    // Window-limited candidate with no dir="res" visible in the window ALSO fails
+    // closed: the attrs region extends past the window, so a dir="res" could sit
+    // beyond the window edge and we cannot prove the candidate is not a res tag.
+    const limitedNoRes = Buffer.from(Q + "<acp tokens=" + Q + "12K" + Q + filler + ">m7</acp>", "utf8");
+    assert.equal(resolveResTags([1], limitedNoRes.length, readWin(limitedNoRes)), null,
+        "window-limited non-res-looking candidate also fails closed");
 });
 
 test("StreamArtifactSeed === artifactSeedHit (fuzz)", () => {

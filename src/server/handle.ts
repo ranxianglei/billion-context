@@ -413,8 +413,9 @@ async function handleRequest(
     // upgrade requests there and never to this request handler.
     let bodyBuffer: Buffer;
     // #8966 direction 1/4: streaming body pipeline state. When set, bodyBuffer is
-    // a placeholder and the real bytes live on a disk spill (prefix never in heap);
-    // ensureBodyBuffer() materializes on demand for the non-armed / relay paths.
+    // a placeholder and the real bytes live in an OFF-HEAP Buffer (decompressed in
+    // the same pass as the byte-level scan — issue #8966); ensureBodyBuffer()
+    // materializes on demand for the non-armed / relay paths.
     let streamed: StreamedBody | undefined;
     let streamScan: StreamScanResult | undefined;
     let urlPath: string;
@@ -448,8 +449,8 @@ async function handleRequest(
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
     const passthroughMark = headerValue(req, BILI_PASSTHROUGH_HEADER) === "1";
-    // ensureBodyBuffer — materialize the streamed spill into bodyBuffer for the
-    // non-armed / relay / debug paths, then release the spill. Idempotent.
+    // ensureBodyBuffer — materialize the streamed off-heap Buffer into bodyBuffer
+    // for the non-armed / relay / debug paths. Idempotent.
     const ensureBodyBuffer = async (): Promise<void> => {
         if (!streamed) return;
         bodyBuffer = await streamed.body.materialize();
@@ -480,9 +481,10 @@ async function handleRequest(
         // (arrayKey + image-probe are protocol-specific), so resolve it BEFORE the
         // body read with a faithful mirror of the resolution below. The zed cloud
         // probe is omitted on purpose — the gate excludes zed (isZedCandidate), so it
-        // never fires on a streamed request. A streamed request always carries a body,
-        // so the bodySizeOf()>0 gates below are assumed true here. For a non-empty
-        // streamed body this returns EXACTLY the protocol the resolution below sets.
+        // never fires on a streamed request. For a NON-EMPTY streamed body this
+        // returns EXACTLY the protocol the resolution below sets. (A chunked-unknown
+        // empty body streams zero bytes; the resolution below then yields protocol
+        // null, so its scan is discarded by the protocol!==null gate — harmless.)
         const resolveStreamProtocol = (): WireProtocol | null => {
             if (route?.explicitProtocol !== undefined) return route.explicitProtocol;
             const declProt = resolveDeclaredProtocol(opts.routes, route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${url}`);
@@ -514,7 +516,6 @@ async function handleRequest(
             responsesCompact,
             passthroughMark,
             declaredWire: gateDeclared?.wire,
-            contentEncoding: headerValue(req, "content-encoding"),
             contentLength: Number.isFinite(clParsed) ? clParsed : undefined,
             tunnel: route?.tunnel === true,
             req,
@@ -689,7 +690,7 @@ async function handleRequest(
         // protocol resolved non-null; for a streamed body that protocol equals the one
         // the scan used (resolveStreamProtocol mirrors it), so the byte offsets agree.
         if (streamed && protocol !== null) {
-            streamScan = scanStreamed(streamed, protocol);
+            streamScan = scanStreamed(streamed);
         }
         // Issue #99: decode body only for known protocols — passthrough requests
         // (e.g. GET /models) must forward raw bytes without content-encoding decode.
@@ -814,7 +815,7 @@ async function handleRequest(
     // hop-marker branch so chained-bili relays get the identical local refusal
     // one stage earlier; sub-threshold bodies and unknown-wire requests fall
     // through untouched (see tryAnswerEarlyHold).
-    // #8966: decoded body length (streamed => decompressed spill size; legacy =>
+    // #8966: decoded body length (streamed => decompressed size; legacy =>
     // bodyBuffer). The raw wire size stays in inboundBytes.
     const bodyLen = streamed ? streamed.decompressedBytes : bodyBuffer.length;
     if (tryAnswerEarlyHold({

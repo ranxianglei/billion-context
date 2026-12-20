@@ -331,8 +331,9 @@ function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: stri
  * Probe a raw body for a rid fork anchor from an ALREADY-CAPTURED scan + tag
  * set. This is the shared core: the legacy path (probeIncrResend) feeds it a
  * scanMessagesSpans result + scanResTags over an in-memory string; the
- * streaming path (body-stream.ts) feeds it a StreamSpanScanner result + a
- * disk-spill body source so the prefix never enters the heap (#8966 dir 1/4).
+ * streaming path (body-stream.ts) feeds it a StreamSpanScanner result + an
+ * off-heap BufferBodySource (the decompressed bytes never enter the V8 heap,
+ * #8966 dir 1/4).
  * Returns the hit + the synthetic top-level body (conversation array = null)
  * on success, or null when any gate fails. On null the caller does the legacy
  * full JSON.parse — byte-identical.

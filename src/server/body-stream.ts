@@ -427,10 +427,12 @@ class ByteKMP {
 // backslash-run / last-quote tracker (quoteUnescaped = backslashRun%2===0 at the
 // quote). Conditions (c)+(d) need the bytes AFTER the candidate, which arrive in
 // later chunks — so the feed only records value-start candidate offsets, and
-// resolveTags() re-reads each candidate's window back from the decompressed
-// spill at EOF and runs the EXACT legacy attrs/ref logic on it. Real ACP tags
-// are <200 bytes; the 8 KiB resolve window covers every non-adversarial tag and
-// fail-softs (candidate skipped => probe null => legacy path) beyond it.
+// resolveTags() re-reads each candidate's window from the off-heap decompressed
+// Buffer at EOF and runs the EXACT legacy attrs/ref logic on it. Real ACP tags
+// are <200 bytes; the 8 KiB resolve window covers every non-adversarial tag. A
+// window-limited candidate that cannot be fully resolved makes the resolver FAIL
+// CLOSED (null => probe view nulled => legacy path) rather than silently skipping
+// it (Reviewer B #1: a skipped res tag could let a stale/ambiguous anchor arm).
 // ---------------------------------------------------------------------------
 
 export class StreamTagScanner {
@@ -461,32 +463,57 @@ export class StreamTagScanner {
 const TAG_RESOLVE_WINDOW = 8192;
 
 /**
- * Resolve recorded value-start candidates against the decompressed spill using
- * the EXACT scanResTags attrs/ref logic. `readWindow(off, len)` returns up to
- * len bytes from the spill at absolute offset off. Exact for every tag whose
- * `>` and `</acp>` fall inside the window; candidates beyond it are skipped
- * (fail-soft => probeFromScan sees no tag => legacy path, byte-identical).
+ * Resolve recorded value-start candidates against the off-heap decompressed
+ * Buffer using the EXACT scanResTags attrs/ref logic. `readWindow(off, len)`
+ * returns up to len bytes at absolute offset off.
+ *
+ * Exact for every tag whose `>` and `</acp>` fall inside the window. FAILS
+ * CLOSED (Reviewer B #1): a candidate whose attrs/ref cannot be fully read
+ * within a WINDOW-LIMITED window (the body continues past it) makes this return
+ * null — we cannot prove the candidate is not a res tag, so the caller nulls the
+ * probe view and the legacy path handles the body. That closes the fail-open gap
+ * where a later res tag beyond the window was silently skipped, letting an
+ * earlier (possibly stale or ambiguity-duplicate) tag arm where legacy rejects.
+ * A candidate that is definitively not a res tag — fully-readable attrs without
+ * dir="res", a ref longer than 32 bytes, an invalid rid, or a window that already
+ * covered the whole remainder — is skipped exactly as legacy skips it.
  */
 export function resolveResTags(
     candidates: readonly number[],
     decBytes: number,
     readWindow: (off: number, len: number) => Buffer,
-): ResTag[] {
+): ResTag[] | null {
     const tags: ResTag[] = [];
     const closeTag = Buffer.from("</acp>", "utf8");
     for (const idx of candidates) {
-        const len = Math.min(TAG_RESOLVE_WINDOW, decBytes - idx);
-        if (len <= 0) continue;
+        const remaining = decBytes - idx;
+        const len = Math.min(TAG_RESOLVE_WINDOW, remaining);
+        if (len <= 0) continue; // candidate at/past EOF (the scanner never records these)
+        const windowLimited = remaining > TAG_RESOLVE_WINDOW; // body continues past the window
         const win = readWindow(idx, len);
-        if (win.length < len) continue; // short read => can't prove completeness => skip
+        if (win.length < len) return null; // short read => can't prove completeness => fail closed
         const close = win.indexOf(0x3e, 0); // '>'
-        if (close < 0) continue;
+        if (close < 0) {
+            // No '>' in the window. If the window covered the whole remainder there
+            // is genuinely no '>' after this candidate (legacy's unbounded scan skips
+            // it too) => deterministically not a tag. If window-limited, the attrs may
+            // extend past the window => can't prove non-res => fail closed.
+            if (!windowLimited) continue;
+            return null;
+        }
         const attrs = win.subarray(0, close).toString("utf8");
-        if (!RES_DIR_ATTR_RE.test(attrs)) continue;
+        if (!RES_DIR_ATTR_RE.test(attrs)) continue; // fully readable, not a res tag (legacy sees the same)
         const refEnd = win.indexOf(closeTag, close);
-        if (refEnd < 0 || refEnd - close - 1 > 32) continue;
+        if (refEnd < 0) {
+            // dir="res" but no '</acp>' in the window. Same window-limited logic: a
+            // whole-remainder read means legacy skips it too; a window-limited read may
+            // hide a ref just past the window edge (legacy would resolve it) => fail closed.
+            if (!windowLimited) continue;
+            return null;
+        }
+        if (refEnd - close - 1 > 32) continue; // ref readable but too long => legacy skips it too
         const rid = refToIndex(win.subarray(close + 1, refEnd).toString("utf8"));
-        if (rid === null || rid < 1) continue;
+        if (rid === null || rid < 1) continue; // invalid rid => legacy skips it too
         tags.push({ rid, pos: idx });
     }
     return tags;
@@ -663,7 +690,6 @@ class BufferBodySource implements IncrBodySource {
     readonly totalBytes: number;
     imageHit = false;
     private readonly buf: Buffer;
-    private disposed = false;
     constructor(buf: Buffer) {
         this.buf = buf;
         this.totalBytes = buf.length;
@@ -673,11 +699,6 @@ class BufferBodySource implements IncrBodySource {
         if (len <= 0) return "";
         return this.buf.subarray(start, end).toString("utf8");
     }
-    /** Read up to len bytes at absolute offset off (for the tag resolver). */
-    readWindow(off: number, len: number): Buffer {
-        if (len <= 0) return Buffer.alloc(0);
-        return this.buf.subarray(off, Math.min(off + len, this.buf.length));
-    }
     async fullText(): Promise<string> {
         return this.buf.toString("utf8");
     }
@@ -686,9 +707,6 @@ class BufferBodySource implements IncrBodySource {
     }
     async imageReserveText(_protocol: WireProtocol): Promise<string> {
         return this.imageHit ? await this.fullText() : "";
-    }
-    dispose(): void {
-        this.disposed = true;
     }
 }
 
@@ -729,7 +747,6 @@ export interface StreamCandidateInfo {
     responsesCompact: boolean;
     passthroughMark: boolean;
     declaredWire: string | undefined;
-    contentEncoding: string | undefined;
     contentLength: number | undefined;
     tunnel: boolean;
     req: IncomingMessage;
@@ -795,8 +812,6 @@ export interface StreamedBody {
     /** The finished byte-level scan (view/tags/image probe/top-level fields),
      *  computed inside streamReadBody so the inbound stream is traversed once. */
     readonly scan: StreamScanResult;
-    /** The protocol the scan was armed with (=== the caller's resolved protocol). */
-    readonly scanProtocol: WireProtocol;
     materialize(): Promise<Buffer>;
     dispose(): void;
 }
@@ -844,6 +859,12 @@ export async function streamReadBody(
     let finalBuf: Buffer;
     if (!decoding) {
         // identity: raw == dec. Single sink counts both caps, accumulates + scans.
+        // NOTE (Reviewer B #3): the DECODED cap is enforced here too, slightly
+        // stricter than the legacy identity path (which checks only the receive
+        // cap). With the default knobs (decoded 10 GiB > receive 5 GiB) the receive
+        // cap fires first, so this is a no-op in practice; it only tightens behavior
+        // if an operator sets decoded < receive — the honest reading of a knob named
+        // "max DECODED bytes".
         const idSink = new Writable({
             write(chunk: Buffer, _enc, cb) {
                 rawSize += chunk.length;
@@ -858,11 +879,11 @@ export async function streamReadBody(
                 cb();
             },
         });
-        try {
-            // promises.pipeline: the callback-less stream.pipeline(...) form is
-            // rejected by some Node runtimes; the promises form is version-stable.
-            await promises.pipeline(req, idSink);
-        } catch (err) { throw err; } // cap/abort/decompress all THROW — no fallback (永不回退)
+        // promises.pipeline: the callback-less stream.pipeline(...) form is rejected
+        // by some Node runtimes; the promises form is version-stable. Cap/abort/
+        // decompress errors all THROW — no verbatim fallback (永不回退); the caller's
+        // catch maps them to 413/503/400.
+        await promises.pipeline(req, idSink);
         opts.admission.observe(decSize); // identity: observe the TOTAL once at EOF (#5794)
         finalBuf = Buffer.concat(decChunks, decSize);
     } else if (streamable) {
@@ -889,9 +910,8 @@ export async function streamReadBody(
                 cb();
             },
         });
-        try {
-            await promises.pipeline(req, rawCount, decoder, decSink);
-        } catch (err) { throw err; } // cap/busy/abort/decompress all THROW — no fallback
+        // Cap/busy/abort/decompress errors all THROW — no fallback (永不回退).
+        await promises.pipeline(req, rawCount, decoder, decSink);
         opts.admission.observe(decSize); // EOF total (idempotent)
         finalBuf = Buffer.concat(decChunks, decSize);
     } else {
@@ -906,9 +926,8 @@ export async function streamReadBody(
                 cb();
             },
         });
-        try {
-            await promises.pipeline(req, rawAccum);
-        } catch (err) { throw err; }
+        // Cap/abort errors THROW — no fallback (永不回退).
+        await promises.pipeline(req, rawAccum);
         const compressed = Buffer.concat(rawChunks, rawSize);
         const r = await decodeRequestBody(rawHeader, compressed, decLimit, {
             signal: opts.decodingSignal,
@@ -922,20 +941,30 @@ export async function streamReadBody(
     }
 
     scanner.finish();
-    const view = selectProbeView(scanner);
     const topLevelFields = scanner.topLevelFields();
-    const tags = view === null ? [] : resolveResTags(tagScanner.candidates, decSize, (o, len) => finalBuf.subarray(o, Math.min(o + len, finalBuf.length)));
+    let view = selectProbeView(scanner);
+    let tags: ResTag[] = [];
+    if (view !== null) {
+        const resolved = resolveResTags(tagScanner.candidates, decSize, (o, len) => finalBuf.subarray(o, Math.min(o + len, finalBuf.length)));
+        if (resolved === null) {
+            // Reviewer B #1: a tag candidate could not be resolved within the window
+            // => we cannot prove the anchor matches legacy => do not arm (null the
+            // view; the caller materializes + runs the legacy parse). topLevelFields
+            // stays available (the model supplier reads it regardless of the view).
+            view = null;
+        } else {
+            tags = resolved;
+        }
+    }
     const body = new BufferBodySource(finalBuf);
     body.imageHit = imageProbe.hit;
     const scan: StreamScanResult = { view, tags, imageProbeHit: imageProbe.hit, topLevelFields };
     const wireHash = sha.digest("hex");
     const artifactSeed = artifact.hit;
-    let disposed = false;
-    const dispose = (): void => {
-        if (disposed) return;
-        disposed = true;
-        body.dispose();
-    };
+    // Nothing to release: the decompressed bytes live in an off-heap Buffer
+    // (GC-managed — no fd, no temp file). The hook exists for the caller's res-close
+    // / ensure-body paths; intentionally a no-op.
+    const dispose = (): void => { /* no-op */ };
     return {
         rawBytes: rawSize,
         decompressedBytes: decSize,
@@ -944,7 +973,6 @@ export async function streamReadBody(
         decoded: decoding,
         body,
         scan,
-        scanProtocol: protocol,
         materialize: () => body.materialize(),
         dispose,
     };
@@ -970,11 +998,10 @@ export interface StreamScanResult {
 
 /**
  * scanStreamed — repackage the scan streamReadBody already computed in the same
- * pass as the decompression (issue #8966 direction 1). The byte-level scanners
- * ran inside streamReadBody; there is no second read. The `protocol` argument is
- * kept for call-site compatibility and must equal streamed.scanProtocol.
+ * pass as the decompression (issue #8966 direction 1). The byte-level scanners ran
+ * inside streamReadBody; there is no second read.
  */
-export function scanStreamed(streamed: StreamedBody, _protocol: WireProtocol): StreamScanResult {
+export function scanStreamed(streamed: StreamedBody): StreamScanResult {
     return streamed.scan;
 }
 
