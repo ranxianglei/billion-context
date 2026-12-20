@@ -44,6 +44,7 @@ import {
 import type { WireProtocol } from "../util.js";
 import { BILI_PLUGIN_BYPASS_HEADER, BILI_PASSTHROUGH_HEADER } from "../util.js";
 import { clientConversationHeader } from "../session-id.js";
+import { isAuxiliarySidecarByHeaders } from "./side-request.js";
 import { BodyTooLargeError, isCountTokensRequest, headerValue } from "../server.js";
 import { BILI_HOP_HEADER } from "./context-window.js";
 import { isV1InternalPath } from "../v1internal.js";
@@ -1216,6 +1217,14 @@ export function evaluateStreamCandidate(info: StreamCandidateInfo): boolean {
     if (bypassOverride === "on" || (bypassOverride === "auto" && headerBypass)) return false;
     const h = info.req.headers as OutgoingHttpHeaders;
     if (h["x-bili-plugin"] !== undefined) return false;
+    // #9000: side/auxiliary requests (title-gen, compaction, auto-review, ...) must
+    // never enter the streaming/discard path — the side lane relays their RAW bytes and
+    // the incremental lane must not treat a full-history sidecar as a turn. Identify
+    // them PRE-PARSE from the client's own wire headers (no body shape; the discard
+    // fires mid-stream). Mirrors the header clauses in handle.ts. An excluded sidecar
+    // falls through to the legacy full-read path, where the side lane has the original
+    // bytes.
+    if (isAuxiliarySidecarByHeaders(info.req.headers)) return false;
     if (h["x-bili-pf-count"] !== undefined || h["x-bili-pf-delta"] !== undefined || h["x-bili-pf-tail-ids"] !== undefined) return false;
     if (info.responsesCompact) return false;
     if (isCountTokensRequest(info.method, info.urlPath, true)) return false;
