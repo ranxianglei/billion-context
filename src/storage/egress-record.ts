@@ -238,6 +238,18 @@ function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: 
         // recorded fresh, never content-absorbed).
     }
 }
+/** #8960: a U on a row ABOVE a positive confirmation line (rid > base, base > 0)
+ * updates a PRE row — recorded but NOT yet accepted (no successful response
+ * carried its rid) — so its bytes are not frozen. The 2026-12-18 freeze ruling
+ * covers ACCEPTED (rid <= base) rows only. Both the armed gate and the chain
+ * guard exempt exactly this shape: a stateless client re-sending an edited
+ * unconfirmed tail row is an in-place update, not corruption. */
+function isPreRowU(op: EgressOp, baseRid: number | undefined): boolean {
+    return op.type === "U"
+        && typeof baseRid === "number" && baseRid > 0
+        && typeof op.rid === "number" && op.rid > baseRid;
+}
+
 function assertEgressOpsInvariants(
     sessionId: string,
     prev: EgressViewRow[],
@@ -245,6 +257,7 @@ function assertEgressOpsInvariants(
     ops: EgressOp[],
     reanchor: boolean,
     blockLedger: EgressBlockLedgerInput | undefined,
+    baseRid?: number,
 ): void {
     // Ruling 2026-12-18 (egress rid-only): a U row is an ERROR on armed lanes —
     // accepted rows are frozen; the only legitimate U is the system row (rid 0,
@@ -257,11 +270,18 @@ function assertEgressOpsInvariants(
     // The chain guard below already exempts it (#8781); this gate must agree or
     // a legacy idless row re-stamped after the upgrade would 500 in a permanent
     // loop — the client's faithful resend re-mints the same migration every turn.
+    // Exemption (#8960 pre-row): a U on a row ABOVE a positive confirmation line
+    // (rid > base, base > 0) updates a PRE row — recorded but NOT yet accepted,
+    // so its bytes are not frozen. The 2026-12-18 freeze ruling covers ACCEPTED
+    // (rid <= base) rows only; the position path emits exactly this shape when a
+    // stateless client re-sends an edited unconfirmed tail row.
     for (const op of ops) {
         if (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID && !isServerIdMigrationU(op, prev)) {
-            throw new EgressInvariantFaultError(
-                `unauthorized update on ledger row rid ${op.rid} (msgid ${op.msgid}) — accepted bytes are frozen; the only U is the system row`,
-            );
+            if (!isPreRowU(op, baseRid)) {
+                throw new EgressInvariantFaultError(
+                    `unauthorized update on ledger row rid ${op.rid} (msgid ${op.msgid}) — accepted bytes are frozen; the only U is the system row`,
+                );
+            }
         }
     }
     // #8908: the D-gate (old-state disappearance detection) is RETIRED. The
@@ -1021,9 +1041,17 @@ export function recordEgressTurn(args: {
     // after a fold) and re-mint it to a fresh rid — which the snapshot filter then
     // drops, losing the tail. So the fold binds by rid ALONE, with no cutoff.
     const matchCutoffRid = args.fold === true ? undefined : (store.getEgressBaseRid?.(sessionId) ?? undefined);
+    // #8960: the production record leg lets the tail position path bind the
+    // unconfirmed tail (rid above the ack watermark) and update an edited pre row
+    // in place. KNOWN EDGE: a fork child that restarts BEFORE its first ack loses
+    // the in-memory forkReanchorPending mark (forkFirstTurn=false), so egress_base_rid
+    // is still the fork point and the tail path could bind the parent's tail. That
+    // window is narrow (restart between fork and the child's first served turn) and
+    // the fork is already an "acceptable edge case" (see the mark's own comment);
+    // persisting the fork point would close it fully — left as a follow-up.
     const ops = useDiff
         ? diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor, matchCutoffRid })
-        : upsertEgressRows(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { matchCutoffRid, contentEq: egressEchoContentEq });
+        : upsertEgressRows(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { matchCutoffRid, contentEq: egressEchoContentEq, bindPreRows: true });
     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
     // anchor guard. A declared chain turn whose record diff would rewrite or
     // retire existing rows fails HERE — atomically, before any write, nothing
@@ -1059,7 +1087,7 @@ export function recordEgressTurn(args: {
     if (
         args.chainDeclared === true
         && args.reanchor !== true
-        && ops.some((op) => op.type === "D" || (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID && !isServerIdMigrationU(op, prev) && !isTagOnlyU(op, prev)))
+        && ops.some((op) => op.type === "D" || (op.type === "U" && op.msgid !== EGRESS_SYSTEM_MSGID && !isServerIdMigrationU(op, prev) && !isTagOnlyU(op, prev) && !isPreRowU(op, matchCutoffRid)))
     ) {
         throw new EgressChainAnchorError(
             `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,
@@ -1094,7 +1122,7 @@ export function recordEgressTurn(args: {
     // assertEgressOpsInvariants; D only fold-or-reanchor / h_ never into a
     // host-id session). A fault throws here and egressAppendTurn never runs.
     if (args.armed) {
-        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger);
+        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, matchCutoffRid);
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is

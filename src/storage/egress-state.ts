@@ -797,7 +797,17 @@ export function upsertEgressRows(
     prev: EgressViewRow[],
     next: EgressViewRow[],
     ridHighWater = 0,
-    opts?: { matchCutoffRid?: number; contentEq?: (a: string, b: string) => boolean },
+    opts?: {
+        matchCutoffRid?: number;
+        contentEq?: (a: string, b: string) => boolean;
+        /**
+         * #8960 — let the tail position path bind a row ABOVE the confirmation
+         * line (the unconfirmed tail the client re-sent), and emit an in-place U
+         * when its content changed. The production record leg sets this; the
+         * unit-level fork-cutoff test leaves it off to keep the #8841 guard.
+         */
+        bindPreRows?: boolean;
+    },
 ): EgressOp[] {
     // Rid allocation over prev (identical frontier walk to diffEgressView):
     // prev rows keep their rids; the counter ends above every number ever
@@ -920,13 +930,19 @@ export function upsertEgressRows(
         // the last rid-bearing row (ri > lastRidIdx): the unconfirmed tail the
         // client re-sent because the response carrying its rid never arrived. Bind
         // it by POSITION to the first still-unbound prev request row; CONTENT
-        // confirms (contentEq, modulo the record-time tag layer). Equal → absorbed
-        // (no op — the echoed tail row IS the recorded one). Anything else → fresh
-        // (I). The position path NEVER emits a U: a positional bind is an identity
-        // guess, and guessing an edit out of it is the corruption #8960 retires —
-        // an edit reaches a U only through the rid path, which the armed gate then
-        // adjudicates. The pointer advances only on a successful absorb; a
-        // mismatched prev row is left unbound (skipping it to a later row would be
+        // confirms (contentEq, modulo the record-time tag layer):
+        //   - equal → absorbed (no op — the echoed tail row IS the recorded one);
+        //   - differs on a PRE row (rid ABOVE a positive confirmation line, and
+        //     only with bindPreRows) → an in-place U: the row is recorded but not
+        //     yet accepted, so its bytes are NOT frozen — the client's edit
+        //     updates it (#8960 "allow tail U"); the armed gate exempts exactly
+        //     this shape (rid > base);
+        //   - differs elsewhere (an accepted/done row, or no confirmation line) →
+        //     enters fresh (I); accepted bytes stay frozen.
+        // Without bindPreRows the path keeps the #8841 fork cutoff: it binds only
+        // rows at/below the confirmation line, never a fork child's parent tail.
+        // The pointer advances only on a successful absorb/update; a mismatched
+        // prev row is left unbound (skipping it to a later row would be
         // content-guessing, #8953). msgid / h_ never participate: a forked
         // session's changed msgids and a byte-edited row's changed hash cannot
         // hijack this bind.
@@ -940,17 +956,38 @@ export function upsertEgressRows(
             const match = posPtr < prevReqs.length ? prevReqs[posPtr] : undefined;
             const cut = opts?.matchCutoffRid;
             const cutOk = cut === undefined || cut <= 0 || typeof match?.rid !== "number" || match.rid <= cut;
-            if (
-                match !== undefined &&
-                match.partNum === r.partNum &&
-                cutOk &&
-                (opts?.contentEq !== undefined ? opts.contentEq(match.bytes, r.bytes) : match.bytes === r.bytes)
-            ) {
-                r.rid = match.rid;
-                consumed.add(match.rid!);
-                last = match.rid!;
-                posPtr++;
-                continue; // absorbed — the re-sent tail row IS the recorded row, no op
+            // bindPreRows (the production record leg) lets the tail bind a row
+            // ABOVE the confirmation line too — the unconfirmed tail it re-sent.
+            const matchOk = opts?.bindPreRows === true || cutOk;
+            if (match !== undefined && match.partNum === r.partNum && matchOk) {
+                const contentEq = opts?.contentEq !== undefined
+                    ? opts.contentEq(match.bytes, r.bytes)
+                    : match.bytes === r.bytes;
+                if (contentEq) {
+                    r.rid = match.rid;
+                    consumed.add(match.rid!);
+                    last = match.rid!;
+                    posPtr++;
+                    continue; // absorbed — the re-sent tail row IS the recorded row, no op
+                }
+                // Content differs. A PRE row — above a POSITIVE confirmation line
+                // (rid > cut > 0) — is recorded but not yet accepted, so the
+                // client's re-send of an edited pre row is an in-place update (U).
+                // An accepted row (rid <= cut) stays frozen — an edit to it enters
+                // a fresh row instead.
+                const isPre = typeof cut === "number" && cut > 0
+                    && typeof match.rid === "number" && match.rid > cut;
+                if (opts?.bindPreRows === true && isPre) {
+                    r.rid = match.rid;
+                    consumed.add(match.rid!);
+                    last = match.rid!;
+                    posPtr++;
+                    const u: UpdateOp = { type: "U", rid: match.rid!, msgid: match.msgid, bytes: r.bytes };
+                    if (r.role !== undefined) u.role = r.role;
+                    ops.push(u);
+                    continue; // edited unconfirmed tail row — updated in place, no fresh row
+                }
+                // accepted (done) row, or no positive confirmation line → fresh I below.
             }
         }
         // Fresh row (unbound, or a bind a guard rejected): I above the frontier.
