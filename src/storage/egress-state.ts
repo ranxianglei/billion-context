@@ -806,11 +806,15 @@ export function upsertEgressRows(
     }
     let prevSystem: EgressViewRow | undefined;
     const prevByRid = new Map<number, EgressViewRow>();
+    const prevByMsgid = new Map<string, EgressViewRow>();
     for (const r of prev) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             if (prevSystem === undefined) prevSystem = r;
-        } else if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
-            prevByRid.set(r.rid, r);
+        } else {
+            if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
+                prevByRid.set(r.rid, r);
+            }
+            if (r.msgid !== "" && !prevByMsgid.has(r.msgid)) prevByMsgid.set(r.msgid, r);
         }
     }
     const consumed = new Set<number>();
@@ -833,6 +837,29 @@ export function upsertEgressRows(
                 ops.push(ins);
             }
             last = 0;
+            continue;
+        }
+        // #9003: a rendered summary CARRIER (type "acp_summary", kernel id
+        // acp_summary_bN) is booked ONCE — at compress time, by the fold
+        // (#8896, diffEgressView: the only path that emits D). The kernel never
+        // issues the carrier a rid, so the rid-bind below can never bind it and
+        // it would re-enter as a fresh I on EVERY turn: one carrier per turn,
+        // never retired — the gate's 266-carrier / 0-D ledger. Each re-entry
+        // mints a fresh rid, the outbound prefix re-renders with a fresh <acp>
+        // ref at the carrier, the upstream radix prefix forks and the prompt
+        // cache dies (full prefill every turn). The record-leg upsert must not
+        // re-enter a fold-owned carrier: skip it — but keep the `after` chain
+        // running through the carrier's BOOKED ledger rid, so rows that follow
+        // the carrier in the conversation anchor on the carrier and not on the
+        // row before the fold. A carrier the fold has not booked yet is simply
+        // not recorded here; booking it is the fold's job.
+        if (r.type === "acp_summary") {
+            const booked = prevByMsgid.get(r.msgid);
+            if (booked !== undefined && typeof booked.rid === "number") {
+                r.rid = booked.rid;
+                consumed.add(booked.rid);
+                last = booked.rid;
+            }
             continue;
         }
         // Bind by rid: the declared acp tag first, else the server-issued
