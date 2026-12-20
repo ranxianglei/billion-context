@@ -64,7 +64,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids } from "./egress-lane-io.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
@@ -519,16 +519,16 @@ export async function prepareOpenai(
         // the host echoing the server's conversation, so a divergent slot is
         // server-side drift (a tampered or lagging view), not a client edit;
         // legitimate client edits go through the egress update API
-        // (discussions/7439 ruling 5). Scope (#8880, owner decision
-        // 2026-12-18 — "egress single channel"): the PLUGIN lane is the ONE
-        // armed channel that runs this seam end-to-end (kernel input +
+        // (discussions/7439 ruling 5). Scope (#8964, superseding the #8880
+        // "egress single channel" plugin-only posture): plugin AND anonymous
+        // proxy/idle lanes alike arm this seam end-to-end (kernel input +
         // outbound), so on a faithful echo the kernel eats the log view + the
-        // fresh tail — never the raw resend. The ANONYMOUS proxy/idless lane
-        // (no plugin identity anywhere) is RECORD-ONLY (unarmed): the kernel
-        // eats its own bytes. The old
+        // fresh tail — never the raw resend; only internal-fallback lanes
+        // (memory / degraded / pi-subagent / compression-proxy) stay unarmed
+        // record-only. The old
         // worry that a swapped-in replay view
         // would double-fold the kernel's own output is answered by the
-        // machinery the plugin lane already runs in production: fold state
+        // machinery this seam already runs in production: fold state
         // lives in the block ledger (session.state/blockContents, persisted
         // for every egress-on session by #8453) and the fold carrier rows
         // are exempted from the diff gate. The unpairable degrade (legacy)
@@ -978,6 +978,9 @@ export async function prepareOpenai(
                         blockLedger: egressBlockLedgerFor(session),
                         armed: egressArmed,
                         reanchor: envDebug?.cmd === "create",
+                        // #8921 (source-based): the kernel's own truncation latch → rids, so the
+                        // armed U-gate exempts the kernel's emergency truncation by provenance.
+                        truncatedRids: egressTruncationRids(session.state),
                     });
                     egressRecordOk = true;
                     const reb = rebuildOutboundFromLog(view);
@@ -1269,17 +1272,16 @@ export async function prepareOpenai(
                     sessionId,
                     prev: egressBaseRows ?? undefined,
                     baseSeq: egressBaseSeq,
-                    // #8781: never record UNSTAMPED codec output. On the egress
-                    // plane its ids are the transient `acp_flow` placeholder; if
-                    // the kernel transform failed (processedMessages empty) and
-                    // the primary never set egressRecordSource, the old fallback
-                    // would persist placeholder bytes.id into the ledger — which
-                    // then faults every armed turn after (a placeholder-era U op
-                    // is no h_→r<rid> migration the chain guard recognises).
-                    // Stamp them to the server-issued r<rid> with the SAME
-                    // prospective diff the primary uses, so the ledger only ever
-                    // sees r<rid>. (isServerIdMigrationU accepting placeholder
-                    // oldId is the backstop.) No-op when the plane is off.
+                    // #8949: never record UNSTAMPED codec output. On the egress
+                    // plane its ids are the "" birth handle; if the kernel
+                    // transform failed (processedMessages empty) and the primary
+                    // never set egressRecordSource, the old fallback would
+                    // persist "" bytes.id into the ledger — a row with no server
+                    // identity to bind back by. Stamp them to the server-issued
+                    // r<rid> with the SAME prospective diff the primary uses, so
+                    // the ledger only ever sees r<rid>. (isServerIdMigrationU
+                    // accepting ""/placeholder/h_ oldId is the backstop.) No-op
+                    // when the plane is off.
                     conversation:
                         egressRecordSource ??
                         (processedMessages.length > 0
@@ -1290,6 +1292,9 @@ export async function prepareOpenai(
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // #8921 (source-based): the kernel's own truncation latch → rids, so the
+                    // armed U-gate exempts the kernel's emergency truncation by provenance.
+                    truncatedRids: egressTruncationRids(session.state),
                 });
                 egressRecordOk = true;
             }

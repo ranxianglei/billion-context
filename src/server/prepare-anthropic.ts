@@ -54,7 +54,7 @@ import { collectRequestIds, probeRequestMembership } from "../request-membership
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
@@ -458,9 +458,9 @@ export async function prepareAnthropic(
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
         if (egressPlaneGateOn() && !anthropicTitleGen) {
-            // Single egress channel: only the PLUGIN lane arms the authority
-            // seam. Anonymous proxy/idless turns are unarmed record-only (the
-            // kernel runs on their bytes, the permissive diff still records).
+            // One egress seam for every lane (#8964): plugin AND anonymous
+            // proxy/idle alike arm it; only internal-fallback lanes (memory /
+            // degraded / pi-subagent / compression-proxy) stay unarmed record-only.
             egressArmed = egressAuthorityArmed({ sideRequest: anthropicTitleGen, internalFallback });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
@@ -823,6 +823,9 @@ export async function prepareAnthropic(
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
+                    // #8921 (source-based): the kernel's own truncation latch → rids, so the
+                    // armed U-gate exempts the kernel's emergency truncation by provenance.
+                    truncatedRids: egressTruncationRids(session.state),
                 });
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {

@@ -345,6 +345,7 @@ billion-context/
 │   ├── state-hydration.ts        # Single mergeState truth; persisted field list derived mechanically (#4242)
 │   ├── storage-backup-repair.ts  # bili storage backup / repair: verified index.db snapshot + corruption recovery (#7156)
 │   ├── storage-maintenance.ts    # bili sessions / bili storage gc CLI over store maintenance APIs (#3911)
+│   ├── truncation-twin.ts        # Kernel-sanctioned emergency-truncation clip proof (prefix + marker + suffix containment), zero-dependency leaf (#4186 G3/#8921)
 │   ├── turn-separator.ts         # Responses turn-separator id helpers, zero-dependency leaf (#2627)
 │   ├── uncovered.ts              # Uncovered-history audit: runs no active block can reach (#4331)
 │   ├── unprompted-gate.ts        # Gates refusing unprompted model-initiated compress (#5683)

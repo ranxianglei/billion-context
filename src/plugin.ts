@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
-import { stampEgressSeqs, egressBlockLedgerFor } from "./server/egress-lane-io.js";
+import { stampEgressSeqs, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
@@ -2905,6 +2905,12 @@ export async function handlePluginTool(
                         armed: true,
                         fold: true,
                         blockLedger: egressBlockLedgerFor(session),
+                        // #8921: the fold booking re-renders the conversation through the
+                        // kernel, whose emergency-truncation latch clips old large tool
+                        // outputs — a clipped row's U is server-side rendering, exempt by
+                        // provenance (the latch's rids), never by bytes. Without this the
+                        // armed U-gate 500s on the issue's own reproduction path.
+                        truncatedRids: egressTruncationRids(session.state),
                     });
                 }
             }

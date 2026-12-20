@@ -3343,16 +3343,18 @@ export function prepareCountTokens(
 ): Prepared {
     const sessionId = session.id;
     try {
-        // #8781: thread the egress-plane flag so an idless body mints the transient
-        // flow placeholder (acp_flow) instead of an h_ content hash; stampEgressRids
-        // below rewrites it to the prospective r<rid> before the kernel tripwire.
+        // #8949: thread the egress-plane flag so an idless body mints NO id
+        // ("" = no identity yet, the retired acp_flow placeholder's role)
+        // instead of an h_ content hash; stampEgressRids below stamps it to
+        // the prospective r<rid> before the kernel sees it.
         const { msgs, cacheControls } = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // Read-only preview: same render strategy as the anthropic main lane
         // (#8523), so the returned count matches what is actually forwarded.
-        // #8781 follow-up: the plane is ARMED here (egressPlaneOn), and an idless body
-        // arrives as an h_ content hash, which the kernel's tripwire rejects. Stamp the
-        // prospective r<rid> first so the preview counts what the plane would actually
-        // serve instead of throwing through to passthrough. No-op when the plane is off.
+        // #8949 follow-up: the plane is ARMED here (egressPlaneOn) and an idless
+        // body arrives with no id. Stamp the prospective r<rid> first so the
+        // preview counts what the plane would actually serve — and so every
+        // row sits in the r<rid> citation space the kernel renders. No-op when
+        // the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
