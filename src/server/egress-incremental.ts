@@ -55,6 +55,71 @@ export const INCR_MIN_BODY_BYTES = 1048576;
  *  assembled view from a suspect anchor. */
 export const INCR_MAX_TAIL_ELEMENTS = 2048;
 
+/**
+ * #9006: per-lane verdict — is this request's payload NOT the session's echoed
+ * conversation? Such lanes keep the full-parse path (skip the incremental
+ * arm): arming them would position-pair a synthetic / foreign payload against
+ * the session's ledger and feed the model wrong bytes (#8854 review P0-2/
+ * P1-1). Each agent / lane owns its own special implementation (`isXXX`) so
+ * the per-lane criterion is reviewable and testable in isolation, instead of
+ * one flat inline disjunction in the handler.
+ *
+ * The pi-subagent channel (#2268) is deliberately NOT a lane here — since
+ * #9006 it is ARMED (its payload is the child session's own echoed history,
+ * keyed to its own conversation/session/ledger). The one case where even it
+ * is not a session echo — a forked child inheriting the parent's history and
+ * res tags on its FIRST turn, against an empty ledger — is handled by the
+ * bootstrap guard in `tryAssembleIncrView`, not here.
+ */
+export interface InternalFallbackLane {
+    /** ZCode memory-worker marker present (zcodeMemory !== undefined). */
+    readonly zcodeMemory: boolean;
+    /** The plugin lane degraded to a zombie mid-demotion (#2155 self-heal). */
+    readonly degraded: boolean;
+    /** Hermes proxy-compression channel (#4855). */
+    readonly compressionProxy: boolean;
+}
+
+/** The single entry point: any one lane carrying a non-session payload keeps
+ *  the full-parse skip. */
+export function isInternalFallbackLane(lane: InternalFallbackLane): boolean {
+    return isZcodeMemoryLane(lane) || isDegradedPluginLane(lane) || isCompressionProxyLane(lane);
+}
+
+/**
+ * ZCode memory worker (`x-zcode-query-source: project_memory_extract` +
+ * `x-zcode-session-type: other` + `x-query-id`). The payload is a SYNTHETIC
+ * single-shot extraction request — the parent conversation's content wrapped in
+ * an "extract project memory" instruction — keyed to its own per-query
+ * `|aux:zcode-memory:<qid>` lane session. It is never a multi-turn echo of any
+ * session, so there is no second turn to incrementally assemble against.
+ */
+function isZcodeMemoryLane(lane: InternalFallbackLane): boolean {
+    return lane.zcodeMemory;
+}
+
+/**
+ * A plugin-bound session whose live plugin lane died (#2155 self-heal degrades
+ * to proxy). The payload is whatever the host last sent while the plugin lane
+ * was unhealthy — not a trustworthy echo of the session — so it keeps the
+ * record-only (unarmed) behavior rather than being paired against the ledger.
+ */
+function isDegradedPluginLane(lane: InternalFallbackLane): boolean {
+    return lane.degraded;
+}
+
+/**
+ * Hermes proxy-compression channel (#4855): the host defers its toolset
+ * server-side. The payload is shape-wise the host's echoed conversation, but
+ * no test pins its replay fidelity under a plane-on install (the plugin-
+ * protocol suite runs this lane with the plane OFF), so it stays conservative
+ * and unarmed. Re-adjudicate (move to the armed list) once a plane-on Hermes
+ * e2e pins that the host faithfully replays the server-executed tool turns.
+ */
+function isCompressionProxyLane(lane: InternalFallbackLane): boolean {
+    return lane.compressionProxy;
+}
+
 const ACP_OPEN = "<acp";
 const ACP_CLOSE = "</acp>";
 /** dir attribute inside a raw (JSON-escaped) tag: matches dir="res" and the
@@ -732,6 +797,23 @@ export function tryAssembleIncrView(opts: {
     // assembling it from the session ledger would be wrong, so its full-parse skip
     // is preserved (when the body is not discarded; a discarded body re-assembles).
     if (internalFallback && incrHit.body.discardedBody !== true) return undefined;
+    // #9006 W1 bootstrap guard: an EMPTY ledger means there is no prior turn to
+    // assemble against — a cold-start, or a forked child that inherited the
+    // parent's history (and its res tags) on its FIRST turn. The probe can fire
+    // on an anchor the ledger never issued; assembling would throw on the
+    // missing anchor and hard-500 the session on every retry. Full parse is the
+    // correct ruling here: it bootstraps the ledger from this request (the
+    // turn-1 cold-start ruling in egress-lane-io). The skip stays a PRE-engage
+    // ruling (rule 0) — a non-empty ledger with a stale anchor still throws
+    // IncrementalResendError (loud), never silently full-parses. A view-read
+    // failure is left for assembleIncrementalView to surface (same loud error).
+    let ledgerEmpty = false;
+    try {
+        ledgerEmpty = st.egressStateView(sessionId).length === 0;
+    } catch {
+        // fall through — assembleIncrementalView reads the same view and throws loudly.
+    }
+    if (ledgerEmpty) return undefined;
     // #8994 rule 0: a normal-lane body may be client-truncated [anchor+delta], so
     // NEVER fall through to the caller's full parse (that would silently drop every
     // message before the anchor — AGENTS.md rule 0: no silent history drop). A

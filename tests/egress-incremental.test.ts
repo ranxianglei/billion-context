@@ -549,6 +549,35 @@ test("tryAssemble: an ENGAGED assemble failure PROPAGATES IncrementalResendError
     );
 });
 
+test("tryAssemble: an EMPTY ledger -> full parse (bootstrap / fork), not a throw (#9006 W1)", () => {
+    // A forked child inherits the parent's history (and its res tags) on its first
+    // turn, against an EMPTY ledger. The probe fires on an anchor the ledger never
+    // issued; assembling would throw on the missing anchor and hard-500 the child on
+    // every retry (the child ledger stays empty, so every retry hits the same anchor).
+    // The bootstrap guard returns undefined (full parse -> the lane bootstraps the
+    // ledger from this request) instead of throwing.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.ok(hit !== undefined && hit.anchorRid === 2, "probe armed on the inherited rid 2");
+    assert.equal(
+        tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() }),
+        undefined,
+        "empty ledger -> full parse (bootstrap), not IncrementalResendError",
+    );
+    // Contrast: a NON-empty ledger whose anchor is absent still throws (loud) — the
+    // guard only covers the bootstrap case, it never silences a real stale anchor.
+    const staleRows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(4, "a4", "assistant", "newer", "res")];
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(staleRows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "non-empty ledger with a stale anchor still throws (the guard does not silence it)",
+    );
+});
+
 // --- integration: real ledger, real body, full probe -> assemble --------------
 
 interface Harness {

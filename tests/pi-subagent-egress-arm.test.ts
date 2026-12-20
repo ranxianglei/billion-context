@@ -139,6 +139,10 @@ test("the pi-subagent fallback channel is armed: ack + latch + ledger-authority 
         assert.ok(h.live().some((v) => v.msgid === "egress-system" && v.rid === 0), "the system sentinel row (rid 0)");
         assert.equal(h.rowsWith("CHILD-U0"), 1, "turn 1 books CHILD-U0 exactly once");
         assert.equal(peekSession(CONV)?.metadata?.pluginAgent, "pi", "the child session is a pi plugin session");
+        // Direct pin of the flag the arming change keys off: the session is
+        // detected as a pi-subagent fallback channel (not inferred via the
+        // injection chain).
+        assert.equal(peekSession(CONV)?.metadata?.subagentFallbackNotified, true, "the child session is detected as a pi-subagent fallback channel (subagentFallbackNotified)");
 
         // ---- turn 2: the child replays its history — with DRIFTED bytes on
         // the booked message. The ledger is the single content authority:
