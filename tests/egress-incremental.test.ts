@@ -482,7 +482,7 @@ test("assemble: ledger store unavailable (egressStateView throws) -> throws Incr
 
 // --- tryAssembleIncrView: lane-side entry guards -----------------------------
 
-test("tryAssemble: undefined hit / reprepare / internal fallback / null store -> undefined", () => {
+test("tryAssemble: undefined hit / null store -> undefined; reprepare / internal-fallback ASSEMBLE (#8994 rule 0 — no silent full-parse fallback)", () => {
     const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
     const st = mockStore(rows);
     const body = openaiBody([
@@ -493,9 +493,15 @@ test("tryAssemble: undefined hit / reprepare / internal fallback / null store ->
     const hit = hitFrom(body);
     const base = { isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() };
     assert.equal(tryAssembleIncrView({ ...base, incrHit: undefined }), undefined, "no hit");
-    assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, isReprepare: true }), undefined, "re-prepare re-decodes the real body");
-    assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, internalFallback: true }), undefined, "internal fallback turn");
     assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, st: null }), undefined, "store unavailable");
+    // #8994 rule 0: a re-prepare or internal-fallback turn no longer bails to
+    // the caller's full parse — for a truncated [anchor+delta] body that would
+    // silently drop every message before the anchor (the model loses the whole
+    // prefix). It re-runs the assemble against the CURRENT ledger instead; a
+    // stale anchor throws IncrementalResendError (loud) rather than serving a
+    // truncated history.
+    assert.ok(tryAssembleIncrView({ ...base, incrHit: hit, isReprepare: true }) !== undefined, "re-prepare assembles (no silent full-parse fallback)");
+    assert.ok(tryAssembleIncrView({ ...base, incrHit: hit, internalFallback: true }) !== undefined, "internal fallback assembles (no silent full-parse fallback)");
     const v = tryAssembleIncrView({ ...base, incrHit: hit });
     assert.ok(v !== null && v !== undefined, "the armed path assembles");
 });

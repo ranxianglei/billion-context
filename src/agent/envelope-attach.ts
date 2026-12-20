@@ -377,7 +377,17 @@ export function createEnvelopeAttach(): EnvelopeAttach {
                 newConv = [...conv.slice(0, lead), ...conv.slice(cut)];
             }
             client.markSent(sid);
-            return { ...payload, [convKey]: newConv };
+            // #8994 idless flow: drop the client msgid channels. The
+            // truncated [anchor+delta] body is NOT a full resend, so the
+            // biliMsgIds / biliLedgerSeqs envelope that stampMsgIdEnvelope
+            // stamped on the FULL conversation upstream would be stale —
+            // N ids against a truncated M-element conversation — and the
+            // server's stage0 pin degrades on the mismatch. The new flow
+            // anchors on res-tags (rid de-dup), never on client msgids, so
+            // both id channels are dropped here (owner ruling: id channels
+            // are OFF in egress mode).
+            const { biliMsgIds: _dropMsgIds, biliLedgerSeqs: _dropSeqs, ...rest } = payload;
+            return { ...rest, [convKey]: newConv };
         },
         noteResponse(sid, status, headers) {
             if (sid === undefined || sid.length === 0) return;

@@ -649,12 +649,20 @@ export function assembleIncrementalView(opts: {
 
 /**
  * Lane-side entry: assemble the incremental view for a probe hit. Returns
- * undefined ONLY when the incremental path does not apply (no hit, a preflight
- * re-prepare or an internal-fallback turn — the ledger may have moved since the
- * first prepare, so the caller decodes the real body via its normal full-parse
- * path, or the store is unavailable). Once the path is ENGAGED, a failure to
- * assemble throws IncrementalResendError — there is NO silent fallback to the
- * full parse (AGENTS.md rule 0).
+ * undefined ONLY when the incremental path cannot apply at all: no probe hit
+ * (a fresh session / no res anchor — the caller's full parse is the correct
+ * create path), or the egress store is unavailable (nothing to rebuild a prefix
+ * from — a broken state; the turn cannot be recorded either way).
+ *
+ * It deliberately does NOT bail on a re-prepare or an internal-fallback turn.
+ * Those used to fall through to the caller's full parse of the re-decoded body,
+ * which for a truncated [anchor+delta] body silently drops every message before
+ * the anchor — the model would lose the whole prefix (AGENTS.md rule 0: no
+ * silent history drop). Instead the assemble re-runs against the CURRENT ledger:
+ * the anchor is re-validated (it must still be the ledger's last res rid), and a
+ * stale anchor throws IncrementalResendError (loud) rather than serving a
+ * truncated history. Once ENGAGED, a failure to assemble throws — there is NO
+ * silent fallback to the full parse.
  */
 export function tryAssembleIncrView(opts: {
     readonly incrHit: IncrProbeHit | undefined;
@@ -664,8 +672,8 @@ export function tryAssembleIncrView(opts: {
     readonly sessionId: string;
     readonly log: (level: string, msg: string) => void;
 }): IncrAssembledView | undefined {
-    const { incrHit, isReprepare, internalFallback, st, sessionId, log } = opts;
+    const { incrHit, st, sessionId, log } = opts;
     if (incrHit === undefined) return undefined;
-    if (isReprepare || internalFallback || st === null) return undefined;
+    if (st === null) return undefined;
     return assembleIncrementalView({ hit: incrHit, st, sessionId, log });
 }
