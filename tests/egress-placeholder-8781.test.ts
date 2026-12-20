@@ -162,6 +162,19 @@ test("#8949 stampEgressRids: a \"\" conversation is stamped r<rid>; legacy place
     }
 });
 
+test("#8949 part rows: a \"\"-based part id (#pN) keeps its ordinal through the birth stamp", () => {
+    const st = openStore();
+    const sid = "sess-8949-parts";
+    // The msgid-pin lane splits an id-less row into parts on the empty base
+    // (renderCoreId("", k) → "#p<k>"). withServerRowId must stamp them
+    // r<rid>#pN — the ordinal survives the birth stamp (#8949 / KDD #28).
+    const parts = [M("#p1", "part one"), M("#p2", "part two")];
+    const out = stampEgressRids(st, sid, parts as unknown as StampMsgs, undefined);
+    assert.equal(out.length, 2);
+    assert.match(out[0].id, /^r[1-9]\d*#p1$/, `the part ordinal must survive the stamp, got ${out[0].id}`);
+    assert.match(out[1].id, /^r[1-9]\d*#p2$/, `the part ordinal must survive the stamp, got ${out[1].id}`);
+});
+
 test("#8949 migration backstop: placeholder-era AND \"\"-era ledger rows do not brick an armed session", () => {
     const st = openStore();
     const sid = "s-8949-migration-backstop";

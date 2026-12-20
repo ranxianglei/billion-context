@@ -11,6 +11,14 @@ import {
 } from "acp-kernel/wire";
 import { assignRefs, emptyRefMap, type CoreMessage } from "acp-kernel";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
+import {
+    reconcileFoldCoverage,
+    normalizedIdentity,
+    normalizedIdentityWorkCount,
+    resetNormalizedIdentityWork,
+    type FoldAnchor,
+} from "../src/fold-reconcile.ts";
+import type { Session } from "../src/session.ts";
 
 const CONTENT_HASH_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
 
@@ -190,4 +198,47 @@ test("#8949 degraded turn: storage unavailable no longer kills the whole convers
     assert.doesNotThrow(() => {
         assignRefs(passed as CoreMessage[], { existing: emptyRefMap(), nextIndex: 1, egressPlaneOn: true });
     }, "an unstamped \"\" conversation must not fault the kernel on the egress plane");
+});
+
+test("#8949 fold-reconcile: a persisted \"\" anchor is never reused — changed bytes re-normalize from the live row, real ids reuse verbatim", () => {
+    // The anchor-reuse fast path (#1930-2/#2334) keys on the row id. "" is a
+    // SHARED key (every id-less row carries it) and its meaning shifts when a
+    // degraded round rewrites the bytes — a persisted "" anchor is stale by
+    // construction (same reason the legacy acp_flow anchors are skipped,
+    // #8781). Real ids with unchanged bytes must keep the zero-work verbatim
+    // reuse — the skip is for "" only, not a blanket re-normalization.
+    const ids = Array.from({ length: 11 }, (_, i) => `x${i + 1}`);
+    const mkMsgs = (birthText: string): CoreMessage[] => [
+        { id: "", role: "user", contentType: "text", text: birthText },
+        ...ids.map((id, i): CoreMessage => ({ id, role: "user", contentType: "text", text: `covered payload ${i}` })),
+    ];
+    const session = {
+        state: { blocks: [{ active: true, effectiveMessageIds: ["", ...ids] }] },
+        metadata: {},
+    } as unknown as Session;
+    const opts = { mode: "repair" as const, sessionId: "s-8949-anchor", log: () => {} };
+
+    // Round 1 (cold): the "" row anchors from its live bytes like any covered
+    // id; every covered id pays exactly one normalization.
+    resetNormalizedIdentityWork();
+    const first = reconcileFoldCoverage(session, mkMsgs("OLD birth bytes"), opts);
+    assert.equal(first.kind, "resend", "a cold full pass is a resend");
+    const anchors1 = (session.metadata as Record<string, unknown>).foldAnchors as Record<string, FoldAnchor>;
+    assert.ok(anchors1[""] !== undefined, "the \"\" row gets an anchor like any covered id");
+    const oldBirth = normalizedIdentity({ id: "", role: "user", contentType: "text", text: "OLD birth bytes" } as CoreMessage);
+    assert.equal(anchors1[""].n, oldBirth);
+
+    // Round 2: same wire, the "" row's bytes changed (a degraded round
+    // rewrote them). The stale "" anchor must NOT be reused — it re-normalizes
+    // from the live bytes; the 11 real-id anchors reuse verbatim.
+    resetNormalizedIdentityWork();
+    reconcileFoldCoverage(session, mkMsgs("NEW birth bytes"), opts);
+    const anchors2 = (session.metadata as Record<string, unknown>).foldAnchors as Record<string, FoldAnchor>;
+    const newBirth = normalizedIdentity({ id: "", role: "user", contentType: "text", text: "NEW birth bytes" } as CoreMessage);
+    assert.equal(anchors2[""].n, newBirth, "the \"\" anchor must be rebuilt from the live bytes, never reused stale");
+    assert.notEqual(anchors2[""].n, oldBirth);
+    for (const id of ids) {
+        assert.deepEqual(anchors2[id], anchors1[id], `real id ${id} must reuse its anchor verbatim (zero-work contract)`);
+    }
+    assert.ok(normalizedIdentityWorkCount() >= 1, "the changed \"\" row pays at least one normalization");
 });
