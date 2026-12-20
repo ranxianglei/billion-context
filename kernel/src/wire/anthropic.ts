@@ -101,10 +101,10 @@ export function anthropicToCore(body: AnthropicRequestBody, opts: { egressPlaneO
   const msgs: BiliMessage[] = [];
   const cacheControls = new Map<string, unknown>();
   const clusters = new ClusterCounter();
-  // #8781: on the egress plane the codec must NOT mint h_ content-hash ids —
-  // row identity is the flow rid. `cid` derives the id with egressPlaneOn
-  // threaded in, so an id-less message gets the transient positional
-  // placeholder (acp_flow/_N) that stampEgressRids later rewrites to r<rid>.
+  // #8949: on the egress plane the codec mints NO id — row identity is the
+  // flow rid. `cid` derives the id with egressPlaneOn threaded in, so an
+  // id-less message gets the "" (no-identity-yet) marker; the host's ingress
+  // leg stamps every row r<rid> before the kernel sees it.
   const cid = (
     role: string,
     contentType: string,
@@ -322,8 +322,8 @@ function systemMessageCore(
 ): BiliMessage {
   const label = systemMessageText(m);
   // A single-text-block message keeps the legacy per-block id (zero churn
-  // for Claude Code's trailing environment message). #8781: on the egress
-  // plane this is the transient placeholder (cid is not in scope here), so
+  // for Claude Code's trailing environment message). #8949: on the egress
+  // plane this is the "" birth marker (cid is not in scope here), so
   // egressPlaneOn is threaded explicitly.
   const base = deriveCanonicalMessageId("system", "text", label, { egressPlaneOn });
   return {

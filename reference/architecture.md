@@ -12,6 +12,7 @@ billion-context/
 │   ├── cli.ts                    # CLI dispatcher: start/update/export/test/plugin + client launcher
 │   ├── server.ts                 # HTTP proxy server, request pipeline (hot file — §7.2)
 │   ├── server/                   # Server-side support modules
+│   │   ├── acp-tag-wire.ts       #   Splice the record-time acp tag verbatim onto the head of the res content body (all four wire protocols) so the client reads each message's rid off the wire (#8920)
 │   │   ├── admin.ts              #   /__bili/* + /__acp/* admin route surface (stats/status/overview/sessions/detail/logs/config/plugin/watcher/upstream endpoints), loopback + trusted-origin gated (#1440)
 │   │   ├── budget.ts             #   chars/4 overhead measure outside the kernel fold space
 │   │   ├── chain-artifacts.ts    #   Allocation-free byte pre-filter for chain artifacts (#1421)
@@ -342,6 +343,7 @@ billion-context/
 │   ├── state-hydration.ts        # Single mergeState truth; persisted field list derived mechanically (#4242)
 │   ├── storage-backup-repair.ts  # bili storage backup / repair: verified index.db snapshot + corruption recovery (#7156)
 │   ├── storage-maintenance.ts    # bili sessions / bili storage gc CLI over store maintenance APIs (#3911)
+│   ├── truncation-twin.ts        # Kernel-sanctioned emergency-truncation clip proof (prefix + marker + suffix containment), zero-dependency leaf (#4186 G3/#8921)
 │   ├── turn-separator.ts         # Responses turn-separator id helpers, zero-dependency leaf (#2627)
 │   ├── uncovered.ts              # Uncovered-history audit: runs no active block can reach (#4331)
 │   ├── unprompted-gate.ts        # Gates refusing unprompted model-initiated compress (#5683)

@@ -99,7 +99,7 @@ const M = (id: string, text: string, role = "user") => ({ id, role, contentType:
 // rid-only ruling 2026-12-18: tag rows by position so idle turns are stable
 // (the structural matching that pinned untagged rows is gone).
 const TAG = (rid: number, tokens = 177) =>
-    `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+    `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 const flowCount = (db: Harness["db"], sid: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n);
 const stateCount = (db: Harness["db"], sid: string) =>
@@ -142,7 +142,7 @@ function turn(
     H: Harness,
     sid: string,
     msgs: EgressSourceMsg[],
-    opts: { systemText?: string; blockLedger?: EgressBlockLedgerInput } = {},
+    opts: { systemText?: string; blockLedger?: EgressBlockLedgerInput; fold?: boolean } = {},
 ): ReturnType<EgressOpLogStore["egressAppendTurn"]> {
     return recordEgressTurn({
         store: H.store,
@@ -153,6 +153,7 @@ function turn(
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         blockLedger: opts.blockLedger,
+        fold: opts.fold,
         armed: false,
     });
 }
@@ -211,7 +212,7 @@ test("#8312-3: recordEgressTurn with a fold-capable store — fold turn lands fl
         const before = flowCount(H.db, S);
         assert.equal(before, 3, "system + two messages");
         // the fold turn: the covered messages are replaced by the carrier.
-        const stamped = turn(H, S, [M("acp_summary_blk1", "summary of a1, b1", "assistant"), M("c1", "charlie")], { blockLedger: foldLedger("blk1", ["a1", "b1"]) });
+        const stamped = turn(H, S, [M("acp_summary_blk1", "summary of a1, b1", "assistant"), M("c1", "charlie")], { blockLedger: foldLedger("blk1", ["a1", "b1"]), fold: true });
         const after = flowCount(H.db, S);
         assert.ok(after > before, "the fold turn appended flow ops");
         // the covered rows are gone from the live view, the carrier is in.
@@ -256,7 +257,7 @@ test("#8312-5: a legacy shim (no egressAppendFold) keeps the two-phase path — 
     try {
         const S = "s-fold-legacy";
         turn(H, S, [M("a1", "alpha"), M("b1", "bravo")]);
-        turn(H, S, [M("acp_summary_blk1", "summary of a1, b1", "assistant"), M("c1", "charlie")], { blockLedger: foldLedger("blk1", ["a1", "b1"]) });
+        turn(H, S, [M("acp_summary_blk1", "summary of a1, b1", "assistant"), M("c1", "charlie")], { blockLedger: foldLedger("blk1", ["a1", "b1"]), fold: true });
         const view = H.store.egressStateView(S);
         assert.ok(!view.some((r) => r.msgid === "a1"), "fold recorded through the legacy path");
         assert.ok(view.some((r) => r.msgid === "acp_summary_blk1"));
@@ -280,7 +281,7 @@ test("#8312-6: a corrupt block batch at write time degrades to message-plane-onl
             return realFold(sid, ops, baseSeq, nowMs, block);
         };
         turn(H, S, [M("a1", "alpha")]);
-        const stamped = turn(H, S, [M("acp_summary_blk1", "summary of a1", "assistant"), M("c1", "charlie")], { blockLedger: foldLedger("blk1", ["a1"]) });
+        const stamped = turn(H, S, [M("acp_summary_blk1", "summary of a1", "assistant"), M("c1", "charlie")], { blockLedger: foldLedger("blk1", ["a1"]), fold: true });
         // the message plane landed (degraded retry) — no throw, fold recorded.
         const view = H.store.egressStateView(S);
         assert.ok(!view.some((r) => r.msgid === "a1"), "the message batch landed despite the block failure");

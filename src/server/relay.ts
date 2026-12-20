@@ -80,6 +80,7 @@ import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+import { prependAcpTagToWire } from "./acp-tag-wire.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -2303,7 +2304,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 pluginBody = a;
                 dumpRaw = dumpStreamToFile(b, opts.dumpSse, `${Date.now()}-${safeSessionId(prepared.session.id)}-raw.sse`);
             }
-            if (prepared.stream) {
+            const googleJsonStream = prepared.protocol === "google" &&
+                (upstream.headers.get("content-type") ?? "").includes("application/json");
+            if (prepared.stream && !googleJsonStream) {
                 // #2328: what the pipes know about the upstream HTTP response —
                 // first attempt's status/content-type (a resolveFakeCompletion
                 // re-send is not reflected; the pipes' own diag says which
@@ -2831,11 +2834,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 if (res.destroyed || res.writableEnded) break;
                 {
                     const s = chunk.toString("utf8");
-                    // #8759: the server no longer stamps acp tags onto its own reply
-                    // stream (a row's acp tag is minted into the egress flow table at
-                    // record time, not rendered on the wire), so there is no own-stamp
-                    // to strip and no acp-tag echo to detect here. The tool-call XML
-                    // fragment warning is independent of the acp tag and stays.
+                    // #8920: the acp tag riding this reply stream is the record-time
+                    // tag the compress loop prepends at the head of the content (it
+                    // mints the rid on the first text chunk — see core.ts
+                    // emitTextFrameLive) — an intentional tag, not an echo and not the
+                    // retired #8759 serve-time re-stamp — so there is nothing to strip
+                    // or echo-detect here. The tool-call XML fragment warning is
+                    // independent of the acp tag and stays.
                     if (!protocolFragmentWarned && containsToolCallXmlFragment(s)) {
                         protocolFragmentWarned = true;
                         log("warn", `[${prepared.session.id}] [tag-echo] detected: ${prepared.protocol} response stream contains tool-call XML fragment (left untouched)`);
@@ -2968,12 +2973,21 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // (the createHandoffReply gate above), so captureHandoffJson is
                 // a no-op for them — only main-conversation replies are captured.
                 captureHandoffJson(reply, prepared.protocol, json);
-                // #8759: save() still mints the reply's rid and records the captured
-                // row in the flow table. The serve-time wire stamp is retired — the
-                // reply body goes out clean, and the rid lives in the flow table (a
-                // row's acp tag is derived from that rid, not stamped onto the wire),
-                // so the client reads the rid from the flow table, not the wire.
+                // save() mints the reply's rid and records the captured row in the
+                // flow table. #8759 retired the OLD serve-time wire stamp (a
+                // look-ahead re-stamp with constructive bugs — #8856); #8920 puts a
+                // tag back on the wire, but a DIFFERENT one: the record-time tag
+                // minted into the flow-table row by save(), extracted from those
+                // exact stamped bytes — derived from the correct record-time stamp,
+                // NOT a serve-time re-stamp.
                 reply?.save();
+                // #8920: carry that record-time acp tag back to the client so it
+                // can read each message's rid off the response (#8915 positions
+                // messages by rid instead of branch length). Per the owner's
+                // decision the tag is spliced verbatim into the head of the reply
+                // content (not a side field); the host strips it when rendering.
+                const acpCitationTag = reply?.citation();
+                if (acpCitationTag != null && acpCitationTag !== "") prependAcpTagToWire(json, prepared.protocol, acpCitationTag);
                 res.end(JSON.stringify(json));
             } catch (err) {
                 // #8856 (review P2-3): the owner's citation-tag assertion is a hard

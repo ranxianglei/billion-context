@@ -134,7 +134,7 @@ const MIN_FOLD_T = 11;  // folds only after all scripted scenarios have passed
 const MAX_TURNS = 24;
 // Render-tag echo case: the only visible content is an ACP tag, so the
 // prose filter empties the turn and the degenerate refetch must fire.
-const TAG_ONLY_REPLY = '\x3cacp tokens="2" type="text"\x3em00001\x3c/acp\x3e';
+const TAG_ONLY_REPLY = '\x3cacp dir="req" tokens="2" type="text"\x3em00001\x3c/acp\x3e';
 const INSTRUCTIONS = "You are a coding agent operating in a sandbox.\nFollow repo conventions strictly.\nRun tests before finishing.\nEnvironment notes: linux, node 22, repo at /workspace.";
 const TOOL_RESULT_OK = (t: number): string => `total 8\n-rw-r--r-- 1 u g 42 Sep 27 10:00 file-${t}.ts`;
 const TOOL_RESULT_FAIL = (t: number): string => `Error: exit code 1\nls: cannot access 'mod-${t}': No such file or directory`;
