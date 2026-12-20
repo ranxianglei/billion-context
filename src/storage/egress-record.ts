@@ -916,6 +916,20 @@ function egressEchoContentEq(a: string, b: string): boolean {
         const rec = { ...(p as Record<string, unknown>) };
         const id = rec.id;
         if (typeof id === "string" && (EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
+        // #9017: server-managed volatile sidecars are NOT content. The kernel's
+        // stampTimestamps re-stamps ts on every pass and openaiToCore stamps
+        // wireIndex; ledgerSeq is a build-time artifact (buildEgressViewRows
+        // already strips it). Two rows equal apart from these are the same
+        // logical row, so stripping them lets the kernel's own re-stamp of a
+        // re-entered ledger row absorb through the identity channel (reconcile
+        // rule (a)) instead of faulting the armed U-check. This is NOT the
+        // content-guessing #8953 retired: the row still binds by identity
+        // (declaredRid / r<rid>), and any real content drift still fails the
+        // comparison and reaches the armed gate. EGRESS_SIDEKEY_DROP already
+        // names exactly these fields for the h_ twin check.
+        delete rec.wireIndex;
+        delete rec.ts;
+        delete rec.ledgerSeq;
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
         return JSON.stringify(rec);
