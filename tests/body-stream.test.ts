@@ -281,3 +281,80 @@ test("StreamArtifactSeed === artifactSeedHit (fuzz)", () => {
     }
 });
 
+
+import { requestModelFromBody } from "../src/upstream-throttle.ts";
+
+test("StreamSpanScanner multibyte bodies: PARSED CONTENT per span === scanMessagesSpans (Reviewer B)", () => {
+    // Byte offsets differ from UTF-16 offsets for multibyte chars, so span
+    // POSITIONS cannot be compared directly. The meaningful equivalence is the
+    // CONTENT each span delimits: decode the streaming byte span and the legacy
+    // UTF-16 span and require identical strings. Inject CJK (3-byte BMP),
+    // Latin-1 supplement (2-byte) and astral emoji (4-byte, surrogate pair) into
+    // message TEXT values only (never keys/structure), and vary the feed chunk
+    // size so multibyte chars straddle chunk boundaries.
+    for (let seed = 1; seed <= 2500; seed++) {
+        const rand = rng(seed * 2246822519);
+        const nMsgs = 1 + Math.floor(rand() * 4);
+        const msgs: Array<{ role: string; content: Array<{ type: string; text: string }> }> = [];
+        for (let m = 0; m < nMsgs; m++) {
+            const nParts = 1 + Math.floor(rand() * 6);
+            let txt = "";
+            for (let p = 0; p < nParts; p++) {
+                const rr = rand();
+                if (rr < 0.4) txt += String.fromCharCode(0x4e00 + Math.floor(rand() * 2000)); // CJK BMP, 3-byte
+                else if (rr < 0.6) txt += String.fromCodePoint(0x1f600 + Math.floor(rand() * 100)); // astral emoji, 4-byte
+                else if (rr < 0.75) txt += String.fromCharCode(0x00e0 + Math.floor(rand() * 40)); // Latin-1 supp, 2-byte
+                else txt += Array.from({ length: 1 + Math.floor(rand() * 5) }, () => String.fromCharCode(97 + Math.floor(rand() * 26))).join("");
+            }
+            msgs.push({ role: "user", content: [{ type: "text", text: txt }] });
+        }
+        const text = JSON.stringify({ model: "m", messages: msgs, stream: rand() < 0.5, temperature: 0.5 });
+        const bytes = Buffer.from(text, "utf8");
+        const legacy = scanMessagesSpans(text, "all", "messages");
+        const sc = new StreamSpanScanner("messages");
+        const chunk = 1 + (seed % 5);
+        for (let i = 0; i < bytes.length; i += chunk) sc.feed(bytes.subarray(i, Math.min(i + chunk, bytes.length)));
+        sc.finish();
+        const stream = sc.result();
+        if (legacy === null) { assert.equal(stream, null, "seed " + seed + ": " + text); continue; }
+        assert.ok(stream !== null, "seed " + seed + ": expected accept for " + text);
+        assert.equal(stream.total, legacy.total, "seed " + seed + " total");
+        assert.equal(stream.messageSpans.length, legacy.messageSpans.length, "seed " + seed + " span count");
+        for (let i = 0; i < legacy.messageSpans.length; i++) {
+            const legacyContent = text.slice(legacy.messageSpans[i].start, legacy.messageSpans[i].end);
+            const streamContent = bytes.subarray(stream.messageSpans[i].start, stream.messageSpans[i].end).toString("utf8");
+            assert.equal(streamContent, legacyContent, "seed " + seed + " span " + i + ": multibyte content mismatch");
+        }
+        const legacyKeys = [...legacy.fieldSpans.keys()].sort();
+        const streamKeys = [...stream.fieldSpans.keys()].sort();
+        assert.deepEqual(streamKeys, legacyKeys, "seed " + seed + " field keys");
+    }
+});
+
+test("streaming model supplier mirrors scanRequestModel on valid bodies (Reviewer A #7)", () => {
+    // The early-hold model supplier (handle.ts) reads the model from the single
+    // scan topLevelFields instead of re-walking the body. Replicate that logic
+    // here and require it to equal requestModelFromBody (scanRequestModel) for
+    // every well-formed body: last top-level "model", string values only.
+    for (let seed = 1; seed <= 4000; seed++) {
+        const rand = rng(seed * 40503);
+        const text = randomTopLevel("messages", rand);
+        const bytes = Buffer.from(text, "utf8");
+        const sc = new StreamSpanScanner("messages");
+        sc.feed(bytes);
+        sc.finish();
+        if (sc.result() === null) continue; // malformed (e.g. messages not an array): scanner degrades, supplier unused
+        const tlf = sc.topLevelFields();
+        assert.notEqual(tlf, null, "seed " + seed + ": valid body must expose topLevelFields");
+        let streamModel: string | undefined;
+        const mspan = tlf ? tlf.get("model") : undefined;
+        if (mspan) {
+            try {
+                const val: unknown = JSON.parse(bytes.subarray(mspan.start, mspan.end).toString("utf8"));
+                if (typeof val === "string" && val.length > 0) streamModel = val;
+            } catch { /* non-string model => undefined, as scanRequestModel */ }
+        }
+        const legacyModel = requestModelFromBody(text);
+        assert.equal(streamModel, legacyModel, "seed " + seed + ": model mismatch for " + text);
+    }
+});

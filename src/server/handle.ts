@@ -817,7 +817,10 @@ async function handleRequest(
                 if (mspan) {
                     try {
                         const val: unknown = JSON.parse(streamed.body.sliceText(mspan.start, mspan.end));
-                        if (typeof val === "string") return val;
+                        // requestModelFromBody drops empty-string models ("model":"" =>
+                        // undefined); mirror that so earlyHold keys identically whether the
+                        // body came off the streaming scan or the legacy full walk.
+                        if (typeof val === "string" && val.length > 0) return val;
                     } catch { /* non-string model => undefined, as scanRequestModel */ }
                 }
                 return undefined;
