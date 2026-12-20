@@ -30,6 +30,7 @@ import type { IncomingMessage, OutgoingHttpHeaders } from "node:http";
 import { refToIndex } from "acp-kernel";
 import {
     probeFromScan,
+    DiscardedBodyError,
     RES_DIR_ATTR_RE,
     INCR_MIN_BODY_BYTES,
     incrArrayKey,
@@ -42,6 +43,7 @@ import {
 } from "./egress-incremental.js";
 import type { WireProtocol } from "../util.js";
 import { BILI_PLUGIN_BYPASS_HEADER, BILI_PASSTHROUGH_HEADER } from "../util.js";
+import { clientConversationHeader } from "../session-id.js";
 import { BodyTooLargeError, isCountTokensRequest, headerValue } from "../server.js";
 import { BILI_HOP_HEADER } from "./context-window.js";
 import { isV1InternalPath } from "../v1internal.js";
@@ -113,8 +115,11 @@ export class StreamSpanScanner {
     private depth = 0;
     private topClosed = false;
     private messagesSeen = false;
-    private readonly messageSpans: Array<{ start: number; end: number }> = [];
-    private readonly fieldSpans = new Map<string, { start: number; end: number }>();
+    // Public readonly: the discard controller (#8991) reads element/field spans
+    // mid-stream (slide targets + metadata pinning). Validity gating stays behind
+    // result() — callers of the raw fields must tolerate a not-finished scan.
+    readonly messageSpans: Array<{ start: number; end: number }> = [];
+    readonly fieldSpans = new Map<string, { start: number; end: number }>();
     private readonly stack: Frame[] = [];
 
     private valueStart = -1;
@@ -710,6 +715,391 @@ class BufferBodySource implements IncrBodySource {
     }
 }
 
+const TAG_CLOSE_BYTES = Buffer.from("</acp>", "utf8");
+
+// Verdict codes for a tag candidate (parallel arrays with tagScanner.candidates).
+const V_PENDING = 0;
+const V_TAG = 1;
+const V_SKIP = 2;
+const V_BLOCKED = 3;
+
+/**
+ * DiscardController — rolling prefix retention for the streamable codings (#8991).
+ *
+ * The probe only ever reads: (a) every top-level field value (synth + pck),
+ * (b) the openai leading system/developer run (bodySystemText), and (c) the tail
+ * window — the anchor element and everything after it. Everything older is dead
+ * weight: as res tags emit, a slide advances to the START of the element containing
+ * the tag (resolved once that element closes — the probe reads the anchor element
+ * and prepare reads tail elements from their starts) and the unpinned chunks below
+ * it are dropped (chunk granularity — a crossing chunk stays, so over-retention is
+ * at most one chunk).
+ *
+ * Activation is gated: identity confirmed (conversation header or a completed
+ * prompt_cache_key), the decoded size floor (the probe rejects anything smaller —
+ * the decoded byte count is authoritative, a lying content-length cannot force
+ * activation), no image latch, no x_bili_env field. Until it activates NOTHING is
+ * dropped, so every not-armed body keeps today's full-retention behavior.
+ *
+ * Tag resolution mirrors resolveResTags EXACTLY (same windows, same verdicts),
+ * but per candidate and incrementally: a candidate is decided the moment its
+ * window is conclusive, and a window-limited ambiguity (body continued past the
+ * 8192-byte window without the tag completing) fails closed to V_BLOCKED, exactly
+ * as the EOF-only resolver returns null.
+ */
+class DiscardController {
+    private chunks: Buffer[] = [];
+    private starts: number[] = [];
+    private pinned: boolean[] = [];
+    private discardedBytes = 0;
+    private lastTarget = 0;
+    private decBytes = 0;
+
+    private activated = false;
+    private stopped = false;   // image latched: never activate, stop sliding
+    private blocked = false;
+    private identityKnown: boolean;
+    private pckKnown = false;
+    private envSeen = false;
+
+    private readonly candPos: number[] = [];
+    private readonly verdicts: number[] = [];
+    private readonly candRids: number[] = [];
+    private emitted: ResTag[] = [];
+    private emitIdx = 0;
+    private lastTagPos = -1;
+
+    private readonly seenFields = new Set<string>();
+    private roleChecked = 0;
+    private runEnded = false;  // openai leading-run: first non-system element seen
+    private lastMs: Array<{ start: number; end: number }> = [];
+
+    private readonly arrayKey: string;
+    private readonly pinLeading: boolean; // openai: bodySystemText reads the leading run
+
+    constructor(protocol: WireProtocol, identityHeaderKnown: boolean) {
+        this.arrayKey = incrArrayKey(protocol);
+        this.pinLeading = protocol === "openai";
+        this.identityKnown = identityHeaderKnown;
+    }
+
+    get residentBytes(): number {
+        let n = 0;
+        for (const c of this.chunks) n += c.length;
+        return n;
+    }
+
+    get discarded(): number { return this.discardedBytes; }
+
+    retainedChunks(): readonly Buffer[] { return this.chunks; }
+
+    /** Retained bytes [start, start+len) — null when any byte was dropped. */
+    readRetained(start: number, len: number): Buffer | null {
+        if (len <= 0) return Buffer.alloc(0);
+        let i = this.findChunk(start);
+        if (i < 0) return null;
+        const out: Buffer[] = [];
+        let need = len;
+        let cur = start;
+        while (need > 0) {
+            if (i >= this.chunks.length) return null;
+            const cs = this.starts[i];
+            const ce = cs + this.chunks[i].length;
+            if (cur < cs) return null; // gap: bytes in between were dropped
+            const take = Math.min(ce - cur, need);
+            out.push(this.chunks[i].subarray(cur - cs, cur - cs + take));
+            cur += take;
+            need -= take;
+            if (cur >= ce) i++;
+        }
+        return out.length === 1 ? out[0] : Buffer.concat(out);
+    }
+
+    private findChunk(pos: number): number {
+        let lo = 0;
+        let hi = this.chunks.length - 1;
+        let ans = -1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (this.starts[mid] <= pos) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
+        }
+        if (ans >= 0 && pos < this.starts[ans] + this.chunks[ans].length) return ans;
+        return -1;
+    }
+
+    /** Elements whose bytes are all retained (start >= last slide target) — the
+     *  image-reserve assembler reads these at probe time. */
+    retainedElementSpans(): Array<{ start: number; end: number }> {
+        return this.lastMs.filter((sp) => sp.start >= this.lastTarget);
+    }
+
+    /** Called after the scanners consumed a chunk (scanDec); decBytes = bytes fed so far. */
+    onProgress(chunk: Buffer, absStart: number, decBytes: number, scanner: StreamSpanScanner, tagScanner: StreamTagScanner, imageProbe: StreamImageProbe): void {
+        this.chunks.push(chunk);
+        this.starts.push(absStart);
+        this.pinned.push(false);
+        this.decBytes = decBytes;
+        this.lastMs = scanner.messageSpans;
+
+        // Image latch: before activation => never activate; after => stop sliding
+        // (the reserve assembler then sees every marker: slides stop the moment
+        // the probe does, and the first marker is at or after the last slide).
+        if (imageProbe.hit) this.stopped = true;
+
+        // Completed top-level fields: pin the ones the probe reads (every field
+        // but the conversation array — its bytes live in the element/run region),
+        // and track the identity (pck) / envelope (x_bili_env) signals.
+        for (const [key, span] of scanner.fieldSpans) {
+            if (this.seenFields.has(key)) continue;
+            this.seenFields.add(key);
+            if (key === "x_bili_env") this.envSeen = true;
+            if (key === this.arrayKey) continue;
+            this.pinSpan(span.start, span.end);
+            if (key === "prompt_cache_key") {
+                try {
+                    const raw = this.readRetained(span.start, span.end - span.start);
+                    const v: unknown = raw === null ? undefined : JSON.parse(raw.toString("utf8"));
+                    if (typeof v === "string" && v.trim().length > 0) this.pckKnown = true;
+                } catch { /* undecodable pck: identity stays unconfirmed (the probe rejects it too) */ }
+            }
+        }
+
+        // Tag candidates: resolve every conclusively-decidable one (parallel to
+        // tagScanner.candidates — append-only, so indices are stable).
+        const cands = tagScanner.candidates;
+        while (this.candPos.length < cands.length) {
+            this.candPos.push(cands[this.candPos.length]);
+            this.verdicts.push(V_PENDING);
+            this.candRids.push(-1);
+        }
+        for (let i = this.emitIdx; i < cands.length; i++) {
+            if (this.verdicts[i] !== V_PENDING) continue;
+            const pos = this.candPos[i];
+            const remaining = decBytes - pos;
+            const len = Math.min(TAG_RESOLVE_WINDOW, remaining);
+            if (len <= 0) continue;
+            const win = this.readRetained(pos, len);
+            if (win === null || win.length < len) { this.verdicts[i] = V_BLOCKED; this.blocked = true; break; }
+            const { v, rid } = this.verdictFor(win, remaining, false);
+            this.verdicts[i] = v;
+            if (v === V_TAG) this.candRids[i] = rid;
+            if (v === V_BLOCKED) { this.blocked = true; break; }
+        }
+
+        // Emit in candidate order (the probe's anchor = LAST emitted tag; order
+        // must match the legacy pos order).
+        this.emitTags();
+        // Deferred slide: the tag's element may still be open, and both the probe
+        // (anchor role check) and prepare (parseTailElements) read bytes from the
+        // element's START — so the slide target is the element containing the
+        // last emitted tag, resolved only once that element has closed. This
+        // guarantees every byte at or above the target (anchor + tail + any
+        // image marker) stays resident.
+        if (this.lastTagPos >= 0 && !this.stopped) {
+            const sp = this.findElementContaining(this.lastTagPos, scanner);
+            if (sp !== null) {
+                this.lastTagPos = -1;
+                this.maybeActivate();
+                if (this.activated) this.slide(sp.start, scanner);
+            }
+            // Still open: elements close in order — retry on a later chunk.
+        }
+    }
+
+    /** EOF pass: pending candidates get their whole-remainder verdict. Returns
+     *  null when any candidate failed closed (armBlocked => the view is nulled,
+     *  exactly as the EOF-only resolver returning null). */
+    finalizeTags(): ResTag[] | null {
+        if (this.blocked) return null;
+        for (let i = this.emitIdx; i < this.candPos.length; i++) {
+            if (this.verdicts[i] !== V_PENDING) continue;
+            const pos = this.candPos[i];
+            const remaining = this.decBytes - pos;
+            if (remaining <= 0) { this.verdicts[i] = V_SKIP; continue; }
+            const win = this.readRetained(pos, remaining);
+            if (win === null) { this.verdicts[i] = V_BLOCKED; this.blocked = true; break; }
+            const { v, rid } = this.verdictFor(win, remaining, true);
+            this.verdicts[i] = v;
+            if (v === V_TAG) this.candRids[i] = rid;
+            if (v === V_BLOCKED) { this.blocked = true; break; }
+        }
+        this.emitTags();
+        return this.blocked ? null : this.emitted;
+    }
+
+    private emitTags(): void {
+        while (this.emitIdx < this.candPos.length) {
+            const v = this.verdicts[this.emitIdx];
+            if (v === V_PENDING) break; // an unresolved earlier candidate blocks later emissions (slides stay blocked while any candidate is unresolved — safe degradation to full retention)
+            if (v === V_BLOCKED) { this.blocked = true; break; }
+            if (v === V_TAG) {
+                this.emitted.push({ rid: this.candRids[this.emitIdx], pos: this.candPos[this.emitIdx] });
+                this.lastTagPos = this.candPos[this.emitIdx];
+            }
+            this.emitIdx++;
+        }
+    }
+
+    /** The resolveResTags verdict for a candidate window, computed incrementally.
+     *  "final" = EOF (the window is the whole remainder — windowLimited is false).
+     *  Mid-stream with remaining <= TAG_RESOLVE_WINDOW the candidate stays PENDING
+     *  (bytes may still arrive); above it, a window-limited ambiguity fails closed
+     *  (the EOF resolver returns null in exactly this case). */
+    private verdictFor(win: Buffer, remaining: number, final: boolean): { v: number; rid: number } {
+        const close = win.indexOf(0x3e, 0); // '>'
+        if (close < 0) {
+            if (remaining > TAG_RESOLVE_WINDOW) return { v: V_BLOCKED, rid: -1 };
+            return { v: final ? V_SKIP : V_PENDING, rid: -1 };
+        }
+        const attrs = win.subarray(0, close).toString("utf8");
+        if (!RES_DIR_ATTR_RE.test(attrs)) return { v: V_SKIP, rid: -1 };
+        const refEnd = win.indexOf(TAG_CLOSE_BYTES, close);
+        if (refEnd < 0) {
+            if (remaining > TAG_RESOLVE_WINDOW) return { v: V_BLOCKED, rid: -1 };
+            return { v: final ? V_SKIP : V_PENDING, rid: -1 };
+        }
+        if (refEnd - close - 1 > 32) return { v: V_SKIP, rid: -1 };
+        const rid = refToIndex(win.subarray(close + 1, refEnd).toString("utf8"));
+        if (rid === null || rid < 1) return { v: V_SKIP, rid: -1 };
+        return { v: V_TAG, rid };
+    }
+
+    private maybeActivate(): void {
+        if (this.activated || this.stopped || this.envSeen) return;
+        // Identity: conversation header (known pre-read) or a completed
+        // prompt_cache_key. Size floor: the decoded byte count is authoritative —
+        // a body the probe would reject for size never activates (no 4xx where
+        // legacy would parse).
+        const identity = this.identityKnown || this.pckKnown;
+        if (!identity || this.decBytes < INCR_MIN_BODY_BYTES) return;
+        this.activated = true;
+    }
+
+    private pinSpan(start: number, end: number): void {
+        for (let i = 0; i < this.chunks.length; i++) {
+            const cs = this.starts[i];
+            if (cs + this.chunks[i].length > start && cs < end) this.pinned[i] = true;
+        }
+    }
+
+    /** openai: bodySystemText parses the LEADING system/developer run — pin it
+     *  before any element bytes can be dropped. Runs once per slide until the
+     *  run ends (first non-system element, or an unparseable one — the probe
+     *  rejects those bodies anyway, exactly as legacy does). */
+    private pinLeadingRun(scanner: StreamSpanScanner): void {
+        if (!this.pinLeading || this.runEnded) return;
+        const ms = scanner.messageSpans;
+        while (this.roleChecked < ms.length) {
+            const span = ms[this.roleChecked];
+            const raw = this.readRetained(span.start, span.end - span.start);
+            if (raw === null) { this.runEnded = true; return; }
+            let role: unknown;
+            try {
+                const el: unknown = JSON.parse(raw.toString("utf8"));
+                role = el !== null && typeof el === "object" && "role" in el ? (el as Record<string, unknown>).role : undefined;
+            } catch { this.runEnded = true; return; }
+            if (role === "system" || role === "developer") {
+                this.pinSpan(span.start, span.end);
+                this.roleChecked++;
+            } else {
+                this.runEnded = true;
+                return;
+            }
+        }
+    }
+
+    /** The closed element containing pos (spans are value ranges); null while
+     *  its element is still open — the caller retries on a later chunk. */
+    private findElementContaining(pos: number, scanner: StreamSpanScanner): { start: number; end: number } | null {
+        const ms = scanner.messageSpans;
+        for (let i = ms.length - 1; i >= 0; i--) {
+            const sp = ms[i];
+            if (sp.start <= pos && pos < sp.end) return sp;
+        }
+        return null;
+    }
+
+    private slide(target: number, scanner: StreamSpanScanner): void {
+        if (target <= this.lastTarget) return;
+        this.pinLeadingRun(scanner);
+        let dropped = 0;
+        const keepC: Buffer[] = [];
+        const keepS: number[] = [];
+        const keepP: boolean[] = [];
+        for (let i = 0; i < this.chunks.length; i++) {
+            const end = this.starts[i] + this.chunks[i].length;
+            if (!this.pinned[i] && end <= target) { dropped += this.chunks[i].length; continue; }
+            keepC.push(this.chunks[i]);
+            keepS.push(this.starts[i]);
+            keepP.push(this.pinned[i]);
+        }
+        this.chunks = keepC;
+        this.starts = keepS;
+        this.pinned = keepP;
+        this.discardedBytes += dropped;
+        this.lastTarget = target;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WindowedBodySource — IncrBodySource over the DISCARDED body (#8991). Serves
+// the retained ranges (pinned metadata + tail window) and fails closed on
+// anything else: fullText/materialize throw DiscardedBodyError, because the
+// bytes they would serve are gone. imageReserveText assembles the retained
+// conversation elements — every image marker lives at or after the last slide
+// target (the probe latches on the FIRST marker and slides stop the moment it
+// does), so the pre-window region is marker-free and the count matches the
+// whole-body parse for every marker-bearing part. Residual (documented in
+// #8991): opaque cost of UNRECOGNIZED part shapes in the pre-anchor region is
+// not charged — such a part carries no marker the probe could latch, so the
+// gap only widens for bodies mixing unknown part shapes with an image latch.
+// ---------------------------------------------------------------------------
+class WindowedBodySource implements IncrBodySource {
+    readonly totalBytes: number;
+    readonly discardedBody = true;
+    private readonly ctl: DiscardController;
+    private readonly imageHit: boolean;
+
+    constructor(ctl: DiscardController, imageHit: boolean, totalBytes: number) {
+        this.ctl = ctl;
+        this.imageHit = imageHit;
+        this.totalBytes = totalBytes;
+    }
+
+    sliceText(start: number, end: number): string {
+        const len = end - start;
+        if (len <= 0) return "";
+        const raw = this.ctl.readRetained(start, len);
+        if (raw === null) {
+            throw new DiscardedBodyError(`streaming read discarded byte range [${start},${end}) — fail closed (#8991)`);
+        }
+        return raw.toString("utf8");
+    }
+
+    async fullText(): Promise<string> {
+        throw new DiscardedBodyError("the streaming read discarded the body prefix — full-text re-parse is unavailable (fail closed, #8991)");
+    }
+
+    async materialize(): Promise<Buffer> {
+        throw new DiscardedBodyError("the streaming read discarded the body prefix — full materialization is unavailable (fail closed, #8991)");
+    }
+
+    async imageReserveText(protocol: WireProtocol): Promise<string> {
+        if (!this.imageHit) return "";
+        const arrayKey = incrArrayKey(protocol);
+        const parts: string[] = [];
+        for (const sp of this.ctl.retainedElementSpans()) {
+            const raw = this.ctl.readRetained(sp.start, sp.end - sp.start);
+            if (raw === null) {
+                throw new DiscardedBodyError(`streaming read discarded conversation element [${sp.start},${sp.end}) — fail closed (#8991)`);
+            }
+            parts.push(raw.toString("utf8"));
+        }
+        return `{"${arrayKey}":[${parts.join(",")}]}`;
+    }
+}
+
+
 
 
 // ---------------------------------------------------------------------------
@@ -808,7 +1198,10 @@ export interface StreamedBody {
     readonly wireHash: string;
     readonly artifactSeed: boolean;
     readonly decoded: boolean;
-    readonly body: BufferBodySource;
+    /** Bytes still resident after the read: decompressedBytes when nothing was
+     *  discarded; the tail window + pinned metadata otherwise (#8991). */
+    readonly residentBytes: number;
+    readonly body: IncrBodySource;
     /** The finished byte-level scan (view/tags/image probe/top-level fields),
      *  computed inside streamReadBody so the inbound stream is traversed once. */
     readonly scan: StreamScanResult;
@@ -837,17 +1230,26 @@ export async function streamReadBody(
     const imageProbe = new StreamImageProbe(protocol);
     const sha = createHash("sha256");
     const artifact = new StreamArtifactSeed();
-    const decChunks: Buffer[] = [];
     const decLimit = knobLimitsDecodedBytes();
     const recvLimit = knobLimitsReceiveBytes();
     let rawSize = 0;
     let decSize = 0;
+
+    // Rolling prefix retention (#8991) for the streamable codings: while the body
+    // streams, bytes the probe can never read again (everything below the last
+    // emitted res tag's element, minus the pinned metadata) are dropped as slides
+    // advance. Non-streamable codings (deflate/zstd/multi-coding) hand over ONE
+    // Buffer at the end — nothing to slide — and keep whole-body retention.
+    const ctl = streamable
+        ? new DiscardController(protocol, (clientConversationHeader(req.headers) ?? "").trim().length > 0)
+        : null;
 
     // Feed one decompressed chunk to the scanners + wire hash + artifact latch.
     const scanDec = (chunk: Buffer, absStart: number): void => {
         scanner.feed(chunk);
         tagScanner.feed(chunk, absStart);
         imageProbe.feed(chunk);
+        ctl?.onProgress(chunk, absStart, absStart + chunk.length, scanner, tagScanner, imageProbe);
     };
 
     // Abort wiring: destroy the request stream so the pipeline unwinds; the
@@ -856,7 +1258,9 @@ export async function streamReadBody(
     if (opts.decodingSignal.aborted) onAbort();
     else opts.decodingSignal.addEventListener("abort", onAbort, { once: true });
 
-    let finalBuf: Buffer;
+    // Only the non-streamable path fills this: streamable bodies live in the
+    // controller's retention (#8991) and EOF assembles from there instead.
+    let finalBuf: Buffer = Buffer.alloc(0);
     if (!decoding) {
         // identity: raw == dec. Single sink counts both caps, accumulates + scans.
         // NOTE (Reviewer B #3): the DECODED cap is enforced here too, slightly
@@ -872,7 +1276,6 @@ export async function streamReadBody(
                 const absStart = decSize;
                 decSize += chunk.length;
                 if (decSize > decLimit) { cb(new DecompressedTooLargeError(decLimit)); return; }
-                decChunks.push(chunk);
                 sha.update(chunk);
                 artifact.feed(chunk);
                 scanDec(chunk, absStart);
@@ -885,7 +1288,6 @@ export async function streamReadBody(
         // catch maps them to 413/503/400.
         await promises.pipeline(req, idSink);
         opts.admission.observe(decSize); // identity: observe the TOTAL once at EOF (#5794)
-        finalBuf = Buffer.concat(decChunks, decSize);
     } else if (streamable) {
         // Streaming decompression + fused scan. Decompressed bytes accumulate in an
         // off-heap chunk array (never the V8 heap, never a temp file).
@@ -902,7 +1304,6 @@ export async function streamReadBody(
                 const absStart = decSize;
                 decSize += chunk.length;
                 if (decSize > decLimit) { cb(new DecompressedTooLargeError(decLimit)); return; }
-                decChunks.push(chunk);
                 sha.update(chunk);
                 artifact.feed(chunk);
                 scanDec(chunk, absStart);
@@ -913,7 +1314,6 @@ export async function streamReadBody(
         // Cap/busy/abort/decompress errors all THROW — no fallback (永不回退).
         await promises.pipeline(req, rawCount, decoder, decSink);
         opts.admission.observe(decSize); // EOF total (idempotent)
-        finalBuf = Buffer.concat(decChunks, decSize);
     } else {
         // Non-streamable (deflate/zstd/multi-coding): accumulate the compressed
         // bytes off-heap, then decompress WHOLE into an off-heap Buffer.
@@ -945,7 +1345,9 @@ export async function streamReadBody(
     let view = selectProbeView(scanner);
     let tags: ResTag[] = [];
     if (view !== null) {
-        const resolved = resolveResTags(tagScanner.candidates, decSize, (o, len) => finalBuf.subarray(o, Math.min(o + len, finalBuf.length)));
+        const resolved = ctl !== null
+            ? ctl.finalizeTags()
+            : resolveResTags(tagScanner.candidates, decSize, (o, len) => finalBuf.subarray(o, Math.min(o + len, finalBuf.length)));
         if (resolved === null) {
             // Reviewer B #1: a tag candidate could not be resolved within the window
             // => we cannot prove the anchor matches legacy => do not arm (null the
@@ -956,8 +1358,19 @@ export async function streamReadBody(
             tags = resolved;
         }
     }
-    const body = new BufferBodySource(finalBuf);
-    body.imageHit = imageProbe.hit;
+    let body: IncrBodySource;
+    let residentBytes: number;
+    if (ctl !== null && ctl.discarded > 0) {
+        // #8991: the prefix bytes are gone — the windowed source serves the
+        // retained ranges and fails closed on anything else.
+        body = new WindowedBodySource(ctl, imageProbe.hit, decSize);
+        residentBytes = ctl.residentBytes;
+    } else {
+        const bbs = new BufferBodySource(ctl !== null ? Buffer.concat(ctl.retainedChunks(), decSize) : finalBuf);
+        bbs.imageHit = imageProbe.hit;
+        body = bbs;
+        residentBytes = decSize;
+    }
     const scan: StreamScanResult = { view, tags, imageProbeHit: imageProbe.hit, topLevelFields };
     const wireHash = sha.digest("hex");
     const artifactSeed = artifact.hit;
@@ -971,6 +1384,7 @@ export async function streamReadBody(
         wireHash,
         artifactSeed,
         decoded: decoding,
+        residentBytes,
         body,
         scan,
         materialize: () => body.materialize(),
