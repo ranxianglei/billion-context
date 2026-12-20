@@ -710,7 +710,11 @@ export async function prepareGoogle(
         // empty [] init and "forwarding unchanged" would emit contents:[] (an
         // empty conversation). Re-decode the client's real contents.
         if (incrHit !== undefined && rebuiltContents.length === 0) {
-            rebuiltContents = (JSON.parse(incrHit.bodyText) as GoogleRequestBody).contents;
+            // Strip the re-decoded bytes so echoed ACP panels / marker reports
+            // can't leak upstream — same #7884 invariant as the F-B re-decode.
+            const reb = JSON.parse(incrHit.bodyText) as GoogleRequestBody;
+            stripRawStage(reb, "google");
+            rebuiltContents = reb.contents;
         }
         processedMessages = [];
     }

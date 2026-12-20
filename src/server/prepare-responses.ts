@@ -999,7 +999,11 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // rebuiltInput was bound), so "forwarding unchanged" would emit
         // input:null. Re-decode the client's real input.
         if (incrHit !== undefined && !Array.isArray(rebuiltInput) && typeof rebuiltInput !== "string") {
-            rebuiltInput = (JSON.parse(incrHit.bodyText) as ResponsesRequestBody).input;
+            // Strip the re-decoded bytes so echoed ACP panels / marker reports
+            // can't leak upstream — same #7884 invariant as the F-B re-decode.
+            const reb = JSON.parse(incrHit.bodyText) as ResponsesRequestBody;
+            stripRawStage(reb, "responses");
+            rebuiltInput = reb.input;
         }
         processedMessages = [];
     }

@@ -1130,7 +1130,11 @@ export async function prepareOpenai(
         // client's real bytes (the body the probe retained) so the forward is the
         // client's conversation instead of a null marker.
         if (incrHit !== undefined && !Array.isArray(rebuiltMessages)) {
-            rebuiltMessages = (JSON.parse(incrHit.bodyText) as OpenAIRequestBody).messages;
+            // Strip the re-decoded bytes so echoed ACP panels / marker reports
+            // can't leak upstream — same #7884 invariant as the F-B re-decode.
+            const reb = JSON.parse(incrHit.bodyText) as OpenAIRequestBody;
+            stripRawStage(reb, "openai");
+            rebuiltMessages = reb.messages;
         }
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];

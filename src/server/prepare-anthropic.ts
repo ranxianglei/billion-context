@@ -949,7 +949,11 @@ export async function prepareAnthropic(
         // "forwarding unchanged" would emit messages:null upstream. Re-decode the
         // client's real bytes (the body the probe retained).
         if (incrHit !== undefined && !Array.isArray(rebuiltMessages)) {
-            rebuiltMessages = (JSON.parse(incrHit.bodyText) as AnthropicRequestBody).messages;
+            // Strip the re-decoded bytes so echoed ACP panels / marker reports
+            // can't leak upstream — same #7884 invariant as the F-B re-decode.
+            const reb = JSON.parse(incrHit.bodyText) as AnthropicRequestBody;
+            stripRawStage(reb, "anthropic");
+            rebuiltMessages = reb.messages;
         }
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
