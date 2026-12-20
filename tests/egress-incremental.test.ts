@@ -227,6 +227,32 @@ test("probe: #7857 identity — prompt_cache_key alone is a safe identity when n
     assert.equal(r.hit.anchorRid, 2);
 });
 
+test("probe: #7857 identity — google rejects pck-alone (googleIdentity does not promote prompt_cache_key)", () => {
+    // B3#F1: googleIdentity uses v1ConvId ?? googleSignal only (it does NOT call
+    // preferPromptCacheKeyIdentity like openai/anthropic/responses). A pck-alone
+    // google request would get a CONSTANT content-fingerprint sessionId (the synth
+    // body's contents is a null marker), colliding two conversations onto one
+    // egress ledger. The probe requires a real conversation header for google;
+    // pck-alone google falls back to the byte-exact legacy full parse.
+    const body = googleBody(
+        [
+            { role: "user", parts: [{ text: "hello" }] },
+            resEl("google", 2, "world"),
+            { role: "user", parts: [{ text: "third" }] },
+        ],
+        { prompt_cache_key: "sess-abc" },
+    );
+    assert.equal(
+        probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: false }), bodyText: body, gateOn: true, featureOn: true }),
+        null,
+        "google pck-alone is rejected (would collide on a constant sessionId)",
+    );
+    // Contrast: google WITH a real conversation header still arms.
+    const r = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: true }), bodyText: body, gateOn: true, featureOn: true });
+    assert.ok(r !== null, "google with a conversation header arms");
+    assert.equal(r.hit.anchorRid, 2);
+});
+
 test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the ledger's", () => {
     // openai: the leading system/developer run is decoded from the messages array.
     const o = openaiBody([
