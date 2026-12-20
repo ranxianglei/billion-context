@@ -1,11 +1,13 @@
 // #8966 egress-plane incremental-resend arm — rid-anchored.
 //
 // Covers the probe (rid anchor location + role/uniqueness/envelope/identity
-// gates + fail-soft) and the ledger assembly (seed-from-ledger + decoded tail),
-// for all four wire protocols. The anchor is the server-issued ACP rid tag the
-// client echoed back — NEVER a byte prefix. Every non-certain checkpoint must
-// degrade to the legacy full parse (null / undefined), byte-identical to
-// pre-#8966 behavior.
+// gates) and the ledger assembly (seed-from-ledger + decoded tail), for all
+// four wire protocols. The anchor is the server-issued ACP rid tag the client
+// echoed back — NEVER a byte prefix. The probe's eligibility gates (lane, size,
+// identity, anchor presence) return null so the request takes its normal
+// full-parse path; once the incremental path is ENGAGED, a failure to assemble
+// throws IncrementalResendError — there is NO silent full-parse fallback
+// (AGENTS.md rule 0).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -13,6 +15,7 @@ import { acpTag, indexToRef } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import {
     probeIncrResend,
+    IncrementalResendError,
     assembleIncrementalView,
     tryAssembleIncrView,
     incrArrayKey,
@@ -98,7 +101,7 @@ test("probe: openai locates the last value-start res tag as the rid anchor", () 
         { role: "assistant", content: resContent(2, "world") },
         { role: "user", content: "third" },
     ]);
-    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true, featureOn: true });
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
     assert.ok(r !== null, "hit expected");
     assert.equal(r.hit.anchorRid, 2);
     assert.equal(r.hit.anchorIndex, 1);
@@ -119,7 +122,7 @@ test("probe: a model echo of a res tag mid-text is NOT an anchor (value-start on
         // space, not the opening quote) — must be skipped, not taken as anchor
         { role: "user", content: `look at <acp dir="res" tokens="1" type="assistant">m00009</acp> inline` },
     ]);
-    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true, featureOn: true });
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
     assert.ok(r !== null);
     assert.equal(r.hit.anchorRid, 2, "the mid-text echo (rid 9) must not win over the value-start tag (rid 2)");
     assert.equal(r.hit.anchorIndex, 1);
@@ -130,7 +133,7 @@ test("probe: no res tag -> null (legacy full parse)", () => {
         { role: "user", content: "hello" },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true, featureOn: true }), null);
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
 });
 
 test("probe: a dir=req tag is not an anchor (only res replies anchor)", () => {
@@ -139,7 +142,7 @@ test("probe: a dir=req tag is not an anchor (only res replies anchor)", () => {
         { role: "user", content: reqTag },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true, featureOn: true }), null);
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
 });
 
 test("probe: anchor on the LAST element (empty tail) -> null", () => {
@@ -147,7 +150,7 @@ test("probe: anchor on the LAST element (empty tail) -> null", () => {
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true, featureOn: true }), null);
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
 });
 
 test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is rejected", () => {
@@ -162,7 +165,7 @@ test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is 
         { role: "user", content: resContent(2, "quoting the bot verbatim") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true, featureOn: true }), null,
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true }), null,
         "a duplicated res rid (the real reply + a quote) is ambiguous -> reject");
     //  (b) role: the LAST value-start res tag sits on a non-assistant element.
     const roleBad = openaiBody([
@@ -170,7 +173,7 @@ test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is 
         { role: "user", content: resContent(5, "a tool result opening with a stray res tag") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true, featureOn: true }), null,
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true }), null,
         "the anchored element must BE the server reply (assistant), not a user quote");
 });
 
@@ -183,7 +186,7 @@ test("probe: A#F3/B#6 — an envelope body (x_bili_env) never takes the incr arm
         ],
         { x_bili_env: { cmd: "append", anchorRid: 2, entries: [] } },
     );
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true, featureOn: true }), null,
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null,
         "the envelope lane has its own splice pipeline; incr must not arm on it");
 });
 
@@ -193,15 +196,14 @@ test("probe: gates off / lane owned / small body / oversized tail -> null", () =
         { role: "assistant", content: resContent(2, "world") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: false, featureOn: true }), null, "egress plane gate off");
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true, featureOn: false }), null, "feature flag off");
-    assert.equal(probeIncrResend({ gate: baseGate({ pfOwned: true }), bodyText: body, gateOn: true, featureOn: true }), null, "pf lane owns it");
-    assert.equal(probeIncrResend({ gate: baseGate({ pluginLane: true }), bodyText: body, gateOn: true, featureOn: true }), null, "plugin lane");
-    assert.equal(probeIncrResend({ gate: baseGate({ responsesCompact: true }), bodyText: body, gateOn: true, featureOn: true }), null, "compact passthrough");
-    assert.equal(probeIncrResend({ gate: baseGate({ bodyBytes: INCR_MIN_BODY_BYTES - 1 }), bodyText: body, gateOn: true, featureOn: true }), null, "below the 1MiB floor");
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: false }), null, "egress plane gate off");
+    assert.equal(probeIncrResend({ gate: baseGate({ pfOwned: true }), bodyText: body, gateOn: true }), null, "pf lane owns it");
+    assert.equal(probeIncrResend({ gate: baseGate({ pluginLane: true }), bodyText: body, gateOn: true }), null, "plugin lane");
+    assert.equal(probeIncrResend({ gate: baseGate({ responsesCompact: true }), bodyText: body, gateOn: true }), null, "compact passthrough");
+    assert.equal(probeIncrResend({ gate: baseGate({ bodyBytes: INCR_MIN_BODY_BYTES - 1 }), bodyText: body, gateOn: true }), null, "below the 1MiB floor");
     const many = [{ role: "user", content: "hello" }, { role: "assistant", content: resContent(2, "world") }];
     for (let i = 0; i < INCR_MAX_TAIL_ELEMENTS + 1; i++) many.push({ role: "user", content: "x" + i });
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true, featureOn: true }), null, "tail over the cap");
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }), null, "tail over the cap");
 });
 
 test("probe: #7857 identity — no conversation header AND no prompt_cache_key -> null", () => {
@@ -210,7 +212,7 @@ test("probe: #7857 identity — no conversation header AND no prompt_cache_key -
         { role: "assistant", content: resContent(2, "world") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true, featureOn: true }), null, "no identity at all");
+    assert.equal(probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true }), null, "no identity at all");
 });
 
 test("probe: #7857 identity — prompt_cache_key alone is a safe identity when no conversation header", () => {
@@ -222,7 +224,7 @@ test("probe: #7857 identity — prompt_cache_key alone is a safe identity when n
         ],
         { prompt_cache_key: "sess-abc" },
     );
-    const r = probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true, featureOn: true });
+    const r = probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true });
     assert.ok(r !== null, "a prompt_cache_key is a scanned top-level string identity");
     assert.equal(r.hit.anchorRid, 2);
 });
@@ -243,12 +245,12 @@ test("probe: #7857 identity — google rejects pck-alone (googleIdentity does no
         { prompt_cache_key: "sess-abc" },
     );
     assert.equal(
-        probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: false }), bodyText: body, gateOn: true, featureOn: true }),
+        probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: false }), bodyText: body, gateOn: true }),
         null,
         "google pck-alone is rejected (would collide on a constant sessionId)",
     );
     // Contrast: google WITH a real conversation header still arms.
-    const r = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: true }), bodyText: body, gateOn: true, featureOn: true });
+    const r = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: true }), bodyText: body, gateOn: true });
     assert.ok(r !== null, "google with a conversation header arms");
     assert.equal(r.hit.anchorRid, 2);
 });
@@ -261,7 +263,7 @@ test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the led
         { role: "assistant", content: resContent(2, "world") },
         { role: "user", content: "third" },
     ]);
-    const ro = probeIncrResend({ gate: baseGate(), bodyText: o, gateOn: true, featureOn: true });
+    const ro = probeIncrResend({ gate: baseGate(), bodyText: o, gateOn: true });
     assert.ok(ro !== null);
     assert.equal(ro.hit.bodySystemText, "SYS", "openai leading system decoded into bodySystemText");
     assert.equal(ro.hit.anchorIndex, 2, "system(0) user(1) assistant(2)");
@@ -271,7 +273,7 @@ test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the led
         { role: "model", parts: [{ text: resContent(2, "world") }] },
         { role: "user", parts: [{ text: "third" }] },
     ], { systemInstruction: { parts: [{ text: "SYS" }] } });
-    const rg = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: g, gateOn: true, featureOn: true });
+    const rg = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: g, gateOn: true });
     assert.ok(rg !== null);
     assert.equal(rg.hit.bodySystemText, "SYS", "google systemInstruction decoded into bodySystemText");
     // anthropic + responses keep their live system in their own prepare leg -> "".
@@ -280,7 +282,7 @@ test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the led
         { role: "assistant", content: resContent(2, "world") },
         { role: "user", content: "third" },
     ], { system: "SYS" });
-    const ra = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: a, gateOn: true, featureOn: true });
+    const ra = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: a, gateOn: true });
     assert.ok(ra !== null);
     assert.equal(ra.hit.bodySystemText, "", "anthropic system is handled by its prepare leg, not bodySystemText");
 });
@@ -296,7 +298,7 @@ test("probe: all four protocols resolve their conversation array key", () => {
         { role: "model", parts: [{ text: resContent(2, "world") }] },
         { role: "user", parts: [{ text: "third" }] },
     ]);
-    const g = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: gBody, gateOn: true, featureOn: true });
+    const g = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: gBody, gateOn: true });
     assert.ok(g !== null);
     assert.equal(g.hit.arrayKey, "contents");
     assert.equal(g.hit.anchorRid, 2);
@@ -306,7 +308,7 @@ test("probe: all four protocols resolve their conversation array key", () => {
         { role: "assistant", content: resContent(2, "world") },
         { role: "user", content: "third" },
     ]);
-    const r = probeIncrResend({ gate: baseGate({ protocol: "responses" }), bodyText: rBody, gateOn: true, featureOn: true });
+    const r = probeIncrResend({ gate: baseGate({ protocol: "responses" }), bodyText: rBody, gateOn: true });
     assert.ok(r !== null);
     assert.equal(r.hit.arrayKey, "input");
     assert.equal(r.hit.anchorRid, 2);
@@ -316,7 +318,7 @@ test("probe: all four protocols resolve their conversation array key", () => {
         { role: "assistant", content: resContent(2, "world") },
         { role: "user", content: "third" },
     ]);
-    const a = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: aBody, gateOn: true, featureOn: true });
+    const a = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: aBody, gateOn: true });
     assert.ok(a !== null);
     assert.equal(a.hit.arrayKey, "messages");
     assert.equal(a.hit.anchorRid, 2);
@@ -337,7 +339,7 @@ function coreRow(rid: number, id: string, role: "user" | "assistant", text: stri
 const systemRow = (text: string): MockRow => ({ rid: 0, msgid: "egress-system", partNum: 0, tokens: 1, type: "system", bytes: text, role: "system", direction: "req" });
 
 function hitFrom(body: string, protocol: Proto = "openai"): IncrProbeHit {
-    const r = probeIncrResend({ gate: baseGate({ protocol }), bodyText: body, gateOn: true, featureOn: true });
+    const r = probeIncrResend({ gate: baseGate({ protocol }), bodyText: body, gateOn: true });
     assert.ok(r !== null, "probe must hit to build a test hit");
     return r.hit;
 }
@@ -387,7 +389,7 @@ test("assemble: all four protocols decode their tail and rekey onto the ledger s
     }
 });
 
-test("assemble: a STALE anchor (not the ledger's last res rid) -> null", () => {
+test("assemble: a STALE anchor (not the ledger's last res rid) -> throws IncrementalResendError", () => {
     const rows = [
         systemRow("SYS"),
         coreRow(1, "u1", "user", "hello", "req"),
@@ -401,11 +403,14 @@ test("assemble: a STALE anchor (not the ledger's last res rid) -> null", () => {
     ]);
     const hit = hitFrom(body);
     assert.equal(hit.anchorRid, 2);
-    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() });
-    assert.equal(v, null, "stale anchor must degrade to the legacy full parse");
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "stale anchor is a hard fail once engaged (no silent full-parse fallback)",
+    );
 });
 
-test("assemble: anchor rid is not a res row in the ledger -> null", () => {
+test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalResendError", () => {
     const rows = [
         systemRow("SYS"),
         coreRow(1, "u1", "user", "hello", "req"),
@@ -420,8 +425,11 @@ test("assemble: anchor rid is not a res row in the ledger -> null", () => {
     ]);
     const hit = hitFrom(body);
     assert.equal(hit.anchorRid, 7);
-    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() });
-    assert.equal(v, null, "an anchor rid absent from the ledger degrades to legacy");
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "an anchor rid absent from the ledger is a hard fail once engaged",
+    );
 });
 
 test("assemble: empty seed (anchor is the ledger's first content row) -> still assembles", () => {
@@ -441,7 +449,7 @@ test("assemble: empty seed (anchor is the ledger's first content row) -> still a
     assert.deepEqual(v.core.map((m) => m.text), ["world", "third"]);
 });
 
-test("assemble: a tail carrying system content -> null (anchor mis-placed)", () => {
+test("assemble: a tail carrying system content -> throws IncrementalResendError (anchor mis-placed)", () => {
     const rows = [
         systemRow("SYS"),
         coreRow(1, "u1", "user", "hello", "req"),
@@ -454,11 +462,14 @@ test("assemble: a tail carrying system content -> null (anchor mis-placed)", () 
         { role: "user", content: "third" },
     ]);
     const hit = hitFrom(body);
-    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() });
-    assert.equal(v, null, "a system element in the tail means the anchor was mis-placed");
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "a system element in the tail means the anchor was mis-placed — hard fail",
+    );
 });
 
-test("assemble: ledger store unavailable (egressStateView throws) -> null", () => {
+test("assemble: ledger store unavailable (egressStateView throws) -> throws IncrementalResendError", () => {
     const boom = { egressStateView: () => { throw new Error("db down"); } } as unknown as EgressOpLogStore;
     const body = openaiBody([
         { role: "user", content: "hello" },
@@ -466,7 +477,10 @@ test("assemble: ledger store unavailable (egressStateView throws) -> null", () =
         { role: "user", content: "third" },
     ]);
     const hit = hitFrom(body);
-    assert.equal(assembleIncrementalView({ hit, st: boom, sessionId: "s", log: LOG() }), null);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: boom, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+    );
 });
 
 // --- tryAssembleIncrView: lane-side entry guards -----------------------------
@@ -548,7 +562,7 @@ test("integration(openai): a recorded turn's last res rid anchors a re-sent body
             { role: "user", content: "third" },
         ]);
         assert.ok(body.length >= INCR_MIN_BODY_BYTES, "the body must honestly clear the 1MiB floor");
-        const probe = probeIncrResend({ gate: baseGate({ bodyBytes: Buffer.byteLength(body) }), bodyText: body, gateOn: true, featureOn: true });
+        const probe = probeIncrResend({ gate: baseGate({ bodyBytes: Buffer.byteLength(body) }), bodyText: body, gateOn: true });
         assert.ok(probe !== null, "the probe must arm on the echoed res tag");
         assert.equal(probe.hit.anchorRid, lastResRid);
         const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
@@ -584,7 +598,7 @@ test("integration: all four protocols record -> re-send -> probe -> assemble end
                 userEl(proto, "third"),
             ]);
             assert.ok(body.length >= INCR_MIN_BODY_BYTES, `${proto}: body clears the floor`);
-            const probe = probeIncrResend({ gate: baseGate({ protocol: proto, bodyBytes: Buffer.byteLength(body) }), bodyText: body, gateOn: true, featureOn: true });
+            const probe = probeIncrResend({ gate: baseGate({ protocol: proto, bodyBytes: Buffer.byteLength(body) }), bodyText: body, gateOn: true });
             assert.ok(probe !== null, `${proto}: probe arms on the echoed res tag`);
             assert.equal(probe.hit.anchorRid, lastResRid, `${proto}: anchor is the recorded res rid`);
             const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });

@@ -254,7 +254,10 @@ export async function prepareOpenai(
     // proxy channel). The handle.ts probe located the fork anchor by the echoed
     // ACP rid tag and left the conversation array as a null marker; assemble the
     // core from the ledger prefix + the decoded delta tail. undefined => the
-    // legacy full parse below runs, byte-identical to the pre-#8966 behavior.
+    // incremental path does not APPLY (no hit, preflight re-prepare, internal
+    // fallback, or no store) — the legacy full parse below runs, byte-identical
+    // to the pre-#8966 behavior. Once engaged, an assemble failure THROWS
+    // IncrementalResendError (no silent full-parse fallback).
     let incrView: IncrAssembledView | undefined;
     if (incrHit !== undefined) {
         incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });

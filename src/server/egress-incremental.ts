@@ -282,10 +282,9 @@ export function probeIncrResend(opts: {
     readonly gate: IncrGate;
     readonly bodyText: string;
     readonly gateOn: boolean;
-    readonly featureOn: boolean;
 }): IncrProbeResult | null {
-    const { gate, bodyText, gateOn, featureOn } = opts;
-    if (!gateOn || !featureOn) return null;
+    const { gate, bodyText, gateOn } = opts;
+    if (!gateOn) return null;
     if (gate.pfOwned || gate.pluginLane || gate.responsesCompact) return null;
     if (gate.bodyBytes < INCR_MIN_BODY_BYTES) return null;
 
@@ -456,18 +455,32 @@ export interface IncrAssembledView {
  * core then flows through the normal seam (which serves ledger bytes for the
  * request rows and the client bytes for fresh rows) and the record leg.
  */
+/**
+ * #8966: once the incremental path is ENGAGED (the probe returned a hit), a
+ * failure to assemble is a hard error, NOT a silent fallback to the full parse
+ * (AGENTS.md rule 0: no fallback / no retreat). Throwing surfaces the broken
+ * request loudly instead of serving a degraded full parse.
+ */
+export class IncrementalResendError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "IncrementalResendError";
+    }
+}
+
 export function assembleIncrementalView(opts: {
     readonly hit: IncrProbeHit;
     readonly st: EgressOpLogStore;
     readonly sessionId: string;
     readonly log: (level: string, msg: string) => void;
-}): IncrAssembledView | null {
+}): IncrAssembledView {
     const { hit, st, sessionId, log } = opts;
     let view: EgressViewRow[];
     try {
         view = st.egressStateView(sessionId);
-    } catch {
-        return null;
+    } catch (err) {
+        log("error", "[incr] egress state view failed — hard fail");
+        throw new IncrementalResendError(`incremental resend: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // Locate the anchor res row + the ledger's last res rid (view is op_seq ASC).
@@ -485,24 +498,28 @@ export function assembleIncrementalView(opts: {
         }
     }
     if (anchorRowIdx < 0) {
-        log("debug", `[incr] anchor rid ${hit.anchorRid} not a res row in ledger — legacy full parse`);
-        return null;
+        log("error", `[incr] anchor rid ${hit.anchorRid} not a res row in ledger — hard fail`);
+        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a res row in the egress ledger`);
     }
     if (hit.anchorRid !== lastResRid) {
-        log("debug", `[incr] anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastResRid} — stale anchor, legacy full parse`);
-        return null;
+        log("error", `[incr] anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastResRid} — stale anchor, hard fail`);
+        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastResRid} — stale anchor`);
     }
 
     const seed = rebuildCoreFromLog(view.slice(0, anchorRowIdx + 1));
     if (seed === null || seed.length === 0) {
-        log("debug", "[incr] ledger prefix did not rebuild — legacy full parse");
-        return null;
+        log("error", "[incr] ledger prefix did not rebuild — hard fail");
+        throw new IncrementalResendError("incremental resend: the egress ledger prefix did not rebuild into a usable seed");
     }
 
     const tailSpans = hit.elementSpans.slice(hit.anchorIndex + 1);
-    if (tailSpans.length === 0 || tailSpans.length > INCR_MAX_TAIL_ELEMENTS) return null;
+    if (tailSpans.length === 0 || tailSpans.length > INCR_MAX_TAIL_ELEMENTS) {
+        throw new IncrementalResendError(`incremental resend: delta tail element count ${tailSpans.length} is out of the engaged range (1..${INCR_MAX_TAIL_ELEMENTS})`);
+    }
     const rawTailArray = parseTailElements(hit.bodyText, tailSpans, hit.arrayKey);
-    if (rawTailArray === null) return null;
+    if (rawTailArray === null) {
+        throw new IncrementalResendError("incremental resend: the delta tail spans did not parse into a JSON array");
+    }
 
     // F-B (reviewer A2): legacy convention — strip ACP status panels / marker
     // artifacts from the delta tail BEFORE conversion (the pf-lane does the same,
@@ -514,14 +531,17 @@ export function assembleIncrementalView(opts: {
     const tailArray = (tailFrag[hit.arrayKey] as unknown[] | undefined) ?? rawTailArray;
 
     const conv = convertTail(hit.protocol, tailArray);
-    if (conv === null) return null;
+    if (conv === null) {
+        throw new IncrementalResendError("incremental resend: the delta tail did not convert into core messages");
+    }
     // The tail is everything AFTER the last server reply, so it must carry no
     // system content (the system rides the seed/ledger). A system here means
-    // the anchor was mis-placed — bail to the legacy full parse. openai and
-    // google surface it via systemText; anthropic via a system core in msgs.
+    // the anchor was mis-placed — hard fail (no silent full-parse fallback).
+    // openai and google surface it via systemText; anthropic via a system core
+    // in msgs.
     if (conv.systemText.trim() !== "" || conv.msgs.some((m) => m.role === "system")) {
-        log("debug", "[incr] delta tail carries system content — anchor mis-placed, legacy full parse");
-        return null;
+        log("error", "[incr] delta tail carries system content — anchor mis-placed, hard fail");
+        throw new IncrementalResendError("incremental resend: the delta tail carries system content — the rid anchor is mis-placed");
     }
 
     // F-A (reviewer A2): k MUST be the WIRE-ELEMENT offset of the first tail
@@ -546,11 +566,13 @@ export function assembleIncrementalView(opts: {
 
 
 /**
- * Lane-side entry: try to assemble the incremental view for a probe hit. Returns
- * undefined (the caller falls back to its legacy full parse) when the hit is
- * absent, the turn is a preflight re-prepare or an internal-fallback turn (the
- * ledger may have moved since the first prepare — re-decode the real body), the
- * store is unavailable, or any assembleIncrementalView checkpoint fails.
+ * Lane-side entry: assemble the incremental view for a probe hit. Returns
+ * undefined ONLY when the incremental path does not apply (no hit, a preflight
+ * re-prepare or an internal-fallback turn — the ledger may have moved since the
+ * first prepare, so the caller decodes the real body via its normal full-parse
+ * path, or the store is unavailable). Once the path is ENGAGED, a failure to
+ * assemble throws IncrementalResendError — there is NO silent fallback to the
+ * full parse (AGENTS.md rule 0).
  */
 export function tryAssembleIncrView(opts: {
     readonly incrHit: IncrProbeHit | undefined;
@@ -563,5 +585,5 @@ export function tryAssembleIncrView(opts: {
     const { incrHit, isReprepare, internalFallback, st, sessionId, log } = opts;
     if (incrHit === undefined) return undefined;
     if (isReprepare || internalFallback || st === null) return undefined;
-    return assembleIncrementalView({ hit: incrHit, st, sessionId, log }) ?? undefined;
+    return assembleIncrementalView({ hit: incrHit, st, sessionId, log });
 }

@@ -60,7 +60,7 @@ import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordEgr
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
-import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
+import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -366,10 +366,11 @@ export async function prepareResponses(
                     parsed = { ...parsed, input: newInput } as unknown as ResponsesRequestBody;
                     inboundMessageCount = prefix.length + incrView.tailCount;
                     egressIncrActive = true;
-                } catch {
-                    parsed = JSON.parse(incrHit.bodyText) as ResponsesRequestBody;
-                    // F-B (reviewer A2): re-strip the re-decoded full body.
-                    markerCounts = stripRawStage(parsed, "responses");
+                } catch (err) {
+                    // #8966: the incremental path is engaged, so a wire-rebuild
+                    // failure is a hard error — throw, NOT a silent full-parse
+                    // fallback (AGENTS.md rule 0: no fallback / no retreat).
+                    throw new IncrementalResendError(`incremental resend: responses wire rebuild failed — ${err instanceof Error ? err.message : String(err)}`);
                 }
             }
         }

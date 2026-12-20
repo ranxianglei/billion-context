@@ -851,7 +851,6 @@ async function handleRequest(
                 },
                 bodyText,
                 gateOn: egressPlaneGateOn(),
-                featureOn: featureEnabled("egressIncrResend"),
             });
             if (incrResult !== null) {
                 incrHit = incrResult.hit;
