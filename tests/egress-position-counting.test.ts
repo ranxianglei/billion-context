@@ -8,9 +8,13 @@
  * with the first still-unbound prev request row — and CONTENT confirms
  * (contentEq, modulo the record-time tag layer):
  *   - equal      → absorbed (no op): the re-sent tail row IS the recorded row;
- *   - anything   → the row enters FRESH (I). The position path NEVER emits a U:
- *                  a positional bind is an identity guess, and guessing an edit
- *                  out of it is the corruption #8960 retires.
+ *   - differs on a PRE row (rid ABOVE a positive confirmation line, with
+ *                  bindPreRows) → an in-place U: the row is recorded but not yet
+ *                  accepted, so its bytes are NOT frozen — the client's edit
+ *                  updates it (#8960 "allow tail U"); the armed gate exempts
+ *                  exactly this shape (rid > base);
+ *   - differs elsewhere (an accepted/done row, or no confirmation line) → the
+ *                  row enters fresh (I); accepted bytes stay frozen.
  *
  * Scope is deliberately NARROW (the "正面撞 #8955" resolution): only TAIL
  * request rows with no rid. A no-rid request row that is NOT tail (it sits at or
@@ -144,14 +148,15 @@ test("mid-delete: the surviving head absorbs, the shifted row enters fresh (held
     assert.equal(countType(ops, "I"), 1, "the shifted row enters fresh, never a U");
 });
 
-test("a changed tail row enters fresh — position matching never emits U", () => {
-    // The client re-sent the tail with edited content. Position binds nothing
-    // (content differs) → fresh I. The edit is NOT silently applied as a U; an
-    // edit reaches a U only through the rid path, adjudicated by the armed gate.
+test("a changed tail row with NO confirmation line enters fresh — no U", () => {
+    // No matchCutoffRid (base unset / first turn). The position path only U's a
+    // PRE row when a POSITIVE confirmation line exists (rid > cut > 0, the
+    // bindPreRows case). With no line there is nothing to update against, so an
+    // edited tail enters fresh. The confirmed-line case is covered below.
     const prev = [recordedRow(1, "AAA"), recordedRow(2, "BBB")];
     const next = [freshRow("AAA"), freshRow("BBB-EDITED")];
     const ops = upsertEgressRows(prev, next, 2, { contentEq: eq });
-    assert.equal(countType(ops, "U"), 0, "a positional bind never guesses an edit");
+    assert.equal(countType(ops, "U"), 0, "no confirmation line → no in-place update");
     assert.equal(countType(ops, "I"), 1);
     assert.deepEqual(next.map(r => r.rid), [1, 3], "head absorbed, edited tail is fresh above the frontier");
 });
@@ -194,4 +199,49 @@ test("fork cutoff: a tail row never position-binds a post-cut prev row", () => {
     assert.equal(countType(ops, "U"), 0);
     assert.equal(countType(ops, "I"), 1, "the post-cut row enters fresh, never binds the parent tail");
     assert.ok((next[1].rid ?? 0) > 5, "the refused row takes a number above the cut");
+});
+
+// ── #8960 bindPreRows: the unconfirmed tail the production record leg binds ──
+// base = the ack watermark. A tail row ABOVE the line (rid > base) is recorded
+// but NOT yet accepted; bindPreRows lets it position-absorb (and U on an edit)
+// instead of entering a fresh duplicate every re-send.
+
+test("bindPreRows: an unacked tail row absorbs above the confirmation line (no duplicate)", () => {
+    // base=1 — only rid 1 is acked; rids 2,3 are the UNCONFIRMED tail. The client
+    // re-sent its whole conversation; with bindPreRows every tail row absorbs.
+    const prev = [recordedRow(1, "AAA"), recordedRow(2, "BBB"), recordedRow(3, "CCC")];
+    const next = [freshRow("AAA"), freshRow("BBB"), freshRow("CCC")];
+    const ops = upsertEgressRows(prev, next, 3, { contentEq: eq, matchCutoffRid: 1, bindPreRows: true });
+    assert.equal(ops.length, 0, "every re-sent tail row absorbs — no I, no U");
+    assert.deepEqual(next.map(r => r.rid), [1, 2, 3]);
+});
+
+test("bindPreRows: an edited unacked tail row updates in place (U on a PRE row)", () => {
+    // base=1; the client re-sent the tail and edited the last message. rid 3 is
+    // above the line (a PRE row — recorded but not yet accepted), so the edit is
+    // an in-place U, not a fresh duplicate. This is the #8960 "allow tail U"
+    // handling; the armed gate exempts exactly this shape (rid > base).
+    const prev = [recordedRow(1, "AAA"), recordedRow(2, "BBB"), recordedRow(3, "CCC")];
+    const next = [freshRow("AAA"), freshRow("BBB"), freshRow("CCC-EDITED")];
+    const ops = upsertEgressRows(prev, next, 3, { contentEq: eq, matchCutoffRid: 1, bindPreRows: true });
+    assert.equal(countType(ops, "U"), 1, "the edited PRE row is updated in place");
+    assert.equal(countType(ops, "I"), 0, "no fresh duplicate row");
+    const u = ops.find(op => op.type === "U");
+    assert.equal(u?.rid, 3, "the U targets the PRE row's rid");
+    assert.equal(u?.bytes, "CCC-EDITED");
+    assert.deepEqual(next.map(r => r.rid), [1, 2, 3]);
+});
+
+test("bindPreRows: an edited ACCEPTED row (at/below the line) stays frozen — fresh I, no U", () => {
+    // base=3 — every row is ACCEPTED (acked). The client re-sent with the last
+    // message edited. Accepted bytes are frozen: the edit enters a fresh row, it
+    // is NOT a U (the 2026-12-18 freeze ruling still holds for accepted rows).
+    const prev = [recordedRow(1, "AAA"), recordedRow(2, "BBB"), recordedRow(3, "CCC")];
+    const next = [freshRow("AAA"), freshRow("BBB"), freshRow("CCC-EDITED")];
+    const ops = upsertEgressRows(prev, next, 3, { contentEq: eq, matchCutoffRid: 3, bindPreRows: true });
+    assert.equal(countType(ops, "U"), 0, "an accepted row is never U'd");
+    assert.equal(countType(ops, "I"), 1, "the edit enters fresh");
+    assert.equal(next[0].rid, 1);
+    assert.equal(next[1].rid, 2);
+    assert.ok((next[2].rid ?? 0) > 3, "the edited accepted row is fresh above the frontier");
 });
