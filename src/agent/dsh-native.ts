@@ -3214,7 +3214,9 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 init.body = JSON.stringify(env);
                 if (envelopeStampedFor !== attr.sid) {
                     envelopeStampedFor = attr.sid;
-                    persistClientEvent(`dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`);
+                    persistClientEvent("x_bili_env" in env
+                        ? `dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`
+                        : `dsh-envelope-new: anchor-body mode — forwarding the ordinary body on ${fmt} wire (no envelope); resend detection is shared with the proxy channel (#8989)`);
                 }
                 return;
             }

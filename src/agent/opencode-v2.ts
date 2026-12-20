@@ -517,13 +517,15 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                 return;
             }
             // The stamped x-bili-msg-ids header rides along (replaceRequestPayload
-            // preserves it) but is INERT: the server pins from the envelope
-            // (envPinHandoff overwrites the legacy ids). One line per session,
-            // never per turn.
+            // preserves it). In envelope mode it is INERT (the server pins from
+            // the envelope, envPinHandoff overwrites the legacy ids); in anchor
+            // mode it stays a live id channel. One line per session, never per turn.
             replaceRequestPayload(e, JSON.stringify(env));
             if (!envelopeStampedSids.has(sid)) {
                 envelopeStampedSids.add(sid);
-                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (minimal body) — the server pins from the envelope; legacy x-bili-msg-ids header stays inert`);
+                logHostEvent("info", "[native-client]", "x_bili_env" in env
+                    ? `[bili-opencode] envelope: switched to x_bili_env (minimal body) — the server pins from the envelope; legacy x-bili-msg-ids header stays inert`
+                    : `[bili-opencode] anchor-body: forwarding the ordinary body (no envelope) — resend detection is shared with the proxy channel (#8989); the x-bili-msg-ids header rides along as a live id channel`);
             }
         };
 

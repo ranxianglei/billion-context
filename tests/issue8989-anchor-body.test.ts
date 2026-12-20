@@ -53,6 +53,26 @@ test("unit: anchor-body mode returns the payload verbatim (no x_bili_env)", () =
     }
 });
 
+test("unit: anchor-body mode is OFF by default — the envelope path is unchanged (additive flag)", () => {
+    const saved = EGRESS_KEYS.map((k) => [k, process.env[k]] as const);
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "1";
+    process.env.BILI_ROLLOUT_PLUGIN_ANCHOR_BODY = "0";
+    try {
+        const attach = createEnvelopeAttach();
+        // detectWireFormat resolves this to "anthropic" (messages array + a
+        // top-level system), so the envelope path runs to completion and the
+        // test proves the FLAG — not the wire — is what changes behavior.
+        const payload = { model: MODEL, system: "sys", messages: [{ role: "user", content: "hi" }] };
+        const entries = [{ id: "m1", msg: { role: "user", content: "hi" } }];
+        const out = attach.attach(payload, "sid-neg", () => entries);
+        assert.notEqual(out, payload, "anchor-body off must NOT forward the payload verbatim");
+        assert.ok(out !== undefined && "x_bili_env" in out, "anchor-body off must shape the x_bili_env envelope");
+    } finally {
+        for (const [k, v] of saved) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+});
+
 test("integration: plugin plain body is recorded; in-flight resend is 400 (shared tailKey)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "issue8989-"));
     const saved = [...EGRESS_KEYS, "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"].map((k) => [k, process.env[k]] as const);
@@ -126,7 +146,7 @@ test("integration: plugin plain body is recorded; in-flight resend is 400 (share
         const r1 = await post(BODY);
         assert.equal(r1.status, 200, "plain plugin body must be accepted: " + r1.text.slice(0, 200));
         assert.ok(r1.ack !== null && /^\d+$/.test(r1.ack), "a plain plugin body must still earn an x-bili-ack, got " + r1.ack);
-        assert.ok(r1.text.includes("<acp dir="), "the response must carry a server-dispatched rid tag");
+        assert.ok(r1.text.includes("\x3cacp dir="), "the response must carry a server-dispatched rid tag");
         await settle();
         const dbPath = join(dir, "sessions", "index.db");
         const countRows = (): number => {

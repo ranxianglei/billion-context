@@ -371,7 +371,9 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
             init.body = JSON.stringify(env);
             if (!v1EnvelopeStampedSids.has(sid)) {
                 v1EnvelopeStampedSids.add(sid);
-                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (anthropic/openai wire) — legacy x-bili-msg-ids stamp disabled for this conversation`);
+                logHostEvent("info", "[native-client]", "x_bili_env" in env
+                    ? `[bili-opencode] envelope: switched to x_bili_env (anthropic/openai wire) — legacy x-bili-msg-ids stamp disabled for this conversation`
+                    : `[bili-opencode] anchor-body: forwarding the ordinary body (anthropic/openai wire, no envelope) — resend detection is shared with the proxy channel (#8989)`);
             }
             return;
         }
