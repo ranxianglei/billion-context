@@ -69,7 +69,7 @@ import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoMo
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
+import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
@@ -1570,6 +1570,15 @@ async function handleRequest(
         const opencodeTitleSidecar = isOpencodeTitleRequest(protocol, parsed)
             && (typeof req.headers["user-agent"] === "string"
                 && req.headers["user-agent"].startsWith("opencode/"));
+        // #8974: zcode's title/compact/web-search sidecars share the MAIN
+        // session's x-session-id with a host-sized budget, so every body
+        // heuristic misses them and they pollute the main session's
+        // history/usage. zcode labels EVERY request with its own purpose
+        // (x-zcode-query-source); the allowlisted side values are the
+        // client's own categorical declaration — the same trust tier as
+        // CodeBuddy's x-compaction above. Per-value evidence: the
+        // isZcodeAuxRequest doc comment in src/server/side-request.ts.
+        const zcodeAuxSidecar = isZcodeAuxRequest(req.headers);
         const sideRequestLike = !countTokens && !responsesCompact && protocol !== null
             && (isSideRequest(parsed, declaredPiMainTurn ? "main" : sideAgent, declaredPurpose)
                 // #2503: dsh title sidecar — its output budget grew past the
@@ -1608,6 +1617,7 @@ async function handleRequest(
                  || gooseSingleShotSidecar
                  || codebuddyCompactionSidecar
                  || opencodeTitleSidecar
+                 || zcodeAuxSidecar
                  || (pluginAgentHeader(req.headers) !== undefined && sideAgent !== "main"
                      && req.headers["x-bili-ws-lane"] === undefined
                      && hasLeakedBiliToolsOnly(parsed)
@@ -1701,16 +1711,21 @@ async function handleRequest(
         const zcodeMemory = zcodeParentIdentity?.clientProvided
             ? zcodeMemoryConversation(zcodeParentIdentity.value, req.headers)
             : undefined;
-        // #7439 worklist — Qoder side tasks (agent/webfetch/hook summary) reuse
-        // the parent x-session-id and are tagged only in body
-        // metadata.business_type; give each its own |aux: lane (zcode-memory
-        // pattern) so they don't merge into the parent conversation. Responses
-        // wire only; plain Task subagents carry no wire marker.
+        // #7439/#8974 — Qoder side tasks and subagents reuse the parent
+        // x-session-id and are tagged only in body metadata: side tasks via
+        // business_type (webfetch_summary/hook_prompt/prompt_suggestion) get
+        // their own |aux: lane (zcode-memory pattern); subagents via
+        // sub_task="agent_sub_<type>" get their own |sub: lane (#970
+        // convention). Responses wire only. Verified against worker-runtime
+        // 1.1.112 (minified source, inspected 2026-12-20); the old "plain subagents carry no
+        // wire marker" line was a 1.1.95 field mix-up.
+        const qoderRequestSetId = req.headers["x-request-set-id"];
         const qoderSideTask = protocol === "responses"
             ? qoderSideTaskConversation(
                 (responsesIdentity?.value
                     ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader)) ?? "",
                 parsed,
+                typeof qoderRequestSetId === "string" ? qoderRequestSetId : undefined,
             )
             : undefined;
         const auxSidecar = zcodeMemory ?? qoderSideTask;
@@ -1876,14 +1891,18 @@ async function handleRequest(
         const personaForked = rawPersonaIdentity !== undefined && conversation !== rawPersonaIdentity;
         // #2170 measure 4: stamp sessions deliberately namespaced onto a
         // `|sub:` key — #970 claude subagents, #1916/#1307/#1314 dsh persona-
-        // fork reviews, codex/claude-over-Responses instructions personas —
-        // so the split-session canary can tell a DESIGNED split from the
-        // #2165 drift shape (see splitSessionWarnings in src/session.ts).
-        // personaForked covers the anthropic/openai/google wires plus
-        // dsh-over-Responses (#2203/#2730); the explicit responses clause
-        // below stays for the codex/claude instructions personas (codexTurn
-        // keys verbatim and must not count).
-        const designNamespaced = zcodeMemory !== undefined || personaForked
+        // fork reviews, codex/claude-over-Responses instructions personas,
+        // #8974 qoder side/sub lanes — so the split-session canary can tell a
+        // DESIGNED split from the #2165 drift shape (see splitSessionWarnings
+        // in src/session.ts). personaForked covers the anthropic/openai/google
+        // wires plus dsh-over-Responses (#2203/#2730); the explicit responses
+        // clause below stays for the codex/claude instructions personas
+        // (codexTurn keys verbatim and must not count). qoderSideTask is its
+        // own clause because qoder's |sub: subagent lane rides the responses
+        // wire where rawPersonaIdentity is undefined, so personaForked never
+        // fires for it and the canary would misread the designed split as #2165
+        // drift.
+        const designNamespaced = zcodeMemory !== undefined || qoderSideTask !== undefined || personaForked
             || (protocol === "responses"
                 && codexTurn === undefined
                 && instructionsFingerprintApplies(req.headers, opts.personaSplit === false)
@@ -3030,7 +3049,7 @@ async function handleRequest(
         // the #388 passthrough (kernel state untouched) like every other
         // recognized side request.
         const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
-            || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || opencodeTitleSidecar;
+            || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || opencodeTitleSidecar || zcodeAuxSidecar;
         // #388/#2157 follow-up: side requests must not touch kernel state under
         // a public-fork receipt either. The receipt's first-request check above
         // has already accepted this request (inherited prefix matched, or live
@@ -3054,7 +3073,7 @@ async function handleRequest(
         // #2500 server-tool utility shape) diverts under a receipt.
         // #2170 measure 1: the decision itself is resolveSideLane() (pure,
         // truth-table-tested); demotedSide ⊆ lane==="side" by construction.
-        const sideLane = resolveSideLane({ countTokens, responsesCompact, protocol, stripApplied: demotedSide, sideIntent, requestAgent, sideLabel: declaredPurpose !== undefined ? `declared purpose=${declaredPurpose} (#6880)` : serverToolUtility ? "server-tool utility call (#2500)" : structuredOutputUtility ? "structured-output utility call (#5073)" : audioOutputUtility ? "audio-output utility call (#6636)" : dshTitleSidecar ? "dsh title-gen sidecar (#2503)" : dshReviewSidecar ? "dsh auto-review sidecar (#4438)" : dshSingleShotSidecar ? "dsh single-shot sidecar (#5656)" : ccTitleSidecar ? "claude-code title-gen sidecar (#5135)" : grokAuxSidecar ? "grok auxiliary sidecar (#6884)" : mcodeTitleSidecar ? "mcode title sidecar (#6884)" : mcodeOneShotSidecar ? "mcode one-shot aux sidecar (#6884)" : gooseSingleShotSidecar ? "goose single-shot sidecar (#6884)" : codebuddyCompactionSidecar ? "codebuddy compaction sidecar (#6884)" : opencodeTitleSidecar ? "opencode title-gen sidecar (#6884)" : undefined });
+        const sideLane = resolveSideLane({ countTokens, responsesCompact, protocol, stripApplied: demotedSide, sideIntent, requestAgent, sideLabel: declaredPurpose !== undefined ? `declared purpose=${declaredPurpose} (#6880)` : serverToolUtility ? "server-tool utility call (#2500)" : structuredOutputUtility ? "structured-output utility call (#5073)" : audioOutputUtility ? "audio-output utility call (#6636)" : dshTitleSidecar ? "dsh title-gen sidecar (#2503)" : dshReviewSidecar ? "dsh auto-review sidecar (#4438)" : dshSingleShotSidecar ? "dsh single-shot sidecar (#5656)" : ccTitleSidecar ? "claude-code title-gen sidecar (#5135)" : grokAuxSidecar ? "grok auxiliary sidecar (#6884)" : mcodeTitleSidecar ? "mcode title sidecar (#6884)" : mcodeOneShotSidecar ? "mcode one-shot aux sidecar (#6884)" : gooseSingleShotSidecar ? "goose single-shot sidecar (#6884)" : codebuddyCompactionSidecar ? "codebuddy compaction sidecar (#6884)" : opencodeTitleSidecar ? "opencode title-gen sidecar (#6884)" : zcodeAuxSidecar ? "zcode aux sidecar (#8974)" : undefined });
         if (sideLane.lane === "side") {
             // #554: the passthrough below skips EVERY input-side guard by design
             // (#388) — a full-history side request over the window is a
