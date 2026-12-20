@@ -626,7 +626,7 @@ interface PluginWireMetadata {
 
 /** Capture the raw request's snapshot evidence before prepare mutates its
  *  parsed view. Only these scalars need to survive forwarding. */
-export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown): PluginWireMetadata {
+export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, precomputedWireHash?: string): PluginWireMetadata {
     let textComparable = false;
     try {
         if (parsedWire !== null && typeof parsedWire === "object") {
@@ -656,7 +656,7 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown):
     } catch {
         textComparable = false;
     }
-    return { wireHash: createHash("sha256").update(rawWire).digest("hex"), textComparable };
+    return { wireHash: precomputedWireHash ?? createHash("sha256").update(rawWire).digest("hex"), textComparable };
 }
 
 /** Keep the last prepare()'s view for a plugin session so tool-API execution

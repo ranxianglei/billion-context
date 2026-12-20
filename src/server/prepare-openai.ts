@@ -306,14 +306,21 @@ export async function prepareOpenai(
         // #8966: the conversation rides the assembled ledger-prefix + delta-tail
         // view (converted below); the re-sent body is never fully decoded.
         inboundMessageCount = incrView.seedCount + incrView.tailCount;
-    } else if (bodyParseDeferred && !Array.isArray(parsed.messages) && bodyText !== undefined) {
-        const full = JSON.parse(bodyText) as OpenAIRequestBody;
-        parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
-        inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
+    } else if (bodyParseDeferred && !Array.isArray(parsed.messages)) {
+        // Legacy: bodyText is the in-memory full body. Streaming incr arm: the
+        // probe left bodyText undefined and retained the real bytes in its body
+        // source (disk spill) — decode from there so a re-prepare / internal-
+        // fallback turn still materializes the conversation (never the marker).
+        const text = bodyText !== undefined ? bodyText : incrHit !== undefined ? await incrHit.body.fullText() : undefined;
+        if (text !== undefined) {
+            const full = JSON.parse(text) as OpenAIRequestBody;
+            parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
+            inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
+        }
     }
     // Full-body text for the whole-wire image accounting (window-only bodies
     // would under-count pre-existing images).
-    const reserveBody: OpenAIRequestBody | string = wpHit !== undefined && wpFullText !== undefined ? wpFullText : incrHit !== undefined ? incrHit.bodyText : parsed;
+    const reserveBody: OpenAIRequestBody | string = wpHit !== undefined && wpFullText !== undefined ? wpFullText : incrHit !== undefined ? await incrHit.body.imageReserveText("openai") : parsed;
     let wpSeedSystemText = "";
     let wpTurnStrip: RawStripCounts | undefined;
     // On a watermark hit no walk runs this turn — the cached counts describe
@@ -1132,7 +1139,7 @@ export async function prepareOpenai(
         if (incrHit !== undefined && !Array.isArray(rebuiltMessages)) {
             // Strip the re-decoded bytes so echoed ACP panels / marker reports
             // can't leak upstream — same #7884 invariant as the F-B re-decode.
-            const reb = JSON.parse(incrHit.bodyText) as OpenAIRequestBody;
+            const reb = JSON.parse(await incrHit.body.fullText()) as OpenAIRequestBody;
             stripRawStage(reb, "openai");
             rebuiltMessages = reb.messages;
         }

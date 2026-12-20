@@ -323,7 +323,7 @@ export async function prepareAnthropic(
                 // marker, so re-decode the real body before the legacy
                 // conversion below. (An ENGAGED assemble failure throws
                 // IncrementalResendError; it does not reach this branch.)
-                parsed = JSON.parse(incrHit.bodyText) as AnthropicRequestBody;
+                parsed = JSON.parse(await incrHit.body.fullText()) as AnthropicRequestBody;
                 // F-B (reviewer A2): the initial stripRawStage ran on the null-marker
                 // synth (a no-op); re-strip the re-decoded full body so echoed ACP
                 // panels / marker reports can't leak to the model or the ledger
@@ -958,7 +958,7 @@ export async function prepareAnthropic(
         if (incrHit !== undefined && !Array.isArray(rebuiltMessages)) {
             // Strip the re-decoded bytes so echoed ACP panels / marker reports
             // can't leak upstream — same #7884 invariant as the F-B re-decode.
-            const reb = JSON.parse(incrHit.bodyText) as AnthropicRequestBody;
+            const reb = JSON.parse(await incrHit.body.fullText()) as AnthropicRequestBody;
             stripRawStage(reb, "anthropic");
             rebuiltMessages = reb.messages;
         }

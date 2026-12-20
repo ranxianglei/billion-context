@@ -347,7 +347,7 @@ export async function prepareResponses(
         if (incrHit !== undefined) {
             const incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
             if (incrView === undefined) {
-                parsed = JSON.parse(incrHit.bodyText) as ResponsesRequestBody;
+                parsed = JSON.parse(await incrHit.body.fullText()) as ResponsesRequestBody;
                 // F-B (reviewer A2): re-strip the re-decoded full body (the initial
                 // stripRawStage ran on the null-marker synth, a no-op).
                 markerCounts = stripRawStage(parsed, "responses");
@@ -1001,7 +1001,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         if (incrHit !== undefined && !Array.isArray(rebuiltInput) && typeof rebuiltInput !== "string") {
             // Strip the re-decoded bytes so echoed ACP panels / marker reports
             // can't leak upstream — same #7884 invariant as the F-B re-decode.
-            const reb = JSON.parse(incrHit.bodyText) as ResponsesRequestBody;
+            const reb = JSON.parse(await incrHit.body.fullText()) as ResponsesRequestBody;
             stripRawStage(reb, "responses");
             rebuiltInput = reb.input;
         }

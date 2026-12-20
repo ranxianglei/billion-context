@@ -227,7 +227,7 @@ export async function prepareGoogle(
                 // marker, so re-decode the real body before the legacy
                 // conversion below. (An ENGAGED assemble failure throws
                 // IncrementalResendError; it does not reach this branch.)
-                parsed = JSON.parse(incrHit.bodyText) as GoogleRequestBody;
+                parsed = JSON.parse(await incrHit.body.fullText()) as GoogleRequestBody;
                 // F-B (reviewer A2): re-strip the re-decoded full body (the initial
                 // stripRawStage ran on the null-marker synth, a no-op) so echoed ACP
                 // panels / marker reports can't leak to the model or the ledger.
@@ -717,7 +717,7 @@ export async function prepareGoogle(
         if (incrHit !== undefined && rebuiltContents.length === 0) {
             // Strip the re-decoded bytes so echoed ACP panels / marker reports
             // can't leak upstream — same #7884 invariant as the F-B re-decode.
-            const reb = JSON.parse(incrHit.bodyText) as GoogleRequestBody;
+            const reb = JSON.parse(await incrHit.body.fullText()) as GoogleRequestBody;
             stripRawStage(reb, "google");
             rebuiltContents = reb.contents;
         }

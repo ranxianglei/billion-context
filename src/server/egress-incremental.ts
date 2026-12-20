@@ -59,7 +59,59 @@ const ACP_OPEN = "<acp";
 const ACP_CLOSE = "</acp>";
 /** dir attribute inside a raw (JSON-escaped) tag: matches dir="res" and the
  *  wire-escaped dir=\"res\". */
-const RES_DIR_ATTR_RE = /\bdir=\\?"res\\?"/;
+export const RES_DIR_ATTR_RE = /\bdir=\\?"res\\?"/;
+
+/** A value-start `dir="res"` ACP tag located in the raw body. */
+export interface ResTag {
+    readonly rid: number;
+    /** byte/char offset of the `<acp` start in the body source. */
+    readonly pos: number;
+}
+
+/**
+ * The body a probe / assembly slices. Two implementations:
+ *  - legacyIncrBodySource(text): the pre-streaming path, offsets are UTF-16
+ *    code units into `text` (what scanMessagesSpans produces).
+ *  - the streaming SpillBodySource (body-stream.ts): offsets are BYTE offsets
+ *    into the decompressed body (what StreamSpanScanner produces); sliceText
+ *    reads the range back from the on-disk spill so the prefix never enters the
+ *    heap (#8966 direction 4 — 边读边丢).
+ * Every consumer below goes through sliceText/fullText, never a raw string, so
+ * both sources are byte-identical for their own offset space.
+ */
+export interface IncrBodySource {
+    readonly totalBytes: number;
+    /** Decode the range [start,end) (this source's offset space) to a string. */
+    sliceText(start: number, end: number): string;
+    /** The whole body as a string (rare fallback: F-C reparse, image reserve). */
+    fullText(): Promise<string>;
+    /** The whole body as a Buffer (defensive ensureBodyBuffer path). */
+    materialize(): Promise<Buffer>;
+    /** reserveBody for imageReserveFor: "" when the streaming image probe
+     *  missed (imageTokensInRawBody would return 0), else the full text so the
+     *  exact count can be parsed. */
+    imageReserveText(protocol: WireProtocol): Promise<string>;
+}
+
+/** Wrap an in-memory string as an IncrBodySource (legacy full-parse path). */
+export function legacyIncrBodySource(text: string): IncrBodySource {
+    return {
+        totalBytes: Buffer.byteLength(text, "utf8"),
+        sliceText: (start, end) => text.slice(start, end),
+        fullText: async () => text,
+        materialize: async () => Buffer.from(text, "utf8"),
+        imageReserveText: async () => text,
+    };
+}
+
+/** A protocol-independent top-level scan: the conversation-array element spans
+ *  + every top-level field span. Produced either by scanMessagesSpans (legacy)
+ *  or StreamSpanScanner+selectProbeView (streaming). */
+export interface ProbeScanView {
+    readonly total: number;
+    readonly fieldSpans: ReadonlyMap<string, RawSpan>;
+    readonly messageSpans: readonly RawSpan[];
+}
 
 /** Conversation-array key per wire protocol. */
 export function incrArrayKey(protocol: WireProtocol): string {
@@ -85,8 +137,15 @@ export interface IncrProbeHit {
     readonly arrayKey: string;
     /** Raw span of every top-level element, in wire order. */
     readonly elementSpans: readonly RawSpan[];
-    /** The full body text (kept so the prepare leg can slice the tail). */
-    readonly bodyText: string;
+    /** The body source the prepare leg slices the tail from. Legacy path:
+     *  an in-memory string (UTF-16 offsets). Streaming path: a disk spill
+     *  (byte offsets) so the prefix never enters the heap. */
+    readonly body: IncrBodySource;
+    /** true when the streaming image probe matched an image marker — the lane
+     *  then reserves the exact image count from the full body; a miss reserves
+     *  nothing (imageTokensInRawBody would return 0). Legacy path: always
+     *  true (the full text is already in memory). */
+    readonly imageProbeHit: boolean;
     readonly protocol: WireProtocol;
     /** The CURRENT body system prompt (what the client sent this turn), decoded
      *  in the probe. The incr arm serves THIS, not the ledger's system row
@@ -99,7 +158,7 @@ export interface IncrProbeHit {
 /** The synthetic top-level body the probe hands back in place of a full
  *  parse: every scalar top-level field decoded, the conversation array set to
  *  null (the deliberately-unparsed marker, same as synthesizeTopLevel). */
-interface IncrProbeResult {
+export interface IncrProbeResult {
     readonly hit: IncrProbeHit;
     readonly synth: Record<string, unknown>;
 }
@@ -139,7 +198,7 @@ function isUnescapedQuote(s: string, qpos: number): boolean {
  *  byte position in wire order. The caller needs ALL of them, not just the
  *  last: an anchor rid that appears more than once is ambiguous (a quote
  *  carries a copy) and is rejected. */
-function scanResTags(bodyText: string): Array<{ rid: number; pos: number }> {
+export function scanResTags(bodyText: string): ResTag[] {
     const tags: Array<{ rid: number; pos: number }> = [];
     let idx = bodyText.indexOf(ACP_OPEN);
     while (idx !== -1) {
@@ -168,9 +227,9 @@ function scanResTags(bodyText: string): Array<{ rid: number; pos: number }> {
  *  with the echoed tag — would otherwise steal the anchor and silently drop
  *  every message between the real reply and the quote (reviewer A#F2 / B#2).
  *  Require the anchored element's role to be the protocol's server-reply role. */
-function anchorElementIsServerReply(bodyText: string, span: RawSpan, protocol: WireProtocol): boolean {
+function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
     try {
-        const el = JSON.parse(bodyText.slice(span.start, span.end)) as { role?: unknown };
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };
         if (el === null || typeof el !== "object") return false;
         return el.role === (protocol === "google" ? "model" : "assistant");
     } catch {
@@ -191,7 +250,7 @@ function anchorElementIsServerReply(bodyText: string, span: RawSpan, protocol: W
  *  rejects to the legacy full parse rather than serve a wrong system. */
 function extractBodySystemText(
     protocol: WireProtocol,
-    bodyText: string,
+    body: IncrBodySource,
     messageSpans: readonly RawSpan[],
     synth: Record<string, unknown>,
 ): string | null {
@@ -200,7 +259,7 @@ function extractBodySystemText(
         for (const span of messageSpans) {
             let el: { role?: unknown };
             try {
-                el = JSON.parse(bodyText.slice(span.start, span.end)) as { role?: unknown };
+                el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };
             } catch {
                 return null; // uncertain — reject to legacy
             }
@@ -211,7 +270,7 @@ function extractBodySystemText(
             }
         }
         if (leadSpans.length === 0) return "";
-        const leadMsgs = parseTailElements(bodyText, leadSpans, "messages");
+        const leadMsgs = parseTailElements(body, leadSpans, "messages");
         if (leadMsgs === null) return null;
         try {
             return openaiToCore({ messages: leadMsgs } as unknown as OpenAIRequestBody, { egressPlaneOn: true }).systemText;
@@ -254,12 +313,12 @@ function findElementIndex(spans: readonly RawSpan[], pos: number): number {
 /** Decode the top-level scalar fields from a scan, leaving the conversation
  *  array as a null marker (mirrors synthesizeTopLevel, reusing the probe's
  *  scan so the body is walked once). */
-function synthFromScan(bodyText: string, scan: FastpathScanResult, arrayKey: string): Record<string, unknown> | null {
+function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: string): Record<string, unknown> | null {
     const out: Record<string, unknown> = {};
-    for (const [key, span] of scan.fieldSpans) {
+    for (const [key, span] of view.fieldSpans) {
         if (key === arrayKey) continue;
         try {
-            out[key] = JSON.parse(bodyText.slice(span.start, span.end));
+            out[key] = JSON.parse(body.sliceText(span.start, span.end));
         } catch {
             return null;
         }
@@ -269,34 +328,36 @@ function synthFromScan(bodyText: string, scan: FastpathScanResult, arrayKey: str
 }
 
 /**
- * Probe a raw body for a rid fork anchor. Returns the hit + the synthetic
- * top-level body (conversation array = null) on success, or null when any gate
- * fails, the body is not scannable, no value-start res tag is present, the tag
- * is not inside a decodable element, or the delta tail is empty/oversized.
- *
- * The caller (handle) on a hit: uses `synth` as `parsed`, marks the body
- * deferred, and carries `hit` into the lane prepare so it can decode only the
- * tail. On null the caller does the legacy full JSON.parse — byte-identical.
+ * Probe a raw body for a rid fork anchor from an ALREADY-CAPTURED scan + tag
+ * set. This is the shared core: the legacy path (probeIncrResend) feeds it a
+ * scanMessagesSpans result + scanResTags over an in-memory string; the
+ * streaming path (body-stream.ts) feeds it a StreamSpanScanner result + a
+ * disk-spill body source so the prefix never enters the heap (#8966 dir 1/4).
+ * Returns the hit + the synthetic top-level body (conversation array = null)
+ * on success, or null when any gate fails. On null the caller does the legacy
+ * full JSON.parse — byte-identical.
  */
-export function probeIncrResend(opts: {
+export function probeFromScan(opts: {
     readonly gate: IncrGate;
-    readonly bodyText: string;
     readonly gateOn: boolean;
+    readonly view: ProbeScanView;
+    readonly tags: readonly ResTag[];
+    readonly body: IncrBodySource;
+    readonly imageProbeHit: boolean;
 }): IncrProbeResult | null {
-    const { gate, bodyText, gateOn } = opts;
+    const { gate, gateOn, view, tags, body, imageProbeHit } = opts;
     if (!gateOn) return null;
     if (gate.pfOwned || gate.pluginLane || gate.responsesCompact) return null;
     if (gate.bodyBytes < INCR_MIN_BODY_BYTES) return null;
+    if (view.total === 0) return null;
 
     const arrayKey = incrArrayKey(gate.protocol);
-    const scan = scanMessagesSpans(bodyText, "all", arrayKey);
-    if (scan === null || scan.total === 0) return null;
 
     // #8966 reviewer A#F3 / B#6: the envelope lane is body-driven (x_bili_env)
     // with its own append/splice pipeline. An envelope body that also carries a
     // real conversation array must NOT take the incr arm — its splice would be
     // silently discarded when a later checkpoint bails to the full re-parse.
-    if (scan.fieldSpans.has("x_bili_env")) return null;
+    if (view.fieldSpans.has("x_bili_env")) return null;
 
     // #7857 identity safety: deferring leaves the conversation array as a null
     // marker, which a first-user-message content fingerprint cannot read (it
@@ -308,24 +369,24 @@ export function probeIncrResend(opts: {
         // identity the way openai/anthropic/responses do (they call
         // preferPromptCacheKeyIdentity; google uses v1ConvId ?? googleSignal only).
         // A google request armed by pck alone gets a CONSTANT content-fingerprint
-        // sessionId (the synth body's contents is a null marker → hashId("default")),
+        // sessionId (the synth body's contents is a null marker -> hashId("default")),
         // so two such conversations would collide onto one shared egress ledger
         // (cross-conversation read). Require a real conversation header for google
         // so the probe gate stays in sync with googleIdentity; pck-alone google
         // falls back to the byte-exact legacy full parse.
         if (gate.protocol === "google") return null;
-        const pckSpan = scan.fieldSpans.get("prompt_cache_key");
+        const pckSpan = view.fieldSpans.get("prompt_cache_key");
         let pck = "";
         if (pckSpan !== undefined) {
             try {
-                const v = JSON.parse(bodyText.slice(pckSpan.start, pckSpan.end));
+                const v = JSON.parse(body.sliceText(pckSpan.start, pckSpan.end));
                 if (typeof v === "string") pck = v;
             } catch { /* not a decodable string — no identity */ }
         }
         if (pck.trim() === "") return null;
     }
 
-    const synth = synthFromScan(bodyText, scan, arrayKey);
+    const synth = synthFromScan(body, view, arrayKey);
     if (synth === null) return null;
 
     // Anchor = the LAST value-start res tag. Require it to be unambiguous (the
@@ -333,34 +394,34 @@ export function probeIncrResend(opts: {
     // to sit on the server-reply element itself (A#F2 / B#2: a later element
     // quoting the res tag at value-start would otherwise steal the anchor and
     // silently drop the messages between the real reply and the quote).
-    const tags = scanResTags(bodyText);
     if (tags.length === 0) return null;
     const tag = tags[tags.length - 1];
     let sameRid = 0;
     for (const t of tags) if (t.rid === tag.rid) sameRid++;
     if (sameRid !== 1) return null;
 
-    const anchorIndex = findElementIndex(scan.messageSpans, tag.pos);
+    const anchorIndex = findElementIndex(view.messageSpans, tag.pos);
     if (anchorIndex < 0) return null;
-    if (!anchorElementIsServerReply(bodyText, scan.messageSpans[anchorIndex], gate.protocol)) return null;
+    if (!anchorElementIsServerReply(body, view.messageSpans[anchorIndex], gate.protocol)) return null;
 
-    const tailCount = scan.total - (anchorIndex + 1);
+    const tailCount = view.total - (anchorIndex + 1);
     if (tailCount <= 0 || tailCount > INCR_MAX_TAIL_ELEMENTS) return null;
 
     // A#F1 / B#3: serve the CURRENT body system (the client's), not the ledger's
     // system row (the previous turn's post-injection outbound, which would freeze
     // stale and double-inject). null = uncertain, reject to the legacy full parse.
-    const bodySystemText = extractBodySystemText(gate.protocol, bodyText, scan.messageSpans, synth);
+    const bodySystemText = extractBodySystemText(gate.protocol, body, view.messageSpans, synth);
     if (bodySystemText === null) return null;
 
     return {
         hit: {
             anchorRid: tag.rid,
             anchorIndex,
-            total: scan.total,
+            total: view.total,
             arrayKey,
-            elementSpans: scan.messageSpans,
-            bodyText,
+            elementSpans: view.messageSpans,
+            body,
+            imageProbeHit,
             protocol: gate.protocol,
             bodySystemText,
         },
@@ -368,12 +429,39 @@ export function probeIncrResend(opts: {
     };
 }
 
+/**
+ * Probe a raw in-memory body text for a rid fork anchor (legacy full-parse
+ * path). Wraps probeFromScan with a scanMessagesSpans + scanResTags pass over
+ * the string. The streaming caller uses probeFromScan directly.
+ */
+export function probeIncrResend(opts: {
+    readonly gate: IncrGate;
+    readonly bodyText: string;
+    readonly gateOn: boolean;
+}): IncrProbeResult | null {
+    const { gate, bodyText, gateOn } = opts;
+    if (!gateOn) return null;
+    if (gate.pfOwned || gate.pluginLane || gate.responsesCompact) return null;
+    if (gate.bodyBytes < INCR_MIN_BODY_BYTES) return null;
+    const arrayKey = incrArrayKey(gate.protocol);
+    const scan = scanMessagesSpans(bodyText, "all", arrayKey);
+    if (scan === null || scan.total === 0) return null;
+    return probeFromScan({
+        gate,
+        gateOn,
+        view: { total: scan.total, fieldSpans: scan.fieldSpans, messageSpans: scan.messageSpans },
+        tags: scanResTags(bodyText),
+        body: legacyIncrBodySource(bodyText),
+        imageProbeHit: true,
+    });
+}
+
 /** Decode just the delta tail elements into a bare JS array. */
-function parseTailElements(bodyText: string, spans: readonly RawSpan[], arrayKey: string): unknown[] | null {
+function parseTailElements(body: IncrBodySource, spans: readonly RawSpan[], arrayKey: string): unknown[] | null {
     if (spans.length === 0) return [];
     try {
         let s = `{\"${arrayKey}\":[`;
-        for (const sp of spans) s += bodyText.slice(sp.start, sp.end) + ",";
+        for (const sp of spans) s += body.sliceText(sp.start, sp.end) + ",";
         s = s.endsWith(",") ? s.slice(0, -1) : s;
         s += "]}";
         const p = JSON.parse(s) as Record<string, unknown>;
@@ -516,7 +604,7 @@ export function assembleIncrementalView(opts: {
     if (tailSpans.length === 0 || tailSpans.length > INCR_MAX_TAIL_ELEMENTS) {
         throw new IncrementalResendError(`incremental resend: delta tail element count ${tailSpans.length} is out of the engaged range (1..${INCR_MAX_TAIL_ELEMENTS})`);
     }
-    const rawTailArray = parseTailElements(hit.bodyText, tailSpans, hit.arrayKey);
+    const rawTailArray = parseTailElements(hit.body, tailSpans, hit.arrayKey);
     if (rawTailArray === null) {
         throw new IncrementalResendError("incremental resend: the delta tail spans did not parse into a JSON array");
     }
