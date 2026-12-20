@@ -30,6 +30,10 @@
 // NOT detected — the same trust boundary #5403 declares (owner-approved): the
 // client is trusted to resend the bytes it was served, and the seed/record
 // seam re-normalizes against the authoritative ledger every turn regardless.
+// The same boundary class covers scalar KEY renames before the messages array
+// (the span hashes cover value bytes only; fields AFTER the array additionally
+// get a key-set check, fields before it do not — review M3). Closing that
+// would mean hashing key bytes too; left open as declared-boundary class.
 //
 // Staleness safety: the seed and the watermark advance ONLY on a credited turn
 // (this turn's rows landed in the op-log AND the authority seam swapped). The
@@ -209,7 +213,7 @@ export function advanceIncrWatermark(key: string, probe: IncrProbeHit): void {
 
 /** Scan the top-level field keys AFTER the messages array close (the tail
  *  region between ']' and the object's '}'). String-aware; null on malformed. */
-function scanTailRegionKeys(bodyText: string, from: number): string[] | null {
+function scanTailRegionKeys(bodyText: string, from: number): { keys: string[]; end: number } | null {
     const keys: string[] = [];
     let i = from;
     const n = bodyText.length;
@@ -217,7 +221,7 @@ function scanTailRegionKeys(bodyText: string, from: number): string[] | null {
         while (i < n && isWs(bodyText.charCodeAt(i))) i++;
         if (i >= n) return null;
         const c = bodyText.charCodeAt(i);
-        if (c === CH_CLOSE_BRACE) return keys;
+        if (c === CH_CLOSE_BRACE) return { keys, end: i };
         // Separator comma (e.g. right after the messages array's ']' when the
         // array is not the last top-level field) carries no key.
         if (c === CH_COMMA) { i++; continue; }
@@ -384,12 +388,18 @@ export function probeIncrResend(key: string, bodyText: string): IncrProbeHit | u
         scalarValues.set(name, value);
     }
     // Tail-region key-set check: refuse NEW top-level fields after the array.
-    const tailKeys = scanTailRegionKeys(bodyText, closePos + 1);
-    if (tailKeys === null) { wmRegistry.delete(key); return undefined; }
+    const tailScan = scanTailRegionKeys(bodyText, closePos + 1);
+    if (tailScan === null) { wmRegistry.delete(key); return undefined; }
+    const tailKeys = tailScan.keys;
     const expected = new Set<string>();
     for (const [name, sp] of wm.scalarSpans) if (sp.end > wm.msgsStart) expected.add(name);
     if (tailKeys.length !== expected.size) { wmRegistry.delete(key); return undefined; }
     for (const k of tailKeys) if (!expected.has(k)) { wmRegistry.delete(key); return undefined; }
+    // Bytes after the top-level '}': the legacy JSON.parse rejects any
+    // non-whitespace there, so the hit path must not be more lenient (M2).
+    let tEnd = bodyText.length - 1;
+    while (tEnd > tailScan.end && isWs(bodyText.charCodeAt(tEnd))) tEnd--;
+    if (tEnd !== tailScan.end) { wmRegistry.delete(key); return undefined; }
     // Next boundary = end of the last tail element (last non-whitespace before
     // the closing bracket). The next turn's window re-verifies it.
     let k = closePos - 1;

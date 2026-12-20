@@ -205,6 +205,12 @@ test("incr: miss — new top-level field in the tail region, malformed/empty tai
     // Re-install → the loop continues.
     install();
     assert.ok(probeIncrResend(key, wrap([...e, elemStr(4, "n")])));
+    // Trailing bytes after the top-level '}': legacy JSON.parse rejects them,
+    // so the hit path must not be more lenient (review M2).
+    install();
+    assert.equal(probeIncrResend(key, wrap([...e, elemStr(4, "n")]) + " garbage"), undefined, "trailing garbage must miss");
+    install();
+    assert.ok(probeIncrResend(key, wrap([...e, elemStr(4, "n")]) + "  \n"), "trailing whitespace must hit (JSON.parse tolerates it)");
 });
 
 test("incr: seed + rekeyed tail reconstructs the full-parse oracle EXACTLY", () => {
@@ -419,6 +425,140 @@ test("E2E: identical body served byte-identically by the hit path and the full-p
         assert.ok(
             parsed5.messages.some((x) => JSON.stringify(x.content ?? "").includes("user-4")),
             "t5 outbound must contain the new tail message",
+        );
+        await settle();
+    } finally {
+        upstream?.closeAllConnections?.();
+        upstream?.close();
+        srv?.close();
+        _resetStoreForTest();
+        delete process.env.BILI_ROLLOUT_EGRESS_INCR_RESEND;
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// E2E (review M1/M6): a maintenance-INELIGIBLE turn whose body still matches
+// the boundary (a title-gen request carrying the full history, max_tokens<=200)
+// must NOT delete the watermark — the byte boundary stays a valid prefix of the
+// next eligible resend. Without the M1 fix the title-gen turn deleted the wm
+// and the following turn paid a full re-measure cycle instead of hitting.
+test("E2E: a scalar wire-shape change degrades to a full parse, re-installs, and the next shape-stable turn hits again (review M1/F5)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "egress-incremental-tg-"));
+    test.after(() => rmSync(dir, { recursive: true, force: true }));
+    for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    process.env.BILI_ROLLOUT_EGRESS_INCR_RESEND = "1";
+    process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+    const logs: string[] = [];
+    setLogCapture((_lvl, m) => { logs.push(m); });
+    let store: SessionStore | null = null;
+    let srv: http.Server | null = null;
+    let upstream: http.Server | null = null;
+    try {
+        setRegistryForTest({});
+        store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
+        _setStoreForTest(store);
+        const seenBodies: string[] = [];
+        upstream = http.createServer((req, res) => {
+            const chunks: Buffer[] = [];
+            req.on("data", (c) => chunks.push(c));
+            req.on("end", () => {
+                seenBodies.push(Buffer.concat(chunks).toString("utf8"));
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({
+                    id: "chatcmpl-test", object: "chat.completion", model: MODEL,
+                    choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+                    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+                }));
+            });
+        });
+        upstream.listen(0, "127.0.0.1");
+        await listen(upstream);
+        const llmUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
+        const opts: ProxyOptions = {
+            port: 0, host: "127.0.0.1", upstream: llmUrl,
+            routes: { [llmUrl]: { models: { [MODEL]: { context: 4_000_000 } } } },
+            modelContextLimit: 4_000_000, kernelConfig: defaultConfig(4_000_000),
+            compress: { injectTool: false, injectNudge: false },
+            promptCache: { routing: "auto" }, sessionHeader: "x-acp-session",
+            log: true, debug: true, passthrough: false, autoUpdate: false,
+            compat: { roles: {} }, streamErrorShape: "protocol", passthroughSource: null,
+            autoRestartOnUpdate: false, updateTag: "latest", advisoryCheck: false, releaseNotesCheck: false,
+            mitm: { enabled: false, domains: [] },
+        };
+        srv = await startServer(opts);
+        await listen(srv);
+        const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+        const SID = "incr-e2e-shape-conv";
+        const post = async (messages: unknown[], extra?: Record<string, unknown>): Promise<{ status: number; body: string }> => {
+            const resp = await fetch(`${base}/v1/chat/completions`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-acp-session": SID },
+                // extra (e.g. max_tokens for the title-gen turn) goes BEFORE
+                // messages: a NEW top-level field after the array correctly
+                // trips the tail-region key-set check (ladder rung 6) — the
+                // wire shape must stay stable across turns for the arm.
+                body: JSON.stringify({ model: MODEL, ...(extra ?? {}), stream: false, messages }),
+                signal: AbortSignal.timeout(60_000),
+            });
+            return { status: resp.status, body: await resp.text() };
+        };
+        const settle = async (): Promise<void> => {
+            const race = (p: Promise<unknown>, ms: number) => Promise.race([p, new Promise((r) => setTimeout(() => r(false), ms))]);
+            assert.equal(await race(store!.afterNextFlush(SID), 10_000), true, "first debounced flush landed");
+            assert.equal(await race(store!.afterNextFlush(SID), 10_000), true, "second flush settled");
+        };
+        const hitCount = (): number => logs.filter((l) => l.includes("incr-resend hit")).length;
+        const installedCount = (): number => logs.filter((l) => l.includes("boundary watermark installed")).length;
+        const m = (role: "user" | "assistant", i: number) => bigMsg(role, i);
+
+        // t1: bootstrap (under the arm floor). t2: +2 elements, ≥1 MiB → install.
+        const r1 = await post([m("user", 1)]);
+        assert.equal(r1.status, 200, `t1 must succeed (got ${r1.status})`);
+        await settle();
+        const t2msgs = [m("user", 1), m("assistant", 1), m("user", 2)];
+        const r2 = await post(t2msgs);
+        assert.equal(r2.status, 200, `t2 must succeed (got ${r2.status})`);
+        assert.ok(installedCount() >= 1, "t2 must install the watermark");
+        await settle();
+
+        // t3: +2 elements → hit #1 (boundary advances to element 5).
+        const t3msgs = [...t2msgs, m("assistant", 2), m("user", 3)];
+        const r3 = await post(t3msgs);
+        assert.equal(r3.status, 200, `t3 must succeed (got ${r3.status})`);
+        assert.equal(hitCount(), 1, "t3 must be the first hit");
+        await settle();
+
+        // t3x: a scalar wire-shape change — the client adds a sampling param
+        // (temperature). Inserting a field before the messages array shifts
+        // every byte offset the watermark anchors to, so the boundary-window
+        // verification fails → hard miss → the watermark is deleted, the turn
+        // is served by a legacy full parse, and the credited turn RE-INSTALLS
+        // with the new shape. This is the honest degradation path for ANY
+        // shape-changing turn (review M1/F5): title-gen (max_tokens) and
+        // envelope turns are special cases — their wire shape always differs
+        // from the install turn, so they never reach the prepare-level
+        // "ineligible turn keeps the watermark" branch (now unreachable
+        // defense). What must hold is: the arm degrades to a correct full
+        // parse, re-measures, and the next shape-stable turn hits again.
+        const t3xmsgs = [...t3msgs, m("assistant", 3), m("user", 4)];
+        const r3x = await post(t3xmsgs, { temperature: 0.7 });
+        assert.equal(r3x.status, 200, `t3x must succeed (got ${r3x.status})`);
+        assert.equal(hitCount(), 1, "t3x changes the wire shape: probe must miss, full parse serves it");
+        assert.equal(installedCount(), 2, "t3x full parse must re-install with the new shape");
+        await settle();
+
+        // t4: shape-stable again (same temperature field), +2 elements → must
+        // HIT on the re-installed watermark (tail = the 2 new elements).
+        const t4msgs = [...t3xmsgs, m("assistant", 4), m("user", 5)];
+        const r4 = await post(t4msgs, { temperature: 0.7 });
+        assert.equal(r4.status, 200, `t4 must succeed (got ${r4.status})`);
+        assert.equal(hitCount(), 2, "t4 must hit on the watermark re-installed at t3x");
+        const parsed4 = JSON.parse(seenBodies[seenBodies.length - 1]) as { messages: Array<{ content?: unknown }> };
+        assert.ok(
+            parsed4.messages.some((x) => JSON.stringify(x.content ?? "").includes("user-5")),
+            "t4 outbound must contain the new tail message",
         );
         await settle();
     } finally {

@@ -307,10 +307,27 @@ export async function prepareOpenai(
         // #8966: the probe hit in handle.ts — commit it or fall back to the
         // legacy full parse below (both fallbacks keep this turn byte-identical
         // to the pre-#8966 path).
-        if (incrWmKey === "") {
+        if (isReprepare) {
+            // F1 (review #8967): a re-prepare (preflight fold rebuild) re-runs
+            // this function carrying the SAME probe hit, but the first prepare's
+            // maintenance already advanced the seed + watermark past this
+            // probe's boundary. Committing again would assemble P+T+T' (the tail
+            // duplicated) and bake the duplicate into the seed for every later
+            // turn. Drop the claim; the legacy deferred full parse below rebuilds
+            // from whole bytes. Same safety shape as the pf lane's seed-stale
+            // re-evaluation — the pf lane re-probes on every prepare call.
+            activeIncr = undefined;
+        } else if (incrWmKey === "") {
             // Maintenance-ineligible turn (pf-lane hit / envelope / title-gen):
-            // the probe's boundary claim is dropped; parse whole.
-            deleteIncrWatermark(activeIncr.key);
+            // the probe's boundary claim is dropped and the turn parses whole —
+            // but the watermark STAYS: the boundary bytes are still a valid
+            // prefix of this client's next eligible resend, and deleting here
+            // made every title-gen call cost a full re-measure cycle (M1).
+            // NOTE (review #8967 F5): in practice this branch is unreachable —
+            // every ineligible turn shape (title-gen max_tokens / envelope /
+            // pf window body) differs from the install turn's scalar wire shape,
+            // so the probe already hard-missed (and deleted) the watermark in
+            // handle.ts before prepare ever holds a claim. Kept as defense.
             activeIncr = undefined;
         } else {
             const seed = incrSeedGet(session);
@@ -1327,13 +1344,18 @@ export async function prepareOpenai(
     // (egressRecordOk) AND the authority seam swapped (egressSwappedCore). An
     // uncredited turn leaves both untouched: the authority seam re-pairs the
     // assembled view against the authoritative base every turn (pairing is the
-    // normalizer — a stale seed can never reach the kernel unpaired), and the
+    // normalizer — it re-binds each row to the ledger bytes, so a stale seed's
+    // paired rows are corrected; only rows whose structural key is absent from
+    // the base pass through as-is, review #8967 F8), and the
     // watermark's boundary bytes remain a valid prefix of any future body from
     // this client; the 64 KiB window re-verifies that on every probe.
     if (incrWmKey !== "" && bodyText !== undefined) {
         if (activeIncr !== undefined && incrSeed !== undefined) {
             if (egressRecordOk && egressSwappedCore !== null) {
-                const newStrip = addStripCounts(incrSeed.stripCounts, incrTurnStrip ?? incrSeed.stripCounts);
+                // incrTurnStrip is always set on a committed hit (the tail walk
+                // ran above); the fallback keeps the seed's counts instead of
+                // double-adding them should a refactor ever unravel that (M5).
+                const newStrip = incrTurnStrip !== undefined ? addStripCounts(incrSeed.stripCounts, incrTurnStrip) : incrSeed.stripCounts;
                 incrSeedSet(session, { cores: egressSwappedCore, systemText: openaiSystemText, stripCounts: newStrip });
                 advanceIncrWatermark(incrWmKey, activeIncr);
             } else {

@@ -791,9 +791,6 @@ async function handleRequest(
     // the legacy full parse below, byte for byte.
     let incrKey = "";
     let incrHit: IncrProbeHit | undefined;
-    if (protocol === "openai" && wireFamily === null && bodyBuffer.length >= INCR_MIN_BODY_BYTES && featureEnabled("egressIncrResend") && egressPlaneGateOn()) {
-        incrKey = (clientConversationHeader(req.headers) ?? "").trim();
-    }
     // Parse body once and reuse everywhere (fixes duplicate JSON.parse).
     let parsed: unknown = null;
     let bodyText: string | undefined;
@@ -832,6 +829,13 @@ async function handleRequest(
                 : "";
             const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
             if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
+        }
+        // #8966: eligibility gate — measured AFTER the toString so the size
+        // floor uses the SAME unit as prepare-openai's maintenance gate (UTF-16
+        // code units, review M4): a CJK-heavy body of ≥1MiB UTF-8 bytes but
+        // <1MiB units used to probe-idle here while prepare never maintained.
+        if (protocol === "openai" && wireFamily === null && bodyText.length >= INCR_MIN_BODY_BYTES && featureEnabled("egressIncrResend") && egressPlaneGateOn()) {
+            incrKey = (clientConversationHeader(req.headers) ?? "").trim();
         }
         // #8966: probe the remembered boundary BEFORE the legacy parse. A hit
         // synthesizes the body from the verified scalar spans + the parsed tail
