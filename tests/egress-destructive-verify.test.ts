@@ -144,7 +144,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // Baseline: serve from the table.
         const base0 = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(base0 !== null);
-        assert.equal(textOf(base0[0]), `<acp tokens="3" type="text">m00001</acp>\nhello world`, "#8856: the recorded bytes carry the record-time tag");
+        assert.equal(textOf(base0[0]), `<acp dir="req" tokens="3" type="text">m00001</acp>\nhello world`, "#8856: the recorded bytes carry the record-time tag");
 
         // ── 手动破坏: raw SQL. Structure intact, bytes changed. ──
         const row = H.db.prepare("SELECT bytes FROM egress_state WHERE session_id = ? AND rid = 1").get(S) as { bytes: string };
@@ -159,7 +159,7 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // The table beat the client: existing rows are the TABLE's bytes;
         // the fresh tail is the client's.
         assert.equal(textOf(outcome.swappedCore[0]), "TAMPERED-BY-SQL");
-        assert.equal(textOf(outcome.swappedCore[1]), `<acp tokens="2" type="text">m00002</acp>\nhi there`, "the untouched row serves the ledger's tagged bytes");
+        assert.equal(textOf(outcome.swappedCore[1]), `<acp dir="req" tokens="2" type="text">m00002</acp>\nhi there`, "the untouched row serves the ledger's tagged bytes");
         assert.equal(textOf(outcome.swappedCore[2]), "second question");
 
         // The kernel's output is recorded; the SERVE follows the table.
@@ -216,7 +216,7 @@ test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (si
         // The table beat the client at every paired slot; only the fresh tail rides.
         assert.deepEqual(
             (outcome.swappedCore as unknown as { text?: string }[]).map(textOf),
-            [`<acp tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp tokens="3" type="text">m00003</acp>\nCCC-third`, "EEE-fifth"],
+            [`<acp dir="req" tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp dir="req" tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp dir="req" tokens="3" type="text">m00003</acp>\nCCC-third`, "EEE-fifth"],
         );
 
         // The record keeps the table bytes (no re-anchor): the next faithful
@@ -229,7 +229,7 @@ test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (si
         });
         const served = rebuildCoreFromLog(recorded);
         assert.ok(served !== null);
-        assert.deepEqual((served as unknown as { text?: string }[]).map(textOf), [`<acp tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp tokens="3" type="text">m00003</acp>\nCCC-third`, `<acp tokens="3" type="text">m00004</acp>\nEEE-fifth`], "the next faithful echo serves the recorded bytes — the fresh tail is stamped with its own rid on record (#8856)");
+        assert.deepEqual((served as unknown as { text?: string }[]).map(textOf), [`<acp dir="req" tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp dir="req" tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp dir="req" tokens="3" type="text">m00003</acp>\nCCC-third`, `<acp dir="req" tokens="3" type="text">m00004</acp>\nEEE-fifth`], "the next faithful echo serves the recorded bytes — the fresh tail is stamped with its own rid on record (#8856)");
         // The divergence was warned (server bytes win — ruling 7439-5).
         assert.ok(logLines.some((l) => l.startsWith("warn")), "the client/table divergence was warned");
     } finally {
@@ -255,14 +255,18 @@ test("#8312-D2: wipe the materialized view → egressStateRead rebuilds from the
         assert.equal(view.length, 2, "the view was rebuilt from the flow");
         const core = rebuildCoreFromLog(view);
         assert.ok(core !== null);
-        assert.equal(textOf(core[0]), `<acp tokens="3" type="text">m00001</acp>\nhello world`, "the ORIGINAL bytes came back (the flow is the permanent authority) — tags included, they ARE the recorded bytes");
-        assert.equal(textOf(core[1]), `<acp tokens="2" type="text">m00002</acp>\nhi there`);
+        assert.equal(textOf(core[0]), `<acp dir="req" tokens="3" type="text">m00001</acp>\nhello world`, "the ORIGINAL bytes came back (the flow is the permanent authority) — tags included, they ARE the recorded bytes");
+        assert.equal(textOf(core[1]), `<acp dir="req" tokens="2" type="text">m00002</acp>\nhi there`);
         // And the session keeps working: the next turn records on top of the
-        // rebuilt view (numbering continues above the flow frontier).
+        // rebuilt view (numbering continues above the flow frontier). The
+        // steady-turn conversation is the log-rebuilt core (it carries the
+        // recorded m<rid> citation tags, so the rid-only upsert binds the
+        // existing rows instead of re-entering them fresh — #8908; production
+        // always rebuilds from the log, see egress-lane-io.ts requestCore).
         const v2 = recordEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
-            conversation: [M("u1", "hello world"), M("a1", "hi there", "assistant"), M("u2", "again")],
+            conversation: [...(core as BiliMessage[]), M("u2", "again")],
             systemText: "", nowMs: 2_000, armed: true,
         });
         assert.equal(v2.length, 3);
@@ -276,6 +280,10 @@ test("#8312-D3: corrupt the BLOCK state → the message plane keeps recording; t
     try {
         const S = "s-destructive-block";
         const ledger = foldLedger("blk1", ["u1", "a1"]);
+        // steady turns rebuild from the log (rid-tagged) so the rid-only
+        // upsert binds existing rows instead of re-entering them fresh —
+        // #8908, mirrors production requestCore (egress-lane-io.ts).
+        const coreOf = () => (rebuildCoreFromLog(egressStateRead(H.db, S)) ?? []) as BiliMessage[];
         // Turn 1: two messages + a fold ledger — the block lands via diff.
         recordEgressTurn({
             store: H.store, sessionId: S,
@@ -288,7 +296,7 @@ test("#8312-D3: corrupt the BLOCK state → the message plane keeps recording; t
         recordEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
-            conversation: [M("u1", "alpha"), M("a1", "beta", "assistant"), M("u2", "gamma")],
+            conversation: [...coreOf(), M("u2", "gamma")],
             systemText: "", nowMs: 2_000, blockLedger: ledger, armed: false,
         });
         // ── 手动破坏: corrupt the block state payload (the stamp changes →
@@ -300,7 +308,7 @@ test("#8312-D3: corrupt the BLOCK state → the message plane keeps recording; t
         const v3 = recordEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
-            conversation: [M("u1", "alpha"), M("a1", "beta", "assistant"), M("u2", "gamma"), M("u3", "delta")],
+            conversation: [...coreOf(), M("u3", "delta")],
             systemText: "", nowMs: 3_000, blockLedger: ledger, armed: false,
         });
         assert.equal(v3.length, 4, "the message plane recorded through the block-plane damage");
@@ -310,7 +318,7 @@ test("#8312-D3: corrupt the BLOCK state → the message plane keeps recording; t
         recordEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
-            conversation: [M("u1", "alpha"), M("a1", "beta", "assistant"), M("u2", "gamma"), M("u3", "delta")],
+            conversation: [...coreOf()],
             systemText: "", nowMs: 4_000, blockLedger: ledger, armed: false,
         });
         assert.equal(blockStateCount(H.db, S), 1, "the block self-healed via the next diff");
