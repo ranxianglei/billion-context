@@ -16,9 +16,13 @@
  *                                       session's message number (the model
  *                                       sees "m" + rid, derived at render
  *                                       time, never stored)
- *   U  update-after    msgid required  {"role"?} + bytes column (the NEW
+ *   U  update-after    msgid NULL      {"role"?} + bytes column (the NEW
  *                                       bytes; detected by byte inequality);
- *                                       rid column = the target row's rid.
+ *                                       rid column = the target row's rid —
+ *                                       the U's SOLE address (issue #9013:
+ *                                       msgid retired from the log's identity;
+ *                                       the msgid column keeps the row's I
+ *                                       birth and is client-facing metadata).
  *                                       U NEVER carries a number — the rid
  *                                       is one-shot, nothing renumbers it.
  *   D  delete-range    msgid NULL      {"start": rid, "end": rid}
@@ -44,6 +48,17 @@
  * the rid by construction. `op_seq` survives ONLY as the flow's page
  * cursor (op ordering + the concurrent-write CAS) — it numbers operations,
  * never messages, and the model never sees it.
+ *
+ * ISSUE #9013 (2026-12-21) COMPLETES THE RETIREMENT: msgid is no longer an
+ * IDENTITY field anywhere in the log. U ops carry no msgid (the flow column
+ * is NULL; the state column keeps the I birth), the diff and the upsert bind
+ * by rid ALONE (the msgid-agreement guards are gone — a fork child's
+ * re-rendered rows and an idless client's rid-tagged echoes now bind instead
+ * of re-entering fresh), the system row is the sentinel rid 0 in every
+ * validation, and egressStructKeys (the msgid-keyed structural pairing) is
+ * deleted. The msgid column survives as BIRTH METADATA only: the pin channel,
+ * the envelope prefix fence, the block coords, the kernel ts overlay and the
+ * export read it — none of them addresses a log row by it.
  *
  * THE TWO TABLES (7773 §2):
  *   egress_flow  — the record: EVERY I/U/D op in order, append-only,
@@ -223,6 +238,10 @@ export interface EgressViewRow {
      *  client-built diff inputs (buildEgressViewRows) — diffEgressView
      *  allocates it for every row that enters the log. */
     rid?: number;
+    /** #9013: client-facing BIRTH metadata — the element id the row entered
+     *  with ("" when the client has no identity). Never an addressing key;
+     *  the rid is the identity. Survives from the I birth; U never touches
+     *  it (the flow U row writes NULL). */
     msgid: string;
     /** 2026-11-29 (owner ruling — "clearly flagged p1 p2"): the part ordinal
      *  when this row is a #pN part of a multi-part element. INT, not a
@@ -240,8 +259,8 @@ export interface EgressViewRow {
     type: string;
     /** Final core JSON of the message (system row: the system text). */
     bytes: string;
-    /** The kernel-space role (rebuild needs it; the diff keys on msgid so a
-     *  role-only drift is impossible — kernel ids are one-shot). */
+    /** The kernel-space role (rebuild needs it; #9013: the diff binds by rid —
+     *  a bound row's changed role rides its U). */
     role?: string;
     /** First-observed wall clock (epoch ms) — stamped on the message's I row
      *  (#7577 D3). A msgid is inserted exactly once (kernel ids are one-shot),
@@ -413,7 +432,9 @@ export interface UpdateOp {
     type: "U";
     /** The target row's self-issued id (2026-11-27: the addressing key). */
     rid: number;
-    msgid: string;
+    /** #9013: a U carries NO msgid — the rid is the sole address. The msgid
+     *  column lives on the row's I birth (client-facing metadata); the flow
+     *  U row writes NULL there. */
     bytes: string;
     role?: string;
     /** System row only: the new client raw system text (see InsertOp). */
@@ -440,6 +461,9 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
     for (const r of view) if (typeof r.rid === "number") liveRids.add(r.rid);
     for (const op of ops) {
         if (op.type === "I") {
+            // #9013 (rid authority): rid 0 IS the system sentinel — every
+            // other insert needs a real number (the birth msgid stays as the
+            // system-row marker; it is never an address).
             if (!Number.isInteger(op.rid) || op.rid < 0 || (op.msgid !== EGRESS_SYSTEM_MSGID && op.rid < 1)) {
                 throw new EgressStateCorruptError(sessionId, `insert ${op.msgid} has no row id`);
             }
@@ -477,6 +501,9 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             const i = idxOf(op.rid);
             if (i < 0) throw new EgressStateCorruptError(sessionId, `update target rid ${op.rid} missing`);
             const row = view[i];
+            // #9013 (rid authority): the rid IS the address — the U applies to
+            // the row it resolves to. The old msgid cross-check is retired (a
+            // U carries no msgid; the column lives on the row's I birth).
             view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}) };
         }
     }
@@ -487,10 +514,15 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  * cases: tail append / nudge appear+vanish / fold replace / content edit).
  * The diff keys on RID identity (the server-issued row number) + bytes.
  * Ruling 2026-12-18 (egress rid-only): rid IS the row identity. A next row
- * whose tag declares a rid binds to the prev row carrying that rid. Bytes
- * differ → U; otherwise the row is unchanged. Rows that do not bind enter
- * fresh (I); their prev counterparts retire (D-runs). The system row (rid 0)
- * is position-matched and never retired.
+ * whose tag declares a rid binds to the prev row carrying that rid. #9013
+ * (2026-12-21): the binding no longer agrees on msgid — the old guard kept a
+ * U's msgid column consistent with its rid (egressReplay used to cross-check
+ * them); a U carries no msgid now, so there is nothing to contradict, and a
+ * fork child's re-rendered rows (client ids differ, rid tags carry over) bind
+ * instead of re-entering fresh. Bytes differ → U; otherwise the row is
+ * unchanged. Rows that do not
+ * bind enter fresh (I); their prev counterparts retire (D-runs). The system
+ * row (rid 0) is position-matched and never retired.
  *
  * Consequence of dropping the structural-key / occurrence / monotonicity
  * spines: the binding pass follows rid VALUE, not position. A next view that
@@ -500,6 +532,13 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  * reordered view. Real conversations append (monotonic), so reorder is an
  * accepted edge case under rid-only, not silently repaired.
  */
+// #9013 (2026-12-21): egressStructKeys — the msgid-keyed STRUCTURAL pairing
+// identity — is RETIRED. The diff side pairs by rid alone (the rid IS the
+// identity); the swap layer's biliStructKeys (src/server/egress-lane-io.ts)
+// is the only structural pairing left, for serving fresh client bytes onto
+// rebuilt ledger rows. Its #8351 guarantees (toolCallId family split,
+// single-vs-split shape) live on there.
+
 export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
@@ -534,6 +573,10 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // declared rid and masked a missing identity. A row binds only by the rid
     // its tag declares (the binding pass below); a row that declares no rid
     // does not bind — it enters fresh (I) and its prev counterpart retires (D).
+    // #9013: egressStructKeys is RETIRED — the diff side pairs by rid alone;
+    // the swap layer's biliStructKeys (egress-lane-io.ts) is the only
+    // structural pairing left, for serving fresh client bytes onto rebuilt
+    // ledger rows.
     //
     // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
     // that declares NO row identities (no next row carries a rid tag) retires
@@ -583,6 +626,12 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             if (bindRid === undefined) continue;
             const i = prevByRid.get(bindRid);
             if (i === undefined || consumed.has(i)) continue;
+            // #9013 (rid authority): the rid IS the identity — a tag whose rid
+            // hits a live row binds it, full stop. The retired msgid-agreement
+            // guard existed to keep a U's msgid column consistent with its rid
+            // (egressReplay used to cross-check them and rejected the mismatch,
+            // wedging the ledger); a U carries no msgid now, so there is
+            // nothing to contradict.
             // #8841: never bind to an occurrence from a different direction.
             const pd = prev[i].direction;
             if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
@@ -640,7 +689,7 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             r.rid = prev[pi].rid;
             const old = prev[pi];
             if (old.bytes !== r.bytes) {
-                const u: UpdateOp = { type: "U", rid: old.rid!, msgid: r.msgid, bytes: r.bytes };
+                const u: UpdateOp = { type: "U", rid: old.rid!, bytes: r.bytes };
                 if (r.role !== undefined) u.role = r.role;
                 ops.push(u);
             }
@@ -696,8 +745,9 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
  *  Per-row upsert SEMANTICS, batched execution: the caller appends the whole
  *  op list in ONE transaction (egressAppendTurn / egressAppendFold), never one
  *  DB round-trip per row. The rid allocation + the two binding guards (#8841
- *  direction, #8841 fork cutoff) mirror diffEgressView exactly
- *  so the two paths can never diverge on WHICH row a rid binds. */
+ *  direction, #8841 fork cutoff) mirror diffEgressView exactly so the two
+ *  paths can never diverge on WHICH row a rid binds. #9013 retired the third
+ *  (msgid agreement) — the rid is the sole identity on both paths. */
 export function upsertEgressRows(
     prev: EgressViewRow[],
     next: EgressViewRow[],
@@ -751,7 +801,7 @@ export function upsertEgressRows(
             r.rid = 0;
             if (prevSystem !== undefined) {
                 if (prevSystem.bytes !== r.bytes) {
-                    const u: UpdateOp = { type: "U", rid: 0, msgid: r.msgid, bytes: r.bytes };
+                    const u: UpdateOp = { type: "U", rid: 0, bytes: r.bytes };
                     if (r.role !== undefined) u.role = r.role;
                     ops.push(u);
                 }
@@ -782,6 +832,12 @@ export function upsertEgressRows(
         // carrier never vanishes from ledger/wire (the egress-serve byte-
         // identity contract); every later turn finds it in prevByMsgid and
         // skips — the once-only guarantee holds for both booking paths.
+        // #9013 note: this is the ONE msgid-keyed lookup left in the ledger —
+        // acp_summary_bN is a KERNEL-space handle (the kernel mints it and
+        // never issues the carrier a rid), not a client identity: stable by
+        // construction, a fork duplicate is last-wins (#9003), and an idless
+        // client never mints one. It stays until the kernel issues carriers a
+        // rid (or the fold tags them at booking).
         if (r.type === "acp_summary") {
             const booked = prevByMsgid.get(r.msgid);
             if (booked !== undefined && typeof booked.rid === "number") {
@@ -798,10 +854,14 @@ export function upsertEgressRows(
         const existing = bindRid !== undefined && bindRid >= 1 ? prevByRid.get(bindRid) : undefined;
         let bound = false;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
+            // #9013 (rid authority): the rid IS the identity — the retired
+            // msgid-agreement wrapper existed to keep a U's msgid column
+            // consistent with its rid; a U carries no msgid now. The #8841
+            // guards below narrow WHERE a rid may bind — they never create
+            // a bind.
             // #8841: never bind across directions; never bind a fresh row
             // onto a post-fork-point occurrence (the parent's tail is not
-            // the child's lineage). These narrow WHERE a rid may bind —
-            // they never create a bind.
+            // the child's lineage).
             const pd = existing.direction;
             const cut = opts?.matchCutoffRid;
             const dirOk = pd === undefined || r.direction === undefined || pd === r.direction;
@@ -812,7 +872,7 @@ export function upsertEgressRows(
                 consumed.add(boundRid);
                 last = boundRid;
                 if (existing.bytes !== r.bytes) {
-                    const u: UpdateOp = { type: "U", rid: boundRid, msgid: r.msgid, bytes: r.bytes };
+                    const u: UpdateOp = { type: "U", rid: boundRid, bytes: r.bytes };
                     if (r.role !== undefined) u.role = r.role;
                     ops.push(u);
                 }
@@ -939,9 +999,11 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         // future writer regressed. The lane catches map EgressIdentityFaultError
         // to a hard 400 + x-bili-env-fault (nothing is recorded; the client
         // reanchors next turn).
-        if (op.type !== "D" && typeof op.msgid === "string" && EGRESS_H_ROOT_RE.test(op.msgid)) {
+        // #9013: only I rows carry a msgid at all (a U structurally cannot —
+        // the field is gone), so the identity defense checks I alone.
+        if (op.type === "I" && EGRESS_H_ROOT_RE.test(op.msgid)) {
             throw new EgressIdentityFaultError(
-                `self-generated content-hash id ${op.msgid} reached the egress_flow write (${op.type} op, session=${sessionId}) — a content-hash id is a fingerprint, not an identity; the request failed, nothing was recorded`,
+                `self-generated content-hash id ${op.msgid} reached the egress_flow write (I op, session=${sessionId}) — a content-hash id is a fingerprint, not an identity; the request failed, nothing was recorded`,
             );
         }
         // #8781 (owner task — server-issued row identity): the server-issued
@@ -950,9 +1012,9 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         // server identity, never a client one), so an r<rid> reaching the msgid
         // COLUMN means that demotion was skipped — a regression, not a legal
         // write. Fail the whole request here, before anything is written.
-        if (op.type !== "D" && typeof op.msgid === "string" && EGRESS_R_ROOT_RE.test(op.msgid)) {
+        if (op.type === "I" && EGRESS_R_ROOT_RE.test(op.msgid)) {
             throw new EgressIdentityFaultError(
-                `server-issued row id ${op.msgid} reached the egress_flow msgid column (${op.type} op, session=${sessionId}) — an r<rid> is a server identity and must demote to the "" sentinel, never ride the msgid column; the request failed, nothing was recorded`,
+                `server-issued row id ${op.msgid} reached the egress_flow msgid column (I op, session=${sessionId}) — an r<rid> is a server identity and must demote to the "" sentinel, never ride the msgid column; the request failed, nothing was recorded`,
             );
         }
         const opSeq = firstOpSeq + i;
@@ -967,11 +1029,12 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         } else {
             const payload: Record<string, unknown> = { role: op.role };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
-            // U never changes a message's id (kernel ids are one-shot), so
-            // the part_num column is written only on I rows. #8774: a U also
-            // never changes a row's direction — the flow U row records the
-            // live row's direction so the flow stays self-describing.
-            writeFlowRow(db, sessionId, opSeq, "U", op.rid, op.msgid, null, flowTypeOf(op, db, sessionId), storedFlowDirection(db, sessionId, op.rid), JSON.stringify(payload), op.bytes, nowMs);
+            // U never changes a message's id and carries NO msgid (#9013 —
+            // the rid is the sole address), so the msgid and part_num columns
+            // are written only on I rows. #8774: a U also never changes a
+            // row's direction — the flow U row records the live row's
+            // direction so the flow stays self-describing.
+            writeFlowRow(db, sessionId, opSeq, "U", op.rid, null, null, flowTypeOf(op, db, sessionId), storedFlowDirection(db, sessionId, op.rid), JSON.stringify(payload), op.bytes, nowMs);
         }
     }
 }
@@ -1009,7 +1072,10 @@ export function egressMaterializeState(db: SqliteDatabase, sessionId: string, vi
         .run(sessionId) as { changes: number };
     for (let i = 0; i < view.length; i++) {
         const r = view[i];
-        if (typeof r.rid !== "number" || r.rid < 0 || (r.msgid !== EGRESS_SYSTEM_MSGID && r.rid < 1)) {
+        // #9013 (rid authority): rid 0 IS the system sentinel — every row
+        // needs a non-negative integer rid (rid 0 is the system row's sentinel;
+        // a non-system entry must carry a real number).
+        if (typeof r.rid !== "number" || !Number.isInteger(r.rid) || r.rid < 0 || (r.msgid !== EGRESS_SYSTEM_MSGID && r.rid < 1)) {
             throw new EgressStateCorruptError(sessionId, `materialized entry ${r.msgid} has no row id`);
         }
         if (!iRids.has(r.rid)) {
@@ -1257,7 +1323,7 @@ export function egressAppendTurnBody(
     }
     const frontier = egressRowHighWater(db, sessionId);
     for (const op of ops) {
-        if (op.type === "I" && op.msgid !== EGRESS_SYSTEM_MSGID && op.rid <= frontier) {
+        if (op.type === "I" && op.rid !== 0 && op.rid <= frontier) {
             throw new EgressStateCorruptError(
                 sessionId,
                 `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,
@@ -1338,7 +1404,9 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
     const idxOf = (rid: number): number => view.findIndex((e) => e.rid === rid);
     if (row.row_type === "I") {
         if (typeof row.msgid !== "string") throw new EgressStateCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no msgid`);
-        if (typeof row.rid !== "number" || row.rid < 0 || (row.msgid !== EGRESS_SYSTEM_MSGID && row.rid < 1)) throw new EgressStateCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no row id`);
+        // #9013 (rid authority): rid 0 IS the system sentinel; a non-system
+        // insert needs a real number (the birth msgid is the system marker).
+        if (typeof row.rid !== "number" || !Number.isInteger(row.rid) || row.rid < 0 || (row.msgid !== EGRESS_SYSTEM_MSGID && row.rid < 1)) throw new EgressStateCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no row id`);
         if (idxOf(row.rid) >= 0) throw new EgressStateCorruptError(sessionId, `duplicate row id ${row.rid} at op_seq=${row.op_seq}`);
         // 2026-11-28: the rid IS the message number (one-shot); the old
         // log_seq/ref/num machinery is gone from the flow rows. `after` is
@@ -1379,10 +1447,14 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
         if (s > e) throw new EgressStateCorruptError(sessionId, `delete range inverted (start after end) at op_seq=${row.op_seq}`);
         view.splice(s, e - s + 1);
     } else if (row.row_type === "U") {
-        if (typeof row.rid !== "number" || row.rid < 1) {
+        // #9013 (rid authority): a U targets any rid >= 0 — rid 0 IS the
+        // system sentinel (the old `< 1` check rejected the system row's U on
+        // flow replay, contradicting the rid-0 sentinel). The U flow row
+        // carries NO msgid (NULL column); only bytes are required.
+        if (typeof row.rid !== "number" || !Number.isInteger(row.rid) || row.rid < 0) {
             throw new EgressStateCorruptError(sessionId, `update at op_seq=${row.op_seq} has no row id`);
         }
-        if (typeof row.msgid !== "string" || typeof row.bytes !== "string") {
+        if (typeof row.bytes !== "string") {
             throw new EgressStateCorruptError(sessionId, `update at op_seq=${row.op_seq} has a malformed payload or missing bytes`);
         }
         const i = idxOf(row.rid);

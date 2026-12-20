@@ -121,7 +121,7 @@ function plant(h: Harness, S: string, op: EgressOp, opSeq: number, nowMs: number
             ? ["I", op.rid, op.msgid, JSON.stringify({ after: op.after, tokens: op.tokens, type: op.typeTag, role: op.role }), op.bytes]
             : op.type === "D"
                 ? ["D", null, null, JSON.stringify({ start: op.start, end: op.end }), null]
-                : ["U", op.rid, op.msgid, JSON.stringify({ role: op.role }), op.bytes];
+                : ["U", op.rid, null, JSON.stringify({ role: op.role }), op.bytes];
     const [rowType, rid, msgid, payload, bytes] = written as [string, number | null, string | null, string, string | null];
     h.db.prepare(`INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(S, opSeq, rowType, rid, msgid, payload, bytes, nowMs);
 }
@@ -138,7 +138,7 @@ test("replay determinism: the five-op example from the proposal", () => {
             { type: "I", direction: "req", rid: 2, msgid: "b", after: 1, tokens: 4, typeTag: "text", bytes: "h_b1" },
             { type: "I", direction: "req", rid: 3, msgid: "c", after: 2, tokens: 9, typeTag: "summary", bytes: "h_c1" },
             { type: "D", start: 1, end: 2 },
-            { type: "U", rid: 3, msgid: "c", bytes: "h_c2" },
+            { type: "U", rid: 3, bytes: "h_c2" },
         ], 1_000);
         const view = egressStateView(H.db, S);
         assert.deepEqual(view.map((r) => r.msgid), ["c"]);
@@ -165,7 +165,7 @@ test("#8949: the materialized state carries its birth-I payload verbatim — the
             { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 3, typeTag: "text", role: "user", bytes: "h_a" },
             { type: "I", direction: "req", rid: 2, msgid: "b", after: 1, tokens: 4, typeTag: "text", role: "assistant", bytes: "h_b" },
             // a later update to b: the typed column (bytes) moves, the BIRTH payload must not
-            { type: "U", rid: 2, msgid: "b", bytes: "h_b2" },
+            { type: "U", rid: 2, bytes: "h_b2" },
         ], 1_000);
         const statePayload = (rid: number): Record<string, unknown> | null => {
             const row = H.db.prepare(`SELECT payload FROM egress_state WHERE session_id = ? AND rid = ?`).get(S, rid) as { payload: string | null } | undefined;
@@ -252,7 +252,7 @@ test("hard errors: missing anchor / missing or inverted endpoints / update targe
         refused("endpoint-missing", [{ type: "D", start: 1, end: 99 }], /delete end rid 99 missing/);
         refused("start-missing", [{ type: "D", start: 99, end: 2 }], /delete start rid 99 missing/);
         refused("inverted", [{ type: "D", start: 2, end: 1 }], /inverted/);
-        refused("update-missing", [{ type: "U", rid: 99, msgid: "ghost", bytes: "h_g" }], /update target rid 99 missing/);
+        refused("update-missing", [{ type: "U", rid: 99, bytes: "h_g" }], /update target rid 99 missing/);
         refused("dup-rid", [
             { type: "I", direction: "req", rid: 1, msgid: "x", after: null, tokens: 1, typeTag: "text", bytes: "h_x" },
         ], /duplicate row id 1/);
@@ -353,7 +353,7 @@ test("rollback: every point — from 0 up — stays reconstructible from egress_
             ], 1_000 + i);
             snapshots.set(i, egressStateView(H.db, S));
         }
-        seedAppend(H.db, S, [{ type: "U", rid: 2, msgid: "m2", bytes: "h_m2-edit" }], 6_000);
+        seedAppend(H.db, S, [{ type: "U", rid: 2, bytes: "h_m2-edit" }], 6_000);
         snapshots.set(6, egressStateView(H.db, S));
         assert.equal(snapshots.get(6)![1].rid, 2, "the +U did not change m2's number");
         // the materialized view serves the current point byte-identically to
@@ -416,7 +416,7 @@ test("diff: case 4 — fold replaces a range with one summary row after the surv
 test("diff: case U — content edit of an existing row is a +U, position and triple untouched", () => {
     const prev = stamped([V("a", "h_a1"), V("b")]);
     const next = [{ ...prev[0], bytes: "h_a2" }, prev[1]];
-    assert.deepEqual(diffEgressView(prev, next), [{ type: "U", rid: 1, msgid: "a", bytes: "h_a2" }]);
+    assert.deepEqual(diffEgressView(prev, next), [{ type: "U", rid: 1, bytes: "h_a2" }]);
     const replayed = egressReplay(prev, diffEgressView(prev, next));
     assert.deepEqual(norm(replayed), norm(next));
     assert.equal(replayed[0].tokens, 3, "+U must not touch tokens");
@@ -472,7 +472,7 @@ test("diff: collision pair — editing the surviving row is a +U on its own rid"
     // D ops are emitted before U ops (the diff's fixed op order).
     assert.deepEqual(ops, [
         { type: "D", start: 2, end: 2 },
-        { type: "U", rid: 1, msgid: "x", bytes: "h_xA2" },
+        { type: "U", rid: 1, bytes: "h_xA2" },
     ]);
     const replayed = egressReplay(prev, ops);
     assert.deepEqual(norm(replayed), norm(next));
@@ -481,26 +481,21 @@ test("diff: collision pair — editing the surviving row is a +U on its own rid"
     assert.equal(replayed[0].bytes, "h_xA2");
 });
 
-// ---- rid-only binding (msgid cross-check retired 2026-12-20) --------------
-test("diff: rid-only binding — a row whose rid points at a live row binds by rid; msgid no longer gates the bind", () => {
-    // prev = [a(rid1,"h_a"), b(rid2,"h_b")]; a survives. A row carrying rid 2
-    // (b's number) but msgid "x" now BINDS to b by rid — rid IS the identity,
-    // and the 2026-12-18 msgid-agreement cross-check is retired. Bytes differ,
-    // so the diff emits U{rid:2} (b's content is overwritten). egressReplay
-    // resolves rid 2 to b, applies the bytes, and does NOT throw (the
-    // msgid-mismatch EgressStateCorruptError fail-safe is gone). The replayed
-    // row keeps b's msgid: a U updates bytes only, so the op's msgid field is
-    // vestigial under rid-only binding.
+// ---- rid-only binding (#9013, retires the 2026-12-18 msgid-agreement fix)
+test("diff: a row binds by rid ALONE — a different msgid on the slot never blocks the bind", () => {
+    // prev = [a(rid1,"h_a"), b(rid2,"h_b")]; a survives, the second slot is
+    // re-rendered under msgid "x" (the fork case: the child's clean context
+    // re-mints ids, or an idless client has none). rid is the SOLE identity:
+    // the slot binds to rid 2, its bytes update, and the row keeps its birth
+    // msgid "b" — the U carries no msgid, so no cross-check can contradict.
     const prev = stamped([V("a", "h_a"), V("b", "h_b")]);
     const next = [prev[0], { ...V("x", "h_x"), rid: 2 }];
     const ops = diffEgressView(prev, next);
-    assert.deepEqual(ops, [
-        { type: "U", rid: 2, msgid: "x", bytes: "h_x" },
-    ]);
-    const replayed = egressReplay(prev, ops); // must NOT throw
+    assert.deepEqual(ops, [{ type: "U", rid: 2, bytes: "h_x" }]);
+    const replayed = egressReplay(prev, ops);
     assert.equal(replayed.length, 2);
-    assert.equal(replayed[1].bytes, "h_x", "the rid-2 row's content is overwritten by the binding row");
-    assert.equal(replayed[1].msgid, "b", "U updates bytes only — the row keeps its rid-assigned identity");
+    assert.equal(replayed[1].msgid, "b", "the bound row keeps its birth msgid — msgid is metadata, not identity");
+    assert.equal(replayed[1].bytes, "h_x", "the re-rendered bytes landed on the bound rid");
 });
 
 // ---- Path A shape (discussions/7836): a message's parts are N rows sharing
@@ -510,7 +505,7 @@ test("diff: 3-part message (one element, N occurrences) — editing part 3 is a 
     const prev = stamped([V("m1", "h_p0"), V("m1", "h_p1"), V("m1", "h_p2")]); // rids 1,2,3
     const next = [prev[0], prev[1], { ...prev[2], bytes: "h_p2x" }]; // part 3 (rid3) edited
     const ops = diffEgressView(prev, next);
-    assert.deepEqual(ops, [{ type: "U", rid: 3, msgid: "m1", bytes: "h_p2x" }], "exactly one +U on the edited part's rid");
+    assert.deepEqual(ops, [{ type: "U", rid: 3, bytes: "h_p2x" }], "exactly one +U on the edited part's rid");
     const replayed = egressReplay(prev, ops);
     assert.deepEqual(norm(replayed), norm(next));
     assert.equal(replayed.length, 3, "all three parts stay live");
@@ -578,7 +573,7 @@ test("append: a retired rid is never re-issued — an I reusing it is refused an
         assert.deepEqual(view.map((r) => r.rid), [2, 3, 4], "numbering continues past the retired rid, never into it");
         // a +U never renumbers: editing the row keeps its rid (= number)
         seedAppend(H.db, S, [
-            { type: "U", rid: 4, msgid: "d", bytes: "h_d2" },
+            { type: "U", rid: 4, bytes: "h_d2" },
         ], 4_000);
         assert.equal(egressStateView(H.db, S).find((r) => r.msgid === "d")!.rid, 4, "+U does not change the number");
         // full replay stays in lock-step with the materialized view
