@@ -58,7 +58,7 @@ const orphan = (id: string, text: string, role: "assistant" = "assistant") =>
     ({ ...M(id, text, role), orphan: true }) as EgressSourceMsg;
 /** The acp citation tag shape stampEgressOpCitations mints at record time (#8759, #8856) — the row's
  *  rid made visible on the wire. \x3c/\x3e escapes per the repo source rule. */
-const TAG = (rid: number, tokens = 177) => `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+const TAG = (rid: number, tokens = 177) => `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 
 let now = 1_000;
 function turn(
@@ -367,7 +367,7 @@ test("end-to-end: an incremental client — the existing rid-tagged row keeps it
     assert.deepEqual(stateRows(st, sid).find((r) => r.msgid === "u1")?.rid, 1);
 });
 
-test("end-to-end armed: a tagged resend that drops a part — the dropped part's rid retires via D, the survivors keep their rids, the next turn converges", () => {
+test("end-to-end armed: a tagged resend that drops a part — the dropped part's rid is NOT retired (#8908), the survivors keep their rids, the next turn converges", () => {
     const st = openStore();
     const sid = "s-armed-rank";
     // turn 1: ONE split message, three parts (m1 / m1#p1 / m1#p2 → element
@@ -381,11 +381,11 @@ test("end-to-end armed: a tagged resend that drops a part — the dropped part's
     ]);
     const seqAfterT1 = (dbOf(st).prepare("SELECT COALESCE(MAX(op_seq),0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx;
     // turn 2 (ARMED): resend the survivors WITH their tags but DROP the middle
-    // part. rid-only: m1 binds rid 1, m1#p2 binds rid 3 (bytes equal → no U);
-    // the dropped middle part's rid 2 is simply never claimed, so it retires
-    // via a D-run. No rank guard, no freeze arrival-pairing — the rid alone
-    // decides fate. A non-system U here would be an armed fault, but there is
-    // none (the survivors' bytes are unchanged).
+    // part. rid-only: m1 binds rid 1, m1#p2 binds rid 3 (bytes equal → no U).
+    // #8908 retired the normal-path D: the dropped middle part's rid 2 is
+    // simply never claimed again and is LEFT in the append-only flow (no D).
+    // A non-system U here would be an armed fault, but there is none (the
+    // survivors' bytes are unchanged).
     turn(st, sid, [
         M("m1", TAG(1) + "AAA", "assistant"),
         M("m1#p2", TAG(3) + "CCC", "assistant"),
@@ -395,15 +395,12 @@ test("end-to-end armed: a tagged resend that drops a part — the dropped part's
         .all(sid, seqAfterT1) as Array<{ row_type: string; rid: number | null; payload: string }>;
     assert.ok(!flows.some((r) => r.row_type === "U"), `no U op — the survivors' bytes are unchanged, got ${JSON.stringify(flows)}`);
     assert.ok(!flows.some((r) => r.row_type === "I"), "no I op — nothing re-enters; the survivors kept their rids");
-    const dRows = dbOf(st)
-        .prepare("SELECT payload FROM egress_flow WHERE session_id = ? AND row_type = 'D' ORDER BY op_seq")
-        .all(sid) as Array<{ payload: string }>;
-    assert.equal(dRows.length, 1, `exactly one D, got ${JSON.stringify(dRows)}`);
-    assert.deepEqual(JSON.parse(dRows[0]!.payload), { start: 2, end: 2 }, "the dropped middle part's rid retires via D");
+    const dCount = (dbOf(st).prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'D'").get(sid) as { c: number }).c;
+    assert.equal(dCount, 0, `no D — #8908 retired the normal-path D; the dropped part stays in the append-only flow, got ${dCount}`);
     const states = stateRows(st, sid);
-    assert.deepEqual(states.map((r) => r.rid), [0, 1, 3], "the ledger keeps the system carrier + the two surviving rids");
-    // turn 3: the same conversation again — both survivors bind, rid 2 is gone;
-    // zero ops (converged).
+    assert.deepEqual(states.map((r) => r.rid), [0, 1, 2, 3], "the ledger keeps the system carrier + all three rids (the dropped part is NOT retired under #8908)");
+    // turn 3: the same conversation again — both survivors bind; the dropped
+    // rid 2 is simply never referenced; zero ops (converged).
     const before = flowRows(st, sid).length;
     turn(st, sid, [
         M("m1", TAG(1) + "AAA", "assistant"),
@@ -489,14 +486,18 @@ test("chain guard: the server-driven reanchor round is exempt — a create carry
     );
 });
 
-test("chain guard still fires on a CLIENT-driven chain turn: an append declaring previous_response_id whose diff retires a row faults chain_anchor_unresolved and records nothing (the 2026-12-10 ruling stands)", () => {
+test("chain guard still fires on a CLIENT-driven chain turn: an append declaring previous_response_id whose record would rewrite a ledger row faults chain_anchor_unresolved and records nothing (the 2026-12-10 ruling stands; #8908: the live trigger is the content-rewrite U — the retire-D trigger is retired with the normal-path D)", () => {
     const st = openStore();
     const sid = "s-chain-append";
-    turn(st, sid, [M("u1", "q"), M("a1", "a", "assistant")]);
+    // rid-tag both rows so they bind across turns by rid (the #8908 identity).
+    turn(st, sid, [M("u1", TAG(1) + "q"), M("a1", TAG(2) + "a", "assistant")]);
     const before = flowRows(st, sid).length;
-    // A tail-only resend (a1 gone) WITH a chain declaration and NO reanchor:
-    // the diff would retire rid 2 → the guard must fault BEFORE any write
-    // (recovery: resend the full input without previous_response_id).
+    // A content-rewrite resend (u1's bytes drift q→q2) WITH a chain declaration
+    // and NO reanchor: recording this turn would REWRITE an existing ledger row
+    // (a non-system U) → the guard must fault BEFORE any write (recovery: resend
+    // the full input without previous_response_id). #8908 retired the normal-path
+    // D, so the old "diff retires a row" trigger is gone; the rewrite (U) trigger
+    // is the live one and the 2026-12-10 ruling still stands for it.
     assert.throws(
         () =>
             recordEgressTurn({
@@ -504,7 +505,7 @@ test("chain guard still fires on a CLIENT-driven chain turn: an append declaring
                 sessionId: sid,
                 prev: st.egressStateView(sid),
                 baseSeq: st.egressStateMaxSeq(sid),
-                conversation: [M("u1", "q")],
+                conversation: [M("u1", TAG(1) + "q2"), M("a1", TAG(2) + "a", "assistant")],
                 systemText: "SYS",
                 nowMs: (now += 1_000),
                 armed: false,
@@ -512,7 +513,7 @@ test("chain guard still fires on a CLIENT-driven chain turn: an append declaring
                 chainDeclared: true,
             }),
         EgressChainAnchorError,
-        "the chain declaration is unverifiable and the diff retires a row",
+        "the chain declaration is unverifiable and the record would rewrite a ledger row",
     );
     assert.equal(flowRows(st, sid).length, before, "nothing was recorded — the fault precedes any write");
 });

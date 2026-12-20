@@ -8,7 +8,7 @@ import { rewriteResponsesJsonResponseAsync } from "../src/stream-responses.ts";
 import { rewriteGoogleJsonResponseAsync } from "../src/stream-google.ts";
 
 const emission = "\n<parameter=ref>\nm00608\n</parameter>\n<parameter=summary>\nconsume the read output\n</parameter>\n</function>\n</function_calls>";
-const renderTag = '<acp tokens="177" type="text">m00155</acp>';
+const renderTag = '<acp dir="req" tokens="177" type="text">m00155</acp>';
 
 function context(armed: boolean, requestText: string): RewriteCtx {
     const config = defaultConfig(200_000);

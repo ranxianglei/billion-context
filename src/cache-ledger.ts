@@ -535,9 +535,11 @@ const MINTED_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
  *  legacy fingerprints. */
 function originEvidenceJson(m: CoreMessage): string {
     const r = m as unknown as Record<string, unknown>;
-    // #8781: the egress-plane transient placeholder (acp_flow) is server-owned
-    // churn too — it re-mints when the wire reorders, so a server-side churn
-    // must not be blamed on the client any more than an h_ re-mint was.
+    // #8781/#8949: the egress-plane transient placeholder (acp_flow, legacy
+    // rows) is server-owned churn too — it re-mints when the wire reorders, so
+    // a server-side churn must not be blamed on the client any more than an h_
+    // re-mint was. The post-#8949 "" handle never re-mints (stable by
+    // construction) and needs no exclusion.
     const idMinted = typeof r.id === "string" && (MINTED_ID_RE.test(r.id) || FLOW_PLACEHOLDER_RE.test(r.id));
     if (!idMinted && !GENERATED_METERING_FIELDS.some((k) => k in r)) return JSON.stringify(m);
     const stripped: Record<string, unknown> = {};
