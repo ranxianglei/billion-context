@@ -481,25 +481,26 @@ test("diff: collision pair — editing the surviving row is a +U on its own rid"
     assert.equal(replayed[0].bytes, "h_xA2");
 });
 
-// ---- msgid agreement (dual-agent review fix, 2026-12-18) -----------------
-test("diff: a row whose rid points at a DIFFERENT msgid does not bind — no self-contradictory U", () => {
-    // prev = [a(rid1,"h_a"), b(rid2,"h_b")]; a survives, a forged/stale row
-    // carries rid 2 (b's number) but msgid "x". rid and msgid are two identity
-    // fields: binding this row would emit U{rid:2, msgid:"x"}, and egressReplay
-    // resolves rid 2 to row "b" and rejects the msgid mismatch
-    // (EgressStateCorruptError) — the session ledger would wedge (record
-    // skipped every turn). The msgid-agreement check skips the bind: the forged
-    // row enters fresh (I), b retires (D), replay stays legal.
+// ---- rid-only binding (msgid cross-check retired 2026-12-20) --------------
+test("diff: rid-only binding — a row whose rid points at a live row binds by rid; msgid no longer gates the bind", () => {
+    // prev = [a(rid1,"h_a"), b(rid2,"h_b")]; a survives. A row carrying rid 2
+    // (b's number) but msgid "x" now BINDS to b by rid — rid IS the identity,
+    // and the 2026-12-18 msgid-agreement cross-check is retired. Bytes differ,
+    // so the diff emits U{rid:2} (b's content is overwritten). egressReplay
+    // resolves rid 2 to b, applies the bytes, and does NOT throw (the
+    // msgid-mismatch EgressStateCorruptError fail-safe is gone). The replayed
+    // row keeps b's msgid: a U updates bytes only, so the op's msgid field is
+    // vestigial under rid-only binding.
     const prev = stamped([V("a", "h_a"), V("b", "h_b")]);
     const next = [prev[0], { ...V("x", "h_x"), rid: 2 }];
     const ops = diffEgressView(prev, next);
     assert.deepEqual(ops, [
-        { type: "D", start: 2, end: 2 },
-        { type: "I", direction: "req", rid: 3, msgid: "x", after: 1, tokens: 3, typeTag: "text", bytes: "h_x" },
+        { type: "U", rid: 2, msgid: "x", bytes: "h_x" },
     ]);
-    const replayed = egressReplay(prev, ops); // must NOT throw EgressStateCorruptError
+    const replayed = egressReplay(prev, ops); // must NOT throw
     assert.equal(replayed.length, 2);
-    assert.equal(replayed[1].msgid, "x", "the forged row enters fresh instead of corrupting the ledger");
+    assert.equal(replayed[1].bytes, "h_x", "the rid-2 row's content is overwritten by the binding row");
+    assert.equal(replayed[1].msgid, "b", "U updates bytes only — the row keeps its rid-assigned identity");
 });
 
 // ---- Path A shape (discussions/7836): a message's parts are N rows sharing

@@ -477,9 +477,6 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             const i = idxOf(op.rid);
             if (i < 0) throw new EgressStateCorruptError(sessionId, `update target rid ${op.rid} missing`);
             const row = view[i];
-            // Cross-check: the flow row's msgid column must name the same
-            // row the rid resolves to — a stale column is corruption.
-            if (row.msgid !== op.msgid) throw new EgressStateCorruptError(sessionId, `update rid ${op.rid} points at msgid ${row.msgid}, not ${op.msgid}`);
             view[i] = { ...row, bytes: op.bytes, ...(op.role !== undefined ? { role: op.role } : {}) };
         }
     }
@@ -490,12 +487,10 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  * cases: tail append / nudge appear+vanish / fold replace / content edit).
  * The diff keys on RID identity (the server-issued row number) + bytes.
  * Ruling 2026-12-18 (egress rid-only): rid IS the row identity. A next row
- * whose tag declares a rid binds to the prev row carrying that rid — and the
- * binding must agree on msgid TOO (rid and msgid are two identity fields; a
- * tag pointing at a live row of a different msgid is forged/stale and does not
- * bind). Bytes differ → U; otherwise the row is unchanged. Rows that do not
- * bind enter fresh (I); their prev counterparts retire (D-runs). The system
- * row (rid 0) is position-matched and never retired.
+ * whose tag declares a rid binds to the prev row carrying that rid. Bytes
+ * differ → U; otherwise the row is unchanged. Rows that do not bind enter
+ * fresh (I); their prev counterparts retire (D-runs). The system row (rid 0)
+ * is position-matched and never retired.
  *
  * Consequence of dropping the structural-key / occurrence / monotonicity
  * spines: the binding pass follows rid VALUE, not position. A next view that
@@ -505,71 +500,6 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  * reordered view. Real conversations append (monotonic), so reorder is an
  * accepted edge case under rid-only, not silently repaired.
  */
-/**
- * #8351: STRUCTURAL row-identity key for the egress ledger. The positional
- * key (msgid, partNum) shifts every following part's ordinal when a volatile
- * part (reasoning) is dropped, which mismatches a compress-call row onto the
- * text row's key — the call's bytes get replaced by the text's and the call
- * D's out of the ledger (the #8351 lost-call bug; the summary carrier dies).
- *
- * Tool calls and results carry a unique toolCallId that ties their identity
- * together — but a call and its result are two different messages, so the
- * key also carries their family (role: tool-result vs tool-call). Without
- * the family a call and its result share one key whenever the msgid is the
- * "" placeholder (a captured tool-call reply's orphan vs the client's tool
- * result collide and the diff pairs them as one message — the
- * e2e-native-opencode egress_identity 400). Text and reasoning use their
- * element, whether the element is currently one row or several parts, and
- * their contentType. Rows in the same group pair by
- * arrival order, with a byte-identical preference in the diff. Removing
- * reasoning therefore does not re-key a later text/tool row. The single/split
- * shape remains part of non-tool identity: a one-row element becoming parts is
- * a structural change and still produces D+I, satisfying #8098-13 instead of
- * silently updating the old row. Split is decided by an explicit part marker,
- * not by row count: two collided rows sharing one element id remain a
- * single-row shape for structural identity purposes.
- *
- * `partNum` is retained only as observability for how an element was split at
- * write time. diffEgressView's structural passes all share exactly one identity
- * definition through it.
- */
-export function egressStructKeys(rows: EgressViewRow[]): string[] {
-    const rowsByElement = new Map<string, EgressViewRow[]>();
-    for (const row of rows) {
-        const existing = rowsByElement.get(row.msgid);
-        if (existing) existing.push(row);
-        else rowsByElement.set(row.msgid, [row]);
-    }
-    const shapeByElement = new Map<string, string>();
-    for (const [msgid, elementRows] of rowsByElement) {
-        shapeByElement.set(msgid, elementRows.some((row) => typeof row.partNum === "number" && row.partNum > 0) ? "split" : "single");
-    }
-    return rows.map((row) => {
-        let parsed: Record<string, unknown> | null = null;
-        try {
-            const value: unknown = JSON.parse(row.bytes);
-            if (value && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
-        } catch {
-            parsed = null;
-        }
-        const toolCallId = typeof parsed?.["toolCallId"] === "string" && parsed["toolCallId"].length > 0
-            ? parsed["toolCallId"]
-            : null;
-        // tool-call and tool-result are TWO messages: under a placeholder
-        // msgid "" they would otherwise share one key for the same toolCallId
-        // — a captured tool-call reply's orphan (role=assistant) colliding
-        // with the client's tool result (role=tool), which the diff would then
-        // pair as one message and corrupt. role splits the family; the
-        // toolCallId still ties result to call.
-        if (toolCallId !== null) return `${row.msgid}\u0000${row.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
-        const shape = shapeByElement.get(row.msgid) ?? "single";
-        const contentType = typeof parsed?.["contentType"] === "string" && parsed["contentType"].length > 0
-            ? parsed["contentType"]
-            : row.type === "text" ? "text" : row.type;
-        return `${row.msgid}\u0000${shape}\u0000ct:${contentType}`;
-    });
-}
-
 export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
@@ -604,8 +534,6 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // declared rid and masked a missing identity. A row binds only by the rid
     // its tag declares (the binding pass below); a row that declares no rid
     // does not bind — it enters fresh (I) and its prev counterpart retires (D).
-    // egressStructKeys stays exported (the swap layer + its unit test still use
-    // the same identity definition).
     //
     // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
     // that declares NO row identities (no next row carries a rid tag) retires
@@ -655,13 +583,6 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             if (bindRid === undefined) continue;
             const i = prevByRid.get(bindRid);
             if (i === undefined || consumed.has(i)) continue;
-            // rid and msgid are two identity fields and a binding must agree on
-            // BOTH. A tag whose rid points at a live row with a DIFFERENT msgid
-            // is forged/stale: binding it would emit a U whose msgid contradicts
-            // its rid, which egressReplay rejects (EgressStateCorruptError) and
-            // wedges the ledger. Skip — the row enters fresh (I), the mismatched
-            // prev retires (D).
-            if (prev[i].msgid !== r.msgid) continue;
             // #8841: never bind to an occurrence from a different direction.
             const pd = prev[i].direction;
             if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
@@ -774,8 +695,8 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
  *
  *  Per-row upsert SEMANTICS, batched execution: the caller appends the whole
  *  op list in ONE transaction (egressAppendTurn / egressAppendFold), never one
- *  DB round-trip per row. The rid allocation + the three binding guards (msgid
- *  agreement, #8841 direction, #8841 fork cutoff) mirror diffEgressView exactly
+ *  DB round-trip per row. The rid allocation + the two binding guards (#8841
+ *  direction, #8841 fork cutoff) mirror diffEgressView exactly
  *  so the two paths can never diverge on WHICH row a rid binds. */
 export function upsertEgressRows(
     prev: EgressViewRow[],
@@ -877,31 +798,25 @@ export function upsertEgressRows(
         const existing = bindRid !== undefined && bindRid >= 1 ? prevByRid.get(bindRid) : undefined;
         let bound = false;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
-            // A binding must agree on rid AND msgid — a tag whose rid points at
-            // a live row with a DIFFERENT msgid is forged/stale; binding it
-            // would emit a U whose msgid contradicts its rid (egressReplay
-            // rejects it). The row enters fresh instead.
-            if (existing.msgid === r.msgid) {
-                // #8841: never bind across directions; never bind a fresh row
-                // onto a post-fork-point occurrence (the parent's tail is not
-                // the child's lineage). These narrow WHERE a rid may bind —
-                // they never create a bind.
-                const pd = existing.direction;
-                const cut = opts?.matchCutoffRid;
-                const dirOk = pd === undefined || r.direction === undefined || pd === r.direction;
-                const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number" || existing.rid <= cut;
-                if (dirOk && cutOk) {
-                    const boundRid = existing.rid!;
-                    r.rid = boundRid;
-                    consumed.add(boundRid);
-                    last = boundRid;
-                    if (existing.bytes !== r.bytes) {
-                        const u: UpdateOp = { type: "U", rid: boundRid, msgid: r.msgid, bytes: r.bytes };
-                        if (r.role !== undefined) u.role = r.role;
-                        ops.push(u);
-                    }
-                    bound = true;
+            // #8841: never bind across directions; never bind a fresh row
+            // onto a post-fork-point occurrence (the parent's tail is not
+            // the child's lineage). These narrow WHERE a rid may bind —
+            // they never create a bind.
+            const pd = existing.direction;
+            const cut = opts?.matchCutoffRid;
+            const dirOk = pd === undefined || r.direction === undefined || pd === r.direction;
+            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number" || existing.rid <= cut;
+            if (dirOk && cutOk) {
+                const boundRid = existing.rid!;
+                r.rid = boundRid;
+                consumed.add(boundRid);
+                last = boundRid;
+                if (existing.bytes !== r.bytes) {
+                    const u: UpdateOp = { type: "U", rid: boundRid, msgid: r.msgid, bytes: r.bytes };
+                    if (r.role !== undefined) u.role = r.role;
+                    ops.push(u);
                 }
+                bound = true;
             }
         }
         if (bound) continue;
@@ -1472,7 +1387,6 @@ function applyRow(sessionId: string, view: EgressViewRow[], row: FlowRow): Egres
         }
         const i = idxOf(row.rid);
         if (i < 0) throw new EgressStateCorruptError(sessionId, `update target rid ${row.rid} missing at op_seq=${row.op_seq}`);
-        if (view[i].msgid !== row.msgid) throw new EgressStateCorruptError(sessionId, `update at op_seq=${row.op_seq}: rid ${row.rid} points at msgid ${view[i].msgid}, not ${row.msgid}`);
         view[i] = {
             ...view[i],
             bytes: row.bytes,
