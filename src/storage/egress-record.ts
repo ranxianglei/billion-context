@@ -538,6 +538,14 @@ export interface EgressSourceMsg {
      *  every other row 'req'. Like `orphan`, a recording hint — stripped
      *  from the recorded bytes, never serialized. */
     direction?: EgressDirection;
+    /** #8949: this message's client cache breakpoint (the wire cache_control),
+     *  carried on the message by the codec so it survives id stamping. A
+     *  volatile per-request decoration — like ledgerSeq/orphan/direction, a
+     *  recording hint: stripped from the recorded bytes, never serialized. If
+     *  it rode into bytes, a moving breakpoint would rewrite old rows' bytes
+     *  (a phantom whole-flow U) and pollute the content identity. The outbound
+     *  map is rebuilt from the live messages' sidecars, not from these bytes. */
+    cacheControl?: unknown;
 }
 
 /** #8774: the leading acp citation tag a message's text may carry — the
@@ -607,13 +615,20 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
         // #8774: direction is a RECORDING hint like orphan/ledgerSeq — the
         // recorded bytes must stay byte-identical to what the serve path
         // rebuilds, so it never rides into bytes.
         delete (record as { direction?: string }).direction;
+        // #8949: cache_control is a volatile per-request decoration (the codec
+        // rides it on the message so it survives stamping). Stripped from the
+        // recorded bytes like ledgerSeq/orphan/direction — a moving breakpoint
+        // must never rewrite a row's bytes (phantom U) nor pollute the content
+        // identity. The outbound map is rebuilt from the live messages'
+        // sidecars (clientCacheControlsFromSidecars), not from these bytes.
+        delete (record as { cacheControl?: unknown }).cacheControl;
         // Path A (discussions/7836): the STORED msgid is the element id — the
         // client-facing identity, one per message — not the per-core #pN id.
         // The kernel core KEEPS its #pN id (compression/CCR need per-core
@@ -1074,8 +1089,10 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         // reply capture used to carry in bytes.id is rewritten here, the one
         // place where the row's rid is known.
         const dir: "req" | "res" = op.type === "I" && op.direction === "res" ? "res" : "req";
+        let resIdRewritten = false;
         if (dir === "res" && typeof rec.id === "string" && rec.id !== `r${op.rid}`) {
             rec.id = `r${op.rid}`;
+            resIdRewritten = true;
         }
         // #8856 exemption: a tool-call core's text IS its wire arguments —
         // every wire parser sets it that way (kernel/src/wire/openai.ts emits
@@ -1090,7 +1107,16 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         // Already canonical: same rid and the right direction. A req tag without
         // a dir attribute (rows recorded before the dir attribute existed) is
         // still canonical — never restamp a frozen row (that would be a U).
-        if (leading !== null && refToIndex(leading[1]!) === op.rid && (dir === "req" || leading[0].includes(`dir="res"`))) continue;
+        if (leading !== null && refToIndex(leading[1]!) === op.rid && (dir === "req" || leading[0].includes(`dir="res"`))) {
+            // #8970: a deferred save pre-stamps the speculative wire tag
+            // BEFORE the row exists in the flow -- the canonical-skip keeps
+            // the bytes frozen, but the res row's IDENTITY is its rid (2026-
+            // 12-19 owner directive): persist the id rewrite even on the skip
+            // path, or the pre-stamped row keeps its content-hash id and an
+            // echo of it hard-faults (#8953). Text stays byte-identical.
+            if (resIdRewritten) op.bytes = JSON.stringify(rec);
+            continue;
+        }
         const body = leading !== null && refToIndex(leading[1]!) === op.rid ? text.slice(leading[0].length) : text;
         const ref = indexToRef(op.rid);
         const tokens = defaultCountTokens(body) + thinkingTokenValue(rec.thinkingTokens as number | undefined);
@@ -1201,6 +1227,26 @@ export function recordEgressTurn(args: {
      *  said it clipped this row), never by inspecting the bytes. Fail-closed:
      *  a rid the kernel never declared stays a fault. */
     truncatedRids?: ReadonlySet<number>;
+    /** #8970 (deferred req booking — the issue's final rule: book the req
+     *  only at res done): when present (and the turn is not a compress fold),
+     *  the append does NOT run at prepare time. The fully-computed batch
+     *  (ops + CAS baseSeq + diff base) is handed to the callback — the caller
+     *  buffers it as the session's pending turn (src/server/egress-pending.ts)
+     *  — and the PROJECTED view (the replay the append would have produced)
+     *  is returned in its place, so the outbound rebuild consumes it exactly
+     *  like a stamped view. The batch lands in the flow when the turn's res
+     *  reaches done (the caller flushes from save()); an interrupted turn
+     *  never lands, and a restart drops the in-memory buffer with the
+     *  process. The compress fold (fold:true) is never deferred: the
+     *  compression already happened and its booking must not be rollbackable. */
+    deferTo?: (batch: {
+        ops: EgressOp[];
+        baseSeq: number | undefined;
+        nowMs: number;
+        prev: EgressViewRow[];
+        ledger: EgressBlockLedgerInput | undefined;
+        projected: EgressViewRow[];
+    }) => void;
 }): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
@@ -1382,13 +1428,50 @@ export function recordEgressTurn(args: {
     // the incremental lane's sticky input stops living in the
     // inc:system ext column for egress-on sessions.
     if (systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.msgid === EGRESS_SYSTEM_MSGID) op.sysIn = systemText;
+    // #8970 (deferred req booking): when the caller armed a defer (and this
+    // is not a compress fold — the fold's booking must never be rollbackable,
+    // the compression already happened), the append does NOT run: the
+    // fully-computed, fully-stamped batch is handed to the callback (buffered
+    // as the session's pending turn — src/server/egress-pending.ts) and the
+    // PROJECTED view — the replay the append would have produced — is returned
+    // in its place, so the outbound rebuild consumes it exactly like a stamped
+    // view. The batch lands in the flow at res-done (the caller flushes it
+    // from save()); an interrupted turn never lands, and a restart drops the
+    // in-memory buffer with the process.
+    if (args.deferTo !== undefined && args.fold !== true) {
+        const projected = ops.length === 0 ? prev : egressReplay(prev, ops, sessionId);
+        args.deferTo({ ops, baseSeq, nowMs, prev, ledger: args.blockLedger, projected });
+        return projected;
+    }
+    return appendEgressTurnBatch({ store, sessionId, ops, baseSeq, nowMs, prev, ledger: args.blockLedger });
+}
+
+/**
+ * #8970: the append half of recordEgressTurn, extracted verbatim so the
+ * deferred flush (save() at res-done) runs the IDENTICAL write path — same
+ * CAS guard, same fold write, same block-corrupt degradation ladder. The
+ * deferred path buffers the batch instead of calling this at prepare time;
+ * save() calls it when the turn's res reaches done.
+ */
+export function appendEgressTurnBatch(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+    ops: EgressOp[];
+    /** op_seq the ops were diffed against (the CAS guard); undefined = guard off. */
+    baseSeq: number | undefined;
+    nowMs: number;
+    /** The view the ops were diffed against (replay base). */
+    prev: EgressViewRow[];
+    ledger: EgressBlockLedgerInput | undefined;
+}): EgressViewRow[] {
+    const { store, sessionId, ops, nowMs, prev } = args;
     // discussions/8312 (the table-as-input-domain flip): with a block ledger
     // present AND a store that supports the fold write, the message batch and
     // the block batch land in ONE transaction — a fold is all-or-nothing (no
     // half-fold where the flow D'd the covered rows but the block ledger lags
     // a turn behind). A store without fold support (test shims) keeps the
     // legacy two-phase path byte-for-byte.
-    const ledger = args.blockLedger;
+    const ledger = args.ledger;
     const appendFold = store.egressAppendFold;
     if (
         ledger === undefined ||
@@ -1400,7 +1483,7 @@ export function recordEgressTurn(args: {
         if (ops.length === 0) {
             stamped = prev;
         } else {
-            stamped = store.egressAppendTurn(sessionId, ops, baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
+            stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
         }
         if (ledger) ledgerEgressBlocks(store, sessionId, ledger, stamped, prev, nowMs);
         return stamped;
@@ -1418,10 +1501,10 @@ export function recordEgressTurn(args: {
         // from the stored replica next turn — the warn already fired in the
         // plan computation.
         if (ops.length === 0) return prev;
-        return store.egressAppendTurn(sessionId, ops, baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
+        return store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
     }
     try {
-        return appendFold.call(store, sessionId, ops, baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan);
+        return appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan);
     } catch (err) {
         if (foldPlan !== null && err instanceof EgressBlockCorruptError) {
             // The block batch itself is corrupt (duplicate I / U·D on a
@@ -1434,7 +1517,7 @@ export function recordEgressTurn(args: {
                 `[storage] egress session=${sessionId}: fold degraded to message-plane-only (block batch rejected; self-heals next turn): ${String(err)}`,
             );
             if (ops.length === 0) return prev;
-            return store.egressAppendTurn(sessionId, ops, baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
+            return store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
         }
         throw err;
     }
@@ -1544,6 +1627,36 @@ export function recordEgressGenerationOrphan(args: {
 }): number | null {
     const recorded = recordEgressGenerationOrphanEx(args);
     return recorded === null ? null : recorded.rid;
+}
+
+/**
+ * #8970 (deferred booking): mint the res wire tag for a SPECULATIVE rid without
+ * booking anything. mintEarly on a deferred turn must put a tag on the wire at
+ * the FIRST text chunk (the client reads the res rid from the response —
+ * #8920), but the row itself only lands at save() together with the req batch.
+ * The tag is computed with the EXACT formula stampEgressOpCitations uses for a
+ * res I row (same tokens, same classifyType, same acpTag arguments), so when
+ * save() pre-stamps the message text with this tag, the stamp pass's
+ * canonical-skip (declared rid === op.rid && dir="res") keeps it byte-identical
+ * to what the row would have been minted with — the wire tag and the stored
+ * row tag can never drift.
+ *
+ * Returns null when the message produces no view row (the caller then mints no
+ * tag — the response carries no res rid, same as a failed early mint).
+ */
+export function mintEgressResTag(message: EgressSourceMsg, rid: number): string | null {
+    const built = buildEgressViewRows([{ ...message, orphan: true }], undefined);
+    const row = built[0];
+    if (row === undefined) return null;
+    let rec: Record<string, unknown>;
+    try {
+        rec = JSON.parse(row.bytes) as Record<string, unknown>;
+    } catch {
+        return null;
+    }
+    const text = typeof rec.text === "string" ? rec.text : "";
+    const tokens = defaultCountTokens(text) + thinkingTokenValue(typeof rec.thinkingTokens === "number" ? rec.thinkingTokens : undefined);
+    return acpTag(indexToRef(rid), tokens, classifyType(rec as unknown as CoreMessage), undefined, "res");
 }
 
 /**

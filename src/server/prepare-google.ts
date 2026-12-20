@@ -48,6 +48,7 @@ import { injectGoogleTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
+import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
@@ -101,7 +102,10 @@ export async function prepareGoogle(
     incrHit?: IncrProbeHit,
 ): Promise<Prepared> {
     const sessionId = session.id;
-    ++session.stats.requests;
+    // #8970 「不收」: while a turn's res is not done its req rows are pending
+    // (deferred booking). A resend of the SAME request (same conversation
+    // tail) is a resend, not a new turn — reject it; the original turn owns
+    // the booking and its save() flushes req+res atomically. Before the
     // #6525: the client may stamp the envelope (`biliMsgIds`) on plugin-wire
     // full-resend turns. Read + strip it before anything can reach the real
     // upstream, then pin behind the rollout gate (same contract as the openai/
@@ -173,6 +177,26 @@ export async function prepareGoogle(
     // walk cannot read content.parts). stripRawStage owns the google walk.
     let markerCounts = stripRawStage(parsed, "google");
     logRawStripCounts(markerCounts, log, sessionId);
+    // #8970 MEDIUM-NEW: egressTailKey must be computed AFTER stripRawStage -
+    // an overflow-refold re-prepare reuses the same (already stripped) parsed
+    // body, so a pre-strip tailKey differs between run 1 and run 2 and the
+    // refold migration misses (stale book + leaked refolded batch). Mirrors responses.
+    // stats.requests bump: a rejected request must not disturb any state the
+    // in-flight turn's reply guards watch. isReprepare skips the check — a
+    // server-side re-prepare (overflow refold) carries the same tail and
+    // would match its OWN pending.
+    const egressTailKey = JSON.stringify(parsed.contents ?? null);
+    // envRaw === undefined: envelope turns book immediately (no pending) and
+    // run their own checkAppendReplay - the deferred resend matcher is
+    // non-envelope only (#8970).
+    if (!isReprepare && envRaw === undefined && findEgressPendingResend(sessionId, egressTailKey)) {
+        throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
+    }
+    // #8970: the pending req batch handle this turn's reply flushes at
+    // res-done (deferred booking).
+    let preparedEgressHandle: EgressPendingTurn | undefined;
+    let egressPendingMaxRid: number | undefined;
+    ++session.stats.requests;
 
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
@@ -626,6 +650,19 @@ export async function prepareGoogle(
                     // #8921 (source-based): the kernel's own truncation latch → rids, so the
                     // armed U-gate exempts the kernel's emergency truncation by provenance.
                     truncatedRids: egressTruncationRids(session.state),
+                    // #8970: defer the append — the batch is buffered as this
+                    // turn's pending and flushes at res-done (save()).
+                    deferTo: envRaw === undefined ? (batch) => {
+                        // #8970 (review HIGH-1): overflow refold re-prepares the SAME
+                        // round — migrate the pending in place so the reply's handle stays
+                        // valid; a non-reprepare same-tail register is the TOCTOU resend
+                        // (register's eviction drops the stale one).
+                        const migrated = isReprepare ? migrateEgressPendingForRefold(sessionId, egressTailKey, batch) : undefined;
+                        preparedEgressHandle = migrated ?? registerEgressPending(sessionId, batch, egressTailKey);
+                        let maxRid: number | undefined;
+                        for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
+                        egressPendingMaxRid = maxRid;
+                    } : undefined,
                 });
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
@@ -698,6 +735,11 @@ export async function prepareGoogle(
             nudgeOutcome = "gated";
         }
     } catch (err) {
+        // #8970 (review ISSUE-1): a hard fault rethrown below kills prepare
+        // before any reply/finalizeStream can settle the deferred batch; drop
+        // it here so the client's retry of the same tail is not blocked by a
+        // zombie pending until restart.
+        if (preparedEgressHandle !== undefined) { clearEgressPending(preparedEgressHandle); preparedEgressHandle = undefined; }
         // Envelope fault (malformed / re-anchor): hard 400 with the
         // x-bili-env-fault marker — the client keeps its ack and re-appends (`create` is fenced on a live ledger). Never
         // the generic forward (the envelope turn has no usable legacy
@@ -761,10 +803,17 @@ export async function prepareGoogle(
     // server-side egress_base_rid pointer (buildAck's setEgressBaseRid) stays
     // current. Internal fallback lanes are unarmed and do not ack.
     if (egressArmed && egressRecordOk) {
-        const ack = buildAck(sessionId);
+        // #8970 ISSUE-2 (narrow, self-healing - no code fix): the pending-aware
+        // base can name a rid that is not booked yet (a deferred turn still in
+        // flight, or one that failed and dropped its pending). A mixed-mode
+        // envelope append anchoring on that rid gets a RETRYABLE
+        // envelope_reanchor (checkAppendAnchor) - the client keeps its acked
+        // boundary and re-syncs; the next booked turn re-acks via buildAck and a
+        // stale echo converges as envelope_base_mismatch. Never terminal.
+        const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", egressPendingHandle: preparedEgressHandle, responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of
