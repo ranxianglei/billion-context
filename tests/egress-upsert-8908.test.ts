@@ -93,7 +93,7 @@ test("bound row, bytes changed → U with the SAME rid (never a new number)", ()
 
 test("unbound row → I above the frontier, dense + monotonic", () => {
     const prev = [stampedRow(5, '{"id":"r5","role":"user","text":"a"}')];
-    const next = [stampedRow(5, '{"id":"r5","role":"user","text":"a"}', { declaredRid: 5 }), freshRow('{"id":"acp_flow","role":"user","text":"b"}')];
+    const next = [stampedRow(5, '{"id":"r5","role":"user","text":"a"}', { declaredRid: 5 }), freshRow('{"id":"","role":"user","text":"b"}')];
     const ops = upsertEgressRows(prev, next, 5);
     assert.equal(countType(ops, "I"), 1);
     const i = ops[0] as InsertOp;
@@ -155,7 +155,7 @@ test("#8841 fork cutoff: a rid past the fork point does not bind → fresh I", (
 test("msgid mismatch (forged/stale tag) → fresh I, never a corrupting U", () => {
     // A tag whose rid points at a live row with a DIFFERENT msgid.
     const prev = [stampedRow(5, '{"id":"r5","role":"user","text":"a"}')];
-    const next = [freshRow('{"id":"acp_flow","role":"user","text":"b"}', { declaredRid: 5 })];
+    const next = [freshRow('{"id":"","role":"user","text":"b"}', { declaredRid: 5 })];
     // Force a msgid disagreement: give prev a non-empty msgid that next lacks.
     prev[0].msgid = "host-x";
     next[0].msgid = "";
@@ -171,7 +171,7 @@ test("reply rows allocate ABOVE the ingress-stamped request rids (no number reus
     const next = [
         stampedRow(10, '{"id":"r10","role":"user","text":"q1"}'),
         stampedRow(11, '{"id":"r11","role":"assistant","text":"q2"}'),
-        freshRow('{"id":"acp_flow","role":"assistant","text":"reply"}', { direction: "res" }),
+        freshRow('{"id":"","role":"assistant","text":"reply"}', { direction: "res" }),
     ];
     const ops = upsertEgressRows(prev, next, 0);
     // First two bind to nothing (empty prev) → I at 10, 11 (the stamped numbers
@@ -185,8 +185,8 @@ test("fresh rid is never reused after a bind consumes it", () => {
     const prev = [stampedRow(1, '{"id":"r1","role":"user","text":"a"}')];
     const next = [
         stampedRow(1, '{"id":"r1","role":"user","text":"a"}', { declaredRid: 1 }),
-        freshRow('{"id":"acp_flow","role":"user","text":"b"}'),
-        freshRow('{"id":"acp_flow","role":"user","text":"c"}'),
+        freshRow('{"id":"","role":"user","text":"b"}'),
+        freshRow('{"id":"","role":"user","text":"c"}'),
     ];
     const ops = upsertEgressRows(prev, next, 1);
     const rids = ops.filter(o => o.type === "I").map(o => (o as InsertOp).rid);
@@ -212,7 +212,7 @@ test("ingress-stamped request rids PRESERVE their numbers over a NON-EMPTY prev 
         stampedRow(3, '{"id":"r3","role":"user","text":"c"}', { declaredRid: 3 }),
         stampedRow(4, '{"id":"r4","role":"user","text":"q1"}'),
         stampedRow(5, '{"id":"r5","role":"assistant","text":"q2"}'),
-        freshRow('{"id":"acp_flow","role":"assistant","text":"reply"}', { direction: "res" }),
+        freshRow('{"id":"","role":"assistant","text":"reply"}', { direction: "res" }),
     ];
     const ops = upsertEgressRows(prev, next, 3);
     assert.equal(countType(ops, "D"), 0, "prev rows are never traversed for retirement");

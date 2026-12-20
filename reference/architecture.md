@@ -12,6 +12,7 @@ billion-context/
 │   ├── cli.ts                    # CLI dispatcher: start/update/export/test/plugin + client launcher
 │   ├── server.ts                 # HTTP proxy server, request pipeline (hot file — §7.2)
 │   ├── server/                   # Server-side support modules
+│   │   ├── body-stream.ts        #   Streaming request-body pipeline for the anonymous proxy lane (#8966 dirs 1/4): in-flight gzip/x-gzip/br/identity decompression accumulated in an off-heap Buffer (resident bytes, never a V8-heap copy), byte-level span/tag/image/artifact scanners mirror the legacy string predicates, the incremental lane reads only the delta tail so the prefix never enters the heap
 │   │   ├── acp-tag-wire.ts       #   Splice the record-time acp tag verbatim onto the head of the res content body (all four wire protocols) so the client reads each message's rid off the wire (#8920)
 │   │   ├── admin.ts              #   /__bili/* + /__acp/* admin route surface (stats/status/overview/sessions/detail/logs/config/plugin/watcher/upstream endpoints), loopback + trusted-origin gated (#1440)
 │   │   ├── budget.ts             #   chars/4 overhead measure outside the kernel fold space
@@ -20,6 +21,7 @@ billion-context/
 │   │   ├── context-window.ts     #   Context-window resolution (launcher model channel, beta headers)
 │   │   ├── dsh-compaction-guard.ts #   Rejects dsh whole-prefix compaction replays (#1729)
 │   │   ├── egress-lane-io.ts     #   Egress plane record/serve seam for the non-OpenAI lanes: serve rebuilds the recorded core view from the flow tables, record appends the turn's outbound core as sparse ops (#7398 ruling 7439-4)
+│   │   ├── egress-pending.ts     #   #8970 deferred req booking: buffers a turn computed egress batch in memory and flushes it to the flow at res-done (save()); identical in-flight resends are rejected, restart drops the buffer
 │   │   ├── envelope.ts           #   Plugin envelope (discussions/7978): the single id protocol — x_bili_env create/append parse, anchor lookup, replay fence, ack build; hard 400, never degrades
 │   │   ├── handle.ts             #   Proxy request pipeline (route triage, compat relay, compress orchestration) (#1440 P2 cut 3)
 │   │   ├── handoff-response.ts   #   Retains parsed assistant output for handoff export without changing request snapshots; turn-final reply stashed in metadata.handoffReply for durable DB persistence (never lastMessages/messages table — the view is the ref-ledger's territory, #6947)
@@ -42,6 +44,7 @@ billion-context/
 │   │   ├── dsh-authored-compaction.ts #   Bili-authored dsh compaction: answers the summarize call locally (#3733)
 │   │   ├── fastpath.ts           #   Watermark fastpath: full-resend turns decode head + tail only (#5403)
 │   │   ├── fastpath-scan.ts      #   Zero-decode structural span scan of chat-completions bodies (#5403)
+│   │   ├── egress-incremental.ts #   Egress-plane incremental resend for the anonymous proxy lane: rid anchor (the echoed res ACP tag) decodes only the turn tail, prefix seed rebuilt from the op-log ledger — all four wire protocols (#8966)
 │   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417)
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
 │   │   ├── snapshot-render.ts    #   Snapshot render: outbound prefix from server transcript (#3756) + egress stable-prefix cache splice/cut (#5874 v2)
@@ -343,6 +346,7 @@ billion-context/
 │   ├── state-hydration.ts        # Single mergeState truth; persisted field list derived mechanically (#4242)
 │   ├── storage-backup-repair.ts  # bili storage backup / repair: verified index.db snapshot + corruption recovery (#7156)
 │   ├── storage-maintenance.ts    # bili sessions / bili storage gc CLI over store maintenance APIs (#3911)
+│   ├── truncation-twin.ts        # Kernel-sanctioned emergency-truncation clip proof (prefix + marker + suffix containment), zero-dependency leaf (#4186 G3/#8921)
 │   ├── turn-separator.ts         # Responses turn-separator id helpers, zero-dependency leaf (#2627)
 │   ├── uncovered.ts              # Uncovered-history audit: runs no active block can reach (#4331)
 │   ├── unprompted-gate.ts        # Gates refusing unprompted model-initiated compress (#5683)

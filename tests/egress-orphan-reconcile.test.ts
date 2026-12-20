@@ -12,9 +12,12 @@
  * The three content-guessing fallbacks are RETIRED (owner ruling 2026-12-19,
  * #8953): the h_ fingerprint "orphan pool", the h_ full-table content match,
  * and the client-id absorption branch. An h_ id in the echo stream means the
- * identity chain broke (ingress stamps r<rid>, never h_) → hard fault; a row
- * with no identity at all → hard fault. Neither is ever guessed back onto a
- * row: the ledger never receives a "looks successful" write it cannot locate.
+ * identity chain broke (ingress stamps r<rid>, never h_) → hard fault. An
+ * identity-less row is NOT guessed back onto anything either — but #8949
+ * retired the acp_flow placeholder that used to occupy this slot, and with it
+ * the point-3 hard fault: a row with no identity at all is a BIRTH, recorded
+ * fresh above the frontier (it is still never content-absorbed — absorption
+ * stays rid-only).
  */
 
 import { test } from "node:test";
@@ -128,19 +131,28 @@ test("#8953 point 1: an h_ id in the echo stream hard-faults — the orphan pool
     assert.equal(flowRows(st, sid).length, before.length, "a faulted echo must write nothing to the ledger");
 });
 
-test("#8953 point 3: an identity-less echo row (no rid tag, no bytes id) hard-faults", () => {
+test("#8949 (amends #8953 point 3): an identity-less row is a BIRTH, not a fault — recorded fresh above the frontier", () => {
     const st = openStore();
     const sid = "s-no-identity";
     turn(st, sid, [M("u1", TAG(1) + "q")]);
     const before = flowRows(st, sid);
-    // An empty-string id leaves the row with NO identity channel at all: the
-    // msgid demotes to "" and bytes carry no usable id. Recording it would put
-    // a row on the ledger nobody can ever locate → throw.
-    assert.throws(
-        () => turn(st, sid, [M("u1", TAG(1) + "q"), M("", "the answer", "assistant")]),
-        isIdentityFault(/no identity at all/),
-    );
-    assert.equal(flowRows(st, sid).length, before.length, "an identity-less row must write nothing to the ledger");
+    // #8949 retired the acp_flow placeholder together with the point-3 hard
+    // fault it caught: the codec mints "" on the plane (no identity yet), and
+    // an identity-less row (no rid tag, no bytes id, msgid demoted to "") is a
+    // BIRTH — it flows to the diff as an ordinary new entry, numbered fresh
+    // above the frontier. It is still NEVER content-absorbed (absorption stays
+    // rid-only), and the h_ fault (point 1) stands.
+    assert.doesNotThrow(() => turn(st, sid, [M("u1", TAG(1) + "q"), M("", "the answer", "assistant")]));
+    const after = flowRows(st, sid);
+    assert.equal(after.length, before.length + 1, "the identity-less birth row lands as a fresh row");
+    const fresh = after[after.length - 1];
+    assert.equal(fresh.msgid, "", "the birth row carries no msgid");
+    assert.ok(fresh.rid > 0, "the birth row is numbered fresh");
+    // The rid-tagged u1 row is untouched (bound by its rid, content identical):
+    // its original I row is the last flow entry for rid 1 — no rewrite.
+    const u1 = after.find((r) => r.rid === 1);
+    assert.ok(u1, "the rid-tagged row keeps its rid");
+    assert.equal(u1.row_type, "I", "the rid-tagged row is not rewritten");
 });
 
 // --- the retained main path: r<rid> exact binding, content as confirmation ---
@@ -203,11 +215,11 @@ test("wiring: reply.save() records the generated reply via getStore() — the ho
     const sid = session.id;
     session.stats.requests = 1;
     // A request turn first (mirrors production: the flow exists before the reply).
-    // IDLESS session (kernel flow-placeholder id — what the codec mints on the
-    // egress plane since #8781, demoted to "" on record): the client never
-    // mints a msgid, so the reply lands as a "" row carrying the server rid
-    // (#8751 capture-time recording — runs for every mode, host-skip removed).
-    turn(st, sid, [M("acp_flow", "q")]);
+    // IDLESS session (the codec mints "" on the egress plane since #8949 — no
+    // identity until ingress stamps it): the client never mints a msgid, so the
+    // reply lands as a "" row carrying the server rid (#8751 capture-time
+    // recording — runs for every mode, host-skip removed).
+    turn(st, sid, [M("", "q")]);
     const reply = createHandoffReply(session);
     reply.append("0", "text", "the answer");
     const captureRid = reply.save();
@@ -285,28 +297,27 @@ test("#8908 review (duplicate content): absorption is located by rid, NEVER by c
     const sid = "s-dup-flow-8908";
     const bytesOf = (rid: number): string =>
         (dbOf(st).prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I'").get(sid, rid) as { bytes: string } | undefined)!.bytes;
-    // Turn 1: one req row under a kernel flow-placeholder id, rid-tagged — exactly
-    // what the plugin-lane record leg sees (entry ids dropped, the kernel mints
-    // acp_* placeholders). It lands as rid 1, msgid "" (the placeholder demotes),
-    // content "yes".
-    turn(st, sid, [M("acp_flow", TAG(1) + "yes")]);
+    // Turn 1: one req row under the no-identity marker, rid-tagged — exactly
+    // what the plugin-lane record leg sees (entry ids dropped, the codec mints
+    // "" on the plane since #8949). It lands as rid 1, msgid "", content "yes".
+    turn(st, sid, [M("", TAG(1) + "yes")]);
     const before = flowRows(st, sid);
     const firstBytes = bytesOf(1);
     // Turn 2: the SAME prefix row back + a GENUINELY NEW identical-content row
     // ("yes" typed twice). The prefix echo is a REQ row declaring rid 1, so the
     // res-only declaredRid branch leaves it unconsumed; a CONTENT-ONLY reconcile
-    // then grabs the new acp_flow_1 "yes" into rid 1 — the fresh row is silently
+    // then grabs the new "" row's "yes" into rid 1 — the fresh row is silently
     // lost (and on the absorb-and-keep variant the recorded row's id/text corrupt).
     // The rid-located reconcile must record the new row fresh (as master
     // does) and leave rid 1 byte-for-byte untouched.
-    turn(st, sid, [M("acp_flow", TAG(1) + "yes"), M("acp_flow_1", "yes")]);
+    turn(st, sid, [M("", TAG(1) + "yes"), M("", "yes")]);
     const after = flowRows(st, sid);
     // Exactly one fresh row was recorded for the genuinely new message.
     assert.equal(after.length, before.length + 1,
         `a genuinely new row duplicating existing text must be recorded fresh, got new rows: ${JSON.stringify(after.slice(before.length))}`);
     const fresh = after[after.length - 1]!;
     assert.ok(typeof fresh.rid === "number" && fresh.rid > 1, `the new row must carry a fresh rid (> 1), got ${fresh.rid}`);
-    assert.equal(fresh.msgid, "", "the new flow-placeholder row carries an empty msgid (no client identity yet)");
+    assert.equal(fresh.msgid, "", "the new identity-less row carries an empty msgid (no client identity yet)");
     // The recorded row (rid 1) is untouched: still a single row, byte-for-byte identical
     // (no stolen id, no doubled citation tag, no content-absorbed corruption).
     const firstAfter = after.filter((r) => r.rid === 1 && r.row_type === "I");
