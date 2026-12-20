@@ -322,3 +322,27 @@ test("the fold-owned carrier produces NO op of any type (I, U, or D) across turn
     }
     assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, "exactly one carrier survives every turn");
 });
+
+test("duplicate carrier msgid (fork): a re-rendered carrier re-binds to the MOST-RECENTLY booked occurrence, so rows after it anchor there and not the stale one (#9003)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // A fork booked acp_summary_b1 twice: rid 5 (an earlier branch) and rid 50
+    // (the continuing branch). Both persist; the carrier re-renders with no rid.
+    const prev: EgressViewRow[] = [
+        stampedRow(4, '{"id":"r4","role":"user","text":"a"}'),
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 50 }),
+    ];
+    const next: EgressViewRow[] = [
+        stampedRow(4, '{"id":"r4","role":"user","text":"a"}', { declaredRid: 4 }),
+        carrierRow("acp_summary_b1", carrierBytes),
+        freshRow('{"id":"","role":"user","text":"new"}'),
+    ];
+    const ops = upsertEgressRows(prev, next, 50);
+    assert.equal(countType(ops, "I"), 1, `only the new message enters, got ${JSON.stringify(ops)}`);
+    assert.equal(countType(ops, "U"), 0, "the carrier emits no U");
+    assert.equal(countType(ops, "D"), 0, "the record-leg upsert never emits D");
+    const i = ops[0] as InsertOp;
+    assert.equal(i.typeTag, "text", "the one op is the new message, not a carrier");
+    assert.equal(i.after, 50, "last-wins: rows after the carrier anchor on the most-recently booked carrier rid, not the stale one");
+    assert.equal(i.rid, 51, "the new message takes the number above the frontier");
+});
