@@ -530,7 +530,7 @@ function parseElementSlices(bodyText: string, spans: readonly RawSpan[]): unknow
     }
 }
 
-export function addStripCounts(a: RawStripCounts, b: RawStripCounts): RawStripCounts {
+function addStripCounts(a: RawStripCounts, b: RawStripCounts): RawStripCounts {
     return {
         panels: a.panels + b.panels,
         statusBodies: a.statusBodies + b.statusBodies,

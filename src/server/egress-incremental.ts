@@ -98,7 +98,7 @@ export interface IncrProbeHit {
 /** The synthetic top-level body the probe hands back in place of a full
  *  parse: every scalar top-level field decoded, the conversation array set to
  *  null (the deliberately-unparsed marker, same as synthesizeTopLevel). */
-export interface IncrProbeResult {
+interface IncrProbeResult {
     readonly hit: IncrProbeHit;
     readonly synth: Record<string, unknown>;
 }
