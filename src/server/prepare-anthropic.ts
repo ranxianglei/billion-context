@@ -55,6 +55,7 @@ import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
@@ -81,10 +82,11 @@ export async function prepareAnthropic(
     resolvedModel?: string,
     decide?: DecideConfig,
     isReprepare = false,
+    incrHit?: IncrProbeHit,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
-    const inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
+    let inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
     // #4491: bili-namespaced msgid channel. Stripped UNCONDITIONALLY — the real
     // upstream must never see a field it doesn't know (same discipline as
     // prompt_cache_key below); pinning happens after core conversion, gated.
@@ -262,7 +264,7 @@ export async function prepareAnthropic(
 
     // The classifier passthrough above and prepareResponsesCompact return before
     // this strip; no client emits an ACP panel on those paths, so that's safe.
-    const markerCounts = stripRawStage(parsed, "anthropic");
+    let markerCounts = stripRawStage(parsed, "anthropic");
     logRawStripCounts(markerCounts, log, sessionId);
     // #8970 MEDIUM-NEW: egressTailKey must be computed AFTER stripRawStage -
     // an overflow-refold re-prepare reuses the same (already stripped) parsed
@@ -331,7 +333,49 @@ export async function prepareAnthropic(
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.messages as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
         }
-        const converted = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+        // #8966 egress-plane incremental-resend arm (rid-anchored; anonymous/
+        // idle proxy channel). The handle.ts probe located the fork anchor by the
+        // echoed ACP rid tag and left the conversation array as a null marker;
+        // assemble the core from the ledger prefix + the decoded delta tail.
+        // undefined => the legacy full parse below runs (byte-identical).
+        let incrView: IncrAssembledView | undefined;
+        if (incrHit !== undefined) {
+            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+            if (incrView === undefined) {
+                // The incremental path does not APPLY (reprepare, internal
+                // fallback, or no store): the probe left a null conversation
+                // marker, so re-decode the real body before the legacy
+                // conversion below. (An ENGAGED assemble failure throws
+                // IncrementalResendError; it does not reach this branch.)
+                parsed = JSON.parse(await incrHit.body.fullText()) as AnthropicRequestBody;
+                // F-B (reviewer A2): the initial stripRawStage ran on the null-marker
+                // synth (a no-op); re-strip the re-decoded full body so echoed ACP
+                // panels / marker reports can't leak to the model or the ledger
+                // (legacy strips; #7884 post-strip-ledger invariant).
+                markerCounts = stripRawStage(parsed, "anthropic");
+            } else {
+                inboundMessageCount = incrView.seedCount + incrView.tailCount;
+                // #8966: the probe left a null conversation marker (the whole
+                // point — the prefix is never re-decoded). Re-materialize the
+                // tail so downstream wire readers that consume parsed.messages
+                // (ensureUserTail's clientMessages #5604, warnAnthropicThinkingPairs
+                // #2864) see an array instead of null. The prefix rides the
+                // ledger; only the decoded tail is re-attached here.
+                parsed = { ...parsed, messages: incrView.tailArray as unknown as AnthropicRequestBody["messages"] } as AnthropicRequestBody;
+            }
+        }
+        const converted = incrView !== undefined
+            ? {
+                msgs: incrView.core,
+                // anthropicToCore's Flat carries no systemText (the Anthropic
+                // system rides a top-level field, which the synth already has);
+                // the only extra output is the cache-control map, re-derived from
+                // the decoded tail. On the egress plane the tail core ids are ""
+                // (id-less since #8949), a shape rekeyWindowCores passes through,
+                // so the re-derived keys stay aligned with the assembled core tail.
+                cacheControls: anthropicToCore({ ...parsed, messages: incrView.tailArray } as unknown as AnthropicRequestBody, { egressPlaneOn: egressPlaneGateOn() }).cacheControls,
+            }
+            : anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
         originalMessages = msgs;
         // Envelope checks (same contract as the openai lane).
@@ -450,9 +494,21 @@ export async function prepareAnthropic(
             if (st) {
                 egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
                 if (egressArmed && egressAuth.swappedCore !== null) {
-                    msgs = egressAuth.swappedCore;
-                    originalMessages = msgs;
-                    egressSwapApplied = true;
+                    if (incrView !== undefined) {
+                        // #8966 incremental lane: core already authoritative (seed =
+                        // ledger bytes, tail = new client bytes). The armed swap's
+                        // arrival-order pairing misaligns on interleaved res rows
+                        // (drops assistant replies, duplicates user turns; see
+                        // tests/verify-b2.test.ts), so skip byte replacement — a no-op
+                        // for an authoritative core — but mark applied so the record
+                        // leg still records this turn's tail.
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    } else {
+                        msgs = egressAuth.swappedCore;
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    }
                 }
             }
         }
@@ -939,7 +995,22 @@ export async function prepareAnthropic(
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
+        // #8966: an ENGAGED incremental-resend assemble failure is a hard fail
+        // (500 + x-bili-egress: incremental) — NOT a silent forward of the
+        // half-built body (rebuiltMessages would stay null → TypeError below).
+        if (err instanceof IncrementalResendError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        // #8966 F-C: an ENGAGED incremental turn never decoded the client body
+        // (parsed is the synth null-marker), so rebuiltMessages is null here and
+        // "forwarding unchanged" would emit messages:null upstream. Re-decode the
+        // client's real bytes (the body the probe retained).
+        if (incrHit !== undefined && !Array.isArray(rebuiltMessages)) {
+            // Strip the re-decoded bytes so echoed ACP panels / marker reports
+            // can't leak upstream — same #7884 invariant as the F-B re-decode.
+            const reb = JSON.parse(await incrHit.body.fullText()) as AnthropicRequestBody;
+            stripRawStage(reb, "anthropic");
+            rebuiltMessages = reb.messages;
+        }
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
     }

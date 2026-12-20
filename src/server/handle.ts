@@ -80,6 +80,7 @@ import { prepareAnthropic } from "./prepare-anthropic.js";
 import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { DeltaReanchorError } from "./fastpath.js";
 import { synthesizeTopLevel } from "./fastpath-scan.js";
+import { probeIncrResend, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { prepareOpenai } from "./prepare-openai.js";
@@ -97,6 +98,7 @@ import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type Cc
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
 import { BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
+import { evaluateStreamCandidate, probeStreamedBody, scanStreamed, streamReadBody, type StreamedBody, type StreamScanResult } from "./body-stream.js";
 import { logRequestCost } from "./request-cost.js";
 import { normalizeVertexModelId } from "../vertex.js";
 import { CREDENTIAL_HEADER_NAMES } from "../cache-ledger.js";
@@ -411,6 +413,12 @@ async function handleRequest(
     // in startServer() (above), which is the only reliable path — Node routes
     // upgrade requests there and never to this request handler.
     let bodyBuffer: Buffer;
+    // #8966 direction 1/4: streaming body pipeline state. When set, bodyBuffer is
+    // a placeholder and the real bytes live in an OFF-HEAP Buffer (decompressed in
+    // the same pass as the byte-level scan — issue #8966); ensureBodyBuffer()
+    // materializes on demand for the non-armed / relay paths.
+    let streamed: StreamedBody | undefined;
+    let streamScan: StreamScanResult | undefined;
     let urlPath: string;
     let responsesCompact: boolean;
     let route: ReturnType<typeof resolveUpstream>;
@@ -442,13 +450,99 @@ async function handleRequest(
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
     const passthroughMark = headerValue(req, BILI_PASSTHROUGH_HEADER) === "1";
+    // ensureBodyBuffer — materialize the streamed off-heap Buffer into bodyBuffer
+    // for the non-armed / relay / debug paths. Idempotent.
+    const ensureBodyBuffer = async (): Promise<void> => {
+        if (!streamed) return;
+        bodyBuffer = await streamed.body.materialize();
+        streamed.dispose();
+        streamed = undefined;
+        streamScan = undefined;
+    };
+    // #8966: decoded body length — streamed => decompressed size, legacy =>
+    // bodyBuffer.length. On the streamed path bodyBuffer is an EMPTY placeholder,
+    // so every "is there a body" gate in protocol resolution must consult this
+    // instead of bodyBuffer.length. (Reviewer A #1: otherwise bodyBuffer.length===0
+    // forces protocol=null for every streamed request, the incremental arm never
+    // fires, and the whole body re-materializes — direction 4 defeated.)
+    const bodySizeOf = (): number => (streamed ? streamed.decompressedBytes : bodyBuffer.length);
     try {
-        bodyBuffer = await readBody(req);
-        inboundBytes = bodyBuffer.length;
         const url = req.url ?? "";
         urlPath = url.split("?", 2)[0];
         responsesCompact = urlPath.endsWith("/responses/compact");
         route = resolveUpstream(opts, req.url ?? "", req);
+        // #8966 direction 1/4: the streaming gate is pure url/header/opts (no
+        // body), evaluated BEFORE the read. A qualifying request streams through
+        // the decompressor with the byte-level scan fused into the SAME pass (the
+        // decompressed bytes land in an off-heap Buffer); any uncertainty => legacy.
+        const gateTarget = (route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${urlPath}`)
+            .replace(/^mitm:\/\//, "https://");
+        const gateDeclared = matchModelEndpoint(opts.modelEndpoints, gateTarget);
+        // #8966 direction 1: the streaming scanner needs the wire protocol UP FRONT
+        // (arrayKey + image-probe are protocol-specific), so resolve it BEFORE the
+        // body read with a faithful mirror of the resolution below. The zed cloud
+        // probe is omitted on purpose — the gate excludes zed (isZedCandidate), so it
+        // never fires on a streamed request. For a NON-EMPTY streamed body this
+        // returns EXACTLY the protocol the resolution below sets. (A chunked-unknown
+        // empty body streams zero bytes; the resolution below then yields protocol
+        // null, so its scan is discarded by the protocol!==null gate — harmless.)
+        const resolveStreamProtocol = (): WireProtocol | null => {
+            if (route?.explicitProtocol !== undefined) return route.explicitProtocol;
+            const declProt = resolveDeclaredProtocol(opts.routes, route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${url}`);
+            if (declProt !== undefined) return declProt;
+            const decl = matchModelEndpoint(opts.modelEndpoints, gateTarget);
+            if (decl !== undefined) return decl.wire === "commandcode" ? "openai" : decl.wire;
+            let zedPath = urlPath;
+            if (route?.rewrittenUrl !== undefined) {
+                try { zedPath = new URL(route.rewrittenUrl).pathname; } catch { zedPath = ""; }
+            }
+            return zedPath.endsWith("/chat/completions") || zedPath.endsWith("/llm_raw_chat")
+                ? "openai"
+                : zedPath.endsWith("/v1/messages") || zedPath.endsWith("/messages")
+                  ? "anthropic"
+                  : zedPath.endsWith("/responses") || responsesCompact
+                    ? "responses"
+                    : googlePathKind(zedPath) !== null
+                      ? "google"
+                      : null;
+        };
+        const streamProtocol = resolveStreamProtocol();
+        const clHeader = req.headers["content-length"];
+        const clParsed = typeof clHeader === "string" ? Number.parseInt(clHeader, 10)
+            : Array.isArray(clHeader) ? Number.parseInt(clHeader[0] ?? "", 10) : Number.NaN;
+        const streamCandidate = evaluateStreamCandidate({
+            method: req.method ?? "GET",
+            urlPath,
+            rewrittenUrl: route ? route.rewrittenUrl : undefined,
+            responsesCompact,
+            passthroughMark,
+            declaredWire: gateDeclared?.wire,
+            contentLength: Number.isFinite(clParsed) ? clParsed : undefined,
+            tunnel: route?.tunnel === true,
+            req,
+        });
+        // #8966 direction 1/4: a qualifying request streams through the decompressor
+        // with the byte-level scan fused into the SAME pass (issue #8966: 解压+字节扫描
+        // 一遍走完). The decompressed bytes accumulate in an OFF-HEAP Buffer (never a
+        // temp file, never the V8 heap). Non-stream-decompressable codings (zstd /
+        // deflate / multi-coding) decompress whole into the same off-heap Buffer.
+        // NO fallback (永不回退): a decompression failure throws => the catch below maps
+        // it to 400/413/503 — the #619 verbatim-relay anomaly path is gone. An unknown
+        // wire protocol (streamProtocol===null) is NOT streamed: the incremental arm
+        // could not run anyway, so the legacy full-buffer path handles it.
+        if (streamCandidate && streamProtocol !== null) {
+            streamed = await streamReadBody(streamProtocol, req, { decodingSignal, admission });
+            bodyBuffer = Buffer.alloc(0); // placeholder; materialized on demand
+            inboundBytes = streamed.rawBytes;
+            // Mirror the legacy decode block's header hygiene: once the body is
+            // decompressed in-flight, the content-encoding token no longer describes
+            // bodyBuffer, so drop it (the legacy path deletes it at the same point).
+            if (streamed.decoded) delete req.headers["content-encoding"];
+            res.on("close", () => { streamed?.dispose(); });
+        } else {
+            bodyBuffer = await readBody(req);
+            inboundBytes = bodyBuffer.length;
+        }
         // #409: destination admission for the zero-config /bili/ absolute-URL
         // tunnel. CONNECT has its own gates (mitm.ts); this is the /bili/
         // counterpart — self-proxy, link-local/metadata always denied;
@@ -485,7 +579,7 @@ async function handleRequest(
         // gate as the built-in table. Resolved through the prefix hierarchy
         // (deepest EXPLICIT declarer wins); the other fields keep findRoute's
         // single-entry longest-key semantics.
-        const declaredProtocol = req.method === "POST" && bodyBuffer.length > 0
+        const declaredProtocol = req.method === "POST" && bodySizeOf() > 0
             ? resolveDeclaredProtocol(
                 opts.routes,
                 route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${url}`,
@@ -498,7 +592,7 @@ async function handleRequest(
         const declaredTarget = (route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${urlPath}`)
             .replace(/^mitm:\/\//, "https://");
         const declared = matchModelEndpoint(opts.modelEndpoints, declaredTarget);
-        if (req.method !== "POST" || bodyBuffer.length === 0) {
+        if (req.method !== "POST" || bodySizeOf() === 0) {
             protocol = null;
         } else if (route?.explicitProtocol !== undefined) {
             if (declared !== undefined && route.explicitProtocol !== (declared.wire === "commandcode" ? "openai" : declared.wire)) {
@@ -590,9 +684,18 @@ async function handleRequest(
         // body holds none, so this is the only source for every model-keyed
         // decision on that wire.
         vertexModel = protocol === "anthropic" ? vertexAnthropicModelFromPath(urlPath) : undefined;
+        // #8966 direction 1: the byte-level scan was fused into streamReadBody (the
+        // decompression pass) — there is no second read. Repackage it here for the
+        // early-hold model consultation (the model supplier reads
+        // streamScan.topLevelFields) and the probe below. Runs only when the final
+        // protocol resolved non-null; for a streamed body that protocol equals the one
+        // the scan used (resolveStreamProtocol mirrors it), so the byte offsets agree.
+        if (streamed && protocol !== null) {
+            streamScan = scanStreamed(streamed);
+        }
         // Issue #99: decode body only for known protocols — passthrough requests
         // (e.g. GET /models) must forward raw bytes without content-encoding decode.
-        if (!passthroughMark && protocol !== null && bodyBuffer.length > 0) {
+        if (!passthroughMark && protocol !== null && bodyBuffer.length > 0 && !streamed) {
             try {
                 const decoded = await decodeRequestBody(headerValue(req, "content-encoding"), bodyBuffer, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) });
                 // #5794: identity (uncompressed) bodies never fire the onBytes
@@ -633,11 +736,21 @@ async function handleRequest(
                 if (decoded.decoded) delete req.headers["content-encoding"];
             } catch (decErr) {
                 if (decErr instanceof DecompressedTooLargeError || decErr instanceof IngestBodyTooLargeError || decErr instanceof DecodedRequestBusyError || decodingSignal.aborted) throw decErr;
-                // #619: bili can't decode this content-encoding -> don't 400. Drop
-                // protocol so the request falls to the verbatim passthrough below,
-                // relaying the ORIGINAL still-encoded bytes (the reassignment never
-                // ran and the content-encoding header stays intact) so the upstream
-                // applies its own decode - mirroring the JSON.parse path.
+                if (egressPlaneGateOn()) {
+                    // #8966 direction 3 — eg mode (egress plane ON) is STRICT, no
+                    // fallback (永不回退): a body bili cannot decode is a 400, never
+                    // relayed raw. The streaming lane already 400s on a decompression
+                    // failure at ANY size, so the 1 MiB streaming floor must not decide
+                    // here whether a corrupt body is rejected or silently relayed —
+                    // under the egress plane the upstream could not attribute relayed
+                    // bytes to any rid anyway. (Non-eg keeps the #619 lenient relay.)
+                    throw decErr; // outer catch maps a generic decode failure to 400 invalid_request
+                }
+                // #619 (egress plane OFF): bili can't decode this content-encoding ->
+                // don't 400. Drop protocol so the request falls to the verbatim
+                // passthrough below, relaying the ORIGINAL still-encoded bytes (the
+                // reassignment never ran and the content-encoding header stays intact)
+                // so the upstream applies its own decode - mirroring the JSON.parse path.
                 protocol = null;
                 log("warn", `decode body failed (${String(decErr)}) - forwarding raw body verbatim to ${maskUrlsInText(upstreamOrigin)}`);
             }
@@ -713,13 +826,35 @@ async function handleRequest(
     // hop-marker branch so chained-bili relays get the identical local refusal
     // one stage earlier; sub-threshold bodies and unknown-wire requests fall
     // through untouched (see tryAnswerEarlyHold).
+    // #8966: decoded body length (streamed => decompressed size; legacy =>
+    // bodyBuffer). The raw wire size stays in inboundBytes.
+    const bodyLen = streamed ? streamed.decompressedBytes : bodyBuffer.length;
     if (tryAnswerEarlyHold({
         method: req.method,
         upstreamUrl: forwardUpstreamUrl(req, opts, route),
         credHeaders: earlyHoldCredHeaders(req),
         protocol,
-        bodyBytes: bodyBuffer.length,
-        requestModel: googleModel ?? vertexModel ?? (() => requestModelFromBody(bodyBuffer, req)),
+        bodyBytes: bodyLen,
+        requestModel: googleModel ?? vertexModel ?? (() => {
+            // #8966: a streamed body's model comes from the single scan's top-level
+            // field spans (mirrors scanRequestModel: last top-level "model" string,
+            // only on a structurally complete object); the legacy path uses the body.
+            const scan = streamScan;
+            if (scan && streamed) {
+                const mspan = scan.topLevelFields?.get("model");
+                if (mspan) {
+                    try {
+                        const val: unknown = JSON.parse(streamed.body.sliceText(mspan.start, mspan.end));
+                        // requestModelFromBody drops empty-string models ("model":"" =>
+                        // undefined); mirror that so earlyHold keys identically whether the
+                        // body came off the streaming scan or the legacy full walk.
+                        if (typeof val === "string" && val.length > 0) return val;
+                    } catch { /* non-string model => undefined, as scanRequestModel */ }
+                }
+                return undefined;
+            }
+            return requestModelFromBody(bodyBuffer, req);
+        }),
         res,
         streamErrorShape: opts.streamErrorShape,
         log,
@@ -749,8 +884,9 @@ async function handleRequest(
     // ownership, so "no state" is ambiguous with our own replayed session — a
     // decisive passthrough would re-brick compression (#1086). Skip the fallback
     // entirely when the store is disabled; the hop marker above still catches chains.
-    const artifactSeed = hopMarker === undefined && bodyBuffer.length > 0
-        && opts.chainContentDetection !== false && getStore().enabled && artifactSeedHit(bodyBuffer);
+    const artifactSeed = hopMarker === undefined && bodyLen > 0
+        && opts.chainContentDetection !== false && getStore().enabled
+        && (streamed ? streamed.artifactSeed : artifactSeedHit(bodyBuffer));
     // #920: legacy opencode-acp sessions bypass the whole pipeline. The thin
     // plugin stamps this header per request for sessions with acp state on
     // disk; acp owns their context in-process, so binding/injecting/compressing
@@ -776,7 +912,7 @@ async function handleRequest(
         await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
-    const countTokens = isCountTokensRequest(req.method ?? "GET", urlPath, bodyBuffer.length > 0);
+    const countTokens = isCountTokensRequest(req.method ?? "GET", urlPath, bodyLen > 0);
     // Per-request context limit: look up body.model against the per-route model
     // declaration in providers.json first (same model can have different
     // windows behind different relays), then the built-in table. Falls back to
@@ -786,7 +922,44 @@ async function handleRequest(
     let bodyText: string | undefined;
     let bodyParseDeferred = false;
     let deferredMsgCount = 0;
-    if (protocol && bodyBuffer.length > 0) {
+    // #8966: set when the rid-anchored incremental probe arms; carried into the
+    // lane prepare so it can decode only the delta tail instead of the whole
+    // re-sent conversation. Undefined => legacy full parse.
+    let incrHit: IncrProbeHit | undefined;
+    if (protocol && bodyLen > 0) {
+        if (streamed) {
+            // #8966 direction 1/4: the streaming arm. scanStreamed ran after
+            // protocol resolution; run the shared probe core over that scan. The
+            // gate excludes pf/plugin/count-tokens/responses-compact requests, so
+            // those gate fields are their excluded values here.
+            const incrResult = streamScan
+                ? probeStreamedBody(streamScan, streamed, protocol, {
+                    protocol,
+                    bodyBytes: bodyLen,
+                    hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
+                    pfOwned: false,
+                    pluginLane: false,
+                    responsesCompact: false,
+                })
+                : null;
+            if (incrResult !== null) {
+                incrHit = incrResult.hit;
+                parsed = incrResult.synth;
+                bodyParseDeferred = true;
+                deferredMsgCount = incrResult.hit.total;
+            } else {
+                // not armed: materialize + legacy parse. The streaming probe
+                // already ran and returned null (deterministic), so the legacy
+                // re-probe would also return null — skip it, parse directly.
+                await ensureBodyBuffer();
+                bodyText = bodyBuffer.toString("utf8");
+                try {
+                    parsed = JSON.parse(bodyText);
+                } catch {
+                    parsed = null;
+                }
+            }
+        } else {
         bodyText = bodyBuffer.toString("utf8");
         // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
         // plugin-lane resend whose conversation array the fastpath/delta lane
@@ -820,6 +993,44 @@ async function handleRequest(
             const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
             if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
         }
+        // #8966 egress-plane incremental-resend arm (rid-anchored). The proxy
+        // channel (no plugin handshake, no envelope) re-sends the FULL
+        // conversation every turn; on a 100MB-class body the legacy path below
+        // JSON.parses all of it each turn. This probe locates the fork anchor
+        // by the server-issued ACP rid tag the client echoed back — NEVER by
+        // byte prefix, which churns — so the lane prepare can take the prefix
+        // from the egress ledger and decode ONLY the delta tail. Every probe
+        // checkpoint that is not certain (no anchor, ambiguous anchor, oversized
+        // tail, no safe identity, wrong lane) returns null and falls through to
+        // the legacy full parse below, byte-identical to the pre-#8966 behavior.
+        // (A stale/absent anchor is detected later, at assemble time, where it
+        // THROWS IncrementalResendError — the probe only checks the anchor is
+        // present, unique, and a server-reply element.)
+        // B#1: countTokens is a consumer of the (possibly synthesized) body
+        // that the other deferred-body consumers already exclude; a >1MiB
+        // countTokens body carrying an echoed res tag would otherwise arm the
+        // probe and hand prepareCountTokens a messages:null synth (count~0 or
+        // an upstream 400). Keep countTokens on the legacy full parse.
+        if (!bodyParseDeferred && protocol !== null && !countTokens) {
+            const incrResult = probeIncrResend({
+                gate: {
+                    protocol,
+                    bodyBytes: bodyBuffer.length,
+                    hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
+                    pfOwned: pfProto,
+                    pluginLane: req.headers["x-bili-plugin"] !== undefined,
+                    responsesCompact,
+                },
+                bodyText,
+                gateOn: egressPlaneGateOn(),
+            });
+            if (incrResult !== null) {
+                incrHit = incrResult.hit;
+                parsed = incrResult.synth;
+                bodyParseDeferred = true;
+                deferredMsgCount = incrResult.hit.total;
+            }
+        }
         if (!bodyParseDeferred) {
             try {
                 parsed = JSON.parse(bodyText);
@@ -827,6 +1038,11 @@ async function handleRequest(
                 parsed = null;
             }
         }
+        }
+    } else if (streamed) {
+        // protocol resolved null (unknown wire) or the body is empty: the request
+        // will be relayed/passthrough'd, which reads bodyBuffer — materialize.
+        await ensureBodyBuffer();
     }
     // #7168/#7439: intercept DSH client extensions (default) — strip top-level
     // `dsh_*` so the 8 MiB `dsh_session_log` is never forwarded upstream. Gated by
@@ -836,7 +1052,7 @@ async function handleRequest(
     if (!featureEnabled("passDshExtensions")) parsed = withoutDshClientExtensions(parsed);
     // Capture the raw-wire verdict before unwrapping or preparing can mutate
     // parsed. Only these scalars are needed for the post-forward bookkeeping.
-    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed) : undefined;
+    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, streamed?.wireHash) : undefined;
     // Only Claude Code answers the decline by dropping threads. It defers MCP tools behind tool
     // search, so its bili MCP registration (keyed by its session id) counts when the tools are off the wire.
     const ccSessionId = req.headers["x-claude-code-session-id"];
@@ -2055,6 +2271,16 @@ async function handleRequest(
         // /acp diagnostics and fall through to processTurn so this session
         // establishes its own ownership state. Decisive verbatim passthrough
         // stays reserved for the x-bili-hop header (above).
+        //
+        // #8966 note (streaming / armed path): when the body streamed through
+        // streamReadBody, `bodyBuffer` is an empty placeholder and `parsed` is the
+        // incremental lane's synthetic stand-in (messages=null), so
+        // detectAcpArtifacts below reads nothing and returns null — the advisory
+        // chain verdict is simply not recorded for armed requests. That is correct,
+        // not a gap to close: an armed request echoes a ledger rid, i.e. it is
+        // ledger-echoed traffic carrying bili's OWN compression history back, so a
+        // "foreign chain" verdict would be a false positive. The verdict is
+        // advisory-only anyway (#1357: it never changes processing).
         if (artifactSeed) {
             const artifactKind = detectAcpArtifacts(bodyBuffer, parsed);
             // #1197: a cooperative plugin announces itself with x-bili-plugin —
@@ -2129,7 +2355,7 @@ async function handleRequest(
                 log("warn", `[persist] legacy fork-lane check failed for ${sessionId}: ${String(err)} (#8206)`);
             }
         }
-        memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyBuffer.length);
+        memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyLen);
         // #5490: the first-sight warn above needs no session identity; this one
         // does — recurrence across DISTINCT sessions is what turns "a model I
         // haven't declared" into "an alias this host resolves internally that
@@ -3110,6 +3336,7 @@ async function handleRequest(
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
             // #1897: a demoted request was mutated (tools stripped) — re-serialize
             // the parsed body so the leak is actually gone from the wire.
+            await ensureBodyBuffer(); // #8966: streamed body must be real bytes on the auxiliary wire; a demoted request re-serializes from parsed and ignores it
             let sideBody = scrubAnthropicPck(protocol, demotedSide ? Buffer.from(JSON.stringify(parsed)) : bodyBuffer, log);
             const sideInput = (parsed as ResponsesRequestBody).input;
             if (protocol === "responses" && Array.isArray(sideInput)) {
@@ -3627,18 +3854,18 @@ async function handleRequest(
                         // v1internal dialect the model rides in the envelope meta
                         // instead of the path — fall back to it so Prepared carries
                         // a real model (the loop's synthetic frames read it back).
-                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, isReprepare);
+                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, isReprepare, incrHit);
                     }
                     const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, isReprepare)
+                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, isReprepare, incrHit)
                         : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, isReprepare)
+                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, isReprepare, incrHit)
                           : responsesCompact
                             // #618: when no bili compaction item is present,
                             // prepareResponsesCompact falls back to the raw bodyBuffer —
                             // forward it unchanged (byte-identical passthrough).
                             ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
-                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, isReprepare);
+                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, isReprepare, incrHit);
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
@@ -3933,6 +4160,7 @@ async function handleRequest(
                 // so the incoming side adds no attribution signal.
                 if (bodyDumpEnabled() && parsed && typeof parsed === "object") {
                     try {
+                        await ensureBodyBuffer(); // #8966: the dump reads bodyBuffer
                         const rawDir = knobRawDumpDir();
                         try { fs.mkdirSync(rawDir, { recursive: true }); } catch { /* best-effort */ }
                         const hdrs = maskHeadersForLog(
@@ -4003,6 +4231,7 @@ async function handleRequest(
                     // a stamped body on this lane rides as-is (bounded: the lane is an
                     // explicit user opt-in, and the kernel is bypassed on this lane,
                     // so no bili pin ever consumes the field).
+                    await ensureBodyBuffer(); // #8966: signed-passthrough forwards bodyBuffer byte-for-byte
                     await forward(req, res, opts, bodyBuffer, null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
                     return;
                 }
@@ -4115,6 +4344,7 @@ async function handleRequest(
         }
     }
     if (!prepared && !forwarded) {
+        await ensureBodyBuffer(); // #8966: defensive — a streamed body that never armed still relays real bytes
         if (protocol === null && !opts.passthrough && !routePassthrough && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {
             // A declared model endpoint (src/model-endpoints.ts) is by definition
             // a recognized URL — GET/HEAD probes or empty-body POSTs against it

@@ -61,6 +61,7 @@ import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRef
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -82,9 +83,10 @@ export async function prepareResponses(
     billingUpstream?: string,
     decide?: DecideConfig,
     isReprepare = false,
+    incrHit?: IncrProbeHit,
 ): Promise<Prepared> {
     const sessionId = session.id;
-    const inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
+    let inboundMessageCount = Array.isArray(parsed.input) ? parsed.input.length : 1;
     const stream = parsed.stream === true;
     // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
     // UNCONDITIONALLY (upstream must never see them) + the same gate-off
@@ -205,7 +207,7 @@ export async function prepareResponses(
         }
     }
 
-    const markerCounts = stripRawStage(parsed, "responses");
+    let markerCounts = stripRawStage(parsed, "responses");
     logRawStripCounts(markerCounts, log, sessionId);
 
     // #8970 「不收」: while a turn's res is not done its req rows are pending
@@ -353,6 +355,49 @@ export async function prepareResponses(
                 parsed.input = [...coreToResponses(prefix), ...entries];
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
+        }
+        // #8966 incremental resend (anonymous/idle proxy channel): the body
+        // re-sends the FULL conversation and the legacy path JSON.parses all of
+        // it (100MB-class, synchronous, blocks the event loop). The probe
+        // located the last server-reply (res) rid anchor and decoded ONLY the
+        // delta tail after it; the authoritative prefix comes from the ledger.
+        // The responses outbound is wire-PROJECTION-driven (rebuiltInput =
+        // patchResponsesInput(projection, laneCore)), so a tail-only projection
+        // would drop the prefix from the upstream outbound — rebuild a FULL wire
+        // exactly like the envelope append splice above (proven path): ledger
+        // prefix via coreToResponses + the decoded tail. The seed is the
+        // ledger's authoritative bytes, so prefix churn on the wire is
+        // irrelevant — only the rid anchor and the decoded tail matter.
+        let egressIncrActive = false;
+        if (incrHit !== undefined) {
+            const incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+            if (incrView === undefined) {
+                parsed = JSON.parse(await incrHit.body.fullText()) as ResponsesRequestBody;
+                // F-B (reviewer A2): re-strip the re-decoded full body (the initial
+                // stripRawStage ran on the null-marker synth, a no-op).
+                markerCounts = stripRawStage(parsed, "responses");
+            } else {
+                try {
+                    const { prefix } = rebuildAppendPrefix(sessionId, incrHit.anchorRid);
+                    const pg = wirePinGroups(prefix);
+                    const tailConv = responsesToCore({ ...parsed, input: incrView.tailArray as ResponseInputItem[] }, { egressPlaneOn: egressPlaneGateOn() });
+                    // B#4: compute EVERY throw-prone piece before committing any
+                    // assignment, so a throw here (e.g. coreToResponses) cannot
+                    // leave envRecordMsgs set against a re-parsed full body.
+                    const prefixWire = coreToResponses(prefix);
+                    const newInput = [...prefixWire, ...(incrView.tailArray as ResponseInputItem[])];
+                    const newEnvRecordMsgs = pg !== null ? [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)] : undefined;
+                    if (newEnvRecordMsgs !== undefined) envRecordMsgs = newEnvRecordMsgs;
+                    parsed = { ...parsed, input: newInput } as unknown as ResponsesRequestBody;
+                    inboundMessageCount = prefix.length + incrView.tailCount;
+                    egressIncrActive = true;
+                } catch (err) {
+                    // #8966: the incremental path is engaged, so a wire-rebuild
+                    // failure is a hard error — throw, NOT a silent full-parse
+                    // fallback (AGENTS.md rule 0: no fallback / no retreat).
+                    throw new IncrementalResendError(`incremental resend: responses wire rebuild failed — ${err instanceof Error ? err.message : String(err)}`);
+                }
+            }
         }
         const projection = responsesToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {
@@ -512,9 +557,21 @@ export async function prepareResponses(
             if (st) {
                 egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
                 if (egressArmed && egressAuth.swappedCore !== null) {
-                    msgs = egressAuth.swappedCore;
-                    originalMessages = msgs;
-                    egressSwapApplied = true;
+                    if (egressIncrActive) {
+                        // #8966 incremental lane: core already authoritative (seed =
+                        // ledger bytes, tail = new client bytes). The armed swap's
+                        // arrival-order pairing misaligns on interleaved res rows
+                        // (drops assistant replies, duplicates user turns; see
+                        // tests/verify-b2.test.ts), so skip byte replacement — a no-op
+                        // for an authoritative core — but mark applied so the record
+                        // leg still records this turn's tail.
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    } else {
+                        msgs = egressAuth.swappedCore;
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    }
                 }
             }
         }
@@ -977,7 +1034,23 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
+        // #8966: an ENGAGED incremental-resend assemble failure is a hard fail
+        // (500 + x-bili-egress: incremental) — NOT a silent forward of the
+        // half-built body (rebuiltInput would stay the null-marker, forwarding
+        // input: null). Also revives the round-4 wire-rebuild throw above.
+        if (err instanceof IncrementalResendError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        // #8966 F-C: an ENGAGED incremental turn never decoded the client body
+        // into rebuiltInput (parsed.input is the null-marker at the time
+        // rebuiltInput was bound), so "forwarding unchanged" would emit
+        // input:null. Re-decode the client's real input.
+        if (incrHit !== undefined && !Array.isArray(rebuiltInput) && typeof rebuiltInput !== "string") {
+            // Strip the re-decoded bytes so echoed ACP panels / marker reports
+            // can't leak upstream — same #7884 invariant as the F-B re-decode.
+            const reb = JSON.parse(await incrHit.body.fullText()) as ResponsesRequestBody;
+            stripRawStage(reb, "responses");
+            rebuiltInput = reb.input;
+        }
         processedMessages = [];
     }
 

@@ -68,6 +68,7 @@ import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, bui
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
+import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
@@ -121,6 +122,7 @@ export async function prepareOpenai(
     bodyText?: string,
     bodyParseDeferred = false,
     isReprepare = false,
+    incrHit?: IncrProbeHit,
 ): Promise<Prepared> {
     const sessionId = session.id;
     const stream = parsed.stream === true;
@@ -257,6 +259,18 @@ export async function prepareOpenai(
     // overrides the dsh default — #3401); alias kept for the remaining reads.
     const laneDecisions = resolveLaneDecisions({ protocol: "openai", pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
 
+    // #8966 egress-plane incremental-resend arm (rid-anchored; anonymous/idle
+    // proxy channel). The handle.ts probe located the fork anchor by the echoed
+    // ACP rid tag and left the conversation array as a null marker; assemble the
+    // core from the ledger prefix + the decoded delta tail. undefined => the
+    // incremental path does not APPLY (no hit, preflight re-prepare, internal
+    // fallback, or no store) — the legacy full parse below runs, byte-identical
+    // to the pre-#8966 behavior. Once engaged, an assemble failure THROWS
+    // IncrementalResendError (no silent full-parse fallback).
+    let incrView: IncrAssembledView | undefined;
+    if (incrHit !== undefined) {
+        incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+    }
     // #5403/#5418 watermark fastpath (rollout-gated; plugin lane only): a
     // verified hit ASSERTS the re-sent prefix is unchanged, so this turn skips
     // the full-body re-strip/re-convert below — the prefix view comes from the
@@ -297,14 +311,25 @@ export async function prepareOpenai(
         wpHit = wpOutcome.hit;
         parsed = materializeDeferredBody(parsed, wpHit.fieldSpans.keys(), wpHit.windowMessages);
         inboundMessageCount = wpHit.totalT;
-    } else if (bodyParseDeferred && !Array.isArray(parsed.messages) && bodyText !== undefined) {
-        const full = JSON.parse(bodyText) as OpenAIRequestBody;
-        parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
-        inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
+    } else if (incrView !== undefined) {
+        // #8966: the conversation rides the assembled ledger-prefix + delta-tail
+        // view (converted below); the re-sent body is never fully decoded.
+        inboundMessageCount = incrView.seedCount + incrView.tailCount;
+    } else if (bodyParseDeferred && !Array.isArray(parsed.messages)) {
+        // Legacy: bodyText is the in-memory full body. Streaming incr arm: the
+        // probe left bodyText undefined and retained the real bytes in its body
+        // source (off-heap Buffer) — decode from there so a re-prepare / internal-
+        // fallback turn still materializes the conversation (never the marker).
+        const text = bodyText !== undefined ? bodyText : incrHit !== undefined ? await incrHit.body.fullText() : undefined;
+        if (text !== undefined) {
+            const full = JSON.parse(text) as OpenAIRequestBody;
+            parsed = materializeDeferredBody(parsed, Object.keys(full), full.messages);
+            inboundMessageCount = Array.isArray(parsed.messages) ? parsed.messages.length : 1;
+        }
     }
     // Full-body text for the whole-wire image accounting (window-only bodies
     // would under-count pre-existing images).
-    const reserveBody: OpenAIRequestBody | string = wpHit !== undefined && wpFullText !== undefined ? wpFullText : parsed;
+    const reserveBody: OpenAIRequestBody | string = wpHit !== undefined && wpFullText !== undefined ? wpFullText : incrHit !== undefined ? await incrHit.body.imageReserveText("openai") : parsed;
     let wpSeedSystemText = "";
     let wpTurnStrip: RawStripCounts | undefined;
     // On a watermark hit no walk runs this turn — the cached counts describe
@@ -409,7 +434,10 @@ export async function prepareOpenai(
         // OUT of the fold space: system content is host runtime state and
         // must not feed ids/fingerprints. Capture it and re-inject below —
         // otherwise the proxy would forward payloads without any system.
-        const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText } : openaiToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+        const converted = incrView !== undefined
+            ? { msgs: incrView.core, systemText: incrView.systemText }
+            : wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText }
+            : openaiToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // The append's record form (ledger structure + tail) overrides the
         // re-canonicalized spliced view when the splice built one (see above) —
         // converted.systemText still comes from the spliced parse (x_bili_system hoist).
@@ -569,9 +597,22 @@ export async function prepareOpenai(
                 egressBaseSeq = auth.baseSeq;
                 egressBootstrap = auth.bootstrapping;
                 if (auth.swappedCore !== null) {
-                    msgs = auth.swappedCore;
-                    originalMessages = msgs;
-                    egressSwapApplied = true;
+                    if (incrView !== undefined) {
+                        // #8966 incremental lane: the core is ALREADY authoritative —
+                        // seed rows are ledger bytes (rebuildCoreFromLog), the tail is
+                        // new client bytes. The armed swap's arrival-order pairing
+                        // misaligns on interleaved res rows (it drops assistant replies
+                        // and duplicates user turns; proven in tests/verify-b2.test.ts),
+                        // so skip the byte replacement — it is a no-op for an
+                        // authoritative core anyway — but mark the swap applied so the
+                        // record leg still records this turn's tail.
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    } else {
+                        msgs = auth.swappedCore;
+                        originalMessages = msgs;
+                        egressSwapApplied = true;
+                    }
                 }
             }
         }
@@ -1136,6 +1177,18 @@ export async function prepareOpenai(
         // generic forward below would serve the client's bytes on a regression.
         if (err instanceof EgressInvariantFaultError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        // #8966 F-C: an ENGAGED incremental turn never decoded the client body
+        // (parsed is the synth null-marker), so rebuiltMessages is null here and
+        // "forwarding unchanged" would emit messages:null upstream. Re-decode the
+        // client's real bytes (the body the probe retained) so the forward is the
+        // client's conversation instead of a null marker.
+        if (incrHit !== undefined && !Array.isArray(rebuiltMessages)) {
+            // Strip the re-decoded bytes so echoed ACP panels / marker reports
+            // can't leak upstream — same #7884 invariant as the F-B re-decode.
+            const reb = JSON.parse(await incrHit.body.fullText()) as OpenAIRequestBody;
+            stripRawStage(reb, "openai");
+            rebuiltMessages = reb.messages;
+        }
         if (attachedRetrievals.length > 0) dropRetrievals(session, attachedRetrievals.map((i) => i.ref), "prepare failed; forwarded unprocessed");
         processedMessages = [];
     }
