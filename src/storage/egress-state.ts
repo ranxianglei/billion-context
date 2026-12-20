@@ -854,16 +854,22 @@ export function upsertEgressRows(
         // re-enter a fold-owned carrier: skip it — but keep the `after` chain
         // running through the carrier's BOOKED ledger rid, so rows that follow
         // the carrier in the conversation anchor on the carrier and not on the
-        // row before the fold. A carrier the fold has not booked yet is simply
-        // not recorded here; booking it is the fold's job.
+        // row before the fold. A carrier NOT in prev (the fold has not booked
+        // it: empty-ledger first turn, or a fold path that does not book —
+        // preflight, loop-core compress, a failed fold booking) FALLS THROUGH
+        // to the normal fresh-I bind below and is booked ONCE here, so the
+        // carrier never vanishes from ledger/wire (the egress-serve byte-
+        // identity contract); every later turn finds it in prevByMsgid and
+        // skips — the once-only guarantee holds for both booking paths.
         if (r.type === "acp_summary") {
             const booked = prevByMsgid.get(r.msgid);
             if (booked !== undefined && typeof booked.rid === "number") {
                 r.rid = booked.rid;
                 consumed.add(booked.rid);
                 last = booked.rid;
+                continue;
             }
-            continue;
+            // Unbooked: fall through to the fresh-I bind (booked once, here).
         }
         // Bind by rid: the declared acp tag first, else the server-issued
         // r<rid> the ingress stamped. No rid → the row enters fresh (I).
