@@ -180,6 +180,12 @@ async function runClient(origin: string, upstreamUrl: string, sid: string, turns
 
 test("#5418 A/B byte-equality + residency band (hermetic dual-proxy)", async () => {
     const savedEnv = process.env[ENV];
+    // #8994: pf/watermark is a legacy full-resend mechanism, force-OFF under the
+    // egress plane (eg mode) — the res-tag incremental arm owns resend detection
+    // there. This A/B test exercises the LEGACY fastpath, so it runs with eg OFF
+    // (the feature only exists on the legacy pipeline).
+    const savedEg = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const roots: string[] = [];
     try {
         // ---------- PHASE A: feature OFF (legacy full-resend) ----------
@@ -249,6 +255,8 @@ test("#5418 A/B byte-equality + residency band (hermetic dual-proxy)", async () 
     } finally {
         if (savedEnv === undefined) delete process.env[ENV];
         else process.env[ENV] = savedEnv;
+        if (savedEg === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedEg;
         for (const root of roots) rmSync(root, { recursive: true, force: true });
     }
 });
