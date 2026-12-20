@@ -162,18 +162,18 @@ test("#8098-6: reanchor (create) — the client's fresh truth retires old rows b
 
 
 
-test("#8098-7 (2026-12-10 amendment — server-issued identity; #8953 fixture): an IDLESS ledger takes acp_flow-placeholder sources as server-issued rows — recorded under msgid \"\", the rid IS the identity", { timeout: 60_000 }, () => {
+test("#8098-7 (2026-12-10 amendment — server-issued identity; #8949 fixture): an IDLESS ledger takes identity-less (\"\") sources as server-issued rows — recorded under msgid \"\", the rid IS the identity", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-degrade";
     // the 2026-12-09 ruling refused every h_ at the flow write. The
     // 2026-12-10 owner task supersedes it for the case the plane exists
     // for: a client WITHOUT stable ids (pure proxy / MCP / idless lanes).
-    // An EMPTY ledger has no host ids to protect — #8953: the kernel mints
-    // an acp_flow placeholder (never an h_ content hash) on the egress plane,
+    // An EMPTY ledger has no host ids to protect — #8949: the codec mints
+    // "" (no identity yet, never an h_ content hash) on the egress plane,
     // buildEgressViewRows maps it to the server-issued "" identity, and the
     // rid diffEgressView allocates is the message's number (the ACP tag). The
     // turn records; nothing is lost on restart.
-    const view = turn(st, sid, [M("acp_flow", "idless first row")], { armed: false });
+    const view = turn(st, sid, [M("", "idless first row")], { armed: false });
     assert.ok(flowCount(dbOf(st), sid) > 0, "the idless turn recorded");
     const row = view.find((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
     assert.ok(row, "the row is in the view");

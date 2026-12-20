@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
-import { stampEgressSeqs, egressBlockLedgerFor } from "./server/egress-lane-io.js";
+import { stampEgressSeqs, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
@@ -626,7 +626,7 @@ interface PluginWireMetadata {
 
 /** Capture the raw request's snapshot evidence before prepare mutates its
  *  parsed view. Only these scalars need to survive forwarding. */
-export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown): PluginWireMetadata {
+export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, precomputedWireHash?: string): PluginWireMetadata {
     let textComparable = false;
     try {
         if (parsedWire !== null && typeof parsedWire === "object") {
@@ -656,7 +656,7 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown):
     } catch {
         textComparable = false;
     }
-    return { wireHash: createHash("sha256").update(rawWire).digest("hex"), textComparable };
+    return { wireHash: precomputedWireHash ?? createHash("sha256").update(rawWire).digest("hex"), textComparable };
 }
 
 /** Keep the last prepare()'s view for a plugin session so tool-API execution
@@ -2905,6 +2905,12 @@ export async function handlePluginTool(
                         armed: true,
                         fold: true,
                         blockLedger: egressBlockLedgerFor(session),
+                        // #8921: the fold booking re-renders the conversation through the
+                        // kernel, whose emergency-truncation latch clips old large tool
+                        // outputs — a clipped row's U is server-side rendering, exempt by
+                        // provenance (the latch's rids), never by bytes. Without this the
+                        // armed U-gate 500s on the issue's own reproduction path.
+                        truncatedRids: egressTruncationRids(session.state),
                     });
                 }
             }

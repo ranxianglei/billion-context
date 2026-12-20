@@ -158,13 +158,13 @@ function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: strin
  *  as identity anchor: a declared chain turn whose record would rewrite or
  *  retire ledger rows) recovery = resend the full input without
  *  previous_response_id — the ledger is untouched.
- *  `envelope_required` (#8552): a recordable plugin-mode turn reached the
- *  egress record with NEITHER an x_bili_env envelope NOR the legacy biliMsgIds
- *  carrier — the host id seam bailed and the kernel fell back to a content
- *  hash. This is the CLEAR form of an egress_identity fault whose cause is a
- *  missing id channel (vs. an id that was sent and lost). recovery = the
- *  client must attach an id channel (envelope or biliMsgIds); the ledger is
- *  untouched.
+ *  `envelope_required` (RETIRED by #8964, 2026-12-20): formerly a recordable
+ *  plugin-mode turn that reached the egress record with NEITHER an x_bili_env
+ *  envelope NOR the legacy biliMsgIds carrier was rejected with this fault.
+ *  #8964 made the envelope an OPTIONAL input — a turn with no id channel is
+ *  simply inferred, never rejected — so nothing throws this fault anymore.
+ *  The name stays in the union only because it is a wire-visible
+ *  x-bili-env-fault value (an older server may still emit it).
  *  `envelope_create_not_first` (owner ruling 2026-12-15 "封死"): a `create`
  *  arrived for a session whose egress ledger is already non-empty — create
  *  is the FIRST-MESSAGE bootstrap only, and a create on a live ledger would
@@ -172,7 +172,7 @@ function assertWireEntry(m: Record<string, unknown>, i: number, sessionId: strin
  *  fires create after turn 1 lands here). No recovery exists by design: the
  *  session is spent, the host mints a new sid. The ledger is untouched. */
 export class EnvelopeRejectError extends Error {
-    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved" | "envelope_required" | "envelope_create_not_first" | "envelope_base_mismatch", detail: string) {
+    constructor(public sessionId: string, public fault: "envelope_reanchor" | "envelope_malformed" | "egress_identity" | "chain_anchor_unresolved" | "envelope_required" | "envelope_create_not_first" | "envelope_base_mismatch" | "egress_resend_in_flight", detail: string) {
         super(`${sessionId}: ${fault} — ${detail}`);
         this.name = "EnvelopeRejectError";
     }
@@ -189,47 +189,6 @@ function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malfor
     throw new EnvelopeRejectError(sessionId, fault, detail);
 }
 
-/** #8552 (owner ruling 2026-12-14, "开工"): the egress record's identity
- *  assertion. When a turn FAULTS the host-id gate (EgressIdentityFaultError →
- *  the lane catch maps it to x-bili-env-fault:egress_identity), the fault has
- *  two very different causes and the client's recovery differs:
- *
- *   (a) the turn carried NO client id channel at all — neither an x_bili_env
- *       envelope nor the legacy biliMsgIds carrier. The host id seam bailed and
- *       the kernel fell back to a content hash. This is a MISSING-CHANNEL
- *       problem → 400 `envelope_required` (the clear, actionable form: attach
- *       an id channel). This is the "逼迫出来" forcing function — a client that
- *       silently drops its ids gets a loud, specific fault instead of a generic
- *       identity one.
- *   (b) the turn DID offer a channel (envelope or biliMsgIds) but the id still
- *       did not land → keep `egress_identity` (the harder root-cause case: the
- *       id was lost between client and storage, #8552's open investigation).
- *
- *  The exemption key is "has a client id channel" (envelope OR biliMsgIds), NOT
- *  "must have envelope": the incremental lane re-entry (the server self-stamps
- *  biliMsgIds, src/incremental-lane.ts) and envelope-bail fallback turns (dsh/pi
- *  legacy) therefore keep recording — and keep the egress_identity fault — and
- *  are never 400'd by this assertion. proxy mode (pluginMode:false) is exempt:
- *  an idless proxy client is the legitimate #8514 target (it records under the
- *  server-issued rid), not a contract violation. gate off is exempt: no envelope
- *  contract exists.
- *
- *  Returns silently when the turn is exempt (any channel present, proxy mode,
- *  or gate off) — the caller then throws its original egress_identity fault.
- *  Throws EnvelopeRejectError("envelope_required") ONLY for the missing-channel
- *  plugin-mode case. */
-export function assertEnvelopeRequiredForRecord(
-    sessionId: string,
-    s: { gateOn: boolean; pluginMode: boolean; hasEnvelope: boolean; hasMsgIds: boolean },
-    originalDetail: string,
-): void {
-    if (!s.gateOn) return;
-    if (!s.pluginMode) return;
-    if (s.hasEnvelope) return;
-    if (s.hasMsgIds) return;
-    loggerLog("warn", `[envelope][${sessionId}] recordable plugin-mode turn carried NO id channel (no x_bili_env, no biliMsgIds) — 400 envelope_required (host id seam bailed; original egress fault: ${originalDetail})`);
-    reject(sessionId, "envelope_required", `recordable plugin-mode turn carried no client id channel (no x_bili_env envelope, no biliMsgIds) — the host id seam bailed and the kernel fell back to a content hash; attach an id channel (original egress fault: ${originalDetail})`);
-}
 
 /** Parse + validate the body field. Throws EnvelopeRejectError on any
  *  malformed shape (P1: malformed is a fault, not a degrade). */
@@ -792,18 +751,24 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
  *  of the view — so the max rid can belong to a row that is not last, and
  *  anchoring there would truncate the append's rebuilt prefix to the carrier
  *  alone, silently dropping every live row after it (#8718). */
-export function buildAck(sessionId: string): string | undefined {
+export function buildAck(sessionId: string, pendingMaxRid?: number): string | undefined {
     const st = getStore()?.egressOpLogStore();
     if (!st) return undefined;
-    const view = st.egressStateView(sessionId);
-    const rows = view.filter((r) => r.msgid !== "egress-system");
-    if (rows.length === 0) return undefined;
+    // #8970: with deferred req booking this turn's rows are NOT in the live
+    // view yet — they land at the res-done flush. The ack candidate is the
+    // max of the live view's last req rid and the pending batch's last req
+    // rid; without the pending term the ack never advances, the client's
+    // next append anchors a stale rid, and a fold retiring that rid makes
+    // the session unreanchorable. The old rows.length===0 early-return is
+    // subsumed by the baseRid<=0 check below (an empty live view with a
+    // pending batch still owes the client its first ack — master issued it
+    // because master booked at prepare time).
+    const baseRid = Math.max(currentBaseRid(sessionId), pendingMaxRid ?? 0);
+    if (baseRid <= 0) return undefined;
     // The anchor is the rid of the LAST element IN VIEW ORDER (so the next
     // append's rebuilt prefix spans the whole view) — currentBaseRid is the
     // single definition (NOT the max rid; a fold carrier can hold the max while
     // sitting at the front of the view, see its doc comment).
-    const baseRid = currentBaseRid(sessionId);
-    if (baseRid <= 0) return undefined;
     // #8753 ①: persist the base on every successful ack — the client echoes
     // this back on its next request and checkBaseMatches compares against the
     // STORED value (sessions.egress_base_rid), not a re-derived one.

@@ -1,0 +1,678 @@
+// #8966 egress-plane incremental-resend arm — rid-anchored.
+//
+// The anonymous/idle PROXY channel (no x-bili-plugin, no envelope) re-sends
+// the FULL conversation every turn. On a 100MB-class body the server used to
+// JSON.parse the whole thing each turn (handle.ts full parse): slow, and the
+// parsed object graph runs 3-10x the wire bytes. The #7398 watermark fastpath
+// only ever covered the PLUGIN lane (openai + x-bili-pf-* headers + a flag),
+// so the proxy channel kept paying the full parse.
+//
+// This arm extends the incremental idea to the proxy channel on ALL FOUR wire
+// protocols. Its anchor is the server-issued message number (the ACP `rid`
+// tag), NEVER a byte prefix: the prefix bytes churn freely (re-serialization,
+// model-switch re-stamps, image re-encodes, host edits) and must not be part
+// of the match. The probe walks the raw body, finds the LAST value-start
+// `dir="res"` ACP tag (the client echoing back the server's most recent
+// reply), and takes that tag's rid as the fork anchor. Everything up to and
+// including the anchor element is the prefix; everything after is the delta.
+//
+// The prefix is then NOT parsed at all: the seed comes from the egress ledger
+// (authoritative, rebuilt from the recorded row bytes), and only the delta
+// tail is decoded. The assembled core (seed ++ re-keyed tail) rides the exact
+// same converted.msgs / seam / record pipeline the full parse would have fed,
+// so a miss at any checkpoint degrades to the legacy full JSON.parse
+// byte-identically. Fail-soft contract (same as the pf-lane scan): every check
+// that is not 100% certain returns null and the caller keeps the legacy path.
+// Never guess.
+//
+// Protocols and their conversation array key:
+//   openai -> "messages"   anthropic -> "messages"
+//   google -> "contents"   responses -> "input"
+
+import { refToIndex, type CoreMessage } from "acp-kernel";
+import {
+    anthropicToCore,
+    googleToCore,
+    openaiToCore,
+    type AnthropicRequestBody,
+    type GoogleRequestBody,
+    type OpenAIRequestBody,
+} from "acp-kernel/wire";
+import { responsesToCoreWithToolImages } from "../responses-tool-output.js";
+import type { EgressOpLogStore } from "../storage/egress-record.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { scanMessagesSpans, type FastpathScanResult, type RawSpan } from "./fastpath-scan.js";
+import { rekeyWindowCores } from "./fastpath.js";
+import { stripRawStage } from "../marker/engine.js";
+import type { WireProtocol } from "../util.js";
+import type { EgressViewRow } from "../storage/egress-state.js";
+
+/** Below this many wire bytes the full parse is cheap enough that the probe
+ *  is not worth running (matches the pf-lane floor). */
+export const INCR_MIN_BODY_BYTES = 1048576;
+/** A delta tail larger than this is not a "tail" — it is a full resend whose
+ *  anchor went stale. Bail to the legacy full parse rather than build a huge
+ *  assembled view from a suspect anchor. */
+export const INCR_MAX_TAIL_ELEMENTS = 2048;
+
+const ACP_OPEN = "<acp";
+const ACP_CLOSE = "</acp>";
+/** dir attribute inside a raw (JSON-escaped) tag: matches dir="res" and the
+ *  wire-escaped dir=\"res\". */
+export const RES_DIR_ATTR_RE = /\bdir=\\?"res\\?"/;
+
+/** A value-start `dir="res"` ACP tag located in the raw body. */
+export interface ResTag {
+    readonly rid: number;
+    /** byte/char offset of the `<acp` start in the body source. */
+    readonly pos: number;
+}
+
+/**
+ * The body a probe / assembly slices. Two implementations:
+ *  - legacyIncrBodySource(text): the pre-streaming path, offsets are UTF-16
+ *    code units into `text` (what scanMessagesSpans produces).
+ *  - the streaming BufferBodySource (body-stream.ts): offsets are BYTE offsets
+ *    into the decompressed body (what StreamSpanScanner produces); sliceText
+ *    reads the range off the off-heap Buffer so the prefix is never built into a
+ *    heap object graph (#8966 direction 4 — 边读边丢, off-heap not on-disk).
+ * Every consumer below goes through sliceText/fullText, never a raw string, so
+ * both sources are byte-identical for their own offset space.
+ */
+export interface IncrBodySource {
+    readonly totalBytes: number;
+    /** Decode the range [start,end) (this source's offset space) to a string. */
+    sliceText(start: number, end: number): string;
+    /** The whole body as a string (rare fallback: F-C reparse, image reserve). */
+    fullText(): Promise<string>;
+    /** The whole body as a Buffer (defensive ensureBodyBuffer path). */
+    materialize(): Promise<Buffer>;
+    /** reserveBody for imageReserveFor: "" when the streaming image probe
+     *  missed (imageTokensInRawBody would return 0), else the full text so the
+     *  exact count can be parsed. */
+    imageReserveText(protocol: WireProtocol): Promise<string>;
+}
+
+/** Wrap an in-memory string as an IncrBodySource (legacy full-parse path). */
+function legacyIncrBodySource(text: string): IncrBodySource {
+    return {
+        totalBytes: Buffer.byteLength(text, "utf8"),
+        sliceText: (start, end) => text.slice(start, end),
+        fullText: async () => text,
+        materialize: async () => Buffer.from(text, "utf8"),
+        imageReserveText: async () => text,
+    };
+}
+
+/** A protocol-independent top-level scan: the conversation-array element spans
+ *  + every top-level field span. Produced either by scanMessagesSpans (legacy)
+ *  or StreamSpanScanner+selectProbeView (streaming). */
+export interface ProbeScanView {
+    readonly total: number;
+    readonly fieldSpans: ReadonlyMap<string, RawSpan>;
+    readonly messageSpans: readonly RawSpan[];
+}
+
+/** Conversation-array key per wire protocol. */
+export function incrArrayKey(protocol: WireProtocol): string {
+    switch (protocol) {
+        case "openai":
+        case "anthropic":
+            return "messages";
+        case "google":
+            return "contents";
+        case "responses":
+            return "input";
+    }
+}
+
+/** A located fork anchor: the body's last value-start res tag. */
+export interface IncrProbeHit {
+    /** The anchor rid (the server-issued message number of the last res tag). */
+    readonly anchorRid: number;
+    /** Index (into elementSpans) of the top-level element carrying the anchor. */
+    readonly anchorIndex: number;
+    /** Total top-level conversation elements in the body. */
+    readonly total: number;
+    readonly arrayKey: string;
+    /** Raw span of every top-level element, in wire order. */
+    readonly elementSpans: readonly RawSpan[];
+    /** The body source the prepare leg slices the tail from. Legacy path:
+     *  an in-memory string (UTF-16 offsets). Streaming path: an off-heap
+     *  Buffer (byte offsets) so the prefix never enters the V8 heap. */
+    readonly body: IncrBodySource;
+    /** true when the streaming image probe matched an image marker — the lane
+     *  then reserves the exact image count from the full body; a miss reserves
+     *  nothing (imageTokensInRawBody would return 0). Legacy path: always
+     *  true (the full text is already in memory). */
+    readonly imageProbeHit: boolean;
+    readonly protocol: WireProtocol;
+    /** The CURRENT body system prompt (what the client sent this turn), decoded
+     *  in the probe. The incr arm serves THIS, not the ledger's system row
+     *  (the previous turn's post-injection outbound) — see extractBodySystemText.
+     *  anthropic/responses keep their live system in their own prepare leg and
+     *  ignore this. */
+    readonly bodySystemText: string;
+}
+
+/** The synthetic top-level body the probe hands back in place of a full
+ *  parse: every scalar top-level field decoded, the conversation array set to
+ *  null (the deliberately-unparsed marker, same as synthesizeTopLevel). */
+export interface IncrProbeResult {
+    readonly hit: IncrProbeHit;
+    readonly synth: Record<string, unknown>;
+}
+
+/** Coarse gate inputs the caller (handle) resolves; the probe itself stays
+ *  free of request/header plumbing. */
+export interface IncrGate {
+    readonly protocol: WireProtocol;
+    readonly bodyBytes: number;
+    /** A client-conversation header is present — the ledger/session key is
+     *  only safe with one (#7857). The probe additionally accepts a
+     *  prompt_cache_key (a scanned top-level string) when this is false. */
+    readonly hasIdentity: boolean;
+    /** true when the pf-lane already owns this request (x-bili-pf-* headers):
+     *  the two deferred lanes must not double-arm. */
+    readonly pfOwned: boolean;
+    /** true when this is a cooperative-plugin request (x-bili-plugin marker).
+     *  #8966 targets the ANONYMOUS/idle proxy channel; the plugin lane has its
+     *  own pf fastpath, so the two must not double-arm. */
+    readonly pluginLane: boolean;
+    /** true when this is the verbatim /responses/compact passthrough. */
+    readonly responsesCompact: boolean;
+}
+
+/** Is the quote at `qpos` a real (unescaped) JSON string delimiter? Counts the
+ *  run of backslashes immediately before it: even => the quote is unescaped. */
+function isUnescapedQuote(s: string, qpos: number): boolean {
+    let n = 0;
+    for (let j = qpos - 1; j >= 0 && s.charCodeAt(j) === 92; j++) n++;
+    return n % 2 === 0;
+}
+
+/** Scan the raw body for EVERY value-start `dir="res"` ACP tag. A tag is a
+ *  value start when the character before `<acp` is an unescaped `"` (the
+ *  string-value opening quote) — a model echoing a tag mid-text is preceded by
+ *  text, not by the opening quote, and is skipped. Returns each tag's rid and
+ *  byte position in wire order. The caller needs ALL of them, not just the
+ *  last: an anchor rid that appears more than once is ambiguous (a quote
+ *  carries a copy) and is rejected. */
+export function scanResTags(bodyText: string): ResTag[] {
+    const tags: Array<{ rid: number; pos: number }> = [];
+    let idx = bodyText.indexOf(ACP_OPEN);
+    while (idx !== -1) {
+        if (idx > 0 && bodyText.charCodeAt(idx - 1) === 34 && isUnescapedQuote(bodyText, idx - 1)) {
+            const close = bodyText.indexOf(">", idx);
+            if (close !== -1) {
+                const attrs = bodyText.slice(idx, close);
+                if (RES_DIR_ATTR_RE.test(attrs)) {
+                    const refEnd = bodyText.indexOf(ACP_CLOSE, close);
+                    if (refEnd !== -1 && refEnd - close - 1 <= 32) {
+                        const rid = refToIndex(bodyText.slice(close + 1, refEnd));
+                        if (rid !== null && rid >= 1) tags.push({ rid, pos: idx });
+                    }
+                }
+            }
+        }
+        idx = bodyText.indexOf(ACP_OPEN, idx + 1);
+    }
+    return tags;
+}
+
+/** The anchor element must BE the server reply itself. res tags are minted only
+ *  on server replies (assistant on openai/anthropic/responses, model on
+ *  google). A later element carrying a value-start copy of the same res tag —
+ *  a user quoting the bot's latest response, a tool_result whose content opens
+ *  with the echoed tag — would otherwise steal the anchor and silently drop
+ *  every message between the real reply and the quote (reviewer A#F2 / B#2).
+ *  Require the anchored element's role to be the protocol's server-reply role. */
+function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
+    try {
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };
+        if (el === null || typeof el !== "object") return false;
+        return el.role === (protocol === "google" ? "model" : "assistant");
+    } catch {
+        return false;
+    }
+}
+
+/** Extract the CURRENT body system prompt — what the client sent THIS turn — so
+ *  the incr arm serves the same systemText the full parse would, NOT the
+ *  ledger's system row (the previous turn's post-injection outbound, which
+ *  would freeze a stale system and double-inject; reviewer A#F1 / B#3).
+ *  openai rides the system in the messages array as the leading system/
+ *  developer run (openaiToCore hoists it only while msgs is empty), so decode
+ *  that run; google in the top-level systemInstruction (synth-decoded).
+ *  anthropic (parsed.system) and responses (full-wire instructions) keep their
+ *  live system in their own prepare leg and ignore this. Returns null when the
+ *  decode is UNCERTAIN (a leading element fails to parse) — the caller then
+ *  rejects to the legacy full parse rather than serve a wrong system. */
+function extractBodySystemText(
+    protocol: WireProtocol,
+    body: IncrBodySource,
+    messageSpans: readonly RawSpan[],
+    synth: Record<string, unknown>,
+): string | null {
+    if (protocol === "openai") {
+        const leadSpans: RawSpan[] = [];
+        for (const span of messageSpans) {
+            let el: { role?: unknown };
+            try {
+                el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };
+            } catch {
+                return null; // uncertain — reject to legacy
+            }
+            if (el !== null && typeof el === "object" && (el.role === "system" || el.role === "developer")) {
+                leadSpans.push(span);
+            } else {
+                break;
+            }
+        }
+        if (leadSpans.length === 0) return "";
+        const leadMsgs = parseTailElements(body, leadSpans, "messages");
+        if (leadMsgs === null) return null;
+        try {
+            return openaiToCore({ messages: leadMsgs } as unknown as OpenAIRequestBody, { egressPlaneOn: true }).systemText;
+        } catch {
+            return null;
+        }
+    }
+    if (protocol === "google") {
+        // mirror googleSystemText (kernel/src/wire/google.ts:74) on the synth-
+        // decoded systemInstruction (googleSystemText is not re-exported from
+        // the wire index, so inline the same join).
+        const si = synth.systemInstruction as { parts?: Array<{ text?: unknown }> } | undefined;
+        const parts = si?.parts;
+        if (!Array.isArray(parts)) return "";
+        const texts: string[] = [];
+        for (const part of parts) {
+            if (typeof part.text === "string" && part.text.length > 0) texts.push(part.text);
+        }
+        return texts.join("\n\n");
+    }
+    // anthropic + responses: the prepare leg keeps the live system (parsed.system
+    // / full-wire instructions); incrView.systemText is unused there.
+    return "";
+}
+
+/** Binary-search the element span whose range contains `pos`. */
+function findElementIndex(spans: readonly RawSpan[], pos: number): number {
+    let lo = 0;
+    let hi = spans.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const sp = spans[mid];
+        if (pos < sp.start) hi = mid - 1;
+        else if (pos >= sp.end) lo = mid + 1;
+        else return mid;
+    }
+    return -1;
+}
+
+/** Decode the top-level scalar fields from a scan, leaving the conversation
+ *  array as a null marker (mirrors synthesizeTopLevel, reusing the probe's
+ *  scan so the body is walked once). */
+function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: string): Record<string, unknown> | null {
+    const out: Record<string, unknown> = {};
+    for (const [key, span] of view.fieldSpans) {
+        if (key === arrayKey) continue;
+        try {
+            out[key] = JSON.parse(body.sliceText(span.start, span.end));
+        } catch {
+            return null;
+        }
+    }
+    out[arrayKey] = null;
+    return out;
+}
+
+/**
+ * Probe a raw body for a rid fork anchor from an ALREADY-CAPTURED scan + tag
+ * set. This is the shared core: the legacy path (probeIncrResend) feeds it a
+ * scanMessagesSpans result + scanResTags over an in-memory string; the
+ * streaming path (body-stream.ts) feeds it a StreamSpanScanner result + an
+ * off-heap BufferBodySource (the decompressed bytes never enter the V8 heap,
+ * #8966 dir 1/4).
+ * Returns the hit + the synthetic top-level body (conversation array = null)
+ * on success, or null when any gate fails. On null the caller does the legacy
+ * full JSON.parse — byte-identical.
+ */
+export function probeFromScan(opts: {
+    readonly gate: IncrGate;
+    readonly gateOn: boolean;
+    readonly view: ProbeScanView;
+    readonly tags: readonly ResTag[];
+    readonly body: IncrBodySource;
+    readonly imageProbeHit: boolean;
+}): IncrProbeResult | null {
+    const { gate, gateOn, view, tags, body, imageProbeHit } = opts;
+    if (!gateOn) return null;
+    if (gate.pfOwned || gate.pluginLane || gate.responsesCompact) return null;
+    if (gate.bodyBytes < INCR_MIN_BODY_BYTES) return null;
+    if (view.total === 0) return null;
+
+    const arrayKey = incrArrayKey(gate.protocol);
+
+    // #8966 reviewer A#F3 / B#6: the envelope lane is body-driven (x_bili_env)
+    // with its own append/splice pipeline. An envelope body that also carries a
+    // real conversation array must NOT take the incr arm — its splice would be
+    // silently discarded when a later checkpoint bails to the full re-parse.
+    if (view.fieldSpans.has("x_bili_env")) return null;
+
+    // #7857 identity safety: deferring leaves the conversation array as a null
+    // marker, which a first-user-message content fingerprint cannot read (it
+    // would collapse every such client onto one shared key). Require a client
+    // conversation header (gate) OR a prompt_cache_key — a scanned top-level
+    // string that neither depends on the conversation array.
+    if (!gate.hasIdentity) {
+        // B3#F1: googleIdentity (handle.ts) does NOT promote prompt_cache_key to
+        // identity the way openai/anthropic/responses do (they call
+        // preferPromptCacheKeyIdentity; google uses v1ConvId ?? googleSignal only).
+        // A google request armed by pck alone gets a CONSTANT content-fingerprint
+        // sessionId (the synth body's contents is a null marker -> hashId("default")),
+        // so two such conversations would collide onto one shared egress ledger
+        // (cross-conversation read). Require a real conversation header for google
+        // so the probe gate stays in sync with googleIdentity; pck-alone google
+        // falls back to the byte-exact legacy full parse.
+        if (gate.protocol === "google") return null;
+        const pckSpan = view.fieldSpans.get("prompt_cache_key");
+        let pck = "";
+        if (pckSpan !== undefined) {
+            try {
+                const v = JSON.parse(body.sliceText(pckSpan.start, pckSpan.end));
+                if (typeof v === "string") pck = v;
+            } catch { /* not a decodable string — no identity */ }
+        }
+        if (pck.trim() === "") return null;
+    }
+
+    const synth = synthFromScan(body, view, arrayKey);
+    if (synth === null) return null;
+
+    // Anchor = the LAST value-start res tag. Require it to be unambiguous (the
+    // anchor rid appears exactly once — a quote carrying a copy is rejected) and
+    // to sit on the server-reply element itself (A#F2 / B#2: a later element
+    // quoting the res tag at value-start would otherwise steal the anchor and
+    // silently drop the messages between the real reply and the quote).
+    if (tags.length === 0) return null;
+    const tag = tags[tags.length - 1];
+    let sameRid = 0;
+    for (const t of tags) if (t.rid === tag.rid) sameRid++;
+    if (sameRid !== 1) return null;
+
+    const anchorIndex = findElementIndex(view.messageSpans, tag.pos);
+    if (anchorIndex < 0) return null;
+    if (!anchorElementIsServerReply(body, view.messageSpans[anchorIndex], gate.protocol)) return null;
+
+    const tailCount = view.total - (anchorIndex + 1);
+    if (tailCount <= 0 || tailCount > INCR_MAX_TAIL_ELEMENTS) return null;
+
+    // A#F1 / B#3: serve the CURRENT body system (the client's), not the ledger's
+    // system row (the previous turn's post-injection outbound, which would freeze
+    // stale and double-inject). null = uncertain, reject to the legacy full parse.
+    const bodySystemText = extractBodySystemText(gate.protocol, body, view.messageSpans, synth);
+    if (bodySystemText === null) return null;
+
+    return {
+        hit: {
+            anchorRid: tag.rid,
+            anchorIndex,
+            total: view.total,
+            arrayKey,
+            elementSpans: view.messageSpans,
+            body,
+            imageProbeHit,
+            protocol: gate.protocol,
+            bodySystemText,
+        },
+        synth,
+    };
+}
+
+/**
+ * Probe a raw in-memory body text for a rid fork anchor (legacy full-parse
+ * path). Wraps probeFromScan with a scanMessagesSpans + scanResTags pass over
+ * the string. The streaming caller uses probeFromScan directly.
+ */
+export function probeIncrResend(opts: {
+    readonly gate: IncrGate;
+    readonly bodyText: string;
+    readonly gateOn: boolean;
+}): IncrProbeResult | null {
+    const { gate, bodyText, gateOn } = opts;
+    if (!gateOn) return null;
+    if (gate.pfOwned || gate.pluginLane || gate.responsesCompact) return null;
+    if (gate.bodyBytes < INCR_MIN_BODY_BYTES) return null;
+    const arrayKey = incrArrayKey(gate.protocol);
+    const scan = scanMessagesSpans(bodyText, "all", arrayKey);
+    if (scan === null || scan.total === 0) return null;
+    return probeFromScan({
+        gate,
+        gateOn,
+        view: { total: scan.total, fieldSpans: scan.fieldSpans, messageSpans: scan.messageSpans },
+        tags: scanResTags(bodyText),
+        body: legacyIncrBodySource(bodyText),
+        imageProbeHit: true,
+    });
+}
+
+/** Decode just the delta tail elements into a bare JS array. */
+function parseTailElements(body: IncrBodySource, spans: readonly RawSpan[], arrayKey: string): unknown[] | null {
+    if (spans.length === 0) return [];
+    try {
+        let s = `{\"${arrayKey}\":[`;
+        for (const sp of spans) s += body.sliceText(sp.start, sp.end) + ",";
+        s = s.endsWith(",") ? s.slice(0, -1) : s;
+        s += "]}";
+        const p = JSON.parse(s) as Record<string, unknown>;
+        return Array.isArray(p[arrayKey]) ? (p[arrayKey] as unknown[]) : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Convert a decoded tail array into core messages for the protocol. The tail
+ *  must carry NO system content (the system rides the seed/ledger); a non-empty
+ *  converted systemText means the anchor was mis-placed, so this returns a
+ *  non-empty systemText the caller rejects. */
+function convertTail(protocol: WireProtocol, tailArray: unknown[]): { msgs: CoreMessage[]; systemText: string } | null {
+    const arrayKey = incrArrayKey(protocol);
+    const frag = { [arrayKey]: tailArray } as Record<string, unknown>;
+    try {
+        switch (protocol) {
+            case "openai": {
+                const f = openaiToCore(frag as unknown as OpenAIRequestBody, { egressPlaneOn: true });
+                return { msgs: f.msgs, systemText: f.systemText };
+            }
+            case "anthropic": {
+                // anthropicToCore's Flat carries no systemText (the Anthropic
+                // system rides a TOP-LEVEL field, not the messages array), so
+                // a system core in the tail can only mean a mis-placed anchor;
+                // surface it as a non-empty systemText for the caller's check.
+                const f = anthropicToCore(frag as unknown as AnthropicRequestBody, { egressPlaneOn: true });
+                return { msgs: f.msgs, systemText: f.msgs.some((m) => m.role === "system") ? "system" : "" };
+            }
+            case "google": {
+                const f = googleToCore(frag as unknown as GoogleRequestBody, { egressPlaneOn: true });
+                return { msgs: f.msgs, systemText: f.systemText };
+            }
+            case "responses": {
+                const f = responsesToCoreWithToolImages(frag as never, { egressPlaneOn: true });
+                return { msgs: f.msgs, systemText: f.systemParts.join("\n\n") };
+            }
+        }
+    } catch {
+        return null;
+    }
+    return null;
+}
+
+/** The assembled incremental view: the ledger prefix + the re-keyed decoded
+ *  tail, ready to ride converted.msgs. */
+export interface IncrAssembledView {
+    readonly core: CoreMessage[];
+    /** The ledger prefix core ONLY (rows 0..anchorRowIdx inclusive, system
+     *  rows skipped) — the seed WITHOUT the rekeyed tail. Lanes whose outbound
+     *  is wire-projection-driven (responses) rebuild their prefix wire from
+     *  this via coreToResponses and splice the decoded tail after it, so the
+     *  projection stays FULL (a tail-only projection would drop the prefix
+     *  from the upstream outbound). Other lanes use `core` directly. */
+    readonly seed: CoreMessage[];
+    readonly systemText: string;
+    /** The decoded delta tail (raw wire elements, conversation array order).
+     *  Lanes whose conversion yields more than {msgs, systemText} (anthropic's
+     *  cacheControls, responses' layout/systemParts) re-derive those from this.
+     *  On the egress plane the tail core ids are "" (id-less since #8949), a
+     *  shape rekeyWindowCores passes through, so re-derived maps stay key-aligned. */
+    readonly tailArray: unknown[];
+    readonly tailCount: number;
+    readonly seedCount: number;
+}
+
+/**
+ * Build the incremental view from a probe hit + the live ledger. Returns null
+ * (caller keeps the legacy full parse) unless EVERY checkpoint holds:
+ *   - the anchor rid is a res row in the ledger, and
+ *   - it is the ledger's LAST res row (the client echoed the newest reply —
+ *     a stale/forged/older anchor is rejected), and
+ *   - the ledger prefix rebuilds to a non-empty core, and
+ *   - the tail decodes, is non-empty, and carries no system content.
+ *
+ * The seed is the ledger's authoritative bytes, so prefix churn on the wire is
+ * irrelevant — only the rid anchor and the decoded tail matter. The assembled
+ * core then flows through the normal seam (which serves ledger bytes for the
+ * request rows and the client bytes for fresh rows) and the record leg.
+ */
+/**
+ * #8966: once the incremental path is ENGAGED (the probe returned a hit), a
+ * failure to assemble is a hard error, NOT a silent fallback to the full parse
+ * (AGENTS.md rule 0: no fallback / no retreat). Throwing surfaces the broken
+ * request loudly instead of serving a degraded full parse.
+ */
+export class IncrementalResendError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "IncrementalResendError";
+    }
+}
+
+export function assembleIncrementalView(opts: {
+    readonly hit: IncrProbeHit;
+    readonly st: EgressOpLogStore;
+    readonly sessionId: string;
+    readonly log: (level: string, msg: string) => void;
+}): IncrAssembledView {
+    const { hit, st, sessionId, log } = opts;
+    let view: EgressViewRow[];
+    try {
+        view = st.egressStateView(sessionId);
+    } catch (err) {
+        log("error", "[incr] egress state view failed — hard fail");
+        throw new IncrementalResendError(`incremental resend: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // Locate the anchor res row + the ledger's last res rid (view is op_seq ASC).
+    // The systemText is NOT read from the ledger's system row here: that row is
+    // the previous turn's post-injection outbound, and serving it would freeze a
+    // stale system prompt and double-inject (A#F1 / B#3). The probe decoded the
+    // CURRENT body system into hit.bodySystemText; that is what we serve.
+    let anchorRowIdx = -1;
+    let lastResRid = -1;
+    for (let i = 0; i < view.length; i++) {
+        const r = view[i];
+        if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) {
+            lastResRid = r.rid;
+            if (r.rid === hit.anchorRid) anchorRowIdx = i;
+        }
+    }
+    if (anchorRowIdx < 0) {
+        log("error", `[incr] anchor rid ${hit.anchorRid} not a res row in ledger — hard fail`);
+        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a res row in the egress ledger`);
+    }
+    if (hit.anchorRid !== lastResRid) {
+        log("error", `[incr] anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastResRid} — stale anchor, hard fail`);
+        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastResRid} — stale anchor`);
+    }
+
+    const seed = rebuildCoreFromLog(view.slice(0, anchorRowIdx + 1));
+    if (seed === null || seed.length === 0) {
+        log("error", "[incr] ledger prefix did not rebuild — hard fail");
+        throw new IncrementalResendError("incremental resend: the egress ledger prefix did not rebuild into a usable seed");
+    }
+
+    const tailSpans = hit.elementSpans.slice(hit.anchorIndex + 1);
+    if (tailSpans.length === 0 || tailSpans.length > INCR_MAX_TAIL_ELEMENTS) {
+        throw new IncrementalResendError(`incremental resend: delta tail element count ${tailSpans.length} is out of the engaged range (1..${INCR_MAX_TAIL_ELEMENTS})`);
+    }
+    const rawTailArray = parseTailElements(hit.body, tailSpans, hit.arrayKey);
+    if (rawTailArray === null) {
+        throw new IncrementalResendError("incremental resend: the delta tail spans did not parse into a JSON array");
+    }
+
+    // F-B (reviewer A2): legacy convention — strip ACP status panels / marker
+    // artifacts from the delta tail BEFORE conversion (the pf-lane does the same,
+    // fastpath.ts:376). Without this a pasted marker report in the tail leaks to
+    // the model AND is recorded into the ledger, violating the #7884
+    // post-strip-ledger invariant. stripRawStage mutates the fragment array.
+    const tailFrag: Record<string, unknown> = { [hit.arrayKey]: rawTailArray };
+    stripRawStage(tailFrag, hit.protocol);
+    const tailArray = (tailFrag[hit.arrayKey] as unknown[] | undefined) ?? rawTailArray;
+
+    const conv = convertTail(hit.protocol, tailArray);
+    if (conv === null) {
+        throw new IncrementalResendError("incremental resend: the delta tail did not convert into core messages");
+    }
+    // The tail is everything AFTER the last server reply, so it must carry no
+    // system content (the system rides the seed/ledger). A system here means
+    // the anchor was mis-placed — hard fail (no silent full-parse fallback).
+    // openai and google surface it via systemText; anthropic via a system core
+    // in msgs.
+    if (conv.systemText.trim() !== "" || conv.msgs.some((m) => m.role === "system")) {
+        log("error", "[incr] delta tail carries system content — anchor mis-placed, hard fail");
+        throw new IncrementalResendError("incremental resend: the delta tail carries system content — the rid anchor is mis-placed");
+    }
+
+    // F-A (reviewer A2): k MUST be the WIRE-ELEMENT offset of the first tail
+    // element (anchorIndex + 1), NOT seed.length (a CORE count). They diverge
+    // whenever the wire carries a leading system/developer element (openai
+    // hoists it to systemText but the wire ordinal still counts it) or any
+    // multi-core wire element (anthropic tool_use blocks, google multi-part,
+    // openai image arrays). A wrong k shifts every tail wireIndex, and since the
+    // record leg persists converted.msgs (wireIndex included), the corruption is
+    // written to the ledger and re-enters the next turn's seed — self-perpetuating.
+    // Matches the pf-lane K semantics (fastpath.ts:348, K = head wire-element count).
+    const rekeyed = rekeyWindowCores(conv.msgs, hit.anchorIndex + 1, seed);
+    return {
+        core: [...seed, ...rekeyed],
+        seed,
+        systemText: hit.bodySystemText,
+        tailArray,
+        tailCount: tailSpans.length,
+        seedCount: seed.length,
+    };
+}
+
+
+/**
+ * Lane-side entry: assemble the incremental view for a probe hit. Returns
+ * undefined ONLY when the incremental path does not apply (no hit, a preflight
+ * re-prepare or an internal-fallback turn — the ledger may have moved since the
+ * first prepare, so the caller decodes the real body via its normal full-parse
+ * path, or the store is unavailable). Once the path is ENGAGED, a failure to
+ * assemble throws IncrementalResendError — there is NO silent fallback to the
+ * full parse (AGENTS.md rule 0).
+ */
+export function tryAssembleIncrView(opts: {
+    readonly incrHit: IncrProbeHit | undefined;
+    readonly isReprepare: boolean;
+    readonly internalFallback: boolean;
+    readonly st: EgressOpLogStore | null;
+    readonly sessionId: string;
+    readonly log: (level: string, msg: string) => void;
+}): IncrAssembledView | undefined {
+    const { incrHit, isReprepare, internalFallback, st, sessionId, log } = opts;
+    if (incrHit === undefined) return undefined;
+    if (isReprepare || internalFallback || st === null) return undefined;
+    return assembleIncrementalView({ hit: incrHit, st, sessionId, log });
+}

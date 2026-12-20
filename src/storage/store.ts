@@ -550,10 +550,12 @@ function egressRowPinId(row: EgressViewRow): string {
             // FINGERPRINT, never a client identity — the stored msgid already
             // demoted it to "" (#8514/#8452: h_ ids are unrecordable on the
             // log; record-at-generation orphans and id-less rows carry none).
-            // #8781: the egress plane now mints a transient flow placeholder
+            // #8781: the egress plane used to mint a transient flow placeholder
             // (`acp_flow`/`acp_flow_N`, kernel FLOW_PLACEHOLDER_RE) INSTEAD of
-            // the content hash — it is the same kind of server-minted,
-            // non-client id, so it must fall back to the stored msgid too.
+            // the content hash — the same kind of server-minted, non-client id,
+            // so it fell back to the stored msgid too. #8949 retired the
+            // placeholder: the codec mints "" (no id), which the length>0 guard
+            // below already falls back; the placeholder arm stays for legacy rows.
             // Returning either here would put a minted id into the pin ledger,
             // which (a) breaks the #8692 contract the lane-pin tests pin
             // ("no content-derived ids may survive the turn") and (b) lets a
@@ -4077,11 +4079,11 @@ export class UnifiedStore {
                 COALESCE(LENGTH(CAST(ccr_json AS BLOB)), 0) + COALESCE(LENGTH(CAST(orphans_json AS BLOB)), 0)
             ) AS bytes FROM sessions WHERE session_id = ?
             UNION ALL SELECT 'sessionExt', COUNT(*), SUM(LENGTH(CAST(value_json AS BLOB))) FROM session_ext WHERE session_id = ?
-            UNION ALL SELECT 'egressState', COUNT(*), SUM(LENGTH(CAST(bytes AS BLOB)) + COALESCE(LENGTH(CAST(sys_in AS BLOB)), 0))
+            UNION ALL SELECT 'egressState', COUNT(*), SUM(LENGTH(CAST(bytes AS BLOB)) + COALESCE(LENGTH(CAST(sys_in AS BLOB)), 0) + COALESCE(LENGTH(CAST(payload AS BLOB)), 0))
                 FROM egress_state WHERE session_id = ?
             UNION ALL SELECT 'egressFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(bytes AS BLOB)), 0))
                 FROM egress_flow WHERE session_id = ?
-            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_block_state WHERE session_id = ?
+            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0)) FROM egress_block_state WHERE session_id = ?
             UNION ALL SELECT 'egressBlockFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0))
                 FROM egress_block_flow WHERE session_id = ?
             UNION ALL SELECT 'egressUsage', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_usage WHERE session_id = ?
