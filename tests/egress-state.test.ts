@@ -156,6 +156,41 @@ test("replay determinism: the five-op example from the proposal", () => {
     }
 });
 
+test("#8949: the materialized state carries its birth-I payload verbatim — the snapshot drops nothing (the after anchor and every op key are recoverable), and a later U edits the typed columns, not the birth payload", () => {
+    const H = open();
+    try {
+        const S = "sess-payload";
+        seedAppend(H.db, S, [
+            { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 3, typeTag: "text", role: "user", bytes: "h_a" },
+            { type: "I", direction: "req", rid: 2, msgid: "b", after: 1, tokens: 4, typeTag: "text", role: "assistant", bytes: "h_b" },
+            // a later update to b: the typed column (bytes) moves, the BIRTH payload must not
+            { type: "U", rid: 2, msgid: "b", bytes: "h_b2" },
+        ], 1_000);
+        const statePayload = (rid: number): Record<string, unknown> | null => {
+            const row = H.db.prepare(`SELECT payload FROM egress_state WHERE session_id = ? AND rid = ?`).get(S, rid) as { payload: string | null } | undefined;
+            return row?.payload == null ? null : JSON.parse(row.payload) as Record<string, unknown>;
+        };
+        const flowPayload = (rid: number): string | null => {
+            const row = H.db.prepare(`SELECT payload FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND rid = ?`).get(S, rid) as { payload: string | null } | undefined;
+            return row?.payload ?? null;
+        };
+        // every state row carries a payload — never NULL (the snapshot drops nothing)
+        const nulls = (H.db.prepare(`SELECT COUNT(*) AS n FROM egress_state WHERE session_id = ? AND payload IS NULL`).get(S) as { n: number }).n;
+        assert.equal(nulls, 0, "no state row may have a NULL payload");
+        // a's payload is its birth-I payload, verbatim, and the after anchor is recoverable
+        assert.deepEqual(statePayload(1), { after: null, tokens: 3, type: "text", role: "user" });
+        // b's payload is ALSO its birth — the U below edited bytes, not the payload
+        assert.deepEqual(statePayload(2), { after: 1, tokens: 4, type: "text", role: "assistant" });
+        // the state payload is byte-identical to the flow's I payload (one writer, one helper)
+        const st = H.db.prepare(`SELECT payload FROM egress_state WHERE session_id = ? AND rid = 2`).get(S) as { payload: string };
+        assert.equal(st.payload, flowPayload(2), "state payload === flow I payload, verbatim");
+        // and the U landed on the typed column, not the payload: b now serves h_b2
+        assert.equal(egressStateView(H.db, S).find((r) => r.msgid === "b")!.bytes, h("b2"));
+    } finally {
+        close(H);
+    }
+});
+
 test("+I anchored insert lands mid-history; an unanchored +I is the new first row; -D endpoints are msgids, not positions", () => {
     const H = open();
     try {
