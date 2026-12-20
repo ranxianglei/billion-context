@@ -97,8 +97,17 @@ test("byte identity: plain text conversation rebuilds EXACTLY the legacy element
         const reb = rebuildOutboundFromLog(view);
         assert.ok(reb !== null);
         assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(msgs)), "rebuilt elements are byte-identical to the legacy chain (modulo the record-time tag layer, #8856)");
-        // steady turn: tail append keeps identity on the replayed (table) view
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [...msgs, M("d", "fourth", "assistant")], systemText: "SYS", nowMs: 2000 });
+        // steady turn: tail append keeps identity on the replayed (table) view.
+        // #8908: the record leg's conversation is the requestCore REBUILT from the
+        // log (rebuildCoreFromLog) plus the new reply — exactly what the production
+        // reply-record path feeds (egress-lane-io.ts recordEgressReply). Those rows
+        // carry the record-time rid tag, so the re-sent rows bind by rid. Bare
+        // client-id rows carry no rid signal and would re-enter fresh under rid-only
+        // binding (the idless case #8908 defers), so this test rebuilds from the log
+        // instead of re-sending the original client-id messages.
+        const requestCore = rebuildCoreFromLog(view);
+        assert.ok(requestCore !== null);
+        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [...requestCore, M("d", "fourth", "assistant")], systemText: "SYS", nowMs: 2000 });
         const fromTable = egressStateView(H.db, S);
         const reb2 = rebuildOutboundFromLog(fromTable);
         assert.ok(reb2 !== null);
@@ -174,7 +183,7 @@ test("byte identity survives compaction: fold shape → base row → still ident
         const five: BiliMessage[] = [M("a", "1"), M("b", "2", "assistant"), M("c", "3"), M("d", "4", "assistant"), M("e", "5")];
         let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: five, systemText: undefined, nowMs: 1000 });
         const folded: BiliMessage[] = [M("a", "1"), { id: "acp_summary_9", role: "system", contentType: "text", text: "<summary>2..4</summary>" } as BiliMessage, M("e", "5")];
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: folded, systemText: undefined, nowMs: 2000 });
+        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: folded, systemText: undefined, nowMs: 2000, fold: true });
         const fromTable = egressStateView(H.db, S);
         assert.equal(fromTable.length, 3, "view is the folded shape (a + summary + e)");
         const reb = rebuildOutboundFromLog(fromTable);

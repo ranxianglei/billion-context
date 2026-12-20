@@ -126,8 +126,8 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
         const servedSibling = swapped.find((m) => m.id === "asst-1#p1");
         assert.ok(servedHead, "the head part survives the swap");
         assert.ok(servedSibling, "the sibling part survives the swap (first-wins would drop it onto the head)");
-        assert.equal(servedHead!.text, `<acp tokens="1" type="text">m00002</acp>\nHEAD`, "the head keeps its own ledger bytes (with the #8856 record-time tag layer)");
-        assert.equal(servedSibling!.text, `<acp tokens="1" type="text">m00003</acp>\nSIB`, "the sibling keeps its OWN ledger bytes, not the head's");
+        assert.equal(servedHead!.text, `<acp dir="req" tokens="1" type="text">m00002</acp>\nHEAD`, "the head keeps its own ledger bytes (with the #8856 record-time tag layer)");
+        assert.equal(servedSibling!.text, `<acp dir="req" tokens="1" type="text">m00003</acp>\nSIB`, "the sibling keeps its OWN ledger bytes, not the head's");
 
         // The record must NOT throw the egress_identity 400 (the reshape the
         // collapse produced — split→single landing on the live (msgid,0) row —

@@ -56,7 +56,7 @@ import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, 
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, planProxyCreateAppend, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
@@ -73,6 +73,7 @@ export async function prepareResponses(
     session: Session,
     identity: ConversationIdentity,
     pluginMode: boolean,
+    internalFallback: boolean,
     upstreamOrigin: string,
     nativeWindow: number,
     reasoning: CompressReasoningConfig | undefined,
@@ -159,11 +160,9 @@ export async function prepareResponses(
     // boundary and re-appends the tail next turn → self-heal (create is fenced
     // on a non-empty ledger, so re-append — not re-create — is the recovery).
     let egressRecordOk = false;
-    // #8821: the proxy (no x-bili-plugin) full-resend turn's server-side
-    // create/append split. Undefined for plugin turns / side requests. Set on
-    // the first record attempt so the reanchor flag and the ack agree. Function
-    // scope (like egressRecordOk) so BOTH the record block and the ack see it.
-    let proxyEgressCmd: "create" | "append" | undefined;
+    // #8964: function-level so the ack (outside the request try-block below) can read it;
+    // the armed flag itself is set inside the try via egressAuthorityArmed(...).
+    let egressArmed = false;
     let toolsOut = parsed.tools;
     let transformOk = false;
     let responsesDevContent: string | undefined;
@@ -472,14 +471,13 @@ export async function prepareResponses(
         // Unreadable flow → hard fail (reject), never a silent legacy run.
         const egressSide = isCompactionTrigger || egressTinyBudget(parsed);
         let egressAuth: EgressAuthorityOutcome | null = null;
-        let egressArmed = false;
         let egressSwapApplied = false;
         if (!egressSide && egressPlaneGateOn()) {
-            // Single egress channel (#8880): only the PLUGIN lane arms the
-            // authority seam. Anonymous proxy/idless turns are unarmed
-            // record-only (the kernel runs on their bytes, the permissive diff
-            // still records).
-            egressArmed = egressAuthorityArmed({ sideRequest: egressSide, pluginMode });
+            // One egress seam for every lane (#8964): plugin AND anonymous
+            // proxy/idle alike arm it; only internal-fallback lanes (memory /
+            // degraded / pi-subagent / compression-proxy) stay unarmed
+            // record-only (the permissive diff still records them).
+            egressArmed = egressAuthorityArmed({ sideRequest: egressSide, internalFallback });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
             // write skipped) exactly as it refuses to run on client bytes
@@ -747,12 +745,6 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
             // unadvanced). Skip the write; the turn keeps its default
             // outbound and the retry self-heals.
             if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
-                // #8821: the proxy full-resend turn is split server-side into
-                // the plugin mode's create+append record shape (empty ledger →
-                // create, otherwise append anchored at the current base rid).
-                if (!pluginMode && proxyEgressCmd === undefined) {
-                    proxyEgressCmd = planProxyCreateAppend({ store: st, sessionId });
-                }
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
@@ -768,9 +760,6 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     reanchor: envDebug?.cmd === "create",
-                    // #8552: pass the client-identity channel state so the record catch can
-                    // refine egress_identity → envelope_required when this turn had NO channel.
-                    idChannel: { pluginMode, hasEnvelope: envRaw !== undefined, hasMsgIds: incomingMsgIds != null && (!Array.isArray(incomingMsgIds) || incomingMsgIds.length > 0) },
                     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
                     // declaration rides the body; the storage layer faults it
                     // (400 + chain_anchor_unresolved, nothing recorded) when
@@ -779,6 +768,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     // record in one check (see recordEgressTurn chainDeclared).
                     // A clean full resend carrying the id is unaffected.
                     chainDeclared: typeof parsed.previous_response_id === "string" && parsed.previous_response_id !== "",
+                    // #8921 (source-based): the kernel's own truncation latch → rids, so the
+                    // armed U-gate exempts the kernel's emergency truncation by provenance.
+                    truncatedRids: egressTruncationRids(session.state),
                 });
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
@@ -1108,10 +1100,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // the prior boundary and re-appends (#8738 keeps the ack; a create on a
         // live ledger is fenced — never a silent re-create).
         responseExtraHeaders: (() => {
-            // #8821: the proxy turn gets the ack too — the client never reads
-            // it, but the server-side egress_base_rid pointer (buildAck's
-            // setEgressBaseRid) stays current, completing the unification.
-            const ack = (envRaw !== undefined || proxyEgressCmd !== undefined) && egressRecordOk ? buildAck(sessionId) : undefined;
+            // The armed authority turn (plugin AND proxy alike) gets the ack; the
+            // server-side egress_base_rid pointer (buildAck's setEgressBaseRid) stays
+            // current. Internal fallback lanes are unarmed and do not ack.
+            const ack = egressArmed && egressRecordOk ? buildAck(sessionId) : undefined;
             return ack !== undefined ? { ...(msgidModeHeaders ?? {}), [ENV_ACK_HEADER]: ack } : msgidModeHeaders;
         })(),
         envDebug,
@@ -1198,18 +1190,18 @@ export function prepareResponsesCompact(
         // no [ACP absorb] instruction bakes into the forged history, and run
         // the absorb view so absorbed pairs stay hidden in it (wire parity).
         const compactConfig = ccrLoopConfig(session, { ...config, absorb: undefined, egressPlaneOn: egressPlaneGateOn() });
-        // #8781 follow-up: codex is idless — the forged handoff must carry server-issued
-        // r<rid> identity, not the codec's transient flow placeholder, before the ARMED
-        // kernel (egressPlaneOn) tripwire sees it. Stamp the projection's messages so
-        // processTurn and the ordering repair share the r<rid> space (repair matches by id).
+        // #8949 follow-up: codex is idless — the forged handoff must carry server-issued
+        // r<rid> identity, not the codec's "" birth handle, before the ARMED kernel
+        // (egressPlaneOn) sees it. Stamp the projection's messages so processTurn and
+        // the ordering repair share the r<rid> space (repair matches by id).
         // patchResponsesInput is ID-keyed (it matches projection.msgs against the processed
-        // messages by core id), so the placeholder projection vs r<rid> processed messages
-        // mismatch is real — items rebuild via coreToResponses and no-coreId slots
+        // messages by core id), so the "" projection vs r<rid> processed messages mismatch
+        // is real — items rebuild via coreToResponses and no-coreId slots
         // (compaction_trigger) reorder. That mismatch is deliberate and main-lane-consistent
         // (the main lane has patched the projection against r<rid> laneCore the same way
-        // since #8774; pre-#8781 the projection side was h_, now it is the acp_flow
-        // placeholder — same shape rule, neither matches r<rid>), and the snapshot stays on
-        // the projection for the same reason; both are left as-is.
+        // since #8774; pre-#8781 the projection side was h_, #8781–#8948 the acp_flow
+        // placeholder, now the "" birth handle — same shape rule, none matches r<rid>), and
+        // the snapshot stays on the projection for the same reason; both are left as-is.
         // The forged-shape consequences are tracked in a follow-up. No-op when the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });

@@ -317,19 +317,15 @@ test("plugin JSON passthrough stays byte-identical for tag-free bodies", async (
     assert.equal(out.join(""), body, "tag-free chat body byte-identical");
 });
 
-test("plugin JSON passthrough records the reply and sends a clean body (#8759)", async () => {
+test("plugin JSON passthrough sends only a citation returned by the recorder (#8932)", async () => {
     const out: string[] = [];
     const res = makeRes(out);
     // The upstream returns a plain (untagged) non-streaming openai body.
     const body = JSON.stringify({ choices: [{ message: { content: "the answer" } }], usage: { prompt_tokens: 2 } });
-    // reply stub: captureHandoffJson uses replace/discard (no-op here); save() returns
-    // the server-issued rid. In production save() returns the capture-time rid that
-    // recordEgressGenerationOrphan assigned — that path (and the host capture row) is
-    // tested in egress-orphan-reconcile.test.ts. This pins the WIRING: pipePluginJson
-    // records the reply and sends a clean body (#8759: no serve-time wire tag).
-    // (Non-streaming only — the SSE pipes stream deltas before save() assigns the rid.)
+    // No persisted citation is available. The pipe must not derive a tag
+    // from save()'s rid or the response's text.
     let saved = 0;
-    const reply = { replace: () => {}, discard: () => {}, save: () => { saved++; return 42; } } as unknown as HandoffReply;
+    const reply = { replace: () => {}, discard: () => {}, save: () => { saved++; return 42; }, citation: () => null } as unknown as HandoffReply;
     await pipePluginJson(streamOf([body]), res as unknown as import("node:http").ServerResponse, makeSession(), "openai", undefined, undefined, undefined, reply);
     const text = out.join("");
     const parsed = JSON.parse(text) as { choices: Array<{ message: { content: string } }> };

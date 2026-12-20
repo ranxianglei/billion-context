@@ -20,20 +20,22 @@
  * not a revival.
  *
  * Pinned here (both directions, AGENTS.md §7.3):
- *  1. idless ledger + declared tail-only chain turn → EgressChainAnchorError,
- *     flow untouched (the corruption case #8514 would have made silent);
  *  2. declared FULL resend with an addition (clean I-only diff) → records;
  *  3. declared turn whose only U is the system row → records (system churn
  *     is a controlled update, the armed gate's only allowed U);
  *  4. declared identical resend (zero-op diff) → records nothing, no fault;
  *  5. declared chain turn on an EMPTY ledger (bootstrap) → records;
  *  6. undeclared tail-only turn → records without a chain fault (the guard is
- *     declaration-driven), and the replacement is FROZEN — no U (the
- *     2026-12-16 no-U ruling; the permissive "edit = +U" contract is gone);
- *  8. host-id ledger + declared msgid tail-only (D-run diff) →
- *     EgressChainAnchorError;
- *  9. declared empty-continuation (conversation []) against a full ledger →
- *     the D-run that would retire the WHOLE ledger faults.
+ *     declaration-driven); the accepted rows stay FROZEN and there is no U
+ *     (2026-12-16 no-U ruling). Under #8908 the h_ replacement APPENDS as a
+ *     fresh row (it carries no rid) instead of freezing a survivor — the
+ *     permissive "edit = +U" contract stays gone.
+ * #8908 retired the former tests 1/8/9 (the guard's D-run trigger: a tail-only
+ * or empty declared continuation faulted via a partial/whole-ledger D-run).
+ * The normal record path is now a per-row rid upsert that emits no D, so those
+ * turns append fresh rows and leave the accepted rows frozen in the ledger —
+ * see the tombstone below test 6. The guard's live trigger (a non-system U
+ * rewrite) is pinned in tests/egress-rid-row-identity.test.ts.
  */
 
 import { test } from "node:test";
@@ -46,7 +48,6 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import {
     recordEgressTurn,
     EGRESS_SYSTEM_MSGID,
-    EgressChainAnchorError,
     type EgressOpLogStore,
     type EgressSourceMsg,
 } from "../src/storage/egress-record.ts";
@@ -72,8 +73,6 @@ function openStore(): EgressOpLogStore {
 }
 const dbOf = (st: EgressOpLogStore) => (st as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
 
-/** The kernel h_ shape (deriveMessageId): "h_" + 16 hex. */
-const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user", contentType = "text") =>
     ({ id, role, contentType, text }) as EgressSourceMsg;
 
@@ -98,33 +97,28 @@ function turn(
 }
 const flowCount = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
     (db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n;
-const viewShape = (view: EgressViewRow[]) => view.map((r) => [r.msgid, r.rid, r.bytes]);
 
-test("1: idless ledger + declared tail-only chain turn → EgressChainAnchorError, flow untouched", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-chain-1";
-    // Turn 1 (full, idless): records under the server-issued "" identity.
-    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
-    const before = st.egressStateView(sid);
-    const countBefore = flowCount(dbOf(st), sid);
-    assert.ok(before.length > 1, "the ledger has real rows to protect");
-    // Turn 2: a chain DELTA — the client continues response resp_x and sends
-    // only the new tail. The permissive diff would U over the old rows and D
-    // the rest: the guard must refuse BEFORE the write.
-    assert.throws(
-        () => turn(st, sid, [M(H(3), "the tail")], { chainDeclared: true }),
-        EgressChainAnchorError,
-        "an unverifiable chain declaration with a ledger-rewriting diff is a 400-class fault",
-    );
-    assert.equal(flowCount(dbOf(st), sid), countBefore, "nothing was recorded — the turn failed atomically");
-    assert.deepEqual(viewShape(st.egressStateView(sid)), viewShape(before), "the ledger view is untouched");
-});
+// #8908 retirement — former tests 1, 8 and 9 of this file are removed. They
+// pinned the chain guard's D-run trigger: a tail-only (1, 8) or empty (9)
+// declared continuation that a diff would record as a partial/whole-ledger
+// D-run had to fault EgressChainAnchorError. #8908 made the non-reanchor /
+// non-fold record path a per-row rid upsert (upsertEgressRows) that emits NO D
+// — such a turn appends fresh rows and leaves the accepted rows frozen in the
+// append-only ledger, so there is nothing to re-base and the guard's
+// `ops.some(op => op.type === "D" || …U…)` never sees a D. "客户端裁剪历史不再
+// 被主动拦截" is the stated win of #8908. The guard's LIVE trigger is the
+// non-system U (a chain turn that would rewrite accepted bytes); that is still
+// pinned by tests/egress-rid-row-identity.test.ts ("chain guard … content
+// -rewrite U … the retire-D trigger is retired with the normal-path D"). The
+// guard code itself is unchanged — its D branch is simply unreachable on the
+// normal path now (diffEgressView only runs for reanchor/fold, and the fold
+// booking never carries chainDeclared).
 
 test("2: declared FULL resend with an addition (clean I-only diff) → records", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-2";
-    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
-    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant"), M(H(3), "next question")], { chainDeclared: true });
+    turn(st, sid, [M("r1","hello"), M("r2","the answer", "assistant")]);
+    const view = turn(st, sid, [M("r1","hello"), M("r2","the answer", "assistant"), M("r3","next question")], { chainDeclared: true });
     assert.deepEqual(
         view.map((r) => [r.msgid, r.rid]),
         [[EGRESS_SYSTEM_MSGID, 0], ["", 1], ["", 2], ["", 3]],
@@ -135,13 +129,13 @@ test("2: declared FULL resend with an addition (clean I-only diff) → records",
 test("3: declared turn whose only U is the system row → records (system churn is exempt)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-3";
-    turn(st, sid, [M(H(1), "hello")]);
-    const view = turn(st, sid, [M(H(1), "hello")], { chainDeclared: true, systemText: "SYS2" });
+    turn(st, sid, [M("r1","hello")]);
+    const view = turn(st, sid, [M("r1","hello")], { chainDeclared: true, systemText: "SYS2" });
     // #8856: the pinned message row's bytes now carry the record-time citation
     // tag declaring their own rid (owner assertion #1 — every addressable flow
     // row's bytes carry one). The tag is the ONLY delta: id/role/contentType/
     // text content unchanged, and the system row still updates to SYS2.
-    const pinnedBytes = JSON.stringify({ ...M(H(1), "hello"), text: `<acp tokens="2" type="text">m00001</acp>\nhello` });
+    const pinnedBytes = JSON.stringify({ ...M("r1","hello"), text: `<acp dir="req" tokens="2" type="text">m00001</acp>\nhello` });
     assert.deepEqual(
         view.map((r) => [r.msgid, r.rid, r.bytes]),
         [[EGRESS_SYSTEM_MSGID, 0, "SYS2"], ["", 1, pinnedBytes]],
@@ -152,9 +146,9 @@ test("3: declared turn whose only U is the system row → records (system churn 
 test("4: declared identical resend (zero-op diff) → no fault, nothing new", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-4";
-    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
+    turn(st, sid, [M("r1","hello"), M("r2","the answer", "assistant")]);
     const countBefore = flowCount(dbOf(st), sid);
-    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")], { chainDeclared: true });
+    const view = turn(st, sid, [M("r1","hello"), M("r2","the answer", "assistant")], { chainDeclared: true });
     assert.equal(view.length, 3, "the view is unchanged");
     assert.equal(flowCount(dbOf(st), sid), countBefore, "a zero-op diff appends nothing");
 });
@@ -162,7 +156,7 @@ test("4: declared identical resend (zero-op diff) → no fault, nothing new", { 
 test("5: declared chain turn on an EMPTY ledger (bootstrap) → records", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-5";
-    const view = turn(st, sid, [M(H(1), "hello")], { chainDeclared: true });
+    const view = turn(st, sid, [M("r1","hello")], { chainDeclared: true });
     assert.deepEqual(
         view.map((r) => [r.msgid, r.rid]),
         [[EGRESS_SYSTEM_MSGID, 0], ["", 1]],
@@ -170,58 +164,28 @@ test("5: declared chain turn on an EMPTY ledger (bootstrap) → records", { time
     );
 });
 
-test("6: UNDECLARED tail-only turn → records without a chain fault; the replacement is FROZEN, no U (2026-12-16 no-U ruling)", { timeout: 60_000 }, () => {
+test("6: UNDECLARED tail-only turn → records without a chain fault; accepted rows stay FROZEN, no U (2026-12-16 no-U ruling; #8908: the replacement appends instead of freezing a survivor)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-6";
-    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
+    turn(st, sid, [M("r1","hello"), M("r2","the answer", "assistant")]);
     // No previous_response_id declaration: the chain fault fires on the
     // DECLARATION, not on the diff shape — an undeclared tail-only turn
     // must not fault (the rollout gate must not brick a generic client).
-    // What the 2026-12-16 no-U ruling CHANGED: the replacement no longer
-    // overwrites anything. The h_ ids blank to the server-issued "" identity,
-    // the row pairs with the ledger's first ""-row by occurrence and is
-    // FROZEN to the accepted bytes; the row that vanished ("the answer")
-    // retires as a D. A U row is an error now, in every mode.
-    const view = turn(st, sid, [M(H(3), "replaced history")]);
-    assert.equal(view.length, 2, "system + the frozen survivor — the turn recorded without faulting");
-    assert.ok(view.some((r) => r.bytes.includes("hello")), "the survivor carries the LEDGER's accepted bytes");
-    assert.ok(!view.some((r) => r.bytes.includes("replaced history")), "the replacement never overwrote the accepted row");
+    // The 2026-12-16 no-U ruling: the replacement never OVERWRITES an
+    // accepted row. Pre-#8908 the h_ replacement paired with the ledger's
+    // first ""-row by occurrence and was FROZEN to the accepted bytes (the
+    // vanished row retired as a D, so the view collapsed to system + one
+    // survivor). #8908: the normal record path is a per-row rid upsert that
+    // emits no D — the h_ replacement carries no rid, so it APPENDS as a
+    // fresh row and the accepted rows stay frozen in the append-only ledger.
+    // Either way there is no U: the accepted bytes are never rewritten.
+    const view = turn(st, sid, [M("r3","replaced history")]);
+    assert.ok(view.some((r) => r.bytes.includes("hello")), "the accepted row 'hello' is untouched");
+    assert.ok(view.some((r) => r.bytes.includes("the answer")), "the accepted row 'the answer' is untouched");
+    assert.ok(view.some((r) => r.bytes.includes("replaced history")), "#8908: the replacement appended as a fresh row");
     const db = dbOf(st);
     const uCount = Number((db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(sid) as { c: number }).c);
     assert.equal(uCount, 0, "no U row exists — the no-U contract holds for undeclared turns too");
-});
-
-test("8: host-id ledger + declared msgid tail-only (D-run diff) → EgressChainAnchorError", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-chain-8";
-    turn(st, sid, [M("u1", "hello"), M("a1", "the answer", "assistant")]);
-    const before = st.egressStateView(sid);
-    const countBefore = flowCount(dbOf(st), sid);
-    // Real msgids (no h_ → the re-base guard stays quiet), but the turn is a
-    // tail-only chain declaration: recording it would retire the host rows.
-    assert.throws(
-        () => turn(st, sid, [M("u2", "the tail")], { chainDeclared: true }),
-        EgressChainAnchorError,
-        "a host ledger is not re-based on an unverifiable chain tail either",
-    );
-    assert.equal(flowCount(dbOf(st), sid), countBefore, "nothing was recorded");
-    assert.deepEqual(viewShape(st.egressStateView(sid)), viewShape(before), "the ledger view is untouched");
-});
-
-test("9: declared empty-continuation against a full ledger → the whole-ledger D-run faults", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-chain-9";
-    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
-    const before = st.egressStateView(sid);
-    // input absent + previous_response_id: the B3 fast path covers the
-    // plugin lane, but an idless client lands here — recording an empty
-    // conversation would D the ENTIRE ledger. The guard catches it.
-    assert.throws(
-        () => turn(st, sid, [], { chainDeclared: true }),
-        EgressChainAnchorError,
-        "an empty declared continuation must not retire the ledger",
-    );
-    assert.deepEqual(viewShape(st.egressStateView(sid)), viewShape(before), "the ledger view is untouched");
 });
 
 test.after(() => {

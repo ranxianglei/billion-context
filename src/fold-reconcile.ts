@@ -2210,15 +2210,17 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         // re-hashing the full text every pass (#1930-2: keeps steady-state
         // rounds near-free on 8K-message histories).
         // #8781: that invariant ONLY holds for CONTENT-ADDRESSED ids (the h_
-        // content hash). On the egress plane the codec mints a POSITIONAL flow
-        // placeholder (`acp_flow`/`acp_flow_N`) whose meaning shifts when the
-        // wire re-orders (fold, client re-serialization, re-anchor) — the same
-        // placeholder id can carry different bytes turn to turn, so a persisted
-        // anchor keyed on it is STALE. Skip the reuse for placeholders and fall
-        // through to re-normalize from the live bytes below (correct, at the
-        // cost of the steady-state optimization for those ids only).
+        // content hash). The egress plane mints ids whose meaning shifts when
+        // the wire re-orders (fold, client re-serialization, re-anchor) — the
+        // same id can carry different bytes turn to turn, so a persisted anchor
+        // keyed on one is STALE: the retired #8781 positional flow placeholder
+        // (`acp_flow`/`acp_flow_N`, legacy rows) and the post-#8949 "" birth
+        // handle (shared by EVERY id-less row — keying on it would cross
+        // wires). Skip the reuse for those and fall through to re-normalize
+        // from the live bytes below (correct, at the cost of the steady-state
+        // optimization for those ids only).
         const prior = anchors[id];
-        if (prior !== undefined && !FLOW_PLACEHOLDER_RE.test(id)) {
+        if (prior !== undefined && id !== "" && !FLOW_PLACEHOLDER_RE.test(id)) {
             if (anchorCount >= MAX_ANCHORS) {
                 // Reuse verbatim, no backfill: past the window the stored
                 // anchor (full or lite) already carries everything any
