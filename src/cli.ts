@@ -1225,7 +1225,7 @@ export async function main(): Promise<void> {
     loggerLog("info", `[update] effective settings (this process, until restart): autoUpdate=${opts.autoUpdate} advisoryCheck=${opts.advisoryCheck} releaseNotesCheck=${opts.releaseNotesCheck} autoRestartOnUpdate=${opts.autoRestartOnUpdate ?? false}`);
 
     if (networkChangeRestartEnabled()) {
-        startNetworkChangeWatcher({
+        const watcher = startNetworkChangeWatcher({
             log: loggerLog,
             onChange: async () => {
                 const addr = server.address();
@@ -1245,6 +1245,7 @@ export async function main(): Promise<void> {
                 return result.ok;
             },
         });
+        server.once("close", () => watcher.stop());
     }
 
     // Start background auto-update after the server is listening so a slow
