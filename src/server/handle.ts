@@ -458,6 +458,13 @@ async function handleRequest(
         streamed = undefined;
         streamScan = undefined;
     };
+    // #8966: decoded body length — streamed => decompressed spill size, legacy/anomaly
+    // => bodyBuffer.length. On the streamed path bodyBuffer is an EMPTY placeholder,
+    // so every "is there a body" gate in protocol resolution must consult this
+    // instead of bodyBuffer.length. (Reviewer A #1: otherwise bodyBuffer.length===0
+    // forces protocol=null for every streamed request, the incremental arm never
+    // fires, and the whole body re-materializes — direction 4 defeated.)
+    const bodySizeOf = (): number => (streamed ? streamed.decompressedBytes : bodyBuffer.length);
     try {
         const url = req.url ?? "";
         urlPath = url.split("?", 2)[0];
@@ -489,8 +496,13 @@ async function handleRequest(
             if (s.kind === "anomaly") {
                 // decompressor failed on streamable data => #619: forward the
                 // ORIGINAL still-encoded bytes, drop protocol below.
-                bodyBuffer = await s.materializeRaw();
-                s.dispose();
+                try {
+                    bodyBuffer = await s.materializeRaw();
+                } finally {
+                    // Reviewer B: unlink the raw spill even if the read throws, or a
+                    // raw-body-sized temp file leaks (dispose is otherwise skipped).
+                    s.dispose();
+                }
                 inboundBytes = bodyBuffer.length;
                 streamAnomaly = true;
             } else {
@@ -544,7 +556,7 @@ async function handleRequest(
         // gate as the built-in table. Resolved through the prefix hierarchy
         // (deepest EXPLICIT declarer wins); the other fields keep findRoute's
         // single-entry longest-key semantics.
-        const declaredProtocol = req.method === "POST" && bodyBuffer.length > 0
+        const declaredProtocol = req.method === "POST" && bodySizeOf() > 0
             ? resolveDeclaredProtocol(
                 opts.routes,
                 route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${url}`,
@@ -557,7 +569,7 @@ async function handleRequest(
         const declaredTarget = (route ? route.rewrittenUrl : /^https?:\/\//i.test(url) ? url : `${opts.upstream}${urlPath}`)
             .replace(/^mitm:\/\//, "https://");
         const declared = matchModelEndpoint(opts.modelEndpoints, declaredTarget);
-        if (req.method !== "POST" || bodyBuffer.length === 0) {
+        if (req.method !== "POST" || bodySizeOf() === 0) {
             protocol = null;
         } else if (route?.explicitProtocol !== undefined) {
             if (declared !== undefined && route.explicitProtocol !== (declared.wire === "commandcode" ? "openai" : declared.wire)) {

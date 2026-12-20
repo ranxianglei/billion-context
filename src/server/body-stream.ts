@@ -958,6 +958,16 @@ export async function streamReadBody(
     // Clean EOF: observe the total once (idempotent for the decoding path, which
     // already observed per chunk; the identity path's only observe — #5794).
     opts.admission.observe(counters.decSize);
+    // Reviewer B #2 (CRITICAL fd/disk leak): the write fds are dead once
+    // promises.pipeline resolved — every chunk was writeSync'd synchronously inside
+    // the transforms. Close them BEFORE unlinking / opening the read fd. Otherwise
+    // the decode path leaks 2 fds and the identity path 1 per request (EMFILE under
+    // proxy load), and unlinking a file while its write fd is still open leaves the
+    // inode (full spill size: ~150MB for a 100MB turn) unreclaimed in /tmp until
+    // process exit. cleanupSpills() only runs on the cap/busy/abort path; the
+    // anomaly branch closes its own fds; the SUCCESS path closed NEITHER.
+    try { fs.closeSync(decFd); } catch { /* already */ }
+    if (decoding) { try { fs.closeSync(rawFd); } catch { /* already */ } }
     if (decoding) { try { fs.unlinkSync(rawSpillPath); } catch { /* already */ } }
 
     const readFd = fs.openSync(decSpillPath, "r");
