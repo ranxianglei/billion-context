@@ -27,6 +27,12 @@
  *
  * Writing the exempt U lets the ledger row converge to the clipped bytes — the
  * next turn's re-clip diffs clean and the session self-heals.
+ *
+ * The booking sites: the proxy lanes (prepare-anthropic/google/openai/responses)
+ * pass truncatedRids at their recordEgressTurnSafely call, AND the compress fold
+ * booking (src/plugin.ts — the issue's own reproduction path: armed:true,
+ * fold:true) passes egressTruncationRids(session.state). Cases #8921-6/-7 pin
+ * the fold booking's call shape and its fail-closed half.
  */
 
 import { test } from "node:test";
@@ -191,4 +197,56 @@ test("#8921-5: egressTruncationRids maps the kernel's truncation latch refs to r
     assert.equal(egressTruncationRids({ emergencyTruncateLatch: [] } as unknown as Parameters<typeof egressTruncationRids>[0]).size, 0);
     assert.equal(egressTruncationRids({} as unknown as Parameters<typeof egressTruncationRids>[0]).size, 0);
     assert.equal(egressTruncationRids(undefined).size, 0);
+});
+
+// — The issue's OWN reproduction path: the COMPRESS FOLD BOOKING (src/plugin.ts,
+// armed:true, fold:true, prev:undefined) re-renders the folded conversation
+// through the kernel and books the diff. The kernel's re-render clips old large
+// tool outputs (the latch), so the booking's diff carries a truncation U on a
+// live row — the exact 500 the issue reports. plugin.ts must pass the latch rids
+// down (egressTruncationRids(session.state)); these two cases pin the wiring's
+// call shape AND the fail-closed half (no declaration → still a fault).
+const foldBooking = (st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], truncatedRids?: ReadonlySet<number>) =>
+    recordEgressTurn({
+        store: st,
+        sessionId: sid,
+        prev: undefined, // the fold booking reads the cursor itself
+        conversation: msgs,
+        systemText: "SYS",
+        nowMs: (now += 1_000),
+        armed: true,
+        fold: true,
+        truncatedRids,
+    });
+
+test("#8921-6: the fold booking (plugin.ts shape) with the latch rids is exempt — the issue's reproduction path records and converges", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-trunc-fold";
+    // Turn 1 (roomy context): the large tool result records full bytes.
+    turn(st, sid, [M("a1", TAG(1) + LONG)], { armed: false });
+    // Turn 2 (S0 shrink window): the kernel clips rid 1 (its latch declares it)
+    // and the fold booking re-renders + books. Pre-fix (no truncatedRids at the
+    // booking) this U faulted 500 — the issue's dsh-IC-IC-S0-CB reproduction.
+    const view = foldBooking(st, sid, [M("a1", TAG(1) + clipOf(LONG))], new Set([1]));
+    const row = view.find((r) => r.msgid === "a1");
+    assert.ok(row, "the row is in the view");
+    assert.ok(row!.bytes.includes("[truncated for context space]"), "the ledger converged to the clipped bytes");
+    assert.equal(uRows(dbOf(st), sid).length, 1, "exactly one U — the kernel truncation clip on the fold booking");
+    // Self-heal: the next booking re-renders the same clip → clean diff.
+    foldBooking(st, sid, [M("a1", TAG(1) + clipOf(LONG))], new Set([1]));
+    assert.equal(uRows(dbOf(st), sid).length, 1, "the re-clip diffs clean — no permanent loop");
+});
+
+test("#8921-7: the SAME fold booking WITHOUT the latch rids still faults — fail-closed, and the wiring is what fixes the reproduction", { timeout: 60_000 }, () => {
+    const st = openStore();
+    const sid = "s-trunc-fold-nodecl";
+    turn(st, sid, [M("a1", TAG(1) + LONG)], { armed: false });
+    // Byte-identical clip to #8921-6, but no truncatedRids at the booking (the
+    // pre-fix plugin.ts shape). The gate must refuse: exemption is provenance.
+    assert.throws(
+        () => foldBooking(st, sid, [M("a1", TAG(1) + clipOf(LONG))]),
+        EgressInvariantFaultError,
+        "an undeclared truncation U on the fold booking faults — the booking wiring is the fix",
+    );
+    assert.equal(uRows(dbOf(st), sid).length, 0, "the fault is atomic — nothing was written");
 });
