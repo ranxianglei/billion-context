@@ -174,6 +174,7 @@ import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snap
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
+import { IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
 
 // #1086/#1218: the per-session chain-verdict memory moved to plugin.ts
@@ -896,6 +897,21 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "invariant" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_invariant_fault" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #8966: the incremental-resend arm is ENGAGED (the probe located a
+            // rid anchor) but the ledger assembly failed — a loud 500, never the
+            // generic forward-on-client-bytes degrade. The arm has NO fallback by
+            // design (AGENTS.md rule 0), so this is the intended error surface;
+            // mirrors the egress hard-failure handlers above.
+            if (err instanceof IncrementalResendError) {
+                loggerLog("error", `[egress] incremental-resend assembly failed: ${err.message}${err.stack ? `\n${err.stack}` : ""}`);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "incremental" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_incremental_failed" } }));
                 } else {
                     res.end();
                 }
