@@ -51,7 +51,6 @@
 //      window; by default it derives from the live t2-end payload),
 //      GATE_SNAPBASE (egress op-log plane, see gateRolloutCfg),
 //      GATE_SNAPSHOT_RENDER (snapshot render + msgid-plane rollouts),
-//      GATE_ENVELOPE (x_bili_env lane; defaults ON with GATE_SNAPBASE),
 //      GATE_TURN_ALIGNED (#8432: "1" injects compress.turnAligned into every
 //      lane's bili.json and adds two hard wire assertions — the turn-aligned
 //      mode note rides the wire nudge, and the t1 user message (turn anchor)
@@ -100,7 +99,7 @@ const MODEL1 = {
 // drive with the first (matches Lane A's model rotation semantics).
 const MODEL_IDS = String(MODEL1.model).split(",").map((s) => s.trim()).filter(Boolean);
 
-// GATE_SNAPBASE / GATE_SNAPSHOT_RENDER / GATE_ENVELOPE rollout mapping lives
+// GATE_SNAPBASE / GATE_SNAPSHOT_RENDER rollout mapping lives
 // in ./rollout-cfg.mjs (pure, unit-tested); re-exported so the sibling gate
 // scripts keep importing it from here.
 export { gateRolloutCfg };
@@ -118,9 +117,9 @@ const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
 if (AGENTS.includes("opencode2"))
   console.log("[opencode2] NOTE env-blocked on some upstreams: transport websocket passes Responses-WS straight through (HTTP-only upstreams fail the WS handshake); transport http needs a real /v1/responses endpoint (some self-hosted servers have a Responses->chat mapping bug or 404). Lane asserts tools/claim/traffic; turn completion may fail against such upstreams — see #3461.");
 if (AGENTS.includes("opencode2review"))
-  console.log("[opencode2review] NOTE review-marathon lane: multi-turn PR review on opencode2 at the default 256k window + host/egress ledger reconciliation (review-db-assert.mjs R1..R8, checkpointed every 5 new messages) + inbound envelope wire-contract verdict (wire-contract-assert.mjs W1..W5). R7 enforces the no-U contract on the native lanes too: zero non-system U rows (the plugin freeze should make those structurally impossible); a system-row U is reported but not failed (designed cache-anchor refresh). Same #3461 upstream caveat as opencode2 applies to turn completion; the reconciliation + wire-contract assertions are host-side checks and always run.");
+  console.log("[opencode2review] NOTE review-marathon lane: multi-turn PR review on opencode2 at the default 256k window + host/egress ledger reconciliation (review-db-assert.mjs R1..R8, checkpointed every 5 new messages). R7 enforces the no-U contract on the native lanes too: zero non-system U rows (the plugin freeze should make those structurally impossible); a system-row U is reported but not failed (designed cache-anchor refresh). Same #3461 upstream caveat as opencode2 applies to turn completion; the reconciliation assertions are host-side checks and always run.");
 if (AGENTS.includes("opencode2proxyreview"))
-  console.log("[opencode2proxyreview] NOTE proxy-mode review marathon: the same 6-turn PR #8728 review on opencode2 WITHOUT any bili plugin — the host drives the /bili/ prefix door (proxy mode), so the egress plane runs record-only (never armed; no msgid pin). The verdicts are the proxy-mode R1..R8 (review-db-assert.mjs --proxy: R1 identity discipline — no host msgids leak into the flow, R2 unconditional state replay, R3/R3b block replay + coord join, R4 rid+op_seq packing, R5 idless rows carry their citation-space id, R6 the reply lands in the flow at response time, R7 the no-U contract — ZERO U rows incl. the system row, the strictest reading of the 2026-12-16 owner ruling, R8 egress_debug evidence + no plugin headers on the wire); W1..W5 are skipped (x-bili-env is a plugin-lane protocol, a prefix host never attaches it). Same #3461 upstream caveat as opencode2 applies to turn completion.");
+  console.log("[opencode2proxyreview] NOTE proxy-mode review marathon: the same 6-turn PR #8728 review on opencode2 WITHOUT any bili plugin — the host drives the /bili/ prefix door (proxy mode), so the egress plane runs record-only (never armed; no msgid pin). The verdicts are the proxy-mode R1..R8 (review-db-assert.mjs --proxy: R1 identity discipline — no host msgids leak into the flow, R2 unconditional state replay, R3/R3b block replay + coord join, R4 rid+op_seq packing, R5 idless rows carry their citation-space id, R6 the reply lands in the flow at response time, R7 the no-U contract — ZERO U rows incl. the system row, the strictest reading of the 2026-12-16 owner ruling, R8 egress_debug evidence + no plugin headers on the wire). Same #3461 upstream caveat as opencode2 applies to turn completion.");
 if (AGENTS.includes("codexreview"))
   console.log("[codexreview] NOTE WIRE-NATIVE review marathon: the same 6-turn PR #8728 review on the REAL codex CLI at the /bili/ prefix door (no plugin, record-only plane). IDENTITY MODEL: codex lifts its /v1/responses input[] element ids (self-minted msg_/fco_ uuidv7, provider-echoed rs_/fc_ verbatim) into the ledger — they ride VERBATIM into egress_flow.msgid (identity-codex.ts, #8276/#8279; responsesWireIds default-on, rollout.ts; NOT pluginMode-gated). So the verdict is review-db-assert.mjs --identity, NOT --proxy: R1 asserts the lifted wire ids RIDE (no h_ content hashes, no idless-only ledger) + R1b reconciles them against the codex rollout JSONL host store; R2/R3/R3b/R4/R5/R6/R7/R8 as the proxy lane (the plane invariants are mode-generic). --proxy's \"no host msgid\" R1 would FALSE-FAIL here — codex's ledger legitimately carries host ids.");
 if (AGENTS.includes("claudereview"))
@@ -982,28 +981,17 @@ async function runLane(agent, recipe) {
     record(agent, "prefix lane tools via proxy+manifest", allTools.length > 0, `${allTools.length} tool names on wire`);
   }
 
-  // ---- egress_debug evidence (database check, owner ruling 2026-12-05) ----
-  // The egress plane writes ONE row per forwarded request; the `ids` JSON
-  // records the wire channels observed — "body.x_bili_env" (the envelope,
-  // stripped before egress so it is recorded from prepare, not the body) and
-  // "resp.x-bili-ack" (the ack that went back). The header half of the same
-  // proof: inc_headers (client→bili as received) must carry the plugin
-  // identity headers on native lanes.
-  //
-  // The envelope itself is expected on a native lane only when the host's
-  // ID SEAM is observable: the host stamps x-bili-msg-ids when it can prove
-  // per-element ids (dsh: store-derived, always; pi: lane walker, always;
-  // opencode V1: anthropic-wire turns only — this gate's V1 lane is an
-  // openai-compatible provider, so it is stamped on NO turn; opencode V2:
-  // build-dependent — @opencode/cli 2.4.4 carries no ids in the http.request
-  // event OR the wire input, so nothing is stamped). Seam observed → the
-  // envelope rows are REQUIRED (env + ack). Seam absent → rows + the plugin
-  // identity header are the expected evidence; demanding the envelope there
-  // would fail on correct behavior (probed live, 2026-12-05).
+  // ---- egress_debug evidence (database check) ----
+  // The egress plane writes ONE row per forwarded request; the ids JSON
+  // records the wire channels observed and inc_headers (client→bili as
+  // received) must carry the plugin identity header on native lanes. The
+  // x_bili_env envelope protocol was retired (#9019) — the server no longer
+  // parses it — so the expected native-lane evidence is the recorded rows
+  // plus the x-bili-plugin-conversation identity header; a prefix lane (plain
+  // relay, no host-side plugin) needs only the rows.
   {
     const feats = (gateRolloutCfg().rollout || {}).features || {};
     const egressOn = feats.egressPlane === true;
-    const envelopeOn = feats.pluginEnvelope === true;
     if (!egressOn) {
       record(agent, "egress_debug evidence (db)", true, "not applicable: egressPlane off in this run (no 7-table evidence set)");
     } else {
@@ -1028,33 +1016,9 @@ async function runLane(agent, recipe) {
         record(agent, "egress_debug evidence (db)", BLOCKED.has(agent),
           BLOCKED.has(agent) ? "empty table consistent with blocked lane (zero forwarded requests)" : `egress_debug has no rows though ${reqs.length} upstream request(s) were seen`);
       } else {
-        // Seam evidence: an envelope row OR the legacy x-bili-msg-ids header.
-        // The two are mutually exclusive per request (attaching the envelope
-        // disables the legacy stamp for that session) — dsh attaches from its
-        // first turn, so its evidence shows up ONLY in the env rows.
-        const envRowsAll = rows.filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
-        const seamSeen = envRowsAll.length > 0 || rows.some((r) => (r.inc_headers ?? "").includes("x-bili-msg-ids"));
         const identitySeen = rows.some((r) => (r.inc_headers ?? "").includes("x-bili-plugin-conversation"));
-        if (envelopeOn && recipe.type === "native" && seamSeen) {
-          const envRows = envRowsAll;
-          const good = envRows.filter((r) => {
-            let ids = {}; try { ids = JSON.parse(r.ids ?? "{}"); } catch {}
-            return typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0
-              && (r.inc_headers ?? "").includes("x-bili-plugin-conversation");
-          });
-          record(agent, "egress_debug records x_bili_env + ack + plugin headers (db)", good.length > 0,
-            good.length > 0
-              ? `${good.length}/${rows.length} row(s): ids carry body.x_bili_env + resp.x-bili-ack, inc_headers carry x-bili-plugin-conversation`
-              : `${rows.length} row(s), ${envRows.length} with body.x_bili_env — id seam was observed (envelope row or x-bili-msg-ids on the wire) so the envelope lane was expected`);
-        } else if (envelopeOn && recipe.type === "native" && !seamSeen) {
-          record(agent, "egress_debug records plugin identity headers (db, id seam absent)", identitySeen,
-            identitySeen
-              ? `${rows.length} row(s) carry x-bili-plugin-conversation; host id seam not observed on this build/wire (no x-bili-msg-ids and no envelope rows anywhere) — envelope correctly not attached`
-              : `${rows.length} row(s) but NONE carry x-bili-plugin-conversation — the plugin headers are missing from the wire`);
-        } else {
-          record(agent, "egress_debug evidence rows (db)", identitySeen || recipe.type !== "native",
-            `${rows.length} row(s) recorded${recipe.type !== "native" ? " (prefix lane: plain relay, no host-side envelope attach)" : ""}${identitySeen ? "" : "; no plugin identity header seen"}`);
-        }
+        record(agent, "egress_debug evidence rows (db)", identitySeen || recipe.type !== "native",
+          `${rows.length} row(s) recorded${recipe.type !== "native" ? " (prefix lane: plain relay, no host-side plugin)" : ""}${identitySeen ? "" : "; no plugin identity header seen"}`);
       }
     }
   }
@@ -1131,13 +1095,8 @@ async function runLane(agent, recipe) {
 //   - every `checkpointEvery` (5) new messages: strict deduped msgid
 //     reconciliation via scripts/gate/review-db-assert.mjs (R1).
 // The final verdict re-runs review-db-assert.mjs (R1..R8) after both kernels'
-// WALs settle, then runs wire-contract-assert.mjs (W1..W5) on bili's own
-// egress_debug capture: the inbound envelope protocol (first=create, every
-// later turn=append, anchorRid chains to the previous ack base_rid). W5 is the
-// measured form of the seam bug — 0 appends against a multi-turn session means
-// the host id seam bailed and every later turn was rejected 400
-// envelope_required (ledger frozen). Turn failures do NOT abort the loop — the
-// divergence they create IS the measurement.
+// WALs settle. Turn failures do NOT abort the loop — the divergence they
+// create IS the measurement.
 // ---------------------------------------------------------------------------
 async function runReviewLane(agent, recipe) {
   // Audit F7 (2026-12-16): with the plane OFF every record-only verdict is
@@ -1380,30 +1339,6 @@ async function runReviewLane(agent, recipe) {
     } else {
       record(agent, "review ledger verdict (R1..R8)", false,
         sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
-    }
-    // ---- wire-contract verdict (W1..W5) ---------------------------------------
-    // The inbound x-bili-env envelope protocol: first=create, every later turn
-    // =append, and each append's anchorRid chains to the previous ack base_rid.
-    // This is the assertion that MEASURES the host id-seam bail as a contract
-    // break (0 appends against a multi-turn session) instead of only seeing it
-    // as failed turns upstream.
-    if (proxyMode) {
-      // PROXY mode: the envelope is a plugin-lane contract — a prefix host
-      // never attaches x-bili-env (rollout-cfg.mjs: "prefix lanes simply never
-      // attach it"), so W1..W5 have nothing to measure. The proxy lane's wire
-      // contract IS the record-only invariants R1..R7 above.
-      console.log(`-- lane ${agent}: W1..W5 skipped — x-bili-env envelope is a plugin-lane protocol (proxy lane is a plain relay)`);
-    } else if (sid.v) {
-      const wireJson = path.join(laneDir, "wire-contract-verdict.json");
-      const w = spawnSync("node", [path.join(HERE, "wire-contract-assert.mjs"), "--bili-db", biliDb, "--session", sid.v, "--oc-db", ocDb, "--turns", String(turns.length), "--json", wireJson], { encoding: "utf8", timeout: 60_000 });
-      let wire = null;
-      try { wire = JSON.parse(fs.readFileSync(wireJson, "utf8")); } catch {}
-      if (wire && Array.isArray(wire.results)) {
-        for (const res of wire.results) record(agent, res.name, res.ok, res.note);
-      } else {
-        record(agent, "wire-contract verdict (W1..W5)", false,
-          `wire-contract-assert produced no verdict (exit ${w.status}): ${String(w.stdout || w.stderr || "").slice(0, 200)}`);
-      }
     }
   }
 }
@@ -2058,11 +1993,10 @@ export const RECIPES = {
   // shape (egressPlane ON, never armed — src/server/egress-lane-io.ts:162):
   // the host carries its own session identity (x-opencode-session-id,
   // src/session-id.ts:82-92), the plane records every row idless (msgid ''),
-  // and the host-facing verdicts measure the proxy invariants instead of the
-  // plugin envelope — R1 = identity discipline (no host msgid leaks),
+  // and the host-facing verdicts measure the proxy invariants
+  // R1 = identity discipline (no host msgid leaks),
   // R5 = citation-space core id, R6 = idless reply rows (review-db-assert.mjs
-  // --proxy). W1..W5 are skipped: the inbound x-bili-env envelope is a
-  // plugin-lane protocol (prefix lanes never attach it — rollout-cfg.mjs).
+  // --proxy).
   opencode2proxyreview: {
     type: "prefix", pluginAgent: "opencode",
     hostEphemeral: true,
@@ -2283,7 +2217,7 @@ async function main() {
   // Blocked lanes drop turn-dependent records from the tally: env-blocked
   // lanes keep their observable hard assertions (traffic, wire shape, tools,
   // claim), client-blocked lanes ran nothing so the whole lane drops out.
-  const isTurnDependent = (name) => /completes|marker answered|self-calibrated|recalled|nudge reached|fold fired|model invoked|marathon|folds booked|egress DB rows|reply in egress_flow|R1 proxy identity discipline|R1 host\/egress ledger reconciliation|R1 wire-native identity|R1b rollout reconciliation|review ledger verdict|wire-contract verdict|opencode\.db message growth|host store message growth|review session id captured/.test(name);
+  const isTurnDependent = (name) => /completes|marker answered|self-calibrated|recalled|nudge reached|fold fired|model invoked|marathon|folds booked|egress DB rows|reply in egress_flow|R1 proxy identity discipline|R1 host\/egress ledger reconciliation|R1 wire-native identity|R1b rollout reconciliation|review ledger verdict|opencode\.db message growth|host store message growth|review session id captured/.test(name);
   const counted = results.filter((r) => {
     const b = BLOCKED.get(r.lane);
     if (!b) return true;
