@@ -4079,11 +4079,11 @@ export class UnifiedStore {
                 COALESCE(LENGTH(CAST(ccr_json AS BLOB)), 0) + COALESCE(LENGTH(CAST(orphans_json AS BLOB)), 0)
             ) AS bytes FROM sessions WHERE session_id = ?
             UNION ALL SELECT 'sessionExt', COUNT(*), SUM(LENGTH(CAST(value_json AS BLOB))) FROM session_ext WHERE session_id = ?
-            UNION ALL SELECT 'egressState', COUNT(*), SUM(LENGTH(CAST(bytes AS BLOB)) + COALESCE(LENGTH(CAST(sys_in AS BLOB)), 0))
+            UNION ALL SELECT 'egressState', COUNT(*), SUM(LENGTH(CAST(bytes AS BLOB)) + COALESCE(LENGTH(CAST(sys_in AS BLOB)), 0) + COALESCE(LENGTH(CAST(payload AS BLOB)), 0))
                 FROM egress_state WHERE session_id = ?
             UNION ALL SELECT 'egressFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(bytes AS BLOB)), 0))
                 FROM egress_flow WHERE session_id = ?
-            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_block_state WHERE session_id = ?
+            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0)) FROM egress_block_state WHERE session_id = ?
             UNION ALL SELECT 'egressBlockFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0))
                 FROM egress_block_flow WHERE session_id = ?
             UNION ALL SELECT 'egressUsage', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_usage WHERE session_id = ?

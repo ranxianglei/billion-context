@@ -315,12 +315,15 @@ interface StateRow {
     role: string | null;
     ts: number | null;
     sysIn: string | null;
+    /** #8949: the BIRTH (I) op's payload, verbatim — the snapshot keeps the
+     *  flow's op metadata (see the egress_state.payload column). */
+    payload: string;
     bytes: string;
 }
 
 const INSERT_FLOW = `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-const INSERT_STATE_ROW = `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-const SELECT_STATE_ROWS = `SELECT rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes FROM egress_state WHERE session_id = ? ORDER BY pos ASC`;
+const INSERT_STATE_ROW = `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const SELECT_STATE_ROWS = `SELECT rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes FROM egress_state WHERE session_id = ? ORDER BY pos ASC`;
 
 /** The canonical message frontier: the highest message number ever ISSUED
  * (retired messages included — I rows only advance it, D/U never do).
@@ -955,6 +958,16 @@ function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowT
     db.prepare(INSERT_FLOW).run(sessionId, opSeq, rowType, rid, msgid, partNum, type, direction, payload, bytes, nowMs);
 }
 
+/** #8949: the BIRTH (I) op's payload — the verbatim op metadata that BOTH
+ *  the flow row and the state row's `payload` column carry. Shared so the
+ *  two are byte-identical: the state snapshot copies the flow's op metadata
+ *  unfiltered (it drops nothing — notably the `after` anchor). */
+function insertOpPayload(op: Extract<EgressOp, { type: "I" }>): string {
+    const payload: Record<string, unknown> = { after: op.after, tokens: op.tokens, type: op.typeTag, role: op.role, ts: op.ts };
+    if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
+    return JSON.stringify(payload);
+}
+
 /** Write a batch of ops to the FLOW. Every op gets the next op_seq (the
  * flow's page number — operation order + the concurrent-write CAS;
  * messages are never numbered here any more, 2026-11-28). The caller has
@@ -993,9 +1006,7 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         }
         const opSeq = firstOpSeq + i;
         if (op.type === "I") {
-            const payload: Record<string, unknown> = { after: op.after, tokens: op.tokens, type: op.typeTag, role: op.role, ts: op.ts };
-            if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
-            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, flowTypeOf(op, db, sessionId), op.direction ?? "req", JSON.stringify(payload), op.bytes, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, flowTypeOf(op, db, sessionId), op.direction ?? "req", insertOpPayload(op), op.bytes, nowMs);
         } else if (op.type === "D") {
             // 2026-11-27: the range endpoints are RIDS (self-issued, never
             // re-issued) — the msgid never indexes the log again.
@@ -1021,6 +1032,9 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
  * number of rows removed. */
 export function egressMaterializeState(db: SqliteDatabase, sessionId: string, view: EgressViewRow[], nowMs: number): number {
     const iRids = new Set<number>();
+    // #8949: the BIRTH (I) payload per rid — the state snapshot copies it
+    // verbatim into egress_state.payload (the flow's op metadata, unfiltered).
+    const iPayloads = new Map<number, string>();
     // 2026-11-29: the op_seq of the LAST op that produced each row's
     // current content (its I, or the latest U applied to it) — ascending
     // op_seq order means later ops overwrite earlier ones.
@@ -1032,11 +1046,12 @@ export function egressMaterializeState(db: SqliteDatabase, sessionId: string, vi
         lastOpSeqByRid.set(r.rid, r.op_seq);
     }
     for (const r of db
-        .prepare("SELECT rid FROM egress_flow WHERE session_id = ? AND row_type = 'I' ORDER BY op_seq ASC")
-        .all(sessionId) as { rid: number | null }[]) {
+        .prepare("SELECT rid, payload FROM egress_flow WHERE session_id = ? AND row_type = 'I' ORDER BY op_seq ASC")
+        .all(sessionId) as { rid: number | null; payload: string }[]) {
         if (typeof r.rid !== "number") throw new EgressStateCorruptError(sessionId, `I row has no rid`);
         if (iRids.has(r.rid)) throw new EgressStateCorruptError(sessionId, `duplicate I row for rid ${r.rid}`);
         iRids.add(r.rid);
+        iPayloads.set(r.rid, r.payload);
     }
     const removed = db
         .prepare("DELETE FROM egress_state WHERE session_id = ?")
@@ -1049,10 +1064,16 @@ export function egressMaterializeState(db: SqliteDatabase, sessionId: string, vi
         if (!iRids.has(r.rid)) {
             throw new EgressStateCorruptError(sessionId, `materialized entry ${r.msgid} has no I twin in the flow (rid ${r.rid})`);
         }
+        // #8949: the birth payload is guaranteed present (the I-twin check
+        // above just passed, and the flow's payload column is NOT NULL).
+        const birthPayload = iPayloads.get(r.rid);
+        if (birthPayload === undefined) {
+            throw new EgressStateCorruptError(sessionId, `state row rid ${r.rid} has no I payload in the flow`);
+        }
         db.prepare(INSERT_STATE_ROW).run(
             sessionId, r.rid, r.msgid, r.partNum ?? null, i, lastOpSeqByRid.get(r.rid) ?? 0, r.tokens, r.type,
             r.direction === "res" ? "res" : "req",
-            r.role ?? null, r.ts ?? null, null, r.bytes, nowMs,
+            r.role ?? null, r.ts ?? null, null, birthPayload, r.bytes, nowMs,
         );
     }
     return Number(removed.changes);
@@ -1209,7 +1230,7 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             db.prepare(INSERT_STATE_ROW).run(
                 sessionId, op.rid, op.msgid, op.partNum ?? null, pos, opSeq, op.tokens, op.typeTag,
                 op.direction ?? "req",
-                op.role ?? null, op.ts ?? null, op.sysIn ?? null, op.bytes, nowMs,
+                op.role ?? null, op.ts ?? null, op.sysIn ?? null, insertOpPayload(op), op.bytes, nowMs,
             );
             for (const [k, p] of posOf) if (p >= pos) posOf.set(k, p + 1);
             posOf.set(op.rid, pos);
@@ -1340,8 +1361,8 @@ export function egressFork(db: SqliteDatabase, fromSessionId: string, toSessionI
              SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         db.prepare(
-            `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at)
-             SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at FROM egress_state WHERE session_id = ?`,
+            `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at)
+             SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at FROM egress_state WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         // The usage event stream rides with the whole copy (owner ruling:
         // one usage stream per session) — idempotent re-fork: replace.
