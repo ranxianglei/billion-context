@@ -352,10 +352,14 @@ export async function prepareResponses(
                     const { prefix } = rebuildAppendPrefix(sessionId, incrHit.anchorRid);
                     const pg = wirePinGroups(prefix);
                     const tailConv = responsesToCore({ ...parsed, input: incrView.tailArray as ResponseInputItem[] }, { egressPlaneOn: egressPlaneGateOn() });
-                    if (pg !== null) {
-                        envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
-                    }
-                    parsed = { ...parsed, input: [...coreToResponses(prefix), ...(incrView.tailArray as ResponseInputItem[])] } as unknown as ResponsesRequestBody;
+                    // B#4: compute EVERY throw-prone piece before committing any
+                    // assignment, so a throw here (e.g. coreToResponses) cannot
+                    // leave envRecordMsgs set against a re-parsed full body.
+                    const prefixWire = coreToResponses(prefix);
+                    const newInput = [...prefixWire, ...(incrView.tailArray as ResponseInputItem[])];
+                    const newEnvRecordMsgs = pg !== null ? [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)] : undefined;
+                    if (newEnvRecordMsgs !== undefined) envRecordMsgs = newEnvRecordMsgs;
+                    parsed = { ...parsed, input: newInput } as unknown as ResponsesRequestBody;
                     inboundMessageCount = prefix.length + incrView.tailCount;
                 } catch {
                     parsed = JSON.parse(incrHit.bodyText) as ResponsesRequestBody;

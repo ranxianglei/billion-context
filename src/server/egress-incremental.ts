@@ -87,6 +87,12 @@ export interface IncrProbeHit {
     /** The full body text (kept so the prepare leg can slice the tail). */
     readonly bodyText: string;
     readonly protocol: WireProtocol;
+    /** The CURRENT body system prompt (what the client sent this turn), decoded
+     *  in the probe. The incr arm serves THIS, not the ledger's system row
+     *  (the previous turn's post-injection outbound) — see extractBodySystemText.
+     *  anthropic/responses keep their live system in their own prepare leg and
+     *  ignore this. */
+    readonly bodySystemText: string;
 }
 
 /** The synthetic top-level body the probe hands back in place of a full
@@ -125,13 +131,15 @@ function isUnescapedQuote(s: string, qpos: number): boolean {
     return n % 2 === 0;
 }
 
-/** Scan the raw body for the LAST value-start `dir="res"` ACP tag. A tag is a
+/** Scan the raw body for EVERY value-start `dir="res"` ACP tag. A tag is a
  *  value start when the character before `<acp` is an unescaped `"` (the
  *  string-value opening quote) — a model echoing a tag mid-text is preceded by
- *  text, not by the opening quote, and is skipped. Returns the tag's rid and
- *  its byte position, or null. */
-function scanLastResTag(bodyText: string): { rid: number; pos: number } | null {
-    let last: { rid: number; pos: number } | null = null;
+ *  text, not by the opening quote, and is skipped. Returns each tag's rid and
+ *  byte position in wire order. The caller needs ALL of them, not just the
+ *  last: an anchor rid that appears more than once is ambiguous (a quote
+ *  carries a copy) and is rejected. */
+function scanResTags(bodyText: string): Array<{ rid: number; pos: number }> {
+    const tags: Array<{ rid: number; pos: number }> = [];
     let idx = bodyText.indexOf(ACP_OPEN);
     while (idx !== -1) {
         if (idx > 0 && bodyText.charCodeAt(idx - 1) === 34 && isUnescapedQuote(bodyText, idx - 1)) {
@@ -142,14 +150,90 @@ function scanLastResTag(bodyText: string): { rid: number; pos: number } | null {
                     const refEnd = bodyText.indexOf(ACP_CLOSE, close);
                     if (refEnd !== -1 && refEnd - close - 1 <= 32) {
                         const rid = refToIndex(bodyText.slice(close + 1, refEnd));
-                        if (rid !== null && rid >= 1) last = { rid, pos: idx };
+                        if (rid !== null && rid >= 1) tags.push({ rid, pos: idx });
                     }
                 }
             }
         }
         idx = bodyText.indexOf(ACP_OPEN, idx + 1);
     }
-    return last;
+    return tags;
+}
+
+/** The anchor element must BE the server reply itself. res tags are minted only
+ *  on server replies (assistant on openai/anthropic/responses, model on
+ *  google). A later element carrying a value-start copy of the same res tag —
+ *  a user quoting the bot's latest response, a tool_result whose content opens
+ *  with the echoed tag — would otherwise steal the anchor and silently drop
+ *  every message between the real reply and the quote (reviewer A#F2 / B#2).
+ *  Require the anchored element's role to be the protocol's server-reply role. */
+function anchorElementIsServerReply(bodyText: string, span: RawSpan, protocol: WireProtocol): boolean {
+    try {
+        const el = JSON.parse(bodyText.slice(span.start, span.end)) as { role?: unknown };
+        if (el === null || typeof el !== "object") return false;
+        return el.role === (protocol === "google" ? "model" : "assistant");
+    } catch {
+        return false;
+    }
+}
+
+/** Extract the CURRENT body system prompt — what the client sent THIS turn — so
+ *  the incr arm serves the same systemText the full parse would, NOT the
+ *  ledger's system row (the previous turn's post-injection outbound, which
+ *  would freeze a stale system and double-inject; reviewer A#F1 / B#3).
+ *  openai rides the system in the messages array as the leading system/
+ *  developer run (openaiToCore hoists it only while msgs is empty), so decode
+ *  that run; google in the top-level systemInstruction (synth-decoded).
+ *  anthropic (parsed.system) and responses (full-wire instructions) keep their
+ *  live system in their own prepare leg and ignore this. Returns null when the
+ *  decode is UNCERTAIN (a leading element fails to parse) — the caller then
+ *  rejects to the legacy full parse rather than serve a wrong system. */
+function extractBodySystemText(
+    protocol: WireProtocol,
+    bodyText: string,
+    messageSpans: readonly RawSpan[],
+    synth: Record<string, unknown>,
+): string | null {
+    if (protocol === "openai") {
+        const leadSpans: RawSpan[] = [];
+        for (const span of messageSpans) {
+            let el: { role?: unknown };
+            try {
+                el = JSON.parse(bodyText.slice(span.start, span.end)) as { role?: unknown };
+            } catch {
+                return null; // uncertain — reject to legacy
+            }
+            if (el !== null && typeof el === "object" && (el.role === "system" || el.role === "developer")) {
+                leadSpans.push(span);
+            } else {
+                break;
+            }
+        }
+        if (leadSpans.length === 0) return "";
+        const leadMsgs = parseTailElements(bodyText, leadSpans, "messages");
+        if (leadMsgs === null) return null;
+        try {
+            return openaiToCore({ messages: leadMsgs } as unknown as OpenAIRequestBody, { egressPlaneOn: true }).systemText;
+        } catch {
+            return null;
+        }
+    }
+    if (protocol === "google") {
+        // mirror googleSystemText (kernel/src/wire/google.ts:74) on the synth-
+        // decoded systemInstruction (googleSystemText is not re-exported from
+        // the wire index, so inline the same join).
+        const si = synth.systemInstruction as { parts?: Array<{ text?: unknown }> } | undefined;
+        const parts = si?.parts;
+        if (!Array.isArray(parts)) return "";
+        const texts: string[] = [];
+        for (const part of parts) {
+            if (typeof part.text === "string" && part.text.length > 0) texts.push(part.text);
+        }
+        return texts.join("\n\n");
+    }
+    // anthropic + responses: the prepare leg keeps the live system (parsed.system
+    // / full-wire instructions); incrView.systemText is unused there.
+    return "";
 }
 
 /** Binary-search the element span whose range contains `pos`. */
@@ -208,6 +292,12 @@ export function probeIncrResend(opts: {
     const scan = scanMessagesSpans(bodyText, "all", arrayKey);
     if (scan === null || scan.total === 0) return null;
 
+    // #8966 reviewer A#F3 / B#6: the envelope lane is body-driven (x_bili_env)
+    // with its own append/splice pipeline. An envelope body that also carries a
+    // real conversation array must NOT take the incr arm — its splice would be
+    // silently discarded when a later checkpoint bails to the full re-parse.
+    if (scan.fieldSpans.has("x_bili_env")) return null;
+
     // #7857 identity safety: deferring leaves the conversation array as a null
     // marker, which a first-user-message content fingerprint cannot read (it
     // would collapse every such client onto one shared key). Require a client
@@ -225,16 +315,33 @@ export function probeIncrResend(opts: {
         if (pck.trim() === "") return null;
     }
 
-    const tag = scanLastResTag(bodyText);
-    if (tag === null) return null;
+    const synth = synthFromScan(bodyText, scan, arrayKey);
+    if (synth === null) return null;
+
+    // Anchor = the LAST value-start res tag. Require it to be unambiguous (the
+    // anchor rid appears exactly once — a quote carrying a copy is rejected) and
+    // to sit on the server-reply element itself (A#F2 / B#2: a later element
+    // quoting the res tag at value-start would otherwise steal the anchor and
+    // silently drop the messages between the real reply and the quote).
+    const tags = scanResTags(bodyText);
+    if (tags.length === 0) return null;
+    const tag = tags[tags.length - 1];
+    let sameRid = 0;
+    for (const t of tags) if (t.rid === tag.rid) sameRid++;
+    if (sameRid !== 1) return null;
 
     const anchorIndex = findElementIndex(scan.messageSpans, tag.pos);
     if (anchorIndex < 0) return null;
+    if (!anchorElementIsServerReply(bodyText, scan.messageSpans[anchorIndex], gate.protocol)) return null;
+
     const tailCount = scan.total - (anchorIndex + 1);
     if (tailCount <= 0 || tailCount > INCR_MAX_TAIL_ELEMENTS) return null;
 
-    const synth = synthFromScan(bodyText, scan, arrayKey);
-    if (synth === null) return null;
+    // A#F1 / B#3: serve the CURRENT body system (the client's), not the ledger's
+    // system row (the previous turn's post-injection outbound, which would freeze
+    // stale and double-inject). null = uncertain, reject to the legacy full parse.
+    const bodySystemText = extractBodySystemText(gate.protocol, bodyText, scan.messageSpans, synth);
+    if (bodySystemText === null) return null;
 
     return {
         hit: {
@@ -245,6 +352,7 @@ export function probeIncrResend(opts: {
             elementSpans: scan.messageSpans,
             bodyText,
             protocol: gate.protocol,
+            bodySystemText,
         },
         synth,
     };
@@ -352,15 +460,14 @@ export function assembleIncrementalView(opts: {
     }
 
     // Locate the anchor res row + the ledger's last res rid (view is op_seq ASC).
+    // The systemText is NOT read from the ledger's system row here: that row is
+    // the previous turn's post-injection outbound, and serving it would freeze a
+    // stale system prompt and double-inject (A#F1 / B#3). The probe decoded the
+    // CURRENT body system into hit.bodySystemText; that is what we serve.
     let anchorRowIdx = -1;
     let lastResRid = -1;
-    let systemText = "";
     for (let i = 0; i < view.length; i++) {
         const r = view[i];
-        if (r.type === "system") {
-            systemText = typeof r.bytes === "string" ? r.bytes : "";
-            continue;
-        }
         if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) {
             lastResRid = r.rid;
             if (r.rid === hit.anchorRid) anchorRowIdx = i;
@@ -401,7 +508,7 @@ export function assembleIncrementalView(opts: {
     return {
         core: [...seed, ...rekeyed],
         seed,
-        systemText,
+        systemText: hit.bodySystemText,
         tailArray,
         tailCount: tailSpans.length,
         seedCount: seed.length,
