@@ -807,6 +807,13 @@ export function tryAssembleIncrView(opts: {
     // ruling (rule 0) — a non-empty ledger with a stale anchor still throws
     // IncrementalResendError (loud), never silently full-parses. A view-read
     // failure is left for assembleIncrementalView to surface (same loud error).
+    // Caveat: "bootstraps from this request" holds for a RETAINED body. A
+    // DISCARDED body (a forked child whose inherited history exceeds
+    // INCR_MIN_BODY_BYTES) falls through to the caller's full parse and then to
+    // DiscardedBodyError (400, non-retryable) — the best-possible ruling: the
+    // prefix bytes are gone and the ledger is empty, so there is nothing to
+    // bootstrap from, and rule 0 forbids a silent history drop. Either way the
+    // 500 retry loop is broken.
     let ledgerEmpty = false;
     try {
         ledgerEmpty = st.egressStateView(sessionId).length === 0;

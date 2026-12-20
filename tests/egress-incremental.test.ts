@@ -578,6 +578,46 @@ test("tryAssemble: an EMPTY ledger -> full parse (bootstrap / fork), not a throw
     );
 });
 
+test("tryAssemble: a view-read FAILURE falls through to a loud throw, not a silent undefined (#9006 W1)", () => {
+    // The guard reads the view to test for emptiness; if that read THROWS, the guard
+    // must not swallow it into a silent full-parse. Its catch leaves ledgerEmpty=false,
+    // so assembleIncrementalView re-reads the same view and surfaces the failure loudly
+    // (IncrementalResendError) — a corrupt ledger never degrades into a quiet re-parse.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    const boom = { egressStateView: () => { throw new Error("db down"); } } as unknown as EgressOpLogStore;
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: boom, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "a view-read failure surfaces as a throw (the guard's catch falls through, never silently full-parses)",
+    );
+});
+
+test("tryAssemble: a DISCARDED body against an EMPTY ledger -> undefined; the 400 (DiscardedBodyError) surfaces at the caller (#9006 W1 caveat)", () => {
+    // The guard fires on ledger emptiness ALONE — it never inspects the body. For a
+    // RETAINED body the caller's full parse bootstraps the ledger (the W1 fix). For a
+    // DISCARDED body (a forked child whose inherited history exceeds INCR_MIN_BODY_BYTES)
+    // the caller's full parse throws DiscardedBodyError -> 400 (non-retryable): the best
+    // possible ruling, since the prefix bytes are gone and the ledger is empty. Either way
+    // the guard breaks the 500 retry loop; this pins the discarded case's ruling.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    const discardedHit = { ...hit, body: { ...hit.body, discardedBody: true } as typeof hit.body };
+    assert.equal(
+        tryAssembleIncrView({ incrHit: discardedHit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() }),
+        undefined,
+        "the guard fires even for a discarded body — no throw here; the 400 surfaces at the caller's full parse",
+    );
+});
+
 // --- integration: real ledger, real body, full probe -> assemble --------------
 
 interface Harness {
