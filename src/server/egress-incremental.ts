@@ -719,9 +719,9 @@ export function tryAssembleIncrView(opts: {
             throw new DiscardedBodyError("incremental body prefix discarded, but no egress store is available to re-assemble from");
         }
         // #8991: an internalFallback lane carries a payload that is NOT the
-        // session's echoed conversation (zcode memory / degraded / subagent /
-        // compression-proxy), so the caller's full parse is correct for it — keep
-        // its skip. A normal-lane body, by contrast, may be client-truncated
+        // session's echoed conversation (zcode memory / degraded /
+        // compression-proxy), so the caller's full parse is correct for it —
+        // keep its skip. A normal-lane body, by contrast, may be client-truncated
         // [anchor+delta]: #8994 rule 0 forbids silently full-parsing it (the model
         // would lose every message before the anchor). A store-down normal-lane
         // turn cannot be booked anyway, so fail loud where a silent drop is not.

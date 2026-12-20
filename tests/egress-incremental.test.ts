@@ -508,10 +508,13 @@ test("tryAssemble: undefined hit -> undefined; null store -> THROW; reprepare AS
     // every message before the anchor. It re-runs the assemble against the
     // CURRENT ledger instead; a stale anchor throws IncrementalResendError (loud).
     assert.ok(tryAssembleIncrView({ ...base, incrHit: hit, isReprepare: true }) !== undefined, "re-prepare assembles (no silent full-parse fallback)");
-    // #8991: an internalFallback lane (zcode memory / degraded / subagent /
+    // #8991: an internalFallback lane (zcode memory / degraded /
     // compression-proxy) carries a payload that is NOT the session's echoed
     // conversation, so assembling it from the session ledger would be wrong —
     // its full-parse skip is preserved (undefined -> caller full-parses).
+    // (The pi-subagent channel left this list in #9006 — its payload is the
+    // child session's own echoed conversation — but the flag itself is generic
+    // and the skip stays for the lanes that remain.)
     assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, internalFallback: true }), undefined, "internal fallback keeps its full-parse skip (#8991 non-session payload)");
     const v = tryAssembleIncrView({ ...base, incrHit: hit });
     assert.ok(v !== null && v !== undefined, "the armed path assembles");

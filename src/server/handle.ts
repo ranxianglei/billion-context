@@ -2938,11 +2938,28 @@ async function handleRequest(
         }
         // Memory workers retain the parent's host-side tool binding, not the internal child id.
         const pluginMode = zcodeMemory === undefined && pluginAgent !== undefined && !pluginLaneDegraded(session) && !subagentFallback.present && !compressionProxy;
-        // internalFallback = lanes whose payload is NOT the session's echoed conversation
-        // (internal compression / subagent / memory channels). They stay UNARMED (#8854
-        // review P0-2/P1-1). A plain proxy turn (pluginAgent undefined) is NOT internal —
-        // it is armed like the plugin lane.
-        const internalFallback = zcodeMemory !== undefined || pluginLaneDegraded(session) || subagentFallback.present || compressionProxy;
+        // internalFallback = lanes whose payload is NOT the session's echoed conversation.
+        // They stay UNARMED (#8854 review P0-2/P1-1): pairing a non-echo payload against
+        // the session's ledger would feed the model wrong bytes. Per-lane verdicts (#9006):
+        //   - zcodeMemory: a SYNTHETIC extraction request (the parent conversation's
+        //     content + an "extract memory" instruction wrapper), keyed to its own
+        //     single-shot per-query lane session — not a multi-turn echo of any session.
+        //   - compressionProxy: the host defers its toolset server-side (#4855) and no
+        //     test pins its replay fidelity under a plane-on install (plugin-protocol
+        //     runs this lane with the plane OFF); re-verdict once a plane-on Hermes e2e
+        //     pins that the host faithfully replays server-executed tool turns.
+        //   - pluginLaneDegraded: a zombie lane mid-demotion (#2155) — its payload is
+        //     whatever the host last sent while the plugin lane was unhealthy.
+        //   - pi-subagent fallback (#2268): REMOVED from the list — a child carries its
+        //     OWN conversation key, session and ledger, and its host replays the child's
+        //     own accumulated history every turn (evidence: the e2e-native-pi fork test —
+        //     child sessions hold their own folds). The payload IS the session's echoed
+        //     conversation, so the #8854 pairing premise holds against the child's OWN
+        //     log: the child joins the incremental arm. Tool injection stays proxy-style
+        //     (pluginMode above still excludes subagentFallback.present).
+        // A plain proxy turn (pluginAgent undefined) is NOT internal — it is armed
+        // like the plugin lane.
+        const internalFallback = zcodeMemory !== undefined || pluginLaneDegraded(session) || compressionProxy;
         // [#1097/#1271] Stamp the resolved CCR policy. acp_retrieve needs a tool
         // channel that can round-trip the full original, so CCR arms only where
         // that channel exists and is resolvable: proxy mode always (the proxy
