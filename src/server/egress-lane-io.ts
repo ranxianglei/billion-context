@@ -182,16 +182,15 @@ export function egressAuthorityArmed(input: { sideRequest: boolean; internalFall
 /** #8781 (owner task — server-issued row identity): the structural element a
  *  core id contributes to the swap-pairing key. The kernel content hash (h_)
  *  and the server-issued row id (r<rid>) BOTH demote to the "" sentinel, the
- *  same demotion buildEgressViewRows applies to their msgid. On the egress
- *  plane the codec mints a transient flow placeholder (`acp_flow`) instead of a
- *  content hash — it demotes too, since the placeholder is server-side, not a
- *  client identity. The swap pairs the flow's rebuilt base (bytes.id = r<rid>,
- *  or legacy h_) against the client's fresh cores (codec-minted placeholder on
- *  the egress plane, h_ off it); keying ALL THREE on "" (instead of on a
- *  volatile id that drifts with the derivation) makes the pairing survive the
- *  rewrite and aligns it with the diff side (egressStructKeys keys on row.msgid,
- *  which is "" for every idless row). A client/host id keys on itself,
- *  untouched. */
+ *  same demotion buildEgressViewRows applies to their msgid. The legacy #8781
+ *  flow placeholder (`acp_flow`) demotes too (server-side, not a client
+ *  identity); the post-#8949 codec "" birth handle needs no arm — it IS "".
+ *  The swap pairs the flow's rebuilt base (bytes.id = r<rid>, or legacy h_)
+ *  against the client's fresh cores (codec-minted "" on the egress plane, h_
+ *  off it); keying all of these on "" (instead of on a volatile id that drifts
+ *  with the derivation) makes the pairing survive the rewrite and aligns it
+ *  with the diff side (egressStructKeys keys on row.msgid, which is "" for
+ *  every idless row). A client/host id keys on itself, untouched. */
 function structElementOf(id: string): string {
     const element = elementOfCore(id).element;
     return EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element) || FLOW_PLACEHOLDER_RE.test(element)
@@ -711,21 +710,22 @@ export function stampEgressRids(
     return ingressEgressRows(st, sessionId, msgs, systemText, opts);
 }
 
-/** #8781 (owner task — server-issued row identity): rewrite the kernel's
- *  transient message id to the server-issued row id `r<rid>`. On the egress
- *  plane the codec mints a flow placeholder (`acp_flow`/`acp_flow_N`, see
- *  kernel FLOW_PLACEHOLDER_RE) INSTEAD of a content hash — that placeholder is
- *  the thing rewritten here. `h_` roots are rewritten too (defense-in-depth
- *  for any off-plane/legacy path that reaches the egress plane). ONLY those
- *  two shapes are rewritten — a client/host id is the client's own identity and
- *  passes through byte-identical. Returns the SAME reference when there is
- *  nothing to rewrite (the reference-inequality discriminators in the lanes
- *  keep their meaning). The rid is the row's flow message number, minted by the
- *  prospective diff in stampEgressRids — "the number minted here IS the number
- *  recorded". */
+/** #8949 (retires the #8781 transport placeholder; owner task — server-issued
+ *  row identity): rewrite the kernel's message id to the server-issued row id
+ *  `r<rid>`. On the egress plane the codec mints NO id for id-less rows ("" =
+ *  no identity yet, see kernel deriveCanonicalMessageId) — the "" is what gets
+ *  stamped here. `h_` roots and the legacy `acp_flow` placeholder (#8781,
+ *  retired; FLOW_PLACEHOLDER_RE) are rewritten too as defense-in-depth for
+ *  pre-retirement stored bytes / any off-plane path that reaches the egress
+ *  plane. ONLY those shapes are rewritten — a client/host id is the client's
+ *  own identity and passes through byte-identical. Returns the SAME reference
+ *  when there is nothing to rewrite (the reference-inequality discriminators in
+ *  the lanes keep their meaning). The rid is the row's flow message number,
+ *  minted by the per-row pass in ingressEgressRows — "the number minted here IS
+ *  the number recorded". */
 function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
     const { element, ordinal } = elementOfCore(m.id);
-    if (!EGRESS_H_ROOT_RE.test(element) && !FLOW_PLACEHOLDER_RE.test(element)) return m;
+    if (element !== "" && !EGRESS_H_ROOT_RE.test(element) && !FLOW_PLACEHOLDER_RE.test(element)) return m;
     const id = ordinal > 0 ? `r${rid}#p${ordinal}` : `r${rid}`;
     if (m.id === id) return m;
     return { ...m, id };
