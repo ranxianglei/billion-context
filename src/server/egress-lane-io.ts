@@ -794,17 +794,27 @@ export function ingressEgressRows(
     // frontier starts at the store's MAX(rid) and rises over every live rid, so
     // a fresh number is always above everything ever issued.
     const liveByRid = new Map<number, EgressViewRow>();
+    // #9014: view position of each live row, so the fork cutoff is evaluated BY
+    // POSITION (a mid-view row sits earlier in the view than the tail but
+    // carries a HIGHER rid — a numeric `existing.rid <= cut` rejects it).
+    const livePosByRid = new Map<number, number>();
     let rid = Math.max(st.egressStateMaxRid?.(sessionId) ?? 0, 0);
-    for (const r of view) {
+    for (const [vi, r] of view.entries()) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
         if (typeof r.rid === "number" && r.rid >= 1) {
-            if (!liveByRid.has(r.rid)) liveByRid.set(r.rid, r);
+            if (!liveByRid.has(r.rid)) {
+                liveByRid.set(r.rid, r);
+                livePosByRid.set(r.rid, vi);
+            }
             if (r.rid > rid) rid = r.rid;
         }
     }
     const forceRetire =
         opts?.reanchor === true && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
     const cut = st.getEgressBaseRid?.(sessionId) ?? undefined;
+    // #9014: the cutoff row's view position (undefined when it is not in the
+    // live view — retired — and the numeric compare is the fallback below).
+    const cutPos = cut !== undefined && cut >= 1 ? livePosByRid.get(cut) : undefined;
     const consumed = new Set<number>();
     const sysOffset = next.length - msgs.length;
     let touched = false;
@@ -824,7 +834,13 @@ export function ingressEgressRows(
             // A rejected bind falls through to a fresh number.
             const pd = existing.direction;
             const dirOk = pd === undefined || row.direction === undefined || pd === row.direction;
-            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number" || existing.rid <= cut;
+            // #9014: fork cutoff BY VIEW POSITION (see `cutPos` above) — a
+            // mid-view row at or before the tail binds even when its rid is above
+            // the tail's; the numeric compare is the retired-cutoff fallback.
+            // Mirrors upsertEgressRows' guard exactly.
+            const existingPos = livePosByRid.get(existing.rid!);
+            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number"
+                || (cutPos !== undefined ? existingPos !== undefined && existingPos <= cutPos : existing.rid <= cut);
             if (dirOk && cutOk) {
                 n = existing.rid!;
                 consumed.add(n);

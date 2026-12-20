@@ -33,6 +33,7 @@ import {
     type UpdateOp,
     type DeleteOp,
 } from "../src/storage/egress-state.ts";
+import { isTagOnlyU } from "../src/storage/egress-record.ts";
 
 // A row as buildEgressViewRows would emit it for a server-issued r<rid> row
 // that the ingress leg has already stamped (rid set, bytes carry the r<rid> id).
@@ -397,4 +398,217 @@ test("a fold booking AFTER the upsert already booked an unbooked carrier converg
     assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier after the fold converges, got ${ledger.filter(r => r.type === "acp_summary").length}: ${JSON.stringify(ledger.map(r => [r.type, r.rid, r.msgid]))}`);
     assert.equal(countType(ops2, "I"), 1, "the fold enters its own carrier");
     assert.equal(countType(ops2, "D"), 1, "the fold retires the upsert-booked carrier row (the D-gate's flanked-by-carrier exemption)");
+});
+
+// ── #9014: the fork cutoff is evaluated BY VIEW POSITION, not by numeric rid ──
+// egress_base_rid (the tail) is the rid of the LAST view element IN VIEW ORDER,
+// which deliberately skips higher-numbered mid-view rows (fold carriers,
+// re-inserted rows) that sit EARLIER in the view. A numeric `existing.rid <= cut`
+// rejects those rows and re-mints them every turn (the perpetual re-insert loop
+// that also blocks #9004). The position guard lets a row at or before the tail
+// bind even when its rid is above the tail's.
+
+test("a mid-view carrier (rid ABOVE the tail's) binds by VIEW POSITION, not numeric rid (#9014) — the carrier sits earlier in the view than the tail but carries a higher rid; the numeric cutoff would reject it and re-insert it every turn", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // The fold booked the carrier at rid 5 (fresh I, above the frontier) but it
+    // landed at the FRONT of the view (where the retired run was). The tail
+    // (egress_base_rid) is the LAST view element's rid: u4@4 — LOWER than the
+    // carrier's rid. View order: [carrier@5, u3@3, u4@4].
+    const prev: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),          // position 0, rid 5 > tail
+        stampedRow(3, '{"id":"r3","role":"user","text":"c"}'),            // position 1
+        stampedRow(4, '{"id":"r4","role":"user","text":"d"}'),            // position 2 = tail (rid 4)
+    ];
+    // A later normal turn re-renders the SAME carrier (no rid) + echoed rows + one new message.
+    const next: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes),                       // no rid (kernel re-render)
+        stampedRow(3, '{"id":"r3","role":"user","text":"c"}', { declaredRid: 3 }),
+        stampedRow(4, '{"id":"r4","role":"user","text":"d"}', { declaredRid: 4 }),
+        freshRow('{"id":"","role":"user","text":"e"}'),
+    ];
+    // matchCutoffRid = 4 (the tail's rid). Without the position guard the carrier
+    // (rid 5 > 4) is rejected and re-inserted every turn.
+    const ops = upsertEgressRows(prev, next, 5, { matchCutoffRid: 4 });
+    assert.equal(countType(ops, "I"), 1, `only the genuinely-new message may enter; the mid-view carrier must NOT re-enter, got ${JSON.stringify(ops)}`);
+    assert.equal(countType(ops, "U"), 0, "the carrier emits no U");
+    assert.equal(countType(ops, "D"), 0, "the record-leg upsert never emits D");
+    const i = ops[0] as InsertOp;
+    assert.equal(i.typeTag, "text", "the one op is the new message, not the carrier");
+    // The carrier bound to its booked rid 5 (view position 0 <= cutPos 2): after
+    // replay the ledger keeps exactly ONE carrier at its booked rid — it did NOT
+    // re-enter (a rejected carrier would mint a fresh number every turn, the
+    // #9014 perpetual re-insert loop).
+    const ledger = egressReplay(prev, ops, "s");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier on the ledger, got ${ledger.filter(r => r.type === "acp_summary").length}`);
+    assert.equal(ledger.find(r => r.type === "acp_summary")!.rid, 5, "the carrier kept its booked rid — it bound, it did not re-enter");
+});
+
+test("the cutoff falls back to the NUMERIC compare when the cutoff row is retired (not in the live view) (#9014) — rows before the cut bind, a rejected carrier is skipped not re-minted (#9004)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // The tail row (rid 4) is NOT in prev (retired) → cutPos is undefined → the
+    // numeric compare is the fallback.
+    const prev: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),          // position 0
+        stampedRow(3, '{"id":"r3","role":"user","text":"c"}'),            // position 1
+    ];
+    const next: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes),                       // kernel re-render, no rid
+        stampedRow(3, '{"id":"r3","role":"user","text":"c CHANGED"}', { declaredRid: 3 }),
+    ];
+    const ops = upsertEgressRows(prev, next, 5, { matchCutoffRid: 4 });
+    // cutPos undefined → numeric fallback. u3 (rid 3 <= cut 4) is BEFORE the cut →
+    // binds; its content changed → a U. The carrier (rid 5 > cut 4) is rejected —
+    // and the #9004 skip fallback holds it (NO re-mint: re-minting a rejected
+    // carrier re-opens #9003's accumulation loop, see the two-turn test below).
+    // So exactly ONE op lands: the u3 U. No I (the carrier is not re-minted).
+    assert.equal(countType(ops, "I"), 0, `a rejected carrier must NOT re-mint (skip fallback); u3 binds before the cut — got ${JSON.stringify(ops)}`);
+    assert.equal(countType(ops, "D"), 0, "the record-leg upsert never emits D");
+    assert.equal(countType(ops, "U"), 1, `u3 (before the cut) binds and its content change is a U — got ${JSON.stringify(ops)}`);
+    assert.equal((ops[0] as { rid: number }).rid, 3, "u3 binds to its booked rid 3");
+    const ledger = egressReplay(prev, ops, "s");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, "exactly ONE carrier (not re-minted)");
+    assert.equal(ledger.find(r => r.type === "acp_summary")!.rid, 5, "carrier kept its booked rid");
+});
+
+test("a row genuinely AFTER the fork point (view position > cutPos) is still rejected by the position guard (#8841/#9014) — the position guard does not loosen post-fork rejection", () => {
+    // Two rows share a rid pattern; the one at a view position AFTER the tail is
+    // post-fork and must not bind. Here: prev = [u3@3 (pos0), u4@4 (pos1=tail),
+    // u6@6 (pos2, after tail)]. next re-renders u6 (declaredRid6) — its prev row
+    // is at position 2 > cutPos 1 → rejected → fresh I.
+    const prev: EgressViewRow[] = [
+        stampedRow(3, '{"id":"r3","role":"user","text":"c"}'),            // position 0
+        stampedRow(4, '{"id":"r4","role":"user","text":"d"}'),            // position 1 = tail
+        stampedRow(6, '{"id":"r6","role":"user","text":"f"}'),            // position 2, AFTER tail
+    ];
+    const next: EgressViewRow[] = [
+        stampedRow(3, '{"id":"r3","role":"user","text":"c"}', { declaredRid: 3 }),
+        stampedRow(4, '{"id":"r4","role":"user","text":"d"}', { declaredRid: 4 }),
+        stampedRow(6, '{"id":"r6","role":"user","text":"f"}', { declaredRid: 6 }),
+    ];
+    const ops = upsertEgressRows(prev, next, 6, { matchCutoffRid: 4 });
+    // u3 (pos0<=1) and u4 (pos1<=1) bind; u6 (pos2>1) is rejected → fresh I.
+    assert.equal(countType(ops, "U"), 0, "u3/u4 bind with unchanged bytes (no U)");
+    const iOps = ops.filter(o => o.type === "I") as InsertOp[];
+    assert.equal(iOps.length, 1, `only the post-fork u6 re-enters fresh, got ${JSON.stringify(ops)}`);
+    assert.ok(iOps[0].rid > 6, `the post-fork row takes a number above the frontier, got ${iOps[0].rid}`);
+});
+
+// ── #9004: the carrier binds by its booked rid in the PRODUCTION stamped path ──
+// In production the fold's carrier I op is citation-stamped (stampEgressOpCitations,
+// #8856): the ledger row's bytes carry a leading `<acp …>m<rid></acp>` tag. The
+// kernel re-renders the carrier UNTAGGED every turn, so the record-leg upsert sees
+// a stamped-prev vs untagged-next byte difference and emits a U. That U is TAG-ONLY
+// (content-identical once the leading tag is stripped), so isTagOnlyU (#8856) drops
+// it before the write — the ledger row never churns. This test pins BOTH halves at
+// the upsert level: the carrier BINDS by its booked rid (it does not re-enter), and
+// the emitted U is tag-only (so #8856's filter retires it, no ledger churn).
+
+test("a STAMPED ledger carrier still binds by its booked rid, and the stamped→untagged diff is a TAG-ONLY U that isTagOnlyU (#8856) drops (#9004) — no ledger churn across turns", () => {
+    const carrierBody = "[Compressed conversation section] kept";
+    const carrierBytes = JSON.stringify({ id: "acp_summary_b1", role: "system", text: carrierBody });
+    // The fold booked the carrier at rid 5 AND stampEgressOpCitations tagged its
+    // recorded bytes (#8856): the ledger row carries `<acp …>m00005</acp>\n<body>`.
+    const stampedText = `<acp dir="req" tokens="20" type="summary">m00005</acp>\n${carrierBody}`;
+    const stampedCarrierBytes = JSON.stringify({ id: "acp_summary_b1", role: "system", text: stampedText });
+    const prev: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", stampedCarrierBytes, { rid: 5 }),       // position 0, STAMPED bytes
+        stampedRow(4, '{"id":"r4","role":"user","text":"d"}'),               // position 1 = tail (rid 4)
+    ];
+    // A later normal turn re-renders the SAME carrier — untagged (the kernel never
+    // tags it) — plus one genuinely-new message after the fold.
+    const next: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes),                          // no rid, untagged
+        stampedRow(4, '{"id":"r4","role":"user","text":"d"}', { declaredRid: 4 }),
+        freshRow('{"id":"","role":"user","text":"new"}'),
+    ];
+    const ops = upsertEgressRows(prev, next, 5, { matchCutoffRid: 4 });
+    // The carrier BINDS by its booked rid (view position 0 <= cutPos 1): it does NOT
+    // re-enter as a fresh I. Only the genuinely-new message enters.
+    const iOps = ops.filter(o => o.type === "I") as InsertOp[];
+    assert.equal(iOps.length, 1, `only the genuinely-new message may enter; the stamped carrier must bind, got ${JSON.stringify(ops)}`);
+    assert.equal(iOps[0].typeTag, "text", "the one I is the new message, not the carrier");
+    assert.equal(countType(ops, "D"), 0, "the record-leg upsert never emits D");
+    // The stamped→untagged diff emits exactly ONE U, on the carrier's booked rid,
+    // carrying the untagged re-render bytes.
+    const uOps = ops.filter(o => o.type === "U") as UpdateOp[];
+    assert.equal(uOps.length, 1, `the stamped→untagged carrier diff emits exactly one U, got ${JSON.stringify(ops)}`);
+    assert.equal(uOps[0].rid, 5, "the U is on the carrier's booked rid");
+    assert.equal(uOps[0].bytes, carrierBytes, "the U carries the untagged re-render bytes");
+    // Drive the REAL production isTagOnlyU (#8856) — not a local re-implementation
+    // of the strip regex — so this test catches production stripper / content-equality
+    // drift, not just the single-tag case it hand-rolls (#9004 review). The stamped
+    // ledger row and the untagged re-render differ ONLY by the leading citation tag,
+    // so isTagOnlyU returns true and the U is dropped before the write — no churn.
+    assert.equal(isTagOnlyU(uOps[0], prev), true, "the REAL isTagOnlyU (#8856) classifies the stamped→untagged carrier U as tag-only and drops it before the write — no ledger churn");
+});
+
+// ── #9004 / review P1: a REJECTED carrier bind must NOT re-mint (accumulation) ──
+// The reachable fault window: egress_base_rid (the cutoff) points at a row that is
+// no longer in the live view (retired), and the carrier's booked rid sits above
+// that stale base, so the numeric fallback rejects the bind. Re-minting would
+// re-open #9003's accumulation loop (the upsert emits no D, so the old booked row
+// stays, prevByMsgid re-picks it, rejected again, +1 carrier/turn — the
+// 266-carrier/0-D ledger → prompt-cache death). The #9004 skip fallback holds the
+// carrier at its booked rid instead. This test pins the two-turn immunity.
+
+test("a REJECTED carrier (stale-cutoff window: the cutoff row is retired and the carrier's booked rid sits above it) does NOT accumulate across turns — the #9004 skip fallback holds it at its booked rid instead of re-minting every turn (#9004)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // Stale-cutoff window: the cutoff (matchCutoffRid=4) points at a row NOT in the
+    // live view (retired), and the carrier's booked rid (5) is above that stale
+    // base. cutPos is undefined → the numeric fallback rejects the carrier bind
+    // (5 > 4). prev holds ONLY the booked carrier.
+    const prev: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),   // position 0, booked rid 5
+    ];
+    const next: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes),               // kernel re-render, no rid
+    ];
+    // Turn 1: the carrier recovers rid 5, the bind is rejected (5 > stale cut 4,
+    // cutPos undefined), and the skip fallback holds it — NO fresh I, the booked
+    // row is left intact. Without the skip fallback this mints a fresh I (++rid).
+    const ops1 = upsertEgressRows(prev, next, 5, { matchCutoffRid: 4 });
+    assert.equal(countType(ops1, "I"), 0, `a rejected carrier must NOT re-mint (skip fallback), got ${JSON.stringify(ops1)}`);
+    assert.equal(countType(ops1, "D"), 0, "the record-leg upsert never emits D");
+    let ledger = egressReplay(prev, ops1, "s");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier after turn 1, got ${ledger.filter(r => r.type === "acp_summary").length}`);
+    assert.equal(ledger.find(r => r.type === "acp_summary")!.rid, 5, "the carrier kept its booked rid");
+    // Turn 2: the same stale-cutoff window against the SAME prev (no ops landed).
+    // The carrier must STILL not accumulate — this is the regression the #9003
+    // skip had and a naive #9004 bind-by-rid re-opened.
+    const ops2 = upsertEgressRows(prev, next, 5, { matchCutoffRid: 4 });
+    assert.equal(countType(ops2, "I"), 0, `a rejected carrier must STILL not re-mint on turn 2, got ${JSON.stringify(ops2)}`);
+    ledger = egressReplay(prev, ops2, "s");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier after turn 2 — NO accumulation across turns, got ${ledger.filter(r => r.type === "acp_summary").length}`);
+    assert.equal(ledger.find(r => r.type === "acp_summary")!.rid, 5, "the carrier is still at its booked rid after two turns");
+});
+
+// ── #9004 / review P2-4: the after-chain runs THROUGH a bound carrier ──
+// A carrier is now a first-class flow row. The row that follows it in the view
+// must chain onto the CARRIER's booked rid (the carrier sets `last`), not onto a
+// stale or reused number. This pins the carrier's participation in the flow's
+// after-chain — the property every rid-addressing path (citation, replay, block
+// coordinates) relies on.
+
+test("a fresh row immediately AFTER a bound carrier chains onto the carrier's booked rid — the carrier sets `last`, so the row following it is anchored at the carrier, above the frontier (#9004)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // The fold booked the carrier at rid 5; it is the only prev row (the frontier).
+    const prev: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),   // position 0, booked rid 5
+    ];
+    // A later turn re-renders the carrier (no rid) followed IMMEDIATELY by a
+    // genuinely-new message — nothing sits between them in the view.
+    const next: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes),               // kernel re-render, no rid
+        freshRow('{"id":"","role":"user","text":"new"}'),         // the row right after the carrier
+    ];
+    const ops = upsertEgressRows(prev, next, 5);
+    // The carrier BINDS by its booked rid (no cutoff to reject it); only the new
+    // message enters as a fresh I.
+    const iOps = ops.filter(o => o.type === "I") as InsertOp[];
+    assert.equal(iOps.length, 1, `only the new message enters; the carrier binds, got ${JSON.stringify(ops)}`);
+    // The new row chains onto the CARRIER's rid: the carrier set `last`, so the
+    // row after it is anchored at the carrier — the after-chain runs THROUGH it.
+    assert.equal(iOps[0].after, 5, `the fresh row after the carrier anchors to the carrier's booked rid (5), got after=${iOps[0].after}`);
+    // And it lands ABOVE the frontier — the carrier's number is never reused.
+    assert.ok(iOps[0].rid > 5, `the fresh row takes a rid above the carrier's (frontier 5), got rid=${iOps[0].rid}`);
 });

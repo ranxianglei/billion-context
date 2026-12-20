@@ -422,6 +422,41 @@ test("diff: case U — content edit of an existing row is a +U, position and tri
     assert.equal(replayed[0].tokens, 3, "+U must not touch tokens");
 });
 
+// #9014: the fork cutoff (egress_base_rid = the tail's rid) is evaluated BY VIEW
+// POSITION in the diff leg too, mirroring upsertEgressRows. The tail deliberately
+// skips higher-numbered mid-view rows — fold carriers, re-inserted rows — that sit
+// EARLIER in the view, so a numeric `rid > cut` would reject them every turn.
+test("diff: #9014 — the fork cutoff is evaluated BY VIEW POSITION: a mid-view row above the tail's rid binds, a genuinely post-fork row is still rejected", () => {
+    // Scenario 1 — a mid-view row whose rid sits ABOVE the tail's binds by position.
+    // View: [mid(rid5) @pos0, tail(rid4) @pos1]; the cutoff is the tail's rid 4 (the
+    // last non-system row IN VIEW ORDER). mid sits earlier in the view (pos 0) but
+    // carries a higher rid (5) than the tail — the fold-carrier / re-insert shape
+    // #9014 describes. The numeric `rid > cut` guard rejects it (5 > 4); the
+    // view-position guard binds it (pos 0 <= tail's pos 1).
+    const prev1: EgressViewRow[] = [
+        { msgid: "mid", tokens: 3, type: "text", bytes: "h_mid", direction: "req", rid: 5 },
+        { msgid: "tail", tokens: 3, type: "text", bytes: "h_tail", direction: "req", rid: 4 },
+    ];
+    const ops1 = diffEgressView(prev1, [prev1[0], prev1[1]], 5, { matchCutoffRid: 4 });
+    assert.deepEqual(ops1, [], `mid-view row (rid 5 > tail 4, pos 0 <= tail's pos 1) binds — got ${JSON.stringify(ops1)}`);
+    assert.deepEqual(norm(egressReplay(prev1, ops1)), norm([prev1[0], prev1[1]]));
+
+    // Scenario 2 — a genuinely post-fork row (view position AFTER the cutoff) is
+    // still rejected: it re-enters fresh and its old occurrence retires. The
+    // position guard narrows WHERE a rid binds; it never resurrects a post-fork row.
+    // View: [u3@3 pos0, u4@4 pos1=tail, u6@6 pos2]; cutoff = 4 (pos 1).
+    const prev2: EgressViewRow[] = [
+        { msgid: "u3", tokens: 3, type: "text", bytes: "h_u3", direction: "req", rid: 3 },
+        { msgid: "u4", tokens: 3, type: "text", bytes: "h_u4", direction: "req", rid: 4 },
+        { msgid: "u6", tokens: 3, type: "text", bytes: "h_u6", direction: "req", rid: 6 },
+    ];
+    const ops2 = diffEgressView(prev2, [prev2[0], prev2[1], prev2[2]], 6, { matchCutoffRid: 4 });
+    const d2 = ops2.filter((o) => o.type === "D");
+    const i2 = ops2.filter((o) => o.type === "I");
+    assert.equal(d2.length, 1, `the post-fork row's old occurrence (u6) retires — got ${JSON.stringify(ops2)}`);
+    assert.equal(i2.length, 1, `the post-fork row (u6, pos 2 > cutoff pos 1) re-enters fresh — got ${JSON.stringify(ops2)}`);
+});
+
 // ---- collision pairs (same msgid, distinct rids — #7851) -----------------
 // The host minted two rows with the SAME msgid (a collision). Addressing is
 // by rid, so both stay live and distinct — but the DIFF must also be

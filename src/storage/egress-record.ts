@@ -842,7 +842,7 @@ function isKernelTruncationU(op: EgressOp, truncatedRids: ReadonlySet<number> | 
 // business or a genuine fault, and the content check below decides). 
 // Unparseable bytes are NOT exempt (egressRecordBytesContentEq returns
 // false) — a corrupt resend still faults loudly.
-function isTagOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
+export function isTagOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
     if (op.type !== "U") return false;
     const prevRow = prev.find((r) => r.rid === op.rid);
     if (prevRow === undefined) return false;
