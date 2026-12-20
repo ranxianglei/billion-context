@@ -24,6 +24,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
     upsertEgressRows,
+    diffEgressView,
+    egressReplay,
     EGRESS_SYSTEM_MSGID,
     type EgressOp,
     type EgressViewRow,
@@ -66,6 +68,21 @@ function freshRow(bytes: string, opts?: {
 
 function systemRow(bytes: string): EgressViewRow {
     return { msgid: EGRESS_SYSTEM_MSGID, tokens: 10, type: "system", bytes, role: "system", direction: "req" };
+}
+
+// A rendered summary carrier as buildEgressViewRows emits it: kernel id
+// acp_summary_bN, type "acp_summary", NO rid (the kernel never issues one).
+function carrierRow(msgid: string, bytes: string, opts?: { rid?: number; tokens?: number }): EgressViewRow {
+    const row: EgressViewRow = {
+        msgid,
+        tokens: opts?.tokens ?? Math.ceil(bytes.length / 4),
+        type: "acp_summary",
+        bytes,
+        role: "system",
+        direction: "req",
+    };
+    if (opts?.rid !== undefined) row.rid = opts.rid;
+    return row;
 }
 
 function onlyOps(ops: EgressOp[]): EgressOp[] { return ops; }
@@ -129,7 +146,7 @@ test("system row: unchanged → no op; changed → U at rid 0", () => {
     assert.equal(ops.length, 1);
     const u = ops[0] as UpdateOp;
     assert.equal(u.rid, 0, "system row is the rid-0 sentinel");
-    assert.equal(u.msgid, EGRESS_SYSTEM_MSGID);
+    // #9013: the U carries no msgid — rid 0 IS the system sentinel address.
 });
 
 test("#8841 direction guard: a req rid does not bind a res row → fresh I", () => {
@@ -152,16 +169,19 @@ test("#8841 fork cutoff: a rid past the fork point does not bind → fresh I", (
     assert.equal(countType(ops, "I"), 1);
 });
 
-test("msgid mismatch (forged/stale tag) → fresh I, never a corrupting U", () => {
-    // A tag whose rid points at a live row with a DIFFERENT msgid.
+test("#9013 rid-only bind: a re-rendered slot with a different (or no) msgid binds by its rid tag — one +U, never a fresh I", () => {
+    // The fork case the issue was filed for: the child's clean context
+    // re-renders the same row under a different msgid (or an idless client has
+    // none) — the server-stamped rid tag survives. rid is the sole identity:
+    // the row binds to rid 5, its bytes update, and no second row enters.
     const prev = [stampedRow(5, '{"id":"r5","role":"user","text":"a"}')];
-    const next = [freshRow('{"id":"","role":"user","text":"b"}', { declaredRid: 5 })];
-    // Force a msgid disagreement: give prev a non-empty msgid that next lacks.
     prev[0].msgid = "host-x";
+    const next = [stampedRow(5, '{"id":"r5","role":"user","text":"b"}', { declaredRid: 5 })];
     next[0].msgid = "";
     const ops = upsertEgressRows(prev, next, 5);
-    assert.equal(countType(ops, "U"), 0, "msgid mismatch must not bind");
-    assert.equal(countType(ops, "I"), 1);
+    assert.equal(countType(ops, "U"), 1, "the rid tag binds — msgid disagreement never blocks the bind (#9013)");
+    assert.equal(countType(ops, "I"), 0, "the row is not re-entered as fresh");
+    assert.equal((ops[0] as { rid: number }).rid, 5);
 });
 
 test("reply rows allocate ABOVE the ingress-stamped request rids (no number reuse)", () => {
@@ -220,4 +240,161 @@ test("ingress-stamped request rids PRESERVE their numbers over a NON-EMPTY prev 
     const iRids = ops.filter(o => o.type === "I").map(o => (o as InsertOp).rid);
     assert.deepEqual(iRids, [4, 5, 6], "ingress-stamped rids 4,5 STAND (kernel saw r4/r5); reply takes 6 above them");
     assert.equal((ops[0] as InsertOp).after, 3, "the first fresh row anchors on the last bound row");
+});
+
+// ── #9003: the record-leg upsert must not re-enter a fold-owned summary carrier ──
+
+test("fold-owned carrier (acp_summary, no rid) is NOT re-entered by the record-leg upsert (#9003) — the fold (#8896) booked it once; re-entry minted a fresh rid every turn and forked the upstream prefix (the gate's 266-carrier / 0-D prompt-cache death)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // The fold booked the carrier at rid 5 (diffEgressView — the only D path).
+    const prev: EgressViewRow[] = [
+        stampedRow(4, '{"id":"r4","role":"user","text":"a"}'),
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),
+    ];
+    // A later normal turn re-renders the SAME carrier (stable msgid + bytes,
+    // still no rid) plus one genuinely-new message after the fold.
+    const next: EgressViewRow[] = [
+        stampedRow(4, '{"id":"r4","role":"user","text":"a"}', { declaredRid: 4 }),
+        carrierRow("acp_summary_b1", carrierBytes),
+        freshRow('{"id":"","role":"user","text":"new"}'),
+    ];
+    const ops = upsertEgressRows(prev, next, 5);
+    assert.equal(countType(ops, "I"), 1, `only the genuinely-new message may enter; the carrier must not re-enter, got ${JSON.stringify(ops)}`);
+    assert.equal(countType(ops, "U"), 0, "the fold-owned carrier never re-enters as U either");
+    const i = ops[0] as InsertOp;
+    assert.equal(i.typeTag, "text", "the one op is the new message, not the carrier");
+    assert.equal(i.after, 5, "the row after the carrier anchors on the carrier's BOOKED rid, not the row before the fold");
+    assert.equal(i.rid, 6, "the new message takes the number above the booked-carrier frontier");
+});
+
+test("a fold session does NOT accumulate carriers across turns (#9003) — every turn re-renders the same carrier; the ledger keeps exactly one no matter how many turns pass", () => {
+    const carrierMsgid = "acp_summary_b1";
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // The ledger as the fold left it: one real row + the booked carrier.
+    let ledger: EgressViewRow[] = [
+        { rid: 4, msgid: "", tokens: 3, type: "text", bytes: '{"id":"r4","role":"user","text":"a"}', role: "user", direction: "req" },
+        { rid: 5, msgid: carrierMsgid, tokens: 10, type: "acp_summary", bytes: carrierBytes, role: "system", direction: "req" },
+    ];
+    const echo = (r: EgressViewRow): EgressViewRow => ({ ...r, declaredRid: r.rid });
+    let carrierOps = 0;
+    for (let turn = 0; turn < 5; turn++) {
+        // Kernel re-render: the real row, the carrier at its fold position (no
+        // rid), every message after the fold (echoed with its rid), then this
+        // turn's new message.
+        const afterFold = ledger.filter(r => typeof r.rid === "number" && r.rid > 5);
+        const next: EgressViewRow[] = [
+            echo(ledger.find(r => r.rid === 4)!),
+            carrierRow(carrierMsgid, carrierBytes),
+            ...afterFold.map(echo),
+            freshRow(`{"id":"","role":"user","text":"m${turn}"}`),
+        ];
+        const frontier = Math.max(...ledger.map(r => r.rid ?? 0));
+        const ops = upsertEgressRows(ledger, next, frontier);
+        carrierOps += ops.filter(o => o.type === "I" && (o as InsertOp).typeTag === "acp_summary").length;
+        ledger = egressReplay(ledger, ops, "s");
+    }
+    assert.equal(carrierOps, 0, "no normal turn may re-enter the fold-owned carrier as I");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier across 5 turns, got ${ledger.filter(r => r.type === "acp_summary").length}`);
+    assert.equal(ledger.filter(r => r.type === "text").length, 6, "the real row + 5 new messages");
+});
+
+test("the fold-owned carrier produces NO op of any type (I, U, or D) across turns — booked once by the fold, the record-leg upsert never touches it (#9003)", () => {
+    const carrierMsgid = "acp_summary_b1";
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    let ledger: EgressViewRow[] = [
+        { rid: 4, msgid: "", tokens: 3, type: "text", bytes: '{"id":"r4","role":"user","text":"a"}', role: "user", direction: "req" },
+        { rid: 5, msgid: carrierMsgid, tokens: 10, type: "acp_summary", bytes: carrierBytes, role: "system", direction: "req" },
+    ];
+    const echo = (r: EgressViewRow): EgressViewRow => ({ ...r, declaredRid: r.rid });
+    for (let turn = 0; turn < 4; turn++) {
+        const afterFold = ledger.filter(r => typeof r.rid === "number" && r.rid > 5);
+        const next: EgressViewRow[] = [
+            echo(ledger.find(r => r.rid === 4)!),
+            carrierRow(carrierMsgid, carrierBytes),
+            ...afterFold.map(echo),
+            freshRow(`{"id":"","role":"user","text":"m${turn}"}`),
+        ];
+        const frontier = Math.max(...ledger.map(r => r.rid ?? 0));
+        const ops = upsertEgressRows(ledger, next, frontier);
+        const carrierRid = ledger.find(r => r.type === "acp_summary")?.rid;
+        const carrierTouched = ops.filter(o => {
+            if (o.type === "D") return false;
+            // #9013: a U carries no msgid — match the carrier's U by its rid.
+            return (o.type === "U" && o.rid === carrierRid) || (o.type === "I" && (o.msgid === carrierMsgid || o.typeTag === "acp_summary"));
+        });
+        assert.equal(carrierTouched.length, 0, `turn ${turn}: the carrier must produce no op of any type, got ${JSON.stringify(ops)}`);
+        assert.equal(countType(ops, "D"), 0, `turn ${turn}: the record-leg upsert never emits D (only the fold does, #8908)`);
+        ledger = egressReplay(ledger, ops, "s");
+    }
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, "exactly one carrier survives every turn");
+});
+
+test("duplicate carrier msgid (fork): a re-rendered carrier re-binds to the MOST-RECENTLY booked occurrence, so rows after it anchor there and not the stale one (#9003)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // A fork booked acp_summary_b1 twice: rid 5 (an earlier branch) and rid 50
+    // (the continuing branch). Both persist; the carrier re-renders with no rid.
+    const prev: EgressViewRow[] = [
+        stampedRow(4, '{"id":"r4","role":"user","text":"a"}'),
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 50 }),
+    ];
+    const next: EgressViewRow[] = [
+        stampedRow(4, '{"id":"r4","role":"user","text":"a"}', { declaredRid: 4 }),
+        carrierRow("acp_summary_b1", carrierBytes),
+        freshRow('{"id":"","role":"user","text":"new"}'),
+    ];
+    const ops = upsertEgressRows(prev, next, 50);
+    assert.equal(countType(ops, "I"), 1, `only the new message enters, got ${JSON.stringify(ops)}`);
+    assert.equal(countType(ops, "U"), 0, "the carrier emits no U");
+    assert.equal(countType(ops, "D"), 0, "the record-leg upsert never emits D");
+    const i = ops[0] as InsertOp;
+    assert.equal(i.typeTag, "text", "the one op is the new message, not a carrier");
+    assert.equal(i.after, 50, "last-wins: rows after the carrier anchor on the most-recently booked carrier rid, not the stale one");
+    assert.equal(i.rid, 51, "the new message takes the number above the frontier");
+});
+
+test("an UNBOOKED carrier (a fold path that does not book: preflight / loop-core / empty-ledger first turn) enters ONCE as a fresh I — it must never vanish from ledger/wire (egress-serve byte identity) — and every later turn skips it (#9003 follow-up)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // Turn 1: empty ledger, the carrier is in next, nobody booked it yet.
+    const ops1 = upsertEgressRows([], [carrierRow("acp_summary_b1", carrierBytes)], 0);
+    assert.equal(countType(ops1, "I"), 1, `the unbooked carrier must book once as a fresh I, got ${JSON.stringify(ops1)}`);
+    assert.equal((ops1[0] as InsertOp).typeTag, "acp_summary");
+    let ledger = egressReplay([], ops1, "s");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, "the carrier is on the ledger from turn 1");
+    // Turn 2+: now in prevByMsgid → skipped; only genuinely-new rows enter.
+    let carrierOps = 0;
+    for (let turn = 0; turn < 3; turn++) {
+        const next: EgressViewRow[] = [
+            carrierRow("acp_summary_b1", carrierBytes),
+            freshRow(`{"id":"","role":"user","text":"m${turn}"}`),
+        ];
+        const frontier = Math.max(...ledger.map(r => r.rid ?? 0));
+        const ops = upsertEgressRows(ledger, next, frontier);
+        carrierOps += ops.filter(o => o.type === "I" && (o as InsertOp).typeTag === "acp_summary").length;
+        ledger = egressReplay(ledger, ops, "s");
+    }
+    assert.equal(carrierOps, 0, "once booked, the carrier never re-enters — the accumulation fix holds for the fall-through path too");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier across turns, got ${ledger.filter(r => r.type === "acp_summary").length}`);
+    assert.equal(ledger.filter(r => r.type === "text").length, 3, "the 3 new messages");
+});
+
+test("a fold booking AFTER the upsert already booked an unbooked carrier converges to ONE carrier row — diffEgressView retires the upsert-booked row and enters the fold's own; no duplicate ever lands on the wire (#9003 follow-up)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // The upsert booked the carrier (fresh I) on a path where the fold did not.
+    const ops1 = upsertEgressRows([], [
+        stampedRow(4, '{"id":"r4","role":"user","text":"a"}'),
+        carrierRow("acp_summary_b1", carrierBytes),
+    ], 0);
+    let ledger = egressReplay([], ops1, "s");
+    // Later the MCP compress fold books the SAME carrier (fold:true → diffEgressView).
+    const next: EgressViewRow[] = [
+        stampedRow(4, '{"id":"r4","role":"user","text":"a"}', { declaredRid: 4 }),
+        carrierRow("acp_summary_b1", carrierBytes),
+    ];
+    const frontier = Math.max(...ledger.map(r => r.rid ?? 0));
+    const ops2 = diffEgressView(ledger, next, frontier, {});
+    ledger = egressReplay(ledger, ops2, "s");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier after the fold converges, got ${ledger.filter(r => r.type === "acp_summary").length}: ${JSON.stringify(ledger.map(r => [r.type, r.rid, r.msgid]))}`);
+    assert.equal(countType(ops2, "I"), 1, "the fold enters its own carrier");
+    assert.equal(countType(ops2, "D"), 1, "the fold retires the upsert-booked carrier row (the D-gate's flanked-by-carrier exemption)");
 });

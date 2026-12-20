@@ -21,7 +21,7 @@ import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
 import { getStore } from "../persist.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
 import { recordConflict } from "../conflict-watch.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -116,13 +116,7 @@ export async function prepareGoogle(
     // with the openai/anthropic/responses prepare lanes: the real upstream
     // must never see a field it does not know.
     delete (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
-    // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
-    // UNCONDITIONALLY (upstream must never see them) + the same gate-off
-    // drift 400 as every other lane. This lane ACCEPTS the envelope — the
-    // v1 "OpenAI lane only" guard is gone (2026-12-04 owner ruling: all four
-    // protocols ride the single id protocol). Entries are GOOGLE wire
-    // contents (role user|model, parts[]).
-    const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
+    // envelope retired (#8994): the turn is an ordinary request body; no envelope to strip.
     let inboundMessageCount = Array.isArray(parsed.contents) ? parsed.contents.length : 1;
     let googleClientSystem = "";
     let sysNotes: string[] = [];
@@ -186,10 +180,7 @@ export async function prepareGoogle(
     // server-side re-prepare (overflow refold) carries the same tail and
     // would match its OWN pending.
     const egressTailKey = JSON.stringify(parsed.contents ?? null);
-    // envRaw === undefined: envelope turns book immediately (no pending) and
-    // run their own checkAppendReplay - the deferred resend matcher is
-    // non-envelope only (#8970).
-    if (!isReprepare && envRaw === undefined && findEgressPendingResend(sessionId, egressTailKey)) {
+    if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
     }
     // #8970: the pending req batch handle this turn's reply flushes at
@@ -201,42 +192,7 @@ export async function prepareGoogle(
     // #5874 P2-final: in-request snapshot flush verdict (set after processTurn,
     // read at end-of-prepare to decide whether the debounce still needs a shot).
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
-    let envDebug: { cmd: "create" | "append"; anchorRid?: number; entries: number } | undefined;
     try {
-        // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY: an
-        // envelope session's body carries ONLY x_bili_env + model + scalars
-        // (+ x_bili_system) — NO vendor `contents`. Entries are GOOGLE wire
-        // contents. Splice at the WIRE level so googleToCore below flows
-        // the normal path: create = the entries; append = the ledger's OWN
-        // rows up to and including the anchor (coreToGoogle renders each
-        // core's rawGoogleMessage back — client bytes intact) + the tail.
-        // x_bili_system becomes parsed.systemInstruction (the lane's native
-        // system carrier — googleToCore hoists it). Legacy bodies (contents
-        // present) flow through untouched.
-        const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "google", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorRid: env.anchorRid, entries: env.ids.length };
-        // Append-only override for the RECORD form (see the openai lane):
-        // ledger prefix cores (element structure + client ids intact) + the
-        // tail cores canonicalized alone — never the re-canonicalized
-        // spliced wire (it would collapse the prefix's separate elements
-        // and re-mint their client ids on every append).
-        let envRecordMsgs: BiliMessage[] | undefined;
-        if (env !== undefined && (!Array.isArray(parsed.contents) || (parsed.contents as unknown[]).length === 0)) {
-            if (envSysText !== undefined) parsed.systemInstruction = { parts: [{ text: envSysText } as GooglePart] };
-            const entries = env.entries.map((e) => e.msg as unknown as GoogleContent);
-            if (env.cmd === "create") {
-                parsed.contents = entries;
-            } else {
-                const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
-                const pg = wirePinGroups(prefix);
-                if (pg !== null) {
-                    const tailConv = googleToCore({ ...parsed, contents: entries }, { egressPlaneOn: egressPlaneGateOn() });
-                    envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
-                }
-                parsed.contents = [...coreToGoogle(prefix, { model }), ...entries];
-            }
-            log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.contents as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
-        }
         // #8966 egress-plane incremental-resend arm (rid-anchored; anonymous/
         // idle proxy channel). The handle.ts probe located the fork anchor by the
         // echoed ACP rid tag and left the conversation array as a null marker;
@@ -268,26 +224,9 @@ export async function prepareGoogle(
         const coreOut = incrView !== undefined
             ? { msgs: incrView.core, systemText: incrView.systemText }
             : googleToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
-        let msgs = envRecordMsgs !== undefined ? envRecordMsgs : coreOut.msgs;
+        let msgs = coreOut.msgs;
         const systemText = coreOut.systemText;
         googleClientSystem = systemText;
-        // Envelope checks (same contract as the openai lane).
-        if (env !== undefined) {
-            // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
-            // ONLY — a non-empty ledger is a hard 400; skipped for the internal
-            // re-prepare (#8452) exactly like the replay fence below.
-            if (!isReprepare) checkCreateNotFirst(env, sessionId);
-            // Base-echo consistency fence (owner ruling 2026-12-16 m02371): the
-            // client's echoed base must match the server's current base, else the
-            // client restarted/forked → 400. Skipped for the internal re-prepare.
-            if (!isReprepare) checkBaseMatches(env, sessionId);
-            checkAppendAnchor(env, sessionId);
-            // #8452 fold-rebuild: skip the replay fence for the internal
-            // post-fold re-prepare (same envelope, tail already recorded);
-            // a genuine client replay stays fenced.
-            if (!isReprepare) checkAppendReplay(env, sessionId);
-            log("info", `[${sessionId}] envelope: ${env.cmd} anchorRid=${env.anchorRid ?? "-"} entries=${env.ids.length}`);
-        }
         // Title-gen side-requests carry their own tiny system — reconciling
         // them would pollute the conversation's anchor state.
         if (opts.stableSystemAnchor && !pluginMode && !isTitleGen) {
@@ -303,25 +242,10 @@ export async function prepareGoogle(
         // A full-length id list (rare: the tail happens to cover the whole
         // view) is equally a valid [anchor, ...tail] — tryIncrementalPin's
         // own width check decides; no need to special-case the count here.
-        const envAppendPin = env !== undefined && env.cmd === "append" && Array.isArray(incomingMsgIds);
         // #8804: the msgid pin is removed — the pin chain only runs
         // egress-off (row identity is the server-issued rid).
         if (!egressPlaneGateOn()) {
-            if (envAppendPin) {
-                // Envelope APPEND — [anchor, ...tail-ids] short list: the
-                // anchor is the last element the client saw acked, the rest
-                // are the new tail. The positional path aligns the tail
-                // positionally. Null here (drift) → loud warn, NO
-                // content-derived fallback (P1 ruling: the h_ re-mint is the
-                // disaster this protocol exists to prevent).
-                const ip = tryIncrementalPin(sessionId, "google", msgs, incomingMsgIds as string[], log);
-                if (ip !== null) {
-                    msgs = ip;
-                    originalMessages = msgs;
-                } else {
-                    log("warn", `[${sessionId}] [msgid] google envelope incremental pin fell back — anchor/width mismatch, ids not pinned (no h_ fallback, #7988)`);
-                }
-            } else if (pluginMode && incomingMsgIds !== undefined) {
+            if (pluginMode && incomingMsgIds !== undefined) {
                 if (featureEnabled("pluginLaneServerHistory")) {
                     // #7439 follow-up: per-CORE or per-WIRE-ELEMENT full list
                     // (dual-mode, same rule as stage0 — a split group guarantees
@@ -362,8 +286,10 @@ export async function prepareGoogle(
         if (!isTitleGen && egressPlaneGateOn()) {
             // One egress seam for every lane (#8964): plugin AND anonymous
             // proxy/idle alike arm it; only internal-fallback lanes (memory /
-            // degraded / pi-subagent / compression-proxy) stay unarmed
-            // record-only (the permissive diff still records them).
+            // degraded / compression-proxy) stay unarmed record-only (the
+            // permissive diff still records them; the pi-subagent channel is
+            // armed since #9006 — its payload is the child session's own
+            // echoed conversation).
             egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
@@ -404,7 +330,7 @@ export async function prepareGoogle(
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -646,13 +572,12 @@ export async function prepareGoogle(
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create",
                     // #8921 (source-based): the kernel's own truncation latch → rids, so the
                     // armed U-gate exempts the kernel's emergency truncation by provenance.
                     truncatedRids: egressTruncationRids(session.state),
                     // #8970: defer the append — the batch is buffered as this
                     // turn's pending and flushes at res-done (save()).
-                    deferTo: envRaw === undefined ? (batch) => {
+                    deferTo: (batch) => {
                         // #8970 (review HIGH-1): overflow refold re-prepares the SAME
                         // round — migrate the pending in place so the reply's handle stays
                         // valid; a non-reprepare same-tail register is the TOCTOU resend
@@ -662,7 +587,7 @@ export async function prepareGoogle(
                         let maxRid: number | undefined;
                         for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
                         egressPendingMaxRid = maxRid;
-                    } : undefined,
+                    },
                 });
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
@@ -740,10 +665,9 @@ export async function prepareGoogle(
         // it here so the client's retry of the same tail is not blocked by a
         // zombie pending until restart.
         if (preparedEgressHandle !== undefined) { clearEgressPending(preparedEgressHandle); preparedEgressHandle = undefined; }
-        // Envelope fault (malformed / re-anchor): hard 400 with the
-        // x-bili-env-fault marker — the client keeps its ack and re-appends (`create` is fenced on a live ledger). Never
-        // the generic forward (the envelope turn has no usable legacy
-        // fallback: its authority IS the envelope).
+        // In-flight resend rejection (#8994): hard 400 with the
+        // x-bili-env-fault marker — the client waits for the response or
+        // reconnects. Never the generic forward (the resend must not double-book).
         if (err instanceof EnvelopeRejectError) throw err;
         // Ruling 7439-5 (C3, PR #7684): an unreadable op-log on an armed turn
         // is a HARD fail (500 + x-bili-egress: unreadable) — the generic
@@ -805,15 +729,14 @@ export async function prepareGoogle(
     if (egressArmed && egressRecordOk) {
         // #8970 ISSUE-2 (narrow, self-healing - no code fix): the pending-aware
         // base can name a rid that is not booked yet (a deferred turn still in
-        // flight, or one that failed and dropped its pending). A mixed-mode
-        // envelope append anchoring on that rid gets a RETRYABLE
-        // envelope_reanchor (checkAppendAnchor) - the client keeps its acked
-        // boundary and re-syncs; the next booked turn re-acks via buildAck and a
-        // stale echo converges as envelope_base_mismatch. Never terminal.
+        // flight, or one that failed and dropped its pending). buildAck advances
+        // the base over the pending max (#8994 idless flow anchors on res-tags,
+        // no envelope echo), so a stale anchor converges on the next booked turn.
+        // Never terminal.
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", egressPendingHandle: preparedEgressHandle, responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", egressPendingHandle: preparedEgressHandle, responseExtraHeaders: googleResponseHeaders, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of

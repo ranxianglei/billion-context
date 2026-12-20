@@ -55,6 +55,71 @@ export const INCR_MIN_BODY_BYTES = 1048576;
  *  assembled view from a suspect anchor. */
 export const INCR_MAX_TAIL_ELEMENTS = 2048;
 
+/**
+ * #9006: per-lane verdict — is this request's payload NOT the session's echoed
+ * conversation? Such lanes keep the full-parse path (skip the incremental
+ * arm): arming them would position-pair a synthetic / foreign payload against
+ * the session's ledger and feed the model wrong bytes (#8854 review P0-2/
+ * P1-1). Each agent / lane owns its own special implementation (`isXXX`) so
+ * the per-lane criterion is reviewable and testable in isolation, instead of
+ * one flat inline disjunction in the handler.
+ *
+ * The pi-subagent channel (#2268) is deliberately NOT a lane here — since
+ * #9006 it is ARMED (its payload is the child session's own echoed history,
+ * keyed to its own conversation/session/ledger). The one case where even it
+ * is not a session echo — a forked child inheriting the parent's history and
+ * res tags on its FIRST turn, against an empty ledger — is handled by the
+ * bootstrap guard in `tryAssembleIncrView`, not here.
+ */
+export interface InternalFallbackLane {
+    /** ZCode memory-worker marker present (zcodeMemory !== undefined). */
+    readonly zcodeMemory: boolean;
+    /** The plugin lane degraded to a zombie mid-demotion (#2155 self-heal). */
+    readonly degraded: boolean;
+    /** Hermes proxy-compression channel (#4855). */
+    readonly compressionProxy: boolean;
+}
+
+/** The single entry point: any one lane carrying a non-session payload keeps
+ *  the full-parse skip. */
+export function isInternalFallbackLane(lane: InternalFallbackLane): boolean {
+    return isZcodeMemoryLane(lane) || isDegradedPluginLane(lane) || isCompressionProxyLane(lane);
+}
+
+/**
+ * ZCode memory worker (`x-zcode-query-source: project_memory_extract` +
+ * `x-zcode-session-type: other` + `x-query-id`). The payload is a SYNTHETIC
+ * single-shot extraction request — the parent conversation's content wrapped in
+ * an "extract project memory" instruction — keyed to its own per-query
+ * `|aux:zcode-memory:<qid>` lane session. It is never a multi-turn echo of any
+ * session, so there is no second turn to incrementally assemble against.
+ */
+function isZcodeMemoryLane(lane: InternalFallbackLane): boolean {
+    return lane.zcodeMemory;
+}
+
+/**
+ * A plugin-bound session whose live plugin lane died (#2155 self-heal degrades
+ * to proxy). The payload is whatever the host last sent while the plugin lane
+ * was unhealthy — not a trustworthy echo of the session — so it keeps the
+ * record-only (unarmed) behavior rather than being paired against the ledger.
+ */
+function isDegradedPluginLane(lane: InternalFallbackLane): boolean {
+    return lane.degraded;
+}
+
+/**
+ * Hermes proxy-compression channel (#4855): the host defers its toolset
+ * server-side. The payload is shape-wise the host's echoed conversation, but
+ * no test pins its replay fidelity under a plane-on install (the plugin-
+ * protocol suite runs this lane with the plane OFF), so it stays conservative
+ * and unarmed. Re-adjudicate (move to the armed list) once a plane-on Hermes
+ * e2e pins that the host faithfully replays the server-executed tool turns.
+ */
+function isCompressionProxyLane(lane: InternalFallbackLane): boolean {
+    return lane.compressionProxy;
+}
+
 const ACP_OPEN = "<acp";
 const ACP_CLOSE = "</acp>";
 /** dir attribute inside a raw (JSON-escaped) tag: matches dir="res" and the
@@ -81,6 +146,9 @@ export interface ResTag {
  */
 export interface IncrBodySource {
     readonly totalBytes: number;
+    /** True when the streaming read DISCARDED prefix bytes (#8991): fullText/
+     *  materialize then throw DiscardedBodyError instead of yielding the body. */
+    readonly discardedBody?: boolean;
     /** Decode the range [start,end) (this source's offset space) to a string. */
     sliceText(start: number, end: number): string;
     /** The whole body as a string (rare fallback: F-C reparse, image reserve). */
@@ -167,7 +235,6 @@ export interface IncrProbeResult {
  *  free of request/header plumbing. */
 export interface IncrGate {
     readonly protocol: WireProtocol;
-    readonly bodyBytes: number;
     /** A client-conversation header is present — the ledger/session key is
      *  only safe with one (#7857). The probe additionally accepts a
      *  prompt_cache_key (a scanned top-level string) when this is false. */
@@ -175,10 +242,6 @@ export interface IncrGate {
     /** true when the pf-lane already owns this request (x-bili-pf-* headers):
      *  the two deferred lanes must not double-arm. */
     readonly pfOwned: boolean;
-    /** true when this is a cooperative-plugin request (x-bili-plugin marker).
-     *  #8966 targets the ANONYMOUS/idle proxy channel; the plugin lane has its
-     *  own pf fastpath, so the two must not double-arm. */
-    readonly pluginLane: boolean;
     /** true when this is the verbatim /responses/compact passthrough. */
     readonly responsesCompact: boolean;
 }
@@ -260,8 +323,14 @@ function extractBodySystemText(
             let el: { role?: unknown };
             try {
                 el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };
-            } catch {
-                return null; // uncertain — reject to legacy
+            } catch (err) {
+                // #8991: a DISCARDED read is not a malformed body — the leading
+                // run was parsed by pinLeadingRun before any slide, so the first
+                // element beyond the retained window ends the run exactly as
+                // parsing it would. A genuinely malformed element stays uncertain:
+                // reject to the legacy full parse.
+                if (err instanceof DiscardedBodyError) break;
+                return null;
             }
             if (el !== null && typeof el === "object" && (el.role === "system" || el.role === "developer")) {
                 leadSpans.push(span);
@@ -348,8 +417,7 @@ export function probeFromScan(opts: {
 }): IncrProbeResult | null {
     const { gate, gateOn, view, tags, body, imageProbeHit } = opts;
     if (!gateOn) return null;
-    if (gate.pfOwned || gate.pluginLane || gate.responsesCompact) return null;
-    if (gate.bodyBytes < INCR_MIN_BODY_BYTES) return null;
+    if (gate.pfOwned || gate.responsesCompact) return null;
     if (view.total === 0) return null;
 
     const arrayKey = incrArrayKey(gate.protocol);
@@ -406,7 +474,12 @@ export function probeFromScan(opts: {
     if (!anchorElementIsServerReply(body, view.messageSpans[anchorIndex], gate.protocol)) return null;
 
     const tailCount = view.total - (anchorIndex + 1);
-    if (tailCount <= 0 || tailCount > INCR_MAX_TAIL_ELEMENTS) return null;
+    // #8994: tailCount===0 (the anchor IS the last body element — an empty delta,
+    // e.g. a continue/re-ask where the conversation ends on the last server reply)
+    // is NOT a rejection. Rejecting it sent the truncated [anchor] body to the full
+    // parse, silently dropping the whole prefix (rule 0). An empty tail is served by
+    // assemble as the ledger seed alone. Only an oversized tail bails.
+    if (tailCount > INCR_MAX_TAIL_ELEMENTS) return null;
 
     // A#F1 / B#3: serve the CURRENT body system (the client's), not the ledger's
     // system row (the previous turn's post-injection outbound, which would freeze
@@ -442,8 +515,7 @@ export function probeIncrResend(opts: {
 }): IncrProbeResult | null {
     const { gate, bodyText, gateOn } = opts;
     if (!gateOn) return null;
-    if (gate.pfOwned || gate.pluginLane || gate.responsesCompact) return null;
-    if (gate.bodyBytes < INCR_MIN_BODY_BYTES) return null;
+    if (gate.pfOwned || gate.responsesCompact) return null;
     const arrayKey = incrArrayKey(gate.protocol);
     const scan = scanMessagesSpans(bodyText, "all", arrayKey);
     if (scan === null || scan.total === 0) return null;
@@ -557,6 +629,24 @@ export class IncrementalResendError extends Error {
     }
 }
 
+/**
+ * #8991: a read of bytes the streaming pipeline already dropped. Fail-closed
+ * (rule 0): once the prefix is gone, the paths that would silently re-parse
+ * the whole body (fullText / materialize) throw instead of serving stale or
+ * partial bytes. The dispatch funnel maps it to a HARD 400 (non-retryable
+ * client-body condition, x-bili-egress: discarded) — never the retryable
+ * 502/503 class, because the bytes are gone and retrying can never succeed.
+ * Defined HERE (not body-stream.ts) because the lane's own readers need the
+ * instanceof check without a circular import — body-stream.ts imports this
+ * module, never the other way round.
+ */
+export class DiscardedBodyError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "DiscardedBodyError";
+    }
+}
+
 export function assembleIncrementalView(opts: {
     readonly hit: IncrProbeHit;
     readonly st: EgressOpLogStore;
@@ -602,8 +692,11 @@ export function assembleIncrementalView(opts: {
     }
 
     const tailSpans = hit.elementSpans.slice(hit.anchorIndex + 1);
-    if (tailSpans.length === 0 || tailSpans.length > INCR_MAX_TAIL_ELEMENTS) {
-        throw new IncrementalResendError(`incremental resend: delta tail element count ${tailSpans.length} is out of the engaged range (1..${INCR_MAX_TAIL_ELEMENTS})`);
+    // #8994: tailSpans.length===0 = empty delta (the anchor is the last element) —
+    // a valid continue/re-ask, served as the ledger seed with an empty tail. Only
+    // an oversized tail is out of the engaged range.
+    if (tailSpans.length > INCR_MAX_TAIL_ELEMENTS) {
+        throw new IncrementalResendError(`incremental resend: delta tail element count ${tailSpans.length} is out of the engaged range (0..${INCR_MAX_TAIL_ELEMENTS})`);
     }
     const rawTailArray = parseTailElements(hit.body, tailSpans, hit.arrayKey);
     if (rawTailArray === null) {
@@ -656,12 +749,21 @@ export function assembleIncrementalView(opts: {
 
 /**
  * Lane-side entry: assemble the incremental view for a probe hit. Returns
- * undefined ONLY when the incremental path does not apply (no hit, a preflight
- * re-prepare or an internal-fallback turn — the ledger may have moved since the
- * first prepare, so the caller decodes the real body via its normal full-parse
- * path, or the store is unavailable). Once the path is ENGAGED, a failure to
- * assemble throws IncrementalResendError — there is NO silent fallback to the
- * full parse (AGENTS.md rule 0).
+ * undefined ONLY when the incremental path cannot apply at all: no probe hit
+ * (a fresh session / no res anchor — the caller's full parse is the correct
+ * create path).
+ *
+ * It deliberately does NOT bail on a re-prepare or an internal-fallback turn
+ * (#8994 rule 0): those used to fall through to the caller's full parse of the
+ * re-decoded body, which for a truncated [anchor+delta] body silently drops
+ * every message before the anchor. Instead the assemble re-runs against the
+ * CURRENT ledger: the anchor is re-validated, a stale anchor throws
+ * IncrementalResendError (loud). A DISCARDED body (#8991) has no full text to
+ * re-parse, so it re-assembles from the current ledger + retained tail window
+ * too. With no store (st === null) a discarded body throws DiscardedBodyError and
+ * a normal-lane body throws IncrementalResendError — never a silent full parse. An
+ * internalFallback lane (payload NOT the session conversation, #8991) keeps its
+ * full-parse skip. Once ENGAGED, a failure to assemble throws — no silent fallback.
  */
 export function tryAssembleIncrView(opts: {
     readonly incrHit: IncrProbeHit | undefined;
@@ -671,8 +773,59 @@ export function tryAssembleIncrView(opts: {
     readonly sessionId: string;
     readonly log: (level: string, msg: string) => void;
 }): IncrAssembledView | undefined {
-    const { incrHit, isReprepare, internalFallback, st, sessionId, log } = opts;
+    const { incrHit, internalFallback, st, sessionId, log } = opts;
     if (incrHit === undefined) return undefined;
-    if (isReprepare || internalFallback || st === null) return undefined;
+    if (st === null) {
+        // #8991: a discarded body has no full text to re-parse, and with no store
+        // there is no ledger to re-assemble from either — the lanes' documented
+        // "no store -> full re-decode" branch is IMPOSSIBLE here. Fail loud (hard
+        // 400 via the dispatch funnel) instead of an opaque fullText error later.
+        if (incrHit.body.discardedBody === true) {
+            throw new DiscardedBodyError("incremental body prefix discarded, but no egress store is available to re-assemble from");
+        }
+        // #8991: an internalFallback lane carries a payload that is NOT the
+        // session's echoed conversation (zcode memory / degraded /
+        // compression-proxy), so the caller's full parse is correct for it —
+        // keep its skip. A normal-lane body, by contrast, may be client-truncated
+        // [anchor+delta]: #8994 rule 0 forbids silently full-parsing it (the model
+        // would lose every message before the anchor). A store-down normal-lane
+        // turn cannot be booked anyway, so fail loud where a silent drop is not.
+        if (internalFallback) return undefined;
+        throw new IncrementalResendError("incremental resend: egress op-log store unavailable — cannot rebuild the prefix (no silent full-parse fallback)");
+    }
+    // #8991: an internalFallback lane's payload is NOT the session conversation —
+    // assembling it from the session ledger would be wrong, so its full-parse skip
+    // is preserved (when the body is not discarded; a discarded body re-assembles).
+    if (internalFallback && incrHit.body.discardedBody !== true) return undefined;
+    // #9006 W1 bootstrap guard: an EMPTY ledger means there is no prior turn to
+    // assemble against — a cold-start, or a forked child that inherited the
+    // parent's history (and its res tags) on its FIRST turn. The probe can fire
+    // on an anchor the ledger never issued; assembling would throw on the
+    // missing anchor and hard-500 the session on every retry. Full parse is the
+    // correct ruling here: it bootstraps the ledger from this request (the
+    // turn-1 cold-start ruling in egress-lane-io). The skip stays a PRE-engage
+    // ruling (rule 0) — a non-empty ledger with a stale anchor still throws
+    // IncrementalResendError (loud), never silently full-parses. A view-read
+    // failure is left for assembleIncrementalView to surface (same loud error).
+    // Caveat: "bootstraps from this request" holds for a RETAINED body. A
+    // DISCARDED body (a forked child whose inherited history exceeds
+    // INCR_MIN_BODY_BYTES) falls through to the caller's full parse and then to
+    // DiscardedBodyError (400, non-retryable) — the best-possible ruling: the
+    // prefix bytes are gone and the ledger is empty, so there is nothing to
+    // bootstrap from, and rule 0 forbids a silent history drop. Either way the
+    // 500 retry loop is broken.
+    let ledgerEmpty = false;
+    try {
+        ledgerEmpty = st.egressStateView(sessionId).length === 0;
+    } catch {
+        // fall through — assembleIncrementalView reads the same view and throws loudly.
+    }
+    if (ledgerEmpty) return undefined;
+    // #8994 rule 0: a normal-lane body may be client-truncated [anchor+delta], so
+    // NEVER fall through to the caller's full parse (that would silently drop every
+    // message before the anchor — AGENTS.md rule 0: no silent history drop). A
+    // re-prepare (isReprepare) or discarded body re-assembles against the CURRENT
+    // ledger instead: the anchor is re-validated (it must still be the ledger's
+    // last res rid); a stale anchor throws IncrementalResendError (loud).
     return assembleIncrementalView({ hit: incrHit, st, sessionId, log });
 }

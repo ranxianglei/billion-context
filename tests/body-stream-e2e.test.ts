@@ -22,6 +22,7 @@ import {
     INCR_MIN_BODY_BYTES,
     type IncrGate,
 } from "../src/server/egress-incremental.ts";
+import { isAuxiliarySidecarByHeaders } from "../src/server/side-request.ts";
 import type { WireProtocol } from "../src/util.ts";
 
 const resContent = (rid: number, text: string, tokens = 1): string =>
@@ -30,10 +31,8 @@ const openaiBody = (messages: unknown[], extra: Record<string, unknown> = {}): s
     JSON.stringify({ model: "test-model", messages, ...extra });
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
     protocol: "openai",
-    bodyBytes: INCR_MIN_BODY_BYTES,
     hasIdentity: true,
     pfOwned: false,
-    pluginLane: false,
     responsesCompact: false,
     ...over,
 });
@@ -71,7 +70,7 @@ async function streamOnce(body: Buffer | string, headers: Record<string, string>
 test("streaming(identity): probeStreamedBody === probeIncrResend on the same body", async () => {
     const body = bigBody();
     const bodyBytes = Buffer.byteLength(body, "utf8");
-    const gate = baseGate({ bodyBytes });
+    const gate = baseGate();
     const legacy = probeIncrResend({ gate, bodyText: body, gateOn: true });
     assert.ok(legacy !== null, "legacy probe arms");
     const streamed = await streamOnce(body, { "content-length": String(bodyBytes), "x-bili-conversation": "conv-1" });
@@ -100,7 +99,7 @@ test("streaming(gzip): decompresses in-flight and matches the legacy probe", asy
     const body = bigBody();
     const bodyBytes = Buffer.byteLength(body, "utf8");
     const gz = zlib.gzipSync(body);
-    const gate = baseGate({ bodyBytes });
+    const gate = baseGate();
     const legacy = probeIncrResend({ gate, bodyText: body, gateOn: true });
     assert.ok(legacy !== null);
     const streamed = await streamOnce(gz, {
@@ -123,7 +122,7 @@ test("streaming(gzip): decompresses in-flight and matches the legacy probe", asy
 test("streaming(zstd): non-stream-decompressable coding decodes whole into an off-heap Buffer and matches the legacy probe", { skip: typeof zlib.createZstdDecompress !== "function" }, async () => {
     const body = bigBody();
     const bodyBytes = Buffer.byteLength(body, "utf8");
-    const gate = baseGate({ bodyBytes });
+    const gate = baseGate();
     const legacy = probeIncrResend({ gate, bodyText: body, gateOn: true });
     assert.ok(legacy !== null);
     const z = zlib.zstdCompressSync(Buffer.from(body, "utf8"));
@@ -199,5 +198,53 @@ test("evaluateStreamCandidate: excludes each disqualifier", () => {
     // streamable/non-streamable decompress+scan property is verified end-to-end in
     // the streamReadBody tests (gzip one-pass + zstd whole-decode off-heap).
     assert.equal(mk({ urlPath: "/v1internal:streamGenerateContent" }), false, "v1internal excluded");
+    // #9000: header-identified side/aux requests never enter the streaming/discard path.
+    assert.equal(mk({}, { "x-zcode-query-source": "compact" }), false, "zcode aux excluded");
+    assert.equal(mk({}, { "x-grok-session-id": "s", "x-grok-turn-idx": "" }), false, "grok aux (no turn-idx) excluded");
+    assert.equal(mk({}, { "x-compaction": "1" }), false, "codebuddy compaction excluded");
     assert.equal(mk({ contentLength: undefined }), true, "chunked/unknown size streamable");
+});
+
+test("evaluateStreamCandidate: #9000 side/aux excluded pre-parse; main traffic (and lane-only headers) still streams", () => {
+    const base: Omit<StreamCandidateInfo, "req"> = {
+        method: "POST",
+        urlPath: "/v1/chat/completions",
+        rewrittenUrl: undefined,
+        responsesCompact: false,
+        passthroughMark: false,
+        declaredWire: undefined,
+        contentLength: INCR_MIN_BODY_BYTES,
+        tunnel: false,
+    };
+    const mk = (over: Partial<typeof base>, headers: Record<string, string> = {}) =>
+        evaluateStreamCandidate({ ...base, ...over, req: mockReq("", headers) });
+    // side/aux (header-identified) -> excluded
+    assert.equal(mk({}, { "x-zcode-query-source": "session_title" }), false, "zcode title excluded");
+    assert.equal(mk({}, { "x-zcode-query-source": "web_search_tool" }), false, "zcode web-search excluded");
+    assert.equal(mk({}, { "x-grok-session-id": "s" }), false, "grok aux (session-id, no turn-idx) excluded");
+    assert.equal(mk({}, { "x-compaction": "1" }), false, "codebuddy compaction excluded");
+    // main traffic -> still streams (must NOT regress)
+    assert.equal(mk({}), true, "plain main POST still streams");
+    assert.equal(mk({}, { "x-grok-session-id": "s", "x-grok-turn-idx": "0" }), true, "grok MAIN (turn-idx present) still streams");
+    assert.equal(mk({}, { "x-zcode-query-source": "chat" }), true, "zcode non-aux source still streams");
+    // lane-only headers are NOT sidecar-specific -> must NOT exclude
+    assert.equal(mk({}, { "x-mavis-session-id": "s" }), true, "mcode lane header alone still streams");
+    assert.equal(mk({}, { "agent-session-id": "s" }), true, "goose lane header alone still streams");
+    assert.equal(mk({}, { "user-agent": "opencode/1.0" }), true, "opencode UA alone still streams");
+});
+
+test("isAuxiliarySidecarByHeaders: header-only sidecar identification (#9000)", () => {
+    assert.equal(isAuxiliarySidecarByHeaders({ "x-zcode-query-source": "session_title" }), true);
+    assert.equal(isAuxiliarySidecarByHeaders({ "x-zcode-query-source": "compact" }), true);
+    assert.equal(isAuxiliarySidecarByHeaders({ "x-zcode-query-source": "web_search_tool" }), true);
+    assert.equal(isAuxiliarySidecarByHeaders({ "x-zcode-query-source": "chat" }), false);
+    assert.equal(isAuxiliarySidecarByHeaders({ "x-grok-session-id": "s" }), true, "grok session-id without turn-idx = aux");
+    assert.equal(isAuxiliarySidecarByHeaders({ "x-grok-session-id": "s", "x-grok-turn-idx": "0" }), false, "grok turn-idx present = main");
+    assert.equal(isAuxiliarySidecarByHeaders({ "x-grok-session-id": "s", "x-grok-turn-idx": "" }), true, "empty turn-idx = absent = aux");
+    assert.equal(isAuxiliarySidecarByHeaders({ "x-compaction": "1" }), true, "codebuddy compaction");
+    assert.equal(isAuxiliarySidecarByHeaders({ "x-compaction": "" }), false, "empty x-compaction = absent");
+    assert.equal(isAuxiliarySidecarByHeaders({ "x-mavis-session-id": "s" }), false, "lane-only header is not sidecar");
+    assert.equal(isAuxiliarySidecarByHeaders({ "agent-session-id": "s" }), false, "goose lane header alone is not sidecar");
+    assert.equal(isAuxiliarySidecarByHeaders({ "user-agent": "opencode/1.0" }), false, "opencode UA alone is not sidecar");
+    assert.equal(isAuxiliarySidecarByHeaders({}), false, "no sidecar headers");
 });

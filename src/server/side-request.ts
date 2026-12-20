@@ -709,6 +709,35 @@ export function isZcodeAuxRequest(headers: Record<string, string | string[] | un
     return ZCODE_AUX_QUERY_SOURCES.has(source);
 }
 
+// #9000: header-only auxiliary (sidecar) identification — the client's OWN wire
+// headers, the same trust tier as the roster, no body shape. The streaming gate
+// (body-stream.ts evaluateStreamCandidate) uses it to keep side traffic out of the
+// incremental/discard path BEFORE the body is parsed: the discard fires mid-stream,
+// and body-shape sidecar identification is only available after parse — by which
+// point the prefix bytes are already gone. Mirrors the header clauses in handle.ts
+// (grokAuxSidecar / codebuddyCompactionSidecar / zcodeAuxSidecar); x-bili-plugin
+// announcements are excluded separately by the gate. Lane-only headers (claude
+// persona-order, x-mavis-session-id, agent-session-id, opencode user-agent) are NOT
+// sidecar-specific — they also appear on main turns — so they are deliberately not
+// consulted here.
+export function isAuxiliarySidecarByHeaders(headers: Record<string, string | string[] | undefined>): boolean {
+    const nonEmpty = (name: string): boolean => {
+        const v = headers[name];
+        if (typeof v === "string") return v.length > 0;
+        if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.length > 0);
+        return false;
+    };
+    // zcode: title / compact / web-search (the client's own categorical declaration).
+    if (isZcodeAuxRequest(headers)) return true;
+    // grok: every auxiliary path stamps x-grok-session-id WITHOUT x-grok-turn-idx
+    // (main turns ALWAYS stamp the turn index — grok's own README:32 contract).
+    if (nonEmpty("x-grok-session-id") && !nonEmpty("x-grok-turn-idx")) return true;
+    // CodeBuddy: the compaction request itself carries x-compaction (deliberately
+    // NOT x-context-compacted, which marks an ordinary post-compaction MAIN turn).
+    if (nonEmpty("x-compaction")) return true;
+    return false;
+}
+
 // #2170 measure 1: the two lane gates extracted from src/server.ts so they have
 // ONE home and an exhaustive truth-table test. They are PURE — the two effects
 // that guard demotion (detectAcpArtifacts' full-history re-encode and the

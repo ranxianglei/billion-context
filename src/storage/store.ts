@@ -67,7 +67,7 @@ import {
     snapR3LatchedListOnSessions,
 } from "./snap.js";
 import { FoundationRejectError, stage0Decide, type Stage0Result } from "../snapshot/plane.js";
-import { EGRESS_SYSTEM_MSGID, egressIsCompressCallName, type EgressIdentityInput } from "./egress-record.js";
+import { EGRESS_SYSTEM_MSGID, type EgressIdentityInput } from "./egress-record.js";
 import {
     egressUsageAppend,
     egressUsageDelete,
@@ -2226,37 +2226,6 @@ export class UnifiedStore {
             // #7577: collect the transcript-resolved coordinates per block so
             // the egress block recorder (below) can build self-contained
             // snapshots without re-reading the egress flow view.
-            // #7439 follow-up (C6): for egress-on sessions the op log IS the
-            // transcript — these sessions stop extending the frozen messages
-            // table, so bounds bind to the flow's canonical 1-based message
-            // numbers (the kernel's ledgerSeq/ref space; stamps come from
-            // stampEgressSeqs, the same numbering). Parsed ONCE per save.
-            let egressNum: Map<string, number> | null = null;
-            const flowBoundsForCovered = (payloadJson: string): [number, number] => {
-                if (egressNum === null) {
-                    try {
-                        const m = new Map<string, number>();
-                        for (const r of egressStateView(this.db, s.sessionId)) {
-                            if (typeof r.rid === "number" && r.rid > 0 && r.msgid !== EGRESS_SYSTEM_MSGID) m.set(r.msgid, r.rid);
-                        }
-                        egressNum = m;
-                    } catch {
-                        egressNum = new Map(); // corrupt/absent flow: no claim, never fail the save
-                    }
-                }
-                let lo = Number.POSITIVE_INFINITY;
-                let hi = -1;
-                try {
-                    const cov = JSON.parse(payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                    for (const id of [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])]) {
-                        const n = egressNum.get(id);
-                        if (n === undefined) continue;
-                        if (n < lo) lo = n;
-                        if (n > hi) hi = n;
-                    }
-                } catch { /* malformed payload: keep the no-claim sentinel */ }
-                return hi < 0 ? [-1, -1] : [lo, hi];
-            };
             const blockCoords = new Map<string, { startSeq: number; endSeq: number; startMsgid: string | null; endMsgid: string | null }>();
             for (const b of input.blocks) {
                 if (skipIncomingBlocks) continue;
@@ -2275,12 +2244,13 @@ export class UnifiedStore {
                 let bStartSeq: number;
                 let bEndSeq: number;
                 if (egressOn) {
-                    // Proven (kernel-attested, 1-based flow space) FIRST: a
-                    // flow fold D's its covered ids in the SAME turn, so the
-                    // flow read cannot see them — the kernel's own attested
-                    // bound is the exact one. Then the flow view (pre-arm
-                    // imported blocks whose covered messages are still live),
-                    // then the honest no-claim sentinel.
+                    // Proven (kernel-attested, 1-based flow space): a flow fold D's its
+                    // covered ids in the SAME turn, so the flow read cannot see them; the
+                    // kernel's own attested bound is the exact one. A block without
+                    // attested bounds gets the honest no-claim sentinel. The flow-view
+                    // bridge is retired (2026-12-21, owner ruling: egress-on does not
+                    // support pre-arm/legacy sessions; off-to-on auto-migration is a
+                    // separate future feature, not this bridge).
                     const ps = b.provenStartSeq;
                     const pe = b.provenEndSeq;
                     const provenOk = typeof ps === "number" && typeof pe === "number"
@@ -2289,7 +2259,8 @@ export class UnifiedStore {
                         bStartSeq = ps;
                         bEndSeq = pe;
                     } else {
-                        [bStartSeq, bEndSeq] = flowBoundsForCovered(b.payloadJson);
+                        bStartSeq = -1;
+                        bEndSeq = -1;
                     }
                 } else {
                     [bStartSeq, bEndSeq] = boundsForCovered(b.payloadJson);
@@ -3228,41 +3199,6 @@ export class UnifiedStore {
         return row !== undefined;
     }
 
-    /** #8439: does the element (msgid) have a compress tool-call row in the
-     *  flow HISTORY (an I row recorded in any earlier batch)? The D-gate's
-     *  hidden-compress-exchange residue exemption probes this to tell "the
-     *  head of an exchange the kernel hid earlier" from "an arbitrary row
-     *  vanished". Rows per element are few (the parts of ONE element), so
-     *  this is a bounded scan. The msgid column holds the ELEMENT id with an
-     *  explicit part_num ordinal (Path A, discussions/7836 — verified against
-     *  the trace3 flow: head and part rows both carry the bare element id);
-     *  the LIKE branch covers the "<element>#pN" wire-id form as
-     *  belt-and-suspenders, and the element re-check keeps the match exact. */
-    egressCompressCallRecorded(sessionId: string, msgid: string): boolean {
-        const escaped = msgid.replace(/[%_\\]/g, (c) => `\\${c}`);
-        const rows = this.db
-            .prepare(
-                `SELECT msgid, bytes FROM egress_flow
-                 WHERE session_id = ? AND row_type = 'I'
-                   AND (msgid = ? OR msgid LIKE ? ESCAPE '\\')`,
-            )
-            .all(sessionId, msgid, `${escaped}#%`) as { msgid: string; bytes: string | null }[];
-        for (const r of rows) {
-            const hash = r.msgid.indexOf("#");
-            const element = hash > 0 ? r.msgid.slice(0, hash) : r.msgid;
-            if (element !== msgid) continue;
-            if (r.bytes === null) continue;
-            try {
-                const c: unknown = JSON.parse(r.bytes);
-                if (typeof c === "object" && c !== null && !Array.isArray(c)) {
-                    const rec = c as Record<string, unknown>;
-                    if (rec.contentType === "tool-call" && egressIsCompressCallName(rec.toolName)) return true;
-                }
-            } catch { /* unparsable bytes: no evidence — the exemption stays off for this row */ }
-        }
-        return false;
-    }
-
     /** 2026-11-27 (row ids): highest rid issued in the flow (0 = none) —
      *  the allocator for a session's next row ids. */
     egressStateMaxRid(sessionId: string): number {
@@ -3924,7 +3860,13 @@ export class UnifiedStore {
      *  discipline), while the fold's RANGE D rows carry no msgid and never
      *  enter this lookup, so folded messages stay readable. Unknown ids come
      *  back absent; role is read from the stored core JSON (the bytes ARE
-     *  the final message — no media hydration, no conversion). */
+     *  the final message — no media hydration, no conversion).
+     *  #9013: U flow rows write NULL msgid (the rid IS the address), so the
+     *  U pass resolves by RID — the latest U per rid overrides its birth
+     *  row's bytes — and a third pass indexes reminted rows by the id field
+     *  INSIDE the U's bytes (a fork re-render re-mints element ids; the
+     *  request may carry the reminted id, which has no I row of its own).
+     *  Birth keys still come from the I rows' (msgid, part_num). */
     private messageContentByMsgIdsFromFlow(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
         if (msgIds.length === 0) return [];
         const ids = [...new Set(msgIds)];
@@ -3942,7 +3884,7 @@ export class UnifiedStore {
             if (list === undefined) wanted.set(key, [id]);
             else list.push(id);
         }
-        const latest = new Map<string, { type: string | null; bytes: string }>();
+        const latest = new Map<string, { type: string | null; bytes: string; rid?: number }>();
         const deleted = new Set<string>();
         const elems = [...elements];
         const CHUNK = 500;
@@ -3950,8 +3892,8 @@ export class UnifiedStore {
             const chunk = elems.slice(i, i + CHUNK);
             const ph = chunk.map(() => "?").join(",");
             for (const r of this.db
-                .prepare(`SELECT msgid, part_num, row_type, type, bytes FROM egress_flow WHERE session_id = ? AND msgid IN (${ph}) ORDER BY op_seq ASC`)
-                .all(sessionId, ...chunk) as { msgid: string; part_num: number | null; row_type: string; type: string | null; bytes: string | null }[]) {
+                .prepare(`SELECT msgid, part_num, rid, row_type, type, bytes FROM egress_flow WHERE session_id = ? AND msgid IN (${ph}) ORDER BY op_seq ASC`)
+                .all(sessionId, ...chunk) as { msgid: string; part_num: number | null; rid: number | null; row_type: string; type: string | null; bytes: string | null }[]) {
                 const key = keyOf(r.msgid, r.part_num === null ? null : Number(r.part_num));
                 if (r.row_type === "D") {
                     deleted.add(key);
@@ -3959,7 +3901,61 @@ export class UnifiedStore {
                     continue;
                 }
                 if (r.bytes === null) continue; // range-D / twin-less rows carry nothing to serve
-                latest.set(key, { type: r.type, bytes: r.bytes });
+                latest.set(key, { type: r.type, bytes: r.bytes, rid: r.rid ?? undefined });
+            }
+        }
+        // Pass 2 (#9013) — the U rows by RID: the rid is the row's sole
+        // address (the U flow row's msgid column is NULL). Last-write-wins by
+        // op_seq per rid; the U's bytes override the birth row's.
+        const keysByRid = new Map<number, string[]>();
+        for (const [key, hit] of latest) {
+            if (hit.rid === undefined || hit.rid < 1) continue;
+            const list = keysByRid.get(hit.rid);
+            if (list === undefined) keysByRid.set(hit.rid, [key]);
+            else list.push(key);
+        }
+        const rids = [...keysByRid.keys()];
+        for (let i = 0; i < rids.length; i += CHUNK) {
+            const chunk = rids.slice(i, i + CHUNK);
+            const ph = chunk.map(() => "?").join(",");
+            for (const r of this.db
+                .prepare(`SELECT rid, type, bytes FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND rid IN (${ph}) ORDER BY op_seq ASC`)
+                .all(sessionId, ...chunk) as { rid: number; type: string | null; bytes: string | null }[]) {
+                if (r.bytes === null) continue;
+                for (const key of keysByRid.get(r.rid) ?? []) {
+                    const hit = latest.get(key);
+                    if (hit !== undefined) latest.set(key, { type: r.type ?? hit.type, bytes: r.bytes, rid: hit.rid });
+                }
+            }
+        }
+        // Pass 3 (#9013) — reminted rows: a U whose bytes carry a DIFFERENT
+        // id than its birth key (a fork re-render re-mints element ids while
+        // the rid tag survives). The request may carry the reminted id, which
+        // has no I row — index the U rows by the id inside their bytes
+        // (json path, json_valid-guarded) for the ids pass 1 could not resolve.
+        const unresolved: string[] = [];
+        const unresolvedElems = new Set<string>();
+        for (const id of ids) {
+            const { element, ordinal } = elementOfCore(id);
+            const key = keyOf(element, ordinal === 0 ? null : ordinal);
+            if (!latest.has(key) && !deleted.has(key)) {
+                unresolved.push(id);
+                unresolvedElems.add(element);
+            }
+        }
+        if (unresolved.length > 0) {
+            const probe = [...new Set([...unresolved, ...unresolvedElems])];
+            for (let i = 0; i < probe.length; i += CHUNK) {
+                const chunk = probe.slice(i, i + CHUNK);
+                const ph = chunk.map(() => "?").join(",");
+                for (const r of this.db
+                    .prepare(`SELECT rid, type, bytes, json_extract(bytes, '$.id') AS bid FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND json_valid(bytes) AND json_extract(bytes, '$.id') IN (${ph}) ORDER BY op_seq ASC`)
+                    .all(sessionId, ...chunk) as { rid: number; type: string | null; bytes: string | null; bid: string | null }[]) {
+                    if (r.bytes === null || typeof r.bid !== "string") continue;
+                    const { element, ordinal } = elementOfCore(r.bid);
+                    const key = keyOf(element, ordinal === 0 ? null : ordinal);
+                    if (wanted.has(key) && !deleted.has(key)) latest.set(key, { type: r.type, bytes: r.bytes, rid: r.rid });
+                }
             }
         }
         const out: MessageIdContentRow[] = [];

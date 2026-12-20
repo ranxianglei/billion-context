@@ -123,7 +123,7 @@ checkBlockPlane("block fold turn");
 assert.equal(egressBlockView(db, S).size, 0, "the reaped blocks are physically gone from the live view");
 
 // turn 3: an in-place edit of a survivor — one U, state row count unchanged
-view = egressAppendTurn(db, S, [{ type: "U", rid: 6, msgid: "e", bytes: t1[4]!.text + " (edited)", role: "user" }], 3_000, { baseSeq: 8 });
+view = egressAppendTurn(db, S, [{ type: "U", rid: 6, bytes: t1[4]!.text + " (edited)", role: "user" }], 3_000, { baseSeq: 8 });
 checkMessagePlane("edit turn");
 
 // turn 4: delete the last survivor of a fold chain — the state plane shrinks

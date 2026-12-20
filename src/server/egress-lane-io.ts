@@ -166,15 +166,19 @@ export interface EgressAuthorityOutcome {
  *  envelope. There is a single authority mechanism; the envelope is an
  *  optional input, not a requirement.
  *
- *  The INTERNAL fallback lanes are deliberately NOT armed: the pi subagent
- *  compression channel (#2268), the degraded zombie lane (#2155), the
- *  compression-proxy channel (#4855) and the memory worker (zcodeMemory) —
- *  their payloads are not the session's echoed conversation (a subagent's own
- *  history, a synthetic compression payload), and position-pairing them
- *  against the session's log would feed the wrong bytes to the model (PR
- *  #8854 review P0-2/P1-1). They keep the record-only behavior: kernel input
- *  = their own bytes, record = the permissive diff. A side request or a
- *  plane-off install is likewise unarmed (recorded when the log exists). */
+ *  The INTERNAL fallback lanes are deliberately NOT armed: the degraded
+ *  zombie lane (#2155), the compression-proxy channel (#4855) and the memory
+ *  worker (zcodeMemory) — their payloads are not the session's echoed
+ *  conversation (a synthetic extraction payload, a host whose toolset is
+ *  deferred server-side), and position-pairing them against the session's log
+ *  would feed the wrong bytes to the model (PR #8854 review P0-2/P1-1). They
+ *  keep the record-only behavior: kernel input = their own bytes, record = the
+ *  permissive diff. The pi-subagent fallback channel (#2268) IS armed (#9006):
+ *  a child carries its own conversation key, session and ledger, and its host
+ *  replays the child's own accumulated history — the payload IS the session's
+ *  echoed conversation, so the pairing premise holds against the child's OWN
+ *  log. A side request or a plane-off install is likewise unarmed (recorded
+ *  when the log exists). */
 export function egressAuthorityArmed(input: { sideRequest: boolean; internalFallback: boolean }): boolean {
     return egressPlaneGateOn() && !input.sideRequest && !input.internalFallback;
 }
@@ -188,9 +192,11 @@ export function egressAuthorityArmed(input: { sideRequest: boolean; internalFall
  *  The swap pairs the flow's rebuilt base (bytes.id = r<rid>, or legacy h_)
  *  against the client's fresh cores (codec-minted "" on the egress plane, h_
  *  off it); keying all of these on "" (instead of on a volatile id that drifts
- *  with the derivation) makes the pairing survive the rewrite and aligns it
- *  with the diff side (egressStructKeys keys on row.msgid, which is "" for
- *  every idless row). A client/host id keys on itself, untouched. */
+ *  with the derivation) makes the pairing survive the rewrite. #9013: the
+ *  diff-side pairing (egressStructKeys, keyed on row.msgid) is RETIRED — the
+ *  diff binds by rid alone and THIS is the only structural pairing left, for
+ *  serving fresh client bytes onto rebuilt ledger rows. A client/host id keys
+ *  on itself, untouched. */
 function structElementOf(id: string): string {
     const element = elementOfCore(id).element;
     return EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element) || FLOW_PLACEHOLDER_RE.test(element)
@@ -208,7 +214,7 @@ function structElementOf(id: string): string {
  *  while a single row becoming parts changes shape and remains D+I as required
  *  by #8098-13. Split means an explicit `#pN` marker, not merely multiple rows
  *  colliding on one element id. */
-function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
+export function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
     const elements = new Map<string, BiliMessage[]>();
     for (const message of msgs) {
         const element = structElementOf(message.id);
@@ -225,8 +231,10 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
             ? message.toolCallId
             : null;
-        // Same call/result family split as egressStructKeys (the diff side)
-        // — both sides must key identity exactly the same (see its comment).
+        // #8351 family split: a call and its result are TWO messages — the
+        // toolCallId ties them, the role keeps them apart. The retired
+        // egressStructKeys carried the same guarantee (the diff side now
+        // pairs by rid alone, #9013).
         if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
@@ -709,8 +717,9 @@ export function stampEgressRids(
     // retired. rid allocation is now the per-row pass in ingressEgressRows —
     // each row binds BY RID against the live view (declared acp tag, else the
     // server-issued r<rid>), everything else takes the next number above the
-    // frontier. Same three guards as the record leg's upsertEgressRows, so the
-    // number the kernel sees IS the number the record leg claims. Kept as a
+    // frontier. Same two guards as the record leg's upsertEgressRows (#9013:
+    // rid-only binding), so the number the kernel sees IS the number the record
+    // leg claims. Kept as a
     // named seam so the prepare lanes and their suites read as one entry point.
     return ingressEgressRows(st, sessionId, msgs, systemText, opts);
 }
@@ -743,10 +752,11 @@ function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
  *
  *   - a row whose leading acp tag (declaredRid) or server-issued `r<rid>` id
  *     (serverRid, recovered by buildEgressViewRows) names a LIVE row binds to
- *     that rid. The same three guards upsertEgressRows uses (msgid agreement,
- *     #8841 direction, #8841 fork cutoff) are applied HERE so the number the
- *     kernel sees IS the number the record leg will claim — the two legs can
- *     never diverge on which row a rid binds.
+ *     that rid. The same two guards upsertEgressRows uses (#8841 direction,
+ *     #8841 fork cutoff — #9013 retired msgid agreement: the rid IS the
+ *     identity) are applied HERE so the number the kernel sees IS the number
+ *     the record leg will claim — the two legs can never diverge on which row
+ *     a rid binds.
  *   - any other row is a fresh row and takes the next number above the frontier
  *     (dense, monotonic, never reused).
  *
@@ -801,14 +811,15 @@ export function ingressEgressRows(
         const bindRid = forceRetire ? undefined : (row.declaredRid ?? row.rid);
         const existing = bindRid !== undefined && bindRid >= 1 ? liveByRid.get(bindRid) : undefined;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
-            // Same guards as upsertEgressRows — a binding must agree on msgid,
-            // never cross directions (#8841), never bind a post-fork occurrence
-            // (#8841). A rejected bind falls through to a fresh number.
-            const msgidOk = existing.msgid === row.msgid;
+            // Same guards as upsertEgressRows — #9013: the rid IS the identity
+            // (the msgid-agreement guard is retired; keeping it would re-diverge
+            // the two legs on exactly the fork rows this binds): never cross
+            // directions (#8841), never bind a post-fork occurrence (#8841).
+            // A rejected bind falls through to a fresh number.
             const pd = existing.direction;
             const dirOk = pd === undefined || row.direction === undefined || pd === row.direction;
             const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number" || existing.rid <= cut;
-            if (msgidOk && dirOk && cutOk) {
+            if (dirOk && cutOk) {
                 n = existing.rid!;
                 consumed.add(n);
             } else {

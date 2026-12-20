@@ -80,7 +80,7 @@ import { prepareAnthropic } from "./prepare-anthropic.js";
 import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { DeltaReanchorError } from "./fastpath.js";
 import { synthesizeTopLevel } from "./fastpath-scan.js";
-import { probeIncrResend, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { prepareOpenai } from "./prepare-openai.js";
@@ -935,10 +935,8 @@ async function handleRequest(
             const incrResult = streamScan
                 ? probeStreamedBody(streamScan, streamed, protocol, {
                     protocol,
-                    bodyBytes: bodyLen,
                     hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: false,
-                    pluginLane: false,
                     responsesCompact: false,
                 })
                 : null;
@@ -975,7 +973,7 @@ async function handleRequest(
         // with it off the fastpath gate in prepareOpenai can never open, so
         // deferring would only move the same parse later.
         const pfProto = req.headers["x-bili-pf-count"] !== undefined || req.headers["x-bili-pf-delta"] !== undefined || req.headers["x-bili-pf-tail-ids"] !== undefined;
-        if (protocol === "openai" && wireFamily === null && pfProto && bodyBuffer.length >= 1048576 && featureEnabled("pluginFullResendWatermark")) {
+        if (protocol === "openai" && wireFamily === null && pfProto && bodyBuffer.length >= 1048576 && featureEnabled("pluginFullResendWatermark") && !egressPlaneGateOn()) {
             const scanCounts = { total: 0 };
             const synth = synthesizeTopLevel(bodyText, scanCounts);
             // #7857 review: deferral must not break conversation identity. With
@@ -1015,10 +1013,8 @@ async function handleRequest(
             const incrResult = probeIncrResend({
                 gate: {
                     protocol,
-                    bodyBytes: bodyBuffer.length,
                     hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
-                    pfOwned: pfProto,
-                    pluginLane: req.headers["x-bili-plugin"] !== undefined,
+                    pfOwned: pfProto && !egressPlaneGateOn(), // #8994: pf forced off under eg mode
                     responsesCompact,
                 },
                 bodyText,
@@ -1157,7 +1153,7 @@ async function handleRequest(
     // prepare-openai (pluginMode + !titleGen) remains authoritative. A deferred
     // parse keeps the text regardless: the conversation array exists nowhere
     // else, and the gate in prepare-openai may still be closed for this request.
-    if (!(protocol === "openai" && featureEnabled("pluginFullResendWatermark")) && !bodyParseDeferred) bodyText = undefined;
+    if (!(protocol === "openai" && featureEnabled("pluginFullResendWatermark") && !egressPlaneGateOn()) && !bodyParseDeferred) bodyText = undefined;
     // #903: inbound message count for the per-request cost line — messages
     // (anthropic/openai) or input (responses); null when the body has neither.
     // A deferred body carries the count the span scan measured.
@@ -2943,10 +2939,28 @@ async function handleRequest(
         // Memory workers retain the parent's host-side tool binding, not the internal child id.
         const pluginMode = zcodeMemory === undefined && pluginAgent !== undefined && !pluginLaneDegraded(session) && !subagentFallback.present && !compressionProxy;
         // internalFallback = lanes whose payload is NOT the session's echoed conversation
-        // (internal compression / subagent / memory channels). They stay UNARMED (#8854
-        // review P0-2/P1-1). A plain proxy turn (pluginAgent undefined) is NOT internal —
-        // it is armed like the plugin lane.
-        const internalFallback = zcodeMemory !== undefined || pluginLaneDegraded(session) || subagentFallback.present || compressionProxy;
+        // (#9006). They stay UNARMED (#8854 review P0-2/P1-1): pairing a non-echo payload
+        // against the session's ledger would feed the model wrong bytes. The verdict is
+        // encapsulated in isInternalFallbackLane — each agent / lane owns its own isXXX
+        // criterion (zcode memory / degraded zombie / compression proxy), so the per-lane
+        // reasoning is reviewable and testable in isolation instead of a flat inline
+        // disjunction here.
+        // The pi-subagent fallback (#2268) is deliberately NOT a lane: a child carries its
+        // OWN conversation key, session and ledger and its host replays the child's own
+        // accumulated history, so the #8854 pairing premise holds against the child's OWN
+        // log and the child joins the incremental arm (tool injection stays proxy-style —
+        // pluginMode above still excludes subagentFallback.present). The one case where
+        // even the child's payload is not its own echo — a forked child inheriting the
+        // parent's history and res tags on its FIRST turn, against an empty ledger — is
+        // handled by the bootstrap guard in tryAssembleIncrView (full-parse → bootstrap),
+        // not here.
+        // A plain proxy turn (pluginAgent undefined) is NOT internal — it is armed like the
+        // plugin lane.
+        const internalFallback = isInternalFallbackLane({
+            zcodeMemory: zcodeMemory !== undefined,
+            degraded: pluginLaneDegraded(session),
+            compressionProxy,
+        });
         // [#1097/#1271] Stamp the resolved CCR policy. acp_retrieve needs a tool
         // channel that can round-trip the full original, so CCR arms only where
         // that channel exists and is resolvable: proxy mode always (the proxy
@@ -3336,7 +3350,10 @@ async function handleRequest(
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
             // #1897: a demoted request was mutated (tools stripped) — re-serialize
             // the parsed body so the leak is actually gone from the wire.
-            await ensureBodyBuffer(); // #8966: streamed body must be real bytes on the auxiliary wire; a demoted request re-serializes from parsed and ignores it
+            // #8991: only the passthrough branch re-serializes bodyBuffer — the
+            // demotedSide branch builds sideBody from parsed (JSON.stringify) and
+            // must NOT materialize a discarded body (Reviewer A B1 class 9).
+            if (!demotedSide) await ensureBodyBuffer(); // #8966: streamed body must be real bytes on the auxiliary wire
             let sideBody = scrubAnthropicPck(protocol, demotedSide ? Buffer.from(JSON.stringify(parsed)) : bodyBuffer, log);
             const sideInput = (parsed as ResponsesRequestBody).input;
             if (protocol === "responses" && Array.isArray(sideInput)) {

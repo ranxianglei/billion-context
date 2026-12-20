@@ -573,6 +573,14 @@ export function readDshConfig(dshHome: string): DshConfig {
 export const TRAE_DEFAULT_MODEL_HOSTS = [
     "console.enterprise.trae.cn",
     "www.trae.cn",
+    // #8982: consumer / international model API hosts observed in traex
+    // 0.225.0 (B-grade binary-string evidence; the binary was removed after
+    // the scan, so re-confirm against the current CLI before relying on
+    // them). Adding a host to the cert-MITM whitelist is harmless if unused
+    // and essential if used — the enterprise gateway above stays the default
+    // the CLI resolves without TRAE_CLI_API_HOST.
+    "api.trae.ai",
+    "api.trae.com.cn",
 ];
 
 /** jcode (Rust harness) default model hosts, cert-MITM'd so `bili jcode`

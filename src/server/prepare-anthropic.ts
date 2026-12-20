@@ -59,7 +59,7 @@ import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, ty
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
-import { buildAck, checkAppendAnchor, checkAppendReplay, checkBaseMatches, checkCreateNotFirst, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 
 export async function prepareAnthropic(
     parsed: AnthropicRequestBody,
@@ -94,14 +94,6 @@ export async function prepareAnthropic(
     delete (parsed as Record<string, unknown>)[MSG_IDS_BODY_FIELD];
     const incomingMsgSeqs = (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
     delete (parsed as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
-    // Plugin envelope (discussions/7978, 4-lane): strip both bili keys
-    // UNCONDITIONALLY (upstream must never see them — the auto-mode/threads
-    // passthroughs below forward the body verbatim) + the same gate-off
-    // drift 400 as every other lane. This lane ACCEPTS the envelope (its
-    // entries are Anthropic wire messages) — the v1 "OpenAI lane only"
-    // guard is gone (2026-12-04 owner ruling: all four protocols ride the
-    // single id protocol).
-    const { envRaw, sysText: envSysText } = stripEnvelopeField(parsed as Record<string, unknown>, sessionId);
     // #8970 「不收」: while a turn's res is not done its req rows are pending
     // (deferred booking). A resend of the SAME request (same conversation
     // tail) is a resend, not a new turn — reject it; the original turn owns
@@ -275,10 +267,7 @@ export async function prepareAnthropic(
     // server-side re-prepare (overflow refold) carries the same tail and
     // would match its OWN pending.
     const egressTailKey = JSON.stringify(parsed.messages ?? null);
-    // envRaw === undefined: envelope turns book immediately (no pending) and
-    // run their own checkAppendReplay - the deferred resend matcher is
-    // non-envelope only (#8970).
-    if (!isReprepare && envRaw === undefined && findEgressPendingResend(sessionId, egressTailKey)) {
+    if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
     }
     // #8970: the pending req batch handle this turn's reply flushes at
@@ -293,46 +282,7 @@ export async function prepareAnthropic(
     // #7064 §8 phase 2: pin-mode signal (set in the pin block below).
     let msgidPinMode: "full" | "incremental" | null = null;
     let msgidModeHeaders: Record<string, string> | undefined;
-    let envDebug: { cmd: "create" | "append"; anchorRid?: number; entries: number } | undefined;
     try {
-        // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY (owner
-        // ruling 2026-11-30, extended to all four lanes 2026-12-04): an
-        // envelope session's body carries ONLY x_bili_env + model + scalars
-        // (+ x_bili_system) — NO vendor `messages`. Entries are ANTHROPIC
-        // wire messages (content strings or content-block arrays — tool_use
-        // rides inside content). The conversation is spliced at the WIRE
-        // level and flows through the normal anthropicToCore below:
-        // create = the entries themselves; append = the ledger's OWN rows
-        // up to and including the anchor (rebuilt byte-exact — coreToAnthropic
-        // renders each core's rawAnthropicMessage back, client bytes intact)
-        // + the new tail. x_bili_system becomes parsed.system so EVERY
-        // downstream reader (projectThinkingMass / extractSystem / the
-        // returned anthropicSystem) sees it. Legacy bodies (messages
-        // present) flow through untouched.
-        const env = envRaw !== undefined ? parseEnvelopeForLane(envRaw, "anthropic", sessionId) : undefined;
-        if (env !== undefined) envDebug = { cmd: env.cmd, anchorRid: env.anchorRid, entries: env.ids.length };
-        // Append-only override for the RECORD form (see the openai lane):
-        // ledger prefix cores (element structure + client ids intact) + the
-        // tail cores canonicalized alone — never the re-canonicalized
-        // spliced wire (it would collapse the prefix's separate elements
-        // and re-mint their client ids on every append).
-        let envRecordMsgs: BiliMessage[] | undefined;
-        if (env !== undefined && (!Array.isArray(parsed.messages) || (parsed.messages as unknown[]).length === 0)) {
-            parsed.system = envSysText ?? parsed.system;
-            const entries = env.entries.map((e) => e.msg as unknown as AnthropicWireMessage);
-            if (env.cmd === "create") {
-                parsed.messages = entries;
-            } else {
-                const { prefix } = rebuildAppendPrefix(sessionId, env.anchorRid);
-                const pg = wirePinGroups(prefix);
-                if (pg !== null) {
-                    const tailConv = anthropicToCore({ ...parsed, messages: entries }, { egressPlaneOn: egressPlaneGateOn() });
-                    envRecordMsgs = [...prefix, ...restampTailCores(tailConv.msgs, pg.min + pg.size)];
-                }
-                parsed.messages = [...coreToAnthropic(prefix), ...entries];
-            }
-            log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.messages as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
-        }
         // #8966 egress-plane incremental-resend arm (rid-anchored; anonymous/
         // idle proxy channel). The handle.ts probe located the fork anchor by the
         // echoed ACP rid tag and left the conversation array as a null marker;
@@ -376,25 +326,8 @@ export async function prepareAnthropic(
                 cacheControls: anthropicToCore({ ...parsed, messages: incrView.tailArray } as unknown as AnthropicRequestBody, { egressPlaneOn: egressPlaneGateOn() }).cacheControls,
             }
             : anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
-        let msgs = envRecordMsgs !== undefined ? envRecordMsgs : converted.msgs;
+        let msgs = converted.msgs;
         originalMessages = msgs;
-        // Envelope checks (same contract as the openai lane).
-        if (env !== undefined) {
-            // Owner ruling 2026-12-15 ("封死"): create is the first-message bootstrap
-            // ONLY — a non-empty ledger is a hard 400; skipped for the internal
-            // re-prepare (#8452) exactly like the replay fence below.
-            if (!isReprepare) checkCreateNotFirst(env, sessionId);
-            // Base-echo consistency fence (owner ruling 2026-12-16 m02371): the
-            // client's echoed base must match the server's current base, else the
-            // client restarted/forked → 400. Skipped for the internal re-prepare.
-            if (!isReprepare) checkBaseMatches(env, sessionId);
-            checkAppendAnchor(env, sessionId);
-            // #8452 fold-rebuild: skip the replay fence for the internal
-            // post-fold re-prepare (same envelope, tail already recorded);
-            // a genuine client replay stays fenced.
-            if (!isReprepare) checkAppendReplay(env, sessionId);
-            log("info", `[${sessionId}] envelope: ${env.cmd} anchorRid=${env.anchorRid ?? "-"} entries=${env.ids.length}`);
-        }
         // #4491: pin identity to client-supplied ids (plugin lanes only — pure
         // proxy traffic has no msgid channel and stays on snapshot render D).
         // Everything downstream keys off these ids: kernel ref assignment,
@@ -483,7 +416,9 @@ export async function prepareAnthropic(
         if (egressPlaneGateOn() && !anthropicTitleGen) {
             // One egress seam for every lane (#8964): plugin AND anonymous
             // proxy/idle alike arm it; only internal-fallback lanes (memory /
-            // degraded / pi-subagent / compression-proxy) stay unarmed record-only.
+            // degraded / compression-proxy) stay unarmed record-only (the
+            // pi-subagent channel is armed since #9006 — its payload is the
+            // child session's own echoed conversation).
             egressArmed = egressAuthorityArmed({ sideRequest: anthropicTitleGen, internalFallback });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
@@ -521,7 +456,7 @@ export async function prepareAnthropic(
         // outbound messages carry the exact numbers the egress log will give
         // their rows (system row = sentinel rid 0; live and cold rebuild are
         // one number space, no restart re-tagging). Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { reanchor: envDebug?.cmd === "create" });
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -850,13 +785,12 @@ export async function prepareAnthropic(
                     log,
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
-                    reanchor: envDebug?.cmd === "create",
                     // #8921 (source-based): the kernel's own truncation latch → rids, so the
                     // armed U-gate exempts the kernel's emergency truncation by provenance.
                     truncatedRids: egressTruncationRids(session.state),
                     // #8970: defer the append — the batch is buffered as this
                     // turn's pending and flushes at res-done (save()).
-                    deferTo: envRaw === undefined ? (batch) => {
+                    deferTo: (batch) => {
                         // #8970 (review HIGH-1): overflow refold re-prepares the SAME
                         // round — migrate the pending in place so the reply's handle stays
                         // valid; a non-reprepare same-tail register is the TOCTOU resend
@@ -866,7 +800,7 @@ export async function prepareAnthropic(
                         let maxRid: number | undefined;
                         for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
                         egressPendingMaxRid = maxRid;
-                    } : undefined,
+                    },
                 });
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
@@ -1103,15 +1037,14 @@ export async function prepareAnthropic(
     if (egressArmed && egressRecordOk) {
         // #8970 ISSUE-2 (narrow, self-healing - no code fix): the pending-aware
         // base can name a rid that is not booked yet (a deferred turn still in
-        // flight, or one that failed and dropped its pending). A mixed-mode
-        // envelope append anchoring on that rid gets a RETRYABLE
-        // envelope_reanchor (checkAppendAnchor) - the client keeps its acked
-        // boundary and re-syncs; the next booked turn re-acks via buildAck and a
-        // stale echo converges as envelope_base_mismatch. Never terminal.
+        // flight, or one that failed and dropped its pending). buildAck advances
+        // the base over the pending max (#8994 idless flow anchors on res-tags,
+        // no envelope echo), so a stale anchor converges on the next booked turn.
+        // Never terminal.
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", egressPendingHandle: preparedEgressHandle, responseExtraHeaders: ackHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", egressPendingHandle: preparedEgressHandle, responseExtraHeaders: ackHeaders, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
 }
 
 export const TRAILING_ASSISTANT_NUDGE = "[bili] Earlier context was compressed above. Continue the task.";

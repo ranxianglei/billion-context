@@ -122,7 +122,7 @@ import type { ZedEnvelopeMeta } from "./zed-wire.js";
 import { CODEX_COMPACT_HEALTH_RATIO, codexCompactMode, codexHealthBarApplies, hasCompactionTrigger, stripBiliCompactionItems, replaceBiliCompactionItems, codexCompactGate, codexCompactGatePre, buildTriggerForgeBody, mergeForgedSummaries } from "./codex-compact.js";
 import { emitPreflightError } from "./stream-error.js";
 import { agentProviderRecipes } from "./agent-providers.js";
-import { affinityToken, claudeSubagentAgentId, claudeSubagentSplit, clientConversationHeader, codexTurnIdentity, conversationHeaderSource, dshPersonaFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, type ConversationIdentity } from "./session-id.js";
+import { affinityToken, clientConversationHeader, codexTurnIdentity, conversationHeaderSource, dshPersonaFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, type ConversationIdentity } from "./session-id.js";
 import { prefixAffinity, type AnonymousAffinity } from "./prefix-affinity.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, reconcileDerivedLineage } from "./fork-adoption.js";
 import { flushPrefixAffinity, hydratePrefixAffinity, scheduleAffinityPersist } from "./affinity-persist.js";
@@ -175,7 +175,7 @@ import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snap
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
-import { IncrementalResendError } from "./server/egress-incremental.js";
+import { DiscardedBodyError, IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
 
 // #1086/#1218: the per-session chain-verdict memory moved to plugin.ts
@@ -913,6 +913,24 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "incremental" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_incremental_failed" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #8991 MAJOR-1: the streaming read DISCARDED the request body
+            // prefix after the incremental anchor was confirmed, and a later
+            // consumer needed the discarded bytes (full re-parse, materialize,
+            // or a not-armed fallback). The bytes are gone — retrying can never
+            // succeed — so this is a HARD 400 (client-body condition,
+            // non-retryable), never the retryable 502/503 class the generic
+            // funnel would produce. Mirrors the typed-error branches above
+            // (rule 0: loud, no silent fallback).
+            if (err instanceof DiscardedBodyError) {
+                loggerLog("warn", `[egress] discarded-body read: ${err.message}`);
+                if (!res.headersSent) {
+                    res.writeHead(400, { "content-type": "application/json", "x-bili-egress": "discarded" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_discarded_body" } }));
                 } else {
                     res.end();
                 }

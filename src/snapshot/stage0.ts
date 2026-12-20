@@ -139,7 +139,10 @@ export function runStage0(opts: Stage0Input): Stage0Result {
         }
     };
     void wpHit; // D3: the arm no longer keys on the hit state (logs only)
-    const rollout = featureEnabled("pluginLaneServerHistory");
+    // #8994: under the egress plane (eg mode) the legacy client-msgid identity
+    // channel is retired — the ledger's rid/ACP-tag anchoring IS the identity, so
+    // biliMsgIds pinning is forced OFF regardless of its rollout flag.
+    const rollout = featureEnabled("pluginLaneServerHistory") && !egressPlaneGateOn();
     const declared = Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0;
     // #7064 §8 phase 2 (owner 2026-11-18): TWO-FORM rule on the declared
     // channel — the SAME field carries either shape and the length
