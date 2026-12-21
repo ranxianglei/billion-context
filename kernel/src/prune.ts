@@ -251,6 +251,10 @@ interface SummaryAnchor {
   blockId: string;
   summary: string;
   topic?: string;
+  /** #9004: the block's booked carrier rid (CompressionBlock.carrierRid),
+   *  stamped onto the rendered carrier as ledgerSeq so the record leg binds
+   *  it by rid. Undefined = not yet booked. */
+  carrierRid?: number;
   insertAt: number;
   /** True when no anchor id was present in the input (the substrate is off
    *  the wire). Unresolved anchors park before the newest user message and
@@ -296,6 +300,7 @@ function collectSummaryAnchors(
         blockId: block.blockId,
         summary: block.summary,
         topic: block.topic,
+        carrierRid: block.carrierRid,
         insertAt: existingIndex,
       });
       continue;
@@ -325,6 +330,7 @@ function collectSummaryAnchors(
       blockId: block.blockId,
       summary: block.summary,
       topic: block.topic,
+      carrierRid: block.carrierRid,
       // Unresolved (no anchor id present in this input): park before the
       // newest user message — see prune() for the #3640/#2733 reasoning.
       // Tail-parking (the pre-#3640 behavior) let stale summaries land after
@@ -574,6 +580,12 @@ function renderSummary(anchor: SummaryAnchor): CoreMessage {
     role: "system",
     contentType: "text",
     text,
+    // #9004: stamp the booked carrier rid as ledgerSeq (the kernel's
+    // message-level rid carrier — stripped from recorded bytes, never on the
+    // wire) so the record leg binds the carrier by rid, retiring its last
+    // msgid-keyed lookup. Absent until the host writes the fold's booking
+    // back — the carrier then enters fresh (#9010).
+    ...(anchor.carrierRid !== undefined ? { ledgerSeq: anchor.carrierRid } : {}),
   };
 }
 

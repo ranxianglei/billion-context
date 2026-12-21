@@ -34,6 +34,8 @@ import {
     type DeleteOp,
 } from "../src/storage/egress-state.ts";
 import { isTagOnlyU } from "../src/storage/egress-record.ts";
+import { createSession, syncCarrierRidsFromLedger } from "../src/session.ts";
+import type { CompressionBlock } from "acp-kernel";
 
 // A row as buildEgressViewRows would emit it for a server-issued r<rid> row
 // that the ingress leg has already stamped (rid set, bytes carry the r<rid> id).
@@ -252,11 +254,12 @@ test("fold-owned carrier (acp_summary, no rid) is NOT re-entered by the record-l
         stampedRow(4, '{"id":"r4","role":"user","text":"a"}'),
         carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),
     ];
-    // A later normal turn re-renders the SAME carrier (stable msgid + bytes,
-    // still no rid) plus one genuinely-new message after the fold.
+    // A later normal turn re-renders the SAME carrier — now carrying its booked rid
+    // (the kernel stamps block.carrierRid onto it as ledgerSeq, #9004) — plus one
+    // genuinely-new message after the fold.
     const next: EgressViewRow[] = [
         stampedRow(4, '{"id":"r4","role":"user","text":"a"}', { declaredRid: 4 }),
-        carrierRow("acp_summary_b1", carrierBytes),
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),
         freshRow('{"id":"","role":"user","text":"new"}'),
     ];
     const ops = upsertEgressRows(prev, next, 5);
@@ -279,13 +282,13 @@ test("a fold session does NOT accumulate carriers across turns (#9003) — every
     const echo = (r: EgressViewRow): EgressViewRow => ({ ...r, declaredRid: r.rid });
     let carrierOps = 0;
     for (let turn = 0; turn < 5; turn++) {
-        // Kernel re-render: the real row, the carrier at its fold position (no
-        // rid), every message after the fold (echoed with its rid), then this
-        // turn's new message.
+        // Kernel re-render: the real row, the carrier at its fold position
+        // (carrying its booked rid via ledgerSeq, #9004), every message after the
+        // fold (echoed with its rid), then this turn's new message.
         const afterFold = ledger.filter(r => typeof r.rid === "number" && r.rid > 5);
         const next: EgressViewRow[] = [
             echo(ledger.find(r => r.rid === 4)!),
-            carrierRow(carrierMsgid, carrierBytes),
+            carrierRow(carrierMsgid, carrierBytes, { rid: 5 }),
             ...afterFold.map(echo),
             freshRow(`{"id":"","role":"user","text":"m${turn}"}`),
         ];
@@ -311,7 +314,7 @@ test("the fold-owned carrier produces NO op of any type (I, U, or D) across turn
         const afterFold = ledger.filter(r => typeof r.rid === "number" && r.rid > 5);
         const next: EgressViewRow[] = [
             echo(ledger.find(r => r.rid === 4)!),
-            carrierRow(carrierMsgid, carrierBytes),
+            carrierRow(carrierMsgid, carrierBytes, { rid: 5 }),
             ...afterFold.map(echo),
             freshRow(`{"id":"","role":"user","text":"m${turn}"}`),
         ];
@@ -330,10 +333,13 @@ test("the fold-owned carrier produces NO op of any type (I, U, or D) across turn
     assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, "exactly one carrier survives every turn");
 });
 
-test("duplicate carrier msgid (fork): a re-rendered carrier re-binds to the MOST-RECENTLY booked occurrence, so rows after it anchor there and not the stale one (#9003)", () => {
+test("a forked carrier binds to the branch's booked rid (ledgerSeq), so rows after it anchor there and not the stale branch's (#9003 / #9004)", () => {
     const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
     // A fork booked acp_summary_b1 twice: rid 5 (an earlier branch) and rid 50
-    // (the continuing branch). Both persist; the carrier re-renders with no rid.
+    // (the continuing branch). Both persist. The continuing branch's block carries
+    // carrierRid=50 (ledgerSeq), so the re-rendered carrier carries rid 50 and
+    // binds BY RID to the continuing branch — not the stale one. The retired
+    // msgid last-wins lookup #9016 left is gone; the carrier's own rid decides.
     const prev: EgressViewRow[] = [
         stampedRow(4, '{"id":"r4","role":"user","text":"a"}'),
         carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),
@@ -341,7 +347,7 @@ test("duplicate carrier msgid (fork): a re-rendered carrier re-binds to the MOST
     ];
     const next: EgressViewRow[] = [
         stampedRow(4, '{"id":"r4","role":"user","text":"a"}', { declaredRid: 4 }),
-        carrierRow("acp_summary_b1", carrierBytes),
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 50 }),
         freshRow('{"id":"","role":"user","text":"new"}'),
     ];
     const ops = upsertEgressRows(prev, next, 50);
@@ -350,7 +356,7 @@ test("duplicate carrier msgid (fork): a re-rendered carrier re-binds to the MOST
     assert.equal(countType(ops, "D"), 0, "the record-leg upsert never emits D");
     const i = ops[0] as InsertOp;
     assert.equal(i.typeTag, "text", "the one op is the new message, not a carrier");
-    assert.equal(i.after, 50, "last-wins: rows after the carrier anchor on the most-recently booked carrier rid, not the stale one");
+    assert.equal(i.after, 50, "rows after the carrier anchor on the branch's booked carrier rid (50), not the stale one");
     assert.equal(i.rid, 51, "the new message takes the number above the frontier");
 });
 
@@ -362,11 +368,14 @@ test("an UNBOOKED carrier (a fold path that does not book: preflight / loop-core
     assert.equal((ops1[0] as InsertOp).typeTag, "acp_summary");
     let ledger = egressReplay([], ops1, "s");
     assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, "the carrier is on the ledger from turn 1");
-    // Turn 2+: now in prevByMsgid → skipped; only genuinely-new rows enter.
+    // Turn 2+: the booked carrier's rid was written back (block.carrierRid via
+    // sync, #9004), so the re-rendered carrier carries it and binds BY RID — only
+    // genuinely-new rows enter.
+    const bookedCarrierRid = (ops1[0] as InsertOp).rid;
     let carrierOps = 0;
     for (let turn = 0; turn < 3; turn++) {
         const next: EgressViewRow[] = [
-            carrierRow("acp_summary_b1", carrierBytes),
+            carrierRow("acp_summary_b1", carrierBytes, { rid: bookedCarrierRid }),
             freshRow(`{"id":"","role":"user","text":"m${turn}"}`),
         ];
         const frontier = Math.max(...ledger.map(r => r.rid ?? 0));
@@ -419,9 +428,10 @@ test("a mid-view carrier (rid ABOVE the tail's) binds by VIEW POSITION, not nume
         stampedRow(3, '{"id":"r3","role":"user","text":"c"}'),            // position 1
         stampedRow(4, '{"id":"r4","role":"user","text":"d"}'),            // position 2 = tail (rid 4)
     ];
-    // A later normal turn re-renders the SAME carrier (no rid) + echoed rows + one new message.
+    // A later normal turn re-renders the SAME carrier (carrying its booked rid via
+    // ledgerSeq, #9004) + echoed rows + one new message.
     const next: EgressViewRow[] = [
-        carrierRow("acp_summary_b1", carrierBytes),                       // no rid (kernel re-render)
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),           // booked rid (ledgerSeq)
         stampedRow(3, '{"id":"r3","role":"user","text":"c"}', { declaredRid: 3 }),
         stampedRow(4, '{"id":"r4","role":"user","text":"d"}', { declaredRid: 4 }),
         freshRow('{"id":"","role":"user","text":"e"}'),
@@ -489,7 +499,7 @@ test("the cutoff falls back to the NUMERIC compare when the cutoff row is retire
         stampedRow(3, '{"id":"r3","role":"user","text":"c"}'),            // position 1
     ];
     const next: EgressViewRow[] = [
-        carrierRow("acp_summary_b1", carrierBytes),                       // kernel re-render, no rid
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),           // booked rid (ledgerSeq)
         stampedRow(3, '{"id":"r3","role":"user","text":"c CHANGED"}', { declaredRid: 3 }),
     ];
     const ops = upsertEgressRows(prev, next, 5, { matchCutoffRid: 4 });
@@ -551,10 +561,11 @@ test("a STAMPED ledger carrier still binds by its booked rid, and the stamped→
         carrierRow("acp_summary_b1", stampedCarrierBytes, { rid: 5 }),       // position 0, STAMPED bytes
         stampedRow(4, '{"id":"r4","role":"user","text":"d"}'),               // position 1 = tail (rid 4)
     ];
-    // A later normal turn re-renders the SAME carrier — untagged (the kernel never
-    // tags it) — plus one genuinely-new message after the fold.
+    // A later normal turn re-renders the SAME carrier — carrying its booked rid
+    // (ledgerSeq, #9004) and untagged (the kernel never tags it) — plus one
+    // genuinely-new message after the fold.
     const next: EgressViewRow[] = [
-        carrierRow("acp_summary_b1", carrierBytes),                          // no rid, untagged
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),               // booked rid, untagged
         stampedRow(4, '{"id":"r4","role":"user","text":"d"}', { declaredRid: 4 }),
         freshRow('{"id":"","role":"user","text":"new"}'),
     ];
@@ -584,9 +595,10 @@ test("a STAMPED ledger carrier still binds by its booked rid, and the stamped→
 // no longer in the live view (retired), and the carrier's booked rid sits above
 // that stale base, so the numeric fallback rejects the bind. Re-minting would
 // re-open #9003's accumulation loop (the upsert emits no D, so the old booked row
-// stays, prevByMsgid re-picks it, rejected again, +1 carrier/turn — the
-// 266-carrier/0-D ledger → prompt-cache death). The #9004 skip fallback holds the
-// carrier at its booked rid instead. This test pins the two-turn immunity.
+// stays, the carrier's ledgerSeq points at it again, rejected again, +1
+// carrier/turn — the 266-carrier/0-D ledger → prompt-cache death). The #9004 skip
+// fallback holds the carrier at its booked rid instead. This test pins the
+// two-turn immunity.
 
 test("a REJECTED carrier (stale-cutoff window: the cutoff row is retired and the carrier's booked rid sits above it) does NOT accumulate across turns — the #9004 skip fallback holds it at its booked rid instead of re-minting every turn (#9004)", () => {
     const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
@@ -598,11 +610,12 @@ test("a REJECTED carrier (stale-cutoff window: the cutoff row is retired and the
         carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),   // position 0, booked rid 5
     ];
     const next: EgressViewRow[] = [
-        carrierRow("acp_summary_b1", carrierBytes),               // kernel re-render, no rid
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),   // booked rid (ledgerSeq)
     ];
-    // Turn 1: the carrier recovers rid 5, the bind is rejected (5 > stale cut 4,
-    // cutPos undefined), and the skip fallback holds it — NO fresh I, the booked
-    // row is left intact. Without the skip fallback this mints a fresh I (++rid).
+    // Turn 1: the carrier carries its booked rid 5 (ledgerSeq), the bind is
+    // rejected (5 > stale cut 4, cutPos undefined), and the skip fallback holds it
+    // — NO fresh I, the booked row is left intact. Without the skip fallback this
+    // mints a fresh I (++rid).
     const ops1 = upsertEgressRows(prev, next, 5, { matchCutoffRid: 4 });
     assert.equal(countType(ops1, "I"), 0, `a rejected carrier must NOT re-mint (skip fallback), got ${JSON.stringify(ops1)}`);
     assert.equal(countType(ops1, "D"), 0, "the record-leg upsert never emits D");
@@ -632,10 +645,11 @@ test("a fresh row immediately AFTER a bound carrier chains onto the carrier's bo
     const prev: EgressViewRow[] = [
         carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),   // position 0, booked rid 5
     ];
-    // A later turn re-renders the carrier (no rid) followed IMMEDIATELY by a
-    // genuinely-new message — nothing sits between them in the view.
+    // A later turn re-renders the carrier (carrying its booked rid via ledgerSeq,
+    // #9004) followed IMMEDIATELY by a genuinely-new message — nothing sits
+    // between them in the view.
     const next: EgressViewRow[] = [
-        carrierRow("acp_summary_b1", carrierBytes),               // kernel re-render, no rid
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),   // booked rid (ledgerSeq)
         freshRow('{"id":"","role":"user","text":"new"}'),         // the row right after the carrier
     ];
     const ops = upsertEgressRows(prev, next, 5);
@@ -648,4 +662,80 @@ test("a fresh row immediately AFTER a bound carrier chains onto the carrier's bo
     assert.equal(iOps[0].after, 5, `the fresh row after the carrier anchors to the carrier's booked rid (5), got after=${iOps[0].after}`);
     // And it lands ABOVE the frontier — the carrier's number is never reused.
     assert.ok(iOps[0].rid > 5, `the fresh row takes a rid above the carrier's (frontier 5), got rid=${iOps[0].rid}`);
+});
+
+// ── #9004 / review P2-1: the ledgerSeq STEADY STATE — a carrier that CARRIES its
+// booked rid (stamped from block.carrierRid by buildEgressViewRows) binds BY RID as
+// an ordinary flow row. This is THE path every carrier now takes (the msgid-keyed
+// lookup #9016 left is gone); it pins what syncCarrierRidsFromLedger + ledgerSeq
+// produce: the carrier is a first-class flow row, no special case.
+test("a carrier carrying its booked rid via ledgerSeq binds BY RID as an ordinary flow row — no re-mint and the flow continuing through it (#9004 steady state)", () => {
+    const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
+    // The fold booked the carrier at rid 5. On a later turn the kernel re-renders it
+    // and buildEgressViewRows stamps the booked rid from block.carrierRid (ledgerSeq),
+    // so `next`'s carrier row carries rid 5 — it is NOT rid-less.
+    const prev: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),   // booked row, rid 5
+    ];
+    const next: EgressViewRow[] = [
+        carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),   // ledgerSeq-derived rid 5
+        freshRow('{"id":"","role":"user","text":"new"}'),         // a new message follows
+    ];
+    const ops = upsertEgressRows(prev, next, 5);
+    // The carrier binds BY RID (r.rid set → it is an ordinary flow row). It does
+    // NOT re-enter. Only the genuinely-new message enters as a fresh I.
+    const iOps = ops.filter(o => o.type === "I") as InsertOp[];
+    assert.equal(iOps.length, 1, `only the new message enters; the ledgerSeq carrier binds by rid, got ${JSON.stringify(ops)}`);
+    assert.equal(iOps[0].typeTag, "text", "the one I is the new message, not the carrier");
+    assert.equal(iOps[0].after, 5, "the new message chains onto the carrier's booked rid");
+    assert.equal(countType(ops, "D"), 0, "the record-leg upsert never emits D");
+    // Ledger: exactly ONE carrier, still at its booked rid — no second carrier, no re-mint.
+    const ledger = egressReplay(prev, ops, "s");
+    assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier, got ${ledger.filter(r => r.type === "acp_summary").length}`);
+    assert.equal(ledger.find(r => r.type === "acp_summary")!.rid, 5, "the carrier is still at its booked rid");
+});
+
+// A minimal CompressionBlock for the carrier-rid write-back test (#9004).
+function mkBlock(blockId: string, overrides: Partial<CompressionBlock> = {}): CompressionBlock {
+    return {
+        blockId, runId: "carrier-rid-sync", tier: 1, summary: `summary ${blockId}`,
+        directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+        compressedTokens: 100, createdAt: Date.parse("2026-11-01T00:00:00Z"), survivedCount: 0,
+        generation: "young", active: true, ...overrides,
+    };
+}
+
+test("syncCarrierRidsFromLedger writes the booked carrier rid back onto the block, idempotently, with guards (#9004)", () => {
+    // A just-folded / legacy block: no carrierRid yet.
+    const session = createSession("carrier-rid-sync");
+    session.state.blocks = [mkBlock("b1")];
+    // The fold's booked view carries the carrier at its fresh rid.
+    const view: EgressViewRow[] = [
+        { type: "acp_summary", msgid: "acp_summary_b1", rid: 5, tokens: 20, bytes: "{}", role: "system", direction: "req" },
+    ];
+    syncCarrierRidsFromLedger(session, view);
+    assert.equal(session.state.blocks[0].carrierRid, 5, "the booked rid is written back onto the block");
+
+    // Idempotent: re-syncing the same booked rid is a no-op (no churn).
+    syncCarrierRidsFromLedger(session, view);
+    assert.equal(session.state.blocks[0].carrierRid, 5, "idempotent — the rid is unchanged");
+
+    // A re-fold books a NEW rid: the block follows it.
+    syncCarrierRidsFromLedger(session, [
+        { type: "acp_summary", msgid: "acp_summary_b1", rid: 9, tokens: 20, bytes: "{}", role: "system", direction: "req" },
+    ]);
+    assert.equal(session.state.blocks[0].carrierRid, 9, "a re-fold's new booked rid overwrites");
+
+    // Guards never clobber a booked rid: rid 0 / negative, non-carrier rows, unknown blockId.
+    syncCarrierRidsFromLedger(session, [
+        { type: "acp_summary", msgid: "acp_summary_b1", rid: 0, tokens: 0, bytes: "{}", role: "system", direction: "req" },
+        { type: "acp_summary", msgid: "acp_summary_b1", rid: -3, tokens: 0, bytes: "{}", role: "system", direction: "req" },
+        { type: "text", msgid: "", rid: 11, tokens: 0, bytes: "{}", role: "user", direction: "req" },
+        { type: "acp_summary", msgid: "acp_summary_nosuch", rid: 12, tokens: 0, bytes: "{}", role: "system", direction: "req" },
+    ]);
+    assert.equal(session.state.blocks[0].carrierRid, 9, "guards (rid<1, non-carrier, unknown block) never overwrite");
+
+    // Empty view is a no-op.
+    syncCarrierRidsFromLedger(session, []);
+    assert.equal(session.state.blocks[0].carrierRid, 9, "empty view is a no-op");
 });
