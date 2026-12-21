@@ -121,7 +121,7 @@ function inferWireProtocol(path: string): "openai" | "responses" | "google" | nu
 // non-JSON and event:/comment keep-alive lines pass through), preserves the
 // write() backpressure boolean on flush, and flushes a trailing partial frame
 // on end(). Installs over res.write/res.end only for v1 responses.
-function installV1ResponseFramer(res: http.ServerResponse): void {
+function installV1ResponseFramer(res: http.ServerResponse, promptTokenFloor?: number): void {
     let buf = "";
     const origWrite = res.write.bind(res);
     const origEnd = res.end.bind(res);
@@ -129,7 +129,7 @@ function installV1ResponseFramer(res: http.ServerResponse): void {
         let out = "";
         let idx: number;
         while ((idx = buf.indexOf("\n\n")) >= 0) {
-            out += wrapV1SseFrame(buf.slice(0, idx)) + "\n\n";
+            out += wrapV1SseFrame(buf.slice(0, idx), promptTokenFloor) + "\n\n";
             buf = buf.slice(idx + 2);
         }
         return out;
@@ -145,7 +145,7 @@ function installV1ResponseFramer(res: http.ServerResponse): void {
     // SSE frame (has a data: line) or a whole non-streaming JSON body — wrap
     // accordingly so neither leaks to the client un-enveloped.
     const wrapChunk = (s: string): string =>
-        /(^|\n)\s*data:/.test(s) ? wrapV1SseFrame(s) : wrapV1ResponseJson(s);
+        /(^|\n)\s*data:/.test(s) ? wrapV1SseFrame(s, promptTokenFloor) : wrapV1ResponseJson(s, promptTokenFloor);
     res.write = ((chunk?: unknown, a?: unknown, b?: unknown): boolean => {
         const cb = pickCb(a, b);
         if (chunk == null) {
@@ -377,6 +377,7 @@ async function forwardCaptured(
     throttleModelHint?: string,
     onWireBody?: (body?: Buffer | string) => void,
     releaseRequestInput?: () => void,
+    v1ClientPromptTokenFloor?: number,
 ): Promise<void> {
     // #4861: persistence answers "did the upstream turn finish?", not "is the
     // client socket still open?" — a client that hangs up on the terminal frame
@@ -393,7 +394,7 @@ async function forwardCaptured(
     // blocks, and the body's closures reference \`prepared\` and must keep it.
     const completion = { done: false };
     try {
-        await forwardCapturedInner(req, res, opts, body, prepared, core, config, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModelHint, onWireBody, releaseRequestInput, reply, completion);
+        await forwardCapturedInner(req, res, opts, body, prepared, core, config, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModelHint, onWireBody, releaseRequestInput, reply, completion, v1ClientPromptTokenFloor);
     } finally {
         try { reply?.finalizeStream(completion.done); } catch (err) {
             loggerLog("error", `[egress] deferred finalize fault: ${err instanceof Error ? err.message : String(err)}`);
@@ -422,6 +423,7 @@ async function forwardCapturedInner(
      *  stream-completion flag the hook lanes set. */
     reply?: ReturnType<typeof createHandoffReply> | undefined,
     completion: { done: boolean } = { done: false },
+    v1ClientPromptTokenFloor?: number,
 ): Promise<void> {
     const forwardStartedAt = Date.now();
     const hostOwnsTruncationRecovery = req.headers[BILI_HOST_RECOVERY_OWNER_HEADER] === BILI_HOST_RECOVERY_OWNER_OMP;
@@ -2528,7 +2530,7 @@ async function forwardCapturedInner(
     // (including bili's synthesized acp_status / Compressed markers) into the
     // {"response":...} envelope Antigravity's language_server requires.
     if (v1Active && prepared !== null) {
-        installV1ResponseFramer(res);
+        installV1ResponseFramer(res, v1ClientPromptTokenFloor);
         if (responseBody) responseBody = v1UnwrapStream(responseBody);
     }
     // We only rewrite when THIS request actually had the compress tool

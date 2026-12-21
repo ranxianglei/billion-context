@@ -67,7 +67,7 @@ import { DecompressedTooLargeError, decodeRequestBody, IngestBodyTooLargeError }
 import { matchModelEndpoint } from "../model-endpoints.js";
 import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
-import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
+import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal, V1_CLIENT_INLINE_MEDIA_COMPACT_BYTES, v1InboundInlineMediaBytes } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
@@ -1111,6 +1111,7 @@ async function handleRequest(
     let v1Meta: Record<string, unknown> | undefined;
     let v1Model: string | undefined;
     let v1ConvId: string | undefined;
+    let v1InboundMediaBytes = 0;
     if (protocol === "google" && parsed !== null && isV1InternalRequest(urlPath, parsed)) {
         const unwrapped = unwrapV1Internal(parsed as Record<string, unknown>);
         parsed = unwrapped.inner;
@@ -1122,7 +1123,8 @@ async function handleRequest(
             await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
             return;
         }
-        log("debug", `v1internal envelope unwrapped (model=${v1Model ?? "?"} convId=${v1ConvId ?? "none"})`);
+        v1InboundMediaBytes = v1InboundInlineMediaBytes(unwrapped.inner);
+        log("debug", `v1internal envelope unwrapped (model=${v1Model ?? "?"} convId=${v1ConvId ?? "none"} mediaBytes=${v1InboundMediaBytes})`);
     }
     // #1295: declared commandcode endpoints wrap an openai-completions-shaped
     // conversation in a nested CLI envelope ({params{...}}). Unwrap it here so
@@ -4350,10 +4352,18 @@ async function handleRequest(
                     affinityMessagesCache = null;
                     runPreparedPipeline = undefined;
                 };
+                let v1ClientPromptTokenFloor: number | undefined;
+                if (v1Meta !== undefined && !countTokens && v1InboundMediaBytes >= V1_CLIENT_INLINE_MEDIA_COMPACT_BYTES) {
+                    const v1Window = resolvedNativeWindow ?? nativeWindow ?? reqConfig.modelContextLimit ?? 1_000_000;
+                    v1ClientPromptTokenFloor = Math.ceil(v1Window * 0.95);
+                    session.metadata.v1ClientCheckpointArmedAt = Date.now();
+                    markDirty(session);
+                    log("warn", `[${session.id}] [v1internal] inbound inline media ${(v1InboundMediaBytes / 1_048_576).toFixed(2)} MiB >= 18 MiB; reporting promptTokenCount floor ${v1ClientPromptTokenFloor} to trigger client checkpoint before 24 MiB cap`);
+                }
                 try {
                     await forward(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
                         logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound);
-                    }, releaseRequestInput);
+                    }, releaseRequestInput, v1ClientPromptTokenFloor);
                 } finally {
                     // Transport failures and locally forged replies can return
                     // before the upstream response boundary.
