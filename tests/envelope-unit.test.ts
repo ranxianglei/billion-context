@@ -18,6 +18,7 @@ import {
     envelopeGateOn,
     EnvelopeRejectError,
     parseEnvelope,
+    persistAckBase,
     type Envelope,
 } from "../src/server/envelope.js";
 import { _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
@@ -550,6 +551,40 @@ test("buildAck: no store / empty flow -> undefined (no boundary — a fresh sess
         assert.equal(buildAck(SID), undefined);
     } finally {
         restore();
+        _resetStoreForTest();
+    }
+});
+
+test("buildAck does not persist the base; persistAckBase does (#8833 aborted-turn desync)", () => {
+    // buildAck runs at prepare time, before the upstream reply exists.
+    // Persisting there advanced the stored base on turns whose ack header
+    // never reached the client (aborted / non-2xx), so the next append
+    // echoed the stale base it actually held and ate a spurious
+    // envelope_base_mismatch. The base must move only when the relay
+    // commits the ack header on a 2xx response (persistAckBase).
+    const persisted: number[] = [];
+    const fake = {
+        egressStateMaxSeq: () => 99,
+        egressStateView: () => [{ msgid: "u1", rid: 10 }, { msgid: "a1", rid: 11 }],
+        getEgressBaseRid: () => persisted.length > 0 ? persisted[persisted.length - 1]! : null,
+        setEgressBaseRid: (_sid: string, rid: number) => { persisted.push(rid); },
+        egressFlowRowsUpToRid: () => null,
+        closeQuietly: () => undefined,
+    };
+    _setStoreForTest({
+        egressOpLogStore: () => fake,
+        closeQuietly: () => undefined,
+        setSessionCommitListener: (_fn: unknown) => undefined,
+    } as never);
+    try {
+        const ack = buildAck(SID);
+        assert.equal(ack, "11");
+        assert.deepEqual(persisted, [], "prepare-time buildAck must not advance the stored base");
+        persistAckBase(SID, ack!);
+        assert.deepEqual(persisted, [11], "delivery-time persist advances the stored base");
+        persistAckBase(SID, "not-a-rid");
+        assert.deepEqual(persisted, [11], "a malformed ack never persists");
+    } finally {
         _resetStoreForTest();
     }
 });

@@ -79,6 +79,7 @@ import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
+import { ENV_ACK_HEADER, persistAckBase } from "./envelope.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 import { prependAcpTagToWire } from "./acp-tag-wire.js";
 
@@ -2223,7 +2224,16 @@ async function forwardCapturedInner(
         // beforeSend), but any client may adopt the header directly.
         if (prepared !== null) respHeaders["x-bili-session"] = prepared.session.id;
         // #5418: the prepare lane's own success-response headers (watermark seq stamp).
-        if (prepared !== null && prepared.responseExtraHeaders !== undefined) Object.assign(respHeaders, prepared.responseExtraHeaders);
+        if (prepared !== null && prepared.responseExtraHeaders !== undefined) {
+            Object.assign(respHeaders, prepared.responseExtraHeaders);
+            // #8833: the stored egress base advances only now — the ack
+            // header is being committed on this 2xx response, the same
+            // event the client records it from. Persisting at prepare
+            // time (buildAck) desynced aborted/non-2xx turns whose ack
+            // never reached the client.
+            const ack = prepared.responseExtraHeaders[ENV_ACK_HEADER];
+            if (typeof ack === "string" && ack.length > 0) persistAckBase(prepared.session.id, ack);
+        }
         res.writeHead(upstream.status, respHeaders);
     }
     // #4204: a resolved response preserves the existing account-hold recovery

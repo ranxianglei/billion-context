@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { recordEgressTurn, type EgressSourceMsg } from "../src/storage/egress-record.ts";
-import { parseEnvelope, buildAck } from "../src/server/envelope.js";
+import { parseEnvelope, buildAck, persistAckBase } from "../src/server/envelope.js";
 import { _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
 
 process.env.NODE_ENV = "test";
@@ -191,18 +191,19 @@ test("fold + the FULL handshake chain on the real store: parse → prefix scan �
     } as never);
     try {
         const S = "s8753-chain";
-        // The sessions row the session API would have created: buildAck
-        // persists the base with an UPDATE on sessions — without the row it
+        // The sessions row the session API would have created: persistAckBase
+        // writes the base with an UPDATE on sessions — without the row it
         // matches 0 rows and silently persists nothing.
         {
             const db = new DatabaseSync(join(dir, "index.db"));
             db.prepare("INSERT INTO sessions (session_id, created_at, updated_at) VALUES (?, ?, ?)").run(S, 1_000, 1_000);
             db.close();
         }
-        // Turn 1: u1, a1, u2 — acked exactly like a successful turn (buildAck
-        // persists the base on the sessions row).
+        // Turn 1: u1, a1, u2 — acked exactly like a successful turn (the relay
+        // persists the base when it commits the ack header, #8833).
         record(store, S, [M("u1", "one"), M("a1", "assistant-one", "assistant"), M("u2", "two")]);
         const ack1 = buildAck(S);
+        if (ack1) persistAckBase(S, ack1); // relay delivery (#8833)
         assert.ok(ack1, "turn 1 acks");
         const base1 = Number(ack1!);
         assert.equal(store.getEgressBaseRid(S), base1, "the ack persisted the base");
@@ -211,6 +212,7 @@ test("fold + the FULL handshake chain on the real store: parse → prefix scan �
         // flow shape (D + I carrier + I new) a production fold leaves behind.
         record(store, S, [M("acp_summary_b1", "summary of u1, a1, u2"), M("u3", "three")]);
         const ack2 = buildAck(S);
+        if (ack2) persistAckBase(S, ack2); // relay delivery (#8833)
         assert.ok(ack2, "the post-fold turn acks");
         const base2 = Number(ack2!);
         assert.ok(base2 > base1, "the base advanced past the fold");
@@ -236,6 +238,7 @@ test("fold + the FULL handshake chain on the real store: parse → prefix scan �
         // prepare() would now record the tail turn and ack it.
         record(store, S, [M("acp_summary_b1", "summary of u1, a1, u2"), M("u3", "three"), M("u4", "four")]);
         const ack3 = buildAck(S);
+        if (ack3) persistAckBase(S, ack3); // relay delivery (#8833)
         assert.ok(ack3, "the tail turn acks");
         const base3 = Number(ack3!);
         assert.ok(base3 > base2, "the tail turn acked a further base");
