@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
-import { stampEgressSeqs, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
+import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
@@ -1632,14 +1632,10 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     if (conversation.length === 0) return null;
     const rebuilt = rebuildCoreFromLog(conversation);
     if (!rebuilt) return null;
-    return rebuilt.map((m, i) => {
-        // The carrier keeps its kernel identity (acp_summary_bN) — never re-key it to
-        // r<rid>: it has no rid-backed ref, and re-keying would mint a fake identity that
-        // forkSnapshot's byRaw check would then reject.
-        if (conversation[i]!.type === "acp_summary") return m;
-        const kernelId = `r${conversation[i]!.rid}`;
-        return m.id === kernelId ? m : { ...m, id: kernelId };
-    });
+    // #9052: bake the flow's STRUCTURED rid (row.rid) onto the rebuilt
+    // conversation at source — the record leg binds rows BY RID and the
+    // fold's attestation reads message.ledgerSeq. See stampFlowNumbers.
+    return stampFlowNumbers(rebuilt, conversation);
 }
 
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
@@ -2788,15 +2784,12 @@ export async function handlePluginTool(
             // state instead of a stale/empty window.
             const mem = session.transient?.pluginMessages;
             const rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
-            // #7439 follow-up (C6): egress-on sessions number their live
-            // messages in the op log (the renumbered citation space — the
-            // system row holds 0). Stamp
-            // that space onto the fold's cores BEFORE the kernel runs — the
-            // same way the four wire lanes stamp their processTurn input.
-            // The kernel attests a fold block's startSeq/endSeq only from
-            // cores that carry ledgerSeq; without this, a plugin-channel fold
-            // on an egress-on session lands an unattested block ([-1,-1]).
-            const messages = stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, rawMessages);
+            // #9052: this raw window is tool CONTEXT, not the fold's attested
+            // input — the fold numbers its cores from compressMessages below,
+            // which is the egress flow with each row's STRUCTURED rid baked at
+            // source (stampFlowNumbers). A stamp here could only ever number
+            // rows the flow had already recorded, so this passes through as-is.
+            const messages = rawMessages;
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
@@ -2818,8 +2811,9 @@ export async function handlePluginTool(
                     // (mem.original = the swap result) carries PRE-RECORD ids for
                     // the messages that joined the conversation after the last
                     // snapshot — the flow stores them as r<rid>, but the window
-                    // still holds their content-hash id, so stampEgressSeqs cannot
-                    // match them and the kernel treats those refs as dangling
+                    // still holds their content-hash id, so no id-keyed stamp can
+                    // match them (the flow's STRUCTURED rid is baked at source —
+                    // #9052), and the kernel treats those refs as dangling
                     // ("no longer back any visible message") and refuses any range
                     // spanning them. Read the normative post-record flow instead:
                     // the same dense, kernel-aligned conversation (r<rid> ids, no
@@ -2829,11 +2823,22 @@ export async function handlePluginTool(
                     // never fold against the processed outbound view, which on the
                     // Responses wire carries synthetic acp_turn_sep_* separators).
                     const egressSource = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
+                    if (session.metadata.egressAuthority === true && (!egressSource || egressSource.length === 0)) {
+                        // #9052: the raw window's pre-record hash-id rows carry no rid —
+                        // they stay unstamped, so any range spanning them stays unattested.
+                        // Make the degradation visible instead of silent (rule 0).
+                        deps.log("warn", `[${session.id}] [plugin] egress flow unavailable for the compress window — falling back to the raw plugin window; pre-record hash-id rows stay unstamped and ranges spanning them stay unattested`);
+                    }
                     const src = egressSource && egressSource.length > 0
                         ? egressSource
                         : (mem && mem.original.length > 0 ? mem.original : undefined);
                     if (!src || src.length === 0) return undefined;
-                    return stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, src);
+                    // #9052: the egress flow has each row's STRUCTURED rid baked
+                    // at source (stampFlowNumbers), so it comes back numbered.
+                    // The raw-window fallback has no structured rid to bake — it
+                    // passes through as-is (honestly unattested; ranges spanning
+                    // its pre-record hash-id rows stay unattested).
+                    return src;
                 })(),
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
@@ -2866,7 +2871,11 @@ export async function handlePluginTool(
                 const foldStore = getStore()?.egressOpLogStore();
                 const foldSrc = egressOpLogSource(session);
                 if (foldStore && foldSrc && foldSrc.length > 0) {
-                    const foldMessages = stampEgressSeqs(foldStore, session.id, foldSrc);
+                    // #9052: foldSrc comes from egressOpLogSource, which bakes the
+                    // flow's STRUCTURED rid at source (stampFlowNumbers) — the
+                    // kernel attests the fold block from those stamps, no table
+                    // and no id parsing.
+                    const foldMessages = foldSrc;
                     const turn = deps.core.processTurn({
                         messages: foldMessages,
                         state: session.state,
