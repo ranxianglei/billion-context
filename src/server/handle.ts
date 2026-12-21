@@ -55,7 +55,7 @@ import { resetThreadTailTracking } from "./thread-tracking.js";
 import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
-import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
+import { comparableHistory, consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
 import { evaluateChain, extractChainCarriers } from "../chain-checkpoint.js";
 import { BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, isLoopbackAddress, normalizeUpstreamOrigin, provenCompletionReserve, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, type WireProtocol } from "../util.js";
@@ -1069,7 +1069,29 @@ async function handleRequest(
     if (!featureEnabled("passDshExtensions")) parsed = withoutDshClientExtensions(parsed);
     // Capture the raw-wire verdict before unwrapping or preparing can mutate
     // parsed. Only these scalars are needed for the post-forward bookkeeping.
-    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, streamed?.wireHash) : undefined;
+    // #8966 deferred arm: `parsed` is the synth marker (conversation array =
+    // null), so preparePluginWireMetadata cannot read comparability off it.
+    // Compute the verdict from the real wire's delta element spans — the
+    // post-anchor tail; the pre-anchor head is the already-booked ledger prefix
+    // (vetted when it arrived as a tail in an earlier turn) — and hand it over
+    // as the deferred override.
+    let incrComparable: boolean | undefined;
+    if (incrHit !== undefined) {
+        try {
+            const deltaEls: unknown[] = [];
+            for (const span of incrHit.elementSpans.slice(incrHit.anchorIndex + 1)) {
+                deltaEls.push(JSON.parse(incrHit.body.sliceText(span.start, span.end)));
+            }
+            incrComparable = comparableHistory(deltaEls);
+        } catch (err) {
+            // #9044: a delta element we cannot parse means we cannot certify this
+            // turn as text-comparable — fail closed (the fork gate refuses) rather
+            // than guess, and log so the degradation is not silent.
+            log("warn", `[incr-comparable] delta element parse failed (${err instanceof Error ? err.message : String(err)}) — treating the turn as non-comparable (fail-closed, #9044)`);
+            incrComparable = undefined;
+        }
+    }
+    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, streamed?.wireHash, incrComparable) : undefined;
     // Only Claude Code answers the decline by dropping threads. It defers MCP tools behind tool
     // search, so its bili MCP registration (keyed by its session id) counts when the tools are off the wire.
     const ccSessionId = req.headers["x-claude-code-session-id"];

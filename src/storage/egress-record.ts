@@ -918,7 +918,7 @@ function egressStripLeadingTagText(text: string): string {
  *  id (h_ / acp_flow / r<rid>) — an echoed line re-hashed by the kernel differs
  *  from the ledger row only in that transient fingerprint (a res row's id is
  *  r<rid>; the echo's is whatever the kernel minted). */
-function egressEchoContentEq(a: string, b: string): boolean {
+export function egressEchoContentEq(a: string, b: string): boolean {
     const normalize = (raw: string): string | undefined => {
         let p: unknown;
         try { p = JSON.parse(raw); } catch { return undefined; }
@@ -926,6 +926,15 @@ function egressEchoContentEq(a: string, b: string): boolean {
         const rec = { ...(p as Record<string, unknown>) };
         const id = rec.id;
         if (typeof id === "string" && (EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
+        // The kernel re-stamps these volatile sidecar fields per request (the
+        // citation renderer mints `ts` at first sight and re-renders wireIndex /
+        // ledgerSeq), and none of them is message content — an echoed line that
+        // re-renders through the kernel must not differ from the ledger row on
+        // them, or the #8908 res-echo absorption never fires and the echo is
+        // booked as a fresh row. Aligns with EGRESS_SIDEKEY_DROP above.
+        delete rec.wireIndex;
+        delete rec.ts;
+        delete rec.ledgerSeq;
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
         return JSON.stringify(rec);
