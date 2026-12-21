@@ -352,9 +352,9 @@ export interface CompressionState {
    *  later turn keeps the outbound bytes stable when the token estimate
    *  fluctuates across the threshold (the #3691 full↔clipped oscillation was a
    *  mid-history rewrite on every request). Entries retire when their message
-   * leaves the resent view (folded/edited-away) and the whole latch resets on
-   *  the next successful fold (applyCompression) — after a fold the watermark
-   *  re-evaluates from scratch. Optional: pre-feature states have none (the
+   *  leaves the resent view, when its text changes behind the same ref, or
+   *  when a fold covers it (#8873) — a disjoint fold never restores an
+   *  unrelated clip. Optional: pre-feature states have none (the
    *  pre-latch node clipped from scratch each turn). */
   /** #3939 ③: emergency truncation latch entries (see above). Optional:
      pre-existing persisted states lack it. */
