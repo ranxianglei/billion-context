@@ -167,10 +167,10 @@ test("a base rid on an element's PART row still counts the element once (review 
         // element counts ONCE for alignment); u2 (after the anchor) excluded.
         const rows = store.egressFlowRowsUpToRid(S, baseRid);
         assert.deepEqual(rows, [
-            { msgid: "u1", partNum: null },
-            { msgid: "a4", partNum: null },
-            { msgid: "a4", partNum: 1 },
-        ], "the anchor row is the element's part row; its head rides with it");
+            { msgid: "u1", partNum: null, rid: 1 },
+            { msgid: "a4", partNum: null, rid: 2 },
+            { msgid: "a4", partNum: 1, rid: 3 },
+        ], "the anchor row is the element's part row; its head rides with it (rid per row since #8815)");
         assert.deepEqual(elementMsgids(rows), ["u1", "a4"], "the split element counts once, anchored on its part row");
     } finally {
         store.close();

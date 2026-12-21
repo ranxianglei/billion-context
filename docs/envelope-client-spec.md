@@ -184,20 +184,29 @@ sessions ship ONLY our fields — no vendor `messages`):
   superseding the old per-entry positional msgid scan): the recorded prefix
   is grouped into ELEMENTS (head rows; part rows fold into their element),
   the client branch is split into RUNS of equal element ids (`runsOfIds`),
-  and runs align to elements one-for-one — each run consumes
+  and runs align to elements as a subsequence (#8815) — each consumed run
   `min(run length, element row count)` entries, so an id run SHORTER than
   its element with a single entry rides the multi-block split (1 entry → M
   rows, every lane's contract), while a run LONGER than its element rides
   into the tail ONLY on the LAST element — a late-arriving tail item (a
   tool output that lands after its call ack, the #8732 extension form);
   the same over-length on a MIDDLE element is a 400. A recorded `""`
-  element matches any client id (wildcard). The `400
-  envelope_base_mismatch` fences (session spent): run ids diverge from a
-  recorded non-`""` element; FEWER runs than elements (a branch shorter
-  than the prefix — the client restarted or forked); a run shorter than
-  its element with more than one entry (dropped items inside the element);
-  a MIDDLE element whose run is longer than its recorded rows (items
-  dropped or the branch tampered with). The remainder past the
+  element matches any client id (wildcard) — unless the run belongs to a
+  later recorded element, in which case the `""` slot is the dropped one.
+  A recorded element absent from the whole remaining branch was dropped by
+  the host — snapshot/notice injections are superseded and
+  leave the model-visible branch by design while the flow prefix keeps
+  every recorded row (#8815). Such an element is retired (D rows) and the
+  walk resyncs on a later element — deletion WITH resync converges; the
+  resolution anchor is the last consumed element’s last row. The `400
+  envelope_base_mismatch` fences (session spent): a run diverging from a
+  recorded non-`""` element that still exists later in the branch
+  (insertion/reorder); a branch ENDING inside the recorded prefix
+  (trailing deletions with no resync — truncation/substituted suffix,
+  fork-shaped, so FEWER runs than elements still fences there); a run
+  shorter than its element with more than one entry (dropped items inside
+  the element); a MIDDLE element whose run is longer than its recorded
+  rows (items dropped or the branch tampered with). The remainder past the
   cut is appended (an all-recorded branch resolves to an empty-tail append
   — the idempotent retry path when the client never saw its ack). The
   prefix is the RAW element history: fold-retired elements STAY (the
@@ -338,10 +347,13 @@ for reviewers:
      session, so the client MUST NOT fall through to create.
    - **Branch SHRANK (`ack.count > entries.length`)**: the only case where
      `append` is impossible (the anchor is past the branch end) — the whole
-     shrunken branch rides the `base` handshake, whose prefix scan sees the
-     divergence and answers `400 envelope_base_mismatch` on a live ledger.
-     That is deliberate: a shrank branch means the client's view and the
-     server's ledger irreconcilably diverged (compaction/fork outside the
+     shrunken branch rides the `base` handshake, whose subsequence prefix
+     scan decides (#8815): a mid-branch deletion with a later resync
+     retires the dropped element(s) and resolves; a branch ending inside
+     the recorded prefix (truncation) answers
+     `400 envelope_base_mismatch` on a live ledger. That fence is
+     deliberate: a truncated branch means the client’s view and the
+     server’s ledger irreconcilably diverged (compaction/fork outside the
      protocol), the session is spent, and a new sid is the only way forward
      — a silent re-anchor is refused (owner ruling 2026-12-04, #7884: NO
      fallback).

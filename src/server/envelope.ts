@@ -531,19 +531,31 @@ export function checkBaseMatches(env: Envelope, sessionId: string): void {
  *       that entry. A recorded "" msgid is the idless/orphan/h_-degraded
  *       slot — it matches ANY run id, because those slots carry no
  *       client-observable identity to compare (§14: msgid OPTIONAL).
- *    4. rewrite to a plain append over the remainder (anchorRid = base rid,
- *       ids/entries sliced past the cut — entry-granular, exactly what the
- *       client's own shape() would have sent had it held the ack). The
- *       downstream append path — anchor resolution, replay fence, pin
- *       handoff, record, ack — is untouched. The rewrite carries NO base
- *       field: the echo check correctly skips (the client never had a base
- *       to echo).
- *  Never guesses (P1): unreadable ledger, unknown base rid, fewer runs than
- *  recorded elements, a run id ≠ its element's recorded msgid, items dropped
- *  inside an element, or a middle element running long (the branch skipped
- *  items the ledger moved past) → 400 envelope_base_mismatch; the session is
- *  spent, mint a new sid. A compacted or forked branch fails the alignment
- *  the same way: divergence is surfaced, never silently re-converged.
+ *       #8815: alignment is a SUBSEQUENCE, not a positional zip. Host history
+ *       is not append-only — plugin injections are superseded and dropped
+ *       from the model-visible branch by design — so a recorded element whose
+ *       id appears nowhere in the remaining runs was dropped by the host: it
+ *       is retired (D rows, below) and the walk resyncs on a later element.
+ *       Only a survivor that still exists later in the branch while the
+ *       current run differs (insertion/reorder) is divergence.
+ *    4. rewrite to a plain append over the remainder (anchorRid = the last
+ *       CONSUMED element's last row rid — the base rid unless trailing
+ *       elements were dropped, #8815; ids/entries sliced past the cut —
+ *       entry-granular, exactly what the client's own shape() would have
+ *       sent had it held the ack). The downstream append path — anchor
+ *       resolution, replay fence, pin handoff, record, ack — is untouched.
+ *       The rewrite carries NO base field: the echo check correctly skips
+ *       (the client never had a base to echo).
+ *  Never guesses (P1): unreadable ledger, unknown base rid, insertion or
+ *  reorder against the recorded prefix, NO recorded element surviving in the
+ *  branch, items dropped inside an element, or a middle element running long
+ *  (the branch skipped items the ledger moved past) → 400
+ *  envelope_base_mismatch; the session is spent, mint a new sid. A dropped
+ *  element with a later resync is convergence (#8815): it is retired and the
+ *  handshake resolves. A branch ending inside the recorded prefix (trailing
+ *  deletions, no resync) still fences — that shape is indistinguishable from
+ *  a forked suffix. Anything the host inserted or reordered fails the same
+ *  way.
  *  Re-prepare safety (#8452 re-injects the ORIGINAL x_bili_env): the first
  *  prepare's record advanced the stored base to the branch end, so the second
  *  normalization resolves prefix = the WHOLE branch → an empty-tail append →
@@ -569,7 +581,7 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
     if (baseRid <= 0) reject(sessionId, "envelope_base_mismatch", "no resolvable base — the ledger has rows but no acked element carries a rid");
     // Same guard-as-neighbors discipline: an unreadable/absent store here is a
     // base_mismatch 400, never a raw TypeError 500 (review #8753 finding 2).
-    let prefixRows: { msgid: string; partNum: number | null }[] | null;
+    let prefixRows: { msgid: string; partNum: number | null; rid: number }[] | null;
     try {
         prefixRows = st.egressFlowRowsUpToRid(sessionId, baseRid);
     } catch {
@@ -578,12 +590,17 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
     if (prefixRows === null) reject(sessionId, "envelope_base_mismatch", `base rid ${baseRid} was never recorded in the flow`);
     // Group the recorded rows into elements: a head row (partNum null) opens
     // one; part rows append to the element they belong to. An orphan part row
-    // (no head before it in the prefix) defensively opens its own.
-    const elements: { msgid: string; rows: number }[] = [];
+    // (no head before it in the prefix) defensively opens its own. Each element
+    // carries its rid range (#8815: the resolution anchor is the last CONSUMED
+    // element's last row, and dropped elements retire by rid range).
+    const elements: { msgid: string; rows: number; firstRid: number; lastRid: number }[] = [];
     for (const row of prefixRows) {
-        if (row.partNum === null) elements.push({ msgid: row.msgid, rows: 1 });
-        else if (elements.length > 0) elements[elements.length - 1]!.rows += 1;
-        else elements.push({ msgid: row.msgid, rows: 1 });
+        if (row.partNum === null || elements.length === 0) elements.push({ msgid: row.msgid, rows: 1, firstRid: row.rid, lastRid: row.rid });
+        else {
+            const last = elements[elements.length - 1]!;
+            last.rows += 1;
+            last.lastRid = row.rid;
+        }
     }
     // The anchor-row lookup carries no direction filter (store.ts
     // egressFlowRowsUpToRid), so a rid on a 'res' capture row still resolves
@@ -592,17 +609,59 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
     // req rows before it at all; that defensive case keeps the whole branch
     // as the tail, anchored on "".
     const runs = runsOfIds(env.ids);
-    if (elements.length > 0 && runs.length < elements.length) {
-        reject(sessionId, "envelope_base_mismatch", `branch has ${runs.length} id-runs but the recorded prefix has ${elements.length} elements — the client restarted or forked this session`);
-    }
+    // #8815: SUBSEQUENCE alignment. Host history is not append-only — plugin
+    // injections (mnemonic snapshots, time/ptc notices) are superseded and
+    // dropped from the model-visible branch by design, while the flow prefix
+    // keeps every recorded row. A recorded element whose id appears NOWHERE
+    // in the remaining runs was dropped by the host: retire it (D rows below)
+    // and resync on a later element — deletion WITH resync is convergence.
+    // A drop with no later resync (the branch ends inside the recorded
+    // prefix — truncation/substituted suffix, fork-shaped) still fences.
+    // An element
+    // that still exists later in the branch while the current run differs is
+    // insertion/reorder — divergence, hard 400 as before. The anchor moves to
+    // the last CONSUMED element's last row (#8815): anchoring on the base rid
+    // would resurrect a dropped trailing element through the append rebuild.
+    const runIdCounts = new Map<string, number>();
+    for (const r of runs) runIdCounts.set(r.id, (runIdCounts.get(r.id) ?? 0) + 1);
+    const elIdCounts = new Map<string, number>();
+    for (const e of elements) elIdCounts.set(e.msgid, (elIdCounts.get(e.msgid) ?? 0) + 1);
+    const decCount = (m: Map<string, number>, k: string): void => {
+        const v = (m.get(k) ?? 0) - 1;
+        if (v <= 0) m.delete(k);
+        else m.set(k, v);
+    };
     let cut = 0;
+    let j = 0;
+    let consumed = 0;
+    let trailingDropped = false;
+    let anchorRid = baseRid;
+    const dropped: { start: number; end: number }[] = [];
     for (let i = 0; i < elements.length; i++) {
         const el = elements[i]!;
-        const run = runs[i]!;
+        decCount(elIdCounts, el.msgid);
+        const run: { id: string; from: number; to: number } | undefined = j < runs.length ? runs[j]! : undefined;
+        if (el.msgid !== "" && (run === undefined || run.id !== el.msgid)) {
+            if (runIdCounts.has(el.msgid)) {
+                reject(sessionId, "envelope_base_mismatch", `branch diverges from the recorded prefix at element ${i} (client ${JSON.stringify(run?.id ?? null)} vs server ${JSON.stringify(el.msgid)}) — the session was restarted, forked, or compacted; mint a new sid`);
+            }
+            dropped.push({ start: el.firstRid, end: el.lastRid });
+            trailingDropped = true;
+            continue;
+        }
         // Recorded "" is the idless/degraded slot: it wildcards any run id
-        // (§14 msgid OPTIONAL — the client never guesses an id it lacks).
-        if (el.msgid !== "" && run.id !== el.msgid) {
-            reject(sessionId, "envelope_base_mismatch", `branch diverges from the recorded prefix at element ${i} (client ${JSON.stringify(run.id)} vs server ${JSON.stringify(el.msgid)}) — the session was restarted, forked, or compacted; mint a new sid`);
+        // (§14 msgid OPTIONAL — the client never guesses an id it lacks) —
+        // UNLESS the run belongs to a later recorded element, in which case
+        // the "" slot is the dropped one and the run must resync (#8815).
+        if (el.msgid === "" && run !== undefined && elIdCounts.has(run.id)) {
+            dropped.push({ start: el.firstRid, end: el.lastRid });
+            trailingDropped = true;
+            continue;
+        }
+        if (run === undefined) {
+            dropped.push({ start: el.firstRid, end: el.lastRid });
+            trailingDropped = true;
+            continue;
         }
         const runLen = run.to - run.from + 1;
         if (runLen > el.rows) {
@@ -627,11 +686,51 @@ export function resolveBaseEnvelope(env: Envelope, sessionId: string): ResolvedE
         } else {
             cut = run.to + 1;
         }
+        consumed += 1;
+        trailingDropped = false;
+        anchorRid = el.lastRid;
+        decCount(runIdCounts, run.id);
+        j += 1;
     }
-    loggerLog("info", `[envelope][${sessionId}] base handshake resolved: base rid ${baseRid}, prefix elements ${elements.length}, recorded rows ${prefixRows.length}, cut ${cut}, tail ${env.entries.length - cut}`);
+    if (elements.length > 0 && consumed === 0) {
+        // The branch shares NOTHING with the recorded prefix — a forked or
+        // foreign session on this sid, never a resolvable handshake (#8815).
+        reject(sessionId, "envelope_base_mismatch", `no element of the recorded prefix survives in the branch — the client restarted or forked this session; mint a new sid`);
+    }
+    if (trailingDropped) {
+        // The walk resynced after every tolerated drop EXCEPT trailing ones:
+        // the branch ends inside the recorded prefix (truncation, or a
+        // substituted suffix — indistinguishable from a fork). Deletion is
+        // convergence only WITH a later resync (#8815 boundary); the tail
+        // shape keeps the hard fence. Nothing is retired on this path.
+        reject(sessionId, "envelope_base_mismatch", `the branch ends inside the recorded prefix at element ${elements.length - 1} — the client restarted or forked this session; mint a new sid`);
+    }
+    if (dropped.length > 0) {
+        // Retire the host-dropped elements through the normal op machinery so
+        // the serving prefix and the client's branch agree again (#8815).
+        // Only ranges still LIVE in the view are written: a re-prepare of this
+        // same request (or a concurrent fold) may already have retired them,
+        // and re-issuing a D whose start rid is gone throws — not idempotent.
+        // The flow prefix keeps the I rows either way, so a later handshake
+        // re-derives the same skips positionally.
+        const liveRids = new Set<number>();
+        for (const r of view) if (r.rid !== undefined) liveRids.add(r.rid);
+        const ops = dropped
+            .filter((d) => liveRids.has(d.start) && liveRids.has(d.end))
+            .map((d) => ({ type: "D" as const, start: d.start, end: d.end }));
+        if (ops.length > 0) {
+            try {
+                st.egressAppendTurn(sessionId, ops, st.egressStateMaxSeq(sessionId), Date.now());
+            } catch {
+                reject(sessionId, "envelope_base_mismatch", `the branch dropped ${dropped.length} recorded prefix element(s) but retiring them failed — cannot resolve the base handshake`);
+            }
+        }
+        loggerLog("info", `[envelope][${sessionId}] base handshake: branch dropped ${dropped.length} recorded prefix element(s) — retired ${ops.length} rid range(s) (#8815)`);
+    }
+    loggerLog("info", `[envelope][${sessionId}] base handshake resolved: base rid ${baseRid}, prefix elements ${elements.length}, recorded rows ${prefixRows.length}, cut ${cut}, tail ${env.entries.length - cut}, dropped ${dropped.length}`);
     return {
         cmd: "append",
-        anchorRid: baseRid,
+        anchorRid,
         base: undefined,
         ids: env.ids.slice(cut),
         entries: env.entries.slice(cut),
