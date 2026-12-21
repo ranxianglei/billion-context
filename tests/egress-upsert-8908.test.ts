@@ -443,6 +443,43 @@ test("a mid-view carrier (rid ABOVE the tail's) binds by VIEW POSITION, not nume
     assert.equal(ledger.find(r => r.type === "acp_summary")!.rid, 5, "the carrier kept its booked rid — it bound, it did not re-enter");
 });
 
+test("a non-carrier mid-view row (rid ABOVE the tail's) binds by VIEW POSITION on the record leg too (#9014) — a re-inserted survivor carrying a higher rid must not be re-minted every turn when the numeric cutoff rejects it", () => {
+    const midBytes = '{"id":"r5","role":"user","text":"mid"}';
+    // A re-inserted mid-view survivor: rid 5 (ABOVE the tail's rid 4) sitting
+    // EARLIER in the view. View order: [mid@5, u3@3, u4@4] — the tail (and
+    // egress_base_rid) is u4@4, LOWER than mid's rid. This is the non-carrier
+    // twin of the carrier case above: the fold/re-insert loop does not care
+    // whether the row is a summary carrier or an ordinary message.
+    const prev: EgressViewRow[] = [
+        stampedRow(5, midBytes),                                          // position 0, rid 5 > tail
+        stampedRow(3, '{"id":"r3","role":"user","text":"c"}'),            // position 1
+        stampedRow(4, '{"id":"r4","role":"user","text":"d"}'),            // position 2 = tail (rid 4)
+    ];
+    // A later turn echoes the SAME rows (with their declared tag rids) + one new message.
+    const next: EgressViewRow[] = [
+        stampedRow(5, midBytes, { declaredRid: 5 }),
+        stampedRow(3, '{"id":"r3","role":"user","text":"c"}', { declaredRid: 3 }),
+        stampedRow(4, '{"id":"r4","role":"user","text":"d"}', { declaredRid: 4 }),
+        freshRow('{"id":"","role":"user","text":"e"}'),
+    ];
+    // matchCutoffRid = 4 (the tail's rid). The numeric cutoff rejects mid (5 > 4)
+    // and re-inserts it; the position guard lets it bind (position 0 <= cutPos 2).
+    const ops = upsertEgressRows(prev, next, 5, { matchCutoffRid: 4 });
+    assert.equal(countType(ops, "I"), 1, "only the genuinely-new message may enter; the mid-view row must NOT be re-inserted (the numeric cutoff would emit a duplicate I)");
+    assert.equal(countType(ops, "U"), 0, "no row changed content");
+    assert.equal(countType(ops, "D"), 0, "the record-leg upsert never emits D");
+    // The mid-view row bound to its rid (view position 0 <= cutPos 2): after
+    // replay the ledger keeps exactly ONE "mid" row at rid 5 — it did NOT
+    // re-enter. Under the numeric cutoff the rejected row takes the
+    // "reallocates instead" path (insRid = ++rid) every turn, and since the
+    // upsert emits no D the old row stays: the #9014 perpetual re-insert loop
+    // on a NON-carrier row.
+    const ledger = egressReplay(prev, ops, "s");
+    const midRows = ledger.filter(r => typeof r.bytes === "string" && r.bytes.includes('"text":"mid"'));
+    assert.equal(midRows.length, 1, "exactly ONE mid-view row on the ledger");
+    assert.equal(midRows[0].rid, 5, "the mid-view row kept its rid — it bound, it did not re-enter");
+});
+
 test("the cutoff falls back to the NUMERIC compare when the cutoff row is retired (not in the live view) (#9014) — rows before the cut bind, a rejected carrier is skipped not re-minted (#9004)", () => {
     const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
     // The tail row (rid 4) is NOT in prev (retired) → cutPos is undefined → the
