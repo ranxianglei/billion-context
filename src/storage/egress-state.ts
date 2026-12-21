@@ -619,6 +619,10 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
         // direction and fork-cutoff guards are KEPT: they prevent a WRONG bind
         // (cross-direction / post-fork-point), they are not identity fallbacks.
         // They narrow WHERE a declared rid may bind; they never create a bind.
+        // #9014: the fork cutoff and its view position are loop-invariant —
+        // hoist the lookup out of the per-candidate loop (mirrors upsertEgressRows).
+        const cut = opts?.matchCutoffRid;
+        const cutPos = cut !== undefined && cut > 0 ? prevByRid.get(cut) : undefined;
         for (let j = 0; j < next.length; j++) {
             const r = next[j];
             if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
@@ -645,9 +649,7 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             // a row at or before it binds. When the cutoff row is not in prev
             // (retired), the numeric compare is the fallback. Mirrors
             // upsertEgressRows' guard exactly.
-            const cut = opts?.matchCutoffRid;
             if (cut !== undefined && cut > 0 && typeof prev[i].rid === "number") {
-                const cutPos = prevByRid.get(cut);
                 if (cutPos !== undefined ? i > cutPos : prev[i].rid! > cut) continue;
             }
             spinePrev.set(j, i);
