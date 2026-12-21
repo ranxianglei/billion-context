@@ -653,9 +653,17 @@ export function stampFlowNumbers(
     rebuilt: readonly BiliMessage[],
     rows: readonly EgressViewRow[],
 ): BiliMessage[] {
+    // Alignment contract: `rebuilt` comes from rebuildCoreFromLog, which
+    // skips system rows (and returns null on ANY unparseable row), so on
+    // success rebuilt is 1:1 with the NON-SYSTEM rows, in order. Mirror that
+    // skip so the pairing stays correct even if a future caller hands us an
+    // un-filtered view — the production caller (egressOpLogSource) pre-filters,
+    // so this is a no-op there. Never pair positionally against rows that
+    // still contain system rows: that would silently shift every stamp.
+    const numbered = rows.filter((r) => r.type !== "system");
     let touched = false;
     const out = rebuilt.map((m, i) => {
-        const row = rows[i];
+        const row = numbered[i];
         if (row === undefined || typeof row.rid !== "number" || row.rid < 1) return m;
         let next = m;
         if (row.type !== "acp_summary") {
