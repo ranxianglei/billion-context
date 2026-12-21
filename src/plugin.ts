@@ -2850,6 +2850,12 @@ export async function handlePluginTool(
                     // never fold against the processed outbound view, which on the
                     // Responses wire carries synthetic acp_turn_sep_* separators).
                     const egressSource = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
+                    if (session.metadata.egressAuthority === true && (!egressSource || egressSource.length === 0)) {
+                        // #9052: the raw window's pre-record hash-id rows carry no rid —
+                        // they stay unstamped, so any range spanning them stays unattested.
+                        // Make the degradation visible instead of silent (rule 0).
+                        deps.log("warn", `[${session.id}] [plugin] egress flow unavailable for the compress window — falling back to the raw plugin window; pre-record hash-id rows stay unstamped and ranges spanning them stay unattested`);
+                    }
                     const src = egressSource && egressSource.length > 0
                         ? egressSource
                         : (mem && mem.original.length > 0 ? mem.original : undefined);
