@@ -47,6 +47,7 @@ import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import {
     diffBlockSet,
     egressBlockAppend,
+    egressBlockHead,
     egressBlockReplay,
     egressBlockView,
     egressPointFork,
@@ -3342,6 +3343,10 @@ export class UnifiedStore {
 
     egressBlockView(sessionId: string): Map<string, EgressBlockSnapshot> {
         return egressBlockView(this.db, sessionId);
+    }
+
+    egressBlockHead(sessionId: string): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
+        return egressBlockHead(this.db, sessionId);
     }
 
     /** Fork/rollback reconstruction of the block set at the block's OWN

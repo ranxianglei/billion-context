@@ -512,6 +512,13 @@ function sameJson(a: unknown, b: unknown): boolean {
     return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
+function stripSurvivedCount(block: CompressionBlock | null | undefined): Record<string, unknown> | null {
+    if (!block) return null;
+    const copy: Record<string, unknown> = { ...block };
+    delete copy.survivedCount;
+    return copy;
+}
+
 function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean {
     return a.tier === b.tier
         && a.startMsgid === b.startMsgid
@@ -530,10 +537,9 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && sameJson(a.directBlockIds, b.directBlockIds)
         && a.compressedTokens === b.compressedTokens
         && a.createdAt === b.createdAt
-        && a.survivedCount === b.survivedCount
         && sameJson(a.generation, b.generation)
         && a.expanded === b.expanded
-        && sameJson(a.block ?? null, b.block ?? null);
+        && sameJson(stripSurvivedCount(a.block), stripSurvivedCount(b.block));
 }
 
 /** #8312: parse a stored JSON-string payload. The carry-forward path reads
@@ -748,6 +754,21 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
     return blocks;
 }
 
+/** Read the current materialized live block set + latest non-null kstate_json
+ *  without scanning historical egress_block_flow rows. */
+export function egressBlockHead(
+    db: SqliteDatabase,
+    sessionId: string,
+): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
+    const blocks = new Map(egressBlockView(db, sessionId));
+    const row = db
+        .prepare(
+            "SELECT kstate_json FROM egress_block_flow WHERE session_id = ? AND kstate_json IS NOT NULL ORDER BY op_seq DESC LIMIT 1",
+        )
+        .get(sessionId) as { kstate_json: string } | undefined;
+    return { blocks, kstate: row?.kstate_json ?? null };
+}
+
 /** Replay the FLOW table up to (and including) op_seq x — the fork/rollback
  *  reconstruction (full history from 1 — there is no base row to start
  *  from). I/U rows set the block's snapshot; a D row removes it (its payload
@@ -760,42 +781,38 @@ export function egressBlockReplay(
     sessionId: string,
     x: number,
 ): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
-    const rows = db
-        .prepare(
-            "SELECT op_seq, flow_op_seq, row_type, block_id, payload, kstate_json FROM egress_block_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC",
-        )
-        .all(sessionId, x) as unknown as EgressBlockRow[];
+    const stmt = db.prepare(
+        "SELECT op_seq, flow_op_seq, row_type, block_id, payload, kstate_json FROM egress_block_flow WHERE session_id = ? AND op_seq > ? AND op_seq <= ? ORDER BY op_seq ASC LIMIT 64",
+    );
     const blocks = new Map<string, EgressBlockSnapshot>();
     let kstate: string | null = null;
     let prevSeq = 0;
-    for (const row of rows) {
-        // Dual clocks: the block table numbers itself — its own op_seq must
-        // be dense (1,2,3,…). A gap means a missing row (corruption); unlike
-        // the flow table (whose rows can legally be truncated by compaction
-        // bases), the block flow is append-only with no row deletion, so the
-        // prefix is always complete. A point-forked child inherits a prefix
-        // (watermarks are non-decreasing, so flow_op_seq <= X is a prefix),
-        // hence dense too.
-        if (row.op_seq !== prevSeq + 1) {
-            throw new EgressBlockCorruptError(sessionId, `op_seq jumps from ${prevSeq} to ${row.op_seq}`);
+    while (true) {
+        const rows = stmt.all(sessionId, prevSeq, x) as unknown as EgressBlockRow[];
+        if (rows.length === 0) break;
+        for (const row of rows) {
+            if (row.op_seq !== prevSeq + 1) {
+                throw new EgressBlockCorruptError(sessionId, `op_seq jumps from ${prevSeq} to ${row.op_seq}`);
+            }
+            prevSeq = row.op_seq;
+            if (row.kstate_json !== null) kstate = row.kstate_json;
+            if (row.row_type === "I") {
+                if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no block_id`);
+                if (blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `duplicate block ${row.block_id} at op_seq=${row.op_seq}`);
+                blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
+            } else if (row.row_type === "U") {
+                if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `update at op_seq=${row.op_seq} has no block_id`);
+                if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `update target ${row.block_id} missing at op_seq=${row.op_seq}`);
+                blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
+            } else if (row.row_type === "D") {
+                if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `delete at op_seq=${row.op_seq} has no block_id`);
+                if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `delete target ${row.block_id} missing at op_seq=${row.op_seq}`);
+                blocks.delete(row.block_id);
+            } else {
+                throw new EgressBlockCorruptError(sessionId, `unknown row_type ${String(row.row_type)} at op_seq=${row.op_seq}`);
+            }
         }
-        prevSeq = row.op_seq;
-        if (row.kstate_json !== null) kstate = row.kstate_json;
-        if (row.row_type === "I") {
-            if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no block_id`);
-            if (blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `duplicate block ${row.block_id} at op_seq=${row.op_seq}`);
-            blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
-        } else if (row.row_type === "U") {
-            if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `update at op_seq=${row.op_seq} has no block_id`);
-            if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `update target ${row.block_id} missing at op_seq=${row.op_seq}`);
-            blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
-        } else if (row.row_type === "D") {
-            if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `delete at op_seq=${row.op_seq} has no block_id`);
-            if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `delete target ${row.block_id} missing at op_seq=${row.op_seq}`);
-            blocks.delete(row.block_id);
-        } else {
-            throw new EgressBlockCorruptError(sessionId, `unknown row_type ${String(row.row_type)} at op_seq=${row.op_seq}`);
-        }
+        if (rows.length < 64) break;
     }
     return { blocks, kstate };
 }
