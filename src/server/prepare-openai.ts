@@ -1277,8 +1277,9 @@ export async function prepareOpenai(
     // swallowed record failure must not advance the client's tail boundary past
     // unrecorded elements. The watermark headers (if any) ride alongside.
     // The armed authority turn (plugin AND proxy alike) gets the ack; the
-    // server-side egress_base_rid pointer (buildAck's setEgressBaseRid) stays
-    // current. Internal fallback lanes are unarmed and do not ack.
+    // server-side egress_base_rid pointer is persisted by the relay when the
+    // ack is delivered on a 2xx (#8868), not here. Internal fallback lanes
+    // are unarmed and do not ack.
     if (egressArmed && egressRecordOk) {
         // #8970 ISSUE-2 (narrow, self-healing - no code fix): the pending-aware
         // base can name a rid that is not booked yet (a deferred turn still in

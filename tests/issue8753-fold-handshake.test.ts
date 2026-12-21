@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { recordEgressTurn, type EgressSourceMsg } from "../src/storage/egress-record.ts";
-import { parseEnvelope, buildAck } from "../src/server/envelope.js";
+import { parseEnvelope, buildAck, persistAckedBase } from "../src/server/envelope.js";
 import { _resetStoreForTest, _setStoreForTest } from "../src/persist.js";
 
 process.env.NODE_ENV = "test";
@@ -199,11 +199,12 @@ test("fold + the FULL handshake chain on the real store: parse â†’ prefix scan â
             db.prepare("INSERT INTO sessions (session_id, created_at, updated_at) VALUES (?, ?, ?)").run(S, 1_000, 1_000);
             db.close();
         }
-        // Turn 1: u1, a1, u2 â€” acked exactly like a successful turn (buildAck
-        // persists the base on the sessions row).
+        // Turn 1: u1, a1, u2 â€” acked exactly like a successful turn (the relay
+        // persists the base on delivery, #8868; persistAckedBase is that seam).
         record(store, S, [M("u1", "one"), M("a1", "assistant-one", "assistant"), M("u2", "two")]);
         const ack1 = buildAck(S);
         assert.ok(ack1, "turn 1 acks");
+        persistAckedBase(S, ack1!);
         const base1 = Number(ack1!);
         assert.equal(store.getEgressBaseRid(S), base1, "the ack persisted the base");
         // Turn 2: the kernel folded [u1, a1, u2] into block b1; the recorded
@@ -212,6 +213,7 @@ test("fold + the FULL handshake chain on the real store: parse â†’ prefix scan â
         record(store, S, [M("acp_summary_b1", "summary of u1, a1, u2"), M("u3", "three")]);
         const ack2 = buildAck(S);
         assert.ok(ack2, "the post-fold turn acks");
+        persistAckedBase(S, ack2!);
         const base2 = Number(ack2!);
         assert.ok(base2 > base1, "the base advanced past the fold");
         assert.equal(store.getEgressBaseRid(S), base2, "the persisted base followed");
@@ -237,6 +239,7 @@ test("fold + the FULL handshake chain on the real store: parse â†’ prefix scan â
         record(store, S, [M("acp_summary_b1", "summary of u1, a1, u2"), M("u3", "three"), M("u4", "four")]);
         const ack3 = buildAck(S);
         assert.ok(ack3, "the tail turn acks");
+        persistAckedBase(S, ack3!);
         const base3 = Number(ack3!);
         assert.ok(base3 > base2, "the tail turn acked a further base");
         assert.equal(store.getEgressBaseRid(S), base3, "the persisted base followed");

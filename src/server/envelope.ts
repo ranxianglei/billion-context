@@ -398,6 +398,13 @@ export function checkAppendReplay(env: Envelope, sessionId: string): void {
     // the client's no-growth retry ships entries:[] and records nothing). There
     // is nothing to fence here; the anchor check below still proves the anchor.
     if (env.ids.length === 0) return;
+    // #8868: a tail recorded by a turn whose ack was never delivered (the
+    // upstream failed after prepare) is NOT a replay — the stored base still
+    // equals the append's anchor because the boundary never advanced
+    // (persist-on-delivered-ack). The identical retry re-dispatches and the
+    // record diff no-ops the already-recorded rows. Once an ack IS delivered
+    // (stored base advances past the anchor) the fence below holds as before.
+    if (env.anchorRid !== undefined && readEgressBase(sessionId) === env.anchorRid) return;
     const st = getStore()?.egressOpLogStore();
     if (!st) reject(sessionId, "envelope_reanchor", "no egress store — the envelope needs the egress plane");
     let view: readonly { msgid: string }[];
@@ -461,7 +468,8 @@ export function currentBaseRid(sessionId: string): number {
 }
 
 /** #8753 ①: read the session's STORED egress base (sessions.egress_base_rid,
- *  written on every ack by buildAck). NULL = never acked (pre-upgrade session,
+ *  written by the relay when an ack is delivered on a 2xx response, #8868).
+ *  NULL = never acked (pre-upgrade session,
  *  or no envelope ack yet) — the base-echo check skips on NULL, which is NOT a
  *  fallback: there is simply no stored base to compare against. Reading the
  *  STORED value (not re-deriving from egress_state) is the whole point: a
@@ -670,26 +678,29 @@ export function buildAck(sessionId: string, pendingMaxRid?: number): string | un
     // append's rebuilt prefix spans the whole view) — currentBaseRid is the
     // single definition (NOT the max rid; a fold carrier can hold the max while
     // sitting at the front of the view, see its doc comment).
-    // #8753 ①: persist the base on every successful ack — the client echoes
-    // this back on its next request and checkBaseMatches compares against the
-    // STORED value (sessions.egress_base_rid), not a re-derived one.
-    // The store demonstrably exists here (rows came from it), so a throw is a
-    // real write failure — surface it, never swallow silently (review #8753
-    // finding 3). Correctness holds either way, never silently wrong: while
-    // the stored base is still NULL the echo check skips and the handshake
-    // falls back to the live view walk; after a FAILED write on a session
-    // that already had one, the echo check compares the client's fresh echo
-    // against the stale stored value and 400s envelope_base_mismatch
-    // (visible) — the client drops its ack on that fault (review F2) and
-    // the next `base` handshake re-aligns from the recorded prefix. A
-    // persistently failing write therefore degrades the session to visible
-    // fault loops, never to a silent wrong base.
-    try {
-        st.setEgressBaseRid(sessionId, baseRid);
-    } catch (err) {
-        loggerLog("warn", `[envelope][${sessionId}] persisting the acked base rid ${baseRid} failed: ${err instanceof Error ? err.message : String(err)} — the echo check will fall back to the live view walk until it succeeds`);
-    }
+    // #8753 ① + #8868: the STORED base (sessions.egress_base_rid) is persisted
+    // by the relay when this ack is actually written on a 2xx response — NOT
+    // here. buildAck runs at prepare time, before the upstream dispatch; an
+    // upstream failure after prepare left the stored base ahead of the
+    // client's last consumed ack, so the retry's echoed base hard-400'd
+    // envelope_base_mismatch and spent the session (field repro 2026-12-18).
+    // A failed relay-side write keeps the stored base behind the client's
+    // echo → the same visible fence + F2 handshake recovery, never a silent
+    // wrong base (review #8753 finding 3 invariant preserved).
     return `${baseRid}`;
+}
+
+/** #8868: persist the acked base when (and only when) the ack rides a written
+ *  2xx response — the relay calls this at header-write time; suites driving
+ *  buildAck directly call it to simulate the delivery. A failed write lags
+ *  the stored base behind the client's echo: the same visible fence + F2
+ *  handshake recovery, never a silent wrong base. */
+export function persistAckedBase(sessionId: string, ack: string): void {
+    try {
+        getStore()?.egressOpLogStore()?.setEgressBaseRid(sessionId, Number(ack));
+    } catch (err) {
+        loggerLog("warn", `[envelope][${sessionId}] persisting the acked base rid ${ack} failed: ${err instanceof Error ? err.message : String(err)} — the echo check will fence visibly and the F2 handshake re-aligns`);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

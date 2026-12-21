@@ -42,6 +42,7 @@ import { dumpReqAllowed as knobDumpReqAllowed, limitsMaxMessages, rawDumpDir as 
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { applyLaneCredential, laneCredential } from "../lane-credentials.js";
 import { getStore } from "../persist.js";
+import { persistAckedBase } from "./envelope.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskHostPortForDisplay, maskUrlForLog } from "../log-mask.js";
 import { createCommandcodeAdapter } from "../loop/adapter-commandcode.js";
 import { pickAdapter, runCompressLoop } from "../loop/index.js";
@@ -2225,6 +2226,17 @@ async function forwardCapturedInner(
         // #5418: the prepare lane's own success-response headers (watermark seq stamp).
         if (prepared !== null && prepared.responseExtraHeaders !== undefined) Object.assign(respHeaders, prepared.responseExtraHeaders);
         res.writeHead(upstream.status, respHeaders);
+        // #8868: persist the acked base only now that the ack actually rides a
+        // written 2xx response. Doing it at prepare time (buildAck) advanced
+        // the stored base past the client's last consumed ack whenever the
+        // upstream failed after prepare, and the retry hard-400'd
+        // envelope_base_mismatch. A failed write here lags the stored base
+        // behind the client's echo — the same visible fence + F2 handshake
+        // recovery, never a silent wrong base.
+        const ack = prepared?.responseExtraHeaders?.["x-bili-ack"];
+        if (upstream.status === 200 && typeof ack === "string" && /^\d+$/.test(ack) && prepared !== null) {
+            persistAckedBase(prepared.session.id, ack);
+        }
     }
     // #4204: a resolved response preserves the existing account-hold recovery
     // signal and clears only the matching model hold.
