@@ -275,7 +275,7 @@ function extractDataLine(rawEvent: string): string | null {
     return parts.length ? parts.join("\n") : null;
 }
 
-function buildMessageItemSequence(itemId: string, outputIndex: number, text: string): Buffer {
+export function buildMessageItemSequence(itemId: string, outputIndex: number, text: string): Buffer {
     const item = { type: "message", id: itemId, role: "assistant", content: [] as unknown[] };
     const part = { type: "output_text", text: "" };
     const doneItem = {
