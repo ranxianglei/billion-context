@@ -75,81 +75,6 @@ function leadingSystemRunLen(conv: readonly unknown[], wire: WireFormat): number
     return lead;
 }
 
-/** Vendor keys a minimal envelope body KEEPS per wire (upstream-call
- *  scalars + the model's capability surface). Everything else — the
- *  vendor conversation array, the vendor system carrier — is dropped.
- *  tools / tool_choice / parallel_tool_calls ARE host state, not
- *  conversation (v5 ruling 2026-11-30 — an agentic turn is dead without
- *  the tool schemas, same justification as x_bili_system). */
-const MINIMAL_BODY_KEYS_BY_WIRE: Record<WireFormat, readonly string[]> = {
-    openai: [
-        "model",
-        "stream",
-        "stream_options",
-        "temperature",
-        "top_p",
-        "max_tokens",
-        "max_completion_tokens",
-        "stop",
-        "presence_penalty",
-        "frequency_penalty",
-        "seed",
-        "n",
-        "user",
-        "logit_bias",
-        "response_format",
-        "tools",
-        "tool_choice",
-        "parallel_tool_calls",
-    ],
-    anthropic: [
-        "model",
-        "max_tokens",
-        "top_k",
-        "top_p",
-        "stop_sequences",
-        "temperature",
-        "stream",
-        "metadata",
-        "tools",
-        "tool_choice",
-        "thinking",
-        "service_tier",
-    ],
-    google: [
-        "tools",
-        "toolConfig",
-        "generationConfig",
-        "safetySettings",
-        "cachedContent",
-    ],
-    responses: [
-        "model",
-        "stream",
-        "temperature",
-        "top_p",
-        "top_logprobs",
-        "max_output_tokens",
-        "text",
-        "tools",
-        "tool_choice",
-        "parallel_tool_calls",
-        "reasoning",
-        "metadata",
-        "previous_response_id",
-        "prompt_cache_key",
-        "session_id",
-        "user",
-        "truncation",
-        "store",
-        "include",
-        "safety_identifier",
-    ],
-};
-
-/** Back-compat export (the openai key list — the v1 shape). */
-export const MINIMAL_BODY_KEYS = MINIMAL_BODY_KEYS_BY_WIRE.openai;
-
 /** The leading system/developer block as plain text (string content, or a
  *  pure-text parts array). undefined = no system block. "" = an exotic
  *  system (tool-bearing etc.) the minimal body can't carry — the caller
@@ -170,11 +95,6 @@ function extractLeadingSystemRun(items: unknown): string | undefined {
         return "";
     }
     return undefined;
-}
-
-/** Back-compat: the openai-shape leading run. */
-export function extractSystemContent(payload: Record<string, unknown>): string | undefined {
-    return extractLeadingSystemRun(payload["messages"]);
 }
 
 /** The wire's system text as plain text — undefined = no system; "" = an
