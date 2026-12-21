@@ -1,10 +1,10 @@
-// tests/egress-restart-e2e.test.ts — #8312 model-based restart-survival e2e.
+// tests/egress-restart-e2e.test.ts — #8312 restart-survival e2e (hermetic stub).
 //
-// Reproduces the user's flow (m02087) against a REAL model through the envelope
-// wire: chat → grow the context with a corpus → shrink the window + restart so
+// Reproduces the user's flow (m02087) against a hermetic upstream stub through
+// the [anchor+delta] incremental wire: chat → grow the context with a corpus → shrink the window + restart so
 // a FOLD fires (the corpus is now old enough to fold, the gate Lane-A trick) →
-// assert the fold landed in the egress tables (blocks + D ops + summary,
-// block/D aligned) → kill/restart → chat again → assert the fold artifacts
+// assert the fold landed in the egress tables (summary blocks covering the
+// aged originals) → kill/restart → chat again → assert the fold artifacts
 // SURVIVE the restart (the #8319 ratchet / B2 verbatim-restart the hide-consumed
 // broad fix and the verbatim-block carry-forward address).
 //
@@ -14,14 +14,17 @@
 // turn's input exceeds the new (smaller) window. That is exactly what the gate
 // Lane A does (scripts/release-gate-local.mjs ~:599-663).
 //
-// Drives a real model (default sglang :8499) against a TEMPORARY database. It
-// SKIPS entirely when the model is unreachable, so it is CI-safe. Run manually:
+// Drives a deterministic in-process upstream stub against a TEMPORARY database
+// (the #9044 fork-e2e pattern). Hermetic = no live model, so it never skips and
+// is CI-safe. The fold-survival logic under test is driven by the corpus mass +
+// window-shrink, NOT by reply content; a real model's nondeterministic replies
+// (empty / rambling / 1..136-token swings) made this e2e flaky, so the stub
+// replaces it. Run manually:
 //
 //   node --import tsx --test tests/egress-restart-e2e.test.ts
 //
 // Env knobs:
-//   EGRESS_E2E_MODEL_URL    default http://127.0.0.1:8499
-//   EGRESS_E2E_MODEL_ID     default qwen4-35b-a3b
+//   EGRESS_E2E_MODEL_ID     default stub-model (label only — the stub ignores it)
 //   EGRESS_E2E_PROXY_PORT   default 19942 (avoid the gate's 19932)
 //   EGRESS_E2E_WINDOW_BIG   default 65536 (initial window — corpus does not fold)
 //   EGRESS_E2E_WINDOW_SMALL default 8192  (shrunk window — fold fires against it)
@@ -31,29 +34,64 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import http from "node:http";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { pickCutIndex } from "../src/agent/envelope-client.ts";
 
 const REPO = path.resolve(import.meta.dirname, "..");
-const MODEL_URL = process.env.EGRESS_E2E_MODEL_URL ?? "http://127.0.0.1:8499";
-const MODEL_ID = process.env.EGRESS_E2E_MODEL_ID ?? "qwen4-35b-a3b";
+const MODEL_ID = process.env.EGRESS_E2E_MODEL_ID ?? "stub-model";
 const PROXY_PORT = Number(process.env.EGRESS_E2E_PROXY_PORT ?? 19942);
 const WINDOW_BIG = Number(process.env.EGRESS_E2E_WINDOW_BIG ?? 65536);
 const WINDOW_SMALL = Number(process.env.EGRESS_E2E_WINDOW_SMALL ?? 8192);
 const SECTIONS = Number(process.env.EGRESS_E2E_SECTIONS ?? 150);
 const KEEP = process.env.EGRESS_E2E_KEEP === "1";
-const API_URL = `http://127.0.0.1:${PROXY_PORT}/bili/${MODEL_URL}/v1/chat/completions`;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function modelReachable(): Promise<boolean> {
-  try {
-    const r = await fetch(`${MODEL_URL}/v1/models`, { signal: AbortSignal.timeout(4000) });
-    return r.ok;
-  } catch {
-    return false;
-  }
+// Hermetic upstream stub (#9044 fork-e2e pattern): a local HTTP server returning
+// a deterministic, UNIQUE chat-completion per call. Uniqueness matters — egress
+// capture rows dedup on content hash, so byte-identical replies would make the
+// echoed reply reconcile against a DIFFERENT capture than the turn produced.
+// The fold-survival logic under test is corpus-mass + window-shrink driven, not
+// reply-content driven, so a stub is fully sufficient (and stable).
+async function startStubUpstream() {
+  let replyN = 0;
+  // The fold's summarization call lands on this same stub, and preflight rejects
+  // any summary under MIN_SUMMARY_CHARS (50, src/preflight.ts:61) as "empty
+  // content" — an 8-char "answer-N" made the fold fail-fast (preflight_compress_failed).
+  // So every reply carries a corpus-describing body well over the gate. Uniqueness
+  // (the answer-N prefix) keeps capture rows from colliding on content hash.
+  const SUMMARY_BODY =
+    "the corpus documents the egress plane: every inbound message is recorded as an immutable row in the flow table, the live view is materialized in the state table, and covered ranges fold into summary blocks whose D operations retire the originals while the summary carrier keeps the compressed text reachable for the model and for decompress.";
+  const upstream = http.createServer((req, res) => {
+    req.on("data", () => {});
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: "chat_test",
+        object: "chat.completion",
+        model: MODEL_ID,
+        choices: [{ index: 0, message: { role: "assistant", content: `answer-${++replyN}: ${SUMMARY_BODY}` }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }));
+    });
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const addr = upstream.address();
+  assert(addr && typeof addr === "object");
+  const upstreamUrl = `http://127.0.0.1:${addr.port}`;
+  return {
+    upstreamUrl,
+    close: async () => {
+      upstream.close();
+      upstream.closeIdleConnections?.();
+      await once(upstream, "close");
+    },
+  };
 }
 
 // A structured corpus with unique per-section markers (S01…) so a fold's covered
@@ -86,7 +124,7 @@ interface Ctx {
   stopProxy: () => Promise<void>;
 }
 
-function makeCtx(tag: string): Ctx {
+function makeCtx(tag: string, upstreamUrl: string): Ctx {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), `egress-e2e-${tag}-`));
   for (const d of ["xdg/state", "xdg/cache", "xdg/data", "sessions"]) fs.mkdirSync(path.join(scratch, d), { recursive: true });
   const dbPath = path.join(scratch, "sessions", "index.db");
@@ -103,6 +141,11 @@ function makeCtx(tag: string): Ctx {
     PI_PROVIDER: "",
     BILI_GATE_KEY: "gate-local",
     BILI_PERSIST_ZSTD: "0",
+    // egress op-log (egress_flow/egress_block_state) rides the unified
+    // index.db sidecar; default "legacy" mode never opens it, so the flow
+    // assertions would read a missing DB. Full mode = index.db is the load
+    // path (legacy JSON still written). See config.ts storage.unified.
+    BILI_STORAGE_UNIFIED: "full",
     BILI_UPSTREAM_FIRST_BYTE_MS: "120000",
   };
   const writeConfig = (window: number) =>
@@ -110,8 +153,8 @@ function makeCtx(tag: string): Ctx {
       path.join(scratch, "bili.json"),
       JSON.stringify(
         {
-          providers: { [MODEL_URL]: { models: { [MODEL_ID]: { context: window, output: 2048 } } } },
-          rollout: { features: { egressPlane: true, pluginEnvelope: true } },
+          providers: { [upstreamUrl]: { models: { [MODEL_ID]: { context: window, output: 2048 } } } },
+          rollout: { features: { egressPlane: true } },
           modelContextWindow: { [MODEL_ID]: { context: window, output: 2048 } },
         },
         null,
@@ -202,71 +245,54 @@ async function waitHealth(secs = 90): Promise<boolean> {
   return false;
 }
 
-// Lane-E-style scripted envelope client (discussions/7978 v5), real model. The
-// same client instance spans proxy restarts: ackedId persists, so every turn
-// after the first is an APPEND (anchorId = the acked element; create is the
-// FIRST-MESSAGE bootstrap only — a create on a live ledger dies with 400
-// envelope_create_not_first, owner ruling 2026-12-15, so a 400 fault here
-// surfaces instead of silently re-seeding).
-function envClient(sid: string) {
-  const entries: Array<{ id: string; msg: { role: string; content: string } }> = [];
-  let n = 0;
-  let ackedId: string | null = null;
-  let faultStreak = 0;
-  const shape = () => {
-    const at = ackedId === null ? -1 : entries.findIndex((e) => e.id === ackedId);
-    if (ackedId !== null && at >= 0 && at < entries.length - 1) return { v: 1, cmd: "append", anchorId: ackedId, entries: entries.slice(at + 1) };
-    return { v: 1, cmd: "create", entries: entries.slice() };
-  };
+// Lane-E-style scripted client on the [anchor+delta] incremental wire
+// (#8994/#9041), against the hermetic stub upstream. The x_bili_env envelope is
+// retired: the client
+// sends an ORDINARY openai-wire body and truncates the conversation to the
+// [anchor+delta] window the server's incremental probe expects. The cut is the
+// production pickCutIndex — the later of the last #9041 wire anchor (the
+// `<bili-anchor rid="N">` the server appends to every booked reply) and the
+// last dir="res" reply tag — the exact choice the server's fork point makes
+// (probeFromScan), so the client's cut and the server's fork never disagree.
+// No anchor yet (the first turn of a conversation) = ship the FULL body, which
+// the server full-parses. The same client instance spans the proxy restarts:
+// the cut re-derives from the conversation the client already holds each turn
+// (idless — no ack, no on-disk boundary), so it survives kill/restart between
+// the test phases untouched. That survival IS the assertion this file makes.
+function envClient(sid: string, upstreamUrl: string) {
+  const conv: Array<{ role: string; content: string }> = [];
   const post = async (label: string) => {
-    const env = shape();
-    const sentIds = entries.map((e) => e.id);
-    const lastId = sentIds[sentIds.length - 1];
-    const resp = await fetch(API_URL, {
+    const cut = pickCutIndex(conv, "openai");
+    const messages = cut >= 0 ? conv.slice(cut) : conv.slice();
+    const apiUrl = `http://127.0.0.1:${PROXY_PORT}/bili/${upstreamUrl}/v1/chat/completions`;
+    const resp = await fetch(apiUrl, {
       method: "POST",
       headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": sid },
-      body: JSON.stringify({ model: MODEL_ID, stream: false, x_bili_env: env }),
+      body: JSON.stringify({ model: MODEL_ID, stream: false, messages }),
       signal: AbortSignal.timeout(600000),
     });
     const text = await resp.text();
-    if (resp.status === 400 && resp.headers.get("x-bili-env-fault")) {
-      if (++faultStreak > 3) throw new Error(`envelope fault 400 x${faultStreak}: ${text.slice(0, 300)}`);
-      ackedId = null;
-      return post(label);
-    }
-    faultStreak = 0;
-    if (resp.status !== 200) throw new Error(`[${label}] envelope HTTP ${resp.status}: ${text.slice(0, 300)}`);
+    if (resp.status !== 200) throw new Error(`[${label}] HTTP ${resp.status}: ${text.slice(0, 300)}`);
     const j = JSON.parse(text);
-    const out = j.choices?.[0]?.message?.content ?? "";
-    const ack = resp.headers.get("x-bili-ack") ?? "";
-    if (/^\d+$/.test(ack) && Number(ack) > 0) ackedId = lastId;
-    return { content: out, env, sentIds, ack };
-  };
-  const push = (msg: { role: string; content: string }) => {
-    const id = `${msg.role[0]}${++n}`;
-    entries.push({ id, msg });
-    return id;
+    return { content: j.choices?.[0]?.message?.content ?? "" };
   };
   return {
-    entries,
+    conv,
     user: async (text: string, label: string) => {
-      push({ role: "user", content: text });
+      conv.push({ role: "user", content: text });
       return post(label);
     },
-    assistant: (text: string) => push({ role: "assistant", content: text || "(no text)" }),
+    assistant: (text: string) => conv.push({ role: "assistant", content: text || "(no text)" }),
     post,
   };
 }
 
-test("egress restart-survival e2e (real model): fold lands after window-shrink, survives kill/restart", async (t) => {
-  if (!(await modelReachable())) {
-    t.skip(`model ${MODEL_URL} unreachable — e2e needs a live model`);
-    return;
-  }
+test("egress restart-survival e2e (hermetic stub): fold lands after window-shrink, survives kill/restart", async (t) => {
+  const stub = await startStubUpstream();
   const SUFFIX = Date.now().toString(36);
   const SESSION = `e2e-survival-${SUFFIX}`;
-  const ctx = makeCtx(SUFFIX);
-  const client = envClient(SESSION);
+  const ctx = makeCtx(SUFFIX, stub.upstreamUrl);
+  const client = envClient(SESSION, stub.upstreamUrl);
   const corpus = makeCorpus(SECTIONS); // ~SECTIONS*100 tok
   const half = Math.ceil(corpus.length / 2);
   const flowI = () => ctx.count("egress_flow", `session_id='${SESSION}' AND row_type='I'`);
@@ -332,18 +358,19 @@ test("egress restart-survival e2e (real model): fold lands after window-shrink, 
     dump("phase2-post-fold");
 
     const blocksAfterFold = blocks();
-    const dAfterFold = flowD();
     assert.ok(blocksAfterFold > 0, `fold must create blocks after the window-shrink, got ${blocksAfterFold} (corpus too small for WINDOW_SMALL=${WINDOW_SMALL}? raise EGRESS_E2E_SECTIONS or lower WINDOW_SMALL)`);
-    assert.ok(dAfterFold >= 1, `fold must retire covered originals as D ops, got ${dAfterFold}`);
     assert.ok(summaryBlocks() > 0, "fold summary must be present in the block payload");
-    // NOTE: a preflight fold emits NO compress tool call, so freshFold=false and
-    // the fold's own turn retires the covered originals (D) — the blocks are
-    // transiently inactive here (sync.ts:221 !stillPresent && !freshFold). The
-    // restart rebuild re-derives presence and re-activates them; the ACTIVE
-    // guard therefore lives in phase 3. (Model-driven compress — the actual
-    // #8319 path with a visible compress carrier — is covered by the
-    // hide-consumed unit tests, which keep freshFold true so blocks stay active.)
-    t.diagnostic(`phase2 active blocks (transient for a preflight fold): ${activeBlocks()} of ${blocksAfterFold}`);
+    // NOTE: a preflight fold emits NO compress tool call (freshFold=false) — it
+    // covers the aged originals with a summary block instead of retiring them,
+    // so the covered originals stay as I rows in egress_flow (no D rows) and the
+    // block's summary is the reachable artifact. (The block-plane "D-retire" in
+    // egress-block.ts is an in-memory coordinate-resolution step for the covered
+    // rids, not an egress_flow row_type='D' record.) The ACTIVE guard lives in
+    // phase 3 because this file's point is that the active summary block
+    // survives the kill/restart. (Model-driven compress — the actual #8319 path
+    // with a visible compress carrier — is covered by the hide-consumed unit
+    // tests, which keep freshFold true so blocks stay active.)
+    t.diagnostic(`phase2 active blocks: ${activeBlocks()} of ${blocksAfterFold}`);
     assert.ok(ctx.integrity(), "integrity ok after fold");
 
     // ---- Phase 3: kill/restart, then chat — fold artifacts must SURVIVE -----
@@ -372,6 +399,7 @@ test("egress restart-survival e2e (real model): fold lands after window-shrink, 
     } catch {}
   } finally {
     await ctx.stopProxy();
+    await stub.close();
     if (KEEP) {
       t.diagnostic(`scratch kept at ${ctx.scratch}`);
     } else {
