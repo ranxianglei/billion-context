@@ -1,5 +1,6 @@
 import { resolveBlockSpan } from "./block-map.js";
 import { SUMMARY_HEADER } from "./prune.js";
+import { blockCoveredIds, coveredMessageIds } from "./state.js";
 import { clampPrefix } from "./truncate.js";
 import type {
   CompressionBlock,
@@ -18,14 +19,18 @@ export function parseBlockIdArg(arg: string): string | null {
 
 export function findBlocksOverlappingMessages(
   state: CompressionState,
+  messages: CoreMessage[],
   messageIds: Set<string>,
 ): CompressionBlock[] {
   if (messageIds.size === 0) return [];
   const matched: CompressionBlock[] = [];
   for (const block of state.blocks) {
     if (!block.active) continue;
-    if (block.effectiveMessageIds.some((id) => messageIds.has(id))) {
-      matched.push(block);
+    for (const id of blockCoveredIds(messages, block)) {
+      if (messageIds.has(id)) {
+        matched.push(block);
+        break;
+      }
     }
   }
   return matched.sort(
@@ -109,13 +114,11 @@ export function buildRestoredContentPreview(
   beforeActiveMessageIds: Set<string>,
   state: CompressionState,
 ): RestoredPreviewResult {
+  const covered = coveredMessageIds(state, messages);
   const restored: CoreMessage[] = [];
   for (const message of messages) {
     if (!beforeActiveMessageIds.has(message.id)) continue;
-    const stillCovered = state.blocks.some(
-      (b) => b.active && b.effectiveMessageIds.includes(message.id),
-    );
-    if (!stillCovered) restored.push(message);
+    if (!covered.has(message.id)) restored.push(message);
   }
 
   if (restored.length === 0) return { preview: "", restoredCount: 0 };
@@ -180,7 +183,7 @@ export function collectBlockContent(
   options: CollectContentOptions = {},
 ): CollectedContentResult {
   const full = options.full ?? false;
-  const targetIds = new Set(block.effectiveMessageIds);
+  const targetIds = blockCoveredIds(messages, block);
 
   if (full) {
     const msgs = messages.filter((m) => targetIds.has(m.id));
@@ -196,7 +199,7 @@ export function collectBlockContent(
     const child = state.blocks.find((b) => b.blockId === childId);
     if (!child?.active) continue;
     nestedChildren.push(child);
-    for (const id of child.effectiveMessageIds) nestedCovered.add(id);
+    for (const id of blockCoveredIds(messages, child)) nestedCovered.add(id);
   }
 
   const parts: string[] = [];

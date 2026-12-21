@@ -25,7 +25,7 @@ import {
   mergeRangesToThreshold,
   screenRecommendedUnits,
 } from "../src/recommend.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import { defaultConfig } from "../src/config.js";
 import { defaultCountTokens } from "../src/tokenize.js";
@@ -120,7 +120,14 @@ function buildIncident(): {
   ) {
     startIdx++;
   }
-  const ids = messages.slice(startIdx, startIdx + 86).map((m) => m.id!);
+  // #9062: block coverage is a rid interval ONLY. Stamp ledgerSeq =
+  // 1-based position; the preset block's covered span [first, last] of the
+  // slice becomes its [startSeq, endSeq] — the same message set the old
+  // id list carried (the slice is contiguous, so the interval is exact).
+  messages.forEach((m, i) => {
+    if (m.ledgerSeq === undefined) m.ledgerSeq = i + 1;
+  });
+  const coveredSlice = messages.slice(startIdx, startIdx + 86);
   state.blocks = [
     {
       blockId: "b1",
@@ -128,8 +135,8 @@ function buildIncident(): {
       tier: 1,
       topic: "mid",
       summary: cjk(400),
-      directMessageIds: ids,
-      effectiveMessageIds: ids,
+      startSeq: coveredSlice[0]!.ledgerSeq,
+      endSeq: coveredSlice[coveredSlice.length - 1]!.ledgerSeq,
       directBlockIds: [],
       compressedTokens: 40000,
       createdAt: Date.now(),
@@ -214,7 +221,8 @@ describe("mega-turn protected-gap bridging (2026-11-09 incident)", () => {
     // on the visible side of the mid-group block cut.
     const covered = new Set<string>();
     for (const b of state.blocks ?? []) {
-      if (b.active) for (const id of b.effectiveMessageIds ?? []) covered.add(id);
+      if (!b.active) continue;
+      for (const id of blockCoveredIds(messages, b)) covered.add(id);
     }
     const indexById = new Map<string, number>();
     messages.forEach((m, i) => indexById.set(m.id!, i));

@@ -192,8 +192,10 @@ test("covered endpoints keep the 'already compressed' verdict; nothing is marked
     tier: 1,
     topic: "t",
     summary: "s",
-    directMessageIds: ["a1", "a2"],
-    effectiveMessageIds: ["a1", "a2"],
+    // #9062: coverage is the rid interval only — a1/a2 are ledger points
+    // 1/2 (refs m00001/m00002 in byRaw below).
+    startSeq: 1,
+    endSeq: 2,
     directBlockIds: [],
     createdAt: 0,
     survivedCount: 0,

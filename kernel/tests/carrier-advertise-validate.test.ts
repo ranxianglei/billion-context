@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState, isLiveCheckpointCarrier } from "../src/state.js";
+import { createInitialState, isLiveCheckpointCarrier, blockCoveredIds } from "../src/state.js";
 import { prune } from "../src/prune.js";
 import { assignRefs } from "../src/refs.js";
 import { buildCompressibleRanges } from "../src/recommend.js";
@@ -16,6 +16,14 @@ function msg(
   role: CoreMessage["role"] = "user",
 ): CoreMessage {
   return { id, role, contentType: "text", text };
+}
+
+/** #9062: ledgerSeq = arrival position; assignRefs mints the ref FROM the
+ *  stamp, so the ref geometry (m000NNN == position) is unchanged. */
+function stampLedger(messages: CoreMessage[]): void {
+  messages.forEach((m, i) => {
+    m.ledgerSeq = i + 1;
+  });
 }
 
 function config(overrides: Partial<Config> = {}): Config {
@@ -65,6 +73,7 @@ test("selector never advertises spans the apply side structurally rejects (#2638
     msg("5", "user marker mid-block"),
     msg("6", "wrap up", "assistant"),
   ];
+  stampLedger(messages);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -85,6 +94,7 @@ test("selector never advertises spans the apply side structurally rejects (#2638
   messages.push({ ...msg("B", `[checkpoint ${b1}] ${PAD}`, "user"), summaryOfBlockId: b1 });
   for (let i = 18; i <= 21; i++)
     messages.push(msg(String(i), `mid tail ${i}`, "assistant"));
+  stampLedger(messages);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 7,
@@ -102,9 +112,23 @@ test("selector never advertises spans the apply side structurally rejects (#2638
   );
   state = folded.state;
 
+  // #9062: the mid fold carved carrier B out of its span, so its coverage
+  // has a hole and records NO interval (hole => no bounds). The dead-span
+  // control below needs the 18..21 interior provably covered — give it its
+  // own contiguous bounded fold.
+  folded = core.applyCompression({
+    ranges: [{ startRef: "m00018", endRef: "m00021", summary: "mid tail work" }],
+    messages,
+    state,
+    config: cfg,
+  });
+  assert.equal(folded.result.errors.length, 0, folded.result.errors.join("; "));
+  state = folded.state;
+
   messages.push({ ...msg("M22", `[checkpoint ${b1}] ${PAD}`, "user"), summaryOfBlockId: b1 });
   for (let i = 23; i <= 36; i++)
     messages.push(msg(String(i), `tail message ${i}`, i % 2 ? "assistant" : "user"));
+  stampLedger(messages);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 22,
@@ -121,6 +145,7 @@ test("selector never advertises spans the apply side structurally rejects (#2638
   // Fresh ordinary content arrives — something IS compressible again.
   for (let i = 37; i <= 40; i++)
     messages.push(msg(String(i), `fresh message ${i}`, "assistant"));
+  stampLedger(messages);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 37,
@@ -269,6 +294,15 @@ test("archivable and ref-based media fold like text; only refless payloads stay 
     rawOpenaiContentParts: [{ type: "mystery", blob: "zzz" }],
   };
   const messages = [msg("x1", "text one", "assistant"), archivable, refBased, refless, msg("x2", "text two", "assistant")];
+  // #9062: coverage is the rid interval. The four FOLDABLE rows carry the
+  // ledger stamps (refs mint from the stamp, keeping the m00001..m00004
+  // geometry); the refless payload stays UNSTAMPED — it is pinned out of the
+  // fold, and a stamp on it would punch a hole in the interval (hole => no
+  // bounds), making the covered span unprovable.
+  messages[0]!.ledgerSeq = 1;
+  messages[1]!.ledgerSeq = 2;
+  messages[2]!.ledgerSeq = 3;
+  messages[4]!.ledgerSeq = 4;
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -287,15 +321,16 @@ test("archivable and ref-based media fold like text; only refless payloads stay 
   assert.equal(folded.result.blocksCreated, 1);
   assert.ok(folded.result.warnings.some((w) => /unrecoverable media/.test(w)));
   const block = folded.state.blocks.find((b) => b.active)!;
-  assert.ok(block.effectiveMessageIds.includes("x1"));
-  assert.ok(block.effectiveMessageIds.includes("MA"), "archivable media folds like text");
-  assert.ok(block.effectiveMessageIds.includes("RB"), "#5620: ref-based media folds");
+  const covered = blockCoveredIds(messages, block);
+  assert.ok(covered.has("x1"));
+  assert.ok(covered.has("MA"), "archivable media folds like text");
+  assert.ok(covered.has("RB"), "#5620: ref-based media folds");
   assert.ok(
     block.summary.includes("- https://example.com/shot.png"),
     "the re-access handle rides the stored summary (#5620)",
   );
-  assert.ok(block.effectiveMessageIds.includes("x2"));
-  assert.ok(!block.effectiveMessageIds.includes("MU"), "refless payload stays pinned");
+  assert.ok(covered.has("x2"));
+  assert.ok(!covered.has("MU"), "refless payload stays pinned");
 });
 
 // Partial-pair visibility (call visible, result covered) is UNREACHABLE
@@ -316,6 +351,9 @@ test("integrity withdrawal is judged on the original array class (#2663 facet 3)
     { id: "R", role: "tool", contentType: "tool-result", toolCallId: "c1", toolName: "read", text: "out" },
   ];
   const prunedLike: CoreMessage[] = [original[0]!, original[1]!];
+  original.forEach((m, i) => {
+    m.ledgerSeq = i + 1;
+  });
   state.messageRefs = assignRefs(original, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -325,8 +363,8 @@ test("integrity withdrawal is judged on the original array class (#2663 facet 3)
     runId: "run-t4",
     tier: 1,
     summary: "covers the result only",
-    directMessageIds: ["R"],
-    effectiveMessageIds: ["R"],
+    startSeq: 3,
+    endSeq: 3,
     directBlockIds: [],
     compressedTokens: 10,
     createdAt: Date.now(),

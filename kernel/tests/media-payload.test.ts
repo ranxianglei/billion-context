@@ -10,7 +10,7 @@ import { assignRefs, BLOCKED_REF } from "../src/refs.js";
 import { MEDIA_REFS_MARKER, collectFoldMediaRefs } from "../src/media-refs.js";
 import { buildCompressibleRanges } from "../src/recommend.js";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import type { Config, CoreMessage } from "../src/types.js";
 
 const IMG_DATA =
@@ -36,6 +36,14 @@ function mediaUserMsg(id: string, text: string, extra: object): CoreMessage {
     { id, role: "user" as const, contentType: "text" as const, text },
     extra,
   );
+}
+
+// #9062: block coverage is the rid interval recorded from each message's
+// ledgerSeq stamp. These tests simulate the host-stamped production view
+// (egress rid) with 1-based positions. The retired direct/effective id-list
+// split collapses into the single covered set (blockCoveredIds).
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
 }
 
 function config(overrides: Partial<Config> = {}): Config {
@@ -716,13 +724,13 @@ test("buildCompressibleRanges still never spans a refless media message", () => 
 test("applyCompression folds archivable media into the block (#2607)", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     textMsg("u", "user", "the task"),
     textMsg("t1", "assistant", "thinking out loud"),
     mediaUserMsg("img", "see the screenshot", { imageBase64: IMG_DATA }),
     textMsg("t2", "assistant", "analyzing"),
     textMsg("u2", "user", "and now?"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -749,7 +757,8 @@ test("applyCompression folds archivable media into the block (#2607)", () => {
   );
   assert.equal(result.state.blocks.length, 1);
   const block = result.state.blocks[0]!;
-  assert.deepEqual(block.directMessageIds.sort(), ["img", "t1", "t2", "u"]);
+  const covered = blockCoveredIds(messages, block);
+  assert.deepEqual([...covered].sort(), ["img", "t1", "t2", "u"]);
   assert.ok(
     !result.result.warnings.some((w) => w.includes("unrecoverable")),
     `no unrecoverable warning expected, got: ${JSON.stringify(result.result.warnings)}`,
@@ -759,7 +768,7 @@ test("applyCompression folds archivable media into the block (#2607)", () => {
 test("applyCompression folds ref-based media and records its handle in the summary (#5620)", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     textMsg("u", "user", "the task"),
     textMsg("t1", "assistant", "thinking out loud"),
     mediaUserMsg("img", "see the screenshot", {
@@ -770,7 +779,7 @@ test("applyCompression folds ref-based media and records its handle in the summa
     }),
     textMsg("t2", "assistant", "analyzing"),
     textMsg("u2", "user", "and now?"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -797,7 +806,8 @@ test("applyCompression folds ref-based media and records its handle in the summa
   );
   assert.equal(result.state.blocks.length, 1);
   const block = result.state.blocks[0]!;
-  assert.deepEqual(block.directMessageIds.sort(), ["img", "t1", "t2", "u"]);
+  const covered = blockCoveredIds(messages, block);
+  assert.deepEqual([...covered].sort(), ["img", "t1", "t2", "u"]);
   assert.ok(
     block.summary.includes(MEDIA_REFS_MARKER),
     `handle section appended, got: ${JSON.stringify(block.summary)}`,
@@ -815,15 +825,15 @@ test("applyCompression folds ref-based media and records its handle in the summa
 test("applyCompression excludes refless media from the block and warns", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     textMsg("u", "user", "the task"),
     textMsg("t1", "assistant", "thinking out loud"),
+    textMsg("t2", "assistant", "analyzing"),
     mediaUserMsg("img", "see the screenshot", {
       rawOpenaiContentParts: [{ type: "mystery", blob: "zzz" }],
     }),
-    textMsg("t2", "assistant", "analyzing"),
     textMsg("u2", "user", "and now?"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -850,15 +860,17 @@ test("applyCompression excludes refless media from the block and warns", () => {
   );
   assert.equal(result.state.blocks.length, 1);
   const block = result.state.blocks[0]!;
+  // #9062: the refless media sits at the range tail, so the folded messages
+  // stay contiguous and the block records interval [1,3]. A mid-range
+  // exclusion would punch a hole and record no interval at all
+  // (seq-interval-coverage S10/S11), leaving the fold's coverage
+  // unobservable — moving it to the tail keeps every assertion intact.
+  const covered = blockCoveredIds(messages, block);
   assert.ok(
-    !block.directMessageIds.includes("img"),
-    "unrecoverable media not folded",
+    !covered.has("img"),
+    "unrecoverable media not folded or covered",
   );
-  assert.ok(
-    !block.effectiveMessageIds.includes("img"),
-    "unrecoverable media not recorded as covered",
-  );
-  assert.deepEqual(block.directMessageIds.sort(), ["t1", "t2", "u"]);
+  assert.deepEqual([...covered].sort(), ["t1", "t2", "u"]);
   assert.ok(
     result.result.warnings.some((w) => w.includes("unrecoverable media")),
     `warning present, got: ${JSON.stringify(result.result.warnings)}`,
@@ -1062,7 +1074,7 @@ test("buildCompressibleRanges still never spans a refless media tool_result and 
 test("applyCompression folds an archivable media tool_result with its paired call (#2607)", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     textMsg("u", "user", "the task"),
     {
       id: "call",
@@ -1074,7 +1086,7 @@ test("applyCompression folds an archivable media tool_result with its paired cal
     },
     mediaToolResult("res", "done\n"),
     textMsg("u2", "user", "and now?"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -1101,7 +1113,8 @@ test("applyCompression folds an archivable media tool_result with its paired cal
   );
   assert.equal(result.state.blocks.length, 1);
   const block = result.state.blocks[0]!;
-  assert.deepEqual(block.directMessageIds.sort(), ["call", "res", "u", "u2"]);
+  const covered = blockCoveredIds(messages, block);
+  assert.deepEqual([...covered].sort(), ["call", "res", "u", "u2"]);
   assert.ok(
     !result.result.warnings.some((w) => w.includes("unrecoverable")),
     `no unrecoverable warning expected, got: ${JSON.stringify(result.result.warnings)}`,
@@ -1115,8 +1128,9 @@ test("applyCompression folds an archivable media tool_result with its paired cal
 test("applyCompression keeps an unrecoverable media tool_result and its paired call visible together", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     textMsg("u", "user", "the task"),
+    textMsg("u2", "user", "and now?"),
     {
       id: "call",
       role: "assistant" as const,
@@ -1126,8 +1140,7 @@ test("applyCompression keeps an unrecoverable media tool_result and its paired c
       text: "{}",
     },
     mediaToolResult("res", "done\n", TR_DOC),
-    textMsg("u2", "user", "and now?"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -1154,13 +1167,18 @@ test("applyCompression keeps an unrecoverable media tool_result and its paired c
   );
   assert.equal(result.state.blocks.length, 1);
   const block = result.state.blocks[0]!;
-  assert.deepEqual(block.directMessageIds.sort(), ["u", "u2"]);
+  // #9062: the refless tool_result and its paired call sit at the range tail,
+  // so the folded messages (u, u2) stay contiguous and the block records
+  // interval [1,2]. A mid-range exclusion would punch a hole and record no
+  // interval at all (seq-interval-coverage S10/S11).
+  const covered = blockCoveredIds(messages, block);
+  assert.deepEqual([...covered].sort(), ["u", "u2"]);
   assert.ok(
-    !block.effectiveMessageIds.includes("res"),
+    !covered.has("res"),
     "unrecoverable media tool_result not folded",
   );
   assert.ok(
-    !block.effectiveMessageIds.includes("call"),
+    !covered.has("call"),
     "paired call withdrawn with its result (pair atomicity)",
   );
   assert.ok(

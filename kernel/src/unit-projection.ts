@@ -1,6 +1,7 @@
 import {
   activeBlocks,
   blockById,
+  blockCoveredIds,
   coveredMessageIds,
   isLiveCheckpointCarrier,
 } from "./state.js";
@@ -190,7 +191,8 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     (input.preExistingCoverage.size > 0 ? buildIndexByMessageId(input.messages) : undefined);
   const clampBlockSpans =
     input.preExistingCoverage.size > 0
-      ? (shared?.blockSpans ?? buildBlockIndexSpans(input.state, clampIndexById!))
+      ? (shared?.blockSpans ??
+          buildBlockIndexSpans(input.state, clampIndexById!, input.messages))
       : undefined;
   const adjustedIds = clampAdjustmentAtCoverage(
     applyPairBoundaryAdjustments(resolved, input.messages, shared),
@@ -235,7 +237,13 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     for (const block of activeBlocks(input.state)) {
       if (nestedSeen.has(block.blockId)) continue;
       if (
-        blockVisibleInRange(block, indexByMessageId, adjustedStart, adjustedEnd)
+        blockVisibleInRange(
+          block,
+          indexByMessageId,
+          adjustedStart,
+          adjustedEnd,
+          input.messages,
+        )
       ) {
         nestedSeen.add(block.blockId);
         resolved.nestedBlockIds.push(block.blockId);
@@ -273,7 +281,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   for (const consumedId of consumedBlockIds) {
     const consumed = blockById(input.state, consumedId);
     if (consumed) {
-      for (const id of consumed.effectiveMessageIds)
+      for (const id of blockCoveredIds(input.messages, consumed))
         effectiveMessageIds.add(id);
     }
   }
@@ -300,7 +308,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     for (const keptId of boundaryKeptBlockIds) {
       const kept = blockById(input.state, keptId);
       if (!kept) continue;
-      for (const id of kept.effectiveMessageIds)
+      for (const id of blockCoveredIds(input.messages, kept))
         effectiveMessageIds.delete(id);
     }
     const keptDesc = boundaryKeptBlockIds
@@ -448,7 +456,11 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     }
     const anchorMsg = shared
       ? shared.anchorMessage
-      : lastUserAnchor(input.messages, coveredMessageIds(input.state), input.config);
+      : lastUserAnchor(
+          input.messages,
+          coveredMessageIds(input.state, input.messages),
+          input.config,
+        );
     const anchorRef = anchorMsg ? input.state.messageRefs.byRaw[anchorMsg.id] : undefined;
     // 2026-11-18 (owner): the anchor QUOTES user speech inside a system
     // receipt that carries no <acp> time tag on the wire — weak models have
@@ -510,7 +522,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
         const target = consumedSet.has(block.blockId)
           ? consumedCoverage
           : survivingCoverage;
-        for (const id of block.effectiveMessageIds) target.add(id);
+        for (const id of blockCoveredIds(input.messages, block)) target.add(id);
       }
     }
     let foldedRef = effectiveMessageIds;
@@ -786,7 +798,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
               for (const bid of consumedBlockIds) {
                 const block = blockById(input.state, bid);
                 if (!block) continue;
-                for (const id of block.effectiveMessageIds)
+                for (const id of blockCoveredIds(input.messages, block))
                   ownerByMessageId.set(id, bid);
               }
               const offending = [
@@ -966,7 +978,7 @@ export function buildProjectionShared(
     }
   }
   const byId = buildIndexByMessageId(messages);
-  const covered = coveredMessageIds(state);
+  const covered = coveredMessageIds(state, messages);
   return {
     byId,
     liveCarrierIds,
@@ -978,7 +990,7 @@ export function buildProjectionShared(
     toolPairExtremes: buildToolPairExtremes(messages),
     anchorMessage: lastUserAnchor(messages, covered, config),
     integrityPre: buildIntegrityPre(messages),
-    blockSpans: buildBlockIndexSpans(state, byId),
+    blockSpans: buildBlockIndexSpans(state, byId, messages),
     // #8432: one classification per projection pass. Screen, report AND
     // apply all build it here from the same real covered set + production
     // estimator (#8434 Findings A/B); the ?? fallback in
@@ -1004,12 +1016,13 @@ export interface BlockIndexSpan {
 function buildBlockIndexSpans(
   state: CompressionState,
   byId: Map<string, number>,
+  messages: CoreMessage[],
 ): BlockIndexSpan[] {
   const spans: BlockIndexSpan[] = [];
   for (const block of activeBlocks(state)) {
     let start: number | undefined;
     let end: number | undefined;
-    for (const id of block.effectiveMessageIds ?? []) {
+    for (const id of blockCoveredIds(messages, block)) {
       const idx = byId.get(id);
       if (idx === undefined) continue;
       if (start === undefined || idx < start) start = idx;
@@ -1040,10 +1053,13 @@ function buildPairMap(messages: CoreMessage[]): Map<string, [string, string]> {
 
 /** Union of the raw ids covered by all active blocks — the set apply treats
  * as "already folded" before a new spec runs (one per applyCompression call). */
-export function collectCoverage(state: CompressionState): Set<string> {
+export function collectCoverage(
+  state: CompressionState,
+  messages: CoreMessage[],
+): Set<string> {
   const coverage = new Set<string>();
   for (const block of activeBlocks(state)) {
-    for (const id of block.effectiveMessageIds) coverage.add(id);
+    for (const id of blockCoveredIds(messages, block)) coverage.add(id);
   }
   return coverage;
 }
@@ -1379,7 +1395,8 @@ function actionableSplitError(
     const map = consumedBlockIds.includes(block.blockId)
       ? consumedOwners
       : survivingOwners;
-    for (const id of block.effectiveMessageIds) map.set(id, block.blockId);
+    for (const id of blockCoveredIds(input.messages, block))
+      map.set(id, block.blockId);
   }
   const detail = [...unresolved]
     .slice(0, 6)

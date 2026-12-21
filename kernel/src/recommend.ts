@@ -90,7 +90,7 @@ export function computeProtectedRefs(
 ): Set<string> {
   const preserveN = config.preserveRecentMessages;
   const preserveTokens = config.preserveRecentTokens;
-  const covered = coveredMessageIds(state);
+  const covered = coveredMessageIds(state, messages);
 
   const result = new Set<string>();
   const visible: { ref: string; tokens: number }[] = [];
@@ -312,7 +312,7 @@ export function buildCompressibleRanges(
     index: number;
   }[] = [];
 
-  const covered = coveredMessageIds(state);
+  const covered = coveredMessageIds(state, messages);
 
   // #8432 turn-aligned: mid-turn appends ("steers") are carved from fold
   // ranges like protected exchanges — span-safe, stay visible, never a fold
@@ -793,7 +793,7 @@ export function screenRecommendedUnits(
   countTokens: (text: string) => number = defaultCountTokens,
 ): CompressibleRange[] {
   if (units.length === 0) return units;
-  const coverage = collectCoverage(state);
+  const coverage = collectCoverage(state, source);
   // #5337 option A: the O(n) per-pass derivations (index map, carrier scan,
   // protected/latest/aged collectors, pair map, anchor, integrity pre) used
   // to be rebuilt INSIDE projectUnit for every screened unit — O(units x n).

@@ -19,8 +19,6 @@ function makeBlock(
     runId: "r1",
     tier: 1,
     summary: "summary",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     compressedTokens: 0,
     createdAt: 0,
@@ -116,12 +114,18 @@ test("renderHandoff folded view injects the block summary and drops the covered 
     msg("m2", "user", "secret-covered"),
     msg("m3", "assistant", "hi"),
   ];
+  // #9062: stamp ledgerSeq = 1-based position; the block covers m2 (seq 2)
+  // via its [startSeq, endSeq] interval — coverage is interval-only now.
+  messages.forEach((m, i) => {
+    m.ledgerSeq = i + 1;
+  });
   const state = createInitialState();
   state.blocks.push(
     makeBlock({
       blockId: "b1",
       summary: "COVERED SUMMARY",
-      effectiveMessageIds: ["m2"],
+      startSeq: 2,
+      endSeq: 2,
     }),
   );
   const folded = renderHandoff({
@@ -151,13 +155,12 @@ test("renderHandoff renders metadata bullets in order and omits optionals", () =
   const messages = [msg("m1", "user", "hi")];
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", summary: "s", effectiveMessageIds: [] }),
+    makeBlock({ blockId: "b1", summary: "s" }),
   );
   state.blocks.push(
     makeBlock({
       blockId: "b2",
       summary: "s",
-      effectiveMessageIds: [],
       active: false,
     }),
   );
@@ -258,8 +261,11 @@ test("renderHandoff folded snapshot renders as-is without re-pruning", () => {
   state.blocks.push(
     makeBlock({
       blockId: "b0",
-      effectiveMessageIds: ["m1", "m2"],
-      directMessageIds: ["m1", "m2"],
+      // #9062: the block covered rids 1–2 (the absent m1/m2), expressed as
+      // its [startSeq, endSeq] interval; the snapshot tail keeps its original
+      // ledger positions (m3/m4 = seq 3/4), outside the interval.
+      startSeq: 1,
+      endSeq: 2,
     }),
   );
   // Folded persisted snapshot: covered ids already replaced by a summary
@@ -268,6 +274,8 @@ test("renderHandoff folded snapshot renders as-is without re-pruning", () => {
     msg("m3", "assistant", "hi"),
     msg("m4", "user", "final question"),
   ];
+  snapshot[0]!.ledgerSeq = 3;
+  snapshot[1]!.ledgerSeq = 4;
   const out = renderHandoff({
     coreMessages: snapshot,
     state,
@@ -288,14 +296,17 @@ test("re-pruning the same snapshot without folded resurrects the summary at inde
   state.blocks.push(
     makeBlock({
       blockId: "b0",
-      effectiveMessageIds: ["m1", "m2"],
-      directMessageIds: ["m1", "m2"],
+      // #9062: covered rids 1–2 (absent m1/m2) as the block's interval.
+      startSeq: 1,
+      endSeq: 2,
     }),
   );
   const snapshot = [
     msg("m3", "assistant", "hi"),
     msg("m4", "user", "final question"),
   ];
+  snapshot[0]!.ledgerSeq = 3;
+  snapshot[1]!.ledgerSeq = 4;
   const out = renderHandoff({
     coreMessages: snapshot,
     state,

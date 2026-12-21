@@ -13,6 +13,8 @@ export {
   blockById,
   activeBlocks,
   coveredMessageIds,
+  blockCoveredIds,
+  blockCoveredRawIds,
   highestActiveTier,
   advanceSurvival,
 } from "./state.js";

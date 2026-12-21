@@ -107,6 +107,9 @@ function splitTurnFixture(): {
   state: CompressionState;
   config: Config;
 } {
+  // #9062: stamped ledger — the head fold records a rid interval [1,2], so
+  // m00001..m00002 are recognized as covered and the only compressible residue
+  // is the split turn (which the integrity filter must withdraw).
   const messages = [
     userMsg("u0", "task"),
     textMsg("a0", "ack", "assistant"),
@@ -116,7 +119,7 @@ function splitTurnFixture(): {
     textMsg("a1", "summarized the read", "assistant"),
     userMsg("u1", "next"),
     textMsg("a2", "reply", "assistant"),
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const state = assignAll(messages);
   const configWithZone = config({ preserveRecentMessages: 4 });
   const head = createCore().applyCompression({

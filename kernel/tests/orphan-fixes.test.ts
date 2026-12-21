@@ -47,8 +47,6 @@ function makeBlock(
     runId: "r0",
     tier: 1,
     summary: "Test summary",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     createdAt: 0,
     survivedCount: 0,
@@ -69,6 +67,15 @@ function makeMessages(n: number): CoreMessage[] {
     });
   }
   return msgs;
+}
+
+// #9062: block coverage is a rid interval ONLY. Stamp ledgerSeq = 1-based
+// position so preset {startSeq, endSeq} blocks cover exactly the intended
+// messages; an unstamped message can never be covered.
+function stampPositions(messages: CoreMessage[]): void {
+  messages.forEach((m, i) => {
+    if (m.ledgerSeq === undefined) m.ledgerSeq = i + 1;
+  });
 }
 
 // ─── Bug 1: hideConsumedCompressCalls orphan ──────────────────────────────────
@@ -187,14 +194,16 @@ test("prune: strips orphaned tool-result when tool-call is in compression range"
     },
     { id: "u2", role: "user", contentType: "text", text: "next task" },
   ];
+  stampPositions(messages);
 
   const state: CompressionState = {
     ...createInitialState(),
     blocks: [
       makeBlock({
         blockId: "b0",
-        effectiveMessageIds: ["u1", "a1"],
-        directMessageIds: ["u1", "a1"],
+        // covers u1 (seq 3) and a1 (seq 4) — the old ["u1","a1"] id list
+        startSeq: 3,
+        endSeq: 4,
       }),
     ],
   };
@@ -232,14 +241,16 @@ test("prune: keeps tool-result when tool-call is OUTSIDE compression range", () 
       text: "file contents",
     },
   ];
+  stampPositions(messages);
 
   const state: CompressionState = {
     ...createInitialState(),
     blocks: [
       makeBlock({
         blockId: "b0",
-        effectiveMessageIds: ["u0"],
-        directMessageIds: ["u0"],
+        // covers u0 (seq 1) only — a1/a1r stay outside the range
+        startSeq: 1,
+        endSeq: 1,
       }),
     ],
   };
@@ -333,14 +344,16 @@ test("prune: first user message pruned when covered (no duplication)", () => {
     { id: "u1", role: "user", contentType: "text", text: "second" },
     { id: "a1", role: "assistant", contentType: "text", text: "reply2" },
   ];
+  stampPositions(messages);
 
   const state: CompressionState = {
     ...createInitialState(),
     blocks: [
       makeBlock({
         blockId: "b0",
-        effectiveMessageIds: ["u0", "a0", "u1"],
-        directMessageIds: ["u0", "a0", "u1"],
+        // covers u0 (seq 1), a0 (seq 2), u1 (seq 3) — a1 (seq 4) outside
+        startSeq: 1,
+        endSeq: 3,
       }),
     ],
   };

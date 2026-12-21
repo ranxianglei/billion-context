@@ -1,9 +1,10 @@
-import { baseIdOf, summaryMessageId } from "./prune.js";
+import { summaryMessageId } from "./prune.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
 /** #4316 layer 3: true when any visible message's ledgerSeq stamp falls
- * inside the block's exact interval claim. Unbounded blocks and unstamped
- * views answer false — the id path decides those. The -1/-1 "no claim"
+ * inside the block's exact interval claim. Unbounded blocks answer false —
+ * #9062: the interval IS the coverage record, there is no id-path fallback.
+ * The -1/-1 "no claim"
  * sentinel (PR #4725 N1) also answers false: it is absence of evidence, not
  * a positional claim (a [0,0] row IS a real claim over seq 0). */
 function blockSeqPresent(
@@ -65,14 +66,6 @@ export function syncBlocks(
   state: CompressionState,
 ): SyncResult {
   const presentIds = new Set(messages.map((message) => message.id));
-  const presentBases = new Set<string>();
-  // Subid coverage only applies to messages that actually carry a string id.
-  // Id-less host-shaped entries were silently digested by every release
-  // before 0.0.90 (presentIds merely held undefined and no has() ever
-  // matched); baseIdOf would throw on them and hard-crash processTurn (#421).
-  for (const message of messages) {
-    if (typeof message.id === "string") presentBases.add(baseIdOf(message.id));
-  }
   const deactivated: string[] = [];
   // 2026-12-04: a visible compress exchange ⇒ a fresh fold whose carriers are
   // being stripped this turn ⇒ exempt the presence deactivation below.
@@ -84,8 +77,6 @@ export function syncBlocks(
   const result: CompressionState = {
     blocks: state.blocks.map((block) => ({
       ...block,
-      directMessageIds: [...block.directMessageIds],
-      effectiveMessageIds: [...block.effectiveMessageIds],
       directBlockIds: [...block.directBlockIds],
     })),
     messageRefs: {
@@ -210,7 +201,6 @@ export function syncBlocks(
     // positions), and the positional claim survives the id churn that the
     // id-membership check above just missed.
     const stillPresent =
-      block.effectiveMessageIds.some((id) => presentBases.has(baseIdOf(id))) ||
       presentIds.has(summaryMessageId(block.blockId)) ||
       blockSeqPresent(block, messages);
     // 2026-12-04: while a compress exchange is visible (freshFold) the server

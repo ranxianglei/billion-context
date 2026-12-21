@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { BLOCKED_REF } from "../src/refs.js";
 import { defaultConfig } from "../src/config.js";
 import { buildCompressibleRanges } from "../src/recommend.js";
@@ -81,11 +81,17 @@ function session(): CoreMessage[] {
     call("fc1", "call-failed", JSON.stringify({ content: [{ startId: "m00001", endId: "m00002", summary: validSummary }] })),
     result("fr1", "call-failed", `[Compression FAILED: Requested range(s) cannot be anchored. Nothing compressed. [cause: gate:none-resolved]]`),
     user("u2"),
+    user("u3"),
     // Successful exchange: load-bearing metadata, must stay protected.
+    // #9062: the pair sits at the END so the foldable seq span u1..u3 (1..5)
+    // is contiguous — a mid-range BLOCKED pair would leave a hole in the
+    // interval and no exact coverage claim could be recorded. Protection is
+    // position-independent; BLOCKED messages consume no ref index, so every
+    // ref and range in this file is unchanged. Messages carry their ledgerSeq
+    // (rid) stamps like production hosts.
     call("sc1", "call-ok", JSON.stringify({ content: [{ startId: "m00001", endId: "m00001", summary: validSummary }] })),
     result("sr1", "call-ok", `[Compressed m00001–m00001 → 1 block(s), ~1234 tokens saved.]`),
-    user("u3"),
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
 }
 
 test("#4289 failed compress exchange gets foldable refs; successful stays BLOCKED", () => {
@@ -128,10 +134,13 @@ test("#4289 failed compress exchange folds; successful exchange stays visible in
 
   assert.equal(applied.result.blocksCreated, 1, "the range must fold");
   const block = applied.state.blocks[0]!;
-  assert.ok(block.directMessageIds.includes("fc1"), "failed compress call folds into the block");
-  assert.ok(block.directMessageIds.includes("fr1"), "failed compress result folds into the block");
-  assert.ok(!block.effectiveMessageIds.includes("sc1"), "successful compress call stays visible");
-  assert.ok(!block.effectiveMessageIds.includes("sr1"), "successful compress result stays visible");
+  // #9062: coverage is the block's rid interval — the failed exchange's
+  // messages fall inside it, the BLOCKED successful exchange stays outside.
+  const covered = blockCoveredIds(messages, block);
+  assert.ok(covered.has("fc1"), "failed compress call folds into the block");
+  assert.ok(covered.has("fr1"), "failed compress result folds into the block");
+  assert.ok(!covered.has("sc1"), "successful compress call stays visible");
+  assert.ok(!covered.has("sr1"), "successful compress result stays visible");
 });
 
 test("#4289 pending compress call (no result yet) stays protected", () => {
@@ -370,11 +379,14 @@ const refusedSession = (): CoreMessage[] => [
   call("rc2", "call-refused-cov", JSON.stringify({ content: [{ startId: "m00001", endId: "m00002", summary: validSummary }] })),
   result("rr2", "call-refused-cov", `[Compression refused: coverage regression — folding these ranges would leave 3 already-folded message(s) without any covering block, so the live context view would GROW instead of shrink (and the size estimate can blow past the model window, bricking the session behind permanent preflight rejections). Nothing was folded: no block was created and the context prefix/cache were left untouched. Retry with ranges aligned to whole turns (do not cut through a reasoning/tool-call/result group), target fewer blocks, or continue your task without compressing.]`),
   user("u3"),
+  user("u4"),
   // Successful exchange amid refusals: load-bearing metadata, stays protected.
+  // #9062: the pair sits at the END so the foldable seq span u1..u4 (1..8)
+  // is contiguous — a mid-range BLOCKED pair would leave a hole in the
+  // interval and no exact coverage claim could be recorded.
   call("sc1", "call-ok", JSON.stringify({ content: [{ startId: "m00001", endId: "m00001", summary: validSummary }] })),
   result("sr1", "call-ok", `[Compressed m00001–m00001 → 1 block(s), ~1234 tokens saved.]`),
-  user("u4"),
-];
+].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
 
 test("#4307 refused compress exchanges get foldable refs; successful stays BLOCKED", () => {
   const core = createCore();
@@ -418,11 +430,14 @@ test("#4307 refused compress exchanges fold; successful exchange stays visible i
 
   assert.equal(applied.result.blocksCreated, 1, "the range must fold");
   const block = applied.state.blocks[0]!;
+  // #9062: coverage is the block's rid interval — the refused exchanges fall
+  // inside it, the BLOCKED successful exchange stays outside.
+  const covered = blockCoveredIds(messages, block);
   for (const id of ["rc1", "rr1", "rc2", "rr2"]) {
-    assert.ok(block.directMessageIds.includes(id), `refused exchange half ${id} folds into the block`);
+    assert.ok(covered.has(id), `refused exchange half ${id} folds into the block`);
   }
-  assert.ok(!block.effectiveMessageIds.includes("sc1"), "successful compress call stays visible");
-  assert.ok(!block.effectiveMessageIds.includes("sr1"), "successful compress result stays visible");
+  assert.ok(!covered.has("sc1"), "successful compress call stays visible");
+  assert.ok(!covered.has("sr1"), "successful compress result stays visible");
 });
 
 test("#4307 unit shapes: refused receipts recognized as failed by both prefixes", () => {

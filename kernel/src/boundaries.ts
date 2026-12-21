@@ -1,4 +1,9 @@
-import { activeBlocks, blockById } from "./state.js";
+import {
+  activeBlocks,
+  blockById,
+  blockCoveredIds,
+  blockCoveredRawIds,
+} from "./state.js";
 import { isRenderedSummaryMessage, summaryMessageId } from "./prune.js";
 import { isRetrievedMessage } from "./ccr.js";
 import { BLOCKED_REF, highestUsedIndex, refToIndex } from "./refs.js";
@@ -126,6 +131,7 @@ export function resolveBoundaries(
     input.state,
     indexByMessageId,
     "start",
+    input.messages,
   );
   if (startAnchor.snapped) snappedBoundaries.push(startAnchor.snapped);
   const endAnchor = resolveAnchorIndex(
@@ -133,6 +139,7 @@ export function resolveBoundaries(
     input.state,
     indexByMessageId,
     "end",
+    input.messages,
   );
   if (endAnchor.snapped) snappedBoundaries.push(endAnchor.snapped);
   let startIndex = startAnchor.index;
@@ -170,8 +177,39 @@ export function resolveBoundaries(
 
   const nestedBlockIds: string[] = [];
   const nestedSeen = new Set<string>();
+  // #9062: a fold nests (consumes) any active block whose rid interval falls
+  // within the requested ledger range. BASE consumed predecessors through its
+  // cumulative effectiveMessageIds; the rid-interval model records coverage as
+  // [startSeq,endSeq], so consecutive folds over adjacent ledger ranges must
+  // coalesce by interval or they stack as independent active blocks (each
+  // rendering its own summary) instead of one incremental view. Message refs
+  // carry the ledger seq directly (numericId == ledgerSeq == ref index).
+  const foldStartSeq =
+    start.kind === "message" && end.kind === "message"
+      ? Math.min(start.numericId, end.numericId)
+      : null;
+  const foldEndSeq =
+    start.kind === "message" && end.kind === "message"
+      ? Math.max(start.numericId, end.numericId)
+      : null;
   for (const block of activeBlocks(input.state)) {
-    if (blockVisibleInRange(block, indexByMessageId, startIndex, endIndex)) {
+    const intervalNested =
+      foldStartSeq !== null &&
+      foldEndSeq !== null &&
+      typeof block.startSeq === "number" &&
+      typeof block.endSeq === "number" &&
+      block.startSeq >= foldStartSeq &&
+      block.endSeq <= foldEndSeq;
+    if (
+      intervalNested ||
+      blockVisibleInRange(
+        block,
+        indexByMessageId,
+        startIndex,
+        endIndex,
+        input.messages,
+      )
+    ) {
       if (!nestedSeen.has(block.blockId)) {
         nestedSeen.add(block.blockId);
         nestedBlockIds.push(block.blockId);
@@ -208,6 +246,7 @@ function resolveAnchorIndex(
   state: CompressionState,
   indexByMessageId: Map<string, number>,
   endpoint: "start" | "end",
+  messages: CoreMessage[],
 ): AnchorResolution {
   const label = endpoint === "start" ? "startId" : "endId";
   if (boundary.kind === "message") {
@@ -288,7 +327,7 @@ function resolveAnchorIndex(
     if (index !== undefined) {
       return { index, snapped: null };
     }
-    const owner = activeOwnerAnchor(state, [rawId], indexByMessageId);
+    const owner = activeOwnerAnchor(state, [rawId], indexByMessageId, messages);
     if (owner !== null) {
       return {
         index: owner,
@@ -334,15 +373,16 @@ function resolveAnchorIndex(
     );
   }
   if (block.active) {
-    const anchor = visibleBlockAnchor(block, indexByMessageId);
+    const anchor = visibleBlockAnchor(block, indexByMessageId, messages);
     if (anchor !== null) {
       return { index: anchor, snapped: null };
     }
   }
   const owner = activeOwnerAnchor(
     state,
-    block.effectiveMessageIds,
+    [...blockCoveredIds(messages, block)],
     indexByMessageId,
+    messages,
   );
   if (owner !== null) {
     return {
@@ -379,6 +419,7 @@ function activeOwnerAnchor(
   state: CompressionState,
   ownedIds: string[],
   indexByMessageId: Map<string, number>,
+  messages: CoreMessage[],
 ): number | null {
   if (ownedIds.length === 0) return null;
   const owned = new Set(ownedIds);
@@ -394,7 +435,7 @@ function activeOwnerAnchor(
       }
     }
     if (!ownsInherited) continue;
-    const anchor = visibleBlockAnchor(block, indexByMessageId);
+    const anchor = visibleBlockAnchor(block, indexByMessageId, messages);
     if (anchor === null) continue;
     if (best === null || anchor < best) {
       best = anchor;
@@ -417,7 +458,10 @@ function inheritedContentIds(
   for (const childId of block.directBlockIds) {
     const child = blockById(state, childId);
     if (!child) continue;
-    for (const id of child.effectiveMessageIds) ids.add(id);
+    // State-derived (blockCoveredRawIds), not visibility-derived: inherited
+    // content must survive the children's messages being pruned from the
+    // visible view — that is the whole point of inheritance (#9062).
+    for (const id of blockCoveredRawIds(state, child)) ids.add(id);
   }
   return ids;
 }
@@ -468,10 +512,14 @@ function formatPaddedRef(index: number): string {
 export function visibleBlockAnchor(
   block: CompressionBlock,
   indexByMessageId: Map<string, number>,
+  messages: CoreMessage[],
 ): number | null {
   const summaryIndex = indexByMessageId.get(summaryMessageId(block.blockId));
   if (summaryIndex !== undefined) return summaryIndex;
-  return earliestIndexOfIds(block.effectiveMessageIds, indexByMessageId);
+  return earliestIndexOfIds(
+    [...blockCoveredIds(messages, block)],
+    indexByMessageId,
+  );
 }
 
 // A block participates in a range when ANY of its visible representations
@@ -484,6 +532,7 @@ export function blockVisibleInRange(
   indexByMessageId: Map<string, number>,
   startIndex: number,
   endIndex: number,
+  messages: CoreMessage[],
 ): boolean {
   const summaryIndex = indexByMessageId.get(summaryMessageId(block.blockId));
   if (
@@ -494,7 +543,7 @@ export function blockVisibleInRange(
     return true;
   }
   const rawIndex = earliestIndexOfIds(
-    block.effectiveMessageIds,
+    [...blockCoveredIds(messages, block)],
     indexByMessageId,
   );
   return rawIndex !== null && rawIndex >= startIndex && rawIndex <= endIndex;

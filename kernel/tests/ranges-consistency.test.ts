@@ -71,8 +71,6 @@ function block(overrides: Partial<CompressionBlock>): CompressionBlock {
     runId: "r0",
     tier: 1,
     summary: "summary",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     createdAt: 1000,
     survivedCount: 0,
@@ -178,8 +176,14 @@ test("cross-view: coverage gap splits both views at the same place", () => {
     msg("d", "w".repeat(500), "assistant"),
     msg("e", "v".repeat(500), "assistant"),
   ];
+  // #9062: coverage is a rid interval, not an id list — stamp each message's
+  // ledgerSeq (its 1-based position) so the block's [startSeq, endSeq] claim
+  // resolves against the view; "c" sits at position 3.
+  messages.forEach((m, i) => {
+    m.ledgerSeq = i + 1;
+  });
   const state = assignAll(messages);
-  state.blocks.push(block({ effectiveMessageIds: ["c"] }));
+  state.blocks.push(block({ startSeq: 3, endSeq: 3 }));
   const cfg = config();
 
   const recommended = buildCompressibleRanges(

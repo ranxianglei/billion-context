@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { prune, isSummaryMessageId, summaryMessageId } from "../src/prune.js";
 import { syncBlocks } from "../src/sync.js";
 import type { CompressionState, Config, CoreMessage } from "../src/types.js";
@@ -19,6 +19,14 @@ function msg(
   role: CoreMessage["role"] = "user",
 ): CoreMessage {
   return { id, role, contentType: "text", text };
+}
+
+// #9062: folds record coverage as a ledger rid interval [startSeq, endSeq]
+// (ledgerSeq space). Production stamps ledgerSeq on every message (egress:
+// rid; store-served: seq+1); these fixtures stamp 1-based positions so the
+// folds under test prove an interval exactly like production traffic.
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: m.ledgerSeq ?? i + 1 }));
 }
 
 function config(overrides: Partial<Config> = {}): Config {
@@ -51,8 +59,10 @@ function config(overrides: Partial<Config> = {}): Config {
 
 interface BlockSpec {
   blockId: string;
-  effectiveMessageIds: string[];
-  directMessageIds?: string[];
+  // #9062: coverage is the rid interval — the block covers exactly the
+  // messages whose ledgerSeq falls within [startSeq, endSeq].
+  startSeq: number;
+  endSeq: number;
   directBlockIds?: string[];
   tier?: 1 | 2 | 3;
   active?: boolean;
@@ -66,8 +76,8 @@ function makeState(specs: BlockSpec[], nextBlockId: number): CompressionState {
     tier: spec.tier ?? 1,
     topic: undefined,
     summary: `T${spec.tier ?? 1} summary for ${spec.blockId}.`,
-    directMessageIds: [...(spec.directMessageIds ?? spec.effectiveMessageIds)],
-    effectiveMessageIds: [...spec.effectiveMessageIds],
+    startSeq: spec.startSeq,
+    endSeq: spec.endSeq,
     directBlockIds: [...(spec.directBlockIds ?? [])],
     compressedTokens: 100,
     createdAt: Date.now(),
@@ -82,7 +92,7 @@ function makeState(specs: BlockSpec[], nextBlockId: number): CompressionState {
 test("promote-after-prune: single T1 block promotes to T2 after its raws were replaced by the summary", () => {
   const core = createCore();
   const cfg = config();
-  const messages = [
+  const messages = stamped([
     msg("raw-1", "u1 ".repeat(200)),
     msg("raw-2", "a1 ".repeat(200), "assistant"),
     msg("raw-3", "u3 ".repeat(200)),
@@ -90,9 +100,9 @@ test("promote-after-prune: single T1 block promotes to T2 after its raws were re
     msg("raw-5", "u5 ".repeat(200)),
     msg("raw-6", "a6 ".repeat(200), "assistant"),
     msg("raw-7", "u7 ".repeat(200)),
-  ];
+  ]);
   const state = makeState(
-    [{ blockId: "b2", effectiveMessageIds: ["raw-3", "raw-4"] }],
+    [{ blockId: "b2", startSeq: 3, endSeq: 4 }],
     3,
   );
 
@@ -130,18 +140,20 @@ test("promote-after-prune: single T1 block promotes to T2 after its raws were re
   const newBlock = applied.state.blocks[applied.state.blocks.length - 1]!;
   assert.equal(newBlock.tier, 2);
   assert.deepEqual(newBlock.directBlockIds, ["b2"]);
-  assert.deepEqual(newBlock.effectiveMessageIds.sort(), ["raw-3", "raw-4"]);
+  // #9062: coverage is the rid interval — the fold claims exactly the
+  // ledger span of the block it promoted (raw-3..raw-4 = seq 3..4).
+  assert.equal(newBlock.startSeq, 3);
+  assert.equal(newBlock.endSeq, 4);
+  assert.deepEqual(
+    [...blockCoveredIds(messages, newBlock)].sort(),
+    ["raw-3", "raw-4"],
+  );
   // The synthetic id must never leak into durable coverage.
-  for (const list of [
-    newBlock.effectiveMessageIds,
-    newBlock.directMessageIds,
-  ]) {
-    for (const id of list) {
-      assert.ok(
-        !id.startsWith("acp_summary_"),
-        `synthetic id leaked into block: ${id}`,
-      );
-    }
+  for (const id of blockCoveredIds(messages, newBlock)) {
+    assert.ok(
+      !id.startsWith("acp_summary_"),
+      `synthetic id leaked into block: ${id}`,
+    );
   }
   assert.equal(
     applied.state.blocks.find((b) => b.blockId === "b2")!.active,
@@ -152,17 +164,19 @@ test("promote-after-prune: single T1 block promotes to T2 after its raws were re
 test("promote-after-prune: two T1 blocks promote into one T2 consuming both", () => {
   const core = createCore();
   const cfg = config();
-  const messages = Array.from({ length: 11 }, (_, i) =>
-    msg(
-      `raw-${i + 1}`,
-      `m${i + 1} `.repeat(200),
-      i % 2 === 0 ? "user" : "assistant",
+  const messages = stamped(
+    Array.from({ length: 11 }, (_, i) =>
+      msg(
+        `raw-${i + 1}`,
+        `m${i + 1} `.repeat(200),
+        i % 2 === 0 ? "user" : "assistant",
+      ),
     ),
   );
   const state = makeState(
     [
-      { blockId: "b2", effectiveMessageIds: ["raw-3", "raw-4"] },
-      { blockId: "b3", effectiveMessageIds: ["raw-5", "raw-6"] },
+      { blockId: "b2", startSeq: 3, endSeq: 4 },
+      { blockId: "b3", startSeq: 5, endSeq: 6 },
     ],
     4,
   );
@@ -189,7 +203,11 @@ test("promote-after-prune: two T1 blocks promote into one T2 consuming both", ()
   const newBlock = applied.state.blocks[applied.state.blocks.length - 1]!;
   assert.equal(newBlock.tier, 2);
   assert.deepEqual(newBlock.directBlockIds, ["b2", "b3"]);
-  assert.deepEqual(newBlock.effectiveMessageIds.sort(), [
+  // #9062: the merged fold claims the contiguous ledger span of both
+  // consumed blocks (seq 3..6).
+  assert.equal(newBlock.startSeq, 3);
+  assert.equal(newBlock.endSeq, 6);
+  assert.deepEqual([...blockCoveredIds(messages, newBlock)].sort(), [
     "raw-3",
     "raw-4",
     "raw-5",
@@ -200,20 +218,22 @@ test("promote-after-prune: two T1 blocks promote into one T2 consuming both", ()
 test("promote-after-prune: inclusive bN..bM selection consumes every active block in the span, including ones visible only via their summary", () => {
   const core = createCore();
   const cfg = config({ preserveRecentMessages: 3 });
-  const messages = Array.from({ length: 9 }, (_, i) =>
-    msg(
-      `raw-${i + 1}`,
-      `m${i + 1} `.repeat(200),
-      i % 2 === 0 ? "user" : "assistant",
+  const messages = stamped(
+    Array.from({ length: 9 }, (_, i) =>
+      msg(
+        `raw-${i + 1}`,
+        `m${i + 1} `.repeat(200),
+        i % 2 === 0 ? "user" : "assistant",
+      ),
     ),
   );
   // raw-1 is the first user message (always kept visible by prune), so
   // coverage starts at raw-3.
   const state = makeState(
     [
-      { blockId: "b1", effectiveMessageIds: ["raw-3", "raw-4"] },
-      { blockId: "b2", effectiveMessageIds: ["raw-5", "raw-6"] },
-      { blockId: "b3", effectiveMessageIds: ["raw-7", "raw-8"] },
+      { blockId: "b1", startSeq: 3, endSeq: 4 },
+      { blockId: "b2", startSeq: 5, endSeq: 6 },
+      { blockId: "b3", startSeq: 7, endSeq: 8 },
     ],
     4,
   );
@@ -248,7 +268,11 @@ test("promote-after-prune: inclusive bN..bM selection consumes every active bloc
   const newBlock = applied.state.blocks[applied.state.blocks.length - 1]!;
   assert.equal(newBlock.tier, 2);
   assert.deepEqual(newBlock.directBlockIds, ["b1", "b2", "b3"]);
-  assert.deepEqual(newBlock.effectiveMessageIds.sort(), [
+  // #9062: the inclusive selection claims the contiguous ledger span of
+  // every consumed block (seq 3..8).
+  assert.equal(newBlock.startSeq, 3);
+  assert.equal(newBlock.endSeq, 8);
+  assert.deepEqual([...blockCoveredIds(messages, newBlock)].sort(), [
     "raw-3",
     "raw-4",
     "raw-5",
@@ -267,7 +291,7 @@ test("promote-after-prune: inclusive bN..bM selection consumes every active bloc
 test("control: compressing a block BEFORE pruning still works (no behavior change)", () => {
   const core = createCore();
   const cfg = config();
-  const messages = [
+  const messages = stamped([
     msg("raw-1", "u1 ".repeat(200)),
     msg("raw-2", "a1 ".repeat(200), "assistant"),
     msg("raw-3", "u3 ".repeat(200)),
@@ -275,9 +299,9 @@ test("control: compressing a block BEFORE pruning still works (no behavior chang
     msg("raw-5", "u5 ".repeat(200)),
     msg("raw-6", "a6 ".repeat(200), "assistant"),
     msg("raw-7", "u7 ".repeat(200)),
-  ];
+  ]);
   const state = makeState(
-    [{ blockId: "b2", effectiveMessageIds: ["raw-3", "raw-4"] }],
+    [{ blockId: "b2", startSeq: 3, endSeq: 4 }],
     3,
   );
 
@@ -292,24 +316,33 @@ test("control: compressing a block BEFORE pruning still works (no behavior chang
   const newBlock = applied.state.blocks[applied.state.blocks.length - 1]!;
   assert.equal(newBlock.tier, 2);
   assert.deepEqual(newBlock.directBlockIds, ["b2"]);
-  assert.deepEqual(newBlock.effectiveMessageIds.sort(), ["raw-3", "raw-4"]);
+  // #9062: interval claim of the promoted block (raw-3..raw-4 = seq 3..4).
+  assert.equal(newBlock.startSeq, 3);
+  assert.equal(newBlock.endSeq, 4);
+  assert.deepEqual(
+    [...blockCoveredIds(messages, newBlock)].sort(),
+    ["raw-3", "raw-4"],
+  );
 });
 
 test("syncBlocks: a block whose only visible representation is its rendered summary stays active", () => {
   const state = makeState(
-    [{ blockId: "b2", effectiveMessageIds: ["raw-3", "raw-4"] }],
+    [{ blockId: "b2", startSeq: 3, endSeq: 4 }],
     3,
   );
+  // #9062: raws carry their ledgerSeq; the rendered carrier stays unstamped —
+  // in production its rid is a fresh tail number, outside b2's [3,4] interval,
+  // so b2's only visible representation here really is the summary itself.
   const prunedView = [
-    msg("raw-1", "u1 ".repeat(200)),
-    msg("raw-2", "a1 ".repeat(200), "assistant"),
+    { ...msg("raw-1", "u1 ".repeat(200)), ledgerSeq: 1 },
+    { ...msg("raw-2", "a1 ".repeat(200), "assistant"), ledgerSeq: 2 },
     {
       id: summaryMessageId("b2"),
       role: "system" as const,
       contentType: "text" as const,
       text: "[Compressed conversation section]\nsum",
     },
-    msg("raw-5", "u5 ".repeat(200)),
+    { ...msg("raw-5", "u5 ".repeat(200)), ledgerSeq: 5 },
   ];
   const { state: synced, deactivated } = syncBlocks(prunedView, state);
   assert.deepEqual(deactivated, []);
@@ -318,10 +351,10 @@ test("syncBlocks: a block whose only visible representation is its rendered summ
 
 test("prune idempotency: re-pruning an already-pruned view keeps the summary in place without duplicating it", () => {
   const state = makeState(
-    [{ blockId: "b2", effectiveMessageIds: ["raw-3", "raw-4"] }],
+    [{ blockId: "b2", startSeq: 3, endSeq: 4 }],
     3,
   );
-  const full = [
+  const full = stamped([
     msg("raw-1", "u1 ".repeat(200)),
     msg("raw-2", "a1 ".repeat(200), "assistant"),
     msg("raw-3", "u3 ".repeat(200)),
@@ -329,7 +362,7 @@ test("prune idempotency: re-pruning an already-pruned view keeps the summary in 
     msg("raw-5", "u5 ".repeat(200)),
     msg("raw-6", "a6 ".repeat(200), "assistant"),
     msg("raw-7", "u7 ".repeat(200)),
-  ];
+  ]);
   const once = prune(full, state);
   const twice = prune(once, state);
   assert.deepEqual(
@@ -347,7 +380,7 @@ test("prune idempotency: re-pruning an already-pruned view keeps the summary in 
 test("promote-after-prune: retrying an m-ref of directly-compressed content still throws consumed on a pruned view", () => {
   const core = createCore();
   const cfg = config();
-  const messages = [
+  const messages = stamped([
     msg("raw-1", "u1 ".repeat(200)),
     msg("raw-2", "a1 ".repeat(200), "assistant"),
     msg("raw-3", "u3 ".repeat(200)),
@@ -355,9 +388,9 @@ test("promote-after-prune: retrying an m-ref of directly-compressed content stil
     msg("raw-5", "u5 ".repeat(200)),
     msg("raw-6", "a6 ".repeat(200), "assistant"),
     msg("raw-7", "u7 ".repeat(200)),
-  ];
+  ]);
   const state = makeState(
-    [{ blockId: "b2", effectiveMessageIds: ["raw-3", "raw-4"] }],
+    [{ blockId: "b2", startSeq: 3, endSeq: 4 }],
     3,
   );
 
@@ -381,8 +414,9 @@ test("promote-after-prune: retrying an m-ref of directly-compressed content stil
     state: turn.state,
     config: cfg,
   });
-  // b2 DIRECTLY compressed raw-3 (it is in directMessageIds): no snap, no
-  // same-tier duplicate block — the caller must get the bN retry guidance.
+  // b2 directly folded raw-3 itself (it inherited nothing via directBlockIds):
+  // no TRUE ancestor owns the content, so no snap — the caller must get the
+  // bN retry guidance.
   assert.deepEqual(
     applied.result.errors,
     [],
@@ -403,7 +437,7 @@ test("promote-after-prune: retrying an m-ref of directly-compressed content stil
 test("promote-after-prune: m-ref range spanning a pruned region consumes the block without leaking synthetic ids", () => {
   const core = createCore();
   const cfg = config({ preserveRecentMessages: 0 });
-  const messages = [
+  const messages = stamped([
     msg("raw-1", "u1 ".repeat(200)),
     msg("raw-2", "a1 ".repeat(200), "assistant"),
     msg("raw-3", "u3 ".repeat(200)),
@@ -412,9 +446,9 @@ test("promote-after-prune: m-ref range spanning a pruned region consumes the blo
     msg("raw-6", "a6 ".repeat(200), "assistant"),
     msg("raw-7", "u7 ".repeat(200)),
     msg("raw-8", "a8 ".repeat(200), "assistant"),
-  ];
+  ]);
   const state = makeState(
-    [{ blockId: "b2", effectiveMessageIds: ["raw-3", "raw-4"] }],
+    [{ blockId: "b2", startSeq: 3, endSeq: 4 }],
     3,
   );
 
@@ -443,25 +477,20 @@ test("promote-after-prune: m-ref range spanning a pruned region consumes the blo
   const newBlock = applied.state.blocks[applied.state.blocks.length - 1]!;
   // The block under the summary is consumed via its summary anchor…
   assert.deepEqual(newBlock.directBlockIds, ["b2"]);
-  // …and its raw coverage is inherited, while the synthetic id never leaks.
-  assert.deepEqual(newBlock.effectiveMessageIds.sort(), [
-    "raw-2",
-    "raw-3",
-    "raw-4",
-    "raw-5",
-    "raw-6",
-    "raw-7",
-  ]);
-  assert.deepEqual(newBlock.directMessageIds.sort(), [
+  // #9062: the fold claims one contiguous ledger interval — the visible raws
+  // (seq 2, 5, 6, 7) MERGED with the consumed block's interval [3,4] into a
+  // hole-free [2,7]. The interval is the coverage claim; the retired
+  // direct/effective id-list split no longer exists.
+  assert.equal(newBlock.startSeq, 2);
+  assert.equal(newBlock.endSeq, 7);
+  assert.deepEqual([...blockCoveredIds(turn.messages, newBlock)].sort(), [
     "raw-2",
     "raw-5",
     "raw-6",
     "raw-7",
   ]);
-  for (const id of [
-    ...newBlock.effectiveMessageIds,
-    ...newBlock.directMessageIds,
-  ]) {
+  // …and the synthetic id never leaks into coverage.
+  for (const id of blockCoveredIds(turn.messages, newBlock)) {
     assert.ok(!isSummaryMessageId(id), `synthetic id leaked into block: ${id}`);
   }
   assert.equal(
@@ -473,7 +502,7 @@ test("promote-after-prune: m-ref range spanning a pruned region consumes the blo
 test("promote-after-prune: compressing a consumed block's bN ref snaps to its active ancestor and distills to T3", () => {
   const core = createCore();
   const cfg = config();
-  const messages = [
+  const messages = stamped([
     msg("raw-1", "u1 ".repeat(200)),
     msg("raw-2", "a1 ".repeat(200), "assistant"),
     msg("raw-3", "u3 ".repeat(200)),
@@ -481,15 +510,15 @@ test("promote-after-prune: compressing a consumed block's bN ref snaps to its ac
     msg("raw-5", "u5 ".repeat(200)),
     msg("raw-6", "a6 ".repeat(200), "assistant"),
     msg("raw-7", "u7 ".repeat(200)),
-  ];
+  ]);
   const state = makeState(
     [
-      { blockId: "b2", effectiveMessageIds: ["raw-3", "raw-4"], active: false },
-      { blockId: "b3", effectiveMessageIds: ["raw-5", "raw-6"], active: false },
+      { blockId: "b2", startSeq: 3, endSeq: 4, active: false },
+      { blockId: "b3", startSeq: 5, endSeq: 6, active: false },
       {
         blockId: "b5",
-        effectiveMessageIds: ["raw-3", "raw-4", "raw-5", "raw-6"],
-        directMessageIds: [],
+        startSeq: 3,
+        endSeq: 6,
         directBlockIds: ["b2", "b3"],
         tier: 2,
       },
@@ -508,9 +537,15 @@ test("promote-after-prune: compressing a consumed block's bN ref snaps to its ac
     "b5 summary should be visible",
   );
 
+  // #9062: the ancestor snap resolves against the view where b5's inherited
+  // content is visible — the ledger view (ledgerSeq stamped), exactly what
+  // production hands applyCompression (compressMessages ?? messages = the
+  // unpruned original). The pruned turn view hides raw-3..raw-6 and its
+  // carrier rides a fresh rid outside b2's interval, so there the range
+  // classifies consumed instead (pinned by the m-ref retry test above).
   const applied = core.applyCompression({
     ranges: [{ startRef: "b2", endRef: "b2", summary: "S".repeat(80) }],
-    messages: turn.messages,
+    messages,
     state: turn.state,
     config: cfg,
   });
@@ -530,14 +565,18 @@ test("promote-after-prune: compressing a consumed block's bN ref snaps to its ac
   const newBlock = applied.state.blocks[applied.state.blocks.length - 1]!;
   assert.equal(newBlock.tier, 3);
   assert.deepEqual(newBlock.directBlockIds, ["b5"]);
-  assert.deepEqual(newBlock.directMessageIds, []);
-  assert.deepEqual(newBlock.effectiveMessageIds.sort(), [
+  // #9062: coverage is the interval — the distillation inherits b5's whole
+  // ledger span [3,6] (all inherited content; the retired directMessageIds
+  // list expressed the same "no new direct messages" fact).
+  assert.equal(newBlock.startSeq, 3);
+  assert.equal(newBlock.endSeq, 6);
+  assert.deepEqual([...blockCoveredIds(messages, newBlock)].sort(), [
     "raw-3",
     "raw-4",
     "raw-5",
     "raw-6",
   ]);
-  for (const id of newBlock.effectiveMessageIds) {
+  for (const id of blockCoveredIds(messages, newBlock)) {
     assert.ok(!isSummaryMessageId(id), `synthetic id leaked into block: ${id}`);
   }
   assert.equal(
@@ -549,7 +588,7 @@ test("promote-after-prune: compressing a consumed block's bN ref snaps to its ac
 test("promote-after-prune: m-ref range consumes a block that covers the first user message (summary anchor precedes the surviving raw)", () => {
   const core = createCore();
   const cfg = config({ preserveRecentMessages: 0 });
-  const messages = [
+  const messages = stamped([
     msg("raw-1", "u1 ".repeat(200)),
     msg("raw-2", "a2 ".repeat(200), "assistant"),
     msg("raw-3", "u3 ".repeat(200)),
@@ -563,12 +602,13 @@ test("promote-after-prune: m-ref range consumes a block that covers the first us
     msg("raw-11", "u11 ".repeat(200)),
     msg("raw-12", "a12 ".repeat(200), "assistant"),
     msg("raw-13", "u13 ".repeat(200)),
-  ];
+  ]);
   const state = makeState(
     [
       {
         blockId: "b1",
-        effectiveMessageIds: ["raw-1", "raw-2", "raw-3", "raw-4", "raw-5"],
+        startSeq: 1,
+        endSeq: 5,
       },
     ],
     2,
@@ -614,35 +654,26 @@ test("promote-after-prune: m-ref range consumes a block that covers the first us
   // b1 must be consumed via its surviving raw even though its summary anchor
   // sits outside the resolved range.
   assert.deepEqual(newBlock.directBlockIds, ["b1"]);
-  assert.deepEqual(newBlock.effectiveMessageIds.sort(), [
+  // #9062: one contiguous interval claim — the visible tail raws (seq
+  // 6..13) merged with the consumed block's interval [1,5] into [1,13]; the
+  // pinned first user message (seq 1) stays inside the claimed span exactly
+  // as it stayed inside the old effective-coverage list. The retired
+  // directMessageIds list (the visible raws folded directly) no longer
+  // exists — the interval + view coverage below carry the same fact.
+  assert.equal(newBlock.startSeq, 1);
+  assert.equal(newBlock.endSeq, 13);
+  assert.deepEqual([...blockCoveredIds(turn.messages, newBlock)].sort(), [
     "raw-1",
     "raw-10",
     "raw-11",
     "raw-12",
     "raw-13",
-    "raw-2",
-    "raw-3",
-    "raw-4",
-    "raw-5",
     "raw-6",
     "raw-7",
     "raw-8",
     "raw-9",
   ]);
-  assert.deepEqual(newBlock.directMessageIds.sort(), [
-    "raw-10",
-    "raw-11",
-    "raw-12",
-    "raw-13",
-    "raw-6",
-    "raw-7",
-    "raw-8",
-    "raw-9",
-  ]);
-  for (const id of [
-    ...newBlock.effectiveMessageIds,
-    ...newBlock.directMessageIds,
-  ]) {
+  for (const id of blockCoveredIds(turn.messages, newBlock)) {
     assert.ok(!isSummaryMessageId(id), `synthetic id leaked into block: ${id}`);
   }
   assert.equal(

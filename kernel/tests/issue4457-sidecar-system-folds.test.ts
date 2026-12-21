@@ -72,6 +72,22 @@ function baseMessages(): CoreMessage[] {
   } as never).msgs;
 }
 
+/** #9062 stamping mirrors the egress lane. stampFlowNumbers stamps the flow's
+ *  one-shot dense per-session rid onto every NON-SYSTEM row as ledgerSeq
+ *  (rebuildCoreFromLog skips system rows, so rebuilt is 1:1 with the
+ *  non-system rows in order), and the control-plane system row is the
+ *  sentinel rid 0 — never an addressable ledger message. The never-fold
+ *  tool-delta sidecar is therefore NOT part of the rid-numbered ledger: the
+ *  messages a fold can cover carry a dense seq span, so excluding an interior
+ *  sidecar still leaves a provable [startSeq,endSeq] interval (the kernel
+ *  reasons about the seq values, never their density — msgid-pin
+ *  validateMsgSeqs). Stamping the sidecar with a position would instead punch
+ *  a hole the interval math honestly refuses to bridge. */
+function stampedEgress(msgs: CoreMessage[]): CoreMessage[] {
+  let seq = 0;
+  return msgs.map((m) => (m.role === "system" ? { ...m } : { ...m, ledgerSeq: ++seq }));
+}
+
 /** Wire systems violating EITHER Anthropic position half (#5438): the
  *  follow side (nearest non-system predecessor must be a user or a
  *  server-tool-result-terminated assistant; no predecessor at array start is
@@ -120,7 +136,7 @@ test("#4457: tool-carrying sidecar system stays never-fold (functional delta)", 
 });
 
 test("#4457: fold around the never-fold system applies clean; backstop heals the orphan", () => {
-  const msgs = baseMessages();
+  const msgs = stampedEgress(baseMessages());
   const state = createInitialState();
   state.messageRefs = assignRefs(msgs, {
     existing: state.messageRefs,

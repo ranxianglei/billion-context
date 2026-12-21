@@ -3,6 +3,7 @@ import type {
   CompressionState,
   CoreMessage,
 } from "./types.js";
+import { refToIndex } from "./refs.js";
 
 export function createInitialState(): CompressionState {
   return {
@@ -54,11 +55,69 @@ export function activeBlocks(state: CompressionState): CompressionBlock[] {
   return state.blocks.filter((block) => block.active);
 }
 
-export function coveredMessageIds(state: CompressionState): Set<string> {
+/** #9062: a block's coverage is its ledger rid interval [startSeq, endSeq],
+ *  not a msgid list. Returns the ids of the messages whose ledgerSeq falls
+ *  inside this block's interval. A block with no recorded interval (an
+ *  unprovable fold, or unstamped traffic) contributes nothing — the msgid
+ *  list fallback is retired, so coverage is never guessed. */
+export function blockCoveredIds(
+  messages: CoreMessage[],
+  block: CompressionBlock,
+): Set<string> {
+  const covered = new Set<string>();
+  if (
+    typeof block.startSeq !== "number" ||
+    typeof block.endSeq !== "number" ||
+    block.endSeq < block.startSeq
+  ) {
+    return covered;
+  }
+  for (const message of messages) {
+    const seq = message.ledgerSeq;
+    if (typeof seq !== "number" || !Number.isInteger(seq)) continue;
+    if (seq >= block.startSeq && seq <= block.endSeq) covered.add(message.id);
+  }
+  return covered;
+}
+
+/** #9062: the coverage authority is the rid interval of the active blocks.
+ *  Returns the ids of every message whose ledgerSeq falls inside some active
+ *  block's [startSeq, endSeq]. Blocks without an interval contribute nothing —
+ *  the msgid-list fallback is retired. */
+export function coveredMessageIds(
+  state: CompressionState,
+  messages: CoreMessage[],
+): Set<string> {
   const covered = new Set<string>();
   for (const block of state.blocks) {
     if (!block.active) continue;
-    for (const id of block.effectiveMessageIds) covered.add(id);
+    for (const id of blockCoveredIds(messages, block)) covered.add(id);
+  }
+  return covered;
+}
+
+/** #9062: coverage without a message array — derive a block's covered RAW ids
+ *  from the state's ref map. A raw id is covered when its ref number
+ *  (== ledgerSeq, #9029) falls inside the block's [startSeq, endSeq] interval.
+ *  Non-numeric refs (the #2620 BLOCKED sentinel) never resolve. For callers
+ *  that hold the CompressionState but not the message array (fork adoption,
+ *  audit notes, ref pruning); callers with the array use blockCoveredIds. */
+export function blockCoveredRawIds(
+  state: CompressionState,
+  block: CompressionBlock,
+): Set<string> {
+  const covered = new Set<string>();
+  if (
+    typeof block.startSeq !== "number" ||
+    typeof block.endSeq !== "number" ||
+    block.endSeq < block.startSeq
+  ) {
+    return covered;
+  }
+  for (const [rawId, ref] of Object.entries(state.messageRefs.byRaw)) {
+    const idx = refToIndex(ref);
+    if (idx === null) continue;
+    if (idx >= block.startSeq && idx <= block.endSeq) covered.add(rawId);
   }
   return covered;
 }

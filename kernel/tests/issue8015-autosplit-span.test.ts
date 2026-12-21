@@ -15,15 +15,20 @@ import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { resolveBlockSpan } from "../src/block-map.js";
+import { blockCoveredIds } from "../src/state.js";
 import { refToIndex } from "../src/refs.js";
 import type { CompressionState, CoreMessage } from "../src/types.js";
 
 function corpus(): CoreMessage[] {
+  // #9062: every message carries its ledgerSeq (1-based position == ref
+  // number), so each fold proves a contiguous rid interval — the same
+  // stamped traffic the egress plane produces.
   return Array.from({ length: 40 }, (_, i) => ({
     id: `id${i}`,
     role: (i % 2 ? "assistant" : "user") as CoreMessage["role"],
     contentType: "text" as const,
     text: `message ${i} ` + "x".repeat(300),
+    ledgerSeq: i + 1,
   }));
 }
 
@@ -61,7 +66,10 @@ test("a message-ref auto-split records the covered frontier, not the request", (
     state = r.state;
     return r;
   };
-  fold(ref("id1"), ref("id7"), "b1");
+  // b1 [2,9] and b2 [10,18] are contiguous, so their merge proves one
+  // interval [2,18] — the #7770 strip of the kept block's coverage needs
+  // blockCoveredIds(kept) to be provable too.
+  fold(ref("id1"), ref("id8"), "b1");
   fold(ref("id9"), ref("id17"), "b2");
   fold("b1", "b2", "b3"); // tier-2 block spanning m00002..m00018
   fold(ref("id19"), ref("id25"), "b4");
@@ -80,9 +88,9 @@ test("a message-ref auto-split records the covered frontier, not the request", (
   );
   // every ref inside the recorded span is actually covered by the block
   const owned = new Set(
-    created.effectiveMessageIds
-      .map((id) => state.messageRefs.byRaw[id])
-      .filter((r): r is string => !!r),
+    [...blockCoveredIds(messages, created)].map((id) =>
+      state.messageRefs.byRaw[id],
+    ),
   );
   for (let n = refToIndex(span.startRef)!; n <= refToIndex(span.endRef)!; n++) {
     const refText = `m${String(n).padStart(5, "0")}`;

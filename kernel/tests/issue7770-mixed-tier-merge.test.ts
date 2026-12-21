@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { baseIdOf, isRenderedSummaryMessage } from "../src/prune.js";
 import type { CompressionState, CoreMessage } from "../src/types.js";
@@ -29,11 +29,15 @@ const config = defaultConfig(200_000, {
   },
 });
 
+// #9062: hosts stamp every message with its ledgerSeq (the server-dispatched
+// rid == ledger position); folds record their coverage as rid intervals
+// derived from these stamps.
 const messages: CoreMessage[] = Array.from({ length: 30 }, (_, i) => ({
   id: `m-${i}`,
   role: i % 2 ? "assistant" : "user",
   contentType: "text",
   text: `m${i} ` + "x".repeat(600),
+  ledgerSeq: i + 1,
 }));
 
 function foldUpTo(b: number): CompressionState {
@@ -88,7 +92,9 @@ function ownership(state: CompressionState): Map<string, string[]> {
   const owner = new Map<string, string[]>();
   for (const block of state.blocks) {
     if (!block.active) continue;
-    for (const id of block.effectiveMessageIds)
+    // #9062: coverage is the rid interval — a block owns exactly the
+    // messages whose ledgerSeq falls inside [startSeq, endSeq].
+    for (const id of blockCoveredIds(messages, block))
       owner.set(id, [...(owner.get(id) ?? []), block.blockId]);
   }
   return owner;
@@ -130,12 +136,12 @@ test("#7770: tier-2 + tier-1 merge auto-splits at the tier boundary", () => {
     `no active block may double-own an id: ${JSON.stringify(doubled.slice(0, 3))}`,
   );
   assert.deepEqual(
-    [...fresh.effectiveMessageIds].sort(),
+    [...blockCoveredIds(messages, fresh)].sort(),
     ["m-10", "m-11", "m-12", "m-13", "m-14"].sort(),
     "the new block covers only the tier-1 portion of the range",
   );
   assert.deepEqual(
-    [...b3.effectiveMessageIds].sort(),
+    [...blockCoveredIds(messages, b3)].sort(),
     ["m-0", "m-1", "m-2", "m-3", "m-4", "m-5", "m-6", "m-7", "m-8", "m-9"].sort(),
   );
 

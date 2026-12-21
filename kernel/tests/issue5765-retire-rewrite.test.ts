@@ -57,7 +57,9 @@ function foldHead(): [CompressionState, CoreMessage[]] {
     msg("h4", "fourth detailed work item delta content"),
     msg("h5", "fifth detailed work item epsilon content"),
     msg("last", "latest user intent theta"),
-  ];
+    // #9062: ledgerSeq stamps let the fold record a rid interval [1,3] —
+    // coverage is the interval alone now (no msgid-list fallback).
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, { existing: state.messageRefs, nextIndex: 1 }).map;
   const out = core.applyCompression({
@@ -237,7 +239,9 @@ test("a compress range consuming a retired block is rejected; restoring unblocks
     msg("h6", "sixth detailed work item zeta content"),
     msg("h7", "seventh detailed work item eta content"),
     msg("last", "latest user intent theta"),
-  ];
+    // #9062: stamped ledger — b1 records interval [1,3], so the retired-block
+    // consumption check and the post-restore re-fold both see real coverage.
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, { existing: state.messageRefs, nextIndex: 1 }).map;
   const first = core.applyCompression({

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import { renderVisibleRefs } from "../src/render-refs.js";
 import { runPipeline, makeIO } from "../src/pipeline.js";
@@ -61,12 +61,14 @@ function config(overrides: Partial<Config> = {}): Config {
 test("T2->T3 escalation: compressing a T2 block yields T3 and consumes the T2", () => {
   const core = createCore();
   let state = createInitialState();
+  // #9062: stamped ledger — each fold records a rid interval (b1 [1,2],
+  // inherited intact by b2/b3 through the distillation ladder).
   const messages = [
     msg("a", "alpha"),
     msg("b", "beta"),
     msg("c", "gamma"),
     msg("d", "delta"),
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -107,10 +109,12 @@ test("T2->T3 escalation: compressing a T2 block yields T3 and consumes the T2", 
   assert.equal(b3.tier, 3, "compressing a T2 block must produce T3");
   assert.equal(b2.active, false, "the consumed T2 block must be deactivated");
   assert.deepEqual(
-    b3.effectiveMessageIds.sort(),
+    [...blockCoveredIds(messages, b3)].sort(),
     ["a", "b"],
     "T3 inherits the full lineage coverage",
   );
+  assert.equal(b3.startSeq, 1, "T3 lineage interval starts at a's ledger seq");
+  assert.equal(b3.endSeq, 2, "T3 lineage interval ends at b's ledger seq");
   assert.deepEqual(b3.directBlockIds, ["b2"], "T3 records b2 as consumed");
 });
 
@@ -553,12 +557,14 @@ test("batch: overlap resolved deterministically regardless of input order", () =
 
 test("block-boundary distillation counts consumed block tokens", () => {
   const core = createCore();
+  // #9062: stamped ledger — b1 records interval [1,2], which the T2
+  // distillation consumes and inherits.
   const messages = [
     msg("a", "x".repeat(2000)),
     msg("b", "x".repeat(2000)),
     msg("c", "x".repeat(2000)),
     msg("d", "x".repeat(2000)),
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,

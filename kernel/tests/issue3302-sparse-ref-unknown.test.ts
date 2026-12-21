@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import type { Config, CompressionState, CoreMessage } from "../src/types.js";
 
@@ -41,7 +41,12 @@ function config(overrides: Partial<Config> = {}): Config {
 function sessionWith(n: number) {
   const core = createCore();
   const state = createInitialState();
-  const messages = Array.from({ length: n }, (_, i) => msg(`u${i + 1}`, `content ${i + 1}`));
+  // #9062: stamp ledgerSeq (the egress rid) by 1-based position so folds
+  // record a coverage interval, exactly as host-served views do.
+  const messages = Array.from({ length: n }, (_, i) => ({
+    ...msg(`u${i + 1}`, `content ${i + 1}`),
+    ledgerSeq: i + 1,
+  }));
   state.messageRefs = assignRefs(messages, { existing: state.messageRefs, nextIndex: 1 }).map;
   return { core, state, messages };
 }
@@ -117,7 +122,10 @@ test("tombstoned dead endId snaps to nearest visible message instead of failing 
     `snapped note missing: ${result.result.warnings.join("; ")}`,
   );
   const block = result.state.blocks[0]!;
-  assert.deepEqual(block.effectiveMessageIds.sort(), [messages[4]!.id, messages[5]!.id].sort());
+  assert.deepEqual(
+    [...blockCoveredIds(messages, block)].sort(),
+    [messages[4]!.id, messages[5]!.id].sort(),
+  );
 });
 
 test("tombstoned dead startId snaps forward to next visible message (billion-context#3302 Ask 5)", () => {
@@ -139,7 +147,10 @@ test("tombstoned dead startId snaps forward to next visible message (billion-con
     `snapped note missing: ${result.result.warnings.join("; ")}`,
   );
   const block = result.state.blocks[0]!;
-  assert.deepEqual(block.effectiveMessageIds.sort(), [messages[7]!.id, messages[8]!.id].sort());
+  assert.deepEqual(
+    [...blockCoveredIds(messages, block)].sort(),
+    [messages[7]!.id, messages[8]!.id].sort(),
+  );
 });
 
 test("tombstoned dead ref with no visible neighbor classifies DEAD, not unknown (billion-context#3302 Ask 5)", () => {

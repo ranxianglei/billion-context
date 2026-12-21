@@ -5,6 +5,7 @@ import type {
   CoreMessage,
 } from "./types.js";
 import { refForRaw, BLOCKED_REF } from "./refs.js";
+import { blockCoveredIds } from "./state.js";
 import { ACP_TOOL_NAMES, BLOCK_OP_TOOL_NAMES } from "./compress-tools.js";
 import {
   collectFailedCompressCallIds,
@@ -618,7 +619,7 @@ export function storeCoveredOriginals(
   const covered = new Set<string>();
   for (const block of state.blocks) {
     if (!block.active || !blockIds.includes(block.blockId)) continue;
-    for (const id of block.effectiveMessageIds) covered.add(id);
+    for (const id of blockCoveredIds(messages, block)) covered.add(id);
   }
   let current = store;
   const callArgsById = new Map<string, string>();

@@ -25,7 +25,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import type { Config, CoreMessage } from "../src/types.js";
 
@@ -79,7 +79,11 @@ function seed(messages: CoreMessage[]) {
 
 test("#4521: endId above highest allocated ref clamps down instead of refusing the batch", () => {
   const core = createCore();
-  const messages = [text("u0", "user"), text("a1", "assistant"), text("a2", "assistant"), text("a3", "assistant")];
+  // #9062: hosts stamp every message with its ledgerSeq (the server-dispatched
+  // rid); the fold's coverage interval is derived from those stamps.
+  const messages = [text("u0", "user"), text("a1", "assistant"), text("a2", "assistant"), text("a3", "assistant")].map(
+    (m, i) => ({ ...m, ledgerSeq: i + 1 }),
+  );
   const state = seed(messages);
 
   const r = core.applyCompression({
@@ -102,7 +106,7 @@ test("#4521: endId above highest allocated ref clamps down instead of refusing t
   const block = r.state.blocks.find((b) => b.active);
   assert.ok(block, "a block was created");
   assert.deepEqual(
-    [...block.directMessageIds].sort(),
+    [...blockCoveredIds(messages, block)].sort(),
     ["a1", "a2", "a3"],
     "the range folded up to the last visible message",
   );

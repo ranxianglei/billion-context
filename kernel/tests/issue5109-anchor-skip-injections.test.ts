@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import { defaultConfig } from "../src/config.js";
 import { lastUserAnchor } from "../src/protected.js";
@@ -101,6 +101,8 @@ test("fold receipt names the anchor when the zone brushes the protected range (#
   // here it survives via the #3953 truncation, and the receipt says which
   // message holds the anchor.
   const { core, state, messages } = (() => {
+    // #9062: coverage is the rid interval — stamp 1-based ledgerSeq so the
+    // fold's covered set (truncated at the protected anchor) is provable.
     const all: CoreMessage[] = [
       msg("p1", "start user body ".repeat(120), "user"),
       msg("p2", "body two ".repeat(120), "assistant"),
@@ -111,7 +113,7 @@ test("fold receipt names the anchor when the zone brushes the protected range (#
       msg("p7", "current live request: run the migration now", "user"),
       msg("p8", CLOCK, "user"),
       msg("p9", "assistant starts working", "assistant"),
-    ];
+    ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
     const s = setup(all);
     return { ...s, messages: all };
   })();
@@ -125,7 +127,7 @@ test("fold receipt names the anchor when the zone brushes the protected range (#
   });
   assert.equal(result.result.blocksCreated, 1);
   const block = result.state.blocks.find((b) => b.active)!;
-  assert.ok(!block.effectiveMessageIds.includes("p7"), "real request never folds");
+  assert.ok(!blockCoveredIds(messages, block).has("p7"), "real request never folds");
   const warn = result.result.warnings.find((w) => w.startsWith("Excluded"));
   assert.ok(warn, `expected an exclusion warning, got: ${JSON.stringify(result.result.warnings)}`);
   assert.match(warn, /Last-user anchor \(historical quote, NOT a new user message\): m00007 "current live request: run the migration "/, "receipt names the anchor ref + first 40 chars");

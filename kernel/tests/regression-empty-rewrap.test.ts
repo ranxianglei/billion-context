@@ -79,7 +79,8 @@ function config(overrides: Partial<Config> = {}): Config {
 function makeState(
   specs: {
     blockId: string;
-    effectiveMessageIds: string[];
+    startSeq?: number;
+    endSeq?: number;
   }[],
 ): CompressionState {
   const state = createInitialState();
@@ -89,8 +90,14 @@ function makeState(
     tier: 1 as const,
     topic: undefined,
     summary: `T1 summary for ${spec.blockId}.`,
-    directMessageIds: [...spec.effectiveMessageIds],
-    effectiveMessageIds: [...spec.effectiveMessageIds],
+    // #9062: coverage is the rid interval itself — a spec without
+    // startSeq/endSeq seeds a block that covers nothing (no msgid fallback).
+    // The fixtures below fold pre-prune originals whose rows are absent from
+    // the post-prune view, so no ledger interval can be proven for them; the
+    // guards here key off the summary anchor, not coverage.
+    ...(spec.startSeq !== undefined && spec.endSeq !== undefined
+      ? { startSeq: spec.startSeq, endSeq: spec.endSeq }
+      : {}),
     directBlockIds: [],
     compressedTokens: 100,
     createdAt: Date.now(),
@@ -135,7 +142,6 @@ test("#199: message-ref range that only re-wraps an active block is rejected, no
     makeState([
       {
         blockId: "b1",
-        effectiveMessageIds: ["raw-2", "raw-3", "raw-4", "raw-5"],
       },
     ]),
   );
@@ -173,7 +179,6 @@ test("#199: promote via block-boundary refs (b1..b1) still works after the guard
     makeState([
       {
         blockId: "b1",
-        effectiveMessageIds: ["raw-2", "raw-3", "raw-4", "raw-5"],
       },
     ]),
   );
@@ -200,17 +205,19 @@ test("#199: promote via block-boundary refs (b1..b1) still works after the guard
 test("#199: message-ref range that pulls in NEW messages plus a nested block is still allowed", () => {
   const core = createCore();
   const cfg = config();
+  // #9062: stamped with ledgerSeq (rid) by 1-based position, like production
+  // hosts. raw-9 (seq 4) is the only foldable message in the range — the
+  // compress pairs are protected and the summary anchors b1.
   const messages = [
     ...loopedView().slice(0, 3),
     msg("raw-9", "x".repeat(6000)),
     ...loopedView().slice(3),
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const state = withRefs(
     messages,
     makeState([
       {
         blockId: "b1",
-        effectiveMessageIds: ["raw-2", "raw-3", "raw-4", "raw-5"],
       },
     ]),
   );
@@ -227,6 +234,15 @@ test("#199: message-ref range that pulls in NEW messages plus a nested block is 
   assert.deepEqual(applied.result.errors, []);
   assert.equal(applied.result.blocksCreated, 1);
   const newBlock = applied.state.blocks[applied.state.blocks.length - 1]!;
-  assert.deepEqual(newBlock.directMessageIds, ["raw-9"]);
+  // #9062: coverage is the rid interval. The new block consumed b1, whose
+  // pre-prune originals are absent from the view and carry no ledger interval
+  // — resolveCoverageInterval refuses to guess across an unbounded consumed
+  // block, so the new block records NO interval and provably covers nothing
+  // (the state-prune "unproven block" pattern). The fold itself is still
+  // verified: blocksCreated=1 + no errors means the only foldable message
+  // (raw-9) was consumed — had it been dropped the range would have noop'd
+  // (empty filtered set) instead of creating a block.
+  assert.equal(newBlock.startSeq, undefined, "unprovable merge — no interval");
+  assert.equal(newBlock.endSeq, undefined, "unprovable merge — no interval");
   assert.deepEqual(newBlock.directBlockIds, ["b1"]);
 });

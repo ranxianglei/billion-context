@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { CoreMessage } from "../src/types.js";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { adjustBoundariesForToolPairs } from "../src/tool-pairs.js";
 
@@ -43,6 +43,13 @@ function toolResult(id: string, callId: string): CoreMessage {
 
 function textMsg(id: string): CoreMessage {
   return { id, role: "user", contentType: "text", text: `text-${id}` };
+}
+
+// #9062: block coverage is the rid interval recorded from each message's
+// ledgerSeq stamp. These tests simulate the host-stamped production view
+// (egress rid) with 1-based positions.
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
 }
 
 describe("adjustBoundariesForToolPairs id-exact widening (#5751)", () => {
@@ -102,9 +109,10 @@ describe("applyCompression with distant pairs (#5751 / #5746)", () => {
 
   it("a straddling range folds the WHOLE pair together (>20 distance) and rebuilds clean", () => {
     const core = createCore();
-    const messages: CoreMessage[] = [textMsg("m0"), toolCall("m1", "c1")];
-    for (let i = 2; i < 30; i++) messages.push(textMsg(`m${i}`));
-    messages.push(toolResult("m30", "c1"), textMsg("m31"));
+    const raw: CoreMessage[] = [textMsg("m0"), toolCall("m1", "c1")];
+    for (let i = 2; i < 30; i++) raw.push(textMsg(`m${i}`));
+    raw.push(toolResult("m30", "c1"), textMsg("m31"));
+    const messages = stamped(raw);
 
     const state = createInitialState();
     const s1 = core.processTurn({
@@ -134,9 +142,10 @@ describe("applyCompression with distant pairs (#5751 / #5746)", () => {
     assert.equal(r.result.blocksCreated, 1);
     const block = r.state.blocks.find((b) => b.active);
     assert.ok(block);
-    assert.ok(block!.effectiveMessageIds.includes("m1"), "tool-call folds");
+    const covered = blockCoveredIds(messages, block);
+    assert.ok(covered.has("m1"), "tool-call folds");
     assert.ok(
-      block!.effectiveMessageIds.includes("m30"),
+      covered.has("m30"),
       "distant tool-result folds together with its call",
     );
 
@@ -155,12 +164,13 @@ describe("applyCompression with distant pairs (#5751 / #5746)", () => {
     const core = createCore();
     // 8 pairs, each separated by 24 filler messages — every short range
     // straddles a distant mate under the old cap.
-    const messages: CoreMessage[] = [];
+    const raw: CoreMessage[] = [];
     for (let p = 0; p < 8; p++) {
-      messages.push(toolCall(`call${p}`, `cc${p}`));
-      for (let i = 0; i < 24; i++) messages.push(textMsg(`f${p}-${i}`));
-      messages.push(toolResult(`res${p}`, `cc${p}`));
+      raw.push(toolCall(`call${p}`, `cc${p}`));
+      for (let i = 0; i < 24; i++) raw.push(textMsg(`f${p}-${i}`));
+      raw.push(toolResult(`res${p}`, `cc${p}`));
     }
+    const messages = stamped(raw);
 
     const state = createInitialState();
     const s1 = core.processTurn({
@@ -186,8 +196,9 @@ describe("applyCompression with distant pairs (#5751 / #5746)", () => {
     assert.equal(r.result.blocksCreated, 1);
     const block = r.state.blocks.find((b) => b.active);
     assert.ok(block);
-    assert.ok(block!.effectiveMessageIds.includes("call0"));
-    assert.ok(block!.effectiveMessageIds.includes("res0"));
+    const covered = blockCoveredIds(messages, block);
+    assert.ok(covered.has("call0"));
+    assert.ok(covered.has("res0"));
     assert.equal(
       r.result.errors.length,
       0,
@@ -210,12 +221,14 @@ describe("applyCompression with distant pairs (#5751 / #5746)", () => {
 
   it("block-boundary ranges still skip adjustment (tier detection preserved)", () => {
     const core = createCore();
-    const messages: CoreMessage[] = [
+    // #9062: the b1→b2 distillation consumes b1's coverage record — without
+    // a ledger interval the consumed-range guard skips the fold entirely.
+    const messages = stamped([
       textMsg("m0"),
       toolCall("m1", "c1"),
       toolResult("m2", "c1"),
       textMsg("m3"),
-    ];
+    ]);
     const state = createInitialState();
     const s1 = core.processTurn({
       messages,

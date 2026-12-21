@@ -1,7 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import {
+  createInitialState,
+  blockCoveredIds,
+  coveredMessageIds,
+} from "../src/state.js";
 import { prune } from "../src/prune.js";
 import { assignRefs } from "../src/refs.js";
 import type { Config, CoreMessage } from "../src/types.js";
@@ -12,6 +16,17 @@ function msg(
   role: CoreMessage["role"] = "user",
 ): CoreMessage {
   return { id, role, contentType: "text", text };
+}
+
+// #9062: block coverage keys on the rid interval; the kernel records it from
+// each message's ledgerSeq stamp. Production host-served views stamp
+// ledgerSeq (egress rid / store-served seq); these unit tests simulate that
+// by stamping 1-based positions in place, so every fold resolves a coverage
+// interval exactly as the egress plane does.
+function stampPositions(messages: CoreMessage[]): void {
+  messages.forEach((m, i) => {
+    if (m.ledgerSeq === undefined) m.ledgerSeq = i + 1;
+  });
 }
 
 function config(overrides: Partial<Config> = {}): Config {
@@ -55,6 +70,7 @@ function buildCarrierScenario() {
     msg("5", "tool result payload two"),
     msg("6", "user follow-up"),
   ];
+  stampPositions(messages);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -72,11 +88,17 @@ function buildCarrierScenario() {
     config: config(),
   });
   const blockA = first.state.blocks[0]!;
+  // #9062: the carrier sits LAST in the range, so the skipped carrier does
+  // not leave a hole in the fold's rid coverage — the plain range still
+  // folds everything else into one contiguous interval. (A mid-range carrier
+  // would honestly forfeit the interval: a [min,max] claim would swallow the
+  // carrier's seq.)
+  messages.push(msg("8", "user later turn"));
   messages.push({
     ...msg("7", "checkpoint: block A summary text"),
     summaryOfBlockId: blockA.blockId,
   });
-  messages.push(msg("8", "user later turn"));
+  stampPositions(messages);
   state = first.state;
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
@@ -102,17 +124,25 @@ test("plain message-ref range skips a live host checkpoint carrier and keeps it 
   assert.equal(second.result.blocksCreated, 1);
   assert.equal(second.result.errors.length, 0);
   const blockB = second.state.blocks[second.state.blocks.length - 1]!;
+  // #9062: coverage is the rid interval — the skipped carrier (seq 8) falls
+  // outside the block's [1,7] interval, everything else in the range is
+  // covered.
+  const coveredB = blockCoveredIds(messages, blockB);
   assert.ok(
-    !blockB.effectiveMessageIds.includes("7"),
+    !coveredB.has("7"),
     "carrier must not be folded into the plain range block",
   );
-  assert.ok(!blockB.directMessageIds.includes("7"));
-  assert.ok(blockB.effectiveMessageIds.includes("8"));
   assert.ok(
-    blockB.effectiveMessageIds.includes("2") &&
-      blockB.effectiveMessageIds.includes("5"),
+    !coveredMessageIds(second.state, messages).has("7"),
+    "carrier stays out of the session coverage union",
+  );
+  assert.ok(coveredB.has("8"));
+  assert.ok(
+    coveredB.has("2") && coveredB.has("5"),
     "the block's own range is still re-covered",
   );
+  assert.equal(blockB.startSeq, 1, "interval starts at the first covered seq");
+  assert.equal(blockB.endSeq, 7, "interval ends at the last covered seq");
   assert.ok(
     (second.result.warnings ?? []).some((w) => w.includes("checkpoint")),
     "the skip must be reported, not silent",
@@ -130,6 +160,7 @@ test("block-ref boundary (bN..bM) folds host checkpoint carriers — distillatio
   const messages = Array.from({ length: 11 }, (_, i) =>
     msg(`${i + 1}`, `message ${i + 1}`, i % 2 === 0 ? "user" : "assistant"),
   );
+  stampPositions(messages);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -171,8 +202,12 @@ test("block-ref boundary (bN..bM) folds host checkpoint carriers — distillatio
   assert.equal(distilled.result.errors.length, 0);
   const t2 = distilled.state.blocks[distilled.state.blocks.length - 1]!;
   assert.equal(t2.tier, 2);
+  // #9062: the distillation consumed b1 [1,5] + b2 [7,11] plus the carrier's
+  // stamped seq 6 — the merged contiguous interval [1,11] covers it.
+  assert.equal(t2.startSeq, 1);
+  assert.equal(t2.endSeq, 11);
   assert.ok(
-    t2.effectiveMessageIds.includes("6"),
+    blockCoveredIds(messages, t2).has("6"),
     "block-boundary distillation folds the carrier",
   );
   assert.ok(
@@ -195,6 +230,7 @@ test("stale carriers (block inactive or unknown) fold like ordinary messages", (
     summaryOfBlockId: "b-nope",
   });
   messages.push(msg("11", "tail"));
+  stampPositions(messages);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 9,
@@ -213,16 +249,15 @@ test("stale carriers (block inactive or unknown) fold like ordinary messages", (
   });
   assert.equal(result.result.blocksCreated, 1);
   const block = result.state.blocks[result.state.blocks.length - 1]!;
+  // #9062: stale carriers are ordinary messages — every stamped seq 1..11
+  // folds into one contiguous interval.
+  const covered = blockCoveredIds(messages, block);
+  assert.equal(block.startSeq, 1);
+  assert.equal(block.endSeq, 11);
+  assert.ok(covered.has("9"), "inactive-block carrier folds");
+  assert.ok(covered.has("10"), "unknown-block carrier folds");
   assert.ok(
-    block.effectiveMessageIds.includes("9"),
-    "inactive-block carrier folds",
-  );
-  assert.ok(
-    block.effectiveMessageIds.includes("10"),
-    "unknown-block carrier folds",
-  );
-  assert.ok(
-    block.effectiveMessageIds.includes("7"),
+    covered.has("7"),
     "carrier of the now-dead block folds too",
   );
 });
@@ -283,6 +318,7 @@ test("dsh shape: plain range with tool-pair growth consumes the old block yet sk
     },
     msg("8", "user three"),
   ];
+  stampPositions(messages);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -305,10 +341,14 @@ test("dsh shape: plain range with tool-pair growth consumes the old block yet sk
     ...msg("9", "checkpoint: block A summary"),
     summaryOfBlockId: blockA.blockId,
   };
-  messages.push(ckpt);
   for (let i = 0; i < 8; i++) {
     messages.push(msg(`${10 + i}`, `later turn ${i}`));
   }
+  // #9062: the carrier sits LAST in the range so the skipped carrier does not
+  // leave a hole in the fold's rid coverage (a mid-range carrier would
+  // honestly forfeit the interval — see seq-interval-coverage S10/S11).
+  messages.push(ckpt);
+  stampPositions(messages);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 7,
@@ -329,11 +369,19 @@ test("dsh shape: plain range with tool-pair growth consumes the old block yet sk
   assert.equal(second.result.blocksCreated, 1);
   assert.equal(second.result.errors.length, 0);
   const blockB = second.state.blocks[second.state.blocks.length - 1]!;
+  // #9062: the carrier (seq 18, last in the range) falls outside the block's
+  // contiguous [1,17] interval — skipped, not folded.
+  const coveredB = blockCoveredIds(messages, blockB);
+  assert.equal(blockB.startSeq, 1);
+  assert.equal(blockB.endSeq, 17);
   assert.ok(
-    !blockB.effectiveMessageIds.includes("9"),
+    !coveredB.has("9"),
     "carrier of the consumed block must still be skipped",
   );
-  assert.ok(!blockB.directMessageIds.includes("9"));
+  assert.ok(
+    !coveredMessageIds(second.state, messages).has("9"),
+    "carrier stays out of the session coverage union",
+  );
   assert.ok(
     (second.result.warnings ?? []).some((w) => w.includes("checkpoint")),
     "skip is reported",

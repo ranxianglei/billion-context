@@ -1,5 +1,5 @@
 import { baseIdOf } from "./prune.js";
-import { coveredMessageIds } from "./state.js";
+import { blockCoveredIds, coveredMessageIds } from "./state.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
 // deriveMessageId mints "h_" + 16 lowercase hex, optionally with a within-pass
@@ -82,11 +82,11 @@ export function remintCoveredLiveIds(
   state: CompressionState,
 ): CoreMessage[] {
   const coveredBases = new Set<string>();
-  for (const id of coveredMessageIds(state)) coveredBases.add(baseIdOf(id));
+  for (const id of coveredMessageIds(state, messages)) coveredBases.add(baseIdOf(id));
   const inactiveBases = new Set<string>();
   for (const block of state.blocks) {
     if (block.active) continue;
-    for (const id of block.effectiveMessageIds) {
+    for (const id of blockCoveredIds(messages, block)) {
       inactiveBases.add(baseIdOf(id));
     }
   }

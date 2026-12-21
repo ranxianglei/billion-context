@@ -5,8 +5,10 @@ import { defaultConfig, validateConfig } from "../src/config.js";
 import { createInitialState } from "../src/state.js";
 import type { CompressionBlock, CoreMessage } from "../src/types.js";
 
-function msg(id: string): CoreMessage {
-  return { id, role: "user", contentType: "text", text: id };
+// #9062: coverage is a rid interval in ledgerSeq space; stamp the ledger
+// number so presence is provable, exactly as the host does in production.
+function seqMsg(id: string, seq: number): CoreMessage {
+  return { id, role: "user", contentType: "text", text: id, ledgerSeq: seq };
 }
 
 function makeBlock(
@@ -16,8 +18,6 @@ function makeBlock(
     runId: "r1",
     tier: 1,
     summary: "s",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     createdAt: 0,
     survivedCount: 0,
@@ -30,11 +30,11 @@ function makeBlock(
 test("syncBlocks deactivates blocks whose messages are all gone", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["gone1", "gone2"] }),
-    makeBlock({ blockId: "b2", effectiveMessageIds: ["kept", "also-gone"] }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 2 }),
+    makeBlock({ blockId: "b2", startSeq: 3, endSeq: 4 }),
   );
 
-  const result = syncBlocks([msg("kept")], state);
+  const result = syncBlocks([seqMsg("kept", 3)], state);
   assert.deepEqual(result.deactivated, ["b1"]);
   assert.equal(result.state.blocks[0]!.active, false);
   assert.equal(result.state.blocks[1]!.active, true);
@@ -43,9 +43,9 @@ test("syncBlocks deactivates blocks whose messages are all gone", () => {
 test("syncBlocks leaves blocks intact when at least one message remains", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["a", "b"] }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 2 }),
   );
-  const result = syncBlocks([msg("a")], state);
+  const result = syncBlocks([seqMsg("a", 1)], state);
   assert.deepEqual(result.deactivated, []);
   assert.equal(result.state.blocks[0]!.active, true);
 });
@@ -55,12 +55,13 @@ test("syncBlocks keeps expanded (user-decompressed) blocks deactivated when pres
   state.blocks.push(
     makeBlock({
       blockId: "b1",
-      effectiveMessageIds: ["a", "b"],
+      startSeq: 1,
+      endSeq: 2,
       active: false,
       expanded: true,
     }),
   );
-  const result = syncBlocks([msg("a"), msg("b")], state);
+  const result = syncBlocks([seqMsg("a", 1), seqMsg("b", 2)], state);
   assert.equal(
     result.state.blocks[0]!.active,
     false,
@@ -78,11 +79,12 @@ test("syncBlocks re-activates a deactivated (non-expanded) block when its messag
   state.blocks.push(
     makeBlock({
       blockId: "b1",
-      effectiveMessageIds: ["a", "b"],
+      startSeq: 1,
+      endSeq: 2,
       active: false,
     }),
   );
-  const result = syncBlocks([msg("a"), msg("b")], state);
+  const result = syncBlocks([seqMsg("a", 1), seqMsg("b", 2)], state);
   assert.equal(
     result.state.blocks[0]!.active,
     true,
@@ -92,13 +94,16 @@ test("syncBlocks re-activates a deactivated (non-expanded) block when its messag
 
 test("syncBlocks keeps block active when view emits base id for sub-id block (#231)", () => {
   const state = createInitialState();
+  // #9062: sub-id projections share the base message's rid, so the block's
+  // interval covers the base id the view emits.
   state.blocks.push(
     makeBlock({
       blockId: "b1",
-      effectiveMessageIds: ["h_abc#r0", "h_abc#call1"],
+      startSeq: 2,
+      endSeq: 2,
     }),
   );
-  const result = syncBlocks([msg("h_abc")], state);
+  const result = syncBlocks([seqMsg("h_abc", 2)], state);
   assert.deepEqual(result.deactivated, []);
   assert.equal(result.state.blocks[0]!.active, true);
 });
@@ -106,9 +111,10 @@ test("syncBlocks keeps block active when view emits base id for sub-id block (#2
 test("syncBlocks keeps block active when view emits sub-ids for base-id block (#231)", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["h_abc"] }),
+    makeBlock({ blockId: "b1", startSeq: 2, endSeq: 2 }),
   );
-  const result = syncBlocks([msg("h_abc#r0")], state);
+  // #9062: the sub-id projection carries the base's ledgerSeq.
+  const result = syncBlocks([seqMsg("h_abc#r0", 2)], state);
   assert.deepEqual(result.deactivated, []);
   assert.equal(result.state.blocks[0]!.active, true);
 });
@@ -116,15 +122,15 @@ test("syncBlocks keeps block active when view emits sub-ids for base-id block (#
 test("syncBlocks still deactivates when the base is truly gone (#231)", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["h_abc#r0"] }),
+    makeBlock({ blockId: "b1", startSeq: 2, endSeq: 2 }),
   );
-  const result = syncBlocks([msg("h_other")], state);
+  const result = syncBlocks([seqMsg("h_other", 3)], state);
   assert.deepEqual(result.deactivated, ["b1"]);
 });
 
 test("syncBlocks does not mutate input state", () => {
   const state = createInitialState();
-  state.blocks.push(makeBlock({ blockId: "b1", effectiveMessageIds: ["x"] }));
+  state.blocks.push(makeBlock({ blockId: "b1", startSeq: 1, endSeq: 1 }));
   syncBlocks([], state);
   assert.equal(state.blocks[0]!.active, true);
 });

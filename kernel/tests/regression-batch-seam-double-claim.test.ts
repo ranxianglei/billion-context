@@ -71,6 +71,13 @@ function toolResult(id: string, callId: string, toolName = "bash", len = 3000): 
   return { id, role: "tool", contentType: "tool-result", toolName, toolCallId: callId, text: "x".repeat(len) };
 }
 
+// #9062: block coverage is the rid interval — stamp ledgerSeq (1-based
+// position) so folds record provable coverage spans and the batch's
+// coverage-snapshot dedup actually engages.
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
+}
+
 function seed(messages: CoreMessage[]) {
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, { existing: state.messageRefs, nextIndex: 1 }).map;
@@ -78,19 +85,21 @@ function seed(messages: CoreMessage[]) {
 }
 
 /** Invariant under test: no two ACTIVE sibling blocks directly claim the
- *  same message. */
+ *  same message. #9062: a block's claim is its rid interval
+ *  [startSeq, endSeq]; a block without a provable interval claims nothing. */
 function assertDisjointDirectClaims(state: ReturnType<typeof createInitialState>, label: string): void {
-  const claims = new Map<string, string>();
+  const claims = new Map<number, string>();
   for (const b of state.blocks) {
     if (!b.active) continue;
-    for (const id of b.directMessageIds) {
-      const other = claims.get(id);
+    if (typeof b.startSeq !== "number" || typeof b.endSeq !== "number") continue;
+    for (let seq = b.startSeq; seq <= b.endSeq; seq++) {
+      const other = claims.get(seq);
       assert.equal(
         other,
         undefined,
-        `${label}: message ${id} is directly claimed by BOTH block ${other} and block ${b.blockId}`,
+        `${label}: ledgerSeq ${seq} is directly claimed by BOTH block ${other} and block ${b.blockId}`,
       );
-      claims.set(id, b.blockId);
+      claims.set(seq, b.blockId);
     }
   }
 }
@@ -101,7 +110,7 @@ test("adjacent ranges in one batch must not double-claim the seam tool pair", ()
   // m00006 a3 / m00007 u1 — the tool pair sits on the boundary between the
   // two requested ranges, exactly like the fold's carrier pair in the
   // live incident.
-  const messages = [
+  const messages = stamped([
     text("u0", "user"),
     text("a1", "assistant"),
     text("a2", "assistant"),
@@ -109,7 +118,7 @@ test("adjacent ranges in one batch must not double-claim the seam tool pair", ()
     toolResult("r1", "call-1"),
     text("a3", "assistant"),
     text("u1", "user"),
-  ];
+  ]);
   const state = seed(messages);
 
   const r = core.applyCompression({
@@ -133,12 +142,12 @@ test("seam range left with nothing new is an idempotent no-op, not a batch rejec
   // Same shape as the first test, but the second range's ONLY compressible
   // content is the seam pair itself (kept small so nothing else is left):
   // m00001 a1 / m00002 a2 / m00003 call / m00004 result.
-  const messages = [
+  const messages = stamped([
     text("a1", "assistant"),
     text("a2", "assistant"),
     toolCall("c1", "call-1"),
     toolResult("r1", "call-1"),
-  ];
+  ]);
   const state = seed(messages);
 
   const r = core.applyCompression({
@@ -167,13 +176,13 @@ test("pre-existing covering block (no same-batch block) gets the covered wording
   // sub-range of it whose anchor lies outside the requested span, so the
   // covering block is not nested in the range and the no-op lands on the
   // allCovered branch with no block created in this batch.
-  const messages = [
+  const messages = stamped([
     text("a1", "assistant"),
     text("a2", "assistant"),
     text("a3", "assistant"),
     text("a4", "assistant"),
     text("u1", "user"),
-  ];
+  ]);
   const state = seed(messages);
 
   const r1 = core.applyCompression({

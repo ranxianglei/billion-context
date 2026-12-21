@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { adjustBoundariesForReasoningPairs } from "../src/reasoning-pairs.js";
 import type { CoreMessage } from "../src/types.js";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { prune } from "../src/prune.js";
 import { createInitialState as emptyState } from "../src/state.js";
@@ -45,6 +45,12 @@ function toolResult(
 }
 function textMsg(id: string, role: "user" | "assistant" = "user"): CoreMessage {
   return { id, role, contentType: "text", text: `text-${id}` };
+}
+
+// #9062: block coverage is the rid interval — stamp ledgerSeq (1-based
+// position) so folds record a provable coverage span.
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
 }
 
 describe("adjustBoundariesForReasoningPairs", () => {
@@ -129,12 +135,12 @@ describe("compression with reasoning-pair protection", () => {
 
   it("compression auto-includes companion text after reasoning", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       textMsg("m1"),
       reasoning("m2"),
       assistantText("m3"),
       textMsg("m4"),
-    ];
+    ]);
     const state = createInitialState();
     const stateWithRefs = core.processTurn({
       messages,
@@ -161,23 +167,23 @@ describe("compression with reasoning-pair protection", () => {
     const block = result.state.blocks.find((b) => b.active);
     assert.ok(block);
     assert.ok(
-      block!.effectiveMessageIds.includes("m2"),
+      blockCoveredIds(messages, block).has("m2"),
       "reasoning m2 should be in block",
     );
     assert.ok(
-      block!.effectiveMessageIds.includes("m3"),
+      blockCoveredIds(messages, block).has("m3"),
       "companion text m3 should be auto-included",
     );
   });
 
   it("compression auto-includes reasoning before companion text", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       textMsg("m1"),
       reasoning("m2"),
       assistantText("m3"),
       textMsg("m4"),
-    ];
+    ]);
     const state = createInitialState();
     const stateWithRefs = core.processTurn({
       messages,
@@ -204,24 +210,24 @@ describe("compression with reasoning-pair protection", () => {
     const block = result.state.blocks.find((b) => b.active);
     assert.ok(block);
     assert.ok(
-      block!.effectiveMessageIds.includes("m2"),
+      blockCoveredIds(messages, block).has("m2"),
       "reasoning m2 should be auto-included",
     );
     assert.ok(
-      block!.effectiveMessageIds.includes("m3"),
+      blockCoveredIds(messages, block).has("m3"),
       "companion text m3 should be in block",
     );
   });
 
   it("reasoning + tool-call pair also pulls the tool-result (composed adjustment)", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       textMsg("m1"),
       reasoning("m2"),
       toolCall("m3", "c1"),
       toolResult("m4", "c1"),
       textMsg("m5"),
-    ];
+    ]);
     const state = createInitialState();
     const stateWithRefs = core.processTurn({
       messages,
@@ -248,29 +254,29 @@ describe("compression with reasoning-pair protection", () => {
     const block = result.state.blocks.find((b) => b.active);
     assert.ok(block);
     assert.ok(
-      block!.effectiveMessageIds.includes("m2"),
+      blockCoveredIds(messages, block).has("m2"),
       "reasoning m2 in block",
     );
     assert.ok(
-      block!.effectiveMessageIds.includes("m3"),
+      blockCoveredIds(messages, block).has("m3"),
       "tool-call m3 pulled by reasoning companion",
     );
     assert.ok(
-      block!.effectiveMessageIds.includes("m4"),
+      blockCoveredIds(messages, block).has("m4"),
       "tool-result m4 pulled by tool-pair fixpoint",
     );
   });
 
   it("uncompressed reasoning pair survives intact when another range is compressed", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       textMsg("m1"),
       reasoning("m2"),
       assistantText("m3"),
       textMsg("m4"),
       reasoning("m5"),
       assistantText("m6"),
-    ];
+    ]);
     const state = createInitialState();
     const stateWithRefs = core.processTurn({
       messages,
@@ -310,6 +316,8 @@ describe("compression with reasoning-pair protection", () => {
 
 describe("prune stripOrphanedReasoning (defense-in-depth)", () => {
   it("strips a dangling reasoning whose companion was removed", () => {
+    // #9062: stamp ledgerSeq (1-based position) so the preset block's
+    // interval is provable over these messages.
     const messages: CoreMessage[] = [
       { id: "u0", role: "user", contentType: "text", text: "ask" },
       {
@@ -320,7 +328,7 @@ describe("prune stripOrphanedReasoning (defense-in-depth)", () => {
       },
       { id: "a1", role: "assistant", contentType: "text", text: "answer" },
       { id: "u1", role: "user", contentType: "text", text: "next" },
-    ];
+    ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
 
     // Degenerate straddle: the companion text a1 is covered but the reasoning
     // r1 is not. After rebuild r1 is followed by a user message → dangling.
@@ -332,8 +340,10 @@ describe("prune stripOrphanedReasoning (defense-in-depth)", () => {
           runId: "r0",
           tier: 1 as const,
           summary: "covered the answer",
-          directMessageIds: ["a1"],
-          effectiveMessageIds: ["a1"],
+          // #9062: interval covers a1 (position 3 == ledgerSeq 3) only —
+          // r1 stays uncovered, preserving the straddle this test targets.
+          startSeq: 3,
+          endSeq: 3,
           directBlockIds: [],
           compressedTokens: 10,
           createdAt: 0,
@@ -393,12 +403,12 @@ describe("regression: DeepSeek split-compress does not orphan a reasoning pair (
 
   it("compressing only the reasoning does not orphan the companion assistant text", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       textMsg("m1"),
       reasoning("m2"),
       assistantText("m3"),
       textMsg("m4"),
-    ];
+    ]);
     const state = createInitialState();
     const stateWithRefs = core.processTurn({
       messages,
@@ -441,12 +451,12 @@ describe("regression: DeepSeek split-compress does not orphan a reasoning pair (
 
   it("compressing only the companion text does not orphan the reasoning", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       textMsg("m1"),
       reasoning("m2"),
       assistantText("m3"),
       textMsg("m4"),
-    ];
+    ]);
     const state = createInitialState();
     const stateWithRefs = core.processTurn({
       messages,

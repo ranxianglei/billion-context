@@ -66,30 +66,41 @@ function refOf(state: { messageRefs: { byRaw: Record<string, string> } }, rawId:
 }
 
 function makeMessages(count: number): CoreMessage[] {
-  return Array.from({ length: count }, (_, i) =>
-    textMessage(
+  return Array.from({ length: count }, (_, i) => {
+    const m = textMessage(
       i % 2 === 0 ? "user" : "assistant",
       `m${i}`,
       `message ${i} `.repeat(2000),
-    ),
-  );
+    );
+    // #9062: coverage is a rid interval, not an id list — stamp each
+    // message's ledgerSeq (its 1-based position) so folds record an exact
+    // [startSeq, endSeq] and preset blocks can cover their anchor messages.
+    m.ledgerSeq = i + 1;
+    return m;
+  });
 }
 
 function t1Blocks(anchorIds: string[][], summaryChars: number) {
-  return anchorIds.map((effIds, i) => ({
-    blockId: `b${i + 1}`,
-    runId: "r1",
-    tier: 1 as const,
-    summary: "x".repeat(summaryChars),
-    directMessageIds: effIds,
-    effectiveMessageIds: effIds,
-    directBlockIds: [],
-    compressedTokens: summaryChars,
-    createdAt: Date.now(),
-    survivedCount: 0,
-    generation: "young" as const,
-    active: true,
-  }));
+  return anchorIds.map((effIds, i) => {
+    // #9062: the retired id-list fields are gone — a block covers its anchor
+    // messages via the ledger interval [min,max] of their ledgerSeq
+    // ("mN" -> seq N+1). Same covered set as the old id list.
+    const seqs = effIds.map((id) => Number(id.slice(1)) + 1);
+    return {
+      blockId: `b${i + 1}`,
+      runId: "r1",
+      tier: 1 as const,
+      summary: "x".repeat(summaryChars),
+      startSeq: Math.min(...seqs),
+      endSeq: Math.max(...seqs),
+      directBlockIds: [],
+      compressedTokens: summaryChars,
+      createdAt: Date.now(),
+      survivedCount: 0,
+      generation: "young" as const,
+      active: true,
+    };
+  });
 }
 
 test("#5698 (A): partial fold sets the stall; T2 fires ahead of T1; distill clears it", () => {
@@ -350,10 +361,11 @@ test("#5698 (G): tier-3 condense escalates ahead of T1/T2 while stalled", () => 
   assert.equal(state.nudge.t1HarvestStall, true, "tiny partial fold stalls");
 
   // Seed an active tier-2 block whose summary mass qualifies for T3
-  // (10k tokens >= 7500) and dominates the tier-1 pile — the normal T3 leg
+  // (10k tokens >= thr3) and dominates the tier-1 pile — the normal T3 leg
   // can never win (it additionally requires t3Pen > t1Eff ~49k), so only the
-  // stall path routes here. syncBlocks only evicts blocks whose anchor ids
-  // vanish from the messages, so the seeded block survives the next turn.
+  // stall path routes here. syncBlocks only evicts blocks whose recorded
+  // interval no longer covers any view message, and the seeded block
+  // inherits b1's stamped interval, so it survives the next turn.
   const t1 = state.blocks.find((b) => b.active && b.tier === 1)!;
   const preDecision = {
     ...state,
@@ -364,7 +376,6 @@ test("#5698 (G): tier-3 condense escalates ahead of T1/T2 while stalled", () => 
         blockId: "bT3",
         tier: 2 as const,
         summary: "y".repeat(40_000),
-        directMessageIds: [],
         directBlockIds: [t1.blockId],
       },
     ],

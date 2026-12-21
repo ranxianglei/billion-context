@@ -27,7 +27,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { blockCoveredIds, createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 
 const LONG = "Synthetic historical content, safe for public reproduction. ".repeat(
@@ -101,12 +101,18 @@ function build(lRef: string, lToolName: string) {
     mk("newuser"),
   ];
   const state = createInitialState();
-  let n = 1;
+  // #9062: ref number == ledgerSeq (#4316/#9029) — issue each message's ref
+  // from its position and stamp ledgerSeq. The BLOCKED twin keeps its pinned
+  // BLOCKED ref (far/newuser shift one slot in that variant; nothing asserts
+  // their refs).
+  let n = 0;
   for (const m of messages) {
+    n += 1;
     const ref =
       lRef === "BLOCKED" && m.id === "l"
         ? "BLOCKED"
-        : `m${String(n++).padStart(5, "0")}`;
+        : `m${String(n).padStart(5, "0")}`;
+    m.ledgerSeq = n;
     state.messageRefs.byRaw[m.id] = ref;
     if (ref !== "BLOCKED") state.messageRefs.byRef[ref] = m.id;
   }
@@ -117,6 +123,12 @@ function build(lRef: string, lToolName: string) {
     ranges: [{ startRef: "m00001", endRef: "m00002", summary: SUMMARY }],
   });
   const base = seeded.state.blocks[0]!;
+  // #9062: the retired id-list fields are gone — a block covers its messages
+  // via the ledger interval [min,max] of their ledgerSeq (== ref number).
+  // The spread carries the seed fold's interval [1,2]; override it with this
+  // block's own span.
+  const seqOf = (id: string): number =>
+    messages.findIndex((m) => m.id === id) + 1;
   const push = (
     blockId: string,
     runId: string,
@@ -128,11 +140,11 @@ function build(lRef: string, lToolName: string) {
       blockId,
       runId,
       tier,
-      directMessageIds: [...ids],
-      effectiveMessageIds: [...ids],
       compressedTokens: ids.length * 100,
       startRef: seeded.state.messageRefs.byRaw[ids[0]!]!,
       endRef: seeded.state.messageRefs.byRaw[ids[ids.length - 1]!]!,
+      startSeq: Math.min(...ids.map(seqOf)),
+      endSeq: Math.max(...ids.map(seqOf)),
     });
   push("b2", "r2", ["r"], 2);
   push("b3", "r3", ["t", "k"]);
@@ -155,12 +167,13 @@ test("5919-1: foldable stranded partner outside the span → merge extends and r
   const merged = res.state.blocks.find((b) => b.blockId === "b4");
   assert.ok(merged, "the merged block b4 must be created");
   // the extension pulls the stranded result into coverage — the turn closes
+  const mergedCovered = blockCoveredIds(messages, merged!);
   assert.ok(
-    merged!.effectiveMessageIds.includes("l"),
+    mergedCovered.has("l"),
     "b4 coverage must include the stranded result l",
   );
-  assert.ok(merged!.effectiveMessageIds.includes("t"));
-  assert.ok(merged!.effectiveMessageIds.includes("k"));
+  assert.ok(mergedCovered.has("t"));
+  assert.ok(mergedCovered.has("k"));
   // the consumed block deactivates; the surviving tier-2 block stays
   assert.equal(res.state.blocks.find((b) => b.blockId === "b3")!.active, false);
   assert.equal(res.state.blocks.find((b) => b.blockId === "b2")!.active, true);
@@ -193,9 +206,10 @@ test("5919-2: CONTENT-FREE (BLOCKED) stranded partner → merge proceeds (#6709)
   const merged = res.state.blocks.find((b) => b.blockId === "b4")!;
   // the extension pulled the content-free BLOCKED result into coverage — the
   // turn closes under the merged block
-  assert.ok(merged.effectiveMessageIds.includes("l"), "b4 must cover the BLOCKED result l");
-  assert.ok(merged.effectiveMessageIds.includes("t"));
-  assert.ok(merged.effectiveMessageIds.includes("k"));
+  const mergedCovered = blockCoveredIds(messages, merged);
+  assert.ok(mergedCovered.has("l"), "b4 must cover the BLOCKED result l");
+  assert.ok(mergedCovered.has("t"));
+  assert.ok(mergedCovered.has("k"));
   // the old no-op skip warning must be gone
   assert.ok(
     !res.result.warnings.some((w) => w.startsWith("Merge of b3 skipped")),
@@ -268,7 +282,7 @@ test("5919-4: foldable partner INSIDE the span (pre-fix working case) → clean 
   assert.equal(res.result.blocksCreated, 1);
   const merged = res.state.blocks.find((b) => b.blockId === "b4");
   assert.ok(merged);
-  assert.ok(merged!.effectiveMessageIds.includes("l"));
+  assert.ok(blockCoveredIds(messages, merged!).has("l"));
   assert.equal(res.state.blocks.find((b) => b.blockId === "b3")!.active, true);
 });
 
@@ -284,10 +298,14 @@ test("5919-4: foldable partner INSIDE the span (pre-fix working case) → clean 
 function seedCompressReceipt(messages: any[], blockedId: string) {
   const core = createCore();
   const state = createInitialState();
-  let n = 1;
+  // #9062: position-based refs + ledgerSeq stamps (see build()); the blocked
+  // twin keeps its pinned BLOCKED ref.
+  let n = 0;
   for (const m of messages) {
+    n += 1;
     const ref =
-      m.id === blockedId ? "BLOCKED" : `m${String(n++).padStart(5, "0")}`;
+      m.id === blockedId ? "BLOCKED" : `m${String(n).padStart(5, "0")}`;
+    m.ledgerSeq = n;
     state.messageRefs.byRaw[m.id] = ref;
     if (ref !== "BLOCKED") state.messageRefs.byRef[ref] = m.id;
   }
@@ -298,6 +316,12 @@ function seedCompressReceipt(messages: any[], blockedId: string) {
     ranges: [{ startRef: "m00001", endRef: "m00002", summary: SUMMARY }],
   });
   const base = seeded.state.blocks[0]!;
+  // #9062: the retired id-list fields are gone — a block covers its messages
+  // via the ledger interval [min,max] of their ledgerSeq (== ref number).
+  // The spread carries the seed fold's interval [1,2]; override it with this
+  // block's own span.
+  const seqOf = (id: string): number =>
+    messages.findIndex((m) => m.id === id) + 1;
   const push = (
     blockId: string,
     runId: string,
@@ -309,11 +333,11 @@ function seedCompressReceipt(messages: any[], blockedId: string) {
       blockId,
       runId,
       tier,
-      directMessageIds: [...ids],
-      effectiveMessageIds: [...ids],
       compressedTokens: ids.length * 100,
       startRef: seeded.state.messageRefs.byRaw[ids[0]!]!,
       endRef: seeded.state.messageRefs.byRaw[ids[ids.length - 1]!]!,
+      startSeq: Math.min(...ids.map(seqOf)),
+      endSeq: Math.max(...ids.map(seqOf)),
     });
   push("b2", "r2", ["r"], 2);
   push("b3", "r3", ["t", "k"]);
@@ -365,9 +389,10 @@ test("5919-6: AGED compress receipt (real #6709 class) ref BLOCKED → merge pro
   assert.equal(res.state.blocks.find((b) => b.blockId === "b3")!.active, false);
   assert.equal(res.state.blocks.find((b) => b.blockId === "b2")!.active, true);
   const merged = res.state.blocks.find((b) => b.blockId === "b4")!;
-  assert.ok(merged.effectiveMessageIds.includes("l"), "b4 must cover the aged BLOCKED compress receipt l");
-  assert.ok(merged.effectiveMessageIds.includes("t"));
-  assert.ok(merged.effectiveMessageIds.includes("k"));
+  const mergedCovered = blockCoveredIds(messages, merged);
+  assert.ok(mergedCovered.has("l"), "b4 must cover the aged BLOCKED compress receipt l");
+  assert.ok(mergedCovered.has("t"));
+  assert.ok(mergedCovered.has("k"));
   assert.ok(
     !res.result.warnings.some((w) => w.startsWith("Merge of b3 skipped")),
     "the aged receipt must not be treated as a protected no-op",
@@ -443,7 +468,8 @@ test("6709-lockstep: merge guard and fresh-fold path agree on every BLOCKED clas
       ranges: [{ startRef: "m00005", endRef: "m00006", summary: SUMMARY }],
     });
     const fblock = fres.state.blocks.find((b) => b.blockId === "b4");
-    const foldPathFolds = !!fblock && fblock.effectiveMessageIds.includes("l");
+    const foldPathFolds =
+      !!fblock && blockCoveredIds(fold.messages, fblock).has("l");
 
     // merge guard: BLOCKED twin, block-range merge b2..b3 (strands l).
     const guard = build("BLOCKED", c.toolName);

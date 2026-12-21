@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { indexToRef } from "../src/refs.js";
 import {
   markBlockRestoredInline,
@@ -55,18 +55,17 @@ function makeMessages(count: number): CoreMessage[] {
     role: "assistant",
     contentType: "text",
     text: `content ${i + 1} ${"x".repeat(20)}`,
+    ledgerSeq: i + 1,
   }));
 }
 
 function makeBlock(
-  overrides: Partial<CompressionBlock> &
-    Pick<CompressionBlock, "blockId" | "effectiveMessageIds">,
+  overrides: Partial<CompressionBlock> & Pick<CompressionBlock, "blockId">,
 ): CompressionBlock {
   return {
     runId: "r1",
     tier: 1,
     summary: OLD_SUMMARY,
-    directMessageIds: overrides.effectiveMessageIds,
     directBlockIds: [],
     compressedTokens: 100,
     createdAt: 1758800000000,
@@ -101,9 +100,8 @@ function makeState(
 
 test("markBlockRestoredInline flags the block and reports its span refs", () => {
   const messages = makeMessages(10);
-  const ids = messages.map((m) => m.id);
   const state = makeState(messages, [
-    makeBlock({ blockId: "b1", effectiveMessageIds: ids }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10 }),
   ]);
 
   const { state: marked, result } = markBlockRestoredInline(state, "b1");
@@ -119,7 +117,7 @@ test("markBlockRestoredInline flags the block and reports its span refs", () => 
 
 test("markBlockRestoredInline omits refs when none are derivable and is a no-op for unknown blocks", () => {
   const state = makeState(makeMessages(3), [
-    makeBlock({ blockId: "b7", effectiveMessageIds: ["ghost-no-ref"] }),
+    makeBlock({ blockId: "b7" }),
   ]);
   const { state: marked, result } = markBlockRestoredInline(state, "b7");
   assert.equal(result?.restored, true);
@@ -134,10 +132,7 @@ test("markBlockRestoredInline omits refs when none are derivable and is a no-op 
 
 test("file/toFile-mode equivalent path stays unmarked: collectBlockContent neither marks nor returns restore metadata", () => {
   const messages = makeMessages(10);
-  const block = makeBlock({
-    blockId: "b1",
-    effectiveMessageIds: messages.map((m) => m.id),
-  });
+  const block = makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10 });
   const state = makeState(messages, [block]);
 
   const collected = collectBlockContent(state, block, messages, { full: true });
@@ -149,9 +144,8 @@ test("file/toFile-mode equivalent path stays unmarked: collectBlockContent neith
 
 test("markBlockRestoredInline survives a .acp.json round-trip", () => {
   const messages = makeMessages(4);
-  const ids = messages.map((m) => m.id);
   const state = makeState(messages, [
-    makeBlock({ blockId: "b3", effectiveMessageIds: ids }),
+    makeBlock({ blockId: "b3", startSeq: 1, endSeq: 4 }),
   ]);
   const { state: marked } = markBlockRestoredInline(state, "b3");
   const persisted = JSON.parse(JSON.stringify(marked)) as CompressionState;
@@ -167,7 +161,8 @@ test("refold updates the block in place: same id, replaced summary, flag cleared
   const before = makeState(messages, [
     makeBlock({
       blockId: "b1",
-      effectiveMessageIds: ids,
+      startSeq: 1,
+      endSeq: 10,
       startRef: "m00001",
       endRef: "m00010",
     }),
@@ -202,18 +197,21 @@ test("refold updates the block in place: same id, replaced summary, flag cleared
   assert.equal(block.restoredInline, false, "marker cleared after refold");
   assert.equal(block.active, true);
   assert.equal(block.tier, 1, "tier unchanged — refold is not distillation");
-  assert.deepEqual(block.directMessageIds, ids);
-  assert.deepEqual(block.effectiveMessageIds, ids);
+  assert.equal(block.startSeq, 1);
+  assert.equal(block.endSeq, 10);
+  assert.deepEqual(
+    [...blockCoveredIds(messages, block)].sort(),
+    [...ids].sort(),
+  );
   assert.equal(result.state.nextBlockId, 2, "no new block id allocated");
 });
 
 test("partial coverage of a restored block no-ops, naming the blocking block id", () => {
   const core = createCore();
   const messages = makeMessages(10);
-  const ids = messages.map((m) => m.id);
   const { state: marked } = markBlockRestoredInline(
     makeState(messages, [
-      makeBlock({ blockId: "b1", effectiveMessageIds: ids }),
+      makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10 }),
     ]),
     "b1",
   );
@@ -243,14 +241,13 @@ test("partial coverage of a restored block no-ops, naming the blocking block id"
 test("an unrecovered higher-tier folded block above a restored block is rejected, naming the blocker", () => {
   const core = createCore();
   const messages = makeMessages(10);
-  const ids = messages.map((m) => m.id);
   const nested = makeState(messages, [
-    makeBlock({ blockId: "b1", effectiveMessageIds: ids, active: false }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10, active: false }),
     makeBlock({
       blockId: "b2",
-      effectiveMessageIds: ids,
+      startSeq: 1,
+      endSeq: 10,
       directBlockIds: ["b1"],
-      directMessageIds: [],
       tier: 2,
     }),
   ]);
@@ -281,15 +278,14 @@ test("an unrecovered higher-tier folded block above a restored block is rejected
 test("restoring the topmost active tier folds back into exactly that block", () => {
   const core = createCore();
   const messages = makeMessages(10);
-  const ids = messages.map((m) => m.id);
   // Production lifecycle: b2 (T2) folded b1 (T1) away — b1 is inactive.
   const nested = makeState(messages, [
-    makeBlock({ blockId: "b1", effectiveMessageIds: ids, active: false }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10, active: false }),
     makeBlock({
       blockId: "b2",
-      effectiveMessageIds: ids,
+      startSeq: 1,
+      endSeq: 10,
       directBlockIds: ["b1"],
-      directMessageIds: [],
       tier: 2,
     }),
   ]);
@@ -320,14 +316,8 @@ test("two sibling restored blocks in one range are both refolded in place", () =
   const core = createCore();
   const messages = makeMessages(20);
   const state = makeState(messages, [
-    makeBlock({
-      blockId: "b1",
-      effectiveMessageIds: messages.slice(0, 10).map((m) => m.id),
-    }),
-    makeBlock({
-      blockId: "b3",
-      effectiveMessageIds: messages.slice(14, 20).map((m) => m.id),
-    }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10 }),
+    makeBlock({ blockId: "b3", startSeq: 15, endSeq: 20 }),
   ]);
   const s2 = markBlockRestoredInline(state, "b1").state;
   const s3 = markBlockRestoredInline(s2, "b3").state;
@@ -362,6 +352,7 @@ function longMessages(count: number): CoreMessage[] {
     role: "assistant",
     contentType: "text",
     text: `content ${i + 1} ${"x".repeat(80)}`,
+    ledgerSeq: i + 1,
   }));
 }
 
@@ -382,7 +373,8 @@ test("full anchor view: refold updates the block in place, identical to the prun
     makeState(messages, [
       makeBlock({
         blockId: "b1",
-        effectiveMessageIds: ids,
+        startSeq: 1,
+        endSeq: 10,
         startRef: "m00001",
         endRef: "m00010",
       }),
@@ -419,8 +411,12 @@ test("full anchor view: refold updates the block in place, identical to the prun
   assert.equal(block.restoredInline, false, "marker cleared after refold");
   assert.equal(block.active, true);
   assert.equal(block.tier, 1, "tier unchanged — refold is not distillation");
-  assert.deepEqual(block.directMessageIds, ids);
-  assert.deepEqual(block.effectiveMessageIds, ids);
+  assert.equal(block.startSeq, 1);
+  assert.equal(block.endSeq, 10);
+  assert.deepEqual(
+    [...blockCoveredIds(messages, block)].sort(),
+    [...ids].sort(),
+  );
   assert.equal(result.state.nextBlockId, 2, "no new block id allocated");
 });
 
@@ -431,7 +427,8 @@ test("full anchor view: single restored block with a live tail refolds only that
     makeState(messages, [
       makeBlock({
         blockId: "b1",
-        effectiveMessageIds: [messages[0]!.id],
+        startSeq: 1,
+        endSeq: 1,
         startRef: "m00001",
         endRef: "m00001",
       }),
@@ -454,7 +451,10 @@ test("full anchor view: single restored block with a live tail refolds only that
   assert.equal(block.blockId, "b1");
   assert.equal(block.summary, NEW_SUMMARY);
   assert.equal(block.restoredInline, false);
-  assert.deepEqual(block.effectiveMessageIds, [messages[0]!.id]);
+  assert.deepEqual(
+    [...blockCoveredIds(messages, block)],
+    [messages[0]!.id],
+  );
   assert.equal(result.state.nextBlockId, 2);
 });
 
@@ -462,14 +462,8 @@ test("full anchor view: two adjacent restored blocks in one range are both refol
   const core = createCore();
   const messages = makeMessages(20);
   const state = makeState(messages, [
-    makeBlock({
-      blockId: "b1",
-      effectiveMessageIds: messages.slice(0, 10).map((m) => m.id),
-    }),
-    makeBlock({
-      blockId: "b3",
-      effectiveMessageIds: messages.slice(10, 20).map((m) => m.id),
-    }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10 }),
+    makeBlock({ blockId: "b3", startSeq: 11, endSeq: 20 }),
   ]);
   const s2 = markBlockRestoredInline(state, "b1").state;
   const s3 = markBlockRestoredInline(s2, "b3").state;
@@ -496,10 +490,7 @@ test("full anchor view: range mixing a restored block with live tail creates a f
   const messages = longMessages(12);
   const { state: marked } = markBlockRestoredInline(
     makeState(messages, [
-      makeBlock({
-        blockId: "b1",
-        effectiveMessageIds: messages.slice(0, 10).map((m) => m.id),
-      }),
+      makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10 }),
     ]),
     "b1",
   );
@@ -520,10 +511,12 @@ test("full anchor view: range mixing a restored block with live tail creates a f
   const fresh = result.state.blocks.find((block) => block.blockId !== "b1")!;
   assert.equal(fresh.active, true);
   assert.deepEqual(
-    fresh.directMessageIds,
-    messages.slice(10).map((m) => m.id),
-    "only the live tail becomes direct content",
+    fresh.directBlockIds,
+    ["b1"],
+    "the restored block is consumed, not re-folded as messages",
   );
+  assert.equal(fresh.startSeq, 1);
+  assert.equal(fresh.endSeq, 12);
   assert.equal(result.state.nextBlockId, 3, "exactly one new id allocated");
 });
 
@@ -533,7 +526,8 @@ test("full anchor view: unmarked block gets the covered no-op with the block-id 
   const state = makeState(messages, [
     makeBlock({
       blockId: "b1",
-      effectiveMessageIds: messages.map((m) => m.id),
+      startSeq: 1,
+      endSeq: 10,
       startRef: "m00001",
       endRef: "m00010",
     }),
@@ -571,7 +565,8 @@ test("full anchor view: sub-threshold span over an unmarked block names the bloc
   const state = makeState(messages, [
     makeBlock({
       blockId: "b1",
-      effectiveMessageIds: messages.map((m) => m.id),
+      startSeq: 1,
+      endSeq: 10,
       startRef: "m00001",
       endRef: "m00010",
     }),
@@ -607,10 +602,7 @@ test("full anchor view: batch of a refoldable span plus a qualifying fresh part 
   const messages = longMessages(20);
   const { state: marked } = markBlockRestoredInline(
     makeState(messages, [
-      makeBlock({
-        blockId: "b1",
-        effectiveMessageIds: messages.slice(0, 10).map((m) => m.id),
-      }),
+      makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10 }),
     ]),
     "b1",
   );
@@ -635,8 +627,8 @@ test("full anchor view: batch of a refoldable span plus a qualifying fresh part 
   assert.equal(fresh.length, 1, "fresh part compressed into one new block");
   assert.equal(fresh[0]!.active, true);
   assert.deepEqual(
-    fresh[0]!.effectiveMessageIds,
-    messages.slice(10).map((m) => m.id),
+    [...blockCoveredIds(fullView, fresh[0]!)].sort(),
+    messages.slice(10).map((m) => m.id).sort(),
   );
   assert.equal(result.state.nextBlockId, 3, "exactly one new id allocated");
 });
@@ -646,9 +638,8 @@ test("full anchor view: batch of a refoldable span plus a qualifying fresh part 
 test("old persisted format without restoredInline reads as false: refold rejected until marked", () => {
   const core = createCore();
   const messages = makeMessages(10);
-  const ids = messages.map((m) => m.id);
   const fresh = makeState(messages, [
-    makeBlock({ blockId: "b1", effectiveMessageIds: ids }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10 }),
   ]);
   // Simulate loading an .acp.json written before #398: optional field absent.
   const loaded = JSON.parse(JSON.stringify(fresh)) as CompressionState;
@@ -684,10 +675,9 @@ test("old persisted format without restoredInline reads as false: refold rejecte
 test("a batch mixing a too-small live range with a restorable range keeps the legacy gate (no partial application)", () => {
   const core = createCore();
   const messages = makeMessages(12);
-  const ids = messages.slice(0, 10).map((m) => m.id);
   const { state: marked } = markBlockRestoredInline(
     makeState(messages, [
-      makeBlock({ blockId: "b1", effectiveMessageIds: ids }),
+      makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10 }),
     ]),
     "b1",
   );
@@ -720,11 +710,11 @@ test("a batch whose fresh part meets minCompressRange applies the refold AND com
     role: "assistant",
     contentType: "text",
     text: `content ${i + 1} ${"x".repeat(80)}`,
+    ledgerSeq: i + 1,
   }));
-  const ids = longMessages.slice(0, 10).map((m) => m.id);
   const { state: marked } = markBlockRestoredInline(
     makeState(longMessages, [
-      makeBlock({ blockId: "b1", effectiveMessageIds: ids }),
+      makeBlock({ blockId: "b1", startSeq: 1, endSeq: 10 }),
     ]),
     "b1",
   );
@@ -749,8 +739,8 @@ test("a batch whose fresh part meets minCompressRange applies the refold AND com
   assert.equal(fresh.length, 1, "fresh part compressed into one new block");
   assert.equal(fresh[0]!.active, true);
   assert.deepEqual(
-    fresh[0]!.effectiveMessageIds,
-    visible.map((m) => m.id),
+    [...blockCoveredIds(visible, fresh[0]!)].sort(),
+    visible.map((m) => m.id).sort(),
   );
   assert.equal(result.state.nextBlockId, 3, "exactly one new id allocated");
 });
@@ -758,12 +748,12 @@ test("a batch whose fresh part meets minCompressRange applies the refold AND com
 test("a block-ref range (b1..b1) over a restored hidden block refolds in place", () => {
   const core = createCore();
   const messages = makeMessages(10);
-  const ids = messages.map((m) => m.id);
   const { state: marked } = markBlockRestoredInline(
     makeState(messages, [
       makeBlock({
         blockId: "b1",
-        effectiveMessageIds: ids,
+        startSeq: 1,
+        endSeq: 10,
         startRef: "m00001",
         endRef: "m00010",
       }),

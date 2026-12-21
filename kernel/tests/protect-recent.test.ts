@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import { isNeverPreserveRecent, matchToolPattern } from "../src/protected.js";
 import { defaultConfig, validateConfig } from "../src/config.js";
@@ -49,6 +49,13 @@ function seededState(messages: CoreMessage[]) {
     nextIndex: 1,
   }).map;
   return state;
+}
+
+// #9062: block coverage is the rid interval recorded from each message's
+// ledgerSeq stamp. Production host-served views stamp ledgerSeq (the egress
+// rid); these unit tests simulate that by stamping 1-based positions.
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: m.ledgerSeq ?? i + 1 }));
 }
 
 // Eight messages m00001..m00008, all long enough to clear minCompressRange when
@@ -102,7 +109,7 @@ test("applyCompression no-ops when the range is ENTIRELY within the recent zone"
 
 test("applyCompression excludes protected tail and compresses the rest (partial overlap)", () => {
   const core = createCore();
-  const messages = [...EIGHT];
+  const messages = stamped([...EIGHT]);
   const state = seededState(messages);
   const cfg = config({ preserveRecentMessages: 3 });
 
@@ -137,16 +144,17 @@ test("applyCompression excludes protected tail and compresses the rest (partial 
   assert.match(result.result.warnings[0]!, /Excluded.*protected.*m0000[67]/i);
   // The created block must NOT cover the protected messages.
   const block = result.state.blocks[result.state.blocks.length - 1]!;
+  const covered = blockCoveredIds(messages, block);
   assert.ok(
-    !block.effectiveMessageIds.includes("f"),
+    !covered.has("f"),
     "m00006 raw id not covered",
   );
   assert.ok(
-    !block.effectiveMessageIds.includes("g"),
+    !covered.has("g"),
     "m00007 raw id not covered",
   );
   assert.ok(
-    block.directMessageIds.includes("e"),
+    covered.has("e"),
     "m00005 raw id IS compressed",
   );
 });
@@ -155,11 +163,11 @@ test("applyCompression excludes the most recent user message and compresses the 
   const core = createCore();
   // Preserve only 1 recent message; the last user message (m00003) is still
   // protected by Rule 3. The assistant message m00002 is compressible.
-  const messages = [
+  const messages = stamped([
     msg("a", "u1 text alpha", "user"),
     msg("b", "assistant reply beta", "assistant"),
     msg("c", "u2 text gamma — the latest user message", "user"),
-  ];
+  ]);
   const state = seededState(messages);
   const cfg = config({ preserveRecentMessages: 1 });
 
@@ -186,8 +194,9 @@ test("applyCompression excludes the most recent user message and compresses the 
   assert.equal(result.result.warnings.length, 1);
   assert.match(result.result.warnings[0]!, /Excluded.*protected.*m00003/i);
   const block = result.state.blocks[result.state.blocks.length - 1]!;
-  assert.ok(block.directMessageIds.includes("b"), "m00002 compressed");
-  assert.ok(!block.effectiveMessageIds.includes("c"), "m00003 stays visible");
+  const covered = blockCoveredIds(messages, block);
+  assert.ok(covered.has("b"), "m00002 compressed");
+  assert.ok(!covered.has("c"), "m00003 stays visible");
 });
 
 test("applyCompression still allows compressing messages strictly before the recent zone", () => {

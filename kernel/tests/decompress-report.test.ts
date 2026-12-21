@@ -23,8 +23,6 @@ function block(overrides: Partial<CompressionBlock>): CompressionBlock {
     runId: "r0",
     tier: 1,
     summary: "summary",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     createdAt: 1000,
     survivedCount: 0,
@@ -42,16 +40,23 @@ test("parseBlockIdArg accepts bN and plain N", () => {
   assert.equal(parseBlockIdArg("garbage"), null);
 });
 
+// #9062: coverage is the rid interval; messages carry a ledgerSeq stamp and
+// blocks record [startSeq, endSeq] over that space.
+function seqMsg(id: string, seq: number, text = "text"): CoreMessage {
+  return { id, role: "user", contentType: "text", text, ledgerSeq: seq };
+}
+
 test("findBlocksOverlappingMessages returns active blocks covering given messages", () => {
+  const messages = [seqMsg("m1", 1), seqMsg("m2", 2), seqMsg("m3", 3)];
   const state: CompressionState = {
     ...createInitialState(),
     blocks: [
-      block({ blockId: "b1", effectiveMessageIds: ["m1", "m2"], active: true }),
-      block({ blockId: "b2", effectiveMessageIds: ["m3"], active: true }),
-      block({ blockId: "b3", effectiveMessageIds: ["m2"], active: false }),
+      block({ blockId: "b1", startSeq: 1, endSeq: 2, active: true }),
+      block({ blockId: "b2", startSeq: 3, endSeq: 3, active: true }),
+      block({ blockId: "b3", startSeq: 2, endSeq: 2, active: false }),
     ],
   };
-  const result = findBlocksOverlappingMessages(state, new Set(["m2"]));
+  const result = findBlocksOverlappingMessages(state, messages, new Set(["m2"]));
   assert.equal(result.length, 1);
   assert.equal(result[0]!.blockId, "b1");
 });
@@ -124,7 +129,8 @@ test("buildStatusReport overview shows breakdown and active blocks", () => {
       block({
         blockId: "b1",
         summary: "compressed summary",
-        effectiveMessageIds: ["old1"],
+        startSeq: 1,
+        endSeq: 1,
         active: true,
         tier: 1,
       }),
@@ -215,16 +221,17 @@ test("buildRecap reports missing and inactive blocks", () => {
 
 test("collectBlockContent: full=false shows nested active child summary + direct messages", () => {
   const messages: CoreMessage[] = [
-    { id: "m1", role: "user", contentType: "text", text: "hello" },
+    { id: "m1", role: "user", contentType: "text", text: "hello", ledgerSeq: 1 },
     {
       id: "m2",
       role: "assistant",
       contentType: "tool-result",
       toolName: "read",
       text: "file a",
+      ledgerSeq: 2,
     },
-    { id: "m3", role: "assistant", contentType: "text", text: "found bug" },
-    { id: "m4", role: "user", contentType: "text", text: "direct message" },
+    { id: "m3", role: "assistant", contentType: "text", text: "found bug", ledgerSeq: 3 },
+    { id: "m4", role: "user", contentType: "text", text: "direct message", ledgerSeq: 4 },
   ];
   const state: CompressionState = {
     ...createInitialState(),
@@ -232,7 +239,8 @@ test("collectBlockContent: full=false shows nested active child summary + direct
       // T1 child covering m1,m2 — stays folded, its summary shown
       block({
         blockId: "b1",
-        effectiveMessageIds: ["m1", "m2"],
+        startSeq: 1,
+        endSeq: 2,
         active: true,
         summary: "child summary",
         topic: "intro",
@@ -240,7 +248,8 @@ test("collectBlockContent: full=false shows nested active child summary + direct
       // T2 parent covering m1..m4, consumes b1
       block({
         blockId: "b2",
-        effectiveMessageIds: ["m1", "m2", "m3", "m4"],
+        startSeq: 1,
+        endSeq: 4,
         directBlockIds: ["b1"],
         active: true,
       }),
@@ -261,28 +270,31 @@ test("collectBlockContent: full=false shows nested active child summary + direct
 
 test("collectBlockContent: full=true recurses to all original messages", () => {
   const messages: CoreMessage[] = [
-    { id: "m1", role: "user", contentType: "text", text: "hello" },
+    { id: "m1", role: "user", contentType: "text", text: "hello", ledgerSeq: 1 },
     {
       id: "m2",
       role: "assistant",
       contentType: "tool-result",
       toolName: "read",
       text: "file a",
+      ledgerSeq: 2,
     },
-    { id: "m3", role: "assistant", contentType: "text", text: "found bug" },
+    { id: "m3", role: "assistant", contentType: "text", text: "found bug", ledgerSeq: 3 },
   ];
   const state: CompressionState = {
     ...createInitialState(),
     blocks: [
       block({
         blockId: "b1",
-        effectiveMessageIds: ["m1", "m2"],
+        startSeq: 1,
+        endSeq: 2,
         active: true,
         summary: "child summary",
       }),
       block({
         blockId: "b2",
-        effectiveMessageIds: ["m1", "m2", "m3"],
+        startSeq: 1,
+        endSeq: 3,
         directBlockIds: ["b1"],
         active: true,
       }),
@@ -303,21 +315,23 @@ test("collectBlockContent: full=false with inactive nested child shows child's m
   // If the nested child is inactive (e.g. already decompressed), its messages
   // are NOT considered covered and are shown in full — only ACTIVE children fold.
   const messages: CoreMessage[] = [
-    { id: "m1", role: "user", contentType: "text", text: "hello" },
-    { id: "m2", role: "assistant", contentType: "text", text: "world" },
+    { id: "m1", role: "user", contentType: "text", text: "hello", ledgerSeq: 1 },
+    { id: "m2", role: "assistant", contentType: "text", text: "world", ledgerSeq: 2 },
   ];
   const state: CompressionState = {
     ...createInitialState(),
     blocks: [
       block({
         blockId: "b1",
-        effectiveMessageIds: ["m1"],
+        startSeq: 1,
+        endSeq: 1,
         active: false,
         summary: "inactive child",
       }),
       block({
         blockId: "b2",
-        effectiveMessageIds: ["m1", "m2"],
+        startSeq: 1,
+        endSeq: 2,
         directBlockIds: ["b1"],
         active: true,
       }),
@@ -333,12 +347,12 @@ test("collectBlockContent: full=false with inactive nested child shows child's m
 
 test("collectBlockContent: does not mutate state", () => {
   const messages: CoreMessage[] = [
-    { id: "m1", role: "user", contentType: "text", text: "hello" },
+    { id: "m1", role: "user", contentType: "text", text: "hello", ledgerSeq: 1 },
   ];
   const state: CompressionState = {
     ...createInitialState(),
     blocks: [
-      block({ blockId: "b1", effectiveMessageIds: ["m1"], active: true }),
+      block({ blockId: "b1", startSeq: 1, endSeq: 1, active: true }),
     ],
   };
   const before = JSON.stringify(state);
@@ -350,7 +364,7 @@ test("collectBlockContent: does not mutate state", () => {
 test("collectBlockContent: empty block returns empty", () => {
   const state: CompressionState = {
     ...createInitialState(),
-    blocks: [block({ blockId: "b1", effectiveMessageIds: [], active: true })],
+    blocks: [block({ blockId: "b1", active: true })],
   };
   const result = collectBlockContent(state, state.blocks[0]!, []);
   assert.equal(result.count, 0);

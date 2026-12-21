@@ -68,8 +68,6 @@ function makeBlock(
     runId: "r1",
     tier: 1,
     summary: "s",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     compressedTokens: 100,
     createdAt: Date.now(),
@@ -84,7 +82,6 @@ function makeBlock(
 
 test("resolveBlockSpan prefers stored startRef/endRef", () => {
   const block = makeBlock({
-    effectiveMessageIds: ["a", "b"],
     startRef: "m00010",
     endRef: "m00020",
   });
@@ -94,64 +91,61 @@ test("resolveBlockSpan prefers stored startRef/endRef", () => {
   });
 });
 
-test("resolveBlockSpan falls back to effectiveMessageIds when stored refs missing", () => {
-  const byRaw: Record<string, string> = {
-    a: "m00044",
-    b: "m00001",
-    c: "m00030",
-  };
-  const block = makeBlock({ effectiveMessageIds: ["a", "b", "c"] });
-  assert.deepEqual(resolveBlockSpan(block, byRaw), {
+// #9062: the msgid-list fallback is retired — the interval (startSeq/endSeq,
+// ledger space) is the ONE coverage record. A block without stored m-refs
+// resolves through its interval instead.
+test("resolveBlockSpan falls back to the rid interval when stored refs missing", () => {
+  const block = makeBlock({ startSeq: 1, endSeq: 44 });
+  assert.deepEqual(resolveBlockSpan(block, {}), {
     startRef: "m00001",
     endRef: "m00044",
   });
 });
 
+// #9062: ordering is inherent to the numeric interval — index 9 renders
+// m00009 and index 100 renders m00100 by the same padding rule, so the span
+// can never lexicographically invert (the old msgid-list sort bug class).
 test("resolveBlockSpan sorts numerically, not lexicographically", () => {
-  const byRaw: Record<string, string> = {
-    a: "m00009",
-    b: "m000100",
-  };
-  const block = makeBlock({ effectiveMessageIds: ["a", "b"] });
-  assert.deepEqual(resolveBlockSpan(block, byRaw), {
+  const block = makeBlock({ startSeq: 9, endSeq: 100 });
+  assert.deepEqual(resolveBlockSpan(block, {}), {
     startRef: "m00009",
-    endRef: "m000100",
+    endRef: "m00100",
   });
 });
 
 test("resolveBlockSpan returns null when nothing resolves", () => {
-  const block = makeBlock({ effectiveMessageIds: ["gone"] });
+  // #9062: no stored refs AND no interval — an unproven block resolves to
+  // nothing (no msgid fallback).
+  const block = makeBlock({});
   assert.equal(resolveBlockSpan(block, {}), null);
 });
 
 test("resolveBlockSpan ignores block-ID specs stored by block-boundary calls", () => {
-  const byRaw: Record<string, string> = {
-    a: "m00001",
-    b: "m00020",
-  };
+  // #9062: stored refs that are not m-refs (block-boundary specs b1/b2) fall
+  // through to the rid interval.
   const block = makeBlock({
     tier: 2,
-    effectiveMessageIds: ["a", "b"],
     startRef: "b1",
     endRef: "b2",
+    startSeq: 1,
+    endSeq: 20,
   });
-  assert.deepEqual(resolveBlockSpan(block, byRaw), {
+  assert.deepEqual(resolveBlockSpan(block, {}), {
     startRef: "m00001",
     endRef: "m00020",
   });
 });
 
 test("resolveBlockSpan ignores mixed m-ref / block-ID specs", () => {
-  const byRaw: Record<string, string> = {
-    a: "m00001",
-    b: "m00020",
-  };
+  // #9062: a pair is only honored when BOTH sides are m-refs; a mixed pair
+  // (b1 + m00020) falls through to the rid interval.
   const block = makeBlock({
-    effectiveMessageIds: ["a", "b"],
     startRef: "b1",
     endRef: "m00020",
+    startSeq: 1,
+    endSeq: 20,
   });
-  assert.deepEqual(resolveBlockSpan(block, byRaw), {
+  assert.deepEqual(resolveBlockSpan(block, {}), {
     startRef: "m00001",
     endRef: "m00020",
   });
@@ -160,9 +154,12 @@ test("resolveBlockSpan ignores mixed m-ref / block-ID specs", () => {
 test("tier-distilled block created via bN..bM boundaries reports an m-ref span", () => {
   const core = createCore();
   let state = createInitialState();
+  // #9062: stamped with ledgerSeq (rid) by 1-based position so the two folds
+  // record contiguous intervals [1,10] and [11,20]; the b1..b2 merge then
+  // proves [1,20] for the tier-distilled block.
   const messages = Array.from({ length: 20 }, (_, i) =>
     msg(`id${i + 1}`, `message ${i + 1}`),
-  );
+  ).map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -199,7 +196,6 @@ test("activeBlockSpans skips inactive and unresolvable blocks, keeps order", () 
   state.blocks = [
     makeBlock({
       blockId: "b1",
-      effectiveMessageIds: ["a"],
       startRef: "m00001",
       endRef: "m00001",
     }),
@@ -209,7 +205,7 @@ test("activeBlockSpans skips inactive and unresolvable blocks, keeps order", () 
       startRef: "m00002",
       endRef: "m00002",
     }),
-    makeBlock({ blockId: "b3", effectiveMessageIds: ["vanished"], tier: 2 }),
+    makeBlock({ blockId: "b3", tier: 2 }),
   ];
   const spans = activeBlockSpans(state);
   assert.deepEqual(
@@ -234,7 +230,7 @@ test("formatCreatedBlocks formats id=span per block", () => {
 
 test("formatCreatedBlocks falls back to bare id when span unresolvable", () => {
   const state = makeState([]);
-  const block = makeBlock({ blockId: "b5", effectiveMessageIds: ["gone"] });
+  const block = makeBlock({ blockId: "b5" });
   assert.equal(formatCreatedBlocks(state, [block]), "blocks: b5");
 });
 

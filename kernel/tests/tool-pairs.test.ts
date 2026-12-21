@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { adjustBoundariesForToolPairs } from "../src/tool-pairs.js";
 import type { CoreMessage } from "../src/types.js";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { blockCoveredIds, createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 
 function msg(
@@ -42,6 +42,13 @@ function toolResult(
 
 function textMsg(id: string): CoreMessage {
   return { id, role: "user", contentType: "text", text: `text-${id}` };
+}
+
+// #9062: block coverage keys on the rid interval, so every message carries
+// its ledgerSeq (1-based position — the space applyCompression proves
+// intervals in and blockCoveredIds judges coverage in).
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
 }
 
 describe("adjustBoundariesForToolPairs", () => {
@@ -145,13 +152,13 @@ describe("compression with tool-pair protection", () => {
 
   it("compression auto-includes orphaned tool-result", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       textMsg("m1"),
       toolCall("m2", "c1"),
       textMsg("m3"),
       toolResult("m4", "c1"),
       textMsg("m5"),
-    ];
+    ]);
     const state = createInitialState();
     const stateWithRefs = core.processTurn({
       messages,
@@ -177,25 +184,20 @@ describe("compression with tool-pair protection", () => {
     assert.equal(result.result.blocksCreated, 1);
     const block = result.state.blocks.find((b) => b.active);
     assert.ok(block);
-    assert.ok(
-      block!.effectiveMessageIds.includes("m4"),
-      "tool-result m4 should be auto-included",
-    );
-    assert.ok(
-      block!.effectiveMessageIds.includes("m2"),
-      "tool-call m2 should be in block",
-    );
+    const covered = blockCoveredIds(messages, block!);
+    assert.ok(covered.has("m4"), "tool-result m4 should be auto-included");
+    assert.ok(covered.has("m2"), "tool-call m2 should be in block");
   });
 
   it("compression auto-includes orphaned tool-call", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       textMsg("m1"),
       toolCall("m2", "c1"),
       textMsg("m3"),
       toolResult("m4", "c1"),
       textMsg("m5"),
-    ];
+    ]);
     const state = createInitialState();
     const stateWithRefs = core.processTurn({
       messages,
@@ -221,19 +223,14 @@ describe("compression with tool-pair protection", () => {
     assert.equal(result.result.blocksCreated, 1);
     const block = result.state.blocks.find((b) => b.active);
     assert.ok(block);
-    assert.ok(
-      block!.effectiveMessageIds.includes("m2"),
-      "tool-call m2 should be auto-included",
-    );
-    assert.ok(
-      block!.effectiveMessageIds.includes("m4"),
-      "tool-result m4 should be in block",
-    );
+    const covered = blockCoveredIds(messages, block!);
+    assert.ok(covered.has("m2"), "tool-call m2 should be auto-included");
+    assert.ok(covered.has("m4"), "tool-result m4 should be in block");
   });
 
   it("block-boundary range skips tool-pair adjustment (tier detection preserved)", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       textMsg("m1"),
       toolCall("m2", "c1"),
       toolResult("m3", "c1"),
@@ -241,7 +238,7 @@ describe("compression with tool-pair protection", () => {
       toolCall("m5", "c2"),
       toolResult("m6", "c2"),
       textMsg("m7"),
-    ];
+    ]);
     const state = createInitialState();
     const s1 = core.processTurn({
       messages,
@@ -302,14 +299,14 @@ describe("compression with tool-pair protection", () => {
 
   it("tool-pair extension re-scans for nested blocks in adjusted range", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       toolCall("m1", "c1"),
       toolResult("m2", "c1"),
       textMsg("m3"),
       toolCall("m4", "c2"),
       toolResult("m5", "c2"),
       textMsg("m6"),
-    ];
+    ]);
     const state = createInitialState();
     const s1 = core.processTurn({
       messages,
@@ -368,14 +365,14 @@ describe("prune stripOrphanedToolCalls (defense-in-depth)", () => {
 
   it("complete pair survives when other pair is compressed", () => {
     const core = createCore();
-    const messages = [
+    const messages = stamped([
       textMsg("m1"),
       toolCall("m2", "c1"),
       toolResult("m3", "c1"),
       toolCall("m4", "c2"),
       toolResult("m5", "c2"),
       textMsg("m6"),
-    ];
+    ]);
     const state = createInitialState();
     const stateWithRefs = core.processTurn({
       messages,
@@ -424,6 +421,10 @@ describe("prune stripOrphanedToolCalls (defense-in-depth)", () => {
       messages.push(textMsg(`gap${i}`));
     }
     messages.push(toolResult("result", "c1"));
+    // #9062: 1-based ledger stamps (m1=1 … result=27).
+    messages.forEach((m, i) => {
+      m.ledgerSeq = i + 1;
+    });
 
     const state = createInitialState();
     const stateWithRefs = core.processTurn({
@@ -439,8 +440,9 @@ describe("prune stripOrphanedToolCalls (defense-in-depth)", () => {
       runId: "run1",
       tier: 1,
       summary: "Legacy split block covering only the call (pre-#684 state).",
-      directMessageIds: ["m1"],
-      effectiveMessageIds: ["m1"],
+      // #9062: m1 is ledger position 1 — the block's coverage interval.
+      startSeq: 1,
+      endSeq: 1,
       directBlockIds: [],
       compressedTokens: 10,
       createdAt: Date.now(),

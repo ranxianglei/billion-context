@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import type { Config, CoreMessage, CompressionState } from "../src/types.js";
 
@@ -60,6 +60,9 @@ function buildState(): { state: CompressionState; messages: CoreMessage[] } {
     M.push({ id: `t${i}`, role: "tool", contentType: "tool-result", toolName: "bash", toolCallId: `call_${i}`, text: `output ${i}` });
   }
   M.push({ id: "a9", role: "assistant", contentType: "text", text: "all commands finished" });
+  // #9062: stamp the ledger number (1-based position == ref number) so folds
+  // carry a provable coverage interval, as the host does in production.
+  M.forEach((m, i) => { m.ledgerSeq = i + 1; });
   const state = createInitialState();
   state.messageRefs = assignRefs(M, { existing: state.messageRefs, nextIndex: 1 }).map;
   return { state, messages: M };
@@ -87,7 +90,7 @@ test("a split-doomed range is a no-op and its siblings still fold (#7596)", () =
   assert.equal(result.result.blocksCreated, 2);
   assert.deepEqual(result.result.errors, []);
   assert.equal(result.state.blocks.length, 2);
-  const direct = result.state.blocks.map((b) => [...b.directMessageIds].sort());
+  const direct = result.state.blocks.map((b) => [...blockCoveredIds(messages, b)].sort());
   assert.deepEqual(direct[0], ["a0", "a1", "a2", "a3", "u0", "u1", "u2", "u3"]);
   assert.deepEqual(direct[1], ["a4", "a5", "a6", "u4", "u5", "u6"]);
 
@@ -105,7 +108,7 @@ test("a split-doomed range is a no-op and its siblings still fold (#7596)", () =
   // Nothing from the split turn may have entered any block.
   for (const b of result.state.blocks) {
     for (const id of ["r1", "c0", "c1", "c2", "c3", "t0", "t1", "t2", "t3", "a9"]) {
-      assert.ok(!b.directMessageIds.includes(id));
+      assert.ok(!blockCoveredIds(messages, b).has(id));
     }
   }
 });

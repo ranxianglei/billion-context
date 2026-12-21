@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { collectBlockContent } from "../src/decompress.js";
 import { renderNudgeText } from "../src/nudge-text.js";
 import type { Config, CoreMessage } from "../src/types.js";
@@ -45,12 +45,15 @@ function msg(id: string, role: CoreMessage["role"], text: string): CoreMessage {
 
 const OBJECTIVE = "refactor the research runner into eight independent arms";
 
+// #9062: block coverage is the rid interval recorded from each message's
+// ledgerSeq stamp. Production host-served views stamp ledgerSeq (the egress
+// rid); these unit tests simulate that by stamping 1-based positions.
 function makeSession(): CoreMessage[] {
   const messages: CoreMessage[] = [];
   for (let i = 0; i < 100; i++) {
     const role = i === 9 ? "user" : i % 2 === 0 ? "user" : "assistant";
     const text = i === 9 ? `Please ${OBJECTIVE}.` : `message ${i} `.repeat(30);
-    messages.push(msg(`m${i}`, role, text));
+    messages.push({ ...msg(`m${i}`, role, text), ledgerSeq: i + 1 });
   }
   return messages;
 }
@@ -83,7 +86,7 @@ test("open objective at m00010 survives fold + distillation hops (#442)", () => 
   const b1 = state.blocks[0]!;
   assert.equal(b1.blockId, "b1");
   assert.equal(b1.tier, 1);
-  assert.ok(b1.effectiveMessageIds.includes("m9"), "fold spans the request");
+  assert.ok(blockCoveredIds(messages, b1).has("m9"), "fold spans the request");
 
   // A successful compress clears the growth baselines; the next turn restamps
   // them (growth 0), so the distillation nudge arms on the turn after.
@@ -139,7 +142,7 @@ test("open objective at m00010 survives fold + distillation hops (#442)", () => 
   assert.equal(b2.tier, 2, "block-boundary merge promotes the tier");
   assert.deepEqual(b2.directBlockIds, ["b1"]);
   assert.ok(
-    b2.effectiveMessageIds.includes("m9"),
+    blockCoveredIds(messages, b2).has("m9"),
     "lineage spans the request across the merge",
   );
 

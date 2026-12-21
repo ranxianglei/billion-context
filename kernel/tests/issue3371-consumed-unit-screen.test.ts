@@ -46,6 +46,13 @@ function build(): { state: CompressionState; all: CoreMessage[]; core: ReturnTyp
   const cfg = config();
   const state = createInitialState();
   const all = [mk("U0", "user"), mk("W1", "assistant"), mk("U3", "user"), mk("W3", "assistant")];
+  // #9062: coverage is a rid interval, not an id list — stamp each message's
+  // ledgerSeq (its 1-based position) so the fold of m00001..m00002 records
+  // the [1,2] interval and both lanes (screen + apply) see b1's coverage.
+  // Refs issue from the stamp (#4316) and stay byte-identical.
+  all.forEach((m, i) => {
+    m.ledgerSeq = i + 1;
+  });
   state.messageRefs = assignRefs(all, { existing: state.messageRefs, nextIndex: 1 }).map;
   const p1 = core.applyCompression({
     ranges: [{ startRef: "m00001", endRef: "m00002", summary: "earlier work" }],

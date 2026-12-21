@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { buildCompressibleRanges } from "../src/recommend.js";
 import { collectCoverage, projectUnit } from "../src/unit-projection.js";
@@ -65,7 +65,7 @@ function toolResult(id: string, callId: string): CoreMessage {
 /** One strict-thinking turn: [reasoning, text, call, result] flanked by users.
  *  Raw ids map to refs m00001..m00007 after processTurn. */
 function buildMessages(): CoreMessage[] {
-  return [
+  const messages: CoreMessage[] = [
     user("u1"), // m00001
     reasoning("r"), // m00002
     text("t"), // m00003
@@ -74,6 +74,11 @@ function buildMessages(): CoreMessage[] {
     user("u6"), // m00006
     user("u7"), // m00007
   ];
+  // #9062: coverage is recorded ONLY as a rid interval — stamp the ledger
+  // number (1-based position == ref number) so folds carry a provable
+  // coverage interval, as the host does in production.
+  messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
+  return messages;
 }
 
 const config = (): Config => ({
@@ -108,12 +113,12 @@ async function seedReverseSplit() {
   });
   const block = seed.state.blocks.find((b) => b.active);
   assert.ok(block, "seed fold must create a block");
-  assert.ok(block.effectiveMessageIds.includes("c"));
-  assert.ok(block.effectiveMessageIds.includes("res"));
+  const covered = blockCoveredIds(messages, block);
+  assert.ok(covered.has("c"));
+  assert.ok(covered.has("res"));
   assert.ok(
-    !block.effectiveMessageIds.includes("r") &&
-      !block.effectiveMessageIds.includes("t"),
-    `seed must cover only call+result, got ${JSON.stringify(block.effectiveMessageIds)}`,
+    !covered.has("r") && !covered.has("t"),
+    `seed must cover only call+result, got ${JSON.stringify([...covered])}`,
   );
   return { core, messages, state: seed.state };
 }
@@ -137,7 +142,7 @@ describe("#5531 gate: a covered call cannot strand its turn's reasoning", () => 
       messages,
       new Set(["r", "t"]),
       undefined,
-      collectCoverage(state),
+      collectCoverage(state, messages),
     ).withdrawn;
     assert.ok(!gate.has("r") && !gate.has("t"), JSON.stringify([...gate]));
   });
@@ -166,7 +171,7 @@ describe("#5531 recommend: stranded reasoning+text are advertised again", () => 
       config: config(),
       startRef: byRaw["r"]!,
       endRef: byRaw["t"]!,
-      preExistingCoverage: collectCoverage(state),
+      preExistingCoverage: collectCoverage(state, messages),
     });
     assert.equal(projection.fatal, null, projection.fatal?.error.message);
     assert.ok(projection.filteredIds.includes("r"));
@@ -201,10 +206,10 @@ describe("#5531 recommend: stranded reasoning+text are advertised again", () => 
     // dragging the seed in as consumed (unit-projection clampAdjustmentAtCoverage),
     // so "distinct from the seed" is no longer the reliable discriminator here.
     const block = res.state.blocks.find(
-      (b) => b.active && b.effectiveMessageIds.includes("r"),
+      (b) => b.active && blockCoveredIds(messages, b).has("r"),
     );
     assert.ok(block, "a recovery block covering the stranded reasoning must exist");
-    assert.ok(block.effectiveMessageIds.includes("t"));
+    assert.ok(blockCoveredIds(messages, block).has("t"));
   });
 });
 

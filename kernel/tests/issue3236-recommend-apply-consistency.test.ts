@@ -80,6 +80,12 @@ function buildHeadFold(
     mk("U0", "user", "text", undefined, undefined, 3000),
     mk("W1", "assistant", "text", undefined, undefined, 3000),
   ];
+  // #9062: stamp ledgerSeq so the head fold records its rid interval — block
+  // coverage is interval-only now, and the status report's uncompressed spans
+  // depend on the head block actually covering U0/W1.
+  all.forEach((m, i) => {
+    m.ledgerSeq = i + 1;
+  });
   state.messageRefs = assignRefs(all, {
     existing: state.messageRefs,
     nextIndex: 1,

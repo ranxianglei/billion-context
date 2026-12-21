@@ -42,13 +42,16 @@ function textMessage(
 }
 
 function makeMessages(count: number): CoreMessage[] {
-  return Array.from({ length: count }, (_, i) =>
-    textMessage(
+  // #9062: block coverage is the rid interval — stamp ledgerSeq (1-based
+  // position == ledger number) so preset coverage blocks prove their span.
+  return Array.from({ length: count }, (_, i) => ({
+    ...textMessage(
       i % 2 === 0 ? "user" : "assistant",
       `m${i}`,
       `message ${i} `.repeat(2000),
     ),
-  );
+    ledgerSeq: i + 1,
+  }));
 }
 
 // nudgeGrowthTokens = resolveAdaptiveGrowth(100000) = max(6000, 5000) = 6000
@@ -435,8 +438,10 @@ test("nudge: tier distillation fires when lower-tier blocks accumulate enough", 
       summary: `tier-1 summary block ${i} with substantial content `.repeat(
         1200,
       ),
-      directMessageIds: [`m${i}`],
-      effectiveMessageIds: [`m${i}`],
+      // #9062: point interval over ledgerSeq — "m${i}" is position i ==
+      // ledgerSeq i+1.
+      startSeq: i + 1,
+      endSeq: i + 1,
       directBlockIds: [],
       compressedTokens: 5000,
       createdAt: Date.now(),
@@ -527,14 +532,21 @@ test("nudge: compressible ranges exclude messages covered by active blocks", () 
   }
 });
 
+// #9062: preset coverage is the rid interval [startSeq, endSeq] over
+// ledgerSeq. Message id "mK" is makeMessages position K == ledgerSeq K+1;
+// the interval spans min..max of the listed ids' ledgerSeq.
+function idsToInterval(ids: string[]): { startSeq: number; endSeq: number } {
+  const seqs = ids.map((id) => Number(id.slice(1)) + 1);
+  return { startSeq: Math.min(...seqs), endSeq: Math.max(...seqs) };
+}
+
 function t1Blocks(anchorIds: string[][], summaryChars: number) {
   return anchorIds.map((effIds, i) => ({
     blockId: `b${i + 1}`,
     runId: "r1",
     tier: 1 as const,
     summary: "x".repeat(summaryChars),
-    directMessageIds: effIds,
-    effectiveMessageIds: effIds,
+    ...idsToInterval(effIds),
     directBlockIds: [],
     compressedTokens: summaryChars,
     createdAt: Date.now(),
@@ -550,12 +562,11 @@ function t2Blocks(count: number, summaryChars: number, effIds: string[]) {
     runId: "r2",
     tier: 2 as const,
     summary: "x".repeat(summaryChars),
-    directMessageIds: [],
-    // syncBlocks deactivates blocks whose effectiveMessageIds are all absent
-    // from the message list — tier-2 blocks must carry transitive ids to stay
-    // active. directBlockIds point to fake sources (not real block ids) so the
+    // syncBlocks deactivates blocks whose coverage interval holds no visible
+    // message — tier-2 blocks must carry the transitive span to stay active.
+    // directBlockIds point to fake sources (not real block ids) so the
     // tier-1 source blocks are NOT marked consumed/deactivated.
-    effectiveMessageIds: [...effIds],
+    ...idsToInterval(effIds),
     directBlockIds: [`t2-src-${i + 1}`],
     compressedTokens: summaryChars,
     createdAt: Date.now(),
@@ -853,8 +864,9 @@ test("arbitration: emergency T2 > T1 effective → tier 2 with emergencyOverride
         runId: "r1",
         tier: 1 as const,
         summary: "x".repeat(40000),
-        directMessageIds: messages.map((m) => m.id),
-        effectiveMessageIds: messages.map((m) => m.id),
+        // #9062: interval covers every stamped message (ledgerSeq 1..N).
+        startSeq: 1,
+        endSeq: messages.length,
         directBlockIds: [],
         compressedTokens: 50000,
         createdAt: Date.now(),
@@ -993,8 +1005,9 @@ test("arbitration: emergency argmax picks T3 when T3 > T2 > T1 effective", () =>
         runId: "r1",
         tier: 1 as const,
         summary: "x".repeat(20000),
-        directMessageIds: messages.map((m) => m.id),
-        effectiveMessageIds: messages.map((m) => m.id),
+        // #9062: interval covers every stamped message (ledgerSeq 1..N).
+        startSeq: 1,
+        endSeq: messages.length,
         directBlockIds: [],
         compressedTokens: 50000,
         createdAt: Date.now(),

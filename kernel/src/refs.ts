@@ -144,7 +144,29 @@ export function assignRefs(
       ) {
         delete map.byRaw[message.id];
         migratedIds.push(message.id);
-      } else continue;
+      } else {
+        // #9062 (off-plane coverage): a re-sent row whose id is already in the
+        // ref map carries no fresh ledgerSeq (the counter path below stamps only
+        // newly-reffed rows). #9062 made the rid interval the ONLY coverage
+        // record and retired the msgid fallback; resolveCoverageInterval refuses
+        // to guess an unstamped row. On the egress plane the flow table stamps
+        // every row upstream (#9029), so this never arises there; OFF-plane a
+        // full-resend client's re-sent rows would silently lose coverage and the
+        // fold summary would never re-enter the forwarded view (issue1908). The
+        // ref IS the ledger number (#9029), so back-fill ledgerSeq from it.
+        // System rows (sentinel rid 0) and BLOCKED refs are skipped — a
+        // never-fold sidecar must survive the fold (issue4457). Off-plane only:
+        // the egressPlaneOn === true case threw above.
+        if (
+          message.role !== "system" &&
+          prev !== BLOCKED_REF &&
+          typeof message.ledgerSeq !== "number"
+        ) {
+          const idx = refToIndex(prev);
+          if (idx !== null) message.ledgerSeq = idx;
+        }
+        continue;
+      }
     }
 
     if (protectedNow) {
@@ -196,6 +218,24 @@ export function assignRefs(
     map.byRaw[message.id] = ref.text;
     map.byRef[ref.text] = message.id;
     newlyAssigned++;
+    // #9062 (off-plane coverage): #9062 made a block's rid interval
+    // [startSeq,endSeq] the ONLY coverage record and retired the msgid-list
+    // fallback, and resolveCoverageInterval refuses to guess an unstamped row's
+    // position. On the egress plane the flow table is the sole numbering
+    // authority and stamps every row's rid upstream (#9029), so an unbacked row
+    // never reaches here. OFF-plane it does: with no ledgerSeq a fold could not
+    // prove coverage and silently stopped folding (issue1908 "trigger did not
+    // fire"). Give an unbacked OFF-plane row its ref position as ledgerSeq so
+    // rid-interval coverage stays provable off-plane exactly as the flow table
+    // makes it on the plane. System rows are the sentinel rid 0 — never
+    // addressable, never ledger members — so they are skipped: stamping one
+    // would punch a hole the interval math honestly refuses to bridge, and a
+    // never-fold sidecar must survive the fold (issue4457). This counter path
+    // is only reachable off-plane (the egressPlaneOn === true case threw above),
+    // so the stamp is off-plane-only by construction.
+    if (message.role !== "system" && typeof message.ledgerSeq !== "number") {
+      message.ledgerSeq = ref.index;
+    }
   }
 
   return { map, nextIndex: cursor, newlyAssigned, migratedIds };

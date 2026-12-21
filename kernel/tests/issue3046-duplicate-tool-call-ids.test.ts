@@ -28,8 +28,6 @@ function makeBlock(overrides: Partial<CompressionBlock> = {}): CompressionBlock 
     runId: "r0",
     tier: 1,
     summary: "Folded.",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     createdAt: 0,
     survivedCount: 0,
@@ -73,6 +71,13 @@ const result = (
   toolCallId,
   text: "ok",
 });
+
+// #9062: block coverage keys on the rid interval, so each message carries its
+// ledgerSeq (1-based position here — the same space the preset blocks'
+// startSeq/endSeq are written in).
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
+}
 
 /** A rebuilt view is wire-valid iff it carries neither of the two upstream 400
  *  conditions: every tool-result is preceded by an assistant declaring its
@@ -118,11 +123,10 @@ test("primary shape: folding the CALL leaves the stray result orphaned -> stripp
     call("a2", "send_message:0"),
     result("a2r", "send_message:0"),
   ];
-  const state = stateWith([
-    makeBlock({ effectiveMessageIds: ["a1"], directMessageIds: ["a1"] }),
-  ]);
+  // a1 is ledger position 2.
+  const state = stateWith([makeBlock({ startSeq: 2, endSeq: 2 })]);
 
-  const out = prune(messages, state);
+  const out = prune(stamped(messages), state);
   const ids = out.map((m) => m.id);
 
   assert.ok(!ids.includes("a1"), "folded call removed");
@@ -147,11 +151,10 @@ test("mirror shape: folding the RESULT leaves the last call unanswered -> stripp
     call("a2", "send_message:1"),
     result("a2r", "send_message:1"),
   ];
-  const state = stateWith([
-    makeBlock({ effectiveMessageIds: ["a2r"], directMessageIds: ["a2r"] }),
-  ]);
+  // a2r is ledger position 6.
+  const state = stateWith([makeBlock({ startSeq: 6, endSeq: 6 })]);
 
-  const out = prune(messages, state);
+  const out = prune(stamped(messages), state);
   const ids = out.map((m) => m.id);
 
   assert.ok(!ids.includes("a2r"), "folded result removed");
@@ -176,12 +179,11 @@ test("one call with several same-id results stays intact (precedence, not multip
     text("u5"),
   ];
   // Fold a neutral trailing text message so the guards run without touching the
-  // pair itself (prune returns early when nothing is covered).
-  const state = stateWith([
-    makeBlock({ effectiveMessageIds: ["f9"], directMessageIds: ["f9"] }),
-  ]);
+  // pair itself (prune returns early when nothing is covered). f9 is ledger
+  // position 5.
+  const state = stateWith([makeBlock({ startSeq: 5, endSeq: 5 })]);
 
-  const out = prune(messages, state);
+  const out = prune(stamped(messages), state);
   const ids = out.map((m) => m.id);
 
   assert.ok(ids.includes("c1"), "call kept");
@@ -202,11 +204,10 @@ test("a valid duplicate burst survives a fold that does not touch the pairs", ()
     result("a2r", "X"),
     text("uEnd"),
   ];
-  const state = stateWith([
-    makeBlock({ effectiveMessageIds: ["f1"], directMessageIds: ["f1"] }),
-  ]);
+  // f1 is ledger position 4.
+  const state = stateWith([makeBlock({ startSeq: 4, endSeq: 4 })]);
 
-  const out = prune(messages, state);
+  const out = prune(stamped(messages), state);
   const ids = out.map((m) => m.id);
 
   for (const keep of ["a1", "a1r", "a2", "a2r"]) {

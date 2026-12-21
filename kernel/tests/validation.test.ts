@@ -15,6 +15,10 @@ function msg(
 }
 
 function setupRefs(messages: CoreMessage[]) {
+  // #9062: coverage is recorded ONLY as a rid interval, so stamp the ledger
+  // number (1-based position == ref number) the way the host does in
+  // production — folds then carry a provable coverage interval.
+  messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,

@@ -45,9 +45,14 @@ function toolResult(id: string, callId: string): CoreMessage {
   };
 }
 
+// #9062: a block's coverage is its ledger rid interval [startSeq, endSeq]
+// (ledgerSeq space); the msgid list form is retired. Call sites stamp
+// ledgerSeq = 1-based position on their messages and pass the seq span of
+// the messages the block must cover.
 function block(
   id: number,
-  effectiveMessageIds: string[],
+  startSeq: number,
+  endSeq: number,
   overrides: Partial<CompressionBlock> = {},
 ): CompressionBlock {
   return {
@@ -55,8 +60,8 @@ function block(
     runId: `r${id}`,
     tier: 1,
     summary: `Summary ${id}`,
-    directMessageIds: effectiveMessageIds,
-    effectiveMessageIds,
+    startSeq,
+    endSeq,
     directBlockIds: [],
     compressedTokens: 100,
     createdAt: 0,
@@ -108,9 +113,9 @@ describe("prune anchor pairing — exact placement (#498)", () => {
       user("u5"),
       toolResult("o6", "tb"),
       user("u7"),
-    ];
+    ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
     const state = createInitialState();
-    state.blocks.push(block(1, ["u2"]));
+    state.blocks.push(block(1, 3, 3)); // covers u2 (seq 3)
     const out = prune(messages, state);
     assert.deepEqual(
       out.map((m) => m.id),
@@ -125,9 +130,9 @@ describe("prune anchor pairing — exact placement (#498)", () => {
       toolResult("o2", "td"),
       toolResult("o3", "td"),
       user("u4"),
-    ];
+    ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
     const state = createInitialState();
-    state.blocks.push(block(1, ["o2"]));
+    state.blocks.push(block(1, 3, 3)); // covers o2 (seq 3)
     const out = prune(messages, state);
     assert.deepEqual(
       out.map((m) => m.id),
@@ -140,9 +145,9 @@ describe("prune anchor pairing — exact placement (#498)", () => {
       user("u0"),
       toolCall("c1", "tx"),
       user("u2"),
-    ];
+    ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
     const state = createInitialState();
-    state.blocks.push(block(1, ["u2"]));
+    state.blocks.push(block(1, 3, 3)); // covers u2 (seq 3)
     const out = prune(messages, state);
     // c1 has no result anywhere, so stripOrphanedToolCalls drops it; the
     // anchor must not have moved past a nonexistent result.
@@ -160,9 +165,9 @@ describe("prune anchor pairing — exact placement (#498)", () => {
       toolCall("c3", "t2"),
       toolResult("o4", "t1"),
       toolResult("o5", "t2"),
-    ];
+    ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
     const state = createInitialState();
-    state.blocks.push(block(1, ["r1"]));
+    state.blocks.push(block(1, 2, 2)); // covers r1 (seq 2)
     const out = prune(messages, state);
     assert.deepEqual(
       out.map((m) => m.id),
@@ -186,16 +191,16 @@ describe("large-session scale (#498)", () => {
     }
     const state = createInitialState();
     messages.forEach((m, i) => {
+      m.ledgerSeq = i + 1;
       const ref = `m${String(i + 1).padStart(5, "0")}`;
       state.messageRefs.byRaw[m.id] = ref;
       state.messageRefs.byRef[ref] = m.id;
     });
     state.lastPassIds = messages.map((m) => m.id);
     for (let i = 0; i < 132; i++) {
-      const ids = messages
-        .slice(1 + i * 162, 1 + (i + 1) * 162)
-        .map((m) => m.id);
-      state.blocks.push(block(i + 1, ids));
+      // Each block covers the contiguous span slice(1 + i*162, 1 + (i+1)*162),
+      // whose ledgerSeqs run from (i*162 + 2) to (i*162 + 163).
+      state.blocks.push(block(i + 1, i * 162 + 2, i * 162 + 163));
     }
     state.nextBlockId = 133;
     state.nextRunId = 133;
@@ -262,7 +267,7 @@ describe("large-session scale (#498)", () => {
     );
     const elapsed = performance.now() - start;
 
-    const covered = coveredMessageIds(state);
+    const covered = coveredMessageIds(state, messages);
     for (const range of ranges.compressible) {
       for (let i = range.startIndex; i <= range.endIndex; i++) {
         const id = messages[i]!.id;
@@ -290,13 +295,14 @@ describe("covered-set exact-id semantics (#498)", () => {
     ];
     const state = createInitialState();
     messages.forEach((m, i) => {
+      m.ledgerSeq = i + 1;
       const ref = `m${String(i + 1).padStart(5, "0")}`;
       state.messageRefs.byRaw[m.id] = ref;
       state.messageRefs.byRef[ref] = m.id;
     });
     state.lastPassIds = messages.map((m) => m.id);
-    state.blocks.push(block(1, ["a"]));
-    state.blocks.push(block(2, ["b"], { active: false }));
+    state.blocks.push(block(1, 1, 1)); // covers "a" (seq 1), active
+    state.blocks.push(block(2, 2, 2, { active: false })); // covers "b" (seq 2), inactive
     const config = {
       ...defaultConfig(200000),
       preserveRecentMessages: 0,

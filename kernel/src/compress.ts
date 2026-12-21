@@ -14,7 +14,7 @@ import {
 import type { ResolvedRange } from "./boundaries.js";
 import { truncateLargeToolOutputs } from "./truncate-tools.js";
 import { scrubLoneSurrogates } from "./truncate.js";
-import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
+import { hideConsumedCompressCalls } from "./hide-consumed.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
 import { applyRetrieve, ccrStoreNode, RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
@@ -236,6 +236,21 @@ function refGateDiagnostics(
   return `[diagnostics: session highest allocated ref=${highestRef} (the ref space is sparse — numbers at or below it are NOT necessarily allocated, so probing numbers will not find a valid one; use only refs acp_status lists), unknown ranges in request=${unknownCount}/${requestedRanges}, session history=${state.stats.compressionCount} compression(s), ${state.blocks.length} block(s)]`;
 }
 
+// #9062: a cited ref's coverage is its ledger number falling inside a block's
+// rid interval. On the egress plane the ref number IS the ledger number
+// (refs.ts stamps ref = indexToRef(ledgerSeq)), and byRaw/byRef retain folded
+// messages, so a cited number resolves without the message being in view.
+function activeBlockCoversSeq(state: CompressionState, seq: number): boolean {
+  return state.blocks.some(
+    (b) =>
+      b.active &&
+      typeof b.startSeq === "number" &&
+      typeof b.endSeq === "number" &&
+      seq >= b.startSeq &&
+      seq <= b.endSeq,
+  );
+}
+
 function danglingMessageRefs(
   state: CompressionState,
   messages: CoreMessage[],
@@ -261,10 +276,8 @@ function danglingMessageRefs(
       continue;
     }
     if (visible.has(rawId)) continue;
-    const covered = state.blocks.some(
-      (block) => block.active && block.effectiveMessageIds.includes(rawId),
-    );
-    if (!covered) dangling.push(parsed.raw);
+    // #9062: coverage = the cited ledger number inside a block rid interval.
+    if (!activeBlockCoversSeq(state, parsed.numericId)) dangling.push(parsed.raw);
   }
   return dangling;
 }
@@ -281,19 +294,33 @@ function coveringBlockIds(
   for (const ref of [spec.startRef, spec.endRef]) {
     const parsed = parseBoundary(ref);
     if (!parsed) continue;
-    let rawIds: string[] = [];
+    // #9062: resolve the ref to a ledger span, then find active blocks whose
+    // rid interval overlaps it. A message ref is a point (egress: the ref
+    // number IS the ledger number); a block ref is that block's interval.
+    let lo: number | undefined;
+    let hi: number | undefined;
     if (parsed.kind === "message") {
-      const rawId =
-        state.messageRefs.byRef[parsed.raw] ??
-        state.messageRefs.byRef[indexToRef(parsed.numericId)];
-      if (rawId) rawIds = [rawId];
+      lo = parsed.numericId;
+      hi = parsed.numericId;
     } else {
-      rawIds =
-        blockById(state, `b${parsed.numericId}`)?.effectiveMessageIds ?? [];
+      const b = blockById(state, `b${parsed.numericId}`);
+      if (
+        b &&
+        typeof b.startSeq === "number" &&
+        typeof b.endSeq === "number"
+      ) {
+        lo = b.startSeq;
+        hi = b.endSeq;
+      }
     }
-    if (rawIds.length === 0) continue;
+    if (lo === undefined || hi === undefined) continue;
     for (const candidate of activeBlocks(state)) {
-      if (rawIds.some((id) => candidate.effectiveMessageIds.includes(id))) {
+      if (
+        typeof candidate.startSeq === "number" &&
+        typeof candidate.endSeq === "number" &&
+        lo <= candidate.endSeq &&
+        candidate.startSeq <= hi
+      ) {
         found.add(candidate.blockId);
       }
     }
@@ -418,7 +445,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // already cover — a frozen pre-batch snapshot let two adjacent ranges
     // both claim the tool pair on their shared seam, breaking the
     // no-overlapping-active-siblings invariant at the top of this file).
-    let preExistingCoverage = collectCoverage(state);
+    let preExistingCoverage = collectCoverage(state, input.messages);
 
     // Classify every requested range ONCE. The result feeds overlap
     // skipSpecs, the minCompressRange pre-check, and the per-range loop —
@@ -852,7 +879,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       // the same messages). First-come-first-served: the earlier range keeps
       // the seam; the later one shrinks to its own new messages or becomes
       // the #4521 idempotent no-op. Cheap: active blocks × their id sets.
-      preExistingCoverage = collectCoverage(state);
+      preExistingCoverage = collectCoverage(state, input.messages);
       if (skipSpecs.has(spec)) continue;
       const resolution = classifications.get(spec);
       if (resolution === undefined) continue;
@@ -975,11 +1002,16 @@ export function createCore(ports: Ports = {}): CompressionCore {
       let foldStartRef: number | undefined;
       for (const b of state.blocks) {
         if (preFoldBlockIds.has(b.blockId)) continue;
-        for (const id of b.effectiveMessageIds) {
-          const num = refNum(state.messageRefs.byRaw[id]);
-          if (num !== null && (foldStartRef === undefined || num < foldStartRef)) {
-            foldStartRef = num;
-          }
+        // #9062: a block's coverage frontier is its rid interval's low end.
+        // Egress rids are dense and byRaw retains folded refs, so startSeq is
+        // the first covered ref — the same value the covered-id scan produced.
+        const { startSeq } = b;
+        if (
+          typeof startSeq === "number" &&
+          Number.isInteger(startSeq) &&
+          (foldStartRef === undefined || startSeq < foldStartRef)
+        ) {
+          foldStartRef = startSeq;
         }
       }
       if (foldStartRef !== undefined) {
@@ -2047,6 +2079,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   const interval = resolveCoverageInterval(
     filteredIds.map((id) => input.messages.find((entry) => entry.id === id)),
     consumedBlockIds.map((id) => blockById(input.state, id)),
+    input.messages,
   );
   // #8015: an auto-split stripped the kept higher-tier block's ids from the
   // coverage but the requested refs still span them — persisting them would
@@ -2072,8 +2105,6 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     tier: outputTier,
     topic: input.spec.topic,
     summary: appendMediaRefsSection(input.spec.summary, foldMediaRefs),
-    directMessageIds: filteredIds,
-    effectiveMessageIds: [...effectiveMessageIds],
     directBlockIds: [...consumedBlockIds],
     compressedTokens,
     createdAt: Date.now(),
@@ -2112,6 +2143,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
 function resolveCoverageInterval(
   directMessages: Array<CoreMessage | undefined>,
   consumedBlocks: Array<CompressionBlock | undefined>,
+  allMessages: Array<CoreMessage>,
 ): { start: number; end: number } | undefined {
   const segments: Array<{ start: number; end: number }> = [];
   for (const message of directMessages) {
@@ -2146,7 +2178,31 @@ function resolveCoverageInterval(
       // keeping the [min,max] claim exact).
       if (segment.end > merged.end) merged.end = segment.end;
     } else {
-      return undefined; // hole — a [min,max] claim would over-cover
+      // #9062: a gap between adjacent segments. Bridge it ONLY when every
+      // seq in the gap EXISTS in the view as a never-folded (system) message —
+      // those stay visible forever and need no coverage, so a [min,max] claim
+      // spanning them is exact, not over-covering. A gap whose seqs are ABSENT
+      // from the view was deleted by the host (#4316 mid-history truncation
+      // world): a genuine hole where [min,max] would swallow seqs nothing
+      // covers, so refuse (S11). A foldable message in the gap is likewise a
+      // genuine hole — refuse.
+      let gapHasExisting = false;
+      let gapHasFoldable = false;
+      for (const m of allMessages) {
+        const s =
+          m && typeof m.ledgerSeq === "number" && Number.isInteger(m.ledgerSeq)
+            ? m.ledgerSeq
+            : undefined;
+        if (s !== undefined && s > merged.end && s < segment.start) {
+          gapHasExisting = true;
+          if (m!.role !== "system") {
+            gapHasFoldable = true;
+            break;
+          }
+        }
+      }
+      if (gapHasFoldable || !gapHasExisting) return undefined; // real hole (deleted seqs or foldable in gap)
+      if (segment.end > merged.end) merged.end = segment.end; // system-only gap — bridge
     }
   }
   return merged;
@@ -2824,8 +2880,6 @@ function cloneState(state: CompressionState): CompressionState {
   return {
     blocks: state.blocks.map((block) => ({
       ...block,
-      directMessageIds: [...block.directMessageIds],
-      effectiveMessageIds: [...block.effectiveMessageIds],
       directBlockIds: [...block.directBlockIds],
     })),
     messageRefs: {

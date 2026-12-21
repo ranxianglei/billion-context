@@ -51,11 +51,15 @@ function textMessage(role: CoreMessage["role"], id: string, text: string): CoreM
 }
 
 // 24 small messages: ~6K tokens of T1 mass — far below every threshold, so
-// no growth/pressure tier can inject on mass alone.
+// no growth/pressure tier can inject on mass alone. #9062: each message
+// carries its ledgerSeq (1-based position), so the folds below prove a
+// contiguous rid interval and the folded block stays present across turns
+// (sync's stillPresent) — the stamped traffic the egress plane produces.
 function smallMessages(): CoreMessage[] {
-    return Array.from({ length: 24 }, (_, i) =>
-        textMessage(i % 2 === 0 ? "user" : "assistant", `m${i}`, `msg ${i} ` + "z".repeat(990)),
-    );
+    return Array.from({ length: 24 }, (_, i) => ({
+        ...textMessage(i % 2 === 0 ? "user" : "assistant", `m${i}`, `msg ${i} ` + "z".repeat(990)),
+        ledgerSeq: i + 1,
+    }));
 }
 
 test("#8153 A: bandBaseLimit moves the pressure line up to the full window", () => {

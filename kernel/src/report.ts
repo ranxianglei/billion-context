@@ -3,7 +3,7 @@ import { isToolMessage } from "./message-kind.js";
 import { BLOCKED_REF, orderedRefPair, refForRaw } from "./refs.js";
 import { countMessageTokens } from "./tokenize.js";
 import { segmentGroups } from "./segment.js";
-import { isLiveCheckpointCarrier } from "./state.js";
+import { blockCoveredIds, isLiveCheckpointCarrier } from "./state.js";
 import {
   isRenderedSummaryMessage,
   summaryBlockIdOf,
@@ -118,6 +118,19 @@ interface SummaryNodeRow {
   tokens: number;
 }
 
+// #9062: a block's covered message count is its rid interval width (egress
+// rids are dense, so width == covered count); unbounded ⇒ 0.
+function blockMsgCount(block: CompressionBlock): number {
+  const { startSeq, endSeq } = block;
+  return typeof startSeq === "number" &&
+    typeof endSeq === "number" &&
+    Number.isInteger(startSeq) &&
+    Number.isInteger(endSeq) &&
+    endSeq >= startSeq
+    ? endSeq - startSeq + 1
+    : 0;
+}
+
 function collectVisible(
   messages: CoreMessage[],
   state: CompressionState,
@@ -130,7 +143,7 @@ function collectVisible(
   const coveredIds = new Set<string>();
   for (const block of state.blocks) {
     if (!block.active) continue;
-    for (const id of block.effectiveMessageIds) coveredIds.add(id);
+    for (const id of blockCoveredIds(messages, block)) coveredIds.add(id);
   }
   let summaryTokens = 0;
   for (const block of state.blocks) {
@@ -412,7 +425,7 @@ function renderOverview(
       const topic = block.topic ?? "(no topic)";
       const eff = effectiveCompressedTokens(block, state, countTokens);
       lines.push(
-        `  ${block.blockId} (${tierLabel(block)})  ${formatTokens(eff)}→${formatTokens(summaryTokensOf(block, countTokens))}  ${block.effectiveMessageIds.length} msgs  "${topic}"`,
+        `  ${block.blockId} (${tierLabel(block)})  ${formatTokens(eff)}→${formatTokens(summaryTokensOf(block, countTokens))}  ${blockMsgCount(block)} msgs  "${topic}"`,
       );
     }
     if (blocks.length > limit) {
@@ -439,7 +452,7 @@ function renderOverview(
     for (const block of sorted.slice(0, limit)) {
       const topic = block.topic ?? "(no topic)";
       lines.push(
-        `  ${block.blockId} (${tierLabel(block)})  ${formatTokens(summaryTokensOf(block, countTokens))} summary  ${block.effectiveMessageIds.length} msgs  "${topic}"`,
+        `  ${block.blockId} (${tierLabel(block)})  ${formatTokens(summaryTokensOf(block, countTokens))} summary  ${blockMsgCount(block)} msgs  "${topic}"`,
       );
     }
     if (retiredBlocks.length > limit) {
@@ -547,7 +560,7 @@ function renderUncompressedRanges(
   // array class than execute, which is the #3236 bug itself.
   let flagFor: ((r: Merged) => string | null) | null = null;
   if (config && original) {
-    const coverage = collectCoverage(state);
+    const coverage = collectCoverage(state, original);
     const protectedRefs = computeProtectedRefs(
       original,
       state,
@@ -815,7 +828,7 @@ function renderCompressedDrilldown(
     // summary is out of the resident view until acp_restore.
     const retiredMark = block.retired ? ", retired" : "";
     lines.push(
-      `  ${block.blockId} (${tierLabel(block)}${retiredMark})  ${formatTokens(eff)}→${formatTokens(summaryTokensOf(block, countTokens))}  ${block.effectiveMessageIds.length} msgs  age=${block.survivedCount} ${block.generation}${nested}`,
+      `  ${block.blockId} (${tierLabel(block)}${retiredMark})  ${formatTokens(eff)}→${formatTokens(summaryTokensOf(block, countTokens))}  ${blockMsgCount(block)} msgs  age=${block.survivedCount} ${block.generation}${nested}`,
     );
     lines.push(`    "${topic}"`);
   }
@@ -840,7 +853,7 @@ export function buildRecap(state: CompressionState, blockId?: string): string {
     if (!block.active) {
       return `Block ${blockId} is inactive (deactivated by nested compression).`;
     }
-    const range = `${block.effectiveMessageIds.length} messages`;
+    const range = `${blockMsgCount(block)} messages`;
     return `[Compressed conversation section]\n${block.summary}\n\n[${blockId} | ${range} | topic: "${block.topic ?? "(none)"}"]`;
   }
 
@@ -848,7 +861,7 @@ export function buildRecap(state: CompressionState, blockId?: string): string {
 
   const lines = [`Active compression blocks (${activeBlocks.length}):`];
   for (const block of activeBlocks) {
-    const range = `${block.effectiveMessageIds.length} messages`;
+    const range = `${blockMsgCount(block)} messages`;
     const preview = clampPrefix(block.summary, 200);
     lines.push(`\n${block.blockId} | ${range} | "${block.topic ?? "(none)"}"`);
     lines.push(`  ${preview}${block.summary.length > 200 ? "..." : ""}`);

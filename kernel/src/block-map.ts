@@ -1,4 +1,4 @@
-import { orderedRefPair } from "./refs.js";
+import { indexToRef, orderedRefPair } from "./refs.js";
 import type {
   BlockSpan,
   CompressionBlock,
@@ -6,22 +6,18 @@ import type {
   MessageRefMap,
 } from "./types.js";
 
-function refNum(ref: string): number {
-  const m = ref.match(/\d+/);
-  return m ? parseInt(m[0], 10) : 0;
-}
-
 const M_REF = /^m\d+$/;
 
 /** Resolve a block's current ref span. Prefers the stored startRef/endRef
- *  (assigned at creation from the requested range); falls back to the
- *  min/max of effectiveMessageIds' refs for blocks persisted before those
- *  fields existed. Stored refs are only trusted when both are message refs —
- *  block-boundary specs (startId "bN") are stored verbatim on tier-distilled
- *  blocks and must not render as spans. Returns null when nothing resolves. */
+ *  (assigned at creation from the requested range); falls back to the rid
+ *  interval's endpoint refs (#9062 — the interval IS the coverage record, and
+ *  on the egress plane ref == ledgerSeq). Stored refs are only trusted when
+ *  both are message refs — block-boundary specs (startId "bN") are stored
+ *  verbatim on tier-distilled blocks and must not render as spans. Returns
+ *  null when nothing resolves. */
 export function resolveBlockSpan(
   block: CompressionBlock,
-  byRaw: MessageRefMap["byRaw"],
+  _byRaw: MessageRefMap["byRaw"],
 ): { startRef: string; endRef: string } | null {
   if (
     block.startRef &&
@@ -34,12 +30,18 @@ export function resolveBlockSpan(
     const [startRef, endRef] = orderedRefPair(block.startRef, block.endRef);
     return { startRef, endRef };
   }
-  const refs = block.effectiveMessageIds
-    .map((id) => byRaw[id])
-    .filter((r): r is string => typeof r === "string" && r !== "BLOCKED");
-  if (refs.length === 0) return null;
-  const sorted = [...refs].sort((a, b) => refNum(a) - refNum(b));
-  return { startRef: sorted[0]!, endRef: sorted[sorted.length - 1]! };
+  const { startSeq, endSeq } = block;
+  if (
+    typeof startSeq === "number" &&
+    typeof endSeq === "number" &&
+    Number.isInteger(startSeq) &&
+    Number.isInteger(endSeq) &&
+    startSeq >= 1 && // sentinel(-1/-1) & degenerate(0/0) blocks carry no indexable interval
+    startSeq <= endSeq
+  ) {
+    return { startRef: indexToRef(startSeq), endRef: indexToRef(endSeq) };
+  }
+  return null;
 }
 
 export function activeBlockSpans(state: CompressionState): BlockSpan[] {

@@ -10,9 +10,8 @@ const SUMMARY_ID_PREFIX = "acp_summary_";
 
 /**
  * The transient visible id of an active block's rendered summary message.
- * This is a VIEW-ONLY representation: it must never be persisted into
- * `effectiveMessageIds`/`directMessageIds` (the durable coverage is the
- * block's raw message ids).
+ * This is a VIEW-ONLY representation: the durable coverage is the block's rid
+ * interval (#9062), never this rendered id.
  */
 export function summaryMessageId(blockId: string): string {
   return `${SUMMARY_ID_PREFIX}${blockId}`;
@@ -142,8 +141,13 @@ export function prune(
   state: CompressionState,
   options: PruneOptions = {},
 ): CoreMessage[] {
-  const covered = coveredMessageIds(state);
-  if (covered.size === 0) return [...messages];
+  const covered = coveredMessageIds(state, messages);
+  // #9062: coverage is the rid interval, so `covered` only counts messages
+  // PRESENT in this view. A block whose interval does not intersect the view
+  // (its folded substrate is off the wire — host-native compaction, truncation)
+  // still owes its summary render (#3640/#3641 unresolved-anchor doctrine), so
+  // the fast path keys on having NO active blocks, not on an empty covered set.
+  if (activeBlocks(state).length === 0) return [...messages];
   const coveredBases = new Set<string>();
   for (const id of covered) coveredBases.add(baseIdOf(id));
 
@@ -205,7 +209,7 @@ export function prune(
   const anchors = inject
     ? collectSummaryAnchors(
         state,
-        baseIndexById,
+        messages,
         summaryIndexById,
         options.headSummaryAnchors
           ? 0
@@ -268,7 +272,7 @@ interface SummaryAnchor {
 
 function collectSummaryAnchors(
   state: CompressionState,
-  baseIndexById: Map<string, number>,
+  messages: CoreMessage[],
   summaryIndexById: Map<string, number>,
   fallbackIndex: number,
   // #4311: call ids of compress exchanges visible in the current view;
@@ -315,15 +319,34 @@ function collectSummaryAnchors(
     // re-fold). Anchoring on the direct ids confines the churn to the region
     // the fold actually rewrote. Legacy persisted blocks predate the field —
     // fall back to the effective set for them.
-    const anchorIds =
-      block.directMessageIds && block.directMessageIds.length > 0
-        ? block.directMessageIds
-        : block.effectiveMessageIds;
+    // #9062: anchor on the block's rid coverage interval. Scan the RAW
+    // messages (summary carriers excluded) whose ledgerSeq falls inside
+    // [startSeq, endSeq] and take the earliest position. Folded ancestors
+    // are no longer raw in the view — their slots hold summary carriers — so
+    // the merged interval naturally lands on the fold's own content and the
+    // #2733 churn (re-anchoring at an ancestor's position) does not recur.
     let earliest: number | null = null;
-    for (const id of anchorIds) {
-      const index = baseIndexById.get(baseIdOf(id));
-      if (index !== undefined && (earliest === null || index < earliest)) {
-        earliest = index;
+    const { startSeq, endSeq } = block;
+    if (
+      typeof startSeq === "number" &&
+      typeof endSeq === "number" &&
+      Number.isInteger(startSeq) &&
+      Number.isInteger(endSeq) &&
+      startSeq <= endSeq
+    ) {
+      for (let i = 0; i < messages.length; i++) {
+        const message = messages[i]!;
+        if (isSummaryMessageId(message.id)) continue;
+        const seq = message.ledgerSeq;
+        if (
+          typeof seq === "number" &&
+          Number.isInteger(seq) &&
+          seq >= startSeq &&
+          seq <= endSeq &&
+          (earliest === null || i < earliest)
+        ) {
+          earliest = i;
+        }
       }
     }
     anchors.push({

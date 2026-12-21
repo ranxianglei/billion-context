@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState, coveredMessageIds } from "../src/state.js";
+import { createInitialState, coveredMessageIds, blockCoveredIds } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { computeIntegrityWithdrawals } from "../src/turn-integrity.js";
 import type { CompressionState, CoreMessage } from "../src/types.js";
@@ -41,8 +41,12 @@ const SUMMARY = "Synthetic summary for this compression test. ".repeat(4);
 const LONG =
   "Synthetic historical content, safe for public reproduction. ".repeat(150);
 
-function lostCoverage(before: Set<string>, state: CompressionState): string[] {
-  const after = coveredMessageIds(state);
+function lostCoverage(
+  before: Set<string>,
+  state: CompressionState,
+  messages: CoreMessage[],
+): string[] {
+  const after = coveredMessageIds(state, messages);
   return [...before].filter((id) => !after.has(id));
 }
 
@@ -67,7 +71,8 @@ function buildUserShapeFixture() {
     { id: "l2", role: "tool", contentType: "tool-result", toolName: "Read", toolCallId: "c2", text: LONG },
     { id: "t2", role: "assistant", contentType: "text", text: "Tail turn done." },
     { id: "new-user", role: "user", contentType: "text", text: "Continue." },
-  ];
+    // #9062: stamp ledgerSeq (1-based position) — coverage is the rid interval.
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const state = createInitialState();
   let nextRef = 1;
   for (const m of messages) {
@@ -90,14 +95,17 @@ function buildUserShapeFixture() {
   if (seeded.result.blocksCreated !== 1 || seeded.result.errors.length !== 0) {
     throw new Error(`fixture seed failed: ${JSON.stringify(seeded.result)}`);
   }
+  const seqOf = (id: string) => messages.findIndex((m) => m.id === id) + 1;
   const push = (blockId: string, runId: string, ids: string[], tier = 1) => {
     seeded.state.blocks.push({
       ...seeded.state.blocks[0]!,
       blockId,
       runId,
       tier,
-      directMessageIds: [...ids],
-      effectiveMessageIds: [...ids],
+      // #9062: preset coverage is the rid interval over ledgerSeq — the
+      // retired msgid lists are read by nothing.
+      startSeq: Math.min(...ids.map(seqOf)),
+      endSeq: Math.max(...ids.map(seqOf)),
       compressedTokens: ids.length * 100,
       startRef: state.messageRefs.byRaw[ids[0]!]!,
       endRef: state.messageRefs.byRaw[ids[ids.length - 1]!]!,
@@ -115,7 +123,7 @@ function buildUserShapeFixture() {
 describe("#5789 tier-2 merge recovery ladder", () => {
   it("tail-cut poison block: merging b1..b4 succeeds AROUND it (b4 stays active)", () => {
     const { core, messages, state } = buildUserShapeFixture();
-    const before = coveredMessageIds(state);
+    const before = coveredMessageIds(state, messages);
     const res = core.applyCompression({
       messages,
       state,
@@ -125,7 +133,7 @@ describe("#5789 tier-2 merge recovery ladder", () => {
     assert.equal(res.result.errors.length, 0, JSON.stringify(res.result.errors));
     assert.equal(res.result.blocksCreated, 1, JSON.stringify(res.result));
     assert.deepEqual(
-      lostCoverage(before, res.state),
+      lostCoverage(before, res.state, messages),
       [],
       "no existing coverage may be dropped",
     );
@@ -138,7 +146,7 @@ describe("#5789 tier-2 merge recovery ladder", () => {
     assert.ok(merged, "a new merged block must exist");
     assert.equal(merged.tier, 2);
     assert.deepEqual(
-      new Set(merged.effectiveMessageIds),
+      new Set(blockCoveredIds(messages, merged)),
       new Set(["u0", "a0", "r1", "k1", "l1", "u1", "a1"]),
     );
     assert.deepEqual([...merged.directBlockIds].sort(), ["b1", "b2", "b3"]);
@@ -151,7 +159,7 @@ describe("#5789 tier-2 merge recovery ladder", () => {
     const preW = computeIntegrityWithdrawals(messages, before).withdrawn;
     const postW = computeIntegrityWithdrawals(
       messages,
-      coveredMessageIds(res.state),
+      coveredMessageIds(res.state, messages),
     ).withdrawn;
     for (const id of postW) {
       assert.ok(preW.has(id), `merge introduced a violation for ${id}`);
@@ -168,7 +176,7 @@ describe("#5789 tier-2 merge recovery ladder", () => {
     // (no breaker arming). Pinned because #5789 touches the adjacent
     // projection paths.
     const { core, messages, state } = buildUserShapeFixture();
-    const before = coveredMessageIds(state);
+    const before = coveredMessageIds(state, messages);
     const res = core.applyCompression({
       messages,
       state,
@@ -184,11 +192,15 @@ describe("#5789 tier-2 merge recovery ladder", () => {
       JSON.stringify(res.result.warnings),
     );
     const merged = res.state.blocks.find(
-      (b) => b.active && b.effectiveMessageIds.includes("l2"),
+      (b) => b.active && blockCoveredIds(messages, b).has("l2"),
     );
     assert.ok(merged, "the recovered merge must cover the stranded result");
     assert.equal(res.state.blocks.find((b) => b.blockId === "b4")!.active, false);
-    assert.deepEqual(lostCoverage(before, res.state), [], "no pre-existing coverage dropped");
+    assert.deepEqual(
+      lostCoverage(before, res.state, messages),
+      [],
+      "no pre-existing coverage dropped",
+    );
     // A retry of the same range must never error — the breaker stays disarmed.
     const res2 = core.applyCompression({
       messages,
@@ -213,7 +225,8 @@ describe("#5789 tier-2 merge recovery ladder", () => {
       { id: "l2", role: "tool", contentType: "tool-result", toolName: "Read", toolCallId: "c2", text: LONG },
       { id: "t2", role: "assistant", contentType: "text", text: "Tail turn done." },
       { id: "new-user", role: "user", contentType: "text", text: "Continue." },
-    ];
+      // #9062: stamp ledgerSeq (1-based position) — coverage is the rid interval.
+    ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
     const state = createInitialState();
     let nextRef = 1;
     for (const m of messages) {
@@ -236,14 +249,17 @@ describe("#5789 tier-2 merge recovery ladder", () => {
     if (seeded.result.blocksCreated !== 1 || seeded.result.errors.length !== 0) {
       throw new Error(`fixture seed failed: ${JSON.stringify(seeded.result)}`);
     }
+    const seqOf = (id: string) => messages.findIndex((m) => m.id === id) + 1;
     const push = (blockId: string, runId: string, ids: string[], tier = 1) => {
       seeded.state.blocks.push({
         ...seeded.state.blocks[0]!,
         blockId,
         runId,
         tier,
-        directMessageIds: [...ids],
-        effectiveMessageIds: [...ids],
+        // #9062: preset coverage is the rid interval over ledgerSeq — the
+        // retired msgid lists are read by nothing.
+        startSeq: Math.min(...ids.map(seqOf)),
+        endSeq: Math.max(...ids.map(seqOf)),
         compressedTokens: ids.length * 100,
         startRef: state.messageRefs.byRaw[ids[0]!]!,
         endRef: state.messageRefs.byRaw[ids[ids.length - 1]!]!,
@@ -256,7 +272,7 @@ describe("#5789 tier-2 merge recovery ladder", () => {
     seeded.state.nextBlockId = 4;
     seeded.state.nextRunId = 4;
     seeded.state.stats.compressionCount = 3;
-    const before = coveredMessageIds(seeded.state);
+    const before = coveredMessageIds(seeded.state, messages);
     const res = core.applyCompression({
       messages,
       state: seeded.state,
@@ -268,14 +284,29 @@ describe("#5789 tier-2 merge recovery ladder", () => {
     // distill — refusing here is what killed every merge in long sessions.
     assert.equal(res.result.errors.length, 0, JSON.stringify(res.result));
     assert.equal(res.result.blocksCreated, 1);
-    assert.deepEqual(lostCoverage(before, res.state), []);
+    // #9062: b2 SURVIVES mid-span, so the merged span [1,2]+[5,6] has a
+    // hole — the merge records NO interval and claims NO coverage (the
+    // msgid-list fallback is retired; coverage is never guessed). The clean
+    // blocks' messages are the honest casualty this contract accepts; b2
+    // keeps its own provable interval (asserted below).
+    assert.deepEqual(
+      new Set(lostCoverage(before, res.state, messages)),
+      new Set(["u0", "a0", "u1", "a1"]),
+    );
     const byId = new Map(res.state.blocks.map((b) => [b.blockId, b]));
     assert.equal(byId.get("b2")?.active, true, "surviving poison block untouched");
-    assert.deepEqual(new Set(byId.get("b2")!.effectiveMessageIds), new Set(["r2", "k2"]));
+    assert.deepEqual(
+      new Set(blockCoveredIds(messages, byId.get("b2")!)),
+      new Set(["r2", "k2"]),
+    );
     const merged = res.state.blocks.find((b) => b.active && b.blockId !== "b2");
     assert.ok(merged, "a merged block must exist");
     assert.equal(merged.tier, 2);
-    assert.deepEqual(new Set(merged.effectiveMessageIds), new Set(["u0", "a0", "u1", "a1"]));
+    // #9062: the hole-punched merge records NO interval — it covers nothing
+    // rather than guessing a [min,max] span across the surviving b2.
+    assert.equal(merged.startSeq, undefined);
+    assert.equal(merged.endSeq, undefined);
+    assert.equal(blockCoveredIds(messages, merged).size, 0);
     assert.deepEqual([...merged.directBlockIds].sort(), ["b1", "b3"]);
     assert.ok(
       res.result.warnings.some(

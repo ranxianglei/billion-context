@@ -48,30 +48,32 @@ function textMessage(
   return { id, role, contentType: "text", text };
 }
 
+// #9062: coverage keys on the rid interval, so every message carries a
+// ledgerSeq (its rid); fold coverage is then provable from the stamps.
 function makeMessages(count: number): CoreMessage[] {
-  return Array.from({ length: count }, (_, i) =>
-    textMessage(
+  return Array.from({ length: count }, (_, i) => ({
+    ...textMessage(
       i % 2 === 0 ? "user" : "assistant",
       `m${i}`,
       `message ${i} `.repeat(2000),
     ),
-  );
+    ledgerSeq: i + 1,
+  }));
 }
 
-// T1 block whose effective ids cover EVERY message → no compressible raw range
-// remains (T1 effective = 0); its summary is the only pending mass (T2).
+// T1 block whose rid interval covers EVERY message → no compressible raw
+// range remains (T1 effective = 0); its summary is the only pending mass (T2).
 function coverAllBlock(
   messages: CoreMessage[],
   summaryChars: number,
 ): CompressionBlock {
-  const ids = messages.map((m) => m.id);
   return {
     blockId: "b1",
     runId: "r1",
     tier: 1,
     summary: "x".repeat(summaryChars),
-    directMessageIds: ids,
-    effectiveMessageIds: ids,
+    startSeq: 1,
+    endSeq: messages.length,
     directBlockIds: [],
     compressedTokens: summaryChars,
     createdAt: Date.now(),
@@ -157,8 +159,8 @@ test("pressure: EMERGENCY with only micro T3 pending (120 tokens) is suppressed 
         runId: "r2",
         tier: 2 as const,
         summary: "x".repeat(480),
-        directMessageIds: [],
-        effectiveMessageIds: messages.map((m) => m.id),
+        startSeq: 1,
+        endSeq: messages.length,
         directBlockIds: ["t2-src-1"],
         compressedTokens: 480,
         createdAt: Date.now(),

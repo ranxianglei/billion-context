@@ -63,6 +63,12 @@ function makeSession(nMessages: number) {
       ),
     );
   }
+  // #9062: coverage is a rid interval, not an id list — stamp each message's
+  // ledgerSeq (its 1-based position) so folds record [startSeq, endSeq]. Refs
+  // issue from the stamp (#4316) and stay byte-identical (m00001..).
+  messages.forEach((m, i) => {
+    m.ledgerSeq = i + 1;
+  });
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -81,8 +87,10 @@ function seedT1Blocks(
       tier: 1,
       topic: "t",
       summary: `s${i}`,
-      directMessageIds: [`x${i}`],
-      effectiveMessageIds: [`x${i}`],
+      // #9062: the retired id-list fields are gone; the seeded x-ids never
+      // matched a real message (they covered nothing pre-#9062 either), so
+      // the block carries no interval — its role here is the tier-1 COUNT
+      // for the distillation trigger, not coverage.
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,
@@ -239,8 +247,6 @@ test("gate error falls back to stale-ref wording when no active block covers the
       tier: 1,
       topic: "t",
       summary: "s2",
-      directMessageIds: ["a"],
-      effectiveMessageIds: ["a"],
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,
@@ -253,8 +259,6 @@ test("gate error falls back to stale-ref wording when no active block covers the
       tier: 1,
       topic: "t",
       summary: "s110",
-      directMessageIds: ["k"],
-      effectiveMessageIds: ["k"],
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,

@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { summaryMessageId } from "../src/prune.js";
 import type { CoreMessage } from "../src/types.js";
@@ -37,6 +37,13 @@ function toolResult(
     toolCallId: callId,
     text: `result-${callId} ` + "r".repeat(200),
   };
+}
+
+// #9062: block coverage is the rid interval recorded from each message's
+// ledgerSeq stamp. These tests simulate the host-stamped production view
+// (egress rid) with 1-based positions.
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: m.ledgerSeq ?? i + 1 }));
 }
 
 const config = (over: Record<string, unknown> = {}) => ({
@@ -122,14 +129,14 @@ function splitsAssistantRun(rendered: CoreMessage[]): boolean {
 describe("tool-pair integrity", () => {
   it("keeps the summary out of a parallel burst's call/result span", () => {
     const core = createCore();
-    const messages: CoreMessage[] = [
+    const messages: CoreMessage[] = stamped([
       user("m1"),
       toolCall("m2", "c-grep", "grep"),
       toolCall("m3", "c-read", "read"),
       toolResult("m4", "c-read", "read"),
       toolResult("m5", "c-grep", "grep"),
       user("m6"),
-    ];
+    ]);
     const out = core.processTurn({
       messages,
       state: createInitialState(),
@@ -153,7 +160,7 @@ describe("tool-pair integrity", () => {
     const block = res.state.blocks.find((b) => b.active);
     assert.ok(block);
     assert.deepEqual(
-      [...block.effectiveMessageIds].sort(),
+      [...blockCoveredIds(messages, block)].sort(),
       ["m3", "m4"],
       "the read pair folds",
     );
@@ -225,14 +232,14 @@ describe("tool-pair integrity", () => {
 
   it("withdraws the call and warns when the range also carries other messages", () => {
     const core = createCore();
-    const messages: CoreMessage[] = [
+    const messages: CoreMessage[] = stamped([
       user("m1"),
       toolCall("m2", "c-a", "read"),
       toolResult("m3", "c-a", "read"),
       user("m4"),
       user("m5"),
       user("m6"),
-    ];
+    ]);
     const out = core.processTurn({
       messages,
       state: createInitialState(),
@@ -261,7 +268,7 @@ describe("tool-pair integrity", () => {
     const block = res.state.blocks.find((b) => b.active);
     assert.ok(block);
     assert.ok(
-      !block.effectiveMessageIds.includes("m2"),
+      !blockCoveredIds(messages, block).has("m2"),
       "the unanswerable call must not fold",
     );
     const view = core.processTurn({
@@ -280,21 +287,25 @@ describe("tool-pair integrity", () => {
 
   it("keeps the summary out of an assistant turn's reasoning run", () => {
     const core = createCore();
-    // One turn, five parallel calls, results in completion order — the shape
-    // omp produces. The fold covers the two read pairs and leaves the grep
-    // pair visible, so the summary anchor lands inside the turn.
-    const messages: CoreMessage[] = [
+    // One turn, parallel calls, results in completion order — the shape omp
+    // produces. The fold covers the two read pairs and leaves the grep pair
+    // visible, so the summary anchor lands inside the turn.
+    // #9062: the protected grep pair sits at the RANGE EDGES (m4 + m9) so the
+    // folded set {m5,m6,m7,m8} is contiguous in ledgerSeq space — a protected
+    // pair straddling the span would leave a hole, and an unproven fold now
+    // records NO coverage at all (the summary would never render).
+    const messages: CoreMessage[] = stamped([
       user("m1"),
       reasoning("m2"),
       assistantText("m3"),
-      toolCall("m4", "c-r1", "read"),
-      toolCall("m5", "c-g", "grep"),
+      toolCall("m4", "c-g", "grep"),
+      toolCall("m5", "c-r1", "read"),
       toolCall("m6", "c-r2", "read"),
       toolResult("m7", "c-r1", "read"),
       toolResult("m8", "c-r2", "read"),
       toolResult("m9", "c-g", "grep"),
       user("m10"),
-    ];
+    ]);
     const out = core.processTurn({
       messages,
       state: createInitialState(),
@@ -306,7 +317,7 @@ describe("tool-pair integrity", () => {
       state: out.state,
       messages,
       config: config(),
-      protectedMessageIds: new Set([refs["m5"]!, refs["m9"]!]),
+      protectedMessageIds: new Set([refs["m4"]!, refs["m9"]!]),
       ranges: [
         { startRef: "m00004", endRef: "m00009", summary: "S".repeat(400) },
       ],
@@ -319,8 +330,8 @@ describe("tool-pair integrity", () => {
     const block = res.state.blocks.find((b) => b.active);
     assert.ok(block);
     assert.deepEqual(
-      [...block.effectiveMessageIds].sort(),
-      ["m4", "m6", "m7", "m8"],
+      [...blockCoveredIds(messages, block)].sort(),
+      ["m5", "m6", "m7", "m8"],
       "the read pairs fold, the protected grep pair stays",
     );
 

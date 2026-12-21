@@ -38,8 +38,6 @@ function sentinelBlock(overrides: Partial<CompressionBlock> = {}): CompressionBl
     tier: 1,
     topic: "sentinel",
     summary: "sentinel fold summary",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     compressedTokens: 100,
     createdAt: Date.now(),
@@ -80,10 +78,10 @@ test("N1a control: negative bounds skip even when the pair is not -1/-1", () => 
 
 test("N1b: syncBlocks seq-presence treats the sentinel as absent", () => {
   const state = createInitialState();
-  // Ids churned away (nothing matches the id path), stamp inside a REAL
-  // interval would keep it alive; the sentinel must not.
+  // #9062: coverage is the seq interval alone (no id path exists). A stamp
+  // inside a REAL interval would keep the block alive; the sentinel must not.
   state.blocks = [
-    sentinelBlock({ blockId: "gone", effectiveMessageIds: ["churned-away"], startSeq: -1, endSeq: -1 }),
+    sentinelBlock({ blockId: "gone", startSeq: -1, endSeq: -1 }),
   ];
   const visible: CoreMessage[] = [
     { id: "fresh-1", role: "user", contentType: "text", text: LONG.repeat(40), ledgerSeq: 5 },
@@ -96,26 +94,28 @@ test("N1b: syncBlocks seq-presence treats the sentinel as absent", () => {
   // stays active (the S9 contract, guarding against over-skipping).
   const control = createInitialState();
   control.blocks = [
-    sentinelBlock({ blockId: "kept", effectiveMessageIds: ["churned-away"], startSeq: 0, endSeq: 10 }),
+    sentinelBlock({ blockId: "kept", startSeq: 0, endSeq: 10 }),
   ];
   const controlSynced = syncBlocks(visible, control);
   assert.equal(controlSynced.state.blocks[0]!.active, true, "real interval still claims presence");
 });
 
-test("N1c: fold-time coverage claim treats a sentinel consumed block as no claim", () => {
-    // Round-2 review F2: a NEW fold consuming a sentinel-bounded block must
-    // record NO seq bounds. The old guard (endSeq >= startSeq) let {start:-1,
-    // end:-1} pass as a real segment, and its adjacency rule (next.start <=
-    // merged.end + 1 → 0 <= -1 + 1) merged a direct seq-0 stamp onto the
-    // sentinel, recording startSeq=-1 on the NEW block — then the prune/sync
-    // negative-bound guards skip it and the store freezes -1 forever.
-    // Shape (10 messages): s3/s4 live inside a migrated sentinel block b7
-    // (bounds −1/−1, as restored by host boundsForCovered). Re-folding the
-    // block alone (b7..b7, the tier-escalation shape) must record NO seq
-    // bounds. OLD code pushed the sentinel as a lone real segment and the
-    // new block inherited startSeq=−1/endSeq=−1 — the prune/sync guards then
-    // skip it and the store freezes −1 forever. (With adjacent directs the
-    // old adjacency rule could also merge the sentinel onto a seq-0 stamp.)
+test("N1c: fold-time coverage claim treats a sentinel block as no claim (#9062)", () => {
+    // #9062 retires the effectiveMessageIds id-path: coverage is the seq
+    // interval alone. A migrated block whose raws never re-ingest carries the
+    // -1/-1 sentinel and NOTHING else, so it has no foldable content — it is
+    // never a nested/consumed block (blockVisibleInRange is false) and never
+    // resolvable as a range endpoint (resolveAnchorIndex throws "consumed").
+    // Re-folding b7..b7 is therefore a SAFE NO-OP: no new block, and the store
+    // can never gain a -1/-1 bound from the attempt.
+    //
+    // This closes the Round-2 F2 bug structurally. OLD: resolveCoverageInterval
+    // let {start:-1,end:-1} pass as a real segment and its adjacency rule
+    // (next.start <= merged.end + 1) merged a direct seq-0 stamp onto the
+    // sentinel, freezing startSeq=-1 on the NEW block (prune/sync then skip it
+    // forever). With no id-path a sentinel is never consumed, so that merge can
+    // no longer occur; resolveCoverageInterval's negative-bound guard stays as
+    // belt-and-suspenders.
     const core = createCore();
     const body = "fold-time sentinel claim fixture body ";
     const messages: CoreMessage[] = [];
@@ -126,7 +126,6 @@ test("N1c: fold-time coverage claim treats a sentinel consumed block as no claim
     state.messageRefs = assignRefs(messages, { existing: state.messageRefs, nextIndex: 1 }).map;
     const sentinel = sentinelBlock({
         blockId: "b7", tier: 2, topic: "migrated",
-        effectiveMessageIds: ["s3", "s4"],
         startSeq: -1, endSeq: -1,
     });
     state.blocks.push(sentinel);
@@ -137,12 +136,18 @@ test("N1c: fold-time coverage claim treats a sentinel consumed block as no claim
         // protect this short 8-message corpus wholesale.
         config: defaultConfig(100_000, { preserveRecentMessages: 0, preserveRecentTokens: 0 }),
     });
-    const block = res.state.blocks.find((b) => b.topic === "claimcheck");
-    assert.ok(block?.active, "fold must produce an active block");
-    // The sentinel voids the fold-time positional claim entirely: the new
-    // block must NOT inherit the sentinel interval as its own bounds (old
-    // code recorded startSeq=-1/endSeq=-1 here, which the prune/sync guards
-    // skip and the store freezes forever).
-    assert.equal(block!.startSeq, undefined, "a fold over a sentinel block records no startSeq claim");
-    assert.equal(block!.endSeq, undefined, "a fold over a sentinel block records no endSeq claim");
+    // #9062: the sentinel is inert at fold-time — no new block is produced.
+    const claimBlock = res.state.blocks.find((b) => b.topic === "claimcheck");
+    assert.equal(claimBlock, undefined, "a sentinel block has no foldable content; re-folding it is a safe no-op, not a new block");
+    // The store must not gain a -1/-1 positional claim from the attempt (the
+    // old bug froze startSeq=-1 on a NEW block). The sentinel keeps -1/-1 by
+    // design and is never consumed by a fold.
+    const sentinelAfter = res.state.blocks.find((b) => b.blockId === "b7");
+    assert.equal(sentinelAfter?.active, true, "the sentinel block is never consumed by a fold");
+    assert.equal(sentinelAfter?.startSeq, -1, "the sentinel keeps its -1/-1 no-claim marker");
+    for (const b of res.state.blocks) {
+        if (b.blockId === "b7") continue;
+        assert.notEqual(b.startSeq, -1, "no new block inherits the sentinel start bound");
+        assert.notEqual(b.endSeq, -1, "no new block inherits the sentinel end bound");
+    }
 });

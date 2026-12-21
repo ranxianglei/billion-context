@@ -71,8 +71,8 @@ function microBlocks(count: number, tier: 1 | 2): CompressionBlock[] {
     runId: "r1",
     tier,
     summary: "x".repeat(4),
-    directMessageIds: [`m${i}`],
-    effectiveMessageIds: [`m${i}`],
+    startSeq: i + 1,
+    endSeq: i + 1,
     directBlockIds: [],
     compressedTokens: 4,
     createdAt: 0,
@@ -85,10 +85,13 @@ function microBlocks(count: number, tier: 1 | 2): CompressionBlock[] {
 // Blocks must reference messages OUTSIDE the preserve window
 // (preserveRecentMessages 30) for tier aggregation to count their mass,
 // so the message pool spans block-count + preserve + a live tail.
+// #9062: coverage is the rid interval only — stamp each message's
+// ledgerSeq (1-based position) so each micro-block's [startSeq, endSeq]
+// covers exactly its message and the recommendation keeps it excluded.
 function grownState(blocks: CompressionBlock[], messageCount: number) {
   const core = createCore();
   const config = buildConfig();
-  const messages = makeMessages(messageCount);
+  const messages = makeMessages(messageCount).map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const first = core.processTurn({
     messages,
     state: createInitialState(),

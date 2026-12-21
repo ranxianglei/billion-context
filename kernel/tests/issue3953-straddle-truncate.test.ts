@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import { defaultConfig } from "../src/config.js";
 import type { CoreMessage } from "../src/types.js";
@@ -27,7 +27,9 @@ function setup(n: number, role: (i: number) => CoreMessage["role"] = (i) => (i %
     const state = createInitialState();
     const messages: CoreMessage[] = [];
     for (let i = 1; i <= n; i++) {
-        messages.push(msg(`p${i}`, `body ${i} `.repeat(120), role(i)));
+        // #9062: ledgerSeq = 1-based position, so the fold records a rid
+        // interval instead of the retired msgid id-list.
+        messages.push({ ...msg(`p${i}`, `body ${i} `.repeat(120), role(i)), ledgerSeq: i });
     }
     state.messageRefs = assignRefs(messages, { existing: state.messageRefs, nextIndex: 1 }).map;
     return { core, state, messages };
@@ -47,10 +49,12 @@ test("#3953: interior protected message truncates the fold at the boundary, repl
     assert.equal(result.result.blocksCreated, 1);
     const block = result.state.blocks.find((b) => b.active)!;
     assert.deepEqual(
-        block.effectiveMessageIds,
+        [...blockCoveredIds(messages, block)],
         ["p2", "p3", "p4", "p5", "p6"],
         "fold truncates at the first protected message; p7 (protected user msg) and p8/p9 (its replies) stay visible",
     );
+    assert.equal(block.startSeq, 2, "coverage interval starts at p2's ledger seq");
+    assert.equal(block.endSeq, 6, "coverage interval ends at p6's ledger seq");
     const warn = result.result.warnings.find((w) => w.startsWith("Excluded"));
     assert.ok(warn, `expected an exclusion warning, got: ${JSON.stringify(result.result.warnings)}`);
     assert.match(warn, /truncated/i, "warning names the truncation");
@@ -70,7 +74,9 @@ test("#3953: tail-only protected brush keeps the byte-identical advisory carve (
     });
     assert.equal(result.result.blocksCreated, 1);
     const block = result.state.blocks.find((b) => b.active)!;
-    assert.deepEqual(block.effectiveMessageIds, ["p2", "p3", "p4", "p5", "p6"]);
+    assert.deepEqual([...blockCoveredIds(messages, block)], ["p2", "p3", "p4", "p5", "p6"]);
+    assert.equal(block.startSeq, 2, "coverage interval starts at p2's ledger seq");
+    assert.equal(block.endSeq, 6, "coverage interval ends at p6's ledger seq");
     const warn = result.result.warnings.find((w) => w.startsWith("Excluded"));
     assert.ok(warn);
     assert.match(warn!, /Excluded 2 protected message\(s\) m00007, m00008/);

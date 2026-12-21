@@ -71,8 +71,6 @@ export interface CompressionBlock {
   tier: CompressionTier;
   topic?: string;
   summary: string;
-  directMessageIds: string[];
-  effectiveMessageIds: string[];
   directBlockIds: string[];
   /** Token count of the original messages compressed by this block (for accurate reporting). */
   compressedTokens: number;
@@ -112,14 +110,18 @@ export interface CompressionBlock {
   compressCallId?: string;
   startRef?: string;
   endRef?: string;
-  /** #4316 layer 3: the block's coverage as a unified-ledger seq interval
+  /** #9062: the block's coverage — a unified-ledger rid interval
    *  [startSeq, endSeq] (inclusive, 1-based display space — same space as
-   *  CoreMessage.ledgerSeq). Recorded ONLY when the fold can prove the claim
+   *  CoreMessage.ledgerSeq). This IS the coverage record; the retired
+   *  msgid-list fields are gone. Recorded when the fold proves the claim
    *  exact: every direct folded message carried a ledgerSeq stamp, every
    *  consumed block carried its own bounds, and the union of those segments
-   *  is one contiguous span (a hole means min/max would swallow uncovered
-   *  messages, so no bounds are recorded — the id path stays authoritative).
-   *  Undefined = unstamped traffic or provably-loose coverage; never guessed. */
+   *  is one contiguous span. A hole means min/max would swallow uncovered
+   *  messages, so no bounds are recorded. Undefined = the fold could not be
+   *  proven exact (unstamped traffic or a provably-loose span) — the block
+   *  then covers nothing; there is NO msgid fallback and coverage is never
+   *  guessed. On the egress plane rids are dense and folds contiguous, so a
+   *  proved interval is the norm. */
   startSeq?: number;
   endSeq?: number;
   /** #9004: the egress-plane rid (message number) this block's summary

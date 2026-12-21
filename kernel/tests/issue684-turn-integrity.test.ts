@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { computeTurnGroups } from "../src/turn-integrity.js";
 import { adjustBoundariesForReasoningPairs } from "../src/reasoning-pairs.js";
@@ -48,8 +48,14 @@ function toolResult(
   };
 }
 
+// #9062: block coverage is the rid interval — stamp ledgerSeq (1-based
+// position) so folds record a provable coverage span.
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
+}
+
 function buildMessages(): CoreMessage[] {
-  return [
+  return stamped([
     user("m00001"),
     user("m00002"),
     reasoning("m00003"),
@@ -59,7 +65,7 @@ function buildMessages(): CoreMessage[] {
     toolResult("m00007", "call_01_x"),
     user("m00008"),
     user("m00009"),
-  ];
+  ]);
 }
 
 const config = (over: Record<string, unknown> = {}) => ({
@@ -135,7 +141,7 @@ describe("#684 regression: protected carve must not split a turn", () => {
     assert.ok(block, "block created for the non-split part");
     for (const id of ["m00003", "m00004", "m00005", "m00006", "m00007"]) {
       assert.ok(
-        !block.effectiveMessageIds.includes(id),
+        !blockCoveredIds(messages, block).has(id),
         `${id} must not fold (turn split by protected zone)`,
       );
     }
@@ -192,7 +198,7 @@ describe("#684 regression: protected carve must not split a turn", () => {
   it("#564 shape stays allowed: fold call+result, keep reasoning+text (directional)", () => {
     const core = createCore();
     const state = createInitialState();
-    const messages: CoreMessage[] = [
+    const messages: CoreMessage[] = stamped([
       user("m1"),
       reasoning("m2"),
       {
@@ -205,7 +211,7 @@ describe("#684 regression: protected carve must not split a turn", () => {
       toolResult("m5", "ca"),
       user("m6"),
       user("m7"),
-    ];
+    ]);
     const out = core.processTurn({
       messages,
       state,
@@ -228,8 +234,8 @@ describe("#684 regression: protected carve must not split a turn", () => {
     );
     const block = res.state.blocks.find((b) => b.active);
     assert.ok(block);
-    assert.ok(block.effectiveMessageIds.includes("m4"));
-    assert.ok(block.effectiveMessageIds.includes("m5"));
+    assert.ok(blockCoveredIds(messages, block).has("m4"));
+    assert.ok(blockCoveredIds(messages, block).has("m5"));
     assert.ok(
       !res.result.warnings.some((w) => /turn/.test(w)),
       JSON.stringify(res.result.warnings),

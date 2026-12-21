@@ -32,7 +32,7 @@ import {
 import { createCore } from "../src/compress.js";
 import { coreToOpenai } from "../src/wire/openai.js";
 import { coreToResponses } from "../src/wire/responses.js";
-import { createInitialState } from "../src/state.js";
+import { blockCoveredIds, createInitialState } from "../src/state.js";
 import { defaultConfig, validateConfig } from "../src/config.js";
 import { assignRefs, refForRaw } from "../src/refs.js";
 import { isAbsorbCandidate } from "../src/absorb.js";
@@ -85,6 +85,13 @@ function ccrConfig(overrides: Partial<Config["ccr"]> = {}): Config {
   return defaultConfig(100000, {
     ccr: { ...DEFAULT_CCR_CONFIG, enabled: true, ...overrides },
   });
+}
+
+// #9062: block coverage keys on the rid interval, so every message carries
+// its ledgerSeq (the ref number — refs.ts stamps ref = indexToRef(ledgerSeq);
+// 1-based position here because every message in these fixtures gets a ref).
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
 }
 
 test("createContentStore yields an empty v1 store", () => {
@@ -584,7 +591,7 @@ test("storeLargeResults: legacy entries without a persisted command fall back to
 test("storeCoveredOriginals persists the call subject for tool results", () => {
   const core = createCore({ countTokens });
   const original = bigText();
-  const messages: CoreMessage[] = [
+  const messages: CoreMessage[] = stamped([
     toolCall("c1", "call1", "bash"),
     toolResult("r1", "call1", "bash", original),
     {
@@ -593,7 +600,7 @@ test("storeCoveredOriginals persists the call subject for tool results", () => {
       contentType: "text",
       text: "recent tail user message",
     },
-  ];
+  ]);
   const seeded = core.processTurn({
     messages,
     state: createInitialState(),
@@ -888,7 +895,7 @@ test("legacy retrieval injections consume no ref and survive the pipeline", () =
   assert.ok(survived, "legacy retrieval injection must survive processTurn");
 });
 
-test("legacy retrieval injections never enter fold space (block effectiveMessageIds exclusion)", () => {
+test("legacy retrieval injections never enter fold space (ledger-interval exclusion)", () => {
   const core = createCore({ countTokens });
   const legacy: CoreMessage = {
     id: retrievedMessageId("m00004"),
@@ -896,28 +903,35 @@ test("legacy retrieval injections never enter fold space (block effectiveMessage
     contentType: "text",
     text: "[acp-retrieved #m00004 · shell output · 5,000 tok] old injection\nFULL TEXT HERE",
   };
+  // #9062: ledger stamps follow the REF numbers — the legacy retrieval
+  // injection below consumes no ref slot (shouldSkip in assignRefs), so the
+  // ledger space skips it exactly like the ref space, and a message without
+  // a ledger stamp can never be covered by a rid interval.
   const messages: CoreMessage[] = [
-    { id: "u1", role: "user", contentType: "text", text: "start" },
-    { id: "a1", role: "assistant", contentType: "text", text: "working on it" },
+    { id: "u1", role: "user", contentType: "text", text: "start", ledgerSeq: 1 },
+    { id: "a1", role: "assistant", contentType: "text", text: "working on it", ledgerSeq: 2 },
     legacy,
-    { id: "u2", role: "user", contentType: "text", text: "continue please" },
+    { id: "u2", role: "user", contentType: "text", text: "continue please", ledgerSeq: 3 },
     {
       id: "a2",
       role: "assistant",
       contentType: "text",
       text: "done with the work here",
+      ledgerSeq: 4,
     },
     {
       id: "u3",
       role: "user",
       contentType: "text",
       text: "final question to keep tail recent",
+      ledgerSeq: 5,
     },
     {
       id: "a3",
       role: "assistant",
       contentType: "text",
       text: "final answer to the final question",
+      ledgerSeq: 6,
     },
   ];
   const seeded = core.processTurn({
@@ -938,8 +952,9 @@ test("legacy retrieval injections never enter fold space (block effectiveMessage
   });
   assert.equal(compressed.result.blocksCreated, 1);
   const block = compressed.state.blocks.find((b) => b.active)!;
-  assert.ok(block.effectiveMessageIds.includes("u1"));
-  assert.ok(!block.effectiveMessageIds.includes(legacy.id));
+  const covered = blockCoveredIds(seeded.messages, block);
+  assert.ok(covered.has("u1"));
+  assert.ok(!covered.has(legacy.id));
 });
 
 test("applyRetrieve exports large originals to a file; small ones inline", () => {
@@ -1053,7 +1068,7 @@ test("noteRetrieval increments stats.retrievalCount; status reports both metrics
 
 test("storeCoveredOriginals stores folded message originals for retrieve-by-ref", () => {
   const core = createCore({ countTokens });
-  const messages: CoreMessage[] = [
+  const messages: CoreMessage[] = stamped([
     {
       id: "u1",
       role: "user",
@@ -1090,7 +1105,7 @@ test("storeCoveredOriginals stores folded message originals for retrieve-by-ref"
       contentType: "text",
       text: "recent tail assistant reply",
     },
-  ];
+  ]);
   const seeded = core.processTurn({
     messages,
     state: createInitialState(),
@@ -1258,7 +1273,7 @@ test("storeCoveredOriginals never persists placeholder text as an original (#134
     head: "probe_kvnet.py: tests n-gram baseline",
     retrieveToolName: RETRIEVE_TOOL_NAME,
   });
-  const messages: CoreMessage[] = [
+  const messages: CoreMessage[] = stamped([
     { id: "u1", role: "user", contentType: "text", text: placeholder },
     {
       id: "a1",
@@ -1278,7 +1293,7 @@ test("storeCoveredOriginals never persists placeholder text as an original (#134
       contentType: "text",
       text: "recent tail assistant reply",
     },
-  ];
+  ]);
   const seeded = core.processTurn({
     messages,
     state: createInitialState(),
@@ -1506,7 +1521,7 @@ test("storeLargeResults treats source code defining the marker as ordinary conte
 test("storeCoveredOriginals archives ordinary originals embedding marker examples (#1456)", () => {
   const core = createCore({ countTokens });
   const original = docWithEmbeddedExample();
-  const messages: CoreMessage[] = [
+  const messages: CoreMessage[] = stamped([
     { id: "u1", role: "user", contentType: "text", text: original },
     {
       id: "a1",
@@ -1526,7 +1541,7 @@ test("storeCoveredOriginals archives ordinary originals embedding marker example
       contentType: "text",
       text: "recent tail assistant reply",
     },
-  ];
+  ]);
   const seeded = core.processTurn({
     messages,
     state: createInitialState(),
@@ -1573,7 +1588,7 @@ test("storeCoveredOriginals stores foreign-ref placeholder-shaped text as a genu
     head: "echoed placeholder",
     retrieveToolName: RETRIEVE_TOOL_NAME,
   });
-  const messages: CoreMessage[] = [
+  const messages: CoreMessage[] = stamped([
     { id: "u1", role: "user", contentType: "text", text: foreign },
     {
       id: "a1",
@@ -1593,7 +1608,7 @@ test("storeCoveredOriginals stores foreign-ref placeholder-shaped text as a genu
       contentType: "text",
       text: "recent tail assistant reply",
     },
-  ];
+  ]);
   const seeded = core.processTurn({
     messages,
     state: createInitialState(),

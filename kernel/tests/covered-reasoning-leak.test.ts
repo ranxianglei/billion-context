@@ -23,14 +23,16 @@ function msg(
   return { id, role, contentType, text, ...extra };
 }
 
-function folded(ids: string[]): CompressionBlock {
+// #9062: coverage is the rid interval [startSeq, endSeq] in ledgerSeq space;
+// each fixture stamps the covered messages with exactly those seqs.
+function folded(startSeq: number, endSeq: number): CompressionBlock {
   return {
     blockId: "b1",
     runId: "r1",
     tier: 1,
     summary: "folded summary",
-    directMessageIds: ids,
-    effectiveMessageIds: ids,
+    startSeq,
+    endSeq,
     directBlockIds: [],
     compressedTokens: 100,
     createdAt: 0,
@@ -44,19 +46,24 @@ describe("covered reasoning host-drop/restore leak", () => {
   it("does not remint or leak covered reasoning when host omits thinking for one turn and restores it next turn", () => {
     const core = createCore();
     const state = createInitialState();
-    state.blocks.push(folded([R_HASH, A_HASH]));
+    // R_HASH/A_HASH occupy ledger positions 2/3.
+    state.blocks.push(folded(2, 3));
     const cfg = defaultConfig(100_000);
 
-    const open = msg(U_OPEN, "user", "text", "open");
+    // #9062: stable rids — the same message objects are resent across both
+    // passes and their ledger positions never shift.
+    const open = msg(U_OPEN, "user", "text", "open", { ledgerSeq: 1 });
     const rFolded = msg(R_HASH, "assistant", "reasoning", "folded thinking", {
       wireIndex: 1,
+      ledgerSeq: 2,
     });
     const aFolded = msg(A_HASH, "assistant", "text", "folded answer", {
       wireIndex: 1,
+      ledgerSeq: 3,
     });
     const summary = msg("acp_summary_b1", "system", "text", "[Compressed conversation section] …");
-    const uLive = msg(U_LIVE, "user", "text", "live follow-up", { wireIndex: 2 });
-    const aLive = msg(A_LIVE, "assistant", "text", "live assistant", { wireIndex: 3 });
+    const uLive = msg(U_LIVE, "user", "text", "live follow-up", { wireIndex: 2, ledgerSeq: 4 });
+    const aLive = msg(A_LIVE, "assistant", "text", "live assistant", { wireIndex: 3, ledgerSeq: 5 });
 
     const passA = core.processTurn({
       messages: [open, aFolded, aLive, uLive],
@@ -86,17 +93,25 @@ describe("covered reasoning host-drop/restore leak", () => {
 
   it("does not remint folded reasoning whose companion is covered and already in prior pass", () => {
     const state = createInitialState();
-    state.blocks.push(folded([R_HASH, A_HASH]));
+    // R_HASH/A_HASH occupy ledger positions 2/3.
+    state.blocks.push(folded(2, 3));
     state.lastPassIds = [U_OPEN, A_HASH, U_LIVE];
 
     const rFolded = msg(R_HASH, "assistant", "reasoning", "folded thinking", {
       wireIndex: 1,
+      ledgerSeq: 2,
     });
     const aFolded = msg(A_HASH, "assistant", "text", "folded answer", {
       wireIndex: 1,
+      ledgerSeq: 3,
     });
     const out = remintCoveredLiveIds(
-      [msg(U_OPEN, "user", "text", "open"), rFolded, aFolded, msg(U_LIVE, "user", "text", "next")],
+      [
+        msg(U_OPEN, "user", "text", "open", { ledgerSeq: 1 }),
+        rFolded,
+        aFolded,
+        msg(U_LIVE, "user", "text", "next", { ledgerSeq: 4 }),
+      ],
       state,
     );
     assert.equal(out[1]!.id, R_HASH);
@@ -104,14 +119,15 @@ describe("covered reasoning host-drop/restore leak", () => {
 
   it("still remints a genuine duplicate assistant turn when both reasoning and companion are absent from prior", () => {
     const state = createInitialState();
-    state.blocks.push(folded([R_HASH, A_HASH]));
+    // R_HASH/A_HASH occupy ledger positions 2/3.
+    state.blocks.push(folded(2, 3));
     state.lastPassIds = [U_OPEN, U_LIVE];
 
     const out = remintCoveredLiveIds(
       [
-        msg(U_OPEN, "user", "text", "open"),
-        msg(R_HASH, "assistant", "reasoning", "folded thinking"),
-        msg(A_HASH, "assistant", "text", "folded answer"),
+        msg(U_OPEN, "user", "text", "open", { ledgerSeq: 1 }),
+        msg(R_HASH, "assistant", "reasoning", "folded thinking", { ledgerSeq: 2 }),
+        msg(A_HASH, "assistant", "text", "folded answer", { ledgerSeq: 3 }),
       ],
       state,
     );
@@ -121,14 +137,17 @@ describe("covered reasoning host-drop/restore leak", () => {
 
   it("still remints colliding reasoning when its companion is uncovered", () => {
     const state = createInitialState();
-    state.blocks.push(folded([R_HASH, A_HASH]));
+    // R_HASH/A_HASH occupy ledger positions 2/3.
+    state.blocks.push(folded(2, 3));
     state.lastPassIds = [U_OPEN, U_LIVE];
 
     const out = remintCoveredLiveIds(
       [
-        msg(U_OPEN, "user", "text", "open"),
-        msg(R_HASH, "assistant", "reasoning", "generic thinking"),
-        msg(A_LIVE, "assistant", "text", "new uncovered answer"),
+        msg(U_OPEN, "user", "text", "open", { ledgerSeq: 1 }),
+        msg(R_HASH, "assistant", "reasoning", "generic thinking", { ledgerSeq: 2 }),
+        // rid 4: the A_HASH slot (3) is folded content absent from the view,
+        // so the uncovered live answer keeps its own rid outside [2,3].
+        msg(A_LIVE, "assistant", "text", "new uncovered answer", { ledgerSeq: 4 }),
       ],
       state,
     );
@@ -137,25 +156,29 @@ describe("covered reasoning host-drop/restore leak", () => {
 
   it("stripOrphanedReasoning does not glue surviving reasoning onto an unrelated later assistant across pruned messages", () => {
     const state = createInitialState();
-    state.blocks.push(folded(["a1", "u1"]));
+    // a1/u1 occupy ledger positions 3/4.
+    state.blocks.push(folded(3, 4));
 
     const messages: CoreMessage[] = [
-      msg("u0", "user", "text", "open"),
+      msg("u0", "user", "text", "open", { ledgerSeq: 1 }),
       msg("r1", "assistant", "reasoning", "old thinking from folded turn", {
         wireIndex: 1,
+        ledgerSeq: 2,
       }),
-      msg("a1", "assistant", "text", "old covered answer", { wireIndex: 1 }),
-      msg("u1", "user", "text", "covered follow-up", { wireIndex: 2 }),
-      msg("r2", "assistant", "reasoning", "live thinking", { wireIndex: 3 }),
+      msg("a1", "assistant", "text", "old covered answer", { wireIndex: 1, ledgerSeq: 3 }),
+      msg("u1", "user", "text", "covered follow-up", { wireIndex: 2, ledgerSeq: 4 }),
+      msg("r2", "assistant", "reasoning", "live thinking", { wireIndex: 3, ledgerSeq: 5 }),
       msg("a2", "assistant", "tool-call", "live call", {
         wireIndex: 3,
         toolName: "read",
         toolCallId: "tc_live",
+        ledgerSeq: 6,
       }),
       msg("tr2", "user", "tool-result", "result", {
         wireIndex: 4,
         toolName: "read",
         toolCallId: "tc_live",
+        ledgerSeq: 7,
       }),
     ];
 
@@ -168,14 +191,15 @@ describe("covered reasoning host-drop/restore leak", () => {
 
   it("stripOrphanedReasoning strips straddled reasoning even when the next live turn has no reasoning of its own", () => {
     const state = createInitialState();
-    state.blocks.push(folded(["a1", "u1"]));
+    // a1/u1 occupy ledger positions 3/4.
+    state.blocks.push(folded(3, 4));
 
     const messages: CoreMessage[] = [
-      msg("u0", "user", "text", "open"),
-      msg("r1", "assistant", "reasoning", "old thinking from folded turn"),
-      msg("a1", "assistant", "text", "old covered answer"),
-      msg("u1", "user", "text", "covered follow-up"),
-      msg("a2", "assistant", "text", "live answer without thinking"),
+      msg("u0", "user", "text", "open", { ledgerSeq: 1 }),
+      msg("r1", "assistant", "reasoning", "old thinking from folded turn", { ledgerSeq: 2 }),
+      msg("a1", "assistant", "text", "old covered answer", { ledgerSeq: 3 }),
+      msg("u1", "user", "text", "covered follow-up", { ledgerSeq: 4 }),
+      msg("a2", "assistant", "text", "live answer without thinking", { ledgerSeq: 5 }),
     ];
 
     const pruned = prune(messages, state);

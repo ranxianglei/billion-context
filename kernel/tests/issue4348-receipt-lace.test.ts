@@ -13,7 +13,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { blockCoveredIds, createInitialState } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import { defaultConfig } from "../src/config.js";
 import { collectAgedCompressCallIds } from "../src/protected.js";
@@ -99,6 +99,13 @@ function buildLace(): Lace {
   for (const m of receiptTurn(22, { body: `[Compressed m22 range(s) tokens saved receipt body 22 ` })) messages.push(m);
   messages.push(textMsg("post22", "final recent question ".repeat(80), "user"));
 
+  // #9062: coverage is a rid interval, not an id list — stamp every
+  // message's ledgerSeq (its 1-based position). Refs issue from the stamp
+  // (#4316), so the fixture's hard-coded refs (island = m00002..m00005)
+  // are byte-identical to the counter path.
+  messages.forEach((m, i) => {
+    m.ledgerSeq = i + 1;
+  });
   state.messageRefs = assignRefs(messages, { existing: state.messageRefs, nextIndex: 1 }).map;
   return { core, state, messages };
 }
@@ -154,7 +161,10 @@ test("#4348: aged compress receipts fold together with their unref'd calls and r
 const laceBlock = res.state.blocks.find((b) => b.topic === "lace");
   assert.ok(laceBlock?.active, "lace range must fold into an active block");
   // The whole turn groups fold: receipt AND its unref'd call and reasoning.
-  const covered = new Set(laceBlock.effectiveMessageIds);
+  // #9062: coverage is the block's ledger-interval claim — the withdrawn
+  // turn-group members (r10/c10 at seq 6..7) join the direct set, so the
+  // recorded interval spans the whole lace and blockCoveredIds resolves it.
+  const covered = blockCoveredIds(messages, laceBlock);
   assert.ok(covered.has("t10"), "receipt t10 covered");
   assert.ok(covered.has("c10"), "unref'd call c10 covered with it");
   assert.ok(covered.has("r10"), "unref'd reasoning r10 covered with it");

@@ -13,7 +13,7 @@ import {
   formatRulesList,
 } from "../src/rules.js";
 import { createCore } from "../src/compress.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import { mergeCompressionState } from "../src/persist/state-merge.js";
 import { defaultConfig, validateConfig } from "../src/config.js";
@@ -203,12 +203,19 @@ test("validateConfig rejects malformed rules limits", () => {
 
 test("acp_rule tool-call + result are hard-excluded from compression ranges", () => {
   const core = createCore();
+  // #9062: coverage is the rid interval, so a fold's covered set is only
+  // recordable when contiguous. The excluded pair sits at the range tail —
+  // interior exclusion legitimately records NO interval (the hole contract,
+  // seq-interval-coverage S10/S11) — while the requested range still spans
+  // all four messages, so the hard exclusion is what keeps b/c out. The
+  // retired direct/effective id-list split collapses into the single
+  // covered set (blockCoveredIds).
   const messages = [
     msg("a", longText),
+    msg("d", longText),
     toolCall("b", "acp_rule", "call1", '{"rule":"always run tests"}'),
     toolResult("c", "call1", "Recorded rule1: always run tests"),
-    msg("d", longText),
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
@@ -225,28 +232,21 @@ test("acp_rule tool-call + result are hard-excluded from compression ranges", ()
   assert.equal(result.result.blocksCreated, 1);
   assert.equal(result.result.errors.length, 0);
   const block = result.state.blocks[0]!;
+  const covered = blockCoveredIds(messages, block);
   assert.ok(
-    !block.directMessageIds.includes("b"),
+    !covered.has("b"),
     "acp_rule tool-call excluded",
   );
   assert.ok(
-    !block.directMessageIds.includes("c"),
+    !covered.has("c"),
     "acp_rule tool-result excluded",
   );
   assert.ok(
-    !block.effectiveMessageIds.includes("b"),
-    "excluded from effective coverage (Bug 39)",
-  );
-  assert.ok(
-    !block.effectiveMessageIds.includes("c"),
-    "excluded from effective coverage (Bug 39)",
-  );
-  assert.ok(
-    block.directMessageIds.includes("a"),
+    covered.has("a"),
     "regular msg 'a' remains compressible",
   );
   assert.ok(
-    block.directMessageIds.includes("d"),
+    covered.has("d"),
     "regular msg 'd' remains compressible",
   );
 });

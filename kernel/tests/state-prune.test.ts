@@ -22,6 +22,19 @@ function msg(id: string, role: CoreMessage["role"] = "user"): CoreMessage {
   return { id, role, contentType: "text", text: id };
 }
 
+// #9062: coverage keys on the rid interval, so the substrate carries a
+// ledgerSeq (the rid). seqMsg stamps it; sub-id projections of one base share
+// the base's seq on the egress plane (r<rid>#pN), exactly as the id model's
+// base-id grouping implied.
+function seqMsg(
+  id: string,
+  seq: number,
+  role: CoreMessage["role"] = "user",
+  extra: Partial<CoreMessage> = {},
+): CoreMessage {
+  return { id, role, contentType: "text", text: id, ledgerSeq: seq, ...extra };
+}
+
 function makeBlock(
   overrides: Partial<CompressionBlock> & { blockId: string },
 ): CompressionBlock {
@@ -29,8 +42,6 @@ function makeBlock(
     runId: "r1",
     tier: 1,
     summary: "summary",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     createdAt: 0,
     survivedCount: 0,
@@ -75,14 +86,35 @@ test("activeBlocks filters inactive", () => {
   assert.equal(activeBlocks(state).length, 1);
 });
 
-test("coveredMessageIds unions active blocks' effective ids", () => {
+test("coveredMessageIds unions active blocks' rid intervals (#9062)", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["m1", "m2"] }),
-    makeBlock({ blockId: "b2", active: false, effectiveMessageIds: ["m3"] }),
-    makeBlock({ blockId: "b3", effectiveMessageIds: ["m2", "m4"] }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 2 }),
+    makeBlock({ blockId: "b2", active: false, startSeq: 3, endSeq: 3 }),
+    makeBlock({ blockId: "b3", startSeq: 4, endSeq: 5 }),
   );
-  assert.deepEqual([...coveredMessageIds(state)].sort(), ["m1", "m2", "m4"]);
+  const messages = [
+    seqMsg("m1", 1),
+    seqMsg("m2", 2),
+    seqMsg("m3", 3),
+    seqMsg("m4", 4),
+    seqMsg("m5", 5),
+  ];
+  // Active b1 [1,2] + b3 [4,5]; b2 is inactive. m3 (seq 3) falls in no active
+  // interval, so it is not covered — the union skips the gap.
+  assert.deepEqual(
+    [...coveredMessageIds(state, messages)].sort(),
+    ["m1", "m2", "m4", "m5"],
+  );
+});
+
+test("coveredMessageIds covers nothing for an unproven block (#9062)", () => {
+  const state = createInitialState();
+  // No startSeq/endSeq: an unproven block covers nothing — there is no msgid
+  // fallback.
+  state.blocks.push(makeBlock({ blockId: "b1" }));
+  const messages = [seqMsg("m1", 1), seqMsg("m2", 2)];
+  assert.deepEqual([...coveredMessageIds(state, messages)], []);
 });
 
 test("highestActiveTier returns max tier among active blocks", () => {
@@ -119,10 +151,16 @@ test("prune removes covered messages and injects summary at anchor", () => {
     makeBlock({
       blockId: "b1",
       summary: "the summary",
-      effectiveMessageIds: ["m2", "m3"],
+      startSeq: 2,
+      endSeq: 3,
     }),
   );
-  const messages = [msg("m1"), msg("m2"), msg("m3"), msg("m4")];
+  const messages = [
+    seqMsg("m1", 1),
+    seqMsg("m2", 2),
+    seqMsg("m3", 3),
+    seqMsg("m4", 4),
+  ];
   const result = prune(messages, state);
 
   assert.equal(result.length, 3);
@@ -139,11 +177,17 @@ test("prune: a block carrying carrierRid stamps its carrier with ledgerSeq (#900
     makeBlock({
       blockId: "b1",
       summary: "the summary",
-      effectiveMessageIds: ["m2", "m3"],
+      startSeq: 2,
+      endSeq: 3,
       carrierRid: 7,
     }),
   );
-  const messages = [msg("m1"), msg("m2"), msg("m3"), msg("m4")];
+  const messages = [
+    seqMsg("m1", 1),
+    seqMsg("m2", 2),
+    seqMsg("m3", 3),
+    seqMsg("m4", 4),
+  ];
   const result = prune(messages, state);
   const carrier = result.find((m) => m.id === "acp_summary_b1");
   assert.ok(carrier, "carrier injected");
@@ -156,10 +200,16 @@ test("prune: a block WITHOUT carrierRid renders a carrier with no ledgerSeq — 
     makeBlock({
       blockId: "b1",
       summary: "the summary",
-      effectiveMessageIds: ["m2", "m3"],
+      startSeq: 2,
+      endSeq: 3,
     }),
   );
-  const messages = [msg("m1"), msg("m2"), msg("m3"), msg("m4")];
+  const messages = [
+    seqMsg("m1", 1),
+    seqMsg("m2", 2),
+    seqMsg("m3", 3),
+    seqMsg("m4", 4),
+  ];
   const result = prune(messages, state);
   const carrier = result.find((m) => m.id === "acp_summary_b1");
   assert.ok(carrier, "carrier injected");
@@ -169,9 +219,9 @@ test("prune: a block WITHOUT carrierRid renders a carrier with no ledgerSeq — 
 test("prune preserves first user message even when covered", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["m1", "m2"] }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 2 }),
   );
-  const messages = [msg("m1", "user"), msg("m2"), msg("m3")];
+  const messages = [seqMsg("m1", 1, "user"), seqMsg("m2", 2), seqMsg("m3", 3)];
   const result = prune(messages, state, { injectSummaries: false });
 
   assert.equal(result.length, 2);
@@ -182,7 +232,7 @@ test("prune preserves first user message even when covered", () => {
 test("#3642: the first-user pin spans the opening wire message's whole core run", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["m1", "m2", "m3"] }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 3 }),
   );
   // Canonical granularity splits one wire message into one core per part:
   // the opening message is a text + image core RUN sharing wireIndex 0;
@@ -190,17 +240,11 @@ test("#3642: the first-user pin spans the opening wire message's whole core run"
   // must keep the whole opening run (image bytes included) and still let
   // the unrelated m3 fold away.
   const messages: CoreMessage[] = [
-    { id: "m1", role: "user", contentType: "text", text: "m1", wireIndex: 0 },
-    {
-      id: "m2",
-      role: "user",
-      contentType: "text",
-      text: "m2",
-      wireIndex: 0,
-    },
-    { id: "m3", role: "user", contentType: "text", text: "m3", wireIndex: 1 },
-    { id: "m4", role: "assistant", contentType: "text", text: "m4" },
-  ].map((m) => m as CoreMessage);
+    seqMsg("m1", 1, "user", { wireIndex: 0 }),
+    seqMsg("m2", 2, "user", { wireIndex: 0 }),
+    seqMsg("m3", 3, "user", { wireIndex: 1 }),
+    seqMsg("m4", 4, "assistant"),
+  ];
   const result = prune(messages, state, { injectSummaries: false });
 
   assert.deepEqual(
@@ -212,13 +256,13 @@ test("#3642: the first-user pin spans the opening wire message's whole core run"
 test("#3642: kernel-rendered cores (no wireIndex) never extend the pin run", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["m1", "m2"] }),
+    makeBlock({ blockId: "b1", startSeq: 1, endSeq: 2 }),
   );
   const messages: CoreMessage[] = [
-    { id: "m1", role: "user", contentType: "text", text: "m1", wireIndex: 0 },
-    { id: "m2", role: "user", contentType: "text", text: "m2" },
-    { id: "m3", role: "assistant", contentType: "text", text: "m3" },
-  ].map((m) => m as CoreMessage);
+    seqMsg("m1", 1, "user", { wireIndex: 0 }),
+    seqMsg("m2", 2, "user"),
+    seqMsg("m3", 3, "assistant"),
+  ];
   const result = prune(messages, state, { injectSummaries: false });
 
   assert.deepEqual(
@@ -229,8 +273,8 @@ test("#3642: kernel-rendered cores (no wireIndex) never extend the pin run", () 
 
 test("prune without summary injection only removes covered messages", () => {
   const state = createInitialState();
-  state.blocks.push(makeBlock({ blockId: "b1", effectiveMessageIds: ["m2"] }));
-  const messages = [msg("m1"), msg("m2"), msg("m3")];
+  state.blocks.push(makeBlock({ blockId: "b1", startSeq: 2, endSeq: 2 }));
+  const messages = [seqMsg("m1", 1), seqMsg("m2", 2), seqMsg("m3", 3)];
   const result = prune(messages, state, { injectSummaries: false });
 
   assert.deepEqual(
@@ -242,15 +286,16 @@ test("prune without summary injection only removes covered messages", () => {
 test("prune without summary injection keeps rendered copies of consumed blocks (#2733)", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", active: false, effectiveMessageIds: ["m2"] }),
+    makeBlock({ blockId: "b1", active: false, startSeq: 2, endSeq: 2 }),
     makeBlock({
       blockId: "b2",
-      effectiveMessageIds: ["m3"],
+      startSeq: 3,
+      endSeq: 3,
       directBlockIds: ["b1"],
     }),
   );
   const rendered = msg("acp_summary_b1");
-  const messages = [msg("m1"), rendered, msg("m4")];
+  const messages = [seqMsg("m1", 1), rendered, seqMsg("m4", 4)];
   const result = prune(messages, state, { injectSummaries: false });
 
   // No fresh render exists when injection is off, so the already-rendered
@@ -261,16 +306,24 @@ test("prune without summary injection keeps rendered copies of consumed blocks (
   );
 });
 
-test("prune covers plain base id when block recorded sub-id projections (#231)", () => {
+// #231 recorded sub-id projections (h_abc#r0) and matched them to the plain
+// base id (h_abc) in the wire. On the egress plane those projections share the
+// base's rid (r<rid>#pN), so one interval covers the whole family — the
+// base-id matching is subsumed by interval membership. These tests pin that a
+// single interval covers every projection sharing the base's seq, and that a
+// distinct seq outside the interval is never covered.
+
+test("prune covers the base id when the block interval holds its seq (#231)", () => {
   const state = createInitialState();
   state.blocks.push(
     makeBlock({
       blockId: "b1",
       summary: "subid summary",
-      effectiveMessageIds: ["h_abc#r0", "h_abc#call1"],
+      startSeq: 2,
+      endSeq: 2,
     }),
   );
-  const messages = [msg("h_pre"), msg("h_abc"), msg("h_post")];
+  const messages = [seqMsg("h_pre", 1), seqMsg("h_abc", 2), seqMsg("h_post", 3)];
   const result = prune(messages, state);
 
   assert.deepEqual(
@@ -279,16 +332,16 @@ test("prune covers plain base id when block recorded sub-id projections (#231)",
   );
 });
 
-test("prune covers sub-id projections when block recorded plain base id (#231)", () => {
+test("prune covers every sub-id projection sharing the base seq (#231)", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["h_abc"] }),
+    makeBlock({ blockId: "b1", startSeq: 2, endSeq: 2 }),
   );
   const messages = [
-    msg("h_pre"),
-    msg("h_abc#r0"),
-    msg("h_abc#call1"),
-    msg("h_post"),
+    seqMsg("h_pre", 1),
+    seqMsg("h_abc#r0", 2),
+    seqMsg("h_abc#call1", 2),
+    seqMsg("h_post", 3),
   ];
   const result = prune(messages, state, { injectSummaries: false });
 
@@ -301,9 +354,9 @@ test("prune covers sub-id projections when block recorded plain base id (#231)",
 test("prune covers sibling sub-id projections of the same base (#231)", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["h_abc#r0"] }),
+    makeBlock({ blockId: "b1", startSeq: 2, endSeq: 2 }),
   );
-  const messages = [msg("h_abc#call1", "assistant"), msg("h_post")];
+  const messages = [seqMsg("h_abc#call1", 2, "assistant"), seqMsg("h_post", 3)];
   const result = prune(messages, state, { injectSummaries: false });
 
   assert.deepEqual(
@@ -312,12 +365,12 @@ test("prune covers sibling sub-id projections of the same base (#231)", () => {
   );
 });
 
-test("prune does not cover a distinct id that extends a covered base (#231)", () => {
+test("prune does not cover a message whose seq falls outside the interval (#231)", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", effectiveMessageIds: ["h_abc#r0"] }),
+    makeBlock({ blockId: "b1", startSeq: 2, endSeq: 2 }),
   );
-  const messages = [msg("h_abcde"), msg("h_post")];
+  const messages = [seqMsg("h_abcde", 3), seqMsg("h_post", 4)];
   const result = prune(messages, state, { injectSummaries: false });
 
   assert.deepEqual(
@@ -326,16 +379,17 @@ test("prune does not cover a distinct id that extends a covered base (#231)", ()
   );
 });
 
-test("prune anchors summary at base id when block recorded sub-ids (#231)", () => {
+test("prune anchors summary at the covered message's position (#231)", () => {
   const state = createInitialState();
   state.blocks.push(
     makeBlock({
       blockId: "b1",
       summary: "anchored",
-      effectiveMessageIds: ["h_abc#r0"],
+      startSeq: 2,
+      endSeq: 2,
     }),
   );
-  const messages = [msg("h_pre"), msg("h_abc"), msg("h_post")];
+  const messages = [seqMsg("h_pre", 1), seqMsg("h_abc", 2), seqMsg("h_post", 3)];
   const result = prune(messages, state);
 
   assert.deepEqual(
@@ -348,14 +402,15 @@ test("prune anchors summary at base id when block recorded sub-ids (#231)", () =
 test("prune orders multiple summaries by their anchor position", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", summary: "later", effectiveMessageIds: ["x"] }),
-    makeBlock({
-      blockId: "b2",
-      summary: "earlier",
-      effectiveMessageIds: ["w"],
-    }),
+    makeBlock({ blockId: "b1", summary: "later", startSeq: 3, endSeq: 3 }),
+    makeBlock({ blockId: "b2", summary: "earlier", startSeq: 2, endSeq: 2 }),
   );
-  const messages = [msg("u", "user"), msg("w"), msg("x"), msg("z")];
+  const messages = [
+    seqMsg("u", 1, "user"),
+    seqMsg("w", 2),
+    seqMsg("x", 3),
+    seqMsg("z", 4),
+  ];
   const result = prune(messages, state);
 
   assert.equal(result[0]!.id, "u");
@@ -378,11 +433,11 @@ test("processTurn tolerates id-less host-shaped messages (pre-#233 lenience, #42
     i % 2 === 0
       ? {
           role: "user",
-          content: { type: "text", text: `u${i} ${"lorem ".repeat(i % 7)}` },
+          content: { type: "text", text: "u" + i + " " + "lorem ".repeat(i % 7) },
         }
       : {
           role: "assistant",
-          content: [{ type: "text", text: `a${i} ${"ipsum ".repeat(i % 5)}` }],
+          content: [{ type: "text", text: "a" + i + " " + "ipsum ".repeat(i % 5) }],
         },
   ) as never as Parameters<typeof core.processTurn>[0]["messages"];
   const turn = core.processTurn({
@@ -403,26 +458,26 @@ test("processTurn tolerates id-less host-shaped messages (pre-#233 lenience, #42
 test("#3640: unresolved anchor parks BEFORE the newest user message, never at the tail", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", summary: "orphaned history summary", effectiveMessageIds: ["gone1", "gone2"] }),
+    makeBlock({ blockId: "b1", summary: "orphaned history summary", startSeq: 10, endSeq: 11 }),
   );
   const messages = [
-    msg("keep1", "assistant"),
-    msg("keep2", "assistant"),
-    msg("q", "user"), // the newest question
+    seqMsg("keep1", 1, "assistant"),
+    seqMsg("keep2", 2, "assistant"),
+    seqMsg("q", 3, "user"), // the newest question
   ];
   const result = prune(messages, state);
   const anchorIdx = result.findIndex((m) => m.id === "acp_summary_b1");
   const qIdx = result.findIndex((m) => m.id === "q");
   assert.ok(anchorIdx >= 0, "the orphaned summary still renders (snapshot survives)");
-  assert.ok(qIdx > anchorIdx, `summary (idx ${anchorIdx}) must precede the newest user turn (idx ${qIdx})`);
+  assert.ok(qIdx > anchorIdx, "summary (idx " + anchorIdx + ") must precede the newest user turn (idx " + qIdx + ")");
 });
 
 test("#3641: no user turn on the wire → legacy tail placement preserved", () => {
   const state = createInitialState();
   state.blocks.push(
-    makeBlock({ blockId: "b1", summary: "s", effectiveMessageIds: ["gone1"] }),
+    makeBlock({ blockId: "b1", summary: "s", startSeq: 10, endSeq: 10 }),
   );
-  const messages = [msg("a1", "assistant"), msg("a2", "assistant")];
+  const messages = [seqMsg("a1", 1, "assistant"), seqMsg("a2", 2, "assistant")];
   const result = prune(messages, state);
   assert.equal(result[result.length - 1]!.id, "acp_summary_b1",
     "assistant-only history keeps the pre-doctrine tail placement");

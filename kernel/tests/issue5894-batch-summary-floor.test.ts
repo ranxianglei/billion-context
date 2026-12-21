@@ -58,6 +58,10 @@ function fourMsgState(): { state: ReturnType<typeof createInitialState>; message
     msg("c", "gamma"),
     msg("d", "delta"),
   ];
+  // #9062: coverage is recorded ONLY as a rid interval — stamp the ledger
+  // number (1-based position == ref number) so folds carry a provable
+  // coverage interval, as the host does in production.
+  messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,

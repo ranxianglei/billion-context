@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
 import { resolveBoundaries, BoundaryNotFoundError } from "../src/boundaries.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { prune } from "../src/prune.js";
 import { assignRefs } from "../src/refs.js";
 import type { Config, CoreMessage } from "../src/types.js";
@@ -13,6 +13,14 @@ function msg(
   role: CoreMessage["role"] = "user",
 ): CoreMessage {
   return { id, role, contentType: "text", text };
+}
+
+// #9062: block coverage is the rid interval; the kernel records it from each
+// message's ledgerSeq stamp. Production host-served views stamp ledgerSeq (the
+// egress rid); these unit tests simulate that by stamping 1-based positions so
+// folds resolve a coverage interval exactly as the egress plane does.
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: m.ledgerSeq ?? i + 1 }));
 }
 
 function config(overrides: Partial<Config> = {}): Config {
@@ -46,12 +54,12 @@ function config(overrides: Partial<Config> = {}): Config {
 test("applyCompression creates a T1 block covering the resolved range", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     msg("a", "alpha"),
     msg("b", "beta"),
     msg("c", "gamma"),
     msg("d", "delta"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -78,21 +86,21 @@ test("applyCompression creates a T1 block covering the resolved range", () => {
   assert.equal(block.tier, 1);
   assert.equal(block.active, true);
   assert.equal(block.topic, "intro");
-  assert.deepEqual(block.effectiveMessageIds.sort(), ["a", "b"]);
-  assert.deepEqual(block.directMessageIds.sort(), ["a", "b"]);
+  assert.equal(block.startSeq, 1);
+  assert.equal(block.endSeq, 2);
   assert.ok(result.result.tokensCompressed > 0);
 });
 
 test("prune after applyCompression removes covered messages and injects summary", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     msg("u", "the task"),
     msg("a", "alpha"),
     msg("b", "beta"),
     msg("c", "gamma"),
     msg("d", "delta"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -290,13 +298,13 @@ test("all-invalid batch reports per-range errors without fabricating a size verd
 test("block-boundary compression produces T2 and consumes matching T1 blocks", () => {
   const core = createCore();
   let state = createInitialState();
-  const messages = [
+  const messages = stamped([
     msg("a", "alpha"),
     msg("b", "beta"),
     msg("c", "gamma"),
     msg("d", "delta"),
     msg("e", "epsilon"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -324,7 +332,7 @@ test("block-boundary compression produces T2 and consumes matching T1 blocks", (
   assert.equal(block.blockId, "b2");
   const consumed = t2.state.blocks[0]!;
   assert.equal(consumed.active, false);
-  assert.deepEqual(block.effectiveMessageIds.sort(), ["a", "b"]);
+  assert.deepEqual([...blockCoveredIds(messages, block)].sort(), ["a", "b"]);
 });
 
 test("processTurn assigns refs, prunes, and returns nudge decision", () => {
@@ -356,8 +364,6 @@ test("search returns active blocks matching the query, ranked", () => {
       tier: 1,
       topic: "auth login",
       summary: "token refresh flow",
-      directMessageIds: [],
-      effectiveMessageIds: [],
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,
@@ -370,8 +376,6 @@ test("search returns active blocks matching the query, ranked", () => {
       tier: 1,
       topic: "deployment",
       summary: "docker compose",
-      directMessageIds: [],
-      effectiveMessageIds: [],
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,
@@ -395,8 +399,6 @@ test("search finds keywords occurring fewer than three times in a summary (#2158
       tier: 1,
       topic: "preflight overflow compress",
       summary: "handled the preflight overflow path and its retry budget",
-      directMessageIds: [],
-      effectiveMessageIds: [],
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,
@@ -408,8 +410,6 @@ test("search finds keywords occurring fewer than three times in a summary (#2158
       runId: "r1",
       tier: 1,
       summary: "recorded probe alphaone, unique-marker-2026 独特中文短语甲乙丙 and review_github_issues.py once each",
-      directMessageIds: [],
-      effectiveMessageIds: [],
       directBlockIds: [],
       createdAt: 1,
       survivedCount: 0,
@@ -439,14 +439,14 @@ test("GC is fully removed: createCore() exposes no gc method", () => {
 test("blocks are never deactivated for age (no maxBlockAge behavior)", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [msg("old1", "content from old turn")];
+  const messages = stamped([msg("old1", "content from old turn")]);
   state.blocks.push({
     blockId: "b1",
     runId: "r1",
     tier: 1,
     summary: "old but still active",
-    directMessageIds: ["old1"],
-    effectiveMessageIds: ["old1"],
+    startSeq: 1,
+    endSeq: 1,
     directBlockIds: [],
     createdAt: 0,
     survivedCount: 999,
@@ -539,13 +539,13 @@ test("batch compress passes when one summary is short but the total meets the fl
 test("retrying a consumed range reports already-compressed guidance, not too-small", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     msg("u", "the task"),
     msg("a", "alpha"),
     msg("b", "beta"),
     msg("c", "gamma"),
     msg("d", "delta"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -598,13 +598,13 @@ test("retrying a consumed range reports already-compressed guidance, not too-sma
 test("consumed plus fresh-but-small range is not misreported as too small", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     msg("u", "the task"),
     msg("a", "alpha"),
     msg("b", "beta"),
     msg("c", "gamma"),
     msg("d", "delta"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -725,13 +725,13 @@ test("all-unknown batch reports stale refs instead of too-small (billion-context
 test("consumed plus unknown ranges keep the already-compressed message", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     msg("u", "the task"),
     msg("a", "alpha"),
     msg("b", "beta"),
     msg("c", "gamma"),
     msg("d", "delta"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -968,13 +968,13 @@ test("consumed plus fresh content above threshold proceeds with a warning", () =
   const core = createCore();
   const state = createInitialState();
   const big = "z".repeat(6000);
-  const messages = [
+  const messages = stamped([
     msg("u", "the task"),
     msg("a", "alpha"),
     msg("b", "beta"),
     msg("c", big),
     msg("d", "delta"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -1097,12 +1097,12 @@ test("unknown ref (valid format, never allocated) names the ref and suggests acp
 test("consumed ranges warn+skip when minCompressRange is 0", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     msg("u", "the task"),
     msg("a", "alpha"),
     msg("b", "beta"),
     msg("c", "gamma"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -1135,12 +1135,12 @@ test("consumed ranges warn+skip when minCompressRange is 0", () => {
 
 test("resolveBoundaries throws typed BoundaryNotFoundError with kind and endpoint", () => {
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     msg("u", "the task"),
     msg("a", "alpha"),
     msg("b", "beta"),
     msg("c", "gamma"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
@@ -1186,7 +1186,7 @@ test("resolveBoundaries throws typed BoundaryNotFoundError with kind and endpoin
 test("consumed block anchor snaps to the active owning block instead of failing the call (#32 livelock)", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     msg("a", "old one"),
     msg("b", "old two"),
     msg("c", "raw c"),
@@ -1199,11 +1199,14 @@ test("consumed block anchor snaps to the active owning block instead of failing 
     msg("j", "raw j"),
     msg("k", "recent one"),
     msg("l", "recent two"),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
   }).map;
+  // #9062: preset coverage is the rid interval. b2 covered a,b (seq 1-2);
+  // b50 inherited that content by consuming b2 (same interval); b110 covers
+  // k,l (seq 11-12). Messages are stamped 1-based so blockCoveredIds resolves.
   state.blocks.push(
     {
       blockId: "b2",
@@ -1211,8 +1214,8 @@ test("consumed block anchor snaps to the active owning block instead of failing 
       tier: 1,
       topic: "t",
       summary: "s2",
-      directMessageIds: ["a"],
-      effectiveMessageIds: ["a", "b"],
+      startSeq: 1,
+      endSeq: 2,
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,
@@ -1225,8 +1228,8 @@ test("consumed block anchor snaps to the active owning block instead of failing 
       tier: 2,
       topic: "t",
       summary: "t2 distill",
-      directMessageIds: [],
-      effectiveMessageIds: ["a", "b"],
+      startSeq: 1,
+      endSeq: 2,
       directBlockIds: ["b2"],
       createdAt: 0,
       survivedCount: 0,
@@ -1239,8 +1242,8 @@ test("consumed block anchor snaps to the active owning block instead of failing 
       tier: 1,
       topic: "t",
       summary: "s110",
-      directMessageIds: ["k"],
-      effectiveMessageIds: ["k", "l"],
+      startSeq: 11,
+      endSeq: 12,
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,
@@ -1284,7 +1287,7 @@ test("consumed block anchor snaps to the active owning block instead of failing 
 test("consumed message anchor snaps to the active block covering it", () => {
   const core = createCore();
   const state = createInitialState();
-  const full = [
+  const full = stamped([
     msg("a", "old one"),
     msg("b", "old two"),
     msg("c", "raw c"),
@@ -1297,11 +1300,14 @@ test("consumed message anchor snaps to the active block covering it", () => {
     msg("j", "raw j"),
     msg("k", "recent one"),
     msg("l", "recent two"),
-  ];
+  ]);
   state.messageRefs = assignRefs(full, {
     existing: state.messageRefs,
     nextIndex: 1,
   }).map;
+  // #9062: preset coverage is the rid interval. b2 covered a,b (seq 1-2);
+  // b50 directly covers c and inherited a,b from b2 (seq 1-3); b110 covers
+  // k,l (seq 11-12). Messages stamped 1-based so blockCoveredIds resolves.
   state.blocks.push(
     {
       // Consumed child kept in state (kernel invariant: applySingleRange
@@ -1311,8 +1317,8 @@ test("consumed message anchor snaps to the active block covering it", () => {
       tier: 1,
       topic: "t",
       summary: "s2",
-      directMessageIds: ["a", "b"],
-      effectiveMessageIds: ["a", "b"],
+      startSeq: 1,
+      endSeq: 2,
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,
@@ -1325,8 +1331,8 @@ test("consumed message anchor snaps to the active block covering it", () => {
       tier: 2,
       topic: "t",
       summary: "t2 distill",
-      directMessageIds: ["c"],
-      effectiveMessageIds: ["a", "b", "c"],
+      startSeq: 1,
+      endSeq: 3,
       directBlockIds: ["b2"],
       createdAt: 0,
       survivedCount: 0,
@@ -1339,8 +1345,8 @@ test("consumed message anchor snaps to the active block covering it", () => {
       tier: 1,
       topic: "t",
       summary: "s110",
-      directMessageIds: ["k"],
-      effectiveMessageIds: ["k", "l"],
+      startSeq: 11,
+      endSeq: 12,
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,
@@ -1377,11 +1383,13 @@ test("consumed message anchor snaps to the active block covering it", () => {
 test("gate error names the covering block when anchors stay consumed", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [msg("a", "x"), msg("b", "y"), msg("k", "z")];
+  const messages = stamped([msg("a", "x"), msg("b", "y"), msg("k", "z")]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
   }).map;
+  // #9062: preset coverage is the rid interval. b2 covered a,b (seq 1-2);
+  // b110 covers k (seq 3). Messages stamped 1-based (a=1, b=2, k=3).
   state.blocks.push(
     {
       blockId: "b2",
@@ -1389,8 +1397,8 @@ test("gate error names the covering block when anchors stay consumed", () => {
       tier: 1,
       topic: "t",
       summary: "s2",
-      directMessageIds: ["a"],
-      effectiveMessageIds: ["a", "b"],
+      startSeq: 1,
+      endSeq: 2,
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,
@@ -1403,8 +1411,8 @@ test("gate error names the covering block when anchors stay consumed", () => {
       tier: 1,
       topic: "t",
       summary: "s110",
-      directMessageIds: ["k"],
-      effectiveMessageIds: ["k"],
+      startSeq: 3,
+      endSeq: 3,
       directBlockIds: [],
       createdAt: 0,
       survivedCount: 0,

@@ -31,6 +31,13 @@ function sidecarMsg(id: string, extra: object): CoreMessage {
   );
 }
 
+// #9062: block coverage is the rid interval — stamp ledgerSeq (1-based
+// position) so each fold proves a contiguous span and block-ref merge
+// boundaries (b1..b2) resolve through the intervals.
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
+}
+
 function config(): Config {
   return {
     tiers: { enabled: true, tier2Trigger: 5, tier3Trigger: 10 },
@@ -252,14 +259,14 @@ test("applyCompression records ref-based media handles in the block summary (#56
 test("a block-boundary merge carries every source block's handles forward (#5620)", () => {
   const core = createCore();
   const state = createInitialState();
-  const messages = [
+  const messages = stamped([
     textMsg("u1", "user", "first task"),
     sidecarMsg("img1", {
       rawOpenaiContent: { type: "image_url", image_url: { url: REMOTE_URL } },
     }),
     textMsg("u2", "user", "second task"),
     sidecarMsg("file2", { rawOpenaiContentParts: [FILE_PART] }),
-  ];
+  ]);
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,

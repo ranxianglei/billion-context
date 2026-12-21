@@ -71,7 +71,17 @@ function formatTierTargetBlocks(blocks: CompressionBlock[]): string {
   const lines = blocks.map((b) => {
     const summaryTokens = Math.ceil((b.summary ?? "").length / 4);
     const topic = b.topic ? `  "${b.topic}"` : "";
-    return `  ${b.blockId}  ${b.effectiveMessageIds.length} msgs  ${formatK(b.compressedTokens)}→${formatK(summaryTokens)}${topic}`;
+    // #9062: a block's covered size is its rid interval width (egress rids are
+    // dense, so this equals the covered message count); unbounded ⇒ 0.
+    const msgCount =
+      typeof b.startSeq === "number" &&
+      typeof b.endSeq === "number" &&
+      Number.isInteger(b.startSeq) &&
+      Number.isInteger(b.endSeq) &&
+      b.endSeq >= b.startSeq
+        ? b.endSeq - b.startSeq + 1
+        : 0;
+    return `  ${b.blockId}  ${msgCount} msgs  ${formatK(b.compressedTokens)}→${formatK(summaryTokens)}${topic}`;
   });
   return `Target ${blocks[0]!.tier === 1 ? "tier-1" : "tier-2"} blocks to distill (${blocks.length}):\n${lines.join("\n")}`;
 }

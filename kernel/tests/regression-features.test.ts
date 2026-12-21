@@ -4,6 +4,7 @@ import {
   createCore,
   defaultConfig,
   defaultCountTokens,
+  blockCoveredIds,
   type CoreMessage,
   type SessionState,
 } from "../src/index.js";
@@ -73,12 +74,16 @@ test("Bug 1: protected tool messages are filtered (no summary inflation)", () =>
   // the compressed set; the summary is exactly what the author wrote, so a
   // large protected tool output can never inflate/reject the summary.
   const core = createCore();
+  // #9062: the protected pair sits AFTER the regular messages so the folded
+  // set {a, d} is contiguous in ledger space — an interleaved protected pair
+  // would leave a hole and no exact coverage interval could be recorded.
+  // Messages carry their ledgerSeq (rid) stamps like production hosts.
   const messages: CoreMessage[] = [
     msg("a", longText),
+    msg("d", longText),
     toolCall("b", "call1", "skill", '{"action":"read"}'),
     toolResult("c", "call1", "y".repeat(50000)),
-    msg("d", longText),
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const config = defaultConfig(200000, {
     protectedTools: ["skill"],
     compress: {
@@ -108,7 +113,13 @@ test("Bug 1: protected tool messages are filtered (no summary inflation)", () =>
   );
 
   const result = core.applyCompression({
-    ranges: [{ startRef: "m00001", endRef: "m00003", summary: "short" }],
+    // #9062: with ledgerSeq stamps the ref IS the seq. The protected pair
+    // (b=BLOCKED at seq 3, c=protected result at seq 4) sits after the regular
+    // messages, so the range m00001->m00004 spans a, d, c: c is filtered as
+    // protected, b holds no ref, and the folded set {a, d} is the contiguous
+    // interval [1, 2]. (The original dense-counter fixture packed a, c, d into
+    // m00001..m00003; with stamps the same message set needs m00001..m00004.)
+    ranges: [{ startRef: "m00001", endRef: "m00004", summary: "short" }],
     messages,
     state,
     config,
@@ -123,26 +134,25 @@ test("Bug 1: protected tool messages are filtered (no summary inflation)", () =>
   assert.equal(result.result.errors.length, 0, "no errors");
   const block = result.state.blocks[0]!;
   assert.equal(block.summary, "short", "summary is exactly the author's text");
-  assert.ok(
-    !block.directMessageIds.includes("b"),
-    "protected skill call excluded",
-  );
-  assert.ok(
-    !block.directMessageIds.includes("c"),
-    "protected skill result excluded",
-  );
-  assert.ok(block.directMessageIds.includes("a"), "regular msg compressed");
-  assert.ok(block.directMessageIds.includes("d"), "regular msg compressed");
+  const covered = blockCoveredIds(messages, block);
+  assert.ok(!covered.has("b"), "protected skill call excluded");
+  assert.ok(!covered.has("c"), "protected skill result excluded");
+  assert.ok(covered.has("a"), "regular msg compressed");
+  assert.ok(covered.has("d"), "regular msg compressed");
 });
 
 test("Bug 2: orphaned tool-call — protected call outside range, result inside", () => {
   const core = createCore();
+  // #9062: stamped with ledgerSeq (rid) like production hosts. The protected
+  // call 'a' is BLOCKED; the foldable span (c, d = seq 3, 4) is contiguous,
+  // so the block records the exact interval [3, 4] and orphan 'b' (seq 2)
+  // stays outside it.
   const messages: CoreMessage[] = [
     toolCall("a", "call1", "skill", '{"action":"git"}'),
     toolResult("b", "call1", "secret output"),
     msg("c", longText),
     msg("d", longText),
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const config = defaultConfig(200000, {
     protectedTools: ["skill"],
     compress: { minCompressRange: 0, maxSummaryLength: 0, minSummaryLength: 0 },
@@ -167,10 +177,13 @@ test("Bug 2: orphaned tool-call — protected call outside range, result inside"
     config,
   );
 
-  // 'a' (protected skill call) is BLOCKED, so refs are: b=m00001, c=m00002, d=m00003
-  // Compress m00001->m00003 covers b(result), c, d — b's call 'a' is outside range
+  // #9062: with ledgerSeq stamps the ref IS the seq — 'a' (protected skill
+  // call) is BLOCKED and takes no ref, so refs are: b=m00002, c=m00003,
+  // d=m00004 (m00001 is never allocated). The range m00002->m00004 covers the
+  // same message set the original dense-counter range covered: b(result), c, d
+  // — b's call 'a' is outside range.
   const result = core.applyCompression({
-    ranges: [{ startRef: "m00001", endRef: "m00003", summary: validSummary }],
+    ranges: [{ startRef: "m00002", endRef: "m00004", summary: validSummary }],
     messages,
     state,
     config,
@@ -179,8 +192,9 @@ test("Bug 2: orphaned tool-call — protected call outside range, result inside"
 
   assert.equal(result.result.blocksCreated, 1);
   const block = result.state.blocks[0]!;
-  // b (the orphaned result of protected call 'a') should NOT be in directMessageIds
-  assert.ok(!block.directMessageIds.includes("b"));
+  // b (the orphaned result of protected call 'a') should NOT be covered by
+  // the block's rid interval (#9062: coverage is the interval, not an id list)
+  assert.ok(!blockCoveredIds(messages, block).has("b"));
 });
 
 test("Bug 3: defaultConfig deep-merges nested config objects", () => {

@@ -14,6 +14,9 @@ import type { CoreMessage } from "../src/types.js";
 const W = 100_000;
 const cfg = () => ({ ...defaultConfig(W), preserveRecentTokens: 100 });
 
+// #9062: block coverage is the rid interval recorded from each message's
+// ledgerSeq stamp. Production host-served views stamp ledgerSeq (the egress
+// rid); these unit tests simulate that by stamping 1-based positions.
 function hist(): CoreMessage[] {
   const filler = "filler ".repeat(340); // push the range over the 5000-char min-compress gate
   return [
@@ -24,7 +27,7 @@ function hist(): CoreMessage[] {
     { id: "raw-d", role: "assistant", contentType: "text", text: "second answer" },
     { id: "raw-e", role: "user", contentType: "text", text: "third question" },
     { id: "raw-f", role: "assistant", contentType: "text", text: "third answer" },
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
 }
 
 test("pin: BLOCKED→numeric migration mints the ref but defers the carrier tag (#3805)", () => {

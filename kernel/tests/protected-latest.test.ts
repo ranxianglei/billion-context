@@ -7,7 +7,7 @@ import {
   type CoreMessage,
   type SessionState,
 } from "../src/index.js";
-import { createInitialState } from "../src/state.js";
+import { createInitialState, blockCoveredIds } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import {
   collectLatestProtected,
@@ -62,6 +62,14 @@ function emptyState(): SessionState {
 
 const validSummary =
   "A meaningful summary that captures the key information of the compressed range including file paths and decisions.";
+
+// #9062: block coverage is the rid interval recorded from each message's
+// ledgerSeq stamp. These tests simulate the host-stamped production view
+// (egress rid) with 1-based positions. The retired direct/effective id-list
+// split collapses into the single covered set (blockCoveredIds).
+function stamped(messages: CoreMessage[]): CoreMessage[] {
+  return messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
+}
 
 function latestCfg(overrides: Record<string, unknown> = {}) {
   return defaultConfig(200000, {
@@ -168,14 +176,14 @@ test("processTurn: only the latest todo_list pair is BLOCKED; older pairs keep r
 
 test("applyCompression: latest pair excluded from block, older pair folded", () => {
   const core = createCore();
-  const messages: CoreMessage[] = [
+  const messages = stamped([
     msg("a", "x".repeat(6000)),
     todoCall("c1", "t1", 1),
     todoResult("r1", "t1", 1),
     msg("b", "x".repeat(6000)),
     todoCall("c2", "t2", 2),
     todoResult("r2", "t2", 2),
-  ];
+  ]);
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
@@ -190,25 +198,16 @@ test("applyCompression: latest pair excluded from block, older pair folded", () 
   assert.equal(result.result.blocksCreated, 1);
   assert.equal(result.result.errors.length, 0);
   const block = result.state.blocks[0]!;
-  assert.ok(block.directMessageIds.includes("c1"), "older call folded");
-  assert.ok(block.directMessageIds.includes("r1"), "older result folded");
-  assert.ok(block.effectiveMessageIds.includes("c1"));
-  assert.ok(block.effectiveMessageIds.includes("r1"));
-  assert.ok(!block.directMessageIds.includes("c2"), "latest call excluded");
-  assert.ok(!block.directMessageIds.includes("r2"), "latest result excluded");
-  assert.ok(
-    !block.effectiveMessageIds.includes("c2"),
-    "latest call not covered",
-  );
-  assert.ok(
-    !block.effectiveMessageIds.includes("r2"),
-    "latest result not covered",
-  );
+  const covered = blockCoveredIds(messages, block);
+  assert.ok(covered.has("c1"), "older call folded");
+  assert.ok(covered.has("r1"), "older result folded");
+  assert.ok(!covered.has("c2"), "latest call excluded");
+  assert.ok(!covered.has("r2"), "latest result excluded");
 });
 
 test("applyCompression: superseded pair is folded once a newer pair exists", () => {
   const core = createCore();
-  const messages: CoreMessage[] = [
+  const messages = stamped([
     msg("a", "x".repeat(6000)),
     todoCall("c1", "t1", 1),
     todoResult("r1", "t1", 1),
@@ -218,7 +217,7 @@ test("applyCompression: superseded pair is folded once a newer pair exists", () 
     msg("d", "x".repeat(6000)),
     todoCall("c3", "t3", 3),
     todoResult("r3", "t3", 3),
-  ];
+  ]);
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
@@ -232,24 +231,25 @@ test("applyCompression: superseded pair is folded once a newer pair exists", () 
   });
   assert.equal(result.result.blocksCreated, 1);
   const block = result.state.blocks[0]!;
-  assert.ok(block.directMessageIds.includes("c1"), "first pair folded");
-  assert.ok(block.directMessageIds.includes("r1"));
-  assert.ok(block.directMessageIds.includes("c2"), "superseded pair folded");
-  assert.ok(block.directMessageIds.includes("r2"));
-  assert.ok(!block.directMessageIds.includes("c3"), "latest pair untouched");
-  assert.ok(!block.directMessageIds.includes("r3"));
+  const covered = blockCoveredIds(messages, block);
+  assert.ok(covered.has("c1"), "first pair folded");
+  assert.ok(covered.has("r1"));
+  assert.ok(covered.has("c2"), "superseded pair folded");
+  assert.ok(covered.has("r2"));
+  assert.ok(!covered.has("c3"), "latest pair untouched");
+  assert.ok(!covered.has("r3"));
 });
 
 test("applyCompression: protectedTools (hard) excludes ALL pairs, unlike protectedLatestTools", () => {
   const core = createCore();
-  const messages: CoreMessage[] = [
+  const messages = stamped([
     msg("a", "x".repeat(6000)),
     todoCall("c1", "t1", 1),
     todoResult("r1", "t1", 1),
     msg("b", "x".repeat(6000)),
     todoCall("c2", "t2", 2),
     todoResult("r2", "t2", 2),
-  ];
+  ]);
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
@@ -266,20 +266,25 @@ test("applyCompression: protectedTools (hard) excludes ALL pairs, unlike protect
   });
   assert.equal(result.result.blocksCreated, 1);
   const block = result.state.blocks[0]!;
+  // #9062: the hard exclusion punches holes at seq 2/3, so the block records
+  // no interval at all (hole contract, seq-interval-coverage S10/S11) — the
+  // excluded pairs are trivially outside the (absent) coverage claim, and a
+  // regression that folded them would record [1,6] and fail these.
+  const covered = blockCoveredIds(messages, block);
   assert.ok(
-    !block.directMessageIds.includes("c1"),
+    !covered.has("c1"),
     "hard: first call excluded",
   );
   assert.ok(
-    !block.directMessageIds.includes("r1"),
+    !covered.has("r1"),
     "hard: first result excluded",
   );
   assert.ok(
-    !block.directMessageIds.includes("c2"),
+    !covered.has("c2"),
     "hard: latest call excluded",
   );
   assert.ok(
-    !block.directMessageIds.includes("r2"),
+    !covered.has("r2"),
     "hard: latest result excluded",
   );
 });

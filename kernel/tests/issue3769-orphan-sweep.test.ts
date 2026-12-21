@@ -42,6 +42,16 @@ function seqRefs(state: CompressionState, messages: CoreMessage[]): void {
   });
 }
 
+// #9062: stamp ledgerSeq = 1-based position so a fold can record its rid
+// interval. The sweep marker (pendingOrphanSweepMinRef) is derived from the
+// new block's startSeq; an unstamped fold honestly records NO coverage and
+// the marker never fires. Production stamps ledgerSeq on every message.
+function stampPositions(messages: CoreMessage[]): void {
+  messages.forEach((m, i) => {
+    if (m.ledgerSeq === undefined) m.ledgerSeq = i + 1;
+  });
+}
+
 function config(): Config {
   return {
     tiers: { enabled: true, tier2Trigger: 5, tier3Trigger: 10 },
@@ -167,6 +177,7 @@ test("a real fold writes the sweep marker and the next pass removes the orphan b
     msg("h4", "fourth detailed work item delta content"),
     msg("last", "latest user intent theta"),
   ];
+  stampPositions(messages);
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
@@ -199,6 +210,7 @@ test("a block-boundary fold marks the sweep by covered message refs, not the blo
     msg("p5", "mid detailed work item epsilon content"),
     msg("p6", "latest user intent theta"),
   ];
+  stampPositions(messages);
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
@@ -273,27 +285,31 @@ test("a re-sent pair quoting an active block's range is its carrier: the fold sw
   // fold with zero wire carriers. Both arg shapes must be recognized, mirroring
   // the host carrier index (flat {startId,endId} AND {content:[…]}).
   const core = createCore();
-  const build = (callId: string, callText: string): CoreMessage[] => [
-    msg("h1", "first detailed work item alpha content"),
-    msg("h2", "second detailed work item beta content"),
-    msg("h3", "third detailed work item gamma content"),
-    {
-      id: `c-${callId}`,
-      role: "assistant",
-      contentType: "tool-call",
-      toolName: "compress",
-      toolCallId: callId,
-      text: callText,
-    },
-    {
-      id: `r-${callId}`,
-      role: "tool",
-      contentType: "tool-result",
-      toolCallId: callId,
-      text: "compressed the head",
-    },
-    msg("last", "latest user intent theta"),
-  ];
+  const build = (callId: string, callText: string): CoreMessage[] => {
+    const messages: CoreMessage[] = [
+      msg("h1", "first detailed work item alpha content"),
+      msg("h2", "second detailed work item beta content"),
+      msg("h3", "third detailed work item gamma content"),
+      {
+        id: `c-${callId}`,
+        role: "assistant",
+        contentType: "tool-call",
+        toolName: "compress",
+        toolCallId: callId,
+        text: callText,
+      },
+      {
+        id: `r-${callId}`,
+        role: "tool",
+        contentType: "tool-result",
+        toolCallId: callId,
+        text: "compressed the head",
+      },
+      msg("last", "latest user intent theta"),
+    ];
+    stampPositions(messages);
+    return messages;
+  };
   const fold = (messages: CoreMessage[], state: CompressionState) =>
     core.applyCompression({
       ranges: [
