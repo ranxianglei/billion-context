@@ -207,6 +207,31 @@ test("#8974 review F2 addendum: VS Code harness shape — parent survives via it
     );
 });
 
+test("#8974 review F2 (scan width): a block with newlines but NO blank line is scanned on its FIRST line only", () => {
+    // The opening-paragraph scan degrades to first-line-only when the block
+    // has newlines but no blank line (src/session-id.ts:696-700). Pin the
+    // boundary in BOTH directions so a future broadening of the scan cannot
+    // silently turn into a false demotion: a main-prefix block whose SDK tail
+    // sits BELOW the first line keeps its main evidence, so the narrow scan
+    // only pushes isMain toward true — the failure direction is "no split"
+    // (the pre-#8974 status quo), never a false split of a real main session.
+    const tailBelowFirstLine = "You are Claude Code, Anthropic's official CLI for Claude.\nline two mentions running within the Claude Agent SDK with no blank line before it";
+    // agent-id header present (2nd CLI-main request onward), no request-class.
+    assert.equal(
+        claudeSubagentAgentId({ "x-claude-code-agent-id": SUB_AGENT }, [tailBelowFirstLine]),
+        undefined,
+        "tail below the first line (no blank line) escapes the opening scan -> block stays main evidence -> no split (safe direction)",
+    );
+    // Contrast: the SAME tail on the FIRST line IS caught by the scan, so the
+    // block is no longer main evidence — with no other main block it splits.
+    const tailOnFirstLine = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+    assert.equal(
+        claudeSubagentAgentId({ "x-claude-code-agent-id": SUB_AGENT }, [tailOnFirstLine]),
+        SUB_AGENT,
+        "tail on the first line is scanned -> not main evidence -> splits",
+    );
+});
+
 test("claudeRequestClassOf: validates the per-task label against the known set", () => {
     for (const v of ["main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"]) {
         assert.equal(claudeRequestClassOf({ "x-claude-code-request-class": v }), v, `accepts ${v}`);
