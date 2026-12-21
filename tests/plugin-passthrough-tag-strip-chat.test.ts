@@ -548,3 +548,64 @@ test("wire anchor: an anchor-less reply (nothing booked) emits no anchor frame �
     const wire = out.join("");
     assert.ok(!wire.includes("bili-anchor"), "anchorTag()===null => no anchor frame");
 });
+
+// google wire shape (Gemini): each chunk is {modelVersion?, candidates:[{index, content:{role:"model", parts:[{text}]}}]}.
+// The terminal chunk carries finishReason on the candidate; clients throw without one.
+const googleSse = (obj: Record<string, unknown>): string => `data: ${JSON.stringify(obj)}\n\n`;
+const googleTextChunk = (text: string): string => googleSse({ modelVersion: "gemini-2.0-flash", candidates: [{ index: 0, content: { role: "model", parts: [{ text }] } }] });
+const GOOGLE_FINISH = googleSse({ candidates: [{ index: 0, content: { role: "model", parts: [] }, finishReason: "STOP" }] });
+
+test("wire anchor: google emits the anchor as a finishReason-free model chunk (modelVersion passes through) — the genuine finishReason chunk stays terminal (#9051 review)", async () => {
+    const out: string[] = [];
+    const res = makeRes(out);
+    await pipeChat(streamOf([googleTextChunk("hello"), GOOGLE_FINISH]), res, "google", mockReply(5));
+    const wire = out.join("");
+    const anchorLines = wire.split("\n").filter(l => l.startsWith("data: ") && l.includes("<bili-anchor"));
+    assert.equal(anchorLines.length, 1, "exactly one anchor frame");
+    const frame = JSON.parse(anchorLines[0].slice(6));
+    assert.equal(frame.candidates[0].content.parts[0].text, renderAnchorTag(5), "the anchor rides a google model part");
+    assert.equal(frame.candidates[0].finishReason, undefined, "the anchor frame carries NO finishReason — re-stamping it onto the anchor chunk was the #9051 bug");
+    assert.equal(frame.modelVersion, "gemini-2.0-flash", "modelVersion passes through when present");
+    assert.ok(wire.includes('"finishReason":"STOP"'), "the genuine finishReason chunk is still forwarded (clients throw without one)");
+    assert.ok(wire.indexOf("<bili-anchor") < wire.indexOf('"finishReason":"STOP"'), "the anchor precedes the terminal finishReason chunk");
+});
+
+test("wire anchor: openai [DONE]-only termination (no finish_reason chunk) still emits exactly one anchor — the [DONE write is itself the first terminal write and books", async () => {
+    const out: string[] = [];
+    const res = makeRes(out);
+    await pipeChat(streamOf([chatChunk({ role: "assistant" }), chatChunk({ content: "hello" }), DONE]), res, "openai", mockReply(5));
+    const wire = out.join("");
+    assert.equal(wire.split("<bili-anchor").length - 1, 1, "exactly one anchor — with no finish_reason chunk the [DONE write is the first terminal write (wasSaved=false) and emits");
+    assert.equal(anchorFrameText(out), renderAnchorTag(5), "the decoded anchor frame carries the booked rid");
+    assert.ok(wire.indexOf("<bili-anchor") < wire.indexOf("[DONE]"), "the anchor precedes [DONE]");
+});
+
+// A reply whose anchorTag() reflects the REAL invariant (an anchor exists iff the
+// turn booked): pins the sawReplyError path, where saveReply() no-ops so nothing
+// is ever booked and the anchor must stay null.
+function mockReplyBookingAware(anchorRid: number | null): HandoffReply {
+    let booked = false;
+    return {
+        get discarded() { return false; },
+        append() {},
+        tool() {},
+        setText() {},
+        replace() {},
+        discard() {},
+        mintEarly: () => null,
+        citation: () => null,
+        anchorTag: () => (anchorRid !== null && booked ? renderAnchorTag(anchorRid) : null),
+        foldEarly() {},
+        finalizeStream() {},
+        save() { booked = true; },
+    } as unknown as HandoffReply;
+}
+
+test("wire anchor: an errored turn (sawReplyError) books nothing, so no anchor is emitted — saveReply no-ops and the anchor stays null", async () => {
+    const out: string[] = [];
+    const res = makeRes(out);
+    const events: string[] = [chatChunk({ role: "assistant" }), chatChunk({ content: "hello" }), `data: ${JSON.stringify({ type: "error", error: { message: "upstream boom" } })}\n\n`, OPENAI_FINISH, DONE];
+    await pipeChat(streamOf(events), res, "openai", mockReplyBookingAware(5));
+    const wire = out.join("");
+    assert.ok(!wire.includes("bili-anchor"), "sawReplyError => saveReply no-ops => nothing booked => anchorTag() null => no anchor frame");
+});
