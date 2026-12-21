@@ -7,7 +7,7 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, appendEgressTurnBatch, mintEgressResTag } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, appendEgressTurnBatch, mintEgressResTag, mintEgressAnchorTag } from "../storage/egress-record.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { egressPlaneGateOn } from "../knobs.js";
@@ -309,6 +309,27 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // res wire stamps this onto the response so the client can read each
         // message's rid off the response instead of the flow table.
         citation(): string | null { return capturedCitationTag; },
+        // #9036 (anchor message): the wire-only incremental anchor tag for this
+        // reply — a `dir="res"` tag of type "bili-anchor" pointing at the
+        // ledger's LAST res rid (the row the incremental guard requires the
+        // client's anchor to equal). Emitted by the res loop as the reply's
+        // final text frame (after save() has booked the rows) so the client
+        // carries it back as the conversation's last res tag. NOT a ledger row:
+        // the server recognizes it by its marker and never books it (recognize-
+        // only, not booked). Returns null when there is nothing to anchor:
+        // egress plane off, the turn was suppressed (no rows booked -> no
+        // anchor, preserving the "has anchor <=> booked" invariant), or no res
+        // row was recorded for this reply.
+        anchor(): string | null {
+            if (!egressPlaneGateOn() || deferredSuppressed) return null;
+            let lastRid: number | null = null;
+            for (const { rid } of recordedParts.values()) {
+                if (lastRid === null || rid > lastRid) lastRid = rid;
+            }
+            if (lastRid === null && earlyRid !== null) lastRid = earlyRid;
+            if (lastRid === null) return null;
+            return mintEgressAnchorTag(lastRid);
+        },
         // #8970: terminal hook for stream pipes that never run the kernel loop
         // (raw proxy passthrough / JSONL strip / reasoning guard / zed NDJSON /
         // reset-after-success non-SSE / forged responses) — relay's outer

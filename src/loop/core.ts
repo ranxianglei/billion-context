@@ -1762,6 +1762,18 @@ export async function* runCompressLoop(
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
                 // regenerated completion would duplicate them.
                 if (!suppressCompletion) {
+                    // #9036 (anchor message): emit a wire-only res tag pointing
+                    // at the ledger's last res rid as the reply's final text
+                    // frame. save() has booked the rows by now, so anchor()
+                    // returns null for an incomplete/suppressed turn (the
+                    // "has anchor <=> booked" invariant). The client carries the
+                    // anchor back as the conversation's last res tag; the server
+                    // recognizes it by its "bili-anchor" marker and uses it as
+                    // the incremental anchor, so the guard's lastResRid matches
+                    // even when the turn ends on reasoning/tool-call (no
+                    // trailing text) after the text.
+                    const anchor = ctx.reply?.anchor() ?? null;
+                    if (anchor !== null) yield adapter.emitText(anchor);
                     const completion = adapter.emitCompletion({ finishReason, usage, terminalExtra });
                     yield adapter.citeTextSnapshot?.(completion) ?? completion;
                 }

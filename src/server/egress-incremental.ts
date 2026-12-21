@@ -283,6 +283,47 @@ export function scanResTags(bodyText: string): ResTag[] {
     return tags;
 }
 
+/**
+ * #9036 (anchor message): locate the wire-only incremental anchor tag
+ * (`type="bili-anchor"`, a `dir="res"` ACP tag pointing at the ledger's last
+ * res rid). The anchor is emitted as the reply's final text frame, so it sits
+ * mid-content — NOT at a value-start — and scanResTags (value-start only) never
+ * records it. Scan the message spans BACKWARD for the last anchor tag: it lives
+ * in the most recent server-reply message, so any anchor found this way is by
+ * construction the client's last one. The backward scan is bounded to the
+ * engaged tail range — an anchor further out would be rejected by the tail-size
+ * guard anyway. Returns the tag's rid + body offset, or null when the body
+ * carries no anchor (older client, or a turn that booked nothing) — the caller
+ * then falls back to the legacy last-value-start-res-tag behavior.
+ */
+function findAnchorTag(body: IncrBodySource, spans: readonly RawSpan[]): { rid: number; pos: number } | null {
+    const lower = Math.max(0, spans.length - (INCR_MAX_TAIL_ELEMENTS + 2));
+    for (let i = spans.length - 1; i >= lower; i--) {
+        const span = spans[i];
+        const text = body.sliceText(span.start, span.end);
+        let searchFrom = 0;
+        let hit: { rid: number; pos: number } | null = null;
+        for (;;) {
+            const idx = text.indexOf(ACP_OPEN, searchFrom);
+            if (idx === -1) break;
+            const close = text.indexOf(">", idx);
+            if (close !== -1) {
+                const attrs = text.slice(idx, close);
+                if (attrs.includes("bili-anchor")) {
+                    const refEnd = text.indexOf(ACP_CLOSE, close);
+                    if (refEnd !== -1 && refEnd - close - 1 <= 32) {
+                        const rid = refToIndex(text.slice(close + 1, refEnd));
+                        if (rid !== null && rid >= 1) hit = { rid, pos: span.start + idx };
+                    }
+                }
+            }
+            searchFrom = idx + 1;
+        }
+        if (hit !== null) return hit;
+    }
+    return null;
+}
+
 /** The anchor element must BE the server reply itself. res tags are minted only
  *  on server replies (assistant on openai/anthropic/responses, model on
  *  google). A later element carrying a value-start copy of the same res tag —
@@ -458,16 +499,26 @@ export function probeFromScan(opts: {
     const synth = synthFromScan(body, view, arrayKey);
     if (synth === null) return null;
 
-    // Anchor = the LAST value-start res tag. Require it to be unambiguous (the
-    // anchor rid appears exactly once — a quote carrying a copy is rejected) and
-    // to sit on the server-reply element itself (A#F2 / B#2: a later element
-    // quoting the res tag at value-start would otherwise steal the anchor and
-    // silently drop the messages between the real reply and the quote).
-    if (tags.length === 0) return null;
-    const tag = tags[tags.length - 1];
-    let sameRid = 0;
-    for (const t of tags) if (t.rid === tag.rid) sameRid++;
-    if (sameRid !== 1) return null;
+    // #9036 (anchor message): prefer the wire-only anchor tag (type="bili-anchor",
+    // pointing at the ledger's LAST res rid) over the first-text citation. The
+    // anchor is emitted as the reply's final text frame, so it is NOT a value-start
+    // and scanResTags never sees it — findAnchorTag scans the message spans backward.
+    // The anchor sits on the server-reply element itself and is the client's last one
+    // by construction, so the citation's ambiguity (sameRid) guard does not apply to
+    // it; the role check below still does. When the body carries no anchor (older
+    // client, or a turn that booked nothing), fall back to the legacy
+    // last-value-start-res-tag behavior UNCHANGED (ambiguity guard included).
+    const anchor = findAnchorTag(body, view.messageSpans);
+    let tag: { rid: number; pos: number };
+    if (anchor !== null) {
+        tag = anchor;
+    } else {
+        if (tags.length === 0) return null;
+        tag = tags[tags.length - 1];
+        let sameRid = 0;
+        for (const t of tags) if (t.rid === tag.rid) sameRid++;
+        if (sameRid !== 1) return null;
+    }
 
     const anchorIndex = findElementIndex(view.messageSpans, tag.pos);
     if (anchorIndex < 0) return null;

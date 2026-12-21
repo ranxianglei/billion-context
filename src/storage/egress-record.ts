@@ -1547,6 +1547,29 @@ export function mintEgressResTag(message: EgressSourceMsg, rid: number): string 
 }
 
 /**
+ * #9036 (anchor message): MINT the wire-only incremental anchor tag pointing
+ * at `rid` — a `dir="res"` ACP tag carrying the distinctive type "bili-anchor".
+ * It is NOT a ledger row: it is appended to the END of the reply content so the
+ * client carries it back as the conversation's last res tag, and the server's
+ * scanResTags locates it by this marker (it is not a value-start, so the legacy
+ * value-start scan would miss it). The anchor's rid is the ledger's LAST res
+ * rid — what the incremental guard requires the client's anchor to equal —
+ * decoupling the anchor from the first-text citation tag. That fixes the
+ * stale-anchor fault when the model's last turn ends on reasoning/tool-call
+ * (no trailing text) after the text: the citation tag still points at the
+ * first text rid while the ledger's last res row is a later reasoning/tool row.
+ * Returns null for a non-positive / non-integer rid (defensive; callers gate).
+ */
+export function mintEgressAnchorTag(rid: number): string | null {
+    if (!Number.isInteger(rid) || rid < 1) return null;
+    try {
+        return acpTag(indexToRef(rid), 0, "bili-anchor", undefined, "res");
+    } catch {
+        return null;
+    }
+}
+
+/**
  * #8920 (early mint — the skeleton's "update回来" half): REWRITE an existing
  * orphan row's bytes IN PLACE, the counterpart to recordEgressGenerationOrphanEx
  * for the streaming path. When the reply's rid is minted at the FIRST text chunk

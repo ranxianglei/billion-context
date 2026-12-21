@@ -323,6 +323,58 @@ test("probe: all four protocols resolve their conversation array key", () => {
     assert.equal(a.hit.anchorRid, 2);
 });
 
+// --- #9036 (anchor message): the wire-only anchor tag -------------------------
+
+/** The anchor tag exactly as mintEgressAnchorTag mints it: acpTag(indexToRef(rid),
+ *  0, "bili-anchor", undefined, "res"). Emitted as the reply's final text frame,
+ *  so it sits mid-content (NOT at a value-start) — scanResTags never records it,
+ *  findAnchorTag locates it by scanning the message spans backward. */
+function anchorContent(rid: number): string {
+    return acpTag(indexToRef(rid), 0, "bili-anchor", undefined, "res");
+}
+
+test("probe: #9036 — a mid-content anchor tag (type=bili-anchor) wins over the value-start citation", () => {
+    // The reply carries BOTH a value-start citation (rid 2, first-text) AND a
+    // mid-content anchor (rid 17, the ledger's LAST res row). The anchor must win:
+    // the citation points at the first text, the anchor at the last res row. This
+    // is the stale-anchor fix — the ledger's last res row is no longer assumed to
+    // be a text row.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") + "\n" + anchorContent(17) },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "hit expected");
+    assert.equal(r.hit.anchorRid, 17, "the anchor (rid 17) must win over the citation (rid 2)");
+    assert.equal(r.hit.anchorIndex, 1);
+});
+
+test("probe: #9036 — anchor on a reply with NO value-start citation (tool-call / reasoning ending)", () => {
+    // The stale-anchor bug scenario: the reply ends on a tool-call or reasoning,
+    // the ledger's last res row is NOT a text row, so there is no value-start text
+    // citation. The anchor (rid 17) is the only anchor candidate — it must be found.
+    const body = openaiBody([
+        { role: "user", content: "read the file" },
+        { role: "assistant", content: "done\n" + anchorContent(17) },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "hit expected");
+    assert.equal(r.hit.anchorRid, 17, "the anchor must be found even without a value-start citation");
+});
+
+test("probe: #9036 — no anchor -> falls back to the last value-start res tag (unchanged)", () => {
+    // A body with only a citation (no anchor) must behave exactly as before #9036:
+    // the last value-start res tag is the anchor.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null);
+    assert.equal(r.hit.anchorRid, 2, "without an anchor, the citation (rid 2) is the fallback");
+});
+
 // --- assembleIncrementalView: ledger seed + decoded tail ---------------------
 
 interface MockRow {
@@ -428,6 +480,48 @@ test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalR
         () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
         IncrementalResendError,
         "an anchor rid absent from the ledger is a hard fail once engaged",
+    );
+});
+
+test("assemble: #9036 — anchor == ledger's last res rid assembles even when that row is not the anchored text", () => {
+    // The stale-anchor fix: the anchor points at the ledger's LAST res rid (here
+    // rid 4), which is NOT the first-text row. assemble must accept it (no stale
+    // throw) — previously the anchor could only sit on a text row, so a last-res
+    // row that was a tool-call/reasoning left the anchor stale (the 500).
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(4, "a4", "assistant", "later", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "world\n" + anchorContent(4) },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 4);
+    const view = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() });
+    assert.ok(view, "anchor on the ledger's last res rid must assemble");
+});
+
+test("assemble: #9036 — a STALE anchor via the anchor path (valid res rid, but not the last) -> throws", () => {
+    // anchor=2 is a valid res row, but the ledger's last res row is 4 → stale.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(4, "a4", "assistant", "later", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "world\n" + anchorContent(2) },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 2);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "a stale anchor is a hard fail even via the #9036 anchor path",
     );
 });
 
