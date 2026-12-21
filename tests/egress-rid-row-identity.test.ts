@@ -461,6 +461,31 @@ test("#9013 ingressEgressRows: the fork case binds by rid ALONE on the stamp leg
     assert.equal(stamped[0]!.ledgerSeq, 5, "the reminted row binds the EXISTING rid 5 — no phantom number");
 });
 
+test("#9029 ingressEgressRows: a corrupt (unreadable) view fails closed — the stamp leg propagates the fault instead of passing un-stamped rows to the kernel", () => {
+    // A view that cannot be read (state corruption — e.g. a pos jump, which
+    // egressStateView rejects with EgressStateCorruptError). The per-row rid
+    // pass is the AUTHORITATIVE numbering leg and has no id-path fallback on
+    // the egress plane: returning the input untouched would hand the kernel
+    // rows carrying NO ledgerSeq, which the kernel ref allocator then faults on
+    // with a misleading "missing ledgerSeq" error (#9029) — or, before that
+    // fix, silently minted its own numbers (the flow/kernel divergence this
+    // retires). Fail closed: the corruption surfaces HERE, at the leg that read
+    // the view, not downstream as a phantom-numbering fault. (The compress
+    // face's stampEgressSeqs keeps its fail-open — there a sequence stamp is an
+    // optimization, not an authority.)
+    const corruptView = () => {
+        throw new Error("egress-state corrupt (session=s-9029-failclosed): pos jump 7 != 3");
+    };
+    const mockStore = { egressStateView: corruptView, egressStateMaxRid: () => 0 } as unknown as Parameters<typeof stampEgressRids>[0];
+    type StampMsgs = Parameters<typeof stampEgressRids>[2];
+    const msgs = [M("u1", "q")] as unknown as StampMsgs;
+    assert.throws(
+        () => stampEgressRids(mockStore, "s-9029-failclosed", msgs, undefined),
+        /egress-state corrupt/,
+        "a corrupt view fails closed at the stamp leg — the fault propagates instead of un-stamped rows reaching the kernel",
+    );
+});
+
 test("chain guard: the server-driven reanchor round is exempt — a create carrying previous_response_id re-prepares (retire + re-record) instead of faulting chain_anchor_unresolved (review B Minor-1)", () => {
     const st = openStore();
     const sid = "s-chain-reanchor";
