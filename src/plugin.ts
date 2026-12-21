@@ -5858,11 +5858,20 @@ export async function pipePluginResponsesWithStrip(
             if (done) break;
             if (res.destroyed || res.writableEnded) break;
         }
-        // Stream cut without a done-family event: flush whatever the tag
-        // filter still holds so prose is never silently lost.
+        // Stream cut: flush whatever the tag filter still holds so prose is
+        // never silently lost, then release any done-family frames held for
+        // a terminal event that will now never arrive (#8945). The held
+        // frame carries the revised final text; dropping it left the client
+        // with the delta prefix while the RID row kept that same prefix.
+        // Releasing through write() captures/cites it like a terminal
+        // release, so wire text and RID replay agree. The truncation
+        // signal below still fires: no terminal was seen.
         if (!res.destroyed && !res.writableEnded) {
             const rest = flushArgTails() + flushTail("");
             if (rest.length > 0) await write(rest);
+            for (const held of heldEvents) await write(held);
+            heldEvents = [];
+            heldVisibleChars = 0;
         }
         maybeWarnDegenerate();
         maybeWarnProtocolFragment();
@@ -5898,6 +5907,10 @@ export async function pipePluginResponsesWithStrip(
         try {
             const rest = flushArgTails() + flushTail("");
             if (rest.length > 0) await write(rest);
+            // #8945: same held-frame release as the EOF path above.
+            for (const held of heldEvents) await write(held);
+            heldEvents = [];
+            heldVisibleChars = 0;
         } catch {
             /* client half-gone; the emission below is best-effort too */
         }

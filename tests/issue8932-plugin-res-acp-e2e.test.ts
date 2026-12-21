@@ -250,6 +250,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                 const decoder = new TextDecoder();
                 let buf = "";
                 let terminal = false;
+                let truncationError = false;
                 const citationOffsets: number[][] = [];
                 const read = async () => {
                     const chunk = await reader.read();
@@ -265,6 +266,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         if (ref) citationOffsets.push([ref.start_index, ref.end_index]);
                         const candidate = event.candidates?.[0];
                         const choice = event.choices?.[0];
+                        if (event.type === "error" || event.error) truncationError = true;
                         if (event.type === "message_stop" || event.type === "response.completed" || (terminalOmittingSecondPart && event.type === `response.${terminalOmittingSecondPart}`) || (oversizedResponsesError && event.type === `response.${oversizedResponsesError}`) || (candidate?.index === 0 && candidate.finishReason) || (choice?.index === 0 && choice.finish_reason)) terminal = true;
                         return visible(fixture.wire, event).filter(Boolean);
                     }) };
@@ -286,9 +288,13 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                             tail.push(...chunk.prose);
                             if (chunk.done) break;
                         }
-                        assert.deepEqual(tail, cutAfterSecondary || cutWithHeldText ? [] : [tag + first + second]);
+                        // #8945: a cut right after output_text.done still
+                        // delivers that held final frame (revised text, cited),
+                        // and the truncation error still follows it.
+                        assert.deepEqual(tail, cutAfterSecondary ? [] : [tag + first + second]);
                         assert.equal(terminal, false);
-                        const expected = cutAfterSecondary || cutWithHeldText ? first : first + second;
+                        assert.equal(truncationError, !incompleteTerminal);
+                        const expected = cutAfterSecondary ? first : first + second;
                         checkRow(sid, tag + expected, expected);
                         return;
                     }
