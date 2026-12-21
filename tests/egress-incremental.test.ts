@@ -43,8 +43,11 @@ type Proto = "openai" | "anthropic" | "google" | "responses";
 
 // --- body builders -----------------------------------------------------------
 
-/** The record-time res citation tag exactly as stampEgressOpCitations mints
- *  it: acpTag(indexToRef(rid), tokens, type, undefined, "res") + "\n" + body. */
+/** The record-time res citation tag as the wire carries it: the res tag
+ *  (acpTag(indexToRef(rid), tokens, type, undefined, "res") + "\n" + body) plus
+ *  the reply-end wire anchor renderAnchorTag(rid) that anchorTag()
+ *  (handoff-response.ts) mints for every booked reply (#9036). The probe forks
+ *  at the anchor, so the fixture must carry it. */
 function resContent(rid: number, text: string, tokens = 1): string {
     return acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + "\n" + text + renderAnchorTag(rid);
 }
@@ -94,7 +97,7 @@ const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
 
 // --- probeIncrResend: anchor location ----------------------------------------
 
-test("probe: openai locates the last value-start res tag as the rid anchor", () => {
+test("probe: openai locates the booked reply's wire anchor as the rid anchor", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -113,7 +116,7 @@ test("probe: openai locates the last value-start res tag as the rid anchor", () 
     assert.equal(r.synth.messages, null);
 });
 
-test("probe: a model echo of a res tag mid-text is NOT an anchor (value-start only)", () => {
+test("probe: a mid-text res tag echo is not an anchor (the probe reads wire anchors only)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -127,7 +130,7 @@ test("probe: a model echo of a res tag mid-text is NOT an anchor (value-start on
     assert.equal(r.hit.anchorIndex, 1);
 });
 
-test("probe: no res tag -> null (legacy full parse)", () => {
+test("probe: no anchor -> null (legacy full parse)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: "third" },

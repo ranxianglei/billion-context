@@ -110,7 +110,7 @@ test("resolveLastAnchor: only the LAST candidate is inspected; malformed/short r
     const tag = renderAnchorTag(5);
     const bytes = Buffer.from('x'.repeat(10) + tag);
     const read = (off: number, len: number) => bytes.subarray(off, Math.min(off + len, bytes.length));
-    // no candidates => no anchors (the probe falls back to res tags)
+    // no candidates => no anchors (the probe returns null -> full parse; the res-tag fork is retired)
     assert.deepEqual(resolveLastAnchor([], bytes.length, read), []);
     // well-formed single anchor
     assert.deepEqual(resolveLastAnchor([10], bytes.length, read), [{ rid: 5, pos: 10 }]);
@@ -189,6 +189,25 @@ test("probe: a LATER un-anchored res tag is IGNORED — the probe forks at the a
     assert.ok(r !== null);
     assert.equal(r.hit.anchorRid, 3, "the probe forks at the anchor; an un-anchored res tag is ignored");
     assert.equal(r.hit.anchorIndex, 1);
+});
+
+test("probe: a res tag with NO anchor anywhere -> null (the res-tag fork fallback is retired, rule 0)", () => {
+    // The first-turn / interrupted case from the ruling: a partial row that
+    // booked its res tag but NEVER minted an anchor (deferred booking failed,
+    // the row is discarded, the client re-sends next request). With the res-tag
+    // fork fallback retired the probe must NOT fork at the res tag -- it returns
+    // null and the server full-parses. A conditional revival
+    // (`if (!lastAnchor && lastTag) fork at lastTag`) would pass every other
+    // test in this suite yet break here -- this is the regression guard.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(7, "partial") },
+        { role: "user", content: "third" },
+    ]);
+    assert.equal(
+        probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }),
+        null,
+        "res tag present but no anchor anywhere -> null, never fork at the res tag");
 });
 
 test("probe: anchor quotes are rejected by the same uniqueness + role gates as res tags", () => {
