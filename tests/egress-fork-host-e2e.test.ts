@@ -60,12 +60,11 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 // KDD #25: the fork flows read the legacy view getters (viewFor) — these
 // suites simulate a pre-gate DB (full table set) while egressPlane=1;
 // the 7-table invariant lives in tests/eg-sweep-egress-identity.test.ts.
-// #8841: the fork e2e drives the REAL production wire — the x_bili_env
-// envelope (create-once, then append-only tails), exactly what pi/dsh/
-// opencode-v2 ship (envelope-client.ts). The legacy `messages`+`biliMsgIds`
-// full-resend lane this file used to ride is NOT a production path; it was a
-// synthetic "pinned host" that re-shipped the whole conversation every turn.
-process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "1";
+// #9011: the x_bili_env envelope is retired (the server rejects it with 400).
+// The fork e2e ships the raw wire-native body — the host's whole branch as
+// `messages` — and the server-side egress plane records it into the flow /
+// block ledger; the [anchor+delta] incremental lane is pinned by the #8994
+// snapshot/fork turns below.
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 
 type Snap = { parentRevision: string; orderHash: string; orderedMessages: Array<{ rawId: string; ref: string | null; identityHash: string }> };
@@ -76,7 +75,6 @@ async function harness(logs: string[]) {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
-    envState.clear();
     setLogCapture(logs.length === 0 ? (_lvl, m) => logs.push(m) : null);
     const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 15 });
     _setStoreForTest(store);
@@ -135,28 +133,11 @@ async function settle(store: SessionStore, sid: string): Promise<void> {
     assert.equal(await race(store.afterNextFlush(sid), 10_000), true, "second flush settled");
 }
 
-/** Per-conversation envelope client state: how many entries have shipped and the
- *  last server-issued base rid (the `x-bili-ack`). #8841: the e2e speaks the
- *  x_bili_env envelope protocol (the protocol the real plugin clients use), not
- *  the legacy `messages` + `biliMsgIds` whole-conversation re-send. */
-const envState = new Map<string, { sent: number; ack: number | undefined }>();
-
 /** One conversation turn over the wire. `messages` is the WHOLE branch the host
- *  currently holds; only the tail since the last ack ships (`base` handshake on
- *  the first turn — the server turns an empty ledger into a create bootstrap and
- *  a replicated fork-child ledger into an append anchored at the child's stored
- *  egress_base_rid — `append` after that). `ids` pins the host-stable element ids
- *  (default `${convId}-id-${i}`). */
-async function turn(base: string, convId: string, messages: Array<Record<string, unknown>>, ids?: string[]): Promise<void> {
-    const st = envState.get(convId) ?? { sent: 0, ack: undefined };
-    const tail = messages.slice(st.sent);
-    const idAt = (i: number) => ids?.[i] ?? `${convId}-id-${i}`;
-    let env: Record<string, unknown>;
-    if (st.ack === undefined) {
-        env = { v: 1, cmd: "base", entries: messages.map((msg, i) => ({ id: idAt(i), msg })) };
-    } else {
-        env = { v: 1, cmd: "append", anchorRid: st.ack, entries: tail.map((msg, j) => ({ id: idAt(st.sent + j), msg })) };
-    }
+ *  currently holds; the server-side egress plane records it (the retired
+ *  x_bili_env envelope's base/append handshake is gone — #9011). `ids` is
+ *  accepted for call-site compatibility but is not shipped on the wire. */
+async function turn(base: string, convId: string, messages: Array<Record<string, unknown>>, _ids?: string[]): Promise<void> {
     const res = await fetch(base, {
         method: "POST",
         headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": convId },
@@ -164,8 +145,6 @@ async function turn(base: string, convId: string, messages: Array<Record<string,
     });
     const text = await res.text();
     assert.equal(res.status, 200, `turn ${convId}: ${res.status} ${text.slice(0, 300)}`);
-    const ack = res.headers.get("x-bili-ack");
-    envState.set(convId, { sent: messages.length, ack: ack !== null && /^\d+$/.test(ack) ? Number(ack) : st.ack });
 }
 
 async function snapshot(origin: string, convId: string): Promise<Snap> {
@@ -546,7 +525,7 @@ test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half)
 });
 
 test("#7658 T7: fork then compress — the child's fold stays independent of the parent", async () => {
-  const h = await harness("T7");
+  const h = await harness([]);
   const ustore = h.store.egressOpLogStore()!;
   const C7_SUMMARY = "T7 child folded its inherited range. " + "c".repeat(64);
   try {
@@ -554,7 +533,6 @@ test("#7658 T7: fork then compress — the child's fold stays independent of the
     await settle(h.store, "p7");
 
     const p7FlowBefore = ustore.egressStateView("p7");
-    const p7LedgerBefore = await rawBlockRows(h.dir, "p7", "egress_block_flow");
 
     // Fork the unfolded parent, then the child folds its OWN inherited range.
     const snap = await snapshot(h.origin, "p7");

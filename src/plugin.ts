@@ -638,7 +638,8 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, 
             // the real wire's delta element spans and hands it over here. Legacy
             // full parse: the marker is present, read it directly (byte-identical
             // to the pre-#8966 behaviour).
-            textComparable = marker === undefined ? (deferredComparable ?? false) : comparableHistory(marker);
+            // #9044: a null marker (google `contents: null` synth — the last ?? operand, so null survives) means the deferred arm just like an absent marker; comparableHistory(null) is vacuously true and would silently ignore the delta verdict.
+            textComparable = marker === undefined || marker === null ? (deferredComparable ?? false) : comparableHistory(marker);
         }
     } catch {
         textComparable = false;
@@ -787,6 +788,15 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
                 } else {
                     comparable = rawWire.textComparable;
                 }
+                // #9044: false is sticky. An incremental [anchor+delta] verdict judges
+                // only the delta tail; the pre-anchor head is the already-booked ledger
+                // prefix whose comparability was vetted when it arrived as a tail. A clean
+                // delta must NOT flip a previously-recorded non-comparable session back to
+                // true — the fork snapshot still contains the opaque head. AND with the
+                // persisted flag so false, once seen, sticks (over-conservative,
+                // fail-closed; #4266). Turn 1 is always a full parse (whole-view verdict)
+                // and fork children init true with a clean prefix, so the induction holds.
+                comparable = comparable && session.metadata.publicSnapshotTextComparable !== false;
                 session.metadata.publicSnapshotWireHash = wireHash;
                 if (session.metadata.publicSnapshotTextComparable !== comparable) {
                     session.metadata.publicSnapshotTextComparable = comparable;

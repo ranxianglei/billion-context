@@ -1083,7 +1083,13 @@ async function handleRequest(
                 deltaEls.push(JSON.parse(incrHit.body.sliceText(span.start, span.end)));
             }
             incrComparable = comparableHistory(deltaEls);
-        } catch { incrComparable = undefined; }
+        } catch (err) {
+            // #9044: a delta element we cannot parse means we cannot certify this
+            // turn as text-comparable — fail closed (the fork gate refuses) rather
+            // than guess, and log so the degradation is not silent.
+            log("warn", `[incr-comparable] delta element parse failed (${err instanceof Error ? err.message : String(err)}) — treating the turn as non-comparable (fail-closed, #9044)`);
+            incrComparable = undefined;
+        }
     }
     const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, streamed?.wireHash, incrComparable) : undefined;
     // Only Claude Code answers the decline by dropping threads. It defers MCP tools behind tool

@@ -918,7 +918,7 @@ function egressStripLeadingTagText(text: string): string {
  *  id (h_ / acp_flow / r<rid>) — an echoed line re-hashed by the kernel differs
  *  from the ledger row only in that transient fingerprint (a res row's id is
  *  r<rid>; the echo's is whatever the kernel minted). */
-function egressEchoContentEq(a: string, b: string): boolean {
+export function egressEchoContentEq(a: string, b: string): boolean {
     const normalize = (raw: string): string | undefined => {
         let p: unknown;
         try { p = JSON.parse(raw); } catch { return undefined; }
