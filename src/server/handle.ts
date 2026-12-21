@@ -97,7 +97,7 @@ import { inspectProtocolHeaders, protocolGuardApplies } from "./protocol-guard.j
 import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
-import { BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
+import { BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubBiliEnvelopeFields, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
 import { evaluateStreamCandidate, probeStreamedBody, scanStreamed, streamReadBody, type StreamedBody, type StreamScanResult } from "./body-stream.js";
 import { logRequestCost } from "./request-cost.js";
 import { normalizeVertexModelId } from "../vertex.js";
@@ -389,11 +389,12 @@ async function handleRequest(
     if (res.writableEnded) return;
 
     // Egress-plane protocol guard: when the egress plane is on, a plugin-lane
-    // request must speak the x-bili-env envelope protocol and nothing else. Any
-    // request header outside the allowlist is a legacy transport carrier the
-    // envelope supersedes or injected noise with no consumer in the request
-    // path; reject with a 400 naming the offending headers so they get retired
-    // instead of silently tolerated. (#8530 follow-up)
+    // request must stay on the plugin-lane header surface (the [anchor+delta]
+    // incremental wire since #8994 retired the x-bili-env envelope). Any
+    // request header outside the allowlist is a legacy transport carrier or
+    // injected noise with no consumer in the request path; reject with a 400
+    // naming the offending headers so they get retired instead of silently
+    // tolerated. (#8530 follow-up)
     if (protocolGuardApplies(req.headers)) {
         const rejected = inspectProtocolHeaders(req.headers);
         if (rejected.length > 0) {
@@ -402,7 +403,7 @@ async function handleRequest(
             res.end(JSON.stringify({
                 error: {
                     type: "invalid_request_error",
-                    message: `egress plane is on: plugin-lane requests must use the x-bili-env envelope protocol. Non-protocol header(s) rejected: ${rejected.join(", ")}.`,
+                    message: `egress plane is on: plugin-lane requests must stay on the plugin-lane header surface (the x-bili-env envelope protocol was retired in #8994). Non-protocol header(s) rejected: ${rejected.join(", ")}.`,
                 },
             }));
             return;
@@ -816,7 +817,7 @@ async function handleRequest(
             return;
         }
         log("debug", `passthrough: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — unattributed in-process caller (#1117), relaying verbatim`);
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     // #5795: pre-ingest 429-hold fast path — while the egress governor holds
@@ -909,7 +910,7 @@ async function handleRequest(
     if (bypass) {
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     const countTokens = isCountTokensRequest(req.method ?? "GET", urlPath, bodyLen > 0);
@@ -1076,7 +1077,7 @@ async function handleRequest(
         v1ConvId = extractConversationId(unwrapped.inner) ?? undefined;
         if (isV1BackgroundSideRequest(unwrapped.meta, unwrapped.inner)) {
             log("info", `v1internal background utility call (requestType=${typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro"}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
-            await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
+            await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
             return;
         }
         log("debug", `v1internal envelope unwrapped (model=${v1Model ?? "?"} convId=${v1ConvId ?? "none"})`);
@@ -1230,16 +1231,10 @@ async function handleRequest(
     const throttleModel = v1Model ?? googleModel ?? vertexModel ?? bodyModel;
     if (parsed !== null) {
         const p = typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
-        // An envelope conversation (x_bili_env, discussions/7978, 4-lane)
-        // has NO vendor conversation field — the conversation rides the
-        // envelope itself, and the lane's prepare-* splices it back into
-        // the wire before the kernel runs. Relaying it verbatim here would
-        // skip the whole envelope/egress pipeline. Per-lane vendor field:
-        // openai/anthropic = `messages`, responses = `input`, google =
-        // `contents` (a string input is also a valid responses body — the
-        // envelope check precedes the shape check, so only NON-envelope
-        // string bodies hit the verbatim relay as before).
-        const envelopeConversation = p !== undefined && "x_bili_env" in p;
+        // Per-lane vendor conversation field: openai/anthropic = `messages`,
+        // responses = `input`, google = `contents` (a string input is also a
+        // valid responses body — the shape check below treats a string value
+        // as "no conversation array", so it hits the verbatim relay).
         const vendorField = protocol === "responses" ? "input" : protocol === "google" ? "contents" : "messages";
         const noVendorConversation = !p || (p[vendorField] !== null && typeof p[vendorField] !== "string" && !Array.isArray(p[vendorField]));
         // Responses-shape exceptions: /responses/compact and chain
@@ -1249,7 +1244,7 @@ async function handleRequest(
         // continuations are parsed by prepareResponses). Relaying them
         // verbatim here would skip all of that.
         const responsesOwnsShape = protocol === "responses" && (responsesCompact || typeof p?.previous_response_id === "string");
-        if (!envelopeConversation && !responsesOwnsShape && noVendorConversation) {
+        if (!responsesOwnsShape && noVendorConversation) {
             const relayKey = `${upstreamOrigin}${urlPath}`;
             if (!nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
@@ -1258,7 +1253,7 @@ async function handleRequest(
                 }
                 log("warn", `[${protocol}] body has no "messages" array — not a model conversation; relaying verbatim to ${maskUrlsInText(upstreamOrigin)} instead of rejecting (#1284) — ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")}`);
             }
-            await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+            await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, throttleModel);
             return;
         }
     }
@@ -2202,7 +2197,7 @@ async function handleRequest(
                 // the search backend keeps working instead of hard-400ing.
                 if (protocol === "responses" && isResponsesServerToolSingleShot(parsed)) {
                     log("info", `single-shot server-tool Responses call — no conversation identity possible; forwarding verbatim (#6548): ${maskUrlForLog(req.url ?? "")}`);
-                    await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+                    await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
                     return;
                 }
                 log("warn", `400: no stable conversation identity on ${protocol} request → ${maskUrlsInText(upstreamOrigin)}; refusing to create a content-fingerprint session (#286)`);
@@ -3365,31 +3360,6 @@ async function handleRequest(
             }
             sideBody = scrubCompatDrop(sideBody, compatDropPaths, log);
             sideBody = scrubMsgIdFields(sideBody, log);
-            // #6880 + envelope (egressplane gate finding 2026-12-05): a side
-            // request that still carries the envelope fields (clients must
-            // not attach them on declared-purpose dispatches — dsh-native
-            // skips them) has no splice on this lane: the side lane is
-            // passthrough. Strip both bili-only carriers before the relay so
-            // the upstream never sees them; the minimal body then carries no
-            // vendor conversation and the upstream rejects it loudly, by
-            // design (loud failure beats a silent leak of internal fields).
-            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-                && ("x_bili_env" in parsed || "x_bili_system" in parsed)) {
-                // Re-serialize from the post-scrub buffer, not the pre-scrub
-                // `parsed`: scrubCompatDrop/scrubMsgIdFields removed fields
-                // from their own copies, and spreading the original object
-                // would resurrect them (the #6539/#1757 contract — bili-internal
-                // fields never reach the upstream).
-                let cur: unknown = parsed;
-                try { cur = JSON.parse(sideBody.toString("utf8")); } catch { /* sideBody unparseable: keep the pre-scrub object */ }
-                if (cur !== null && typeof cur === "object" && !Array.isArray(cur)) {
-                    const stripped = { ...(cur as Record<string, unknown>) };
-                    delete stripped["x_bili_env"];
-                    delete stripped["x_bili_system"];
-                    sideBody = Buffer.from(JSON.stringify(stripped));
-                    log("warn", `[${session.id}] side request carried the envelope field — stripped before relay (no vendor conversation left; the upstream rejects it by design)`);
-                }
-            }
             // Gemini and Vertex encode stream mode in the path rather than the body.
             const requestStream = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
                 && "stream" in parsed && parsed.stream === true;
@@ -3717,18 +3687,6 @@ async function handleRequest(
             // #5683: this round's merged three-level compress settings, captured
             // so the post-prepare gate stamp below can read the policy knobs.
             let preparedCs: CompressSettings | undefined;
-            // #8452 fold-rebuild identity: an envelope (x_bili_env) session's
-            // conversation rides entirely under the envelope field, and
-            // stripEnvelopeField DELETES it from the shared parsed body during
-            // the first prepare. When a server-side preflight fold later
-            // triggers a re-prepare (runPrepare -> runPrepareInner), the shared
-            // body no longer carries the envelope, so the pin handoff is
-            // skipped and the kernel re-derives content-hash (h_) ids -> the
-            // #8452 egress_identity gate rejects the fold write and the fold
-            // never persists. Capture the envelope before the first strip and
-            // re-inject it on a re-prepare so the fold turn re-pins the client
-            // host ids (the bottom line: keep real msgids, never mint h_).
-            let envelopeReplay: { env: unknown; sys: string | undefined } | undefined;
             // #8469: the wire's declared msg ids are captured here because the
             // fold/overflow re-prepare re-runs prepare against the SAME `parsed`,
             // and the first prepare strips MSG_IDS_BODY_FIELD from it. Without a
@@ -3828,23 +3786,6 @@ async function handleRequest(
                         session.incomingImageIndex = undefined;
                     }
                     const work = parsed;
-                    // #8452 fold-rebuild identity: capture the envelope on the
-                    // first prepare (before any lane strips it off the shared
-                    // body); on a re-prepare (server-side preflight fold),
-                    // re-inject it and clear the spliced `messages` so the
-                    // lane's envelope splice re-runs and re-pins the client
-                    // host ids instead of re-deriving h_ content hashes.
-                    if (isReprepare) {
-                        if (envelopeReplay !== undefined && work !== null && typeof work === "object") {
-                            const w = work as Record<string, unknown>;
-                            w["x_bili_env"] = envelopeReplay.env;
-                            if (envelopeReplay.sys !== undefined) w["x_bili_system"] = envelopeReplay.sys;
-                            delete w["messages"];
-                        }
-                    } else if (work !== null && typeof work === "object" && "x_bili_env" in work) {
-                        const w = work as Record<string, unknown>;
-                        envelopeReplay = { env: w["x_bili_env"], sys: w["x_bili_system"] as string | undefined };
-                    }
                     // #3211: pair this request's per-route k̂ calibration policy
                     // (providers[<key>].calibration) onto the session so the NEXT
                     // usage settle applies it at k̂ publication time — same
@@ -4375,6 +4316,6 @@ async function handleRequest(
                 logUnrecognizedPath(log, req.url ?? "");
             }
         }
-        await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
+        await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), log), null, core, reqConfig, log, route, instanceId, undefined, undefined, undefined, throttleModel);
     }
 }

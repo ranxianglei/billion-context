@@ -803,7 +803,7 @@ const V_BLOCKED = 3;
  * Activation is gated: identity confirmed (conversation header or a completed
  * prompt_cache_key), the decoded size floor (the probe rejects anything smaller —
  * the decoded byte count is authoritative, a lying content-length cannot force
- * activation), no image latch, no x_bili_env field. Until it activates NOTHING is
+ * activation), no image latch. Until it activates NOTHING is
  * dropped, so every not-armed body keeps today's full-retention behavior.
  *
  * Tag resolution mirrors resolveResTags EXACTLY (same windows, same verdicts),
@@ -825,7 +825,6 @@ class DiscardController {
     private blocked = false;
     private identityKnown: boolean;
     private pckKnown = false;
-    private envSeen = false;
 
     private readonly candPos: number[] = [];
     private readonly verdicts: number[] = [];
@@ -926,16 +925,10 @@ class DiscardController {
 
         // Completed top-level fields: pin the ones the probe reads (every field
         // but the conversation array — its bytes live in the element/run region),
-        // and track the identity (pck) / envelope (x_bili_env) signals.
+        // and track the identity (pck) signal.
         for (const [key, span] of scanner.fieldSpans) {
             if (this.seenFields.has(key)) continue;
             this.seenFields.add(key);
-            // Reviewer A B1 fix (b): an envelope field halts ALL further discard
-            // (activation AND slides). Envelope bodies are rejected by the probe
-            // (fieldSpans.has(x_bili_env)); the x-bili-plugin stream gate keeps
-            // conforming envelope traffic out of this controller, so this only
-            // bounds non-conforming hybrids — limit the damage, fail soft.
-            if (key === "x_bili_env") { this.envSeen = true; this.stopped = true; }
             if (key === this.arrayKey) continue;
             this.pinSpan(span.start, span.end);
             if (key === "prompt_cache_key") {
@@ -1058,7 +1051,7 @@ class DiscardController {
     }
 
     private maybeActivate(): void {
-        if (this.activated || this.stopped || this.envSeen) return;
+        if (this.activated || this.stopped) return;
         // Identity: conversation header (known pre-read) or a completed
         // prompt_cache_key — EXCEPT google, which does not promote pck to
         // identity (B3#F1; probeFromScan refuses pck-alone google bodies), so

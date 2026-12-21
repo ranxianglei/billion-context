@@ -431,12 +431,6 @@ export function probeFromScan(opts: {
 
     const arrayKey = incrArrayKey(gate.protocol);
 
-    // #8966 reviewer A#F3 / B#6: the envelope lane is body-driven (x_bili_env)
-    // with its own append/splice pipeline. An envelope body that also carries a
-    // real conversation array must NOT take the incr arm — its splice would be
-    // silently discarded when a later checkpoint bails to the full re-parse.
-    if (view.fieldSpans.has("x_bili_env")) return null;
-
     // #7857 identity safety: deferring leaves the conversation array as a null
     // marker, which a first-user-message content fingerprint cannot read (it
     // would collapse every such client onto one shared key). Require a client

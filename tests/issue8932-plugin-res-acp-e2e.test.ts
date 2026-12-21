@@ -90,7 +90,7 @@ function visible(wire: string, frame: Record<string, unknown>): string[] {
 test("#8932 plugin envelope sends the persisted citation on all four JSON and SSE wires", async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "bili-plugin-citation-"));
     const env = { XDG_STATE_HOME: dir, XDG_DATA_HOME: dir, XDG_CACHE_HOME: dir, XDG_CONFIG_HOME: dir,
-        BILI_STORAGE_UNIFIED: "full", BILI_TEST_FORCE_FULL_DDL: "1", BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" };
+        BILI_STORAGE_UNIFIED: "full", BILI_TEST_FORCE_FULL_DDL: "1", BILI_ROLLOUT_EGRESS_PLANE: "1" };
     const previous = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
     Object.assign(process.env, env);
     setRegistryForTest({});
@@ -195,6 +195,16 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
         proxy = await startServer(opts);
         if (!proxy.listening) await once(proxy, "listening");
         const base = address(proxy);
+        // Projection-only citation check. The egress batch is deferred (#8970)
+        // and flushes at res-done, so mid-stream the ledger is still empty —
+        // verify the citation is projected on the wire here; the ledger assert
+        // lives in checkRow, called after the response completes.
+        const checkCitation = (wireText: string, prose: string): string => {
+            const tag = LEADING_ACP_TAG_RE.exec(wireText);
+            assert.ok(tag, `wire text must start with a citation: ${wireText}`);
+            assert.equal(wireText, tag[0] + prose);
+            return tag[0];
+        };
         const checkRow = (sid: string, wireText: string, prose: string) => {
             const tag = LEADING_ACP_TAG_RE.exec(wireText);
             assert.ok(tag, `wire text must start with a citation: ${wireText}`);
@@ -202,6 +212,16 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             const row = store.egressOpLogStore()?.egressStateView(sid).find((r) => r.rid === refToIndex(tag[1]!));
             assert.ok(row, `wire rid ${tag[1]} exists in the ledger`);
             assert.equal(JSON.parse(row.bytes).text, `${tag[0]}\n${prose}`);
+            return tag[0];
+        };
+        // #8970/#4861: these turns do NOT persist (cut / incomplete / oversized) -- the citation
+        // rides the wire but the ledger holds no row for it, so assert the row is absent.
+        const checkRowAbsent = (sid: string, wireText: string, prose: string) => {
+            const tag = LEADING_ACP_TAG_RE.exec(wireText);
+            assert.ok(tag, `wire text must start with a citation: ${wireText}`);
+            assert.equal(wireText, tag[0] + prose);
+            const row = store.egressOpLogStore()?.egressStateView(sid).find((r) => r.rid === refToIndex(tag[1]!));
+            assert.equal(row, undefined, `wire rid ${tag[1]} must NOT be in the ledger for a non-persisted turn`);
             return tag[0];
         };
         for (const fixture of cases) for (const mode of ["JSON", "SSE", ...(fixture.wire === "responses"
@@ -230,10 +250,14 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                 const resp = await fetch(base + path, {
                     method: "POST", signal: AbortSignal.timeout(5000),
                     headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": sid },
-                    body: JSON.stringify({ model, stream, x_bili_env: { v: 1, cmd: "create", entries: [{ id: "u1", msg }] } }),
+                    body: JSON.stringify(
+                        fixture.wire === "google" ? { model, contents: [msg] }
+                            : fixture.wire === "responses" ? { model, stream, input: [{ type: "message", ...msg }] }
+                            : fixture.wire === "anthropic" ? { model, stream, max_tokens: 1024, messages: [msg] }
+                            : { model, stream, messages: [msg] },
+                    ),
                 });
                 assert.equal(resp.status, 200, resp.ok ? undefined : await resp.text());
-                assert.match(resp.headers.get("x-bili-ack") ?? "", /^\d+$/);
                 if (!stream) {
                     const body: unknown = await resp.json();
                     assert.ok(body && typeof body === "object" && !Array.isArray(body));
@@ -276,7 +300,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         assert.equal(chunk.done, false, "first prose arrives before upstream completion");
                         head = chunk.prose.join("");
                     }
-                    const tag = checkRow(sid, head, first);
+                    const tag = checkCitation(head, first);
                     releaseTail();
                     if (cutAfterTextDone || cutWithHeldText || incompleteTerminal || cutAfterSecondary) {
                         releaseEof();
@@ -289,7 +313,8 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         assert.deepEqual(tail, cutAfterSecondary || cutWithHeldText ? [] : [tag + first + second]);
                         assert.equal(terminal, false);
                         const expected = cutAfterSecondary || cutWithHeldText ? first : first + second;
-                        checkRow(sid, tag + expected, expected);
+                        // cut turn: no terminal frame -> #4861 never captures it.
+                        checkRowAbsent(sid, tag + expected, expected);
                         return;
                     }
                     const tail: string[] = [];
@@ -300,7 +325,10 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                     }
                     if (terminalOmittingSecondPart) {
                         assert.deepEqual(tail, [second, tag + first, second]);
-                        checkRow(sid, tag + first + "\n" + second, first + "\n" + second);
+                        const omittedProjected = first + "\n" + second;
+                        // response.completed books the turn; response.incomplete does not (#8970).
+                        if (terminalOmittingSecondPart === "completed") checkRow(sid, tag + omittedProjected, omittedProjected);
+                        else checkRowAbsent(sid, tag + omittedProjected, omittedProjected);
                         releaseEof();
                         while (!(await read()).done) { /* drain */ }
                         return;
@@ -310,10 +338,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         assert.ok(tail.every((delta, index) => delta === longDeltas[index]), "all upstream deltas still reach the client");
                         const rid = refToIndex(LEADING_ACP_TAG_RE.exec(tag)![1]!);
                         const row = store.egressOpLogStore()?.egressStateView(sid).find((r) => r.rid === rid);
-                        assert.ok(row);
-                        const stored: string = JSON.parse(row.bytes).text;
-                        assert.ok(stored.startsWith(`${tag}\n${first}${longDeltas[0]}`));
-                        assert.ok(Buffer.byteLength(stored) <= HANDOFF_REPLY_MAX_BYTES);
+                        // oversized reply is discarded mid-stream; #8970 deferred
+                        // foldEarlyIntoRow no-ops, so no row is ever persisted.
+                        assert.equal(row, undefined, "an oversized reply is discarded and never persisted");
                         assert.deepEqual(citationOffsets, [[tag.length, tag.length + 5]]);
                         releaseEof();
                         while (!(await read()).done) { /* drain */ }
@@ -323,7 +350,8 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         assert.equal(tail.at(oversizedResponsesDone ? -1 : -2), first + second, "an oversized projection is not tagged");
                         if (oversizedResponsesDone) assert.equal(tail[0], tag + first + second, "the earlier accepted done frame keeps its tag");
                         const stored = oversizedResponsesError ? first : first + second;
-                        checkRow(sid, tag + stored, stored);
+                        // oversized projection discarded -> no persisted row.
+                        checkRowAbsent(sid, tag + stored, stored);
                         releaseEof();
                         while (!(await read()).done) { /* drain */ }
                         return;
@@ -360,7 +388,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             const resp = await fetch(`${base}/v1beta/models/${model}:streamGenerateContent`, {
                 method: "POST", signal: AbortSignal.timeout(5000),
                 headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": sid },
-                body: JSON.stringify({ model, x_bili_env: { v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "user", parts: [{ text: "hello" }] } }] } }),
+                body: JSON.stringify({ model, contents: [{ role: "user", parts: [{ text: "hello" }] }] }),
             });
             assert.equal(resp.status, 200, resp.ok ? undefined : await resp.text());
             const result = await resp.json() as Record<string, unknown>[];

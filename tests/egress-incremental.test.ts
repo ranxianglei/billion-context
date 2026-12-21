@@ -177,19 +177,6 @@ test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is 
         "the anchored element must BE the server reply (assistant), not a user quote");
 });
 
-test("probe: A#F3/B#6 — an envelope body (x_bili_env) never takes the incr arm", () => {
-    const body = openaiBody(
-        [
-            { role: "user", content: "hello" },
-            { role: "assistant", content: resContent(2, "world") },
-            { role: "user", content: "third" },
-        ],
-        { x_bili_env: { cmd: "append", anchorRid: 2, entries: [] } },
-    );
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null,
-        "the envelope lane has its own splice pipeline; incr must not arm on it");
-});
-
 test("probe: gates off / lane owned / small body / oversized tail -> null", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },

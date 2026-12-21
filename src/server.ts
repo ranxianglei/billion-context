@@ -2204,12 +2204,6 @@ export type Prepared = {
      *  count, for client-side watermark convergence). The relay's 2xx path
      *  merges them onto the upstream response headers. */
     responseExtraHeaders?: Record<string, string>;
-    /** Envelope (discussions/7978): the request's x_bili_env identity for the
-     *  egress_debug ids plane. The field is stripped from the outbound body during
-     *  prepare (never forwarded upstream), so the relay cannot regex it out of
-     *  the wire — the lane hands it over here. Identity only (cmd + anchorRid +
-     *  entry count), no message payloads. */
-     envDebug?: { cmd: "create" | "append"; anchorRid?: number; entries: number };
      /** #8100: the count of the CLIENT's original body msgid field
       *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
       *  the egress_debug ids plane. The field is stripped from the outbound
@@ -3323,6 +3317,33 @@ export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: s
     if (hasIds) delete p[MSG_IDS_BODY_FIELD];
     if (hasSeqs) delete p[MSG_SEQS_BODY_FIELD];
     log("debug", "stripped biliMsgIds/biliLedgerSeqs from verbatim forward (#6539)");
+    return Buffer.from(JSON.stringify(p), "utf8");
+}
+
+// #8994 envelope retirement (review F1): x_bili_env / x_bili_system are
+// bili-internal carriers. The envelope wire is retired, but a version-skewed
+// old client can still ship an envelope-only body, and a verbatim-forward
+// lane would relay those internal fields to the external upstream verbatim —
+// the #6539/#1757 contract ("bili-internal fields never reach the upstream")
+// demands the same scrub treatment the msgid carriers get. A body WITHOUT the
+// fields passes back byte-identical (same Buffer object), so #661's
+// fingerprinting contract is untouched in the normal case.
+export function scrubBiliEnvelopeFields(bodyBuffer: Buffer, log: (level: string, msg: string) => void): Buffer {
+    if (bodyBuffer.length === 0) return bodyBuffer;
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(bodyBuffer.toString("utf8"));
+    } catch {
+        return bodyBuffer;
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return bodyBuffer;
+    const p = parsed as Record<string, unknown>;
+    const hasEnv = Object.prototype.hasOwnProperty.call(p, "x_bili_env");
+    const hasSys = Object.prototype.hasOwnProperty.call(p, "x_bili_system");
+    if (!hasEnv && !hasSys) return bodyBuffer;
+    if (hasEnv) delete p["x_bili_env"];
+    if (hasSys) delete p["x_bili_system"];
+    log("debug", "stripped x_bili_env/x_bili_system from verbatim forward (envelope retired #8994 — internal fields never reach the upstream, #6539/#1757)");
     return Buffer.from(JSON.stringify(p), "utf8");
 }
 

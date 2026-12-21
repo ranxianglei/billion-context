@@ -1,5 +1,7 @@
 # Envelope client spec (discussions/7978)
 
+> **⚠️ RETIRED WIRE (#8994).** This spec describes the `x_bili_env` envelope wire protocol, which #8994 retired: the plugin channel now sends an ORDINARY body whose conversation is cut client-side to [anchor+delta] (anchor = the last `dir="res"` element), riding the same incremental server path as the proxy channel (rid de-dup + tailKey + deferred booking). The `x_bili_env` field, the minimal-body swap, the create/append/base handshake and the client ack state machine are all gone. This page is kept as a historical record of the retired contract — do NOT implement against it. The current client contract lives in `src/agent/envelope-attach.ts` (attach → [anchor+delta]) and `src/agent/envelope-client.ts` (res-tag anchor finder + fault observability).
+
 > **Status: normative, v5 (2026-11-30, owner ruling).** The single id protocol:
 > one conversation, one id space, one protocol — no parallel id channels, no
 > silent degrade. Server side: `docs/egress-plane.md` §envelope +

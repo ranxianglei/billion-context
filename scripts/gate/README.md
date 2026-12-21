@@ -59,8 +59,11 @@ the in-container lane registry), `turnTimeoutMs`, `agents` (Lane P set),
 gate's bili.json — writes `rollout.features.egressPlane=true`; `storage.snapBase`
 was retired in bc51c9445 and the plane has no per-protocol cohort, so any
 on-value turns the whole plane on; absent/`"off"` = off, byte-identical gate;
-for candidate-branch verification, e.g. #6785).
-The **C (cache)** lane is the exception: it is anonymous by design (#309 prefix-affinity — its pi host loads no bili plugin, so no identity header can exist), and ruling c83607bbb (#8674) refuses anonymous requests while the egress plane is ON, so `cache-lanes.mjs` pins `rollout.features.egressPlane=false` at the config tier regardless of `snapBase` (the egress-gated features go inert with the plane off; details in the script). `laneScript` (P lanes only: force a
+for candidate-branch verification, e.g. #6785). (The x_bili_env envelope lane —
+`rollout.features.pluginEnvelope` / `GATE_ENVELOPE` — was retired with the
+envelope wire protocol, #8994: the plugin now rides the [anchor+delta]
+incremental path under the egress plane alone, so there is no separate
+envelope feature to ride along with `snapBase` or force.) The **C (cache)** lane is the exception: it is anonymous by design (#309 prefix-affinity — its pi host loads no bili plugin, so no identity header can exist), and ruling c83607bbb (#8674) refuses anonymous requests while the egress plane is ON, so `cache-lanes.mjs` pins `rollout.features.egressPlane=false` at the config tier regardless of `snapBase` (the egress-gated features go inert with the plane off; details in the script). `laneScript` (P lanes only: force a
 specific harness-script copy, e.g. the bundled `/gate-tools/plugin-lanes.mjs` —
 needed when the candidate checkout predates a harness fix; default is the
 candidate's OWN `scripts/gate/plugin-lanes.mjs`, bundled copy as fallback),
@@ -75,14 +78,15 @@ are only half the proof — the evidence table must record them. Every P lane,
 with the egress plane on, additionally opens the lane's SQLite store
 (`XDG_DATA_HOME/<data-dir>/sessions/index.db`, the unified store that also
 holds the sessions) and asserts on the `egress_debug` rows (ONE row per
-forwarded request): a native lane must carry the `x-bili-plugin-conversation`
-identity header in its rows' `inc_headers` (client→bili as received). The
-x_bili_env envelope protocol was retired (#9019) — the server no longer
-parses it — so there is no envelope body to demand in the rows; the plugin
-identity header is the host-side evidence that remains. Prefix lanes assert
-row presence only (no host-side plugin to attach the identity header). The
-`egress_debug` table exists only with the egress plane on (KDD #25 7-table
-creation gate), so a missing table in a snapbase run is a real failure.
+forwarded request): a native lane must show, on some row, the
+`x-bili-plugin-conversation` identity header in `inc_headers` (client→bili
+as received). The x_bili_env envelope wire protocol was retired (#8994) —
+the plugin rides the [anchor+delta] incremental path under the egress plane
+alone — so `ids` no longer carries `body.x_bili_env` / `resp.x-bili-ack` and
+there is no envelope lane to assert; prefix lanes assert row presence only
+(no host-side plugin). The `egress_debug` table exists only with the egress
+plane on (KDD #25 7-table creation gate), so a missing table in a snapbase
+run is a real failure.
 
 Concurrency: the P (plugin) and R (restart) lanes run SIDE BY SIDE by default
 (their agents are fully isolated — per-lane recorder ports, XDG dirs, port

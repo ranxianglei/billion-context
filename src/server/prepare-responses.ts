@@ -311,17 +311,12 @@ export async function prepareResponses(
         // fold coverage, and byte-stable verbatim re-emission) for EVERY
         // client, not just plugin/codex; the head prefix still hoists into
         // systemParts for strict single-system upstreams (#377).
-        // Plugin envelope (discussions/7978, 4-lane) — MINIMAL BODY: an
-        // envelope session's body carries ONLY x_bili_env + model + scalars
-        // (+ x_bili_system) — NO vendor `input`. Entries are RESPONSES wire
-        // items (message items + function_call / function_call_output typed
-        // items — the wire is item-native, so the converter flows them all
-        // through the normal path). Splice at the WIRE level:
-        // create = the entries; append = the ledger's OWN rows up to and
-        // including the anchor (coreToResponses rebuilds each core's run
-        // byte-exact) + the tail. x_bili_system becomes parsed.instructions
-        // (the lane's native system carrier). Legacy bodies (input present)
-        // flow through untouched.
+        // Plugin envelope (discussions/7978) — RETIRED (#8994): the x_bili_env
+        // minimal-body splice is gone. The responses lane rides the #8966
+        // incremental resend below: the body re-sends the full conversation, the
+        // probe locates the last server-reply (res) rid anchor and decodes only
+        // the delta tail, and the authoritative prefix is rebuilt from the
+        // ledger. Legacy bodies (input present) flow through untouched.
         // RECORD form override: the #8966 incremental arm below sets this from
         // the ledger prefix + decoded tail (responses outbound is wire-
         // projection-driven, so the prefix must ride the wire).

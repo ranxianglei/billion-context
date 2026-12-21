@@ -1,5 +1,7 @@
 # Envelope / incremental-turn test plan
 
+> **⚠️ PARTLY RETIRED (#8994).** The `x_bili_env` envelope half of this plan (the create/append/base commands, the minimal-body swap, the client ack state machine, and the envelope-specific test files it references) is retired: the plugin channel now sends an ordinary [anchor+delta] body. The incremental-turn half (rid de-dup, tailKey, deferred booking, the [anchor+delta] truncation) remains. Test files referenced below that no longer exist (envelope-unit / envelope-forwarded-body / envelope-ack-gating / envelope-e2e) were removed with the wire. Read `tests/issue8994-incremental-client.test.ts` for the current client contract.
+
 > **Status: working test plan (2026-12-15).** Covers the egress-plane envelope
 > protocol end to end: all four wire lanes, both envelope commands (`create` /
 > `append`), every attach path (envelope / legacy stamp / plain proxy), every
