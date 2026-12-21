@@ -50,7 +50,7 @@
 
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EgressConcurrentWriteError, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
@@ -399,15 +399,15 @@ export function resolveEgressAuthority(args: {
     // refreshing the row forever: title/origin/label never land or go stale
     // (the field report: a pi thinking session whose title stayed NULL while
     // its flow rows accumulated). Idempotent upsert = self-healing +
-    // updated_at keeps the sessions row fresh. Best-effort: a failure
-    // degrades to the existing fallback (isEgressOnSession probes
-    // egress_flow directly) — it never fails the request.
+    // updated_at keeps the sessions row fresh. 2026-12-22 (rule 0): NO
+    // best-effort degrade — a failed upsert propagates and fails the request
+    // loudly; the isEgressOnSession egress_flow probe is not a fallback.
     if (armed || session.metadata["egressAuthority"] === true) {
-        try {
+        // 2026-12-22 (rule 0 — 兜底移除): a failed identity upsert is a loud
+        // fault, not a best-effort degrade. It propagates and fails the request
+        // so broken persistence surfaces immediately, instead of leaving the
+        // session invisible to list/GC/load after a restart behind a warn.
         st.ensureEgressIdentity?.(buildEgressIdentityInput(session));
-        } catch (err) {
-            log("warn", `[${sessionId}] egress: identity row upsert failed (best-effort; the egress_flow probe still covers identity): ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
-        }
     }
     if (!armed) {
         // Record-only turn: the lane's own core is written as-is and served
@@ -613,12 +613,11 @@ export function recordEgressTurnSafely(
         if (err instanceof EgressStateCorruptError) {
             throw err;
         }
-        if (err instanceof EgressConcurrentWriteError) {
-            args.log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
-        } else {
-            args.log("warn", `[${sessionId}] egress op-log recording skipped this turn (record failed — the log will not advance until the corruption is resolved; this turn keeps the lane's own outbound): ${String(err)}`);
-        }
-        return null;
+        // 2026-12-22 (rule 0 — 兜底移除): NO silent skip. A concurrent write or
+        // any other recording failure propagates loudly (server.ts maps the
+        // thrown fault to a 500) instead of dropping this turn's rows and
+        // leaving the flow unadvanced. The turn is never silently lost.
+        throw err;
     }
 }
 

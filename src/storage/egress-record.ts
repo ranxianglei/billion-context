@@ -48,7 +48,7 @@
  */
 
 import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
-import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
@@ -1402,31 +1402,18 @@ export function appendEgressTurnBatch(args: {
     const foldPlan = computeFoldBlockPlan(store, sessionId, ledger);
     if (ops.length === 0 && foldPlan === null) return prev;
     if (foldPlan === undefined) {
-        // Block plane unreadable: the message batch still lands (a corrupt
-        // block table must not brick the message plane); the ledger re-diffs
-        // from the stored replica next turn — the warn already fired in the
-        // plan computation.
+        // Legacy store with no block plane (egressBlockView absent): the message
+        // batch is the whole log — record it alone. (2026-12-22 rule 0: the old
+        // "block ledger unreadable → message-only, self-heals next turn" degrade
+        // is GONE; computeFoldBlockPlan now propagates a read/diff failure loudly.)
         if (ops.length === 0) return prev;
         return store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
     }
-    try {
-        return appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan);
-    } catch (err) {
-        if (foldPlan !== null && err instanceof EgressBlockCorruptError) {
-            // The block batch itself is corrupt (duplicate I / U·D on a
-            // missing target): the whole fold transaction rolled back —
-            // retry the message batch alone (the guard still passes: nothing
-            // moved). The block plane self-heals next turn's diff, exactly
-            // as the legacy best-effort path did.
-            loggerLog(
-                "warn",
-                `[storage] egress session=${sessionId}: fold degraded to message-plane-only (block batch rejected; self-heals next turn): ${String(err)}`,
-            );
-            if (ops.length === 0) return prev;
-            return store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
-        }
-        throw err;
-    }
+    // 2026-12-22 (rule 0 — 兜底移除): NO message-plane-only degrade on a corrupt
+    // block batch. appendFold is the single write path — a rejected block batch
+    // (duplicate I / U·D on a missing target) is a bug; rethrow loudly instead of
+    // silently retrying the message batch alone and "self-healing" next turn.
+    return appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan);
 }
 
 /** Record-at-generation seam: persist a server-generated assistant response
@@ -1504,14 +1491,14 @@ export function recordEgressGenerationOrphanEx(args: {
     for (const op of ops) {
         if (op.type === "I" && op.rid > 0) {
             let tag: string | null = null;
-            try {
-                const rec = JSON.parse(op.bytes) as { text?: unknown };
-                if (typeof rec.text === "string") {
-                    const m = LEADING_ACP_TAG_RE.exec(rec.text);
-                    if (m !== null) tag = m[0];
-                }
-            } catch {
-                // tag extraction is best-effort; the rid is the contract.
+            // 2026-12-22 (rule 0 — 兜底移除): the op bytes were just appended and
+            // MUST be valid JSON. A parse failure is a record-side bug, not a
+            // best-effort degrade — propagate it loudly instead of silently
+            // returning a null tag and hiding the corruption.
+            const rec = JSON.parse(op.bytes) as { text?: unknown };
+            if (typeof rec.text === "string") {
+                const m = LEADING_ACP_TAG_RE.exec(rec.text);
+                if (m !== null) tag = m[0];
             }
             return { rid: op.rid, tag };
         }
@@ -1640,23 +1627,18 @@ function computeFoldBlockPlan(
     ledger: EgressBlockLedgerInput,
 ): EgressFoldBlockWrite | null | undefined {
     if (typeof store.egressBlockView !== "function") return undefined;
-    try {
-        // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
-        // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves. #9052: resolution reads the kernel's
-        // proven coverage coords (block.startSeq/endSeq) — no id parsing.
-        const prev = store.egressBlockView(sessionId);
-        const current = buildEgressBlockSnapshots(ledger, prev);
-        const ops = diffBlockSet(prev, current);
-        if (ops.length === 0) return null;
-        return { ops, kstateJson: serializeKstateResidual(ledger.state) };
-    } catch (err) {
-        loggerLog(
-            "warn",
-            `[storage] egress session=${sessionId}: block ledger unreadable this turn (message plane still recorded; self-heals next turn): ${String(err)}`,
-        );
-        return undefined;
-    }
+    // 2026-12-22 (rule 0 — 兜底移除): NO "block ledger unreadable → message-only,
+    // self-heals next turn" degrade. A block ledger that cannot be read/diffed is
+    // a bug — propagate loudly instead of silently dropping the block plane.
+    // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
+    // an existing block CARRIES its stored startSeq/endSeq forward; only
+    // a fresh block (I) resolves. #9052: resolution reads the kernel's
+    // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+    const prev = store.egressBlockView(sessionId);
+    const current = buildEgressBlockSnapshots(ledger, prev);
+    const ops = diffBlockSet(prev, current);
+    if (ops.length === 0) return null;
+    return { ops, kstateJson: serializeKstateResidual(ledger.state) };
 }
 
 /** #7664 (PR-A): the egress-on twin of the unified-leg block recorder
