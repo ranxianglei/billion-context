@@ -522,11 +522,14 @@ export function egressTruncationRids(state: CompressionState | undefined): Reado
  * Authority above), so what gets recorded is the KERNEL'S OUTPUT — and the
  * return is the stamped view the tables now hold (the lane serves it back
  * through rebuildCoreFromLog), not a core. The ladder: identity fault → 400
- * envelope reject (the client lost its ids);
- * invariant fault → loud 500 (server-side regression); concurrent write /
- * corrupt point → warn + skip this turn (null = the lane keeps its own
- * core; the flow does not advance). ORDER MATTERS: record BEFORE any
- * serve-from-log — the served view must contain THIS turn's row. */
+ * envelope reject (the client lost its ids); invariant / corrupt /
+ * concurrent-write / any other recording fault → rethrown loudly (rule 0,
+ * 2026-12-22: there is NO warn-and-skip-this-turn any more — the turn's rows
+ * are never dropped behind a warn). Whether a rethrown fault becomes a loud
+ * 500 or a lane-level warn-and-forward depends on the CALLING lane's outer
+ * catch (named record faults are rethrown there; the generic tail is still a
+ * lane fallback pending the batch-2 owner decision). ORDER MATTERS: record
+ * BEFORE any serve-from-log — the served view must contain THIS turn's row. */
 export function recordEgressTurnSafely(
     st: EgressOpLogStore,
     sessionId: string,
@@ -569,7 +572,7 @@ export function recordEgressTurnSafely(
           * save() flushes it at res-done). */
         deferTo?: Parameters<typeof recordEgressTurn>[0]["deferTo"];
     },
-): EgressViewRow[] | null {
+): EgressViewRow[] {
     try {
         return recordEgressTurn({
             store: st,
@@ -614,9 +617,11 @@ export function recordEgressTurnSafely(
             throw err;
         }
         // 2026-12-22 (rule 0 — 兜底移除): NO silent skip. A concurrent write or
-        // any other recording failure propagates loudly (server.ts maps the
-        // thrown fault to a 500) instead of dropping this turn's rows and
-        // leaving the flow unadvanced. The turn is never silently lost.
+        // any other recording failure propagates OUT of this function instead of
+        // dropping this turn's rows and leaving the flow unadvanced. NOTE: this
+        // function no longer swallows; whether the caller turns the throw into a
+        // loud 500 or logs-and-forwards is the CALLING lane's outer-catch policy
+        // (see prepare-{google,anthropic,responses}.ts) — a batch-2 owner call.
         throw err;
     }
 }
@@ -1020,7 +1025,7 @@ export function recordEgressReply(
     } catch (err) {
         // #8856 (review P1): the owner's citation-tag assertion is a hard fault —
         // never degrade it to a warn line on the response path. Same rule as
-        // recordEgressTurnSafely's rethrow (:776): the row must not land untagged.
+        // recordEgressTurnSafely's rethrow ladder: the row must not land untagged.
         // Log it first, then rethrow — the throw silences every downstream warn,
         // and a silent invariant fault is the one thing we must not ship (review
         // P1-1: observability must not regress when the fault is loud).

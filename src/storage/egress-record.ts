@@ -1357,7 +1357,8 @@ export function recordEgressTurn(args: {
 /**
  * #8970: the append half of recordEgressTurn, extracted verbatim so the
  * deferred flush (save() at res-done) runs the IDENTICAL write path — same
- * CAS guard, same fold write, same block-corrupt degradation ladder. The
+ * CAS guard, same fold write, same loud-failure contract (rule 0, 2026-12-22:
+ * a corrupt block batch rethrows, there is NO message-plane-only degrade). The
  * deferred path buffers the batch instead of calling this at prepare time;
  * save() calls it when the turn's res reaches done.
  */
