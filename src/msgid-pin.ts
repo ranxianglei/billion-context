@@ -11,21 +11,18 @@
 // RETIRE (#8279 §8.3, deferred): `biliMsgIds` (and the x-bili-msg-ids header,
 // pf-channel.ts) is the LEGACY carrier for the eg-on-off installs. Once the
 // envelope is the id protocol (eg-on GA), these carriers are removed and the
-// envelope's envelopePinHandoff is the sole transport. Removal is deferred
+// envelope is the sole transport. Removal is deferred
 // because deleting them now would yank identity out from under every default
 // (eg-on-off) install; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.3.
 //
-// RETIRE POINTER (#8552 envelope_required rebuild, 2026-12-14): the
-// envelope_required refinement (src/server/envelope.ts
-// assertEnvelopeRequiredForRecord + src/server/egress-lane-io.ts) exempts a
-// turn from the 400 when it carries ANY client id channel — the envelope
-// (`hasEnvelope`) OR `biliMsgIds` (`hasMsgIds`). `biliMsgIds` is therefore a
-// LIVE input to that exemption while the legacy carrier exists. When this
-// carrier is retired, drop the `hasMsgIds` input (and its lane wiring in
-// prepare-*.ts) so the exemption keys on the envelope alone — do NOT delete
-// the refinement itself, and do NOT let the retirement silently turn the
-// exemption into "must have envelope" for the transitional installs that still
-// stamp biliMsgIds (that would 400 every incremental-lane re-entry turn).
+// RETIRE POINTER (#8964, 2026-12-20): the envelope_required refinement
+// (#8552, assertEnvelopeRequiredForRecord + its hasMsgIds/hasEnvelope
+// exemption) was REMOVED. A plugin/proxy turn carrying no envelope is no
+// longer 400'd ("envelope_required"); it is served through the same
+// seam/record path as every other turn. `biliMsgIds` (MSG_IDS_BODY_FIELD)
+// is still a LIVE identity carrier (incremental-lane.ts / prepare-google.ts /
+// identity-harvest.ts), but it no longer keys a 400 gate — retiring it has
+// no interaction with one.
 
 import type { BiliMessage } from "acp-kernel/wire";
 

@@ -5,7 +5,6 @@ import {
     type CoreMessage,
 } from "acp-kernel";
 import type { HandoffReply } from "../server/handoff-response.js";
-import { egressStreamTagString } from "../server/handoff-response.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { estimateWireOverhead } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
@@ -418,13 +417,6 @@ export interface ExtractedTextTriggers {
  */
 export interface ParseStreamOpts {
     upstreamSignsThinking?: boolean;
-    // #8751: one-shot streaming rid stamp. The adapter calls this at the point
-    // it builds the turn's FIRST visible text frame and prepends the returned
-    // tag to the frame's wire text (the event's delta stays clean — the tag is
-    // wire-only, reply recording and round-2 rebuilds must never see it).
-    // Returns null once the stamp is used, or when no rid is available (egress
-    // plane off, empty view). Raw-less round-2+ text is stamped by the loop.
-    getReplyStampTag?: () => string | null;
 }
 
 export interface CompressLoopAdapter {
@@ -435,6 +427,15 @@ export interface CompressLoopAdapter {
     ): Record<string, unknown>;
     parseStream(upstream: ReadableStream<Uint8Array>, round: number, opts?: ParseStreamOpts): AsyncGenerator<ParsedStreamEvent>;
     emitText(delta: string): Buffer;
+    // #8920: block/item-structured wires (anthropic, responses) assemble content
+    // by block/item index, so a fresh emitText(tag) block would render AFTER the
+    // text. This splices the record-time acp tag into the FIRST text delta frame so
+    // it leads that block/item. Returns the modified frame, or null when `frame` is
+    // not a splicable text delta (the caller then falls back to emitText). Stateless
+    // wires (openai, google) omit it — their emitText(tag) leading frame already
+    // renders first by arrival order.
+    spliceTagIntoFirstText?(tag: string, frame: Buffer): Buffer | null;
+    citeTextSnapshot?(frame: Buffer): Buffer;
     emitReasoning?(delta: string): Buffer;
     emitToolCall(call: ToolCallEmit): Buffer;
     emitMarker(toolName: string, result: string): Buffer;
@@ -568,29 +569,6 @@ export async function* runCompressLoop(
         if (replyKind !== kind) replyPart++;
         replyKind = kind;
         ctx.reply?.append(`part_${replyPart}`, kind, text);
-    };
-    // #8751: the streaming rid stamp — one-shot per turn. The FIRST visible text
-    // frame carries the acp tag (wire-only; every recorded byte stays clean),
-    // because suffix stamping is impossible: raw passthrough already forwarded
-    // the upstream's finish + [DONE] before save() runs. The first caller wins —
-    // the adapter builds the frame for raw rounds (it calls this via
-    // ParseStreamOpts.getReplyStampTag), the loop itself stamps raw-less round-2+
-    // text. replyPart at call time = the parts fed BEFORE this text part; each
-    // claims one rid ahead of the flow frontier at save(), so the prediction
-    // (peekStreamTagRid) is exactly that offset.
-    let streamStampTag: string | null | undefined;
-    const takeStreamStampTag = (): string | null => {
-        // The stamp rides EXACTLY ONE frame: the first caller gets it (or null
-        // when no rid is available), every later caller gets null — returning
-        // the cached tag would re-stamp every frame of the turn.
-        if (streamStampTag !== undefined) return null;
-        streamStampTag = null;
-        const rid = ctx.reply?.peekStreamTagRid(replyPart) ?? null;
-        if (rid !== null) {
-            ctx.reply?.noteStreamTag(rid);
-            streamStampTag = egressStreamTagString(rid);
-        }
-        return streamStampTag;
     };
     let activeClearTimer: (() => void) | null = null;
     let currentUpstream = upstream;
@@ -884,6 +862,44 @@ export async function* runCompressLoop(
     };
 
     try {
+        // #8920 (early mint — no end-of-turn buffer): the record-time acp tag
+        // (tag number == the flow-table rid) is minted at the FIRST text chunk
+        // (reply.mintEarly records a partial row), so the tag can be spliced
+        // onto the first text frame and yielded IN REAL TIME — the client gets
+        // content as it streams instead of waiting for the whole turn (the old
+        // design buffered every frame until save() ran at end-of-turn, which
+        // held the first byte for the entire generation). save() later folds
+        // the FULL reply into that same row (updateEgressOrphanRowBytes — same
+        // rid), and the finally block folds it for turns that never reach save()
+        // (truncated / aborted / errors), so the row the wire tag points at
+        // always ends up holding what the client saw.
+        let firstTextFrameSent = false;
+        // Yield one text wire frame in real time. On the turn's FIRST text frame:
+        // mint the rid early, then land the tag either INSIDE this frame's body
+        // (block/item-structured wires — anthropic, responses — where a fresh
+        // leading frame would assemble AFTER the text) or as a leading frame
+        // (stateless wires — openai, google — arrival order is render order).
+        // A null mint (egress plane off / no store / a transient recording fault)
+        // yields the frame untagged and leaves firstTextFrameSent false so the NEXT
+        // text frame retries — a single transient fault must not stream the whole
+        // turn untagged while save() still records a tagged row (the wire would
+        // silently lose the rid). A permanent null (egress plane off) retries cheaply
+        // and stays untagged, which is correct: there is no row to point at.
+        function* emitTextFrameLive(frame: Buffer): Generator<Buffer, void, undefined> {
+            if (!firstTextFrameSent) {
+                const tag = ctx.reply?.mintEarly() ?? null;
+                if (tag !== null && tag !== "") {
+                    firstTextFrameSent = true;
+                    const spliced = adapter.spliceTagIntoFirstText ? adapter.spliceTagIntoFirstText(tag, frame) : null;
+                    if (spliced !== null) {
+                        yield spliced;
+                        return;
+                    }
+                    yield adapter.emitText(tag);
+                }
+            }
+            yield frame;
+        }
         for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
             if (signal?.aborted) break;
             let assistantText = "";
@@ -971,7 +987,7 @@ export async function* runCompressLoop(
                 // stateful bytes. Tell the adapter whether this upstream is known to
                 // sign thinking, so it can keep round-2 thinking off the wire until
                 // the signature makes it valid (see ParseStreamOpts).
-                const parseOpts: ParseStreamOpts = { upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn, getReplyStampTag: takeStreamStampTag };
+                const parseOpts: ParseStreamOpts = { upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn };
                 for await (const ev of adapter.parseStream(currentUpstream, round, parseOpts)) {
                     if (signal?.aborted) break;
                     if (ev.kind === "text") {
@@ -984,15 +1000,14 @@ export async function* runCompressLoop(
                         tp.text += ev.delta;
                         if (!ctx.textProtocol && (ev.raw || ev.rawHandled)) {
                             recordReplyText("text", ev.delta);
-                            if (ev.raw) yield fwd(ev.raw, true);
+                            if (ev.raw) {
+                                yield* emitTextFrameLive(fwd(ev.raw, true));
+                            }
                         } else if (!ctx.textProtocol && round > 1 && ev.delta.length > 0) {
-                            // #8751: raw-less round-2+ text — the loop stamps the
-                            // wire frame itself (the adapter had no frame to stamp).
-                            // Take the stamp BEFORE recordReplyText: the prediction
-                            // needs replyPart as it stands before this part is fed.
-                            const stamp = takeStreamStampTag();
+                            // raw-less round-2+ text — rebuild the wire frame from
+                            // the delta (the adapter had no frame of its own).
                             recordReplyText("text", ev.delta);
-                            yield fwd(adapter.emitText(stamp !== null ? stamp + ev.delta : ev.delta), true);
+                            yield* emitTextFrameLive(fwd(adapter.emitText(ev.delta), true));
                         }
                     } else if (ev.kind === "reasoning") {
                         assistantReasoning += ev.delta;
@@ -1070,7 +1085,7 @@ export async function* runCompressLoop(
                         // the attempt ends, not per forwarded byte.
                         if (ev.thinkingStart) unsignedThinkingOnWire = true;
                         if (round === 1 || !ev.firstRoundOnly) {
-                            yield fwd(ev.chunk, false, ev.stateless === true);
+                            yield fwd(adapter.citeTextSnapshot?.(ev.chunk) ?? ev.chunk, false, ev.stateless === true);
                         }
                     }
                 }
@@ -1434,7 +1449,7 @@ export async function* runCompressLoop(
 
             if (ctx.textProtocol && resolvedText.length > 0) {
                 recordReplyText("text", resolvedText);
-                yield adapter.emitText(resolvedText);
+                yield* emitTextFrameLive(adapter.emitText(resolvedText));
             }
 
             let realCalls = 0;
@@ -1734,15 +1749,21 @@ export async function* runCompressLoop(
                     const detail = streamError !== undefined ? `upstream stream error: ${streamError}` : "no completion event";
                     const msg = `upstream stream truncated (${detail}; round ${round}, ${partialText} text chars + ${partialReasoning} reasoning chars received)`;
                     ctx.log(`[acp-loop] round ${round}: ${msg}`);
+                    // #8920: frames already went out in real time; the finally
+                    // block folds whatever streamed into the early row.
                     yield adapter.emitError(msg);
                     return;
                 }
+                // #8920: save() folds the FULL reply into the early-minted row
+                // (same rid the wire already carries); the tag went out in real
+                // time at the first text frame — nothing left to flush here.
                 if (!truncatedDone && streamError === undefined && finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error" && !signal?.aborted) ctx.reply?.save();
                 // A passthrough round already streamed the upstream's own finish
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
                 // regenerated completion would duplicate them.
                 if (!suppressCompletion) {
-                    yield adapter.emitCompletion({ finishReason, usage, terminalExtra });
+                    const completion = adapter.emitCompletion({ finishReason, usage, terminalExtra });
+                    yield adapter.citeTextSnapshot?.(completion) ?? completion;
                 }
                 return;
             }
@@ -1752,6 +1773,8 @@ export async function* runCompressLoop(
             if (round >= MAX_LOOP_ROUNDS) {
                 ctx.log(`[acp-loop] round ${round} hit MAX_LOOP_ROUNDS; completing gracefully`);
                 loggerLog("warn", `[acp-loop] loop limit (${MAX_LOOP_ROUNDS}) reached; completing gracefully`);
+                // #8920: frames already streamed; the finally block folds the
+                // streamed state into the early row (save() does not run here).
                 yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                 return;
             }
@@ -1799,6 +1822,8 @@ export async function* runCompressLoop(
                         : "receipt channel unavailable (" + ([threadContinue ? "threads-delta" : null, ctx.visibilityMarkers === false ? "visibility markers off" : null].filter(Boolean).join(", ")) + ")";
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round (${why}); completing after ${round} round(s) instead of re-requesting (#156/#4186/#5220)`);
                     loggerLog("warn", `[acp-loop] failed compress/decompress round at round ${round}; breaking early (${why}) (#156/#4186/#5220)`);
+                    // #8920: frames already streamed; the finally block folds the
+                    // streamed state into the early row (save() does not run here).
                     yield adapter.emitCompletion({ finishReason: "length", usage, terminalExtra });
                     return;
                 }
@@ -1912,6 +1937,8 @@ export async function* runCompressLoop(
                         const msg = `${note}the follow-up request to the model failed (${TRANSPORT_FAILURE_LABELS[kind]}) before any response — your context is intact, resend your last message to continue`;
                         ctx.log(`[acp-loop] round ${round}: re-request transport failure (${kind}); ending turn in-band instead of throwing (#1453)`);
                         loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy)}`);
+                        // #8920: frames already streamed; the finally block folds
+                        // the streamed state into the early row.
                         yield adapter.emitError(msg);
                         return;
                     }
@@ -1940,12 +1967,16 @@ export async function* runCompressLoop(
                 const suffix = e.attempts > 1 ? ` after ${e.attempts} attempt(s)` : "";
                 ctx.log(`[acp-proxy: compress loop upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}]`);
                 loggerLog("error", `[acp-loop] upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}`);
+                // #8920: frames already streamed; the finally block folds the
+                // streamed state into the early row.
                 yield adapter.emitError(`upstream error ${e.status}${suffix}: ${e.body.slice(0, 200)}`);
                 return;
             }
 
             if (!respResult.response.body) {
                 respResult.clearTimer();
+                // #8920: frames already streamed; the finally block folds the
+                // streamed state into the early row.
                 yield adapter.emitError(`upstream error ${respResult.response.status}: empty response body`);
                 return;
             }
@@ -1957,6 +1988,17 @@ export async function* runCompressLoop(
         // Consumer return or a parser throw can bypass the per-attempt cleanup.
         // Adapters have released their readers; cancelling a closed body is a no-op.
         void currentUpstream.cancel().catch(() => {});
+        // #8920 (early mint): turns that never reach save() — truncated, aborted,
+        // MAX_LOOP_ROUNDS, upstream/transport errors — would otherwise leave the
+        // early row holding only the FIRST chunk's text while the client saw the
+        // whole stream. Fold whatever streamed into that row here (best-effort;
+        // foldEarly no-ops when save() already folded or nothing was minted).
+        try {
+            ctx.reply?.foldEarly();
+        } catch {
+            // A recording fault never breaks the response path; foldEarly already
+            // logs the loud citation-assertion case itself.
+        }
         // #2701: anthropic Threads — persist every response id observed this
         // turn (round 1's message_start id first, then one per internal
         // round) so an inbound continue targeting an id the PROXY itself

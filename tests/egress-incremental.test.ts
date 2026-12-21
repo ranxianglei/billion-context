@@ -1,0 +1,761 @@
+// #8966 egress-plane incremental-resend arm — rid-anchored.
+//
+// Covers the probe (rid anchor location + role/uniqueness/envelope/identity
+// gates) and the ledger assembly (seed-from-ledger + decoded tail), for all
+// four wire protocols. The anchor is the server-issued ACP rid tag the client
+// echoed back — NEVER a byte prefix. The probe's eligibility gates (lane, size,
+// identity, anchor presence) return null so the request takes its normal
+// full-parse path; once the incremental path is ENGAGED, a failure to assemble
+// throws IncrementalResendError — there is NO silent full-parse fallback
+// (AGENTS.md rule 0).
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { acpTag, indexToRef } from "acp-kernel";
+import type { BiliMessage } from "acp-kernel/wire";
+import {
+    probeIncrResend,
+    IncrementalResendError,
+    assembleIncrementalView,
+    tryAssembleIncrView,
+    incrArrayKey,
+    INCR_MIN_BODY_BYTES,
+    INCR_MAX_TAIL_ELEMENTS,
+    type IncrGate,
+    type IncrProbeHit,
+} from "../src/server/egress-incremental.ts";
+import { egressAppendTurn, egressFlowWalkBack, egressStateAt, egressStateRead } from "../src/storage/egress-state.ts";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { migrateSchema } from "../src/storage/schema.ts";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+process.env.BILI_PERSIST_ZSTD = "0";
+const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-incr-hermetic-"));
+process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
+process.env.BILI_STORAGE_UNIFIED = "legacy";
+
+const LOG = (): ((level: string, msg: string) => void) => () => {};
+type Proto = "openai" | "anthropic" | "google" | "responses";
+
+// --- body builders -----------------------------------------------------------
+
+/** The record-time res citation tag exactly as stampEgressOpCitations mints
+ *  it: acpTag(indexToRef(rid), tokens, type, undefined, "res") + "\n" + body. */
+function resContent(rid: number, text: string, tokens = 1): string {
+    return acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + "\n" + text;
+}
+
+function openaiBody(messages: unknown[], extra: Record<string, unknown> = {}): string {
+    return JSON.stringify({ model: "test-model", messages, ...extra });
+}
+function anthropicBody(messages: unknown[], extra: Record<string, unknown> = {}): string {
+    return JSON.stringify({ model: "test-model", max_tokens: 64, messages, ...extra });
+}
+function googleBody(contents: unknown[], extra: Record<string, unknown> = {}): string {
+    return JSON.stringify({ model: "test-model", contents, ...extra });
+}
+function responsesBody(input: unknown[], extra: Record<string, unknown> = {}): string {
+    return JSON.stringify({ model: "test-model", input, ...extra });
+}
+
+/** A user turn element in the protocol's wire shape. */
+function userEl(p: Proto, text: string): unknown {
+    if (p === "google") return { role: "user", parts: [{ text }] };
+    if (p === "anthropic") return { role: "user", content: [{ type: "text", text }] };
+    return { role: "user", content: text };
+}
+/** A server-reply element carrying a value-start res citation tag. The role is
+ *  the protocol's server-reply role (model on google, assistant elsewhere) so
+ *  anchorElementIsServerReply accepts it. */
+function resEl(p: Proto, rid: number, text: string): unknown {
+    const tag = resContent(rid, text);
+    if (p === "google") return { role: "model", parts: [{ text: tag }] };
+    if (p === "anthropic") return { role: "assistant", content: [{ type: "text", text: tag }] };
+    return { role: "assistant", content: tag };
+}
+function bodyFor(p: Proto, els: unknown[], extra: Record<string, unknown> = {}): string {
+    if (p === "openai") return openaiBody(els, extra);
+    if (p === "anthropic") return anthropicBody(els, extra);
+    if (p === "google") return googleBody(els, extra);
+    return responsesBody(els, extra);
+}
+
+const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
+    protocol: "openai",
+    hasIdentity: true,
+    pfOwned: false,
+    responsesCompact: false,
+    ...over,
+});
+
+// --- probeIncrResend: anchor location ----------------------------------------
+
+test("probe: openai locates the last value-start res tag as the rid anchor", () => {
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "hit expected");
+    assert.equal(r.hit.anchorRid, 2);
+    assert.equal(r.hit.anchorIndex, 1);
+    assert.equal(r.hit.total, 3);
+    assert.equal(r.hit.arrayKey, "messages");
+    assert.equal(r.hit.protocol, "openai");
+    assert.equal(r.hit.bodySystemText, "", "no leading system in the body");
+    // synth carries the decoded scalars, conversation array = null marker
+    assert.equal(r.synth.model, "test-model");
+    assert.equal(r.synth.messages, null);
+});
+
+test("probe: a model echo of a res tag mid-text is NOT an anchor (value-start only)", () => {
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        // a later element whose text MENTIONS a res tag mid-text (preceded by a
+        // space, not the opening quote) — must be skipped, not taken as anchor
+        { role: "user", content: `look at <acp dir="res" tokens="1" type="assistant">m00009</acp> inline` },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null);
+    assert.equal(r.hit.anchorRid, 2, "the mid-text echo (rid 9) must not win over the value-start tag (rid 2)");
+    assert.equal(r.hit.anchorIndex, 1);
+});
+
+test("probe: no res tag -> null (legacy full parse)", () => {
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: "third" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
+});
+
+test("probe: a dir=req tag is not an anchor (only res replies anchor)", () => {
+    const reqTag = acpTag(indexToRef(3), 1, "user", undefined, "req") + "\n" + "hello";
+    const body = openaiBody([
+        { role: "user", content: reqTag },
+        { role: "user", content: "third" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
+});
+
+test("probe: anchor on the LAST element (empty tail) -> ARMS with an empty tail (#8994 — assemble serves the ledger seed, no silent full-parse)", () => {
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "an anchored empty tail arms (rejecting it sent the truncated [anchor] body to the full parse, dropping the prefix — rule 0)");
+    assert.equal(r.hit.anchorRid, 2);
+});
+
+test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is rejected", () => {
+    // The real reply (assistant, rid 2) is followed by a USER element whose
+    // content OPENS with a value-start copy of a res tag. If the probe anchored
+    // on that quote, every message between the real reply and the quote would be
+    // silently dropped. Two guards must each catch it:
+    //  (a) uniqueness: two value-start tags carrying the SAME rid -> reject.
+    const dup = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: resContent(2, "quoting the bot verbatim") },
+        { role: "user", content: "third" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true }), null,
+        "a duplicated res rid (the real reply + a quote) is ambiguous -> reject");
+    //  (b) role: the LAST value-start res tag sits on a non-assistant element.
+    const roleBad = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: resContent(5, "a tool result opening with a stray res tag") },
+        { role: "user", content: "third" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true }), null,
+        "the anchored element must BE the server reply (assistant), not a user quote");
+});
+
+test("probe: A#F3/B#6 — an envelope body (x_bili_env) never takes the incr arm", () => {
+    const body = openaiBody(
+        [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: resContent(2, "world") },
+            { role: "user", content: "third" },
+        ],
+        { x_bili_env: { cmd: "append", anchorRid: 2, entries: [] } },
+    );
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null,
+        "the envelope lane has its own splice pipeline; incr must not arm on it");
+});
+
+test("probe: gates off / lane owned / small body / oversized tail -> null", () => {
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: false }), null, "egress plane gate off");
+    assert.equal(probeIncrResend({ gate: baseGate({ pfOwned: true }), bodyText: body, gateOn: true }), null, "pf lane owns it");
+    assert.equal(probeIncrResend({ gate: baseGate({ responsesCompact: true }), bodyText: body, gateOn: true }), null, "compact passthrough");
+    assert.ok(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }) !== null, "a body below the old 1MiB floor now arms (floor retired #8994)");
+    const many = [{ role: "user", content: "hello" }, { role: "assistant", content: resContent(2, "world") }];
+    for (let i = 0; i < INCR_MAX_TAIL_ELEMENTS + 1; i++) many.push({ role: "user", content: "x" + i });
+    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }), null, "tail over the cap");
+});
+
+test("probe: #7857 identity — no conversation header AND no prompt_cache_key -> null", () => {
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true }), null, "no identity at all");
+});
+
+test("probe: #7857 identity — prompt_cache_key alone is a safe identity when no conversation header", () => {
+    const body = openaiBody(
+        [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: resContent(2, "world") },
+            { role: "user", content: "third" },
+        ],
+        { prompt_cache_key: "sess-abc" },
+    );
+    const r = probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "a prompt_cache_key is a scanned top-level string identity");
+    assert.equal(r.hit.anchorRid, 2);
+});
+
+test("probe: #7857 identity — google rejects pck-alone (googleIdentity does not promote prompt_cache_key)", () => {
+    // B3#F1: googleIdentity uses v1ConvId ?? googleSignal only (it does NOT call
+    // preferPromptCacheKeyIdentity like openai/anthropic/responses). A pck-alone
+    // google request would get a CONSTANT content-fingerprint sessionId (the synth
+    // body's contents is a null marker), colliding two conversations onto one
+    // egress ledger. The probe requires a real conversation header for google;
+    // pck-alone google falls back to the byte-exact legacy full parse.
+    const body = googleBody(
+        [
+            { role: "user", parts: [{ text: "hello" }] },
+            resEl("google", 2, "world"),
+            { role: "user", parts: [{ text: "third" }] },
+        ],
+        { prompt_cache_key: "sess-abc" },
+    );
+    assert.equal(
+        probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: false }), bodyText: body, gateOn: true }),
+        null,
+        "google pck-alone is rejected (would collide on a constant sessionId)",
+    );
+    // Contrast: google WITH a real conversation header still arms.
+    const r = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: true }), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "google with a conversation header arms");
+    assert.equal(r.hit.anchorRid, 2);
+});
+
+test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the ledger's", () => {
+    // openai: the leading system/developer run is decoded from the messages array.
+    const o = openaiBody([
+        { role: "system", content: "SYS" },
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const ro = probeIncrResend({ gate: baseGate(), bodyText: o, gateOn: true });
+    assert.ok(ro !== null);
+    assert.equal(ro.hit.bodySystemText, "SYS", "openai leading system decoded into bodySystemText");
+    assert.equal(ro.hit.anchorIndex, 2, "system(0) user(1) assistant(2)");
+    // google: the top-level systemInstruction is read off the synth.
+    const g = googleBody([
+        { role: "user", parts: [{ text: "hello" }] },
+        { role: "model", parts: [{ text: resContent(2, "world") }] },
+        { role: "user", parts: [{ text: "third" }] },
+    ], { systemInstruction: { parts: [{ text: "SYS" }] } });
+    const rg = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: g, gateOn: true });
+    assert.ok(rg !== null);
+    assert.equal(rg.hit.bodySystemText, "SYS", "google systemInstruction decoded into bodySystemText");
+    // anthropic + responses keep their live system in their own prepare leg -> "".
+    const a = anthropicBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ], { system: "SYS" });
+    const ra = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: a, gateOn: true });
+    assert.ok(ra !== null);
+    assert.equal(ra.hit.bodySystemText, "", "anthropic system is handled by its prepare leg, not bodySystemText");
+});
+
+test("probe: all four protocols resolve their conversation array key", () => {
+    assert.equal(incrArrayKey("openai"), "messages");
+    assert.equal(incrArrayKey("anthropic"), "messages");
+    assert.equal(incrArrayKey("google"), "contents");
+    assert.equal(incrArrayKey("responses"), "input");
+
+    const gBody = googleBody([
+        { role: "user", parts: [{ text: "hello" }] },
+        { role: "model", parts: [{ text: resContent(2, "world") }] },
+        { role: "user", parts: [{ text: "third" }] },
+    ]);
+    const g = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: gBody, gateOn: true });
+    assert.ok(g !== null);
+    assert.equal(g.hit.arrayKey, "contents");
+    assert.equal(g.hit.anchorRid, 2);
+
+    const rBody = responsesBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate({ protocol: "responses" }), bodyText: rBody, gateOn: true });
+    assert.ok(r !== null);
+    assert.equal(r.hit.arrayKey, "input");
+    assert.equal(r.hit.anchorRid, 2);
+
+    const aBody = anthropicBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const a = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: aBody, gateOn: true });
+    assert.ok(a !== null);
+    assert.equal(a.hit.arrayKey, "messages");
+    assert.equal(a.hit.anchorRid, 2);
+});
+
+// --- assembleIncrementalView: ledger seed + decoded tail ---------------------
+
+interface MockRow {
+    rid?: number; msgid: string; partNum?: number; tokens: number; type: string;
+    bytes: string; role?: string; direction?: "req" | "res";
+}
+function mockStore(rows: MockRow[]): EgressOpLogStore {
+    return { egressStateView: () => rows as never } as unknown as EgressOpLogStore;
+}
+function coreRow(rid: number, id: string, role: "user" | "assistant", text: string, direction: "req" | "res"): MockRow {
+    return { rid, msgid: id, partNum: 0, tokens: 1, type: "text", bytes: JSON.stringify({ id, role, contentType: "text", text }), role, direction };
+}
+const systemRow = (text: string): MockRow => ({ rid: 0, msgid: "egress-system", partNum: 0, tokens: 1, type: "system", bytes: text, role: "system", direction: "req" });
+
+function hitFrom(body: string, protocol: Proto = "openai"): IncrProbeHit {
+    const r = probeIncrResend({ gate: baseGate({ protocol }), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "probe must hit to build a test hit");
+    return r.hit;
+}
+
+test("assemble: seed comes from the ledger, tail is decoded — prefix churn is irrelevant", () => {
+    // ledger: system + req rid1 + res rid2 (the anchor)
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    // body: the client RE-SERIALIZED the prefix differently (whitespace/key
+    // order churn) but echoed the res tag; the new turn is appended. A leading
+    // system element feeds bodySystemText (A#F1: systemText is the CURRENT body
+    // system, not the ledger row).
+    const body = openaiBody([
+        { role: "system", content: "SYS" },
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() });
+    assert.ok(v !== null, "assemble must succeed");
+    assert.equal(v.seedCount, 2, "seed = ledger rows 0..anchor (system skipped)");
+    assert.equal(v.tailCount, 1);
+    assert.equal(v.core.length, 3);
+    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
+    assert.deepEqual(v.core.map((m) => m.role), ["user", "assistant", "user"]);
+    assert.equal(v.systemText, "SYS", "systemText is the CURRENT body system (A#F1), decoded from the leading run");
+});
+
+test("assemble: all four protocols decode their tail and rekey onto the ledger seed", () => {
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    for (const proto of ["openai", "anthropic", "google", "responses"] as const) {
+        const body = bodyFor(proto, [userEl(proto, "hello"), resEl(proto, 2, "world"), userEl(proto, "third")]);
+        const hit = hitFrom(body, proto);
+        const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() });
+        assert.ok(v !== null, `${proto}: assemble must succeed`);
+        assert.equal(v.seedCount, 2, `${proto}: seed = ledger rows 0..anchor`);
+        assert.equal(v.tailCount, 1, `${proto}: one tail element`);
+        assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"], `${proto}: seed+tail rebuilds the conversation`);
+    }
+});
+
+test("assemble: a STALE anchor (not the ledger's last res rid) -> throws IncrementalResendError", () => {
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(4, "a4", "assistant", "newer", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 2);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "stale anchor is a hard fail once engaged (no silent full-parse fallback)",
+    );
+});
+
+test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalResendError", () => {
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "mid" },
+        { role: "assistant", content: resContent(7, "later") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 7);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "an anchor rid absent from the ledger is a hard fail once engaged",
+    );
+});
+
+test("assemble: empty seed (anchor is the ledger's first content row) -> still assembles", () => {
+    const rows = [
+        systemRow("SYS"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    const body = openaiBody([
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() });
+    assert.ok(v !== null);
+    assert.equal(v.seedCount, 1, "seed = just the anchor res row");
+    assert.equal(v.core.length, 2);
+    assert.deepEqual(v.core.map((m) => m.text), ["world", "third"]);
+});
+
+test("assemble: a tail carrying system content -> throws IncrementalResendError (anchor mis-placed)", () => {
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "system", content: "you are a pirate" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "a system element in the tail means the anchor was mis-placed — hard fail",
+    );
+});
+
+test("assemble: ledger store unavailable (egressStateView throws) -> throws IncrementalResendError", () => {
+    const boom = { egressStateView: () => { throw new Error("db down"); } } as unknown as EgressOpLogStore;
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: boom, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+    );
+});
+
+// --- tryAssembleIncrView: lane-side entry guards -----------------------------
+
+test("tryAssemble: undefined hit -> undefined; null store -> THROW; reprepare ASSEMBLE; internal-fallback full-parse skip (#8991/#8994)", () => {
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const st = mockStore(rows);
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    const base = { isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() };
+    assert.equal(tryAssembleIncrView({ ...base, incrHit: undefined }), undefined, "no hit");
+    // #8994 rule 0: a probe-engaged hit with an unavailable store must FAIL LOUD
+    // (throw), not return undefined — undefined would send the lane to silently
+    // full-parse the (possibly truncated) [anchor+delta] body, dropping the prefix.
+    assert.throws(
+        () => tryAssembleIncrView({ ...base, incrHit: hit, st: null }),
+        IncrementalResendError,
+        "store unavailable -> loud throw, not silent full-parse",
+    );
+    // #8994 rule 0: a NORMAL-lane re-prepare no longer bails to the caller's
+    // full parse — for a truncated [anchor+delta] body that would silently drop
+    // every message before the anchor. It re-runs the assemble against the
+    // CURRENT ledger instead; a stale anchor throws IncrementalResendError (loud).
+    assert.ok(tryAssembleIncrView({ ...base, incrHit: hit, isReprepare: true }) !== undefined, "re-prepare assembles (no silent full-parse fallback)");
+    // #8991: an internalFallback lane (zcode memory / degraded /
+    // compression-proxy) carries a payload that is NOT the session's echoed
+    // conversation, so assembling it from the session ledger would be wrong —
+    // its full-parse skip is preserved (undefined -> caller full-parses).
+    // (The pi-subagent channel left this list in #9006 — its payload is the
+    // child session's own echoed conversation — but the flag itself is generic
+    // and the skip stays for the lanes that remain.)
+    assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, internalFallback: true }), undefined, "internal fallback keeps its full-parse skip (#8991 non-session payload)");
+    const v = tryAssembleIncrView({ ...base, incrHit: hit });
+    assert.ok(v !== null && v !== undefined, "the armed path assembles");
+});
+
+test("tryAssemble: an ENGAGED assemble failure PROPAGATES IncrementalResendError (not undefined) — the lane hard-fail rethrow depends on this", () => {
+    // The lane prepare functions call tryAssembleIncrView inside their broad
+    // kernel-transform catch. Round-4 BUG-1 was that the catch swallowed
+    // IncrementalResendError (not on the rethrow list) and forwarded a
+    // half-built body (google contents:[], responses input:null, anthropic
+    // TypeError). The fix is the catch rethrow in all three lanes; this test
+    // pins the OTHER half of the chain: once engaged, a failure must surface
+    // as a THROW from tryAssembleIncrView (never undefined, which the lane
+    // misreads as "not applicable" and full-parses). Stale anchor = engaged fail.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(4, "a4", "assistant", "newer", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 2, "probe armed on the echoed rid 2");
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "engaged failure propagates as a throw out of the lane-side entry",
+    );
+});
+
+test("tryAssemble: an EMPTY ledger -> full parse (bootstrap / fork), not a throw (#9006 W1)", () => {
+    // A forked child inherits the parent's history (and its res tags) on its first
+    // turn, against an EMPTY ledger. The probe fires on an anchor the ledger never
+    // issued; assembling would throw on the missing anchor and hard-500 the child on
+    // every retry (the child ledger stays empty, so every retry hits the same anchor).
+    // The bootstrap guard returns undefined (full parse -> the lane bootstraps the
+    // ledger from this request) instead of throwing.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.ok(hit !== undefined && hit.anchorRid === 2, "probe armed on the inherited rid 2");
+    assert.equal(
+        tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() }),
+        undefined,
+        "empty ledger -> full parse (bootstrap), not IncrementalResendError",
+    );
+    // Contrast: a NON-empty ledger whose anchor is absent still throws (loud) — the
+    // guard only covers the bootstrap case, it never silences a real stale anchor.
+    const staleRows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(4, "a4", "assistant", "newer", "res")];
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(staleRows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "non-empty ledger with a stale anchor still throws (the guard does not silence it)",
+    );
+});
+
+test("tryAssemble: a view-read FAILURE falls through to a loud throw, not a silent undefined (#9006 W1)", () => {
+    // The guard reads the view to test for emptiness; if that read THROWS, the guard
+    // must not swallow it into a silent full-parse. Its catch leaves ledgerEmpty=false,
+    // so assembleIncrementalView re-reads the same view and surfaces the failure loudly
+    // (IncrementalResendError) — a corrupt ledger never degrades into a quiet re-parse.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    const boom = { egressStateView: () => { throw new Error("db down"); } } as unknown as EgressOpLogStore;
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: boom, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "a view-read failure surfaces as a throw (the guard's catch falls through, never silently full-parses)",
+    );
+});
+
+test("tryAssemble: a DISCARDED body against an EMPTY ledger -> undefined; the 400 (DiscardedBodyError) surfaces at the caller (#9006 W1 caveat)", () => {
+    // The guard fires on ledger emptiness ALONE — it never inspects the body. For a
+    // RETAINED body the caller's full parse bootstraps the ledger (the W1 fix). For a
+    // DISCARDED body (a forked child whose inherited history exceeds INCR_MIN_BODY_BYTES)
+    // the caller's full parse throws DiscardedBodyError -> 400 (non-retryable): the best
+    // possible ruling, since the prefix bytes are gone and the ledger is empty. Either way
+    // the guard breaks the 500 retry loop; this pins the discarded case's ruling.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    const discardedHit = { ...hit, body: { ...hit.body, discardedBody: true } as typeof hit.body };
+    assert.equal(
+        tryAssembleIncrView({ incrHit: discardedHit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() }),
+        undefined,
+        "the guard fires even for a discarded body — no throw here; the 400 surfaces at the caller's full parse",
+    );
+});
+
+// --- integration: real ledger, real body, full probe -> assemble --------------
+
+interface Harness {
+    db: ReturnType<typeof openSqliteDatabase>["db"];
+    store: EgressOpLogStore;
+    dir: string;
+}
+function open(): Harness {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-incr-"));
+    const { db } = openSqliteDatabase(path.join(dir, "index.db"));
+    migrateSchema(db);
+    const store = {
+        egressAppendTurn: (sid: string, ops: Parameters<typeof egressAppendTurn>[2], baseSeq: number, nowMs: number) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
+        egressStateView: (sid: string) => egressStateRead(db, sid),
+        egressStateViewAt: (sid: string, seq: number) => egressStateAt(db, sid, seq),
+        egressStateMaxSeq: (sid: string) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
+        egressStateTruncateAfter: (sid: string, seq: number) => Number(db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq).changes),
+        egressFlowWalkBack: (sid: string) => egressFlowWalkBack(db, sid),
+    } satisfies EgressOpLogStore;
+    return { db, store, dir };
+}
+function close(H: Harness): void {
+    H.db.close();
+    fs.rmSync(H.dir, { recursive: true, force: true });
+}
+
+/** Record turn 1 (user hello + assistant world res) and return the ledger's last
+ *  res rid — the number the client will echo back on the next turn. */
+function recordTurn1(H: Harness, S: string): number {
+    const turn1: BiliMessage[] = [
+        { id: "u1", role: "user", contentType: "text", text: "hello" } as BiliMessage,
+        { id: "a2", role: "assistant", contentType: "text", text: "world", direction: "res" } as BiliMessage,
+    ];
+    const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: turn1, systemText: "SYS", nowMs: 1000 });
+    let lastResRid = -1;
+    for (const r of view) if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) lastResRid = r.rid;
+    assert.ok(lastResRid >= 1, "the recorded turn must have issued a res rid");
+    return lastResRid;
+}
+
+const stripLead = (t: string): string => t.replace(/^<acp\b[^>]*>[^<]*<\/acp>\n/, "");
+
+test("integration(openai): a recorded turn's last res rid anchors a re-sent body; seed+tail rebuilds the conversation", () => {
+    const H = open();
+    try {
+        const S = "sess-incr-openai";
+        const lastResRid = recordTurn1(H, S);
+        // Turn 2 body: the proxy client re-sends the FULL conversation, echoing
+        // the server's last reply (res tag) and appending a new user turn. The
+        // leading system element feeds bodySystemText. Pad past the 1MiB floor.
+        const pad = "x".repeat(INCR_MIN_BODY_BYTES);
+        const body = openaiBody([
+            { role: "system", content: "SYS" },
+            { role: "user", content: "hello" },
+            { role: "assistant", content: resContent(lastResRid, "world") },
+            { role: "user", content: pad },
+            { role: "user", content: "third" },
+        ]);
+        assert.ok(body.length >= INCR_MIN_BODY_BYTES, "the body must honestly clear the 1MiB floor");
+        const probe = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+        assert.ok(probe !== null, "the probe must arm on the echoed res tag");
+        assert.equal(probe.hit.anchorRid, lastResRid);
+        const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
+        assert.ok(v !== null, "the ledger assembly must succeed against the real ledger");
+        // The ledger seed rows carry the record-time egress-citation ACP tag
+        // (stampEgressOpCitations); assert on the tag-stripped content.
+        const texts = v.core.map((m) => (typeof m.text === "string" ? stripLead(m.text) : ""));
+        assert.equal(texts[0], "hello");
+        assert.equal(texts[1], "world");
+        assert.equal(texts[texts.length - 1], "third", "the new user turn is the tail");
+        assert.equal(v.systemText, "SYS", "systemText is the current body system");
+        assert.ok(v.core.length >= 4, "seed + tail spans the whole conversation");
+    } finally {
+        close(H);
+    }
+});
+
+test("integration(openai): empty delta (the anchor IS the last element) -> arms + assembles the ledger seed, no silent history loss (#8994 MAJOR-1)", () => {
+    const H = open();
+    try {
+        const S = "sess-incr-emptydelta";
+        const lastResRid = recordTurn1(H, S);
+        // A continue/re-ask whose conversation ends on the last server reply: the
+        // client ships [system, user hello, assistant(res) anchor] with NO new user
+        // turn after the anchor — an empty delta. Before #8994 the probe rejected
+        // tailCount=0, the lane full-parsed this TRUNCATED body, and the model
+        // silently lost the whole prefix. Now the probe arms and assemble serves
+        // the ledger seed alone (the prefix comes from the ledger, not the body).
+        const body = openaiBody([
+            { role: "system", content: "SYS" },
+            { role: "user", content: "hello" },
+            { role: "assistant", content: resContent(lastResRid, "world") },
+        ]);
+        const probe = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+        assert.ok(probe !== null, "an anchored empty delta arms (tailCount=0 is no longer a rejection)");
+        assert.equal(probe.hit.anchorRid, lastResRid);
+        const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
+        assert.ok(v !== null, "the empty-delta assemble succeeds against the real ledger");
+        const texts = v.core.map((m) => (typeof m.text === "string" ? stripLead(m.text) : ""));
+        assert.equal(texts[0], "hello", "the prefix is recovered from the ledger, not the truncated body");
+        assert.equal(texts[1], "world", "the ledger res turn is the seed");
+        assert.ok(v.core.length >= 2, "the seed alone spans the recorded conversation");
+        assert.equal(v.systemText, "SYS", "systemText is the current body system");
+    } finally {
+        close(H);
+    }
+});
+
+test("integration: all four protocols record -> re-send -> probe -> assemble end to end", () => {
+    for (const proto of ["openai", "anthropic", "google", "responses"] as const) {
+        const H = open();
+        try {
+            const S = `sess-incr-${proto}`;
+            const lastResRid = recordTurn1(H, S);
+            // re-sent body: echo the res tag on a server-reply element, pad past
+            // the floor, append a new user turn. No leading system needed for the
+            // core assertion (anthropic/responses keep system in their prepare leg;
+            // openai/google bodySystemText is covered by the unit tests above).
+            const pad = "x".repeat(INCR_MIN_BODY_BYTES);
+            const body = bodyFor(proto, [
+                userEl(proto, "hello"),
+                resEl(proto, lastResRid, "world"),
+                userEl(proto, pad),
+                userEl(proto, "third"),
+            ]);
+            assert.ok(body.length >= INCR_MIN_BODY_BYTES, `${proto}: body clears the floor`);
+            const probe = probeIncrResend({ gate: baseGate({ protocol: proto }), bodyText: body, gateOn: true });
+            assert.ok(probe !== null, `${proto}: probe arms on the echoed res tag`);
+            assert.equal(probe.hit.anchorRid, lastResRid, `${proto}: anchor is the recorded res rid`);
+            const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
+            assert.ok(v !== null, `${proto}: ledger assembly succeeds`);
+            const texts = v.core.map((m) => (typeof m.text === "string" ? stripLead(m.text) : ""));
+            assert.equal(texts[0], "hello", `${proto}: seed starts with the ledger user turn`);
+            assert.equal(texts[1], "world", `${proto}: seed includes the ledger res turn`);
+            assert.equal(texts[texts.length - 1], "third", `${proto}: the new user turn is the tail`);
+            assert.ok(v.core.length >= 4, `${proto}: seed + tail spans the conversation`);
+        } finally {
+            close(H);
+        }
+    }
+});

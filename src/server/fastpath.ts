@@ -460,7 +460,7 @@ export function evaluateWatermarkFastpath(
  *    through untouched.
  *  - wireIndex += k — exactly the index the legacy full-body parse stamped.
  */
-function rekeyWindowCores(
+export function rekeyWindowCores(
     cores: readonly CoreMessage[],
     k: number,
     prefix: readonly CoreMessage[],

@@ -43,8 +43,7 @@
 
 import { detectWireFormat, type WireFormat } from "acp-kernel/wire";
 import { egressPlaneGateOn } from "../knobs.js";
-import { featureEnabled } from "../rollout.js";
-import { EnvelopeClientState, type EnvEntry } from "./envelope-client.js";
+import { EnvelopeClientState, findLastResTagIndex, type EnvEntry } from "./envelope-client.js";
 
 export type EnvelopeEntry = EnvEntry;
 
@@ -57,80 +56,24 @@ const VENDOR_CONVERSATION_KEY: Record<WireFormat, string> = {
     responses: "input",
 };
 
-/** Vendor keys a minimal envelope body KEEPS per wire (upstream-call
- *  scalars + the model's capability surface). Everything else — the
- *  vendor conversation array, the vendor system carrier — is dropped.
- *  tools / tool_choice / parallel_tool_calls ARE host state, not
- *  conversation (v5 ruling 2026-11-30 — an agentic turn is dead without
- *  the tool schemas, same justification as x_bili_system). */
-const MINIMAL_BODY_KEYS_BY_WIRE: Record<WireFormat, readonly string[]> = {
-    openai: [
-        "model",
-        "stream",
-        "stream_options",
-        "temperature",
-        "top_p",
-        "max_tokens",
-        "max_completion_tokens",
-        "stop",
-        "presence_penalty",
-        "frequency_penalty",
-        "seed",
-        "n",
-        "user",
-        "logit_bias",
-        "response_format",
-        "tools",
-        "tool_choice",
-        "parallel_tool_calls",
-    ],
-    anthropic: [
-        "model",
-        "max_tokens",
-        "top_k",
-        "top_p",
-        "stop_sequences",
-        "temperature",
-        "stream",
-        "metadata",
-        "tools",
-        "tool_choice",
-        "thinking",
-        "service_tier",
-    ],
-    google: [
-        "tools",
-        "toolConfig",
-        "generationConfig",
-        "safetySettings",
-        "cachedContent",
-    ],
-    responses: [
-        "model",
-        "stream",
-        "temperature",
-        "top_p",
-        "top_logprobs",
-        "max_output_tokens",
-        "text",
-        "tools",
-        "tool_choice",
-        "parallel_tool_calls",
-        "reasoning",
-        "metadata",
-        "previous_response_id",
-        "prompt_cache_key",
-        "session_id",
-        "user",
-        "truncation",
-        "store",
-        "include",
-        "safety_identifier",
-    ],
-};
-
-/** Back-compat export (the openai key list — the v1 shape). */
-export const MINIMAL_BODY_KEYS = MINIMAL_BODY_KEYS_BY_WIRE.openai;
+/** The length of the leading system/developer run in `conv` — the elements
+ *  openai/responses keep INSIDE the conversation array as the system carrier
+ *  (0 for anthropic/google, whose system is a top-level field the truncated
+ *  body leaves untouched). Mirrors the run zipWireEntries skips, so the
+ *  incremental body preserves the system exactly where the full body had it. */
+function leadingSystemRunLen(conv: readonly unknown[], wire: WireFormat): number {
+    if (wire !== "openai" && wire !== "responses") return 0;
+    let lead = 0;
+    while (lead < conv.length) {
+        const m = conv[lead];
+        const role = m !== null && typeof m === "object" && !Array.isArray(m)
+            ? (m as Record<string, unknown>)["role"]
+            : undefined;
+        if (role !== "system" && role !== "developer") break;
+        lead += 1;
+    }
+    return lead;
+}
 
 /** The leading system/developer block as plain text (string content, or a
  *  pure-text parts array). undefined = no system block. "" = an exotic
@@ -152,11 +95,6 @@ function extractLeadingSystemRun(items: unknown): string | undefined {
         return "";
     }
     return undefined;
-}
-
-/** Back-compat: the openai-shape leading run. */
-export function extractSystemContent(payload: Record<string, unknown>): string | undefined {
-    return extractLeadingSystemRun(payload["messages"]);
 }
 
 /** The wire's system text as plain text — undefined = no system; "" = an
@@ -271,9 +209,12 @@ export interface EnvelopeAttach {
         entriesOf: () => EnvelopeEntry[] | undefined,
     ): Record<string, unknown> | undefined;
     /** Record (or reset) the ack from the response of `sid` — only call it
-     *  for a response that actually carried an envelope turn (the server
-     *  stamps x-bili-ack only on those). A Headers instance or a plain
-     *  header record both work. */
+     *  for a response that actually carried an envelope turn. Since #8821 the
+     *  server ALSO stamps x-bili-ack on proxy (non-plugin) turns (their full
+     *  resend is split server-side into the same create+append record shape),
+     *  but those carry no envelope this client attached, so noteResponse stays
+     *  envelope-turn-only and a stray proxy ack is inert here. A Headers
+     *  instance or a plain header record both work. */
     noteResponse(
         sid: string,
         status: number,
@@ -286,93 +227,87 @@ export interface EnvelopeAttach {
     readonly client: EnvelopeClientState;
 }
 
-/** Host-owned persistence of the ack boundary (2026-12-15 create fence): a host
- *  that restarts its process per turn (dsh one-shot `dsh headless --session-id`)
- *  must restore the last-acked boundary or its next request shapes a `create`,
- *  which the fence rejects on a live ledger (session spent). The SDK stays
- *  storage-agnostic — the host supplies load/save (file, DB, ...). Absent this
- *  the state is purely in-memory (a long-lived host that never restarts needs
- *  nothing); a host that restarts and passes nothing spends its session on the
- *  first post-restart turn (the fence's designed consequence). */
-export interface EnvelopePersist {
-    load(sid: string): { base: number; count: number } | undefined;
-    save(sid: string, boundary: { base: number; count: number }): void;
-}
-
-export function createEnvelopeAttach(persist?: EnvelopePersist): EnvelopeAttach {
+/** NO client-side persistence (#8753 ⑤). The base lives on the SERVER
+ *  (sessions.egress_base_rid) and a client with no in-memory ack sends its whole
+ *  branch as cmd "base" — the server resolves the continuation in that same
+ *  request (create on an empty ledger, append of the remainder past the recorded
+ *  prefix otherwise). Every host uses this one handshake; a per-turn-restarting
+ *  process needs no on-disk boundary (the 2026-12-15 create fence that once made
+ *  persistence mandatory is lifted by the handshake). `createEnvelopeAttach()`
+ *  takes nothing and the SDK keeps no boundary state of its own. */
+export function createEnvelopeAttach(): EnvelopeAttach {
     const client = new EnvelopeClientState();
     let lastBail = "";
-    /** sids already seeded from `persist` this process — a live ack always wins,
-     *  so this only skips the (cheap) re-read after the first hydrate. */
-    const hydrated = new Set<string>();
     return {
         get lastBail() { return lastBail; },
         client,
-        attach(payload, sid, entriesOf) {
+        attach(payload, sid, _entriesOf) {
             // Per-call truth: a non-empty lastBail means THIS call bailed.
             // The gate-off / no-sid returns below leave it empty, so a caller
-            // can use `lastBail !== ""` to tell "should have stamped" bails
+            // can use `lastBail !== ""` to tell "should have shaped" bails
             // (log once per (session, reason)) from steady-state ones (silent).
             lastBail = "";
-            // No session identity: silent (the host is deciding, not failing).
+            // Egress-plane gate — the ONLY gate (#8994). The envelope
+            // (x_bili_env) and the pluginEnvelope rollout flag are retired:
+            // the plugin now sends an ORDINARY body whose conversation is
+            // truncated client-side to [anchor + delta] — the same
+            // full→incremental shape the proxy channel sends — so both
+            // channels ride ONE server path (rid de-dup + tailKey + deferred
+            // booking). Egress off = the legacy full body goes out unchanged
+            // (silent: steady-state for gate-off installs).
+            if (!egressPlaneGateOn()) return undefined;
+            // No session identity: silent full body (the server full-parses
+            // it; there is no session to anchor-track). Steady-state, not a
+            // fault.
             if (sid === undefined || sid.length === 0) return undefined;
-            // Envelope plane gate — exact mirror of the server's
-            // envelopeGateOn. A client that stamps while the server gate is
-            // off sends the envelope-only minimal body (no vendor messages)
-            // into the legacy path, which dies upstream (the 2026-11-30
-            // 502 field report). Silent: steady-state for gate-off installs.
-            if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return undefined;
-            // 4-LANE (2026-12-04): the envelope rides every wire the host
-            // speaks. An UNDETECTABLE body is a real miss (past the gate
-            // the host asked for a stamp — record it).
             const wire = detectWireFormat(payload);
             if (wire === undefined) {
-                lastBail = "wire format undetectable — cannot stamp the envelope";
+                lastBail = "wire format undetectable — cannot shape the incremental body";
                 return undefined;
             }
-            // Past the gates — from here on a miss is a SHOULD-HAVE-STAMPED
+            // Past the gates — from here on a miss is a SHOULD-HAVE-SHAPED
             // bail and is recorded.
-            const entries = entriesOf();
-            if (entries === undefined) {
-                lastBail = `entries unavailable on wire ${wire} (host id seam bail — pairing not provable or no session entries)`;
+            const convKey = VENDOR_CONVERSATION_KEY[wire];
+            const conv = payload[convKey];
+            if (!Array.isArray(conv) || conv.length === 0) {
+                lastBail = `no usable conversation array on wire ${wire} (key "${convKey}")`;
                 return undefined;
             }
-            // JUST SEND (owner principle 2026-12-11 / AGENTS.md principle 0):
-            // no client-side role check here either. Whether a wire can carry an
-            // entry's role is the SERVER's call — assertLaneWireEntry rejects a
-            // malformed entry (visible 400 by the 2026-12-04 ruling). The client
-            // never pre-judges a server 400.
-            // Seed the boundary from host persistence ONCE per sid, before
-            // shaping (2026-12-15 fence: a restarted per-turn process must
-            // append from its restored boundary, not fall back to create).
-            if (persist !== undefined && !hydrated.has(sid)) {
-                hydrated.add(sid);
-                client.hydrate(sid, persist.load(sid));
+            // Anchor = the last element carrying the server's reply tag
+            // (dir="res"). It lives IN the conversation (its acp tag), so a
+            // restarted client re-derives it from the conversation it already
+            // holds — no ack, no on-disk boundary state (idless, #8994).
+            const cut = findLastResTagIndex(conv);
+            let newConv: unknown[];
+            if (cut === -1) {
+                // No anchor (first turn, or compaction rewrote history): ship
+                // the FULL conversation — the server full-parses it (a create).
+                // Never guess a truncation point (rule 0: no fallback, no
+                // partial send, no compat shim).
+                newConv = conv;
+            } else {
+                // [anchor + delta]. openai/responses keep the system INSIDE the
+                // conversation array as a leading system/developer run — that
+                // run is preserved. anthropic/google carry the system in a
+                // top-level field (system / instructions / systemInstruction),
+                // which `{ ...payload }` keeps untouched. Everything BEFORE the
+                // anchor stays in the server's ledger (the seed); only
+                // [anchor + delta] crosses the wire.
+                const lead = leadingSystemRunLen(conv, wire);
+                newConv = [...conv.slice(0, lead), ...conv.slice(cut)];
             }
-            const env = client.shape(sid, entries);
-            if (env === undefined) {
-                lastBail = "client state refused (empty branch)";
-                return undefined;
-            }
-            const sys = extractSystemContentForWire(payload, wire);
-            if (sys === "") {
-                lastBail = `no usable system content on wire ${wire} (exotic system — keep the full body)`;
-                return undefined;
-            }
-            // The conversation now lives in env + the server's ledger; the
-            // vendor conversation array is dead weight (and would leak
-            // client bytes into the request). Keep only the scalars the
-            // upstream call still needs — per wire.
-            const body: Record<string, unknown> = {};
-            for (const k of MINIMAL_BODY_KEYS_BY_WIRE[wire]) {
-                if (k in payload) body[k] = payload[k];
-            }
-            // The vendor conversation key must be gone even if a stray
-            // minimal-body key list ever covered it.
-            delete body[VENDOR_CONVERSATION_KEY[wire]];
-            if (sys !== undefined) body["x_bili_system"] = sys;
-            body["x_bili_env"] = env;
-            return body;
+            client.markSent(sid);
+            // #8994 idless flow: drop the client msgid channels. The
+            // truncated [anchor+delta] body is NOT a full resend, so the
+            // biliMsgIds / biliLedgerSeqs envelope that stampMsgIdEnvelope
+            // stamped on the FULL conversation upstream would be stale —
+            // N ids against a truncated M-element conversation — and the
+            // server's stage0 pin degrades on the mismatch. The new flow
+            // anchors on res-tags (rid de-dup), never on client msgids, so
+            // both id channels are dropped here (owner ruling: id channels
+            // are OFF in egress mode).
+            const { biliMsgIds: _dropMsgIds, biliLedgerSeqs: _dropSeqs, ...rest } = payload;
+            return { ...rest, [convKey]: newConv };
         },
         noteResponse(sid, status, headers) {
             if (sid === undefined || sid.length === 0) return;
@@ -386,15 +321,6 @@ export function createEnvelopeAttach(persist?: EnvelopePersist): EnvelopeAttach 
                 }
             }
             client.noteResponse(sid, status, rec);
-            // Persist the boundary so a restarted per-turn process (dsh) resumes
-            // with an append instead of a fenced create. Only a LIVE boundary is
-            // saved; a fault that dropped it leaves the last good file — a
-            // re-hydrate then re-tries the append and a dead anchor faults
-            // visibly (reanchor), never silently.
-            if (persist !== undefined) {
-                const b = client.boundary(sid);
-                if (b !== undefined) persist.save(sid, b);
-            }
         },
     };
 }

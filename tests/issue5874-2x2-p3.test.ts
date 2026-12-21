@@ -51,6 +51,11 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { snapL1Lookup, snapL1WindowRead, snapL1Record, type DbLike } from "../src/storage/snap.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
+// #8804: the stage-0 pin is an egress-plane mechanism — with the egress plane
+// on, row identity is the server-issued rid and the pin lanes never run. This
+// suite runs the LEGACY (non-eg) pin, which now only runs egress-off, so pin
+// the egress plane off (the KDD #25 host-config note below still applies).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 // KDD #25: this suite exercises the LEGACY stage-0 machinery (l1 world,
 // conversations bindings) end to end — force the full table set so a host
 // config with rollout.features.egressPlane forced on (which this file does

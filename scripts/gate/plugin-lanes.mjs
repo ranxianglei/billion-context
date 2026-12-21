@@ -51,7 +51,6 @@
 //      window; by default it derives from the live t2-end payload),
 //      GATE_SNAPBASE (egress op-log plane, see gateRolloutCfg),
 //      GATE_SNAPSHOT_RENDER (snapshot render + msgid-plane rollouts),
-//      GATE_ENVELOPE (x_bili_env lane; defaults ON with GATE_SNAPBASE),
 //      GATE_TURN_ALIGNED (#8432: "1" injects compress.turnAligned into every
 //      lane's bili.json and adds two hard wire assertions — the turn-aligned
 //      mode note rides the wire nudge, and the t1 user message (turn anchor)
@@ -100,7 +99,7 @@ const MODEL1 = {
 // drive with the first (matches Lane A's model rotation semantics).
 const MODEL_IDS = String(MODEL1.model).split(",").map((s) => s.trim()).filter(Boolean);
 
-// GATE_SNAPBASE / GATE_SNAPSHOT_RENDER / GATE_ENVELOPE rollout mapping lives
+// GATE_SNAPBASE / GATE_SNAPSHOT_RENDER rollout mapping lives
 // in ./rollout-cfg.mjs (pure, unit-tested); re-exported so the sibling gate
 // scripts keep importing it from here.
 export { gateRolloutCfg };
@@ -118,9 +117,13 @@ const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
 if (AGENTS.includes("opencode2"))
   console.log("[opencode2] NOTE env-blocked on some upstreams: transport websocket passes Responses-WS straight through (HTTP-only upstreams fail the WS handshake); transport http needs a real /v1/responses endpoint (some self-hosted servers have a Responses->chat mapping bug or 404). Lane asserts tools/claim/traffic; turn completion may fail against such upstreams — see #3461.");
 if (AGENTS.includes("opencode2review"))
-  console.log("[opencode2review] NOTE review-marathon lane: multi-turn PR review on opencode2 at the default 256k window + host/egress ledger reconciliation (review-db-assert.mjs R1..R8, checkpointed every 5 new messages) + inbound envelope wire-contract verdict (wire-contract-assert.mjs W1..W5). R7 enforces the no-U contract on the native lanes too: zero non-system U rows (the plugin freeze should make those structurally impossible); a system-row U is reported but not failed (designed cache-anchor refresh). Same #3461 upstream caveat as opencode2 applies to turn completion; the reconciliation + wire-contract assertions are host-side checks and always run.");
+  console.log("[opencode2review] NOTE review-marathon lane: multi-turn PR review on opencode2 at the default 256k window + host/egress ledger reconciliation (review-db-assert.mjs R1..R8, checkpointed every 5 new messages). R7 enforces the no-U contract on the native lanes too: zero non-system U rows (the plugin freeze should make those structurally impossible); a system-row U is reported but not failed (designed cache-anchor refresh). Same #3461 upstream caveat as opencode2 applies to turn completion; the reconciliation assertions are host-side checks and always run.");
 if (AGENTS.includes("opencode2proxyreview"))
-  console.log("[opencode2proxyreview] NOTE proxy-mode review marathon: the same 6-turn PR #8728 review on opencode2 WITHOUT any bili plugin — the host drives the /bili/ prefix door (proxy mode), so the egress plane runs record-only (never armed; no msgid pin). The verdicts are the proxy-mode R1..R8 (review-db-assert.mjs --proxy: R1 identity discipline — no host msgids leak into the flow, R2 unconditional state replay, R3/R3b block replay + coord join, R4 rid+op_seq packing, R5 idless rows carry their citation-space id, R6 the reply lands in the flow at response time, R7 the no-U contract — ZERO U rows incl. the system row, the strictest reading of the 2026-12-16 owner ruling, R8 egress_debug evidence + no plugin headers on the wire); W1..W5 are skipped (x-bili-env is a plugin-lane protocol, a prefix host never attaches it). Same #3461 upstream caveat as opencode2 applies to turn completion.");
+  console.log("[opencode2proxyreview] NOTE proxy-mode review marathon: the same 6-turn PR #8728 review on opencode2 WITHOUT any bili plugin — the host drives the /bili/ prefix door (proxy mode), so the egress plane runs record-only (never armed; no msgid pin). The verdicts are the proxy-mode R1..R8 (review-db-assert.mjs --proxy: R1 identity discipline — no host msgids leak into the flow, R2 unconditional state replay, R3/R3b block replay + coord join, R4 rid+op_seq packing, R5 idless rows carry their citation-space id, R6 the reply lands in the flow at response time, R7 the no-U contract — ZERO U rows incl. the system row, the strictest reading of the 2026-12-16 owner ruling, R8 egress_debug evidence + no plugin headers on the wire). Same #3461 upstream caveat as opencode2 applies to turn completion.");
+if (AGENTS.includes("codexreview"))
+  console.log("[codexreview] NOTE WIRE-NATIVE review marathon: the same 6-turn PR #8728 review on the REAL codex CLI at the /bili/ prefix door (no plugin, record-only plane). IDENTITY MODEL: codex lifts its /v1/responses input[] element ids (self-minted msg_/fco_ uuidv7, provider-echoed rs_/fc_ verbatim) into the ledger — they ride VERBATIM into egress_flow.msgid (identity-codex.ts, #8276/#8279; responsesWireIds default-on, rollout.ts; NOT pluginMode-gated). So the verdict is review-db-assert.mjs --identity, NOT --proxy: R1 asserts the lifted wire ids RIDE (no h_ content hashes, no idless-only ledger) + R1b reconciles them against the codex rollout JSONL host store; R2/R3/R3b/R4/R5/R6/R7/R8 as the proxy lane (the plane invariants are mode-generic). --proxy's \"no host msgid\" R1 would FALSE-FAIL here — codex's ledger legitimately carries host ids.");
+if (AGENTS.includes("claudereview"))
+  console.log("[claudereview] NOTE idless review marathon: the same 6-turn PR #8728 review on the REAL claude-code CLI at the /bili/ prefix door (no plugin, record-only plane). IDENTITY MODEL: transcript harvest — the harvest fires and pins the transcript UUID (bili.log \"identity-harvest ... pinned\"), BUT the anthropic msgid pin is pluginMode-gated (prepare-anthropic.ts:338, #4491) and proxy claude has no msgid channel, so the pin is skipped and the ledger stays IDLESS. The verdict is therefore review-db-assert.mjs --proxy: R1 identity discipline (no host msgid leaks into the flow), R5 citation-space keys, R6 reply lands idless-with-rid, R7 zero U, R8 no plugin headers on the wire. The harvest-to-ledger gap (uuid pinned in the log but absent from the flow) is a known OPEN DESIGN QUESTION (tests/proxy-egress-e2e.test.ts arm C; #8797 may subsume it) — deliberately NOT fixed here (out of scope).");
 if (AGENTS.includes("dsh-responses"))
   console.log("[dsh-responses] NOTE env-blocked when the upstream has no healthy /v1/responses door (self-hosted servers: 404, or a broken Responses->chat mapping answering 400 — same failure class as opencode2/#3461). bili forwards the responses wire as responses; the door must be real. Wire shape + traffic stay hard-asserted; turn/nudge/fold degrade to env-blocked.");
 if (AGENTS.includes("dsh-anthropic"))
@@ -978,28 +981,17 @@ async function runLane(agent, recipe) {
     record(agent, "prefix lane tools via proxy+manifest", allTools.length > 0, `${allTools.length} tool names on wire`);
   }
 
-  // ---- egress_debug evidence (database check, owner ruling 2026-12-05) ----
-  // The egress plane writes ONE row per forwarded request; the `ids` JSON
-  // records the wire channels observed — "body.x_bili_env" (the envelope,
-  // stripped before egress so it is recorded from prepare, not the body) and
-  // "resp.x-bili-ack" (the ack that went back). The header half of the same
-  // proof: inc_headers (client→bili as received) must carry the plugin
-  // identity headers on native lanes.
-  //
-  // The envelope itself is expected on a native lane only when the host's
-  // ID SEAM is observable: the host stamps x-bili-msg-ids when it can prove
-  // per-element ids (dsh: store-derived, always; pi: lane walker, always;
-  // opencode V1: anthropic-wire turns only — this gate's V1 lane is an
-  // openai-compatible provider, so it is stamped on NO turn; opencode V2:
-  // build-dependent — @opencode/cli 2.4.4 carries no ids in the http.request
-  // event OR the wire input, so nothing is stamped). Seam observed → the
-  // envelope rows are REQUIRED (env + ack). Seam absent → rows + the plugin
-  // identity header are the expected evidence; demanding the envelope there
-  // would fail on correct behavior (probed live, 2026-12-05).
+  // ---- egress_debug evidence (database check) ----
+  // The egress plane writes ONE row per forwarded request; the ids JSON
+  // records the wire channels observed and inc_headers (client→bili as
+  // received) must carry the plugin identity header on native lanes. The
+  // x_bili_env envelope protocol was retired (#9019) — the server no longer
+  // parses it — so the expected native-lane evidence is the recorded rows
+  // plus the x-bili-plugin-conversation identity header; a prefix lane (plain
+  // relay, no host-side plugin) needs only the rows.
   {
     const feats = (gateRolloutCfg().rollout || {}).features || {};
     const egressOn = feats.egressPlane === true;
-    const envelopeOn = feats.pluginEnvelope === true;
     if (!egressOn) {
       record(agent, "egress_debug evidence (db)", true, "not applicable: egressPlane off in this run (no 7-table evidence set)");
     } else {
@@ -1024,33 +1016,9 @@ async function runLane(agent, recipe) {
         record(agent, "egress_debug evidence (db)", BLOCKED.has(agent),
           BLOCKED.has(agent) ? "empty table consistent with blocked lane (zero forwarded requests)" : `egress_debug has no rows though ${reqs.length} upstream request(s) were seen`);
       } else {
-        // Seam evidence: an envelope row OR the legacy x-bili-msg-ids header.
-        // The two are mutually exclusive per request (attaching the envelope
-        // disables the legacy stamp for that session) — dsh attaches from its
-        // first turn, so its evidence shows up ONLY in the env rows.
-        const envRowsAll = rows.filter((r) => (r.ids ?? "").includes("body.x_bili_env"));
-        const seamSeen = envRowsAll.length > 0 || rows.some((r) => (r.inc_headers ?? "").includes("x-bili-msg-ids"));
         const identitySeen = rows.some((r) => (r.inc_headers ?? "").includes("x-bili-plugin-conversation"));
-        if (envelopeOn && recipe.type === "native" && seamSeen) {
-          const envRows = envRowsAll;
-          const good = envRows.filter((r) => {
-            let ids = {}; try { ids = JSON.parse(r.ids ?? "{}"); } catch {}
-            return typeof ids["resp.x-bili-ack"] === "string" && ids["resp.x-bili-ack"].length > 0
-              && (r.inc_headers ?? "").includes("x-bili-plugin-conversation");
-          });
-          record(agent, "egress_debug records x_bili_env + ack + plugin headers (db)", good.length > 0,
-            good.length > 0
-              ? `${good.length}/${rows.length} row(s): ids carry body.x_bili_env + resp.x-bili-ack, inc_headers carry x-bili-plugin-conversation`
-              : `${rows.length} row(s), ${envRows.length} with body.x_bili_env — id seam was observed (envelope row or x-bili-msg-ids on the wire) so the envelope lane was expected`);
-        } else if (envelopeOn && recipe.type === "native" && !seamSeen) {
-          record(agent, "egress_debug records plugin identity headers (db, id seam absent)", identitySeen,
-            identitySeen
-              ? `${rows.length} row(s) carry x-bili-plugin-conversation; host id seam not observed on this build/wire (no x-bili-msg-ids and no envelope rows anywhere) — envelope correctly not attached`
-              : `${rows.length} row(s) but NONE carry x-bili-plugin-conversation — the plugin headers are missing from the wire`);
-        } else {
-          record(agent, "egress_debug evidence rows (db)", identitySeen || recipe.type !== "native",
-            `${rows.length} row(s) recorded${recipe.type !== "native" ? " (prefix lane: plain relay, no host-side envelope attach)" : ""}${identitySeen ? "" : "; no plugin identity header seen"}`);
-        }
+        record(agent, "egress_debug evidence rows (db)", identitySeen || recipe.type !== "native",
+          `${rows.length} row(s) recorded${recipe.type !== "native" ? " (prefix lane: plain relay, no host-side plugin)" : ""}${identitySeen ? "" : "; no plugin identity header seen"}`);
       }
     }
   }
@@ -1127,13 +1095,8 @@ async function runLane(agent, recipe) {
 //   - every `checkpointEvery` (5) new messages: strict deduped msgid
 //     reconciliation via scripts/gate/review-db-assert.mjs (R1).
 // The final verdict re-runs review-db-assert.mjs (R1..R8) after both kernels'
-// WALs settle, then runs wire-contract-assert.mjs (W1..W5) on bili's own
-// egress_debug capture: the inbound envelope protocol (first=create, every
-// later turn=append, anchorRid chains to the previous ack base_rid). W5 is the
-// measured form of the seam bug — 0 appends against a multi-turn session means
-// the host id seam bailed and every later turn was rejected 400
-// envelope_required (ledger frozen). Turn failures do NOT abort the loop — the
-// divergence they create IS the measurement.
+// WALs settle. Turn failures do NOT abort the loop — the divergence they
+// create IS the measurement.
 // ---------------------------------------------------------------------------
 async function runReviewLane(agent, recipe) {
   // Audit F7 (2026-12-16): with the plane OFF every record-only verdict is
@@ -1145,6 +1108,12 @@ async function runReviewLane(agent, recipe) {
     return;
   }
   const { ctx, rec, laneDir, recOut } = await setupLane(agent, recipe);
+  // runReviewLane must honor the recipe's per-turn timeout the way runLane does:
+  // claudereview inherits turnTimeoutMs=600_000 from the claude recipe (the shared
+  // 300s budget SIGTERMs the CLI mid-preflight). Without this the review turns run
+  // at the default GATE_TURN_TIMEOUT_MS and can flake on cold start / full-history
+  // resends. Set once; every turn (rv1..rvN) reads ctx.TMO.
+  if (recipe.turnTimeoutMs) ctx.TMO = recipe.turnTimeoutMs(ctx, "rv1");
   const task = recipe.reviewTask;
   const ckptEvery = Number(task.checkpointEvery || 5);
   // prefix (PROXY) recipe: the host loads no plugin — the plane is record-only
@@ -1152,7 +1121,16 @@ async function runReviewLane(agent, recipe) {
   // (review-db-assert.mjs --proxy) and the per-turn reply check follows the
   // flow's own op_seq instead of host msgids.
   const proxyMode = recipe.type === "prefix";
-  console.log(`-- lane ${agent}: review marathon (${task.turns.length} turns${proxyMode ? ", PROXY mode — no plugin, record-only plane" : ""}, reconciliation checkpoint every ${ckptEvery} new messages)`);
+  // codexreview: the ledger CARRIES lifted wire ids (identity-codex.ts) — the
+  // verdict flips to review-db-assert.mjs --identity (wire ids ride + rollout
+  // reconciliation); the --proxy "no host msgid" R1 would false-fail on it.
+  const wireIdsVerdict = recipe.reviewVerdict === "wire-ids";
+  // Host-store reader (codex rollout JSONL / claude transcript JSONL). When the
+  // recipe provides none (opencode lanes) the ocDb session_message count stays
+  // the growth + checkpoint trigger; when it does, a null return (store
+  // unreadable) degrades checkpointing to TURN count instead of breaking.
+  const hostCount = typeof recipe.hostCount === "function" ? recipe.hostCount : null;
+  console.log(`-- lane ${agent}: review marathon (${task.turns.length} turns${proxyMode ? ", PROXY mode — no plugin, record-only plane" : ""}, reconciliation checkpoint every ${ckptEvery} ${hostCount ? "new host-store messages" : "new messages"})`);
   // the host's own store: opencode names its data dir per product — fall back
   // to a scan if the canonical path is absent.
   let ocDb = path.join(laneDir, "xdg/data/opencode/opencode.db");
@@ -1182,9 +1160,8 @@ async function runReviewLane(agent, recipe) {
       return rows.length ? Number(rows[0].n) : 0;
     };
     let lastOcN = 0;
-    let lastAsstSeq = 0;
-    let lastFlowSeq = 0; // proxy mode: egress_flow watermark for per-turn reply checks
-    let lastMaxRid = 0; // proxy mode: highest rid issued so far (F2 freshness check)
+    let lastFlowSeq = 0; // egress_flow watermark for the per-turn reply check (all modes since #8778)
+    let lastMaxRid = 0; // highest rid issued so far (F2 freshness check)
     let ckpt = 0;
     for (let i = 0; i < turns.length; i++) {
       const tag = `rv${i + 1}`;
@@ -1193,68 +1170,86 @@ async function runReviewLane(agent, recipe) {
       record(agent, `review turn ${tag} completes`, r.ok, r.why.slice(0, 200));
       // let both kernels settle their WALs before reading either database
       await new Promise((res) => setTimeout(res, 1500));
+      if (!sid.v && recipe.hostStoreKind) {
+        // The CLI never revealed its session id AND the store scan missed —
+        // but the plane already knows it: egress_flow rows are keyed under
+        // exactly the wire header the CLI sent (codex `session-id` / claude
+        // `x-claude-code-session-id`). Recover the id from the flow itself
+        // instead of disabling reconciliation; the host store (and with it
+        // the growth record + R1b) degrades gracefully while it stays missing.
+        const recovered = latestEgressSession(biliDb);
+        if (recovered) {
+          sid.v = recovered;
+          console.log(`-- lane ${agent}: host did not reveal its session id — recovered ${recovered} from egress_flow (the plane keys rows under the wire session header)`);
+        }
+      }
       if (!sid.v) {
-        record(agent, "review session id captured", false, "no ses_ id in host output — reconciliation disabled for this lane");
+        record(agent, "review session id captured", false, recipe.hostStoreKind
+          ? "no host store scan hit and no egress_flow rows yet — reconciliation disabled for this lane"
+          : "no ses_ id in host output — reconciliation disabled for this lane");
         continue;
       }
       const prevOcN = lastOcN;
-      const ocN = ocCount(sid.v);
-      record(agent, `review turn ${tag}: opencode.db message growth`, ocN > prevOcN,
-        `messages ${prevOcN} -> ${ocN} (+${ocN - prevOcN})${ocN > prevOcN ? "" : " — the host persisted NOTHING for this turn"}`);
-      lastOcN = ocN;
-      // reply-write timing (owner spec 6), per turn: this turn's reply must be
-      // in egress_flow BEFORE the next request leaves the host
-      if (proxyMode) {
-        // PROXY mode: the host carries no message identity, so the plane
-        // records every row idless (msgid '') — the timing proof is that the
-        // rows THIS turn appended contain BOTH the user message and the
-        // assistant reply (recordEgressReply writes it at response time,
-        // src/server/egress-lane-io.ts:733), and the reply carries a FRESHLY
-        // ISSUED rid (above every rid issued before this turn — rids are
-        // one-shot message numbers, so a stale/duplicate row cannot pass).
-        // Audit F2 (2026-12-16): the old presence-only check ("last row is an
-        // assistant with a rid") passed duplicates, side-request rows and
-        // cross-attributed stale rows; both-directions + fresh-issuance close
-        // those paths.
-        const newRows = dbAll(biliDb, "SELECT op_seq, row_type, rid, msgid, bytes FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC", [sid.v, lastFlowSeq]);
-        if (newRows.length) lastFlowSeq = Number(newRows[newRows.length - 1].op_seq);
-        const newI = newRows.filter((r) => r.row_type === "I" && r.msgid !== "egress-system");
-        const userRows = newI.filter((r) => coreRoleOf(r.bytes) === "user");
-        const asstRows = newI.filter((r) => coreRoleOf(r.bytes) === "assistant");
-        const lastAsst = asstRows[asstRows.length - 1];
-        const prevMaxRid = lastMaxRid;
-        if (newI.length) lastMaxRid = Math.max(lastMaxRid, ...newI.map((r) => Number(r.rid)).filter((x) => Number.isFinite(x)));
-        const ridOk = Boolean(lastAsst) && lastAsst.rid !== null && lastAsst.rid !== undefined && Number(lastAsst.rid) > prevMaxRid;
-        const ok = userRows.length >= 1 && asstRows.length >= 1 && ridOk;
-        const detail = newRows.length === 0
-          ? "turn appended NO egress_flow rows since the previous check"
-          : `+${newRows.length} flow row(s) this turn (user=${userRows.length} assistant=${asstRows.length}${lastAsst ? `, reply rid=${lastAsst.rid} > prevMax=${prevMaxRid}` : ""})`;
-        record(agent, `review turn ${tag}: reply in egress_flow before next request`, ok,
-          ok
-            ? `${detail} — both directions recorded, reply rid freshly issued`
-            : `${detail}${newRows.length ? " — MISSING user or assistant row, or the reply rid is not freshly issued (stale/duplicate row)" : ""}`);
-      } else {
-        const asst = dbAll(ocDb, "SELECT id, seq FROM session_message WHERE session_id = ? AND type = 'assistant' AND seq > ? ORDER BY seq ASC", [sid.v, lastAsstSeq]);
-        if (asst.length) {
-          const last = asst[asst.length - 1];
-          lastAsstSeq = last.seq;
-          const flowRow = dbAll(biliDb, "SELECT rid FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND msgid = ? ORDER BY op_seq ASC LIMIT 1", [sid.v, last.id]);
-          record(agent, `review turn ${tag}: reply in egress_flow before next request`,
-            flowRow.length > 0 && flowRow[0].rid !== null && flowRow[0].rid !== undefined,
-            flowRow.length
-              ? (flowRow[0].rid !== null && flowRow[0].rid !== undefined ? `reply ${last.id} at rid=${flowRow[0].rid}` : `reply ${last.id} in flow but rid NULL`)
-              : `reply ${last.id} (seq ${last.seq}) NOT in egress_flow 1.5s after the server response — reply is not written at response time`);
-        }
+      const ocN = hostCount ? hostCount(ctx, sid.v) : ocCount(sid.v);
+      if (ocN !== null) {
+        record(agent, hostCount ? `review turn ${tag}: host store message growth` : `review turn ${tag}: opencode.db message growth`, ocN > prevOcN,
+          `messages ${prevOcN} -> ${ocN} (+${ocN - prevOcN})${ocN > prevOcN ? "" : " — the host persisted NOTHING for this turn"}`);
+        lastOcN = ocN;
       }
-      // strict msgid reconciliation checkpoint every ckptEvery new messages
-      if (Math.floor(ocN / ckptEvery) > Math.floor(prevOcN / ckptEvery)) {
+      // reply-write timing (owner spec 6), per turn: this turn's reply must be
+      // in egress_flow BEFORE the next request leaves the host. Since #8751
+      // every mode records the reply idless (msgid='') at generation time —
+      // the reply's host msgid only appears in the NEXT request's echo rows —
+      // so the host-msgid lookup (the pre-#8751 native check) can never see
+      // the current turn's reply, and the window check below is the correct
+      // shape for BOTH modes (#8778): the rows THIS turn appended contain BOTH
+      // the user message and the assistant reply, and the reply carries a
+      // FRESHLY ISSUED rid (above every rid issued before this turn — rids are
+      // one-shot message numbers, so a stale/duplicate row cannot pass).
+      // Audit F2 (2026-12-16): the old presence-only check ("last row is an
+      // assistant with a rid") passed duplicates, side-request rows and
+      // cross-attributed stale rows; both-directions + fresh-issuance close
+      // those paths. Review round 1 (A#1/B F3): in NATIVE mode this window
+      // also contains the PREVIOUS turn's echo rows, and a fold issues them
+      // FRESH rids — so asstRows+ridOk alone would pass even when THIS turn's
+      // generation-time capture never landed (the stale echo masquerades as
+      // the reply). The idless assistant row IS the #8751 record-at-generation;
+      // requiring one pins the contract per turn. (PROXY: every row is idless,
+      // so the requirement holds trivially — the window's assistant rows are
+      // captures.)
+      const newRows = dbAll(biliDb, "SELECT op_seq, row_type, rid, msgid, bytes FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC", [sid.v, lastFlowSeq]);
+      if (newRows.length) lastFlowSeq = Number(newRows[newRows.length - 1].op_seq);
+      const newI = newRows.filter((r) => r.row_type === "I" && r.msgid !== "egress-system");
+      const userRows = newI.filter((r) => coreRoleOf(r.bytes) === "user");
+      const asstRows = newI.filter((r) => coreRoleOf(r.bytes) === "assistant");
+      const idlessAsst = newI.filter((r) => r.msgid === "" && coreRoleOf(r.bytes) === "assistant").length;
+      const lastAsst = asstRows[asstRows.length - 1];
+      const prevMaxRid = lastMaxRid;
+      if (newI.length) lastMaxRid = Math.max(lastMaxRid, ...newI.map((r) => Number(r.rid)).filter((x) => Number.isFinite(x)));
+      const ridOk = Boolean(lastAsst) && lastAsst.rid !== null && lastAsst.rid !== undefined && Number(lastAsst.rid) > prevMaxRid;
+      const ok = userRows.length >= 1 && asstRows.length >= 1 && idlessAsst >= 1 && ridOk;
+      const detail = newRows.length === 0
+        ? "turn appended NO egress_flow rows since the previous check"
+        : `+${newRows.length} flow row(s) this turn (user=${userRows.length} assistant=${asstRows.length} idless-assistant=${idlessAsst}${lastAsst ? `, reply rid=${lastAsst.rid} > prevMax=${prevMaxRid}` : ""})`;
+      record(agent, `review turn ${tag}: reply in egress_flow before next request`, ok,
+        ok
+          ? `${detail} — both directions recorded, reply captured at generation time, rid freshly issued`
+          : `${detail}${newRows.length ? " — MISSING user row, idless assistant capture, or the reply rid is not freshly issued (stale/duplicate row)" : ""}`);
+      // host/egress ledger reconciliation checkpoint every ckptEvery new messages —
+      // with a TURN-count fallback when the host store is unreadable (ocN
+      // null): the checkpoint must still fire, or a store-shape drift would
+      // silently disable mid-run verdicts.
+      const growthCkpt = ocN !== null && Math.floor(ocN / ckptEvery) > Math.floor(prevOcN / ckptEvery);
+      const turnCkpt = ocN === null && (i + 1) % ckptEvery === 0;
+      if (growthCkpt || turnCkpt) {
         ckpt++;
         const ckptJson = path.join(laneDir, `review-ckpt-${ckpt}.json`);
-        const a = spawnSync("node", [path.join(HERE, "review-db-assert.mjs"), "--oc-db", ocDb, "--bili-db", biliDb, "--session", sid.v, ...(proxyMode ? ["--proxy"] : []), "--json", ckptJson], { encoding: "utf8", timeout: 60_000 });
+        const a = spawnSync("node", [path.join(HERE, "review-db-assert.mjs"), ...(recipe.hostStoreKind ? [] : ["--oc-db", ocDb]), "--bili-db", biliDb, "--session", sid.v, ...(wireIdsVerdict ? ["--identity", ...(ctx.hostStorePath ? ["--rollout", ctx.hostStorePath] : [])] : proxyMode ? ["--proxy"] : []), "--json", ckptJson], { encoding: "utf8", timeout: 60_000 });
         let ckptResults = [];
         try { ckptResults = JSON.parse(fs.readFileSync(ckptJson, "utf8")).results; } catch {}
         const r1 = ckptResults.find((x) => x.name.startsWith("R1 "));
-        record(agent, `${proxyMode ? "R1 proxy identity discipline" : "R1 msgid reconciliation"} @ ${ocN} messages (ckpt ${ckpt})`, r1 ? r1.ok : false,
+        const r1Name = wireIdsVerdict ? "R1 wire-native identity" : proxyMode ? "R1 proxy identity discipline" : "R1 host/egress ledger reconciliation";
+        record(agent, `${r1Name} @ ${ocN !== null ? `${ocN} messages` : `turn ${i + 1}`} (ckpt ${ckpt})`, r1 ? r1.ok : false,
           r1 ? r1.note : `review-db-assert produced no verdict (exit ${a.status}): ${String(a.stdout || a.stderr || "").slice(0, 160)}`);
         // Audit F6 (2026-12-16): mid-turn R2..R8 failures stay visible in the
         // lane log WITHOUT entering the results tally — the final verdict is
@@ -1336,7 +1331,7 @@ async function runReviewLane(agent, recipe) {
   // post-kill read cannot miss a late commit the pre-kill read never saw.
   if (verdictDue) {
     const verdictJson = path.join(laneDir, "review-verdict.json");
-    const v = spawnSync("node", [path.join(HERE, "review-db-assert.mjs"), "--oc-db", ocDb, "--bili-db", biliDb, ...(sid.v ? ["--session", sid.v] : []), ...(proxyMode ? ["--proxy"] : []), "--json", verdictJson], { encoding: "utf8", timeout: 60_000 });
+    const v = spawnSync("node", [path.join(HERE, "review-db-assert.mjs"), ...(recipe.hostStoreKind ? [] : ["--oc-db", ocDb]), "--bili-db", biliDb, ...(sid.v ? ["--session", sid.v] : []), ...(wireIdsVerdict ? ["--identity", ...(ctx.hostStorePath ? ["--rollout", ctx.hostStorePath] : [])] : proxyMode ? ["--proxy"] : []), "--json", verdictJson], { encoding: "utf8", timeout: 60_000 });
     let verdict = null;
     try { verdict = JSON.parse(fs.readFileSync(verdictJson, "utf8")); } catch {}
     if (sid.v && verdict && Array.isArray(verdict.results)) {
@@ -1344,30 +1339,6 @@ async function runReviewLane(agent, recipe) {
     } else {
       record(agent, "review ledger verdict (R1..R8)", false,
         sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
-    }
-    // ---- wire-contract verdict (W1..W5) ---------------------------------------
-    // The inbound x-bili-env envelope protocol: first=create, every later turn
-    // =append, and each append's anchorRid chains to the previous ack base_rid.
-    // This is the assertion that MEASURES the host id-seam bail as a contract
-    // break (0 appends against a multi-turn session) instead of only seeing it
-    // as failed turns upstream.
-    if (proxyMode) {
-      // PROXY mode: the envelope is a plugin-lane contract — a prefix host
-      // never attaches x-bili-env (rollout-cfg.mjs: "prefix lanes simply never
-      // attach it"), so W1..W5 have nothing to measure. The proxy lane's wire
-      // contract IS the record-only invariants R1..R7 above.
-      console.log(`-- lane ${agent}: W1..W5 skipped — x-bili-env envelope is a plugin-lane protocol (proxy lane is a plain relay)`);
-    } else if (sid.v) {
-      const wireJson = path.join(laneDir, "wire-contract-verdict.json");
-      const w = spawnSync("node", [path.join(HERE, "wire-contract-assert.mjs"), "--bili-db", biliDb, "--session", sid.v, "--oc-db", ocDb, "--turns", String(turns.length), "--json", wireJson], { encoding: "utf8", timeout: 60_000 });
-      let wire = null;
-      try { wire = JSON.parse(fs.readFileSync(wireJson, "utf8")); } catch {}
-      if (wire && Array.isArray(wire.results)) {
-        for (const res of wire.results) record(agent, res.name, res.ok, res.note);
-      } else {
-        record(agent, "wire-contract verdict (W1..W5)", false,
-          `wire-contract-assert produced no verdict (exit ${w.status}): ${String(w.stdout || w.stderr || "").slice(0, 200)}`);
-      }
     }
   }
 }
@@ -1377,7 +1348,10 @@ async function startManualProxy(ctx, args) {
   ctx.proxyPort = args.port;
   const logFd = fs.openSync(path.join(ctx.laneDir, "proxy.log"), "a");
   ctx.proxy = spawn("node", [entry, "start", "--host", "127.0.0.1", "--port", String(args.port), "--no-auto-update"], {
-    env: { ...ctx.baseEnv, BILLION_CONTEXT_NO_AUTO_UPDATE: "1" },
+    // ctx.proxyEnv lets a lane hand the proxy hermetic env (e.g. CLAUDE_CONFIG_DIR
+    // so identity-harvest reads the lane's transcripts, not the operator's real
+    // ~/.claude). Lanes that set no proxyEnv are unaffected ({} merge).
+    env: { ...ctx.baseEnv, ...(ctx.proxyEnv || {}), BILLION_CONTEXT_NO_AUTO_UPDATE: "1" },
     stdio: ["ignore", logFd, logFd], detached: true,
   });
   for (let i = 0; i < 30; i++) {
@@ -1663,7 +1637,112 @@ function writeReviewFixture(ctx) {
   console.log(`-- lane ${ctx.agent}: review fixture pr-8728.diff ${ctx.reviewDiffWritten ? `written (${fs.statSync(path.join(fixDir, "pr-8728.diff")).size} bytes)` : "UNAVAILABLE — model will review the repo state"}`);
 }
 
-const RECIPES = {
+// ---- codex/claude host-store adapters (codexreview / claudereview) ----------
+// runReviewLane keys reconciliation off the HOST session id — the value BOTH
+// the host store AND egress_flow use. opencode mints ses_ ids visible in its
+// JSON output (oc2Turn); codex and claude print nothing. But the plane keys
+// egress_flow rows under exactly the identity the CLI sends on the wire:
+// codex's `session-id` header (its rollout thread UUID — the src/session-id.ts
+// roster uses the header value verbatim; the HTTP door stamps session-id +
+// thread-id on every turn, tests/codex-turn-isolation.test.ts) and claude's
+// `x-claude-code-session-id` (its transcript-file UUID). Both CLIs persist
+// that SAME id in a JSONL store under their hermetic per-lane config dir
+// (CODEX_HOME / CLAUDE_CONFIG_DIR), so scanning the store recovers the id
+// without parsing CLI output — and sid.v then equals the plane's session_id.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function newestJsonl(root, want) {
+  // Newest .jsonl under root (recursive), filtered by want(basename).
+  let best = null;
+  const walk = (d) => {
+    let entries;
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile() && e.name.endsWith(".jsonl") && want(e.name)) {
+        const m = fs.statSync(p).mtimeMs;
+        if (!best || m > best.mtimeMs) best = { file: p, mtimeMs: m };
+      }
+    }
+  };
+  walk(root);
+  return best ? best.file : null;
+}
+
+function codexRolloutScan(codexHome) {
+  // codex persists each conversation as sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl
+  // (tests/e2e/e2e-codex.test.ts walks the same tree); the session_meta records
+  // carry the thread UUID and the filename embeds it too. The CLI sends that
+  // UUID as its `session-id` header, so it IS the plane's session_id.
+  const file = newestJsonl(path.join(codexHome, "sessions"), (n) => n.startsWith("rollout-"));
+  if (!file) return null;
+  let sid = null;
+  try {
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      if (o && o.type === "session_meta" && o.payload && typeof o.payload.id === "string" && o.payload.id.length > 0) { sid = o.payload.id; break; }
+    }
+  } catch {}
+  if (!sid) {
+    const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(path.basename(file));
+    if (m) sid = m[1];
+  }
+  return sid ? { sid, file } : null;
+}
+
+function claudeTranscriptScan(cfgDir) {
+  // claude-code appends projects/<encoded-cwd>/<sessionId>.jsonl — one v4 UUID
+  // per session, the same id it sends as x-claude-code-session-id (the harvest
+  // in src/identity-claude.ts reads the same layout). Canonical transcripts
+  // are bare-UUID filenames; anything else under projects/ is skipped.
+  const file = newestJsonl(path.join(cfgDir, "projects"), (n) => UUID_RE.test(n.replace(/\.jsonl$/i, "")));
+  if (!file) return null;
+  let sid = path.basename(file).replace(/\.jsonl$/i, "");
+  try {
+    const first = fs.readFileSync(file, "utf8").split("\n").find((l) => l.trim());
+    if (first) {
+      const o = JSON.parse(first);
+      if (o && typeof o.sessionId === "string" && o.sessionId.length > 0) sid = o.sessionId;
+    }
+  } catch {}
+  return UUID_RE.test(sid) ? { sid, file } : null;
+}
+
+function countRolloutItems(file) {
+  // Host-store growth counter (codexreview): persisted conversation items —
+  // "response_item" lines (user/assistant/reasoning/tool-call records). The
+  // opencode analogue counts session_message rows; this counts the same idea
+  // in the rollout format. null = unreadable -> the lane checkpoints by TURN
+  // count instead of message growth.
+  if (!file || !fs.existsSync(file)) return null;
+  try {
+    return fs.readFileSync(file, "utf8").split("\n").filter((l) => {
+      if (!l.trim()) return false;
+      try { return JSON.parse(l).type === "response_item"; } catch { return false; }
+    }).length;
+  } catch { return null; }
+}
+
+function countTranscriptMessages(file) {
+  // Host-store growth counter (claudereview): visible user/assistant
+  // transcript rows. Sidechain rows belong to spawned subagents, not the
+  // reviewed conversation — same filter src/identity-claude.ts's
+  // claudeVisibleRows applies. null = unreadable -> turn-count checkpointing.
+  if (!file || !fs.existsSync(file)) return null;
+  try {
+    return fs.readFileSync(file, "utf8").split("\n").filter((l) => {
+      if (!l.trim()) return false;
+      try {
+        const o = JSON.parse(l);
+        return o.isSidechain !== true && (o.type === "user" || o.type === "assistant");
+      } catch { return false; }
+    }).length;
+  } catch { return null; }
+}
+
+export const RECIPES = {
   dsh: dshRecipe("openai-completions"),
   "dsh-responses": dshRecipe("openai-responses"),
   "dsh-anthropic": dshRecipe("anthropic-messages"),
@@ -1914,11 +1993,10 @@ const RECIPES = {
   // shape (egressPlane ON, never armed — src/server/egress-lane-io.ts:162):
   // the host carries its own session identity (x-opencode-session-id,
   // src/session-id.ts:82-92), the plane records every row idless (msgid ''),
-  // and the host-facing verdicts measure the proxy invariants instead of the
-  // plugin envelope — R1 = identity discipline (no host msgid leaks),
+  // and the host-facing verdicts measure the proxy invariants
+  // R1 = identity discipline (no host msgid leaks),
   // R5 = citation-space core id, R6 = idless reply rows (review-db-assert.mjs
-  // --proxy). W1..W5 are skipped: the inbound x-bili-env envelope is a
-  // plugin-lane protocol (prefix lanes never attach it — rollout-cfg.mjs).
+  // --proxy).
   opencode2proxyreview: {
     type: "prefix", pluginAgent: "opencode",
     hostEphemeral: true,
@@ -1963,6 +2041,12 @@ const RECIPES = {
         },
       }, null, 2));
       ctx.env = { ...ctx.baseEnv, CLAUDE_CONFIG_DIR: cfgDir, BILI_CLAUDE_NATIVE_PORT: String(port) };
+      // Pass the hermetic CLAUDE_CONFIG_DIR to the manual proxy as well (startManualProxy
+      // merges ctx.proxyEnv): the proxy's identity-harvest would otherwise fall back to the
+      // operator's REAL ~/.claude — a hermeticity leak, and the claudereview harvest would
+      // silently miss the lane's transcripts. The verdict is unchanged either way: the
+      // anthropic msgid pin is pluginMode-gated (#4491), so proxy claude records idless.
+      ctx.proxyEnv = { CLAUDE_CONFIG_DIR: cfgDir };
       ctx.proxyArgs = () => ({ port });
       await startManualProxy(ctx, { port });
     },
@@ -1989,6 +2073,113 @@ const RECIPES = {
     // 600s keeps the lane asserting the fold path itself instead of racing
     // the summarizer.
     turnTimeoutMs: () => 600_000,
+  },
+};
+
+// ---- codexreview / claudereview: PROXY-mode review marathons ----------------
+// The same 6-turn PR #8728 review as opencode2review/opencode2proxyreview,
+// driven by the REAL codex / claude-code CLIs against the /bili/ prefix door
+// (no plugin — record-only plane). Both spread their base recipe (window
+// setup, manual proxy, CLI invocation) and add the three things a review lane
+// needs: the fixture + review task, a host-store reader (the message-growth
+// checkpoint trigger), and session-id capture. The IDENTITY MODELS DIFFER and
+// that is the crux of the verdicts:
+//
+//   codexreview  — WIRE-NATIVE LIFT. codex's /v1/responses input[] element ids
+//     (self-minted msg_/fco_ uuidv7, provider-echoed rs_/fc_ verbatim) are
+//     lifted by bili and ride VERBATIM into egress_flow.msgid (identity-codex.ts,
+//     #8276/#8279; responsesWireIds on by default — rollout.ts — and NOT
+//     pluginMode-gated, so a pure proxy codex turn lifts too). The ledger
+//     CARRIES host ids, so R1 is the --identity verdict (lifted wire ids ride +
+//     rollout JSONL reconciliation). The --proxy verdict ("no host msgid on any
+//     row") would FALSE-FAIL on codex — it is not usable here.
+//   claudereview — TRANSCRIPT HARVEST, LEDGER IDLESS. The harvest fires and
+//     pins the transcript UUID (bili.log "identity-harvest ... pinned"), but
+//     the anthropic msgid pin is pluginMode-gated (prepare-anthropic.ts:338,
+//     #4491) — proxy claude has no msgid channel, so the pin is skipped and the
+//     ledger stays IDLESS. R1 = the --proxy verdict (identity discipline: no
+//     host msgid leaks). The harvest-to-ledger gap is a known OPEN DESIGN
+//     QUESTION (tests/proxy-egress-e2e.test.ts arm C; #8797 may subsume it) —
+//     deliberately NOT fixed here (out of scope; fixing it touches the
+//     re-base guard / identity design).
+RECIPES.codexreview = {
+  ...RECIPES.codex,
+  reviewLane: true,
+  // review-db-assert.mjs --identity (wire-native R1 + optional R1b rollout
+  // reconciliation); runReviewLane keys the verdict flags off this.
+  reviewVerdict: "wire-ids",
+  // names the host store for the lane's growth check + session recovery
+  hostStoreKind: "codex-rollout",
+  wireApi: "openai-responses",
+  reviewTask: REVIEW_TASK_PR8728,
+  hostCount: (ctx) => countRolloutItems(ctx.hostStorePath),
+  async setup(ctx) {
+    await RECIPES.codex.setup(ctx);
+    writeReviewFixture(ctx);
+  },
+  // Mirrors the codex recipe's turn with TWO review-lane differences:
+  //  (1) the base recipe keys `resume --last` off tag !== "t1", but the review
+  //      lane tags turns rv1..rv6 — rv1 would resume against a PRISTINE
+  //      CODEX_HOME (no rollout to resume -> hard fail). Count the lane's own
+  //      turns instead: turn 1 fresh, later turns resume.
+  //  (2) session-id capture: codex prints no session id anywhere; the rollout
+  //      JSONL it persists under CODEX_HOME/sessions/ carries the thread UUID
+  //      that the CLI sends as its `session-id` header — and the plane keys
+  //      egress_flow rows under exactly that header value (src/session-id.ts
+  //      roster, value verbatim). Scan for the newest rollout after turn 1.
+  async turn(ctx, prompt, sid, tag) {
+    const first = !ctx.rvTurns;
+    ctx.rvTurns = (ctx.rvTurns || 0) + 1;
+    const out = path.join(ctx.laneDir, `codex-${tag}.txt`);
+    const args = ["exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--output-last-message", out];
+    if (!first) args.push("resume", "--last");
+    args.push(prompt);
+    const r = sh("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+    const final = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+    // Rescan until the rollout file is found: sid.v may already have been
+    // recovered from egress_flow by the lane (plane fallback) while the scan
+    // missed earlier — the rollout can still show up on a later turn, and
+    // hostCount/R1b need its path even then.
+    if (!sid.v || !ctx.hostStorePath) {
+      const scan = codexRolloutScan(path.join(ctx.laneDir, "codex-home"));
+      if (scan) { if (!sid.v) sid.v = scan.sid; ctx.hostStorePath = scan.file; }
+    }
+    return { ok: r.status === 0 && final.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: final };
+  },
+};
+
+RECIPES.claudereview = {
+  ...RECIPES.claude,
+  reviewLane: true,
+  // no reviewVerdict: the default --proxy verdict (idless identity discipline)
+  hostStoreKind: "claude-transcript",
+  wireApi: "anthropic-messages",
+  reviewTask: REVIEW_TASK_PR8728,
+  hostCount: (ctx) => countTranscriptMessages(ctx.hostStorePath),
+  async setup(ctx) {
+    await RECIPES.claude.setup(ctx);
+    writeReviewFixture(ctx);
+  },
+  // Same first-turn guard as codexreview: the base recipe keys `--continue`
+  // off tag !== "t1"; rv1 must run FRESH (a pristine CLAUDE_CONFIG_DIR has no
+  // conversation to continue). Session-id capture: claude-code appends
+  // transcripts to CLAUDE_CONFIG_DIR/projects/<encoded-cwd>/<sessionId>.jsonl
+  // — the v4 UUID it also sends as x-claude-code-session-id, which is exactly
+  // what the plane keys egress_flow rows under. Scan after turn 1.
+  async turn(ctx, prompt, sid, tag) {
+    const first = !ctx.rvTurns;
+    ctx.rvTurns = (ctx.rvTurns || 0) + 1;
+    const args = ["-p"];
+    if (!first) args.push("--continue");
+    args.push(prompt);
+    const r = sh("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+    // Rescan-until-found, same as codexreview (sid.v may come from the lane's
+    // egress_flow recovery while the transcript scan missed earlier turns).
+    if (!sid.v || !ctx.hostStorePath) {
+      const scan = claudeTranscriptScan(ctx.env.CLAUDE_CONFIG_DIR);
+      if (scan) { if (!sid.v) sid.v = scan.sid; ctx.hostStorePath = scan.file; }
+    }
+    return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout };
   },
 };
 
@@ -2026,7 +2217,7 @@ async function main() {
   // Blocked lanes drop turn-dependent records from the tally: env-blocked
   // lanes keep their observable hard assertions (traffic, wire shape, tools,
   // claim), client-blocked lanes ran nothing so the whole lane drops out.
-  const isTurnDependent = (name) => /completes|marker answered|self-calibrated|recalled|nudge reached|fold fired|model invoked|marathon|folds booked|egress DB rows|reply in egress_flow|R1 proxy identity discipline|R1 msgid reconciliation|review ledger verdict|wire-contract verdict|opencode\.db message growth|review session id captured/.test(name);
+  const isTurnDependent = (name) => /completes|marker answered|self-calibrated|recalled|nudge reached|fold fired|model invoked|marathon|folds booked|egress DB rows|reply in egress_flow|R1 proxy identity discipline|R1 host\/egress ledger reconciliation|R1 wire-native identity|R1b rollout reconciliation|review ledger verdict|opencode\.db message growth|host store message growth|review session id captured/.test(name);
   const counted = results.filter((r) => {
     const b = BLOCKED.get(r.lane);
     if (!b) return true;

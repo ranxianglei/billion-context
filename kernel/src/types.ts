@@ -122,6 +122,14 @@ export interface CompressionBlock {
    *  Undefined = unstamped traffic or provably-loose coverage; never guessed. */
   startSeq?: number;
   endSeq?: number;
+  /** #9004: the egress-plane rid (message number) this block's summary
+   *  carrier binds to. The host writes it back when the fold books the
+   *  carrier (diffEgressView allocates the rid); the kernel then stamps it
+   *  onto the re-rendered carrier as CoreMessage.ledgerSeq, so the record
+   *  leg binds the carrier by rid — retiring the carrier's last msgid-keyed
+   *  lookup (#9016). Undefined = not yet booked (legacy blocks, or the fold
+   *  turn before the host writes back): the carrier enters fresh (#9010). */
+  carrierRid?: number;
 }
 
 /** A compression block's current ref span, pre-resolved for display. */
@@ -552,6 +560,12 @@ export interface CompressValidationConfig {
 export interface Config {
   tiers: TierConfig;
   nudge: NudgeConfig;
+  /** Host-declared egress-plane state (#8797): true while the egress plane is
+   *  ON (host injects from its rollout gate). Gates the assignRefs tripwire:
+   *  with the plane on, a content-hash id (h_…) reaching the kernel is a
+   *  rid-channel identity violation and fails loud. Unset/false = tripwire
+   *  dormant (ledgerSeq may still ride h_ rows off the egress plane). */
+  egressPlaneOn?: boolean;
   // young→old promotion after N survivals (drives merge-blocks). Age-based
   // deactivation is GONE — blocks are never dropped for being old.
   promotionThreshold: number;

@@ -514,11 +514,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                         lastTextIndex = ci;
                         const clean = tagFilter.push(delta.text);
                         if (clean.length > 0) {
-                            // #8751: the first visible text frame carries the rid stamp
-                            // (wire only; the event's delta stays clean).
-                            const stamp = opts?.getReplyStampTag?.() ?? "";
-                            const text = stamp + clean;
-                            const raw = text === delta.text ? remapIndexInEvent(eventStr, ci) : rewriteTextDeltaEvent(eventStr, ci, text);
+                            const raw = clean === delta.text ? remapIndexInEvent(eventStr, ci) : rewriteTextDeltaEvent(eventStr, ci, clean);
                             yield { kind: "text", delta: clean, raw } as ParsedStreamEvent;
                         }
                     } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
@@ -783,6 +779,26 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
 
         emitText(delta) {
             return buildTextBlock(clientIndex++, delta);
+        },
+        // #8920: splice the record-time acp tag into the first text delta so it leads
+        // the block. Anthropic assembles content by block index, so a separate
+        // emitText(tag) block would render AFTER the text (see core.ts flushOut).
+        spliceTagIntoFirstText(tag, frame) {
+            const s = frame.toString("utf8");
+            const data = sseEventData(s);
+            if (data === null) return null;
+            let obj;
+            try {
+                obj = JSON.parse(data) as Record<string, unknown>;
+            } catch {
+                return null;
+            }
+            const d = obj?.delta as Record<string, unknown> | undefined;
+            if (obj?.type === "content_block_delta" && d?.type === "text_delta" && typeof d.text === "string") {
+                d.text = tag + d.text;
+                return Buffer.from(replaceSseEventData(s, JSON.stringify(obj)), "utf8");
+            }
+            return null;
         },
         emitReasoning(delta) {
             const index = clientIndex++;

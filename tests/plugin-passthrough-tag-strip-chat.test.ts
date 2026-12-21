@@ -317,25 +317,30 @@ test("plugin JSON passthrough stays byte-identical for tag-free bodies", async (
     assert.equal(out.join(""), body, "tag-free chat body byte-identical");
 });
 
-test("plugin JSON passthrough stamps the server rid into the wire body (#8751)", async () => {
+test("plugin JSON passthrough sends only a citation returned by the recorder (#8932)", async () => {
     const out: string[] = [];
     const res = makeRes(out);
     // The upstream returns a plain (untagged) non-streaming openai body.
     const body = JSON.stringify({ choices: [{ message: { content: "the answer" } }], usage: { prompt_tokens: 2 } });
-    // reply stub: captureHandoffJson uses replace/discard (no-op here); save() returns
-    // the server-issued rid. In production save() returns the capture-time rid that
-    // recordEgressGenerationOrphan assigned — that path (and the host capture row) is
-    // tested in egress-orphan-reconcile.test.ts. This pins the WIRING: pipePluginJson
-    // feeds save()'s return into stampEgressReplyTag and sends the stamped body.
-    // (Non-streaming only — the SSE pipes stream deltas before save() assigns the rid.)
-    const reply = { replace: () => {}, discard: () => {}, save: () => 42 } as unknown as HandoffReply;
+    // No persisted citation is available. The pipe must not derive a tag
+    // from save()'s rid or the response's text.
+    let saved = 0;
+    const reply = { replace: () => {}, discard: () => {}, save: () => { saved++; return 42; }, citation: () => null } as unknown as HandoffReply;
     await pipePluginJson(streamOf([body]), res as unknown as import("node:http").ServerResponse, makeSession(), "openai", undefined, undefined, undefined, reply);
     const text = out.join("");
     const parsed = JSON.parse(text) as { choices: Array<{ message: { content: string } }> };
-    // "the answer".length=10 -> tokens=ceil(10/4)=3 -> "3"; rid 42 -> m00042
-    assert.equal(parsed.choices[0]?.message.content, `<acp tokens="3" type="text">m00042</acp>\nthe answer`,
-        "the wire body carries the stamped rid tag prefixed to the assistant text");
-    assert.ok(text.includes("\"prompt_tokens\":2"), "the usage block is preserved through the stamp");
+    // #8759: the wire body carries NO serve-time tag. The rid is minted into the
+    // flow-table bytes at record time (recordEgressGenerationOrphan), not stamped
+    // onto the response — the reply is recorded and the body passes through clean.
+    assert.equal(parsed.choices[0]?.message.content, "the answer",
+        "the wire body is clean (no serve-time stamp) — the reply was recorded, not tagged");
+    assert.ok(text.includes("\"prompt_tokens\":2"), "the usage block is preserved through the passthrough");
+    // The wiring this test pins: pipePluginJson must call save() — that is the seam
+    // where the reply's rid is minted and the captured row recorded
+    // (recordEgressGenerationOrphan). Without this assertion, deleting `reply?.save()`
+    // from plugin.ts would leave the suite green while the reply silently stopped being
+    // recorded (the clean-body check above passes either way).
+    assert.ok(saved >= 1, "pipePluginJson called save() — the reply is recorded, not just passed through");
 });
 
 test("plugin passthrough strips typo'd acplike tags from anthropic text (#673)", async () => {
