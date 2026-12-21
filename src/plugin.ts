@@ -3792,7 +3792,22 @@ export async function pipePluginChatWithStrip(
         // A host can start its next turn as soon as it reads the terminal
         // event. Finalize the ledger before writing that event, after tails
         // have been captured and any first-text citation minted.
-        if (terminal) saveReply();
+        if (terminal) {
+            saveReply();
+            // #9036: the wire anchor rides its own text frame just BEFORE the
+            // terminal event, so the client's incremental cut forks at the
+            // ledger's real last row whatever the reply's content type — a
+            // tool-call-ending reply carries no res tag, and the anchor is the
+            // only cut point (mirrors core.ts streaming emitText + relay.ts
+            // JSON appendAnchorToWire; this plugin-stream pipe was the one
+            // emission site #9041 missed, so dsh/opencode/pi/omp streaming all
+            // cut stale). Synthetic tail frame, protocol-aware text field.
+            const anchorTag = reply?.anchorTag() ?? null;
+            if (anchorTag !== null) {
+                const anchorField = protocol === "openai" ? "content" : "text";
+                s = syntheticTail({ filter: undefined as unknown as TagEchoFilter, field: anchorField, index: 0 }, anchorTag) + s;
+            }
+        }
         if (res.destroyed || res.writableEnded) return;
         forwardedAny = true;
         if (!res.write(Buffer.from(s, "utf8"))) {

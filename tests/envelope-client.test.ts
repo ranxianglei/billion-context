@@ -1,46 +1,17 @@
 // Plugin envelope (discussions/7978) — unit tests for the CLIENT-side pieces
-// that survive the #8994 retirement of the x_bili_env wire: the res-tag anchor
-// finder (findLastResTagIndex) and the fault-observability seam
-// (EnvelopeClientState.markSent / noteResponse / lastError). The retired
-// create/append/base envelope state machine (shape / EnvPayload / acks) is gone.
+// that survive the #8994 retirement of the x_bili_env wire: the wire-anchor
+// cut (findLastAnchorIndex / pickCutIndex — unit-tested in
+// issue9041-client-anchor.test.ts) and the fault-observability seam
+// (EnvelopeClientState.markSent / noteResponse / lastError). The res-tag
+// anchor finder (findLastResTagIndex) is RETIRED (#9036, rule 0 — no silent
+// fallback): the cut is by wire anchor only, never a res-tag fallback, and a
+// conversation carrying no anchor sends the full branch. The retired
+// create/append/base envelope state machine (shape / EnvPayload / acks) is
+// gone (#8994).
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EnvelopeClientState, findLastResTagIndex } from "../src/agent/envelope-client.js";
-
-const LT = "\x3c";
-const GT = "\x3e";
-const tag = (rid: number, dir: "req" | "res") => `${LT}acp dir="${dir}" tokens="3" type="text"${GT}m${String(rid).padStart(5, "0")}${LT}/acp${GT}\n`;
-
-/** A conversation element carrying the server's record-time tag. */
-const El = (rid: number, dir: "req" | "res", role = "user") => ({ role, content: `${tag(rid, dir)}text` });
-
-// ── findLastResTagIndex: the anchor for the client-side full→incremental cut ──
-
-test("findLastResTagIndex finds the LAST dir=res element", () => {
-    const conv = [El(1, "req"), El(2, "res"), El(3, "req")];
-    assert.equal(findLastResTagIndex(conv), 1);
-});
-
-test("findLastResTagIndex returns the last element when the reply is last", () => {
-    const conv = [El(1, "req"), El(2, "req"), El(3, "res")];
-    assert.equal(findLastResTagIndex(conv), 2);
-});
-
-test("findLastResTagIndex returns -1 when no element carries dir=res", () => {
-    const conv = [El(1, "req"), El(2, "req")];
-    assert.equal(findLastResTagIndex(conv), -1);
-});
-
-test("findLastResTagIndex returns -1 on an empty or tagless conversation", () => {
-    assert.equal(findLastResTagIndex([]), -1);
-    assert.equal(findLastResTagIndex([{ role: "user", content: "plain" }]), -1);
-});
-
-test("findLastResTagIndex skips non-object elements", () => {
-    const conv = [El(1, "res"), null, "string", El(2, "req")];
-    assert.equal(findLastResTagIndex(conv), 0);
-});
+import { EnvelopeClientState } from "../src/agent/envelope-client.js";
 
 // ── EnvelopeClientState: fault-observability seam (markSent / noteResponse / lastError) ──
 

@@ -212,19 +212,15 @@ export function createEnvelopeAttach(): EnvelopeAttach {
                 lastBail = `no usable conversation array on wire ${wire} (key "${convKey}")`;
                 return undefined;
             }
-            // Anchor (#9041): the LATER of the two in-conversation markers —
-            // the wire anchor at the end of the last booked reply, or the
-            // legacy dir="res" acp tag (a reply that booked without an anchor
-            // — an interrupted immediate-path row — can carry its res tag
-            // later than the last anchor). Ties go to the anchor; the server
-            // re-picks the same way (probeFromScan), so the two selectors
-            // never disagree. (When the server's probe then rejects the cut —
-            // its uniqueness / role gates — there is no fork point at all: a
-            // legacy full parse of whatever shipped, like res-tag rejections.)
-            // It lives IN the
-            // conversation, so a restarted client re-derives it from the
-            // conversation it already holds — no ack, no on-disk boundary
-            // state (idless, #8994).
+            // Anchor (#9041; res-tag fallback retired #9036/rule 0): the cut is
+            // by the wire anchor at the END of the last booked reply ONLY
+            // (pickCutIndex → findLastAnchorIndex). A reply that booked without
+            // an anchor (first turn, or compaction rewrote history) leaves no
+            // cut point — the FULL conversation ships and the server
+            // full-parses it (rule 0: never guess a truncation point, never a
+            // compat shim). The anchor lives IN the conversation, so a
+            // restarted client re-derives it from the conversation it already
+            // holds — no ack, no on-disk boundary state (idless, #8994).
             const cut = pickCutIndex(conv, wire);
             let newConv: unknown[];
             if (cut === -1) {
