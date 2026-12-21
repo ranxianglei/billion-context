@@ -280,6 +280,10 @@ export interface LoopCtx {
      *  rebuilt history. Default (undefined) keeps markers on. Paired
      *  tool-call/tool-result messages are unaffected. */
     visibilityMarkers?: boolean;
+    /** #5604: the Anthropic user-tail guard (`ensureUserTail` against the
+     *  round's initial request) that prepare applied on the wire. Applied only
+     *  to markers-off receiptless retries, which re-send that request. */
+    userTailGuard?: (body: Record<string, unknown>) => Record<string, unknown>;
     /** #1455: tee loop-originated upstream responses (re-request and every
      *  retry fetch) to raw SSE files — the outer request's ACP_DUMP_SSE tee
      *  only covers the FIRST response, so an internal re-request that dies
@@ -573,6 +577,10 @@ export async function* runCompressLoop(
     let activeClearTimer: (() => void) | null = null;
     let currentUpstream = upstream;
     let roundBody: Record<string, unknown> = requestBody;
+    // #5220: the uncommitted nudge roundBody carries (an in-round retry's, kept
+    // by markers-off receiptless retries); [] when roundBody has none. Updated
+    // with every roundBody replacement so it always describes that body.
+    let roundBodyExtra: CoreMessage[] = [];
     const coreMessages: CoreMessage[] = [...ctx.messages];
     let degradedRetried = false;
     let truncationRetried = false;
@@ -902,6 +910,9 @@ export async function* runCompressLoop(
         }
         for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
             if (signal?.aborted) break;
+            // #5220 markers-off retry: coreMessages as this round's request carried
+            // them. A failed-only round only appends to coreMessages after here.
+            const roundRequestLen = coreMessages.length;
             let assistantText = "";
             let assistantReasoning = "";
             const roundParts: RoundPart[] = [];
@@ -1257,6 +1268,7 @@ export async function* runCompressLoop(
                         }
                         currentUpstream = adoptUpstream(respResult);
                         roundBody = retryBody;
+                        roundBodyExtra = [nudge];
                         settleAttemptUsage();
                         continue;
                     } catch (e) {
@@ -1306,6 +1318,7 @@ export async function* runCompressLoop(
                         }
                         currentUpstream = adoptUpstream(respResult);
                         roundBody = retryBody;
+                        roundBodyExtra = [nudge];
                         settleAttemptUsage();
                         continue;
                     } catch (e) {
@@ -1387,6 +1400,7 @@ export async function* runCompressLoop(
                         }
                         currentUpstream = adoptUpstream(respResult);
                         roundBody = retryBody;
+                        roundBodyExtra = [nudge];
                         settleAttemptUsage();
                         continue;
                     } catch (e) {
@@ -1794,11 +1808,13 @@ export async function* runCompressLoop(
             // frozen prefix never diverges — no ephemeral frames, no seam, fuzz
             // stays green. Bounded twice over: the narrow #156 breaker (every
             // signature in the round already failed before → ping-pong → break)
-            // and MAX_LOOP_ROUNDS above. Threads-continue turns and
-            // visibilityMarkers=false requests keep the old contract: their client/
-            // delta view lacks the marker bytes, so a receipt-only body would
-            // carry server-invisible bytes upstream — exactly the seam #4186
-            // forbids.
+            // and MAX_LOOP_ROUNDS above. visibilityMarkers=false requests have no
+            // marker bytes in the client's view, so a receipt would carry
+            // server-invisible bytes upstream (the seam #4186 forbids): they
+            // re-send this round's request with none of this round's output.
+            // Breaking there handed the client an empty "length" reply.
+            // Threads-continue turns keep the old break: their delta view
+            // excludes marker bytes (#2701), so no receipt can ride it.
             const failedMutating = proxyResults.filter(
                 (pr) => (pr.name === "compress" || pr.name === "decompress") && proxyToolResultFailed(pr.result),
             );
@@ -1812,14 +1828,14 @@ export async function* runCompressLoop(
                 }
             }
 
+            let receiptlessRetry = false;
             if (reRequest && failedMutating.length > 0 && failedMutating.length === proxyResults.length) {
                 const sigs = failedMutating.map((pr) => failedCallSignature(pr.name, pr.arguments));
                 const stuck = sigs.every((s) => failedSigs.has(s));
-                const receiptable = !stuck && ctx.visibilityMarkers !== false && !threadContinue;
-                if (!receiptable) {
+                if (stuck || threadContinue) {
                     const why = stuck
                         ? "every failing signature already failed in an earlier round"
-                        : "receipt channel unavailable (" + ([threadContinue ? "threads-delta" : null, ctx.visibilityMarkers === false ? "visibility markers off" : null].filter(Boolean).join(", ")) + ")";
+                        : "receipt channel unavailable (threads-delta)";
                     ctx.log(`[acp-loop] round ${round}: failed-only mutating round (${why}); completing after ${round} round(s) instead of re-requesting (#156/#4186/#5220)`);
                     loggerLog("warn", `[acp-loop] failed compress/decompress round at round ${round}; breaking early (${why}) (#156/#4186/#5220)`);
                     // #8920: frames already streamed; the finally block folds the
@@ -1828,44 +1844,66 @@ export async function* runCompressLoop(
                     return;
                 }
                 sigs.forEach((s) => failedSigs.add(s));
-                // Splice the retry body: strip THIS round's ephemeral failure
-                // frames (they must never reach upstream — #1548/#4186) and
-                // append the recovery receipt as a plain assistant message —
-                // bytes identical to what emitMarker already streamed to the
-                // client this round (same order, same dedup: seenMarkers holds
-                // exactly what went out). Falls through to the normal
-                // re-request path below.
-                const dropIds = new Set<string>();
-                for (const pr of failedMutating) {
-                    dropIds.add(`acp_loop_r${round}_asst_tc_${pr.callId}`);
-                    dropIds.add(`acp_loop_r${round}_tool_${pr.callId}`);
-                }
-                let kept = 0;
-                coreMessages.forEach((message) => {
-                    if (!dropIds.has(message.id)) coreMessages[kept++] = message;
-                });
-                coreMessages.length = kept;
-                if (streamedMarkers.length > 0) {
-                    ctx.log(`[acp-loop] round ${round}: failed-only mutating round; feeding the model a recovery receipt (${streamedMarkers.length} marker line(s)) and re-requesting (#5220)`);
-                    coreMessages.push({ id: `acp_loop_r${round}_rcpt`, role: "assistant", contentType: "text", text: streamedMarkers.join("") });
+                receiptlessRetry = ctx.visibilityMarkers === false || streamedMarkers.length === 0;
+                if (ctx.visibilityMarkers === false) {
+                    // No receipt can match client-visible bytes, so the retry
+                    // re-sends this round's request without ANY of this round's
+                    // output: kept prose can hold a textual trigger the client
+                    // never saw (hybrid) or end the body on an assistant prefill
+                    // (Anthropic 400). Retrieval injections are not round output.
+                    // Cutting at roundRequestLen also never touches an earlier
+                    // record, unlike the id-based splice below.
+                    const injections = coreMessages.slice(roundRequestLen).filter((m) => !m.id.startsWith(`acp_loop_r${round}_`));
+                    coreMessages.length = roundRequestLen;
+                    coreMessages.push(...injections);
+                    ctx.log(`[acp-loop] round ${round}: failed-only mutating round; visibility markers off, re-sending this round's request without its output (#5220)`);
                 } else {
-                    // Every failure marker of this round was deduped against an
-                    // earlier round — the client saw nothing new, so a receipt
-                    // would be a zero-byte assistant frame (strict wires reject
-                    // empty text blocks). Skip it: the body degrades to history +
-                    // prose, stays cache-clean, and the signature breaker /
-                    // MAX_LOOP_ROUNDS bound any resulting ping-pong.
-                    ctx.log(`[acp-loop] round ${round}: failed-only mutating round; all markers deduped (nothing new reached the client), re-requesting without a receipt (#5220)`);
+                    // Splice the retry body: strip THIS round's ephemeral failure
+                    // frames (they must never reach upstream — #1548/#4186) and
+                    // append the recovery receipt as a plain assistant message —
+                    // bytes identical to what emitMarker already streamed to the
+                    // client this round (same order, same dedup: seenMarkers holds
+                    // exactly what went out). Falls through to the normal
+                    // re-request path below.
+                    const dropIds = new Set<string>();
+                    for (const pr of failedMutating) {
+                        dropIds.add(`acp_loop_r${round}_asst_tc_${pr.callId}`);
+                        dropIds.add(`acp_loop_r${round}_tool_${pr.callId}`);
+                    }
+                    let kept = 0;
+                    coreMessages.forEach((message) => {
+                        if (!dropIds.has(message.id)) coreMessages[kept++] = message;
+                    });
+                    coreMessages.length = kept;
+                    if (streamedMarkers.length > 0) {
+                        ctx.log(`[acp-loop] round ${round}: failed-only mutating round; feeding the model a recovery receipt (${streamedMarkers.length} marker line(s)) and re-requesting (#5220)`);
+                        coreMessages.push({ id: `acp_loop_r${round}_rcpt`, role: "assistant", contentType: "text", text: streamedMarkers.join("") });
+                    } else {
+                        // Every failure marker of this round was deduped against an
+                        // earlier round — the client saw nothing new, so a receipt
+                        // would be a zero-byte assistant frame (strict wires reject
+                        // empty text blocks). Skip it: the body degrades to history +
+                        // prose, stays cache-clean, and the signature breaker /
+                        // MAX_LOOP_ROUNDS bound any resulting ping-pong.
+                        ctx.log(`[acp-loop] round ${round}: failed-only mutating round; all markers deduped (nothing new reached the client), re-requesting without a receipt (#5220)`);
+                    }
                 }
             }
 
-            ctx.log(`[acp-loop] round ${round}: proxy tool executed; re-requesting so the model sees the result`);
+            ctx.log(`[acp-loop] round ${round}: proxy tool executed; re-requesting${receiptlessRetry ? " without the failed result (receiptless retry)" : " so the model sees the result"}`);
 
             if (signal?.aborted) break;
 
+            // A markers-off receiptless retry re-sends this round's request: the
+            // same uncommitted nudge (roundBodyExtra) and, on Anthropic, the same
+            // #5604 user-tail guard that request got. Other re-requests unchanged.
+            const markersOffRetry = receiptlessRetry && ctx.visibilityMarkers === false;
+            const retryExtra = markersOffRetry ? roundBodyExtra : [];
+            const retryUserTail = markersOffRetry ? ctx.userTailGuard : undefined;
             // #2701: threads-continue turns build the delta-shaped body (see
             // buildLoopRequestBody); legacy full-rebuild otherwise.
-            let newBody = await buildLoopRequestBody();
+            let newBody = await buildLoopRequestBody(retryExtra);
+            if (retryUserTail) newBody = retryUserTail(newBody);
             if (knobBodyDumpEnabled()) {
                 try {
                     const fs = await import("node:fs");
@@ -1907,7 +1945,8 @@ export async function* runCompressLoop(
                     replaceMessages(coreMessages, stripped);
                     ctx.log(`[acp-loop] round ${round}: re-request rejected (${e.status}: ${e.body.slice(0, 200)}); retrying without replayed thinking blocks`);
                     loggerLog("warn", `[acp-loop] re-request rejected (${e.status}); retrying without thinking replay: ${e.body.slice(0, 200)}`);
-                    newBody = await buildLoopRequestBody();
+                    newBody = await buildLoopRequestBody(retryExtra);
+                    if (retryUserTail) newBody = retryUserTail(newBody);
                     respResult = await fetchUpstream(newBody);
                 }
             } catch (e) {
@@ -1983,6 +2022,7 @@ export async function* runCompressLoop(
 
             currentUpstream = adoptUpstream(respResult);
             roundBody = newBody;
+            roundBodyExtra = retryExtra;
         }
     } finally {
         // Consumer return or a parser throw can bypass the per-attempt cleanup.
