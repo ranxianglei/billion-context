@@ -156,8 +156,10 @@ export function assignRefs(
     // transcript position, assigned once and never re-minted. The ref IS the
     // ledger number (direct display), so byte churn cannot renumber
     // citations. Collisions (should be impossible — (session, seq) is a PK)
-    // fall through to the counter path; the cursor advances past the stamp so
-    // later counter-allocated refs never collide with future stamps either.
+    // fall through to the counter path off-plane; on the egress plane a missing
+    // or colliding ledgerSeq is a fault (#9029 below). The cursor advances past
+    // the stamp so later counter-allocated refs never collide with future stamps
+    // either.
     const ledgerSeq: number | undefined = message.ledgerSeq;
     if (
       typeof ledgerSeq === "number" &&
@@ -175,6 +177,20 @@ export function assignRefs(
       }
     }
 
+    // #9029 (kernel purity): on the egress plane the flow-table rid is the SOLE
+    // numbering authority — the kernel must never mint its own ref number. A row
+    // reaching here has no usable ledgerSeq stamp (the egress lane failed to
+    // stamp its rid), so a counter-allocated ref would diverge from the flow
+    // table and reintroduce the two-issuer split #9029 removes. Fail loud (the
+    // #8797 tripwire's sibling): the egress lane must stamp every row's rid
+    // before the kernel sees it. Off-plane the counter path stays — the unified
+    // lane (incremental lane, msgid pin) mints ledgerSeq differently and relies
+    // on the counter for unbacked rows.
+    if (options.egressPlaneOn === true) {
+      throw new Error(
+        `rid-channel identity violation: message ${message.id} reached the kernel ref allocator without a usable ledgerSeq on the egress plane (ledgerSeq=${String(ledgerSeq)}); the flow-table rid is the sole numbering authority and the kernel must never mint its own ref number (#9029)`,
+      );
+    }
     const ref = allocateFreeRef(map, cursor);
     cursor = ref.index + 1;
     map.byRaw[message.id] = ref.text;

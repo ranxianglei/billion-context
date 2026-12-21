@@ -27,9 +27,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { diffEgressView, egressReplay, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { diffEgressView, egressReplay, EGRESS_SYSTEM_MSGID, EgressStateCorruptError, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recordEgressGenerationOrphan, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
-import { stampEgressRids } from "../src/server/egress-lane-io.ts";
+import { stampEgressRids, stampEgressSeqs } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -459,6 +459,49 @@ test("#9013 ingressEgressRows: the fork case binds by rid ALONE on the stamp leg
     const reminted = [M("child-x", TAG(5) + "hello")] as unknown as StampMsgs;
     const stamped = stampEgressRids(mockStore, sid, reminted, undefined);
     assert.equal(stamped[0]!.ledgerSeq, 5, "the reminted row binds the EXISTING rid 5 — no phantom number");
+});
+
+test("#9029 ingressEgressRows: a corrupt (unreadable) view fails closed — the stamp leg propagates the fault instead of passing un-stamped rows to the kernel", () => {
+    // A view that cannot be read (state corruption — e.g. a pos jump, which
+    // egressStateView rejects with EgressStateCorruptError). The per-row rid
+    // pass is the AUTHORITATIVE numbering leg and has no id-path fallback on
+    // the egress plane: returning the input untouched would hand the kernel
+    // rows carrying NO ledgerSeq, which the kernel ref allocator then faults on
+    // with a misleading "missing ledgerSeq" error (#9029) — or, before that
+    // fix, silently minted its own numbers (the flow/kernel divergence this
+    // retires). Fail closed: the corruption surfaces HERE, at the leg that read
+    // the view, not downstream as a phantom-numbering fault. (The compress
+    // face's stampEgressSeqs keeps its fail-open — there a sequence stamp is an
+    // optimization, not an authority.)
+    const corruptView = () => {
+        throw new EgressStateCorruptError("s-9029-failclosed", "pos jump 7 != 3");
+    };
+    const mockStore = { egressStateView: corruptView, egressStateMaxRid: () => 0 } as unknown as Parameters<typeof stampEgressRids>[0];
+    type StampMsgs = Parameters<typeof stampEgressRids>[2];
+    const msgs = [M("u1", "q")] as unknown as StampMsgs;
+    assert.throws(
+        () => stampEgressRids(mockStore, "s-9029-failclosed", msgs, undefined),
+        /egress-state corrupt/,
+        "a corrupt view fails closed at the stamp leg — the fault propagates instead of un-stamped rows reaching the kernel",
+    );
+});
+
+test("#9029 stampEgressSeqs: the compress face KEEPS its fail-open — a view that cannot be read returns the input untouched (the asymmetry is deliberate: there a sequence stamp is an optimization, not an authority)", () => {
+    // The authoritative rid leg (ingressEgressRows) fails closed on an
+    // unreadable view (the test above). stampEgressSeqs is a DIFFERENT
+    // contract: on the compress face the sequence stamp is an optimization,
+    // not an authority (the id path is), so it keeps its fail-open. This pins
+    // that asymmetry — a future "symmetrization" of stampEgressSeqs to
+    // fail-closed would break the compress face on unreadable views with zero
+    // test signal. (review #9030 MINOR-1)
+    const unreadableView = () => {
+        throw new Error("egress-state corrupt (session=s-9029-failopen): pos jump 7 != 3");
+    };
+    const mockStore = { egressStateView: unreadableView } as unknown as Parameters<typeof stampEgressSeqs>[0];
+    type StampMsgs = Parameters<typeof stampEgressSeqs>[2];
+    const msgs = [M("u1", "q")] as unknown as StampMsgs;
+    const out = stampEgressSeqs(mockStore, "s-9029-failopen", msgs);
+    assert.equal(out, msgs, "an unreadable view leaves the compress-face stamp untouched — same reference, fail-open preserved");
 });
 
 test("chain guard: the server-driven reanchor round is exempt — a create carrying previous_response_id re-prepares (retire + re-record) instead of faulting chain_anchor_unresolved (review B Minor-1)", () => {
