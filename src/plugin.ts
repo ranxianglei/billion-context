@@ -3772,6 +3772,31 @@ export async function pipePluginChatWithStrip(
         replySaved = true;
         reply?.save();
     };
+    // #9036 follow-up: the wire anchor frame, per protocol. Emitted exactly
+    // once per turn (the wasSaved gate at the terminal write). Anthropic gets
+    // a well-formed NEW text block at the next free index (blocksForwarded) —
+    // a bare delta at index 0 would land on an already-closed tool_use/thinking
+    // block and be dropped by strict hosts (mirrors core.ts emitText ->
+    // adapter-anthropic buildTextBlock). openai/google ride a single content
+    // frame; google omits finishReason — only the genuine held-tail flush
+    // re-stamps it (#9051 review).
+    const anchorFrame = (anchorTag: string): string => {
+        if (protocol === "anthropic") {
+            const idx = blocksForwarded;
+            return `event: content_block_start\n` +
+                `data: ${JSON.stringify({ type: "content_block_start", index: idx, content_block: { type: "text", text: "" } })}\n\n` +
+                `event: content_block_delta\n` +
+                `data: ${JSON.stringify({ type: "content_block_delta", index: idx, delta: { type: "text_delta", text: anchorTag } })}\n\n` +
+                `event: content_block_stop\n` +
+                `data: ${JSON.stringify({ type: "content_block_stop", index: idx })}\n\n`;
+        }
+        if (protocol === "google") {
+            const candidate = { index: 0, content: { role: "model", parts: [{ text: anchorTag }] } };
+            const frame = typeof lastChunkMeta["modelVersion"] === "string" ? { modelVersion: lastChunkMeta["modelVersion"], candidates: [candidate] } : { candidates: [candidate] };
+            return `data: ${JSON.stringify(frame)}\n\n`;
+        }
+        return `data: ${JSON.stringify({ ...lastChunkMeta, object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: anchorTag } }] })}\n\n`;
+    };
     const write = (s: string, terminal = false) => {
         if (reply && !firstReplyTextSeen) {
             s = mapReplyEvents(s, (ev) => {
@@ -3793,19 +3818,23 @@ export async function pipePluginChatWithStrip(
         // event. Finalize the ledger before writing that event, after tails
         // have been captured and any first-text citation minted.
         if (terminal) {
+            // #9036: emit the wire anchor exactly once per turn, on the write
+            // that books the reply. openai fires write(terminal=true) twice
+            // (the finish_reason chunk + the [DONE] event); without this gate
+            // the [DONE] write re-emits the anchor, the client's resend body
+            // carries it twice, and the buffered probe rejects sameRid!==1 ->
+            // silent prefix loss (the #8994 rule-0 failure). The anchor rides
+            // its own frame just BEFORE the terminal event, so the client's
+            // incremental cut forks at the ledger's real last row whatever the
+            // reply's content type — a tool-call-ending reply carries no res
+            // tag, and the anchor is the only cut point. This plugin-stream
+            // pipe was the emission site #9041 missed, so dsh/opencode/pi/omp
+            // streaming all cut stale.
+            const wasSaved = replySaved;
             saveReply();
-            // #9036: the wire anchor rides its own text frame just BEFORE the
-            // terminal event, so the client's incremental cut forks at the
-            // ledger's real last row whatever the reply's content type — a
-            // tool-call-ending reply carries no res tag, and the anchor is the
-            // only cut point (mirrors core.ts streaming emitText + relay.ts
-            // JSON appendAnchorToWire; this plugin-stream pipe was the one
-            // emission site #9041 missed, so dsh/opencode/pi/omp streaming all
-            // cut stale). Synthetic tail frame, protocol-aware text field.
             const anchorTag = reply?.anchorTag() ?? null;
-            if (anchorTag !== null) {
-                const anchorField = protocol === "openai" ? "content" : "text";
-                s = syntheticTail({ filter: undefined as unknown as TagEchoFilter, field: anchorField, index: 0 }, anchorTag) + s;
+            if (anchorTag !== null && !wasSaved) {
+                s = anchorFrame(anchorTag) + s;
             }
         }
         if (res.destroyed || res.writableEnded) return;
