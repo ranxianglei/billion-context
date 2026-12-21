@@ -30,6 +30,7 @@
 //   google -> "contents"   responses -> "input"
 
 import { refToIndex, type CoreMessage } from "acp-kernel";
+import { scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
 import {
     anthropicToCore,
     googleToCore,
@@ -412,10 +413,18 @@ export function probeFromScan(opts: {
     readonly gateOn: boolean;
     readonly view: ProbeScanView;
     readonly tags: readonly ResTag[];
+    /**
+     * #9036: the resolved anchor(s) in the body — 0 or 1 entries from the
+     * streaming path (resolveLastAnchor hands over the single LAST candidate;
+     * the legacy path hands over every scanned anchor and the probe still only
+     * ever looks at the last). Empty when the body carries none (a first turn,
+     * or a reply that booked no rows).
+     */
+    readonly anchors: readonly AnchorTag[];
     readonly body: IncrBodySource;
     readonly imageProbeHit: boolean;
 }): IncrProbeResult | null {
-    const { gate, gateOn, view, tags, body, imageProbeHit } = opts;
+    const { gate, gateOn, view, tags, anchors, body, imageProbeHit } = opts;
     if (!gateOn) return null;
     if (gate.pfOwned || gate.responsesCompact) return null;
     if (view.total === 0) return null;
@@ -458,18 +467,39 @@ export function probeFromScan(opts: {
     const synth = synthFromScan(body, view, arrayKey);
     if (synth === null) return null;
 
-    // Anchor = the LAST value-start res tag. Require it to be unambiguous (the
-    // anchor rid appears exactly once — a quote carrying a copy is rejected) and
-    // to sit on the server-reply element itself (A#F2 / B#2: a later element
-    // quoting the res tag at value-start would otherwise steal the anchor and
-    // silently drop the messages between the real reply and the quote).
-    if (tags.length === 0) return null;
-    const tag = tags[tags.length - 1];
+    // Anchor choice (#9036): the LAST anchor the server minted, or — when the
+    // body carries none, or the last res tag sits LATER than the last anchor (a
+    // first turn; an interrupted immediate-path row that booked without an
+    // anchor) — the LAST value-start res tag, exactly as pre-#9036. The anchor
+    // tracks the ledger's real last res row (ANY content type), so a reply
+    // ending on a tool-call / reasoning part no longer leaves the fork point
+    // stuck on the last TEXT row (the #9036 stale-anchor 500). Same gates as
+    // before, applied to whichever tag is chosen: unambiguous (its rid appears
+    // exactly once WITHIN THE CHOSEN SET — a res tag and an anchor legitimately
+    // share a rid for a text row; they are different tag kinds, and a quoted
+    // copy of either kind is rejected) and on the server-reply element itself
+    // (A#F2 / B#2).
+    const lastAnchor = anchors.length > 0 ? anchors[anchors.length - 1] : null;
+    const lastTag = tags.length > 0 ? tags[tags.length - 1] : null;
+    let anchorSet: readonly { readonly rid: number }[];
+    let anchorRid: number;
+    let anchorPos: number;
+    if (lastAnchor !== null && (lastTag === null || lastAnchor.pos >= lastTag.pos)) {
+        anchorSet = anchors;
+        anchorRid = lastAnchor.rid;
+        anchorPos = lastAnchor.pos;
+    } else if (lastTag !== null) {
+        anchorSet = tags;
+        anchorRid = lastTag.rid;
+        anchorPos = lastTag.pos;
+    } else {
+        return null;
+    }
     let sameRid = 0;
-    for (const t of tags) if (t.rid === tag.rid) sameRid++;
+    for (const t of anchorSet) if (t.rid === anchorRid) sameRid++;
     if (sameRid !== 1) return null;
 
-    const anchorIndex = findElementIndex(view.messageSpans, tag.pos);
+    const anchorIndex = findElementIndex(view.messageSpans, anchorPos);
     if (anchorIndex < 0) return null;
     if (!anchorElementIsServerReply(body, view.messageSpans[anchorIndex], gate.protocol)) return null;
 
@@ -489,7 +519,7 @@ export function probeFromScan(opts: {
 
     return {
         hit: {
-            anchorRid: tag.rid,
+            anchorRid,
             anchorIndex,
             total: view.total,
             arrayKey,
@@ -524,6 +554,7 @@ export function probeIncrResend(opts: {
         gateOn,
         view: { total: scan.total, fieldSpans: scan.fieldSpans, messageSpans: scan.messageSpans },
         tags: scanResTags(bodyText),
+        anchors: scanAnchorTags(bodyText),
         body: legacyIncrBodySource(bodyText),
         imageProbeHit: true,
     });

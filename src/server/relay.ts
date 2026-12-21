@@ -80,7 +80,7 @@ import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
-import { prependAcpTagToWire } from "./acp-tag-wire.js";
+import { prependAcpTagToWire, appendAnchorToWire } from "./acp-tag-wire.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -3036,6 +3036,14 @@ async function forwardCapturedInner(
                 // content (not a side field); the host strips it when rendering.
                 const acpCitationTag = reply?.citation();
                 if (acpCitationTag != null && acpCitationTag !== "") prependAcpTagToWire(json, prepared.protocol, acpCitationTag);
+                // #9036: append the wire anchor (the reply's LAST booked ledger
+                // row, ANY content type) so the client's echoed body gives the
+                // incremental probe a fork point that tracks the ledger — a
+                // tool-call / reasoning ending included. Same record-time
+                // discipline as the citation tag; a frame this codec does not
+                // recognise simply does not carry the anchor (no corruption).
+                const egressAnchor = reply?.anchorTag();
+                if (egressAnchor != null) appendAnchorToWire(json, prepared.protocol, egressAnchor);
                 res.end(JSON.stringify(json));
             } catch (err) {
                 // #8856 (review P2-3): the owner's citation-tag assertion is a hard

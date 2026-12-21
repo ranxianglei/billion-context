@@ -11,6 +11,7 @@ import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvar
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { egressPlaneGateOn } from "../knobs.js";
+import { renderAnchorTag } from "./egress-anchor.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -104,6 +105,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     let earlyTag: string | null = null;
     let earlyKey: string | undefined;
     let earlyBound = false;
+    // #9036: the rid of the LAST res row save() booked for this reply (ANY
+    // content type — text, tool-call, reasoning). Surfaced via anchorTag(): the
+    // wire anchor the incremental probe forks at. The value-start res tag only
+    // covers TEXT rows, so a reply ending on a tool-call / reasoning part used
+    // to leave the probe's anchor stuck on the last text row (stale-anchor 500
+    // on every resend, #9036). null = nothing booked (plane off / interrupted /
+    // failed) => no anchor.
+    let lastBookedRid: number | null = null;
     // #8970 (deferred booking): this reply owns a pending req batch (the handle
     // travels prepare -> Prepared -> relay -> here). deferredMint: the
     // speculative res tag is on the wire (the row does NOT exist yet).
@@ -309,6 +318,13 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // res wire stamps this onto the response so the client can read each
         // message's rid off the response instead of the flow table.
         citation(): string | null { return capturedCitationTag; },
+        // #9036: the wire anchor for this reply's LAST booked res row — the rid
+        // the incremental probe must fork at (ANY content type). null when
+        // nothing was booked (plane off / interrupted / failed / idempotent
+        // skip): no anchor, the probe falls back to the res-tag behaviour.
+        anchorTag(): string | null {
+            return lastBookedRid === null ? null : renderAnchorTag(lastBookedRid);
+        },
         // #8970: terminal hook for stream pipes that never run the kernel loop
         // (raw proxy passthrough / JSONL strip / reasoning guard / zed NDJSON /
         // reset-after-success non-SSE / forged responses) — relay's outer
@@ -598,6 +614,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 // parts (it backs save()'s return + fallback gate).
                                 if (recorded !== null) {
                                     recordedParts.set(key, { ...recorded, message: entry.message });
+                                    // #9036: the anchor tracks the LAST booked row —
+                                    // orderedKeys is wire order, so the final recorded
+                                    // part's rid IS the ledger's last res row for this
+                                    // reply (the U-path re-books the same rid; the
+                                    // value simply converges).
+                                    lastBookedRid = recorded.rid;
                                     if (m.contentType === "text") {
                                         if (firstTextRid === null) { firstTextRid = recorded.rid; firstTextTag = recorded.tag; }
                                     } else if (captureRid === null) captureRid = recorded.rid;
