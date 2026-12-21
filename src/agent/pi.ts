@@ -669,19 +669,16 @@ function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: C
 // visible). Gated by bodyProxyVisible so a blind-tunneled request is never
 // stamped (#1403).
 export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForTest, stampMsgIdEnvelope as _stampMsgIdEnvelopeForTest };
-// ── Plugin envelope v2 (discussions/7978, 2026-11-30 v5) ─────────────────
-// The client ships its WIRE elements under `x_bili_env` (one entry per
-// non-system wire ELEMENT — a multi-part user message or an assistant
-// tool-call bundle is ONE element); the ids come from the SAME proof walker
-// the legacy full-resend stamp uses (resolveEnvelopeIdsForFullResend), so a
-// mispaired session falls to the legacy path before the minimal body is
-// ever built. The server re-canonicalizes (openaiToCore) and aligns against
-// its egress ledger, acking the tail in `x-bili-ack` ("<base_rid>"). The
-// shared protocol half (gate mirror, openai-only wire gate,
-// minimal body, system extraction, ack state machine) lives in
-// ./envelope-attach.ts (the envelope client SDK — pi/omp ride it, dsh rides
-// the same instance shape); this module supplies pi's host-specific piece:
-// the proof walker over the live branch.
+// ── Incremental turn client (#8994 — the x_bili_env envelope is retired) ──
+// The client sends an ORDINARY request body whose conversation is truncated
+// client-side to [anchor + delta]: the anchor is the last element carrying the
+// server's reply tag (dir="res"), re-derived from the conversation the client
+// already holds (idless — no ack, no on-disk boundary state). No anchor (first
+// turn, or compaction rewrote history) → the full conversation goes out and the
+// server full-parses it. Both the plugin and proxy channels ride ONE server
+// path (rid de-dup + tailKey + deferred booking). The shared protocol half
+// lives in ./envelope-attach.ts (the incremental client SDK — pi/omp ride it,
+// dsh rides the same instance shape); this module supplies pi's host seam.
 const envelopeAttach = createEnvelopeAttach();
 
 /** The OUTBOUND body's non-system wire elements as {id, msg}, 1:1 with
@@ -718,22 +715,17 @@ export function envelopeWireEntriesOf(
     return zipped;
 }
 
-/** Attach x_bili_env to the outbound body (all four host wires — 2026-12-04
- *  owner ruling: the envelope is the ONLY id protocol). append when the acked
- *  boundary is still the head of the branch (anchorRid + ONLY the newer
- *  elements — the anchor rows' bytes stay in the server's ledger, never
- *  re-sent); the WHOLE branch as `base` otherwise (#8753) — a fresh process
- *  (e.g. `pi --continue` after a restart, #8782) starts with no ack state,
- *  and the server resolves the handshake (empty ledger → create, aligned
- *  prefix → append the tail, diverged → 400 envelope_base_mismatch).
- *  Returns the body to
- *  send: under the MINIMAL BODY (owner ruling 2026-11-30 — an envelope
- *  session ships ONLY the envelope + model + generation scalars + the
- *  model's capability surface, never the vendor `messages`) the whole
- *  payload is replaced; `undefined` = legacy path, the original body goes
- *  out unchanged. The gate/wire checks + body shaping are the shared SDK's
- *  (envelope-attach.ts); this wrapper is pi's host seam (sid from ctx,
- *  entries from the branch walker) + the once-per-reason bail log. */
+/** Shape the outbound body for the incremental turn (#8994 — the x_bili_env
+ *  envelope and minimal body are retired). The shared SDK truncates the
+ *  conversation client-side to [anchor + delta] (anchor = the last element
+ *  carrying the server's dir="res" reply tag, re-derived from the conversation
+ *  the client holds — idless, no ack / on-disk boundary); a fresh process
+ *  (e.g. `pi --continue` after a restart, #8782) holds no anchor yet, so its
+ *  first turn ships the full conversation and the server full-parses it.
+ *  Returns the body to send, or `undefined` = the ordinary full body goes out
+ *  unchanged (egress gate off, or a should-not-shape bail). The gate/wire
+ *  checks + truncation are the shared SDK's (envelope-attach.ts); this wrapper
+ *  is pi's host seam (sid from ctx) + the once-per-reason bail log. */
 function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<string, unknown> | undefined {
     const sid = sessionIdOf(ctx);
     if (sid === undefined || sid.length === 0) return undefined;
@@ -2077,13 +2069,10 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // the request byte-identical when the envelope can't be stamped.
             const pck = stampPromptCacheKey(event, ctx, agent);
             const out = stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
-            // Plugin envelope (discussions/7978): ride the same outgoing
-            // body the msgid stamp chose — the server strips the field
-            // unconditionally and acts on it only under its egress gate.
-            // Minimal body: when the envelope attaches, the whole vendor
-            // body is replaced by {model, scalars, x_bili_system, x_bili_env}
-            // (owner ruling 2026-11-30 — no messages, no tools; triage is
-            // URL-path driven, the ledger owns the conversation).
+            // Incremental turn (#8994 — the x_bili_env envelope is retired):
+            // the shared SDK truncates the conversation to [anchor + delta] in
+            // place (an ordinary body — model + scalars + the truncated
+            // conversation); a bail leaves the body byte-identical.
             if (out !== null && typeof out === "object" && !Array.isArray(out)) {
                 try {
                     const replaced = attachEnvelope(out as Record<string, unknown>, ctx);

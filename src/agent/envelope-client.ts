@@ -1,43 +1,24 @@
-// Plugin envelope (discussions/7978) — the CLIENT side of the single id
-// protocol, extracted from the pi extension (src/agent/pi.ts) into its own
-// module so the state machine is unit-testable (the pi extension itself is
+// Plugin envelope (discussions/7978) — the CLIENT side of the egress
+// incremental protocol, extracted from the pi extension (src/agent/pi.ts) into
+// its own module so the helpers are unit-testable (the pi extension itself is
 // only reachable through a live pi process).
 //
-// The client ships its wire elements (one entry per non-system wire
-// element; ids proven by the host's own id seam) in the body under
-// `x_bili_env`; the server re-canonicalizes, aligns against the egress
-// ledger and acks the tail in `x-bili-ack` ("<base_rid>").
+// #8994 retired the `x_bili_env` envelope wire: the client now sends an
+// ORDINARY body whose conversation envelope-attach.ts truncates to
+// [anchor + delta]. The anchor is the conversation's last `dir="res"` tag
+// element (findLastResTagIndex below), re-derived from the client's own
+// conversation — idless, no ack, no on-disk boundary. This module keeps the
+// pieces that survive that shift: the res-tag anchor finder (tagInfo /
+// findLastResTagIndex / extractText) and the fault-observability seam
+// (markSent / noteResponse / lastError — a stuck-400 session is logged loudly
+// by the host instead of papered over by a quiet full-branch re-send).
 //
-// #8716 — the anchor is the SERVER-ISSUED message number (rid), not the
-// client's msgid. The ack IS the rid of the LAST recorded element (dense,
-// one-shot, never re-issued; #8753 ④ removed the element-count field — a
-// server view observation the client only format-validated, never consumed).
-// The client anchors its next append on that rid (universal: a client with no
-// msgid of its own can still anchor) and cuts its tail at its OWN branch length
-// at the ack (#8718; the client ships the full branch, the server records the
-// tail).
-//
-// Recovery (owner ruling 2026-12-04: the envelope is the ONLY id protocol
-// — NO fallback to the legacy full-resend msgid stamp, NO permanent
-// disable): a failed turn surfaces the fault through `lastError` so the host
-// logs it loudly, and KEEPS the previous ack — the silent create-resend
-// self-heal that used to forget the ack (re-sending `create` to converge the
-// ledger) was removed on purpose (#8738), so a hard fault is visible instead
-// of papered over by a quiet full-branch re-send.
-//
-// #8753 — the base lives on the SERVER (sessions.egress_base_rid, written on
-// every ack) and the client no longer needs any host-side persistence to
-// survive a restart: a client with NO ack sends its ENTIRE branch as cmd
-// "base" and the server resolves the continuation point in that same request
-// (empty ledger → it IS the session's create; otherwise the branch must start
-// with the recorded prefix up to the stored base, and the remainder is
-// appended). The client never sends `create` itself anymore — per the owner
-// ruling 2026-12-15 ("封死") create is the FIRST-MESSAGE bootstrap ONLY and
-// the server 400s it on a non-empty ledger; the "base" handshake is the one
-// bootstrap that works before AND after a restart. On every 200 the client
-// saves the acked base and echoes it back (`base`), so a restarted/forked
-// client whose view diverged is fenced hard (400 `envelope_base_mismatch`)
-// instead of silently re-converging.
+// RETAINED (dead, pending removal): shape() / EnvPayload / the `acks` map are
+// the retired x_bili_env create/append/base state machine. No src/ caller
+// reaches shape() any more (attach() cuts by res-tag, not by ack); they are
+// kept only because shape() is a public exported method and EnvPayload is an
+// allowlisted export (scripts/check-unused-exports.mjs). Delete together when
+// the retired wire is purged.
 
 export interface EnvEntry {
     id: string;

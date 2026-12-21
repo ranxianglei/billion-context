@@ -1,42 +1,40 @@
 // The plugin-envelope client SDK (discussions/7978; issue #8187 coverage):
-// ONE shared implementation of the client half of the `x_bili_env` protocol,
-// plugged into every host adapter instead of each lane re-implementing the
-// gate / minimal body / system extraction / ack state machine (owner ruling
-// 2026-12-03: "ev 作为 sdk 一样接入每个客户端, 而不是各自实现").
+// ONE shared implementation of the client half of the egress incremental
+// protocol, plugged into every host adapter instead of each lane
+// re-implementing the gate / conversation truncation / id-channel handling.
 //
-// 4-LANE (owner ruling 2026-12-04): the envelope is the ONLY id protocol —
-// it rides all four host wires (openai, anthropic, google, responses). The
-// v1 "OpenAI lane only" gate is gone: the server speaks the envelope on
-// every lane, and a 400 on a present field on any lane is now the
-// loud-retry path, never a "never send it here" reason.
+// #8994 retired the `x_bili_env` envelope wire (and the pluginEnvelope
+// rollout flag). The plugin now sends an ORDINARY body whose conversation the
+// client truncates to [anchor + delta] — the same full→incremental shape the
+// proxy channel sends — so both channels ride ONE server path (rid de-dup +
+// tailKey + deferred booking). The anchor is the conversation's last
+// `dir="res"` tag element (findLastResTagIndex), re-derived from the client's
+// own conversation: idless, no ack, no on-disk boundary. With no anchor (a
+// fresh conversation's first request, or the turn right after compaction
+// rewrites history) the whole conversation rides as a full body — the server
+// full-parses it. The egress plane gate (egressPlaneGateOn) is the ONLY gate;
+// egress off → the legacy full body goes out unchanged.
 //
 // What this file owns (single source of truth, per-attach-instance state):
-//   - the rollout gate mirror — the EXACT server-side envelopeGateOn
-//     (src/server/envelope.ts: egress plane on AND the pluginEnvelope
-//     rollout feature, same config file + same machine-derived install id
-//     on both sides). The 2026-11-30 field incident (#7884 follow-up): a
-//     client that stamps while the server gate is off ships the
-//     message-less minimal body into the legacy path and dies upstream
-//     (502 "acp-proxy failure") — so the client must not stamp unless the
-//     server would ACT on the field;
-//   - the MINIMAL BODY (owner ruling 2026-11-30 — an envelope session ships
-//     ONLY the scalars + the model's capability surface + x_bili_system +
-//     x_bili_env, never the vendor conversation array);
-//   - the system extraction (pure text only — an exotic system keeps the
-//     full body), per wire (openai/responses: the leading system/developer
-//     run; anthropic: `system`; google: `systemInstruction`);
-//   - the ack state machine (envelope-client.ts EnvelopeClientState —
-//     create/append shaping, loud-fault retry, reanchor-recover).
+//   - the gate mirror — egressPlaneGateOn() is the exact server-side gate;
+//     the client shapes only when the server would act on the incremental
+//     body (a 2026-11-30 field incident, #7884 follow-up, shaped a truncated
+//     body into a gate-off legacy path and died upstream — so the client must
+//     not shape unless the server would act).
+//   - the conversation truncation — cut at the last `dir="res"` element,
+//     preserving the leading system/developer run for openai/responses
+//     (leadingSystemRunLen); anthropic/google carry the system in a top-level
+//     field the truncated body leaves untouched.
+//   - dropping the legacy id channels — the truncated [anchor+delta] body is
+//     not a full resend, so biliMsgIds / biliLedgerSeqs are dropped (idless;
+//     owner ruling: id channels are OFF in egress mode).
 //
-// What stays host-specific (the ONE input each adapter supplies): the
-// entries — the outbound body's wire ELEMENTS as {id, msg}, proven 1:1 by
-// the host's own id seam (pi/omp: the proof walker over the live branch;
-// dsh: the same walker over the dispatch scope's messages). A mispair, a
-// role the wire cannot carry, or an unknown shape bails to undefined → the
-// original body goes out unchanged. The SDK never guesses a pairing.
+// A missing/empty conversation or an undetectable wire bails to undefined →
+// the original body goes out unchanged. The SDK never guesses a truncation
+// point (rule 0: no fallback, no partial send, no compat shim).
 //
 // Bail observability is host-owned: the SDK records every
-// should-have-stamped bail in `lastBail` (steady-state bails — no sid /
+// should-have-shaped bail in `lastBail` (steady-state bails — no sid /
 // gate off — are silent by design, the same rule the pi lane has enforced
 // since #8098 T1 finding 5: a silent bail cost a live pi a whole workday
 // on the legacy lane with zero signal).
@@ -47,8 +45,8 @@ import { EnvelopeClientState, findLastResTagIndex, type EnvEntry } from "./envel
 
 export type EnvelopeEntry = EnvEntry;
 
-/** The vendor CONVERSATION key per wire — the minimal body drops it (the
- *  envelope + the server ledger own the conversation). */
+/** The vendor CONVERSATION key per wire — the field attach() truncates to
+ *  [anchor + delta] (everything before the anchor stays in the server ledger). */
 const VENDOR_CONVERSATION_KEY: Record<WireFormat, string> = {
     openai: "messages",
     anthropic: "messages",
@@ -307,13 +305,11 @@ export interface EnvelopeAttach {
     readonly client: EnvelopeClientState;
 }
 
-/** NO client-side persistence (#8753 ⑤). The base lives on the SERVER
- *  (sessions.egress_base_rid) and a client with no in-memory ack sends its whole
- *  branch as cmd "base" — the server resolves the continuation in that same
- *  request (create on an empty ledger, append of the remainder past the recorded
- *  prefix otherwise). Every host uses this one handshake; a per-turn-restarting
- *  process needs no on-disk boundary (the 2026-12-15 create fence that once made
- *  persistence mandatory is lifted by the handshake). `createEnvelopeAttach()`
+/** NO client-side persistence (#8994 idless). The anchor lives IN the
+ *  conversation (its `dir="res"` acp tag), so a client re-derives the cut point
+ *  from the conversation it already holds — no ack, no on-disk boundary, no
+ *  cmd "base" handshake. A per-turn-restarting process needs no persisted state:
+ *  every turn re-cuts from the current conversation. `createEnvelopeAttach()`
  *  takes nothing and the SDK keeps no boundary state of its own. */
 export function createEnvelopeAttach(): EnvelopeAttach {
     const client = new EnvelopeClientState();

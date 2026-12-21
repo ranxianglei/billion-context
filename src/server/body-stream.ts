@@ -738,7 +738,7 @@ const V_BLOCKED = 3;
  * Activation is gated: identity confirmed (conversation header or a completed
  * prompt_cache_key), the decoded size floor (the probe rejects anything smaller —
  * the decoded byte count is authoritative, a lying content-length cannot force
- * activation), no image latch, no x_bili_env field. Until it activates NOTHING is
+ * activation), no image latch. Until it activates NOTHING is
  * dropped, so every not-armed body keeps today's full-retention behavior.
  *
  * Tag resolution mirrors resolveResTags EXACTLY (same windows, same verdicts),
@@ -860,7 +860,7 @@ class DiscardController {
 
         // Completed top-level fields: pin the ones the probe reads (every field
         // but the conversation array — its bytes live in the element/run region),
-        // and track the identity (pck) / envelope (x_bili_env) signals.
+        // and track the identity (pck) signal.
         for (const [key, span] of scanner.fieldSpans) {
             if (this.seenFields.has(key)) continue;
             this.seenFields.add(key);

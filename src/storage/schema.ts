@@ -582,9 +582,9 @@ CREATE INDEX IF NOT EXISTS idx_egress_flow_type ON egress_flow (session_id, type
 // forwarded request — inc_headers = client→bili as received, out_headers =
 // bili→upstream actually forwarded, resp_headers + status = upstream reply.
 // `ids` records the id channels observed (body biliMsgIds count, header
-// x-bili-pf-tail-ids, header x-bili-branch-ids, body x_bili_env identity via
-// Prepared.envDebug + its x-bili-ack reply header) — a SEPARATE plane from
-// the header JSON (a body field is not a header); never folded into headers.
+// x-bili-pf-tail-ids, header x-bili-branch-ids, and the x-bili-ack reply
+// header) — a SEPARATE plane from the header JSON (a body field is not a
+// header); never folded into headers.
 // Evidence table: NEVER pruned ("大了就大了").
 const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS egress_debug (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
