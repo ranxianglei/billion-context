@@ -23,8 +23,8 @@
  *     occurrence matching, no collapse;
  *  6. a server restart preserves every rid, and the cold-load overlay seeds
  *     the citation space from the recorded BYTES ids (no tag drift);
- *  7. stampEgressRids (positional) and stampEgressSeqs (bytes-id fallback)
- *     both stamp the issued numbers onto idless cores.
+ *  7. stampEgressRids (positional) and stampFlowNumbers (structured row rid,
+ *     #9052) both stamp the issued numbers onto idless cores.
  */
 
 import { test } from "node:test";
@@ -37,7 +37,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { rebuildEgressKstateOverlay, egressBlockReplay, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
-import { stampEgressRids, stampEgressSeqs, recordEgressReply } from "../src/server/egress-lane-io.ts";
+import { stampEgressRids, stampFlowNumbers, recordEgressReply } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -188,15 +188,19 @@ test("6: a server restart preserves every rid and seeds the citation space from 
     assert.deepEqual(stamped.map((m) => m.ledgerSeq), [1, 2], "stampEgressRids re-stamps the issued numbers after the restart");
 });
 
-test("7: both stampers reach idless cores — the id-parse path (#9052) and the positional path", { timeout: 60_000 }, () => {
+test("7: both stampers reach idless cores — the structured-rid path (#9052) and the positional path", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-idless-7";
-    // #9052: the compress face parses the rid from the id — the recorded
-    // bytes of an id-less row carry the stamped r<rid> id (the record leg
-    // stamps ids before recording, #8908), and the parse needs no table.
+    // #9052: the compress face bakes the row's STRUCTURED rid (row.rid) onto
+    // the rebuilt cores — the record leg numbers every row (#8908) and the
+    // number travels WITH the row, so an idless ("" identity) row is numbered
+    // exactly as precisely as any other. No table, no id parsing: the rid is
+    // a structured field, never a string to recover.
     turn(st, sid, [M("r1", "hello"), M("r2", "the answer", "assistant")]);
-    const seqs = stampEgressSeqs([M("r1", "hello"), M("r2", "the answer", "assistant")] as unknown as BiliMessage[]) as Array<{ ledgerSeq?: number }>;
-    assert.deepEqual(seqs.map((m) => m.ledgerSeq), [1, 2], "stampEgressSeqs parses the r<rid> from each id");
+    const rows = st.egressStateView(sid).filter((r) => r.type !== "system");
+    const rebuilt = rows.map((r) => JSON.parse(r.bytes) as BiliMessage);
+    const seqs = stampFlowNumbers(rebuilt, rows) as Array<{ ledgerSeq?: number }>;
+    assert.deepEqual(seqs.map((m) => m.ledgerSeq), [1, 2], "stampFlowNumbers bakes each row's structured rid onto the idless cores");
     // the positional stamper (the prepare lanes): rows already in the view
     // keep their issued numbers; a FRESH row takes the kernel counter number,
     // which IS the rid the diff will allocate (one space by construction —

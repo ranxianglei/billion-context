@@ -622,55 +622,61 @@ export function recordEgressTurnSafely(
     }
 }
 
-/**
- * #7439 follow-up (C6): egress-on sequence authority. For a session the
- * op log records, the FLOW is the transcript: each core carries its
- * canonical message number — 2026-11-28 (discussions/7903): that number
- * IS the row's rid (one-shot, dense per session, the model-visible tag is
- * "m" + rid) — as `ledgerSeq`, the same display space the kernel's
- * refs/prune/sync/compress consume (CoreMessage .ledgerSeq, refs #4316 L3).
- * Block coordinates resolved from the same flow (ingestSession) live in
- * the identical space, so seq coverage, block pruning and the ref ledger
- * all line up without any conversion.
+/** #9052: stamp the flow's STRUCTURED rid onto a rebuilt conversation.
+ *  Every flow row carries its number as a structured field — `row.rid`, the
+ *  one-shot dense per-session number that IS the row's identity (#9013) —
+ *  and this stamps that number onto the core as `ledgerSeq`, the same space
+ *  the kernel's refs/prune/compress consume (CoreMessage .ledgerSeq, refs
+ *  #4316 L3). The block coordinates the kernel later proves from these
+ *  stamps (CompressionBlock.startSeq/endSeq, "recorded only when the fold
+ *  can prove the claim exact") therefore live in the identical flow space:
+ *  no conversion, no view lookup, no id parsing.
  *
- * #9052: the rid is inherent to the message id — every row the flow
- * stamped carries `r<rid>` (or `r<rid>#p<ordinal>` for a split part), so
- * the compress face resolves the sequence by PARSING the id. No view read,
- * no msgid table: the table this replaces keyed rows by their BIRTH msgid
- * (fallback: the bytes id of an id-less row), and #9013 demoted msgid to
- * birth metadata — the record leg stamps the id `r<rid>` before recording
- * (#8908), so both keys were redundant indirection over a value the id
- * already encodes. A stamp is an optimization, not an authority: a legacy
- * id (host-issued element id, h_ content hash) carries no rid and stays
- * unstamped — its way back onto the flow numbering is the h_→r<rid>
- * migration (#8997). The callers gate on the session actually being an
- * egress session: a non-egress client may pick an id that merely looks
- * like r<rid>, and the table lookup this replaced could not number it
- * (an empty view stamped nothing) while a parse would.
+ *  The rid is read from the ROW, never parsed out of an id string. The id
+ *  parse this replaces (the first #9052 attempt) read `r<rid>` back out of
+ *  the message id with a regex — the owner ruled that out: identity must
+ *  never be recovered by parsing a string, because it silently degrades
+ *  every id that is not already `r<rid>` (host element ids, h_ content
+ *  hashes) to unattested, a rule-0 fallback. The row's rid is exact for
+ *  EVERY row — h_ and host rows included — because the record leg numbers
+ *  every row at record time (#8908) and the number travels WITH the row.
  *
- * Never fails: with the flag off, returns the input untouched.
- */
-export function stampEgressSeqs(msgs: readonly BiliMessage[]): BiliMessage[] {
-    if (!egressPlaneGateOn()) return msgs as BiliMessage[];
+ *  Non-carrier rows are re-keyed to their kernel-space id `r<rid>` so the
+ *  kernel's ref map (byRaw) agrees with the flow; the carrier
+ *  (acp_summary_bN) keeps its kernel identity — it has no rid-backed ref,
+ *  and re-keying would mint a fake identity forkSnapshot's byRaw check
+ *  rejects — but still carries its booked rid, so it never re-enters the
+ *  flow fresh and drifts (#9004/#9010). A row with no usable rid (none on
+ *  a healthy flow — rid is mandatory at record time) passes through
+ *  untouched, element by element. */
+export function stampFlowNumbers(
+    rebuilt: readonly BiliMessage[],
+    rows: readonly EgressViewRow[],
+): BiliMessage[] {
     let touched = false;
-    const out = msgs.map((m) => {
-        const { element } = elementOfCore(m.id);
-        if (!EGRESS_R_ROOT_RE.test(element)) return m;
-        const n = Number(element.slice(1));
-        if (m.ledgerSeq === n) return m;
-        touched = true;
-        return { ...m, ledgerSeq: n };
+    const out = rebuilt.map((m, i) => {
+        const row = rows[i];
+        if (row === undefined || typeof row.rid !== "number" || row.rid < 1) return m;
+        let next = m;
+        if (row.type !== "acp_summary") {
+            const kernelId = `r${row.rid}`;
+            if (next.id !== kernelId) next = { ...next, id: kernelId };
+        }
+        if (next.ledgerSeq !== row.rid) next = { ...next, ledgerSeq: row.rid };
+        if (next !== m) touched = true;
+        return next;
     });
-    // The SAME reference is returned whenever nothing was stamped, so the
-    // lanes' reference-inequality discriminators (snapshot-view replacement)
-    // keep their exact meaning; a stamped view is a genuine replacement.
-    return touched ? out : (msgs as BiliMessage[]);
+    // The SAME reference is returned whenever nothing was baked, so the
+    // lanes' reference-inequality discriminators keep their exact meaning
+    // (the same contract the positional stamper and the retired msgid table
+    // both honoured).
+    return touched ? out : (rebuilt as BiliMessage[]);
 }
 
 /** Live-rid stamping (2026-11-29 owner ruling; supersedes the msgid→rid
- * lookup in stampEgressSeqs for the prepare lanes — that lookup is retired
- * outright (#9052): the compress face parses the rid from the id, with no
- * view and no table).
+ * lookup that the compress face used to run — retired outright (#9052):
+ * the compress face now bakes the row's structured rid at source
+ * (stampFlowNumbers), with no view and no table).
  *
  * WHY: the kernel mints `mNNNNN` from a per-process in-memory counter for
  * messages that arrive UNstamped, and a message that already has a ref is
@@ -698,7 +704,7 @@ export function stampEgressSeqs(msgs: readonly BiliMessage[]): BiliMessage[] {
  * the OLD rids into the response while the record force-retires them —
  * every citation the client echoes back would anchor on a retired row).
  * Same reference returned whenever nothing changed (reference-inequality
- * discriminators, like stampEgressSeqs). Returns the input untouched when
+ * discriminators). Returns the input untouched when
  * the plane is off / the store is unavailable; a view that cannot be read
  * (corrupt or transient IO) fails closed rather than passing un-stamped rows
  * to the kernel (#9029).
@@ -781,9 +787,10 @@ export function ingressEgressRows(
     // the sole address, #9013, and the kernel ref allocator now faults on
     // ledgerSeq-less rows, #9029), so returning these rows un-stamped would
     // only defer the failure into a misleading kernel fault. Let the real cause
-    // propagate instead. (stampEgressSeqs no longer reads the view at all —
-    // since #9052 it parses the rid from the id, so the compress face has
-    // no view read to fail open or closed.)
+    // propagate instead. (The compress face no longer reads the view at all —
+    // since #9052 it bakes the row's structured rid at source
+    // (stampFlowNumbers), so there is no view read here to fail open or
+    // closed.)
     const view = st.egressStateView(sessionId);
     const next = buildEgressViewRows(msgs, systemText);
     // Live rid → row (first-wins), mirroring upsertEgressRows' prevByRid. The

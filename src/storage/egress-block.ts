@@ -65,8 +65,8 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, EGRESS_R_ROOT_RE, type EgressViewRow } from "./egress-state.js";
-import { elementOfCore, renderCoreId } from "../msgid-pin.js";
+import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
+import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
 import type { CompressionState, CompressionBlock } from "acp-kernel";
 
@@ -128,33 +128,28 @@ export type EgressBlockLedgerInput = {
 
 /** #7664 (PR-A): build the block set for the ledger from the IN-MEMORY
  *  kernel state — the unified-leg recorder's twin (store.ts ingest builds
- *  the same snapshots from its incoming rows). Coordinates resolve against
- *  the EGRESS flow clock by PARSING the coverage ids (#9052): a row the
- *  flow stamped carries its canonical rid inherent to the id — `r<rid>`
- *  (or `r<rid>#p<ordinal>` for a split part, decoded through elementOfCore,
- *  whose element IS the part row's own rid) — so no view index is built at
- *  all. Ids D-retired by THIS turn (the fold shape) resolve just as well:
- *  the rid lives in the id, not in the view's membership, and the old
- *  msgid-keyed index (msgid + bytes-id fallback + pre-turn retired-view
- *  union — #8098/#8242/audit-F8 history) is gone with it: the record leg
- *  stamps ids `r<rid>` before recording (#8908/#9013). A legacy id (host-
- *  issued element id, h_ content hash) carries no rid and keeps the 0/0
- *  "unknown bounds" shape (ingest uses it for unresolvable coverage; the
- *  msgids remain the self-contained keys — ruling 7439-2); its way back
- *  onto the flow numbering is the h_→r<rid> migration (#8997). Seqs are
- *  best-effort evidence on the egress clock.
+ *  the same snapshots from its incoming rows). Coordinates are the
+ *  kernel's OWN proof of a fold's coverage — CompressionBlock.startSeq /
+ *  endSeq, recorded ONLY when the fold could prove the claim exact (every
+ *  direct folded message carried a ledgerSeq; kernel compress.ts). #9052
+ *  reads those structured fields directly: no id parsing, no view index.
+ *  The old msgid-keyed index (msgid + bytes-id fallback + pre-turn
+ *  retired-view union — #8098/#8242/audit-F8 history) is gone with it. A
+ *  block the kernel did NOT prove (startSeq/endSeq absent — an unattested
+ *  fold) keeps the 0/0 "unknown bounds" shape (ingest uses it for
+ *  unresolvable coverage; the msgids remain the self-contained keys —
+ *  ruling 7439-2). Seqs are best-effort evidence on the egress clock.
  *  2026-12-04 (#8242, owner ruling: coords computed ONCE at birth): when
  *  `prev` (the materialized block table) holds the block and it is not
  *  reaped, its four coord fields are CARRIED FORWARD from storage — the
- *  resolution loop does not run for it. A block's covered rids are
- *  one-shot: the first turn after a fold they D-retire, and re-resolving
- *  every turn would emit a spurious U per turn and write the collapsed
- *  value back — permanently losing the birth coords. (#9052 parsing makes
- *  the collapse itself structurally dead — the rid never leaves the id —
- *  but the carry-forward stays the owner ruling: coords are a birth fact,
- *  so a block whose coverage later changes (distillation) keeps its birth
- *  coords.) Only a brand-new block (absent from `prev`) resolves; the
- *  kernel-owned fields (active, one/full, …) always flow through. */
+ *  resolution does not run for it. A block's covered rids are one-shot:
+ *  the first turn after a fold they D-retire, and re-deriving every turn
+ *  would emit a spurious U per turn and write the collapsed value back —
+ *  permanently losing the birth coords. (The carry-forward stays the
+ *  owner ruling: coords are a birth fact, so a block whose coverage later
+ *  changes (distillation) keeps its birth coords.) Only a brand-new block
+ *  (absent from `prev`) resolves; the kernel-owned fields (active,
+ *  one/full, …) always flow through. */
 export function buildEgressBlockSnapshots(
     ledger: EgressBlockLedgerInput,
     /** #8242: the materialized block table (the stored live view) — the
@@ -195,24 +190,18 @@ export function buildEgressBlockSnapshots(
             endMsgid = carried.endMsgid;
             endSeq = carried.endSeq;
         } else {
+            // #9052: the seqs are the kernel's OWN proof of the fold's
+            // coverage (CompressionBlock.startSeq/endSeq — recorded ONLY
+            // when every direct folded message carried a ledgerSeq), read
+            // as structured fields. No id parsing, no view. A block the
+            // kernel did not prove keeps the 0/0 unknown-bounds shape (the
+            // msgids remain the self-contained keys — ruling 7439-2).
             for (const id of b.effectiveMessageIds) {
-                // #9052: the rid lives in the coverage id — elementOfCore
-                // decodes `r<rid>` (bare) and `r<rid>#p<ordinal>` (split
-                // part) alike, and a part's element IS the part row's own
-                // rid (withServerRowId renders each part with its own
-                // number), so a part id resolves exactly and a bare id
-                // resolves to itself. An id with no rid in it (a legacy
-                // host element id, an h_ content hash) keeps the 0/0
-                // unknown-bounds shape (the msgids remain the self-
-                // contained keys — ruling 7439-2).
-                const { element } = elementOfCore(id);
-                const rid = EGRESS_R_ROOT_RE.test(element) ? Number(element.slice(1)) : undefined;
                 if (startMsgid === null) startMsgid = id;
                 endMsgid = id;
-                if (rid === undefined || rid < 1) continue;
-                if (startSeq === 0 || rid < startSeq) startSeq = rid;
-                if (rid > endSeq) endSeq = rid;
             }
+            startSeq = typeof b.startSeq === "number" ? b.startSeq : 0;
+            endSeq = typeof b.endSeq === "number" ? b.endSeq : 0;
         }
         out.set(b.blockId, {
             tier: b.tier,

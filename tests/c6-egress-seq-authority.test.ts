@@ -55,7 +55,8 @@ import type { BiliMessage } from "acp-kernel/wire";
 import { recordEgressTurn, buildEgressViewRows } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";
-import { stampEgressSeqs } from "../src/server/egress-lane-io.ts";
+import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
+import { stampFlowNumbers } from "../src/server/egress-lane-io.ts";
 import { tryIncrementalPin } from "../src/snapshot/stage0.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
@@ -163,13 +164,22 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(row1.length, 81, "system + 80");
         await store.writeNow(persistable(ctx, ctx.messages));
 
-        // --- (1) the stamp: ledgerSeq = flow rid, parsed from the id (#9052)
-        const stamped = stampEgressSeqs(ctx.messages) as BiliMessage[];
-        assert.equal(stamped[0]!.ledgerSeq, 1, "r1 parses to flow rid 1 (the system row is sentinel 0)");
-        assert.equal(stamped[9]!.ledgerSeq, 10, "r10 (ref m00010) parses to flow rid 10");
+        // --- (1) the stamp: ledgerSeq = the row's STRUCTURED rid (#9052),
+        // baked at source exactly as egressOpLogSource does it: view → filter
+        // (drop the system row + rows the kernel doesn't know by r<rid>) →
+        // rebuild → stampFlowNumbers. The rid is read from the ROW, never
+        // parsed out of an id string.
+        const view0 = ustore()!.egressStateView(sid);
+        const byRaw = ctx.session.state.messageRefs.byRaw;
+        const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
+        const rebuilt = rebuildCoreFromLog(conversation);
+        assert.ok(rebuilt, "the recorded view rebuilds byte-exactly");
+        const stamped = stampFlowNumbers(rebuilt, conversation) as BiliMessage[];
+        assert.equal(stamped[0]!.ledgerSeq, 1, "the r1 row carries structured rid 1 (the system row is sentinel 0)");
+        assert.equal(stamped[9]!.ledgerSeq, 10, "the row for ref m00010 carries flow rid 10");
         assert.equal(stamped[39]!.ledgerSeq, 40);
         assert.equal(ctx.messages[0]!.ledgerSeq, undefined, "source cores are never stamped in place");
-        const twice = stampEgressSeqs(stamped) as BiliMessage[];
+        const twice = stampFlowNumbers(stamped, conversation) as BiliMessage[];
         assert.equal(twice, stamped, "a no-op re-stamp returns the same array (reference contract)");
 
         // --- (2) the REAL fold attests its interval in FLOW number space

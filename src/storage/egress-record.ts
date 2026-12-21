@@ -1397,8 +1397,8 @@ export function appendEgressTurnBatch(args: {
         return stamped;
     }
     // The block batch is computed BEFORE the write so plan and write ride
-    // the same fold transaction. #9052: the snapshots parse from the
-    // coverage ids (the rid lives in the id) — no view replay feeds them.
+    // the same fold transaction. #9052: the snapshots read the kernel's
+    // proven coverage coords (block.startSeq/endSeq) — no id parsing.
     const foldPlan = computeFoldBlockPlan(store, sessionId, ledger);
     if (ops.length === 0 && foldPlan === null) return prev;
     if (foldPlan === undefined) {
@@ -1643,8 +1643,8 @@ function computeFoldBlockPlan(
     try {
         // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
         // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves. #9052: resolution parses the coverage
-        // ids (the rid lives in the id) — no flow view feeds it anymore.
+        // a fresh block (I) resolves. #9052: resolution reads the kernel's
+        // proven coverage coords (block.startSeq/endSeq) — no id parsing.
         const prev = store.egressBlockView(sessionId);
         const current = buildEgressBlockSnapshots(ledger, prev);
         const ops = diffBlockSet(prev, current);
@@ -1680,8 +1680,8 @@ function ledgerEgressBlocks(
     try {
         // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
         // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves. #9052: resolution parses the coverage
-        // ids (the rid lives in the id) — no flow view feeds it anymore.
+        // a fresh block (I) resolves. #9052: resolution reads the kernel's
+        // proven coverage coords (block.startSeq/endSeq) — no id parsing.
         const prev = store.egressBlockView(sessionId);
         const current = buildEgressBlockSnapshots(ledger, prev);
         const ops = diffBlockSet(prev, current);
