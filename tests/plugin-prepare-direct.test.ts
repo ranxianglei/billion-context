@@ -308,10 +308,9 @@ test("HTTP /__bili/plugin/prepare + /__bili/plugin/usage: end-to-end fold, cross
     const prevState = process.env.XDG_STATE_HOME;
     const prevProxyEnv = process.env.BILLION_CONTEXT_PROXY;
     const prevEgressEnv = process.env.BILI_ROLLOUT_EGRESS_PLANE;
-    // Hermetic against the egress-plane protocol guard (#8551): egressPlane is
-    // default-ON and Node's undici fetch always sends sec-fetch-mode, which
-    // causes proxy-lane plugin requests here to 400 until the allowlist covers
-    // fetch plumbing (#8555). Egress-ON paths are covered by the next test.
+    // Explicit off-plane (egressPlane=0) E2E coverage (including h_ content-hash
+    // idless derivation and off-plane cross-model reuse). Egress-ON paths are
+    // covered by the dedicated egress-plane suites below.
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     delete process.env.BILLION_CONTEXT_PROXY;
     process.env.XDG_DATA_HOME = tmpDir;
@@ -772,8 +771,12 @@ test("HTTP /__bili/plugin/prepare: cross-ID-scheme (h_ legacy blocks -> msg_ dir
         const st = getStore().egressOpLogStore();
         assert.ok(st && st.egressStateView(sid).length > 0, "egress bootstrap turn must persist egress_state rows");
         assert.equal(st?.egressBlockView?.(sid)?.size, 1, "egress bootstrap turn must persist b1 in egress_block_state");
+        const viewAfterT3 = st!.egressStateView(sid);
+        const nonSysAfterT3 = viewAfterT3.filter((r) => r.type !== "system");
+        assert.ok(nonSysAfterT3.every((r) => r.msgid === ""), "egress-on rows follow #8804/#9013 rid-only identity (msgid empty, bytes.id = r<rid>)");
+        assert.equal(nonSysAfterT3.length, 11, "11 surviving rows recorded on bootstrap turn");
 
-        // Turn 4: steady-state append after egress bootstrap (verifies wireIndex preservation across swappedCore)
+        // Turn 4: steady-state append after egress bootstrap (verifies wireIndex & host id preservation and zero duplicates)
         const pluginMsgs4: PluginMessage[] = [
             ...pluginMsgs3,
             { id: "msg_ocv2_0020", role: "assistant", contentType: "text", text: "Gemini reply 1", wireIndex: 20 },
@@ -797,6 +800,8 @@ test("HTTP /__bili/plugin/prepare: cross-ID-scheme (h_ legacy blocks -> msg_ dir
         assert.equal(body4.meta.activeBlocks, 1);
         assert.equal(body4.meta.foldedCount, 9);
         assert.equal(body4.messages[body4.messages.length - 1]!.wireIndex, 21);
+        assert.equal(body4.messages[body4.messages.length - 1]!.id, "msg_ocv2_0021");
+        assert.equal(st!.egressStateView(sid).filter((r) => r.type !== "system").length, 13, "only the 2 new rows added (0 duplicates)");
 
         // Simulate full cold restart: stop server, wipe in-memory sessions, close & reopen SQLite store on same dir
         await closeServer(proxy);
@@ -833,14 +838,14 @@ test("HTTP /__bili/plugin/prepare: cross-ID-scheme (h_ legacy blocks -> msg_ dir
         assert.equal(body5.meta.foldedCount, 9, "folded coverage must survive cold restart cleanly");
         assert.equal(body5.messages.some((m) => m.id.startsWith("acp_summary_")), false);
         assert.equal(body5.messages[body5.messages.length - 1]!.wireIndex, 23);
+        assert.equal(body5.messages[body5.messages.length - 1]!.id, "msg_ocv2_0023");
 
-        // Fault-injection (Finding 2): sending degraded idless (id: "") messages onto an already host-ID-pinned
-        // egress ledger triggers EgressIdentityFaultError inside recordEgressTurn — direct lane MUST fail open
-        // (return 200 so the host turn is never aborted) while leaving the host-ID egress ledger untouched.
+        // Degraded idless resend (id: ""): content-signature alignment re-binds every existing
+        // row cleanly with HTTP 200 and adds ZERO duplicate rows to egress_state.
         const stBeforeFault = getStore().egressOpLogStore()!;
-        const ledgerCountBeforeFault = stBeforeFault.egressStateView(sid).length;
-        const ledgerHostIdsBeforeFault = stBeforeFault.egressStateView(sid).map((r) => r.msgid);
-        const rFault = await fetch(`${base}/__bili/plugin/prepare`, {
+        const snapshotBeforeFault = stBeforeFault.egressStateView(sid).map((r) => ({ rid: r.rid, msgid: r.msgid, bytes: r.bytes }));
+        assert.equal(snapshotBeforeFault.filter((r) => r.rid !== 0).length, 15, "only the 2 post-restart rows added (0 duplicates)");
+        const rIdless = await fetch(`${base}/__bili/plugin/prepare`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-bili-plugin": "opencode" },
             body: JSON.stringify({
@@ -853,12 +858,45 @@ test("HTTP /__bili/plugin/prepare: cross-ID-scheme (h_ legacy blocks -> msg_ dir
                 messages: pluginMsgs5.map((m) => ({ ...m, id: "" })),
             }),
         });
-        assert.equal(rFault.status, 200, "direct prepare must fail open on EgressIdentityFaultError instead of 400/500");
+        assert.equal(rIdless.status, 200, "idless resend on an egress-on session must succeed");
+        const idlessJson = (await rIdless.json()) as PluginPrepareResponse;
+        assert.equal(idlessJson.ok, true);
+        assert.equal(idlessJson.meta.foldedCount, 9);
+        assert.deepEqual(
+            stBeforeFault.egressStateView(sid).map((r) => ({ rid: r.rid, msgid: r.msgid, bytes: r.bytes })),
+            snapshotBeforeFault,
+            "idless resend must not duplicate any egress_state row",
+        );
+
+        // Fault-injection: mutating an already-recorded frozen message triggers
+        // EgressInvariantFaultError inside recordEgressTurn (armed U-gate) — direct lane
+        // MUST fail open (HTTP 200 so the host turn is never aborted) while leaving the
+        // recorded egress_state rows completely untouched.
+        const mutatedMsgs = pluginMsgs5.map((m) =>
+            m.id === "msg_ocv2_0018" ? { ...m, text: "TAMPERED FROZEN MESSAGE" } : m,
+        );
+        const rFault = await fetch(`${base}/__bili/plugin/prepare`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "opencode" },
+            body: JSON.stringify({
+                conversationId: sid,
+                model: "gemini-4-hydrogen",
+                provider: "google-ai-plan",
+                contextWindow: 1000000,
+                maxOutputTokens: 65536,
+                systemText: "You are OpenCode.",
+                messages: mutatedMsgs,
+            }),
+        });
+        assert.equal(rFault.status, 200, "direct prepare must fail open on EgressInvariantFaultError instead of 500");
         const faultJson = (await rFault.json()) as PluginPrepareResponse;
         assert.equal(faultJson.ok, true);
         assert.ok(faultJson.messages.length > 0);
-        assert.equal(stBeforeFault.egressStateView(sid).length, ledgerCountBeforeFault, "faulted degraded turn must not corrupt or overwrite host-ID egress rows");
-        assert.deepEqual(stBeforeFault.egressStateView(sid).map((r) => r.msgid), ledgerHostIdsBeforeFault);
+        assert.deepEqual(
+            stBeforeFault.egressStateView(sid).map((r) => ({ rid: r.rid, msgid: r.msgid, bytes: r.bytes })),
+            snapshotBeforeFault,
+            "faulted armed-U turn must not overwrite or corrupt recorded egress_state rows",
+        );
     } finally {
         if (proxy) await closeServer(proxy);
         await closeServer(upstream);
@@ -1062,6 +1100,193 @@ test("opencode-v2 setup: google-ai-plan uses direct prepare + leaves URL unproxi
         else process.env.XDG_STATE_HOME = prevState;
         if (prevProxyEnv === undefined) delete process.env.BILLION_CONTEXT_PROXY;
         else process.env.BILLION_CONTEXT_PROXY = prevProxyEnv;
+        await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
+
+test("HTTP /__bili/plugin/prepare (egress-ON): r<rid> alignment prevents tool-call duplication, keeps tool-results untagged, separates repeated short texts across folds, and survives cold restarts", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bili-direct-rrid-"));
+    const prevHome = process.env.XDG_DATA_HOME;
+    const prevState = process.env.XDG_STATE_HOME;
+    const prevProxyEnv = process.env.BILLION_CONTEXT_PROXY;
+    const prevEgressEnv = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    const prevStorageUnified = process.env.BILI_STORAGE_UNIFIED;
+    delete process.env.BILLION_CONTEXT_PROXY;
+    delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.XDG_DATA_HOME = tmpDir;
+    process.env.XDG_STATE_HOME = tmpDir;
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    setRegistryForTest({ models: {} });
+    _resetSessionsForTest();
+    _resetStoreForTest();
+    _setStoreForTest(new SessionStore({ dir: path.join(tmpDir, "sessions"), enabled: true }));
+
+    let proxy: http.Server | undefined;
+    let base = "";
+
+    const startFreshServer = async (): Promise<void> => {
+        const port = await freePort();
+        base = `http://127.0.0.1:${port}`;
+        proxy = await startServer(makeTestOptions(port, "http://127.0.0.1:1"));
+        if (!proxy.listening) await once(proxy, "listening");
+    };
+
+    try {
+        await startFreshServer();
+        const sid = "ses_direct_rrid_multiturn";
+        const msgs: PluginMessage[] = [];
+        for (let i = 0; i < 8; i++) {
+            msgs.push({
+                id: `msg_u${i}`,
+                role: "user",
+                contentType: "text",
+                text: i === 2 ? "ok" : `User turn ${i}: ${"detailed technical discussion ".repeat(20)}`,
+                wireIndex: msgs.length,
+            });
+            msgs.push({
+                id: `msg_a${i}`,
+                role: "assistant",
+                contentType: "text",
+                text: `Assistant turn ${i}: ${"detailed code analysis ".repeat(20)}`,
+                wireIndex: msgs.length,
+            });
+        }
+        msgs.push({ id: "msg_ok_after", role: "user", contentType: "text", text: "ok", wireIndex: msgs.length });
+        msgs.push({
+            id: "msg_tc1",
+            role: "assistant",
+            contentType: "tool-call",
+            toolCallId: "call_read_1",
+            toolName: "read",
+            text: "{\"path\":\"src/server/prepare-core.ts\"}",
+            wireIndex: msgs.length,
+        });
+        msgs.push({
+            id: "msg_tr1",
+            role: "tool",
+            contentType: "tool-result",
+            toolCallId: "call_read_1",
+            toolName: "read",
+            text: "file contents here",
+            wireIndex: msgs.length,
+        });
+        msgs.push({ id: "msg_u8", role: "user", contentType: "text", text: "thanks, continue", wireIndex: msgs.length });
+
+        const postPrepare = async (): Promise<PluginPrepareResponse> => {
+            const res = await fetch(`${base}/__bili/plugin/prepare`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-bili-plugin": "opencode" },
+                body: JSON.stringify({
+                    conversationId: sid,
+                    model: "gemini-4-hydrogen",
+                    provider: "google-ai-plan",
+                    contextWindow: 1000000,
+                    maxOutputTokens: 65536,
+                    systemText: "You are OpenCode.",
+                    messages: msgs,
+                }),
+            });
+            assert.equal(res.status, 200, `prepare failed: ${res.status}`);
+            return (await res.json()) as PluginPrepareResponse;
+        };
+
+        const assertLedgerInvariants = (expectedRows: number, expectedMaxRid: number, body: PluginPrepareResponse, label: string): void => {
+            const st = getStore().egressOpLogStore()!;
+            const view = st.egressStateView(sid);
+            const tcRows = view.filter((r) => r.bytes.includes("call_read_1") && r.bytes.includes("tool-call"));
+            assert.equal(tcRows.length, 1, `${label}: tool-call row must appear exactly once in egress_state`);
+            assert.equal(view.length, expectedRows, `${label}: egress_state row count must match exact delta`);
+            assert.equal(st.egressStateMaxRid?.(sid), expectedMaxRid, `${label}: maxRid must stay dense without folded-resend gaps`);
+            assert.equal(body.messages.some((m) => m.id === "msg_tc1"), true, `${label}: HTTP response must restore host tool-call id`);
+            const trOut = body.messages.find((m) => m.id === "msg_tr1");
+            assert.equal(trOut?.text, "file contents here", `${label}: tool-result must remain untagged under text-only renderTags`);
+            assert.equal(body.messages.some((m) => m.id === "msg_ok_after"), true, `${label}: post-fold duplicate short text must survive`);
+            assert.equal(body.messages.some((m) => m.id === "msg_u2"), false, `${label}: folded duplicate short text must stay folded`);
+        };
+
+        // Turn 1: initial bootstrap (20 msgs -> 1 system + 20 = 21 rows, maxRid = 20)
+        const b1 = await postPrepare();
+        assert.equal(b1.meta.foldedCount, 0);
+        const st1 = getStore().egressOpLogStore()!;
+        assert.equal(st1.egressStateView(sid).length, 21);
+        assert.equal(st1.egressStateMaxRid?.(sid), 20);
+
+        // Fold m00001-m00010 (m00001 protected -> 9 rows retired, including msg_u2 "ok")
+        const compRes = await fetch(`${base}/__bili/plugin/tool`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                conversationId: sid,
+                tool: "compress",
+                nativeCaller: true,
+                toolCallId: "call_comp_rrid_1",
+                args: {
+                    content: "m00001-m00010 Early turns\nFull summary of turns 0-4 including architecture decisions, file paths, and constraints.",
+                },
+            }),
+        });
+        assert.equal(compRes.status, 200);
+        const compJson = (await compRes.json()) as { ok: boolean; outcome?: string; result?: string };
+        assert.equal(compJson.ok, true);
+        assert.equal(compJson.outcome, "applied");
+
+        // Turn 2: post-fold full resend (+3 msgs -> 16 rows, maxRid = 24)
+        msgs.push(
+            { id: "msg_cc1", role: "assistant", contentType: "tool-call", toolCallId: "call_comp_rrid_1", toolName: "compress", text: "{\"content\":\"...\"}", wireIndex: msgs.length },
+            { id: "msg_cr1", role: "tool", contentType: "tool-result", toolCallId: "call_comp_rrid_1", toolName: "compress", text: compJson.result ?? "[Compressed]", wireIndex: msgs.length + 1 },
+            { id: "msg_u9", role: "user", contentType: "text", text: "after fold 9", wireIndex: msgs.length + 2 },
+        );
+        const b2 = await postPrepare();
+        assert.equal(b2.meta.foldedCount, 9);
+        assertLedgerInvariants(16, 24, b2, "T2-after-fold");
+
+        // Turn 3: steady-state append (+2 msgs -> 18 rows, maxRid = 26)
+        msgs.push(
+            { id: "msg_a9", role: "assistant", contentType: "text", text: "reply 9", wireIndex: msgs.length },
+            { id: "msg_u10", role: "user", contentType: "text", text: "turn 10", wireIndex: msgs.length + 1 },
+        );
+        const b3 = await postPrepare();
+        assert.equal(b3.meta.foldedCount, 9);
+        assertLedgerInvariants(18, 26, b3, "T3-steady");
+
+        // Cold restart: wipe all in-memory state (including WeakMap host cache) and reopen SQLite
+        await closeServer(proxy!);
+        proxy = undefined;
+        _resetSessionsForTest();
+        _resetStoreForTest();
+        _setStoreForTest(new SessionStore({ dir: path.join(tmpDir, "sessions"), enabled: true }));
+        await startFreshServer();
+
+        // Turn 4: first turn after cold restart (+2 msgs -> 20 rows, maxRid = 28)
+        msgs.push(
+            { id: "msg_a10", role: "assistant", contentType: "text", text: "reply 10", wireIndex: msgs.length },
+            { id: "msg_u11", role: "user", contentType: "text", text: "turn 11 after restart", wireIndex: msgs.length + 1 },
+        );
+        const b4 = await postPrepare();
+        assert.equal(b4.meta.foldedCount, 9);
+        assertLedgerInvariants(20, 28, b4, "T4-after-restart");
+
+        // Turn 5: second turn after cold restart (+2 msgs -> 22 rows, maxRid = 30)
+        msgs.push(
+            { id: "msg_a11", role: "assistant", contentType: "text", text: "reply 11", wireIndex: msgs.length },
+            { id: "msg_u12", role: "user", contentType: "text", text: "turn 12 after restart", wireIndex: msgs.length + 1 },
+        );
+        const b5 = await postPrepare();
+        assert.equal(b5.meta.foldedCount, 9);
+        assertLedgerInvariants(22, 30, b5, "T5-after-restart");
+    } finally {
+        if (proxy) await closeServer(proxy);
+        _resetStoreForTest();
+        if (prevHome === undefined) delete process.env.XDG_DATA_HOME;
+        else process.env.XDG_DATA_HOME = prevHome;
+        if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevState;
+        if (prevProxyEnv === undefined) delete process.env.BILLION_CONTEXT_PROXY;
+        else process.env.BILLION_CONTEXT_PROXY = prevProxyEnv;
+        if (prevEgressEnv === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressEnv;
+        if (prevStorageUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevStorageUnified;
         await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });

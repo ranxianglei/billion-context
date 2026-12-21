@@ -86,7 +86,6 @@ AGENTS_R=$(jget agentsR "dsh,pi")
 SNAPBASE=$(jget snapBase "")
 LANE_SCRIPT=$(jget laneScript "")
 SNAP_RENDER=$(jget snapshotRender "")
-ENVELOPE=$(jget envelope "")
 R_CORPUS=$(jget r.corpusTokens "80000")
 R_WINDOW=$(jget r.window "16384")
 R_CAP=$(jget r.capRatio "0.4")
@@ -141,10 +140,6 @@ if [ -n "$LANE_SCRIPT" ]; then RUN+=(-e GATE_LANE_SCRIPT="$LANE_SCRIPT"); fi
 # plane live in the P/R lane bili.json (config tier — the env tier never
 # reaches the lane proxies because cleanEnv() strips BILI_* by design).
 if [ -n "$SNAP_RENDER" ]; then RUN+=(-e GATE_SNAPSHOT_RENDER="$SNAP_RENDER"); fi
-# GATE_ENVELOPE: the x_bili_env lane (rollout.features.pluginEnvelope).
-# Defaults ON whenever GATE_SNAPBASE is set (the egressplane gate exercises
-# the envelope); set "0" for the pre-envelope contrast run.
-if [ -n "$ENVELOPE" ]; then RUN+=(-e GATE_ENVELOPE="$ENVELOPE"); fi
 # GATE_MARATHON_CHUNKS: bounded P-lane fold-marathon subset for fast validation.
 # The full default remains 36 files / 3 restart cycles; an explicit small value
 # still runs every cycle, only with fewer fresh-read files per cycle.
@@ -184,7 +179,7 @@ fi
 # OLD image without a word. On failure we may reuse the existing image ONLY
 # after proving its lane scripts are byte-identical to this working tree;
 # any drift is FATAL — the gate must never run on stale lane logic.
-LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs egress-db-assert.mjs bounded-read.mjs coverage-fingerprint.mjs verdaccio.config.yaml"
+LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs egress-db-assert.mjs review-db-assert.mjs bounded-read.mjs coverage-fingerprint.mjs verdaccio.config.yaml"
 if ! docker build -q -t bili-gate . >/dev/null; then
   echo "WARN: docker build failed — verifying existing image before reuse" >&2
   stale_guard_ok=1

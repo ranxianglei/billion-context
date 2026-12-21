@@ -201,3 +201,49 @@ test("#8378: egress sessions hydrate web message + block content from the op log
         }
     }
 });
+
+test("#9013: a U flow row (NULL msgid) resolves web content by RID — and a reminted id resolves through the bytes-id index", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-eg-web-9013-"));
+    let store: SessionStore = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
+    _setStoreForTest(store);
+    let db: Db | null = null;
+    const vd = (): Db => { if (db === null) db = openSqliteDatabase(join(dir, "index.db")).db; return db; };
+    try {
+        const sid = "sess-eg-web-9013";
+        const msgs = [bm("u1")];
+        const session = makeSession(sid, msgs);
+        await store.writeNow(persistable(session, []));
+        const u = store.egressOpLogStore();
+        assert.ok(u, "the egress op-log store exists");
+        recordEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
+        // The birth I row: rid 1, msgid "u1", text "u1". A U flow row carries NO
+        // msgid (#9013) — it addresses the row by rid. The web lookup must
+        // resolve it by RID, not by msgid (agent A's regression: a NULL-msgid U
+        // never matched msgid IN (...), so the UI served the stale I bytes).
+        const uBytes = JSON.stringify({ id: "u1", role: "user", contentType: "text", text: "u1-edited" });
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, ?, 'U', 1, NULL, NULL, 'text', '{}', ?, 1700000000003)").run(sid, 903, uBytes);
+        const edited = store.unifiedMessageContentByIds(sid, ["u1"]);
+        assert.equal(edited!.length, 1, "the rid-addressed U resolves the message");
+        assert.equal((JSON.parse(edited![0]!.content) as { text?: string }).text, "u1-edited", "the U's bytes win over the I birth bytes");
+        // A fork remint: another U on rid 1 whose bytes carry a NEW id. The
+        // reminted id has no I row of its own — the lookup must find it through
+        // the id inside the U's bytes (the bytes-id index, pass 3).
+        const forkBytes = JSON.stringify({ id: "child-u1", role: "user", contentType: "text", text: "u1-forked" });
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, ?, 'U', 1, NULL, NULL, 'text', '{}', ?, 1700000000004)").run(sid, 904, forkBytes);
+        const forked = store.unifiedMessageContentByIds(sid, ["child-u1"]);
+        assert.equal(forked!.length, 1, "the reminted id resolves through the U bytes-id index");
+        assert.equal((JSON.parse(forked![0]!.content) as { text?: string }).text, "u1-forked");
+        // Last-write-wins on the rid: the birth id "u1" now serves the latest U.
+        const latest = store.unifiedMessageContentByIds(sid, ["u1"]);
+        assert.equal((JSON.parse(latest![0]!.content) as { text?: string }).text, "u1-forked", "the rid serves the latest U's bytes");
+    } finally {
+        _resetStoreForTest();
+        store.closeQuietly();
+        try { (db as { close(): void } | null)?.close(); } catch { /* best-effort */ }
+        try {
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        } catch {
+            // transient OS tmpdir — a cleanup failure must not fail the test.
+        }
+    }
+});

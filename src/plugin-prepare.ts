@@ -325,7 +325,7 @@ export async function handlePluginPrepare(
         recordPluginSession(conversationId, sessionId);
         stampBillingPrice(session, model, host);
 
-        const { msgs: normalizedMsgs, hasClientMsgIds } = normalizeIncomingCoreIds(parsedMsgs.messages);
+        const { msgs: normalizedMsgs } = normalizeIncomingCoreIds(parsedMsgs.messages);
         const laneDecisions = resolveLaneDecisions({
             protocol: "openai",
             pluginMode: true,
@@ -353,14 +353,13 @@ export async function handlePluginPrepare(
                 renderStrategy,
                 visibilityMarkers,
                 laneDecisions,
-                hasClientMsgIds,
                 log,
             });
             rememberPluginMessages(sessionId, turnResult.processedMessages, turnResult.originalMessages, turnResult.nudgeDecision);
             return turnResult;
         });
 
-        const outMsgs = result.processedMessages.map(toPluginMessage);
+        const outMsgs = result.responseMessages.map(toPluginMessage);
         const inputCount = parsedMsgs.messages.length;
         const outputCount = outMsgs.length;
         const foldedCount = Math.max(0, inputCount - outMsgs.filter((m) => m.wireIndex !== undefined).length);

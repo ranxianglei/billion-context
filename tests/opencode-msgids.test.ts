@@ -551,7 +551,7 @@ test("opencode msgids: responses wire proves harvested ids (single user message 
         "a single user message item proves its harvested host id (the opencode2 gate shape)");
 });
 
-test("opencode msgids: responses wire proves a full tool session (assistant splits into message + function_call)", () => {
+test("opencode msgids: responses wire proves a full tool session (assistant splits into message + function_call + output)", () => {
     __resetOpencodeMsgIdsForTests();
     const sid = "ses_resp_2";
     fireContext(sid, [
@@ -560,9 +560,12 @@ test("opencode msgids: responses wire proves a full tool session (assistant spli
             { type: "text", text: "Reading." },
             { type: "tool-call", id: "call_1", name: "read", input: { path: "README" }, providerExecuted: false },
         ]),
-        ctxMessage("msg_rt1", "tool", [
+        // LIVE opencode2 shape: role-"tool" messages carry NO id (the harness
+        // id for a tool result is the empty string — the call-id is the
+        // identity, and the call-id is a WIRE-local label, not a host id).
+        { role: "tool", content: [
             { type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "file contents" }, providerExecuted: false },
-        ]),
+        ] },
     ]);
     const input = [
         { type: "message", role: "user", content: [{ type: "input_text", text: "read README" }] },
@@ -570,8 +573,62 @@ test("opencode msgids: responses wire proves a full tool session (assistant spli
         { type: "function_call", call_id: "call_1", name: "read", arguments: "{\"path\":\"README\"}" },
         { type: "function_call_output", call_id: "call_1", output: "file contents" },
     ];
-    assert.deepEqual(alignedMsgIdsForResponsesWire(sid, input), ["msg_ru1", "msg_ra1", "msg_ra1", "msg_rt1"],
-        "the assistant's function_call item rides on the assistant's own id (fc budget); the tool result pairs on the call-id anchor");
+    // RUN semantics: every item of one assistant step carries the step's host
+    // id — the output item included. The tool result proves its call-id anchor
+    // against the harvested entry (alignment + proof intact) but carries NO
+    // identity of its own: pushing "" would fail the server's entry-id
+    // validation, and the output is not a host message (it never lands in
+    // session_message) — the element it belongs to IS msg_ra1.
+    assert.deepEqual(alignedMsgIdsForResponsesWire(sid, input), ["msg_ru1", "msg_ra1", "msg_ra1", "msg_ra1"],
+        "the assistant's function_call item rides on the assistant's own id (fc budget); the tool result pairs on the call-id anchor and rides the owner's id too — one adjacent run per host message");
+});
+
+test("opencode msgids: responses wire multi-call step is ONE adjacent run (reasoning + message + 2 calls + 2 outputs)", () => {
+    __resetOpencodeMsgIdsForTests();
+    const sid = "ses_resp_run";
+    // The gate's real shape (wirelog-real.jsonl): one assistant step with
+    // reasoning + text + TWO calls emits reasoning, message, fc, fc, fo, fo —
+    // six wire items for ONE harvested entry. The ids must be a single
+    // adjacent run (the server merges runs into one ledger element).
+    fireContext(sid, [
+        ctxMessage("msg_ru1", "user", [{ type: "text", text: "review the diff" }]),
+        ctxMessage("msg_ra1", "assistant", [
+            { type: "reasoning", text: "two findings…" },
+            { type: "text", text: "Two issues." },
+            { type: "tool-call", id: "call_1", name: "read", input: { path: "a.ts" }, providerExecuted: false },
+            { type: "tool-call", id: "call_2", name: "read", input: { path: "b.ts" }, providerExecuted: false },
+        ]),
+        // LIVE opencode2 shape: one role-"tool" message PER result, no ids on
+        // any of them (the call-id is a wire-local label, not a host id).
+        { role: "tool", content: [
+            { type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "A" }, providerExecuted: false },
+        ] },
+        { role: "tool", content: [
+            { type: "tool-result", id: "call_2", name: "read", result: { type: "text", value: "B" }, providerExecuted: false },
+        ] },
+    ]);
+    const input = [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "review the diff" }] },
+        { type: "reasoning", id: "rs_1", summary: [] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Two issues." }] },
+        { type: "function_call", call_id: "call_1", name: "read", arguments: "{\"path\":\"a.ts\"}" },
+        { type: "function_call", call_id: "call_2", name: "read", arguments: "{\"path\":\"b.ts\"}" },
+        { type: "function_call_output", call_id: "call_1", output: "A" },
+        { type: "function_call_output", call_id: "call_2", output: "B" },
+    ];
+    const ids = alignedMsgIdsForResponsesWire(sid, input);
+    assert.deepEqual(ids, ["msg_ru1", "msg_ra1", "msg_ra1", "msg_ra1", "msg_ra1", "msg_ra1", "msg_ra1"],
+        "one run per host message: the six items of the tool step all carry msg_ra1, adjacent");
+    // Adjacent-equal-ids runs are the server's grouping declaration — verify
+    // the run structure explicitly (a stray repeat elsewhere would be a bug).
+    const runs: string[][] = [];
+    for (const id of ids ?? []) {
+        const last = runs[runs.length - 1];
+        if (last && last[0] === id) last.push(id);
+        else runs.push([id]);
+    }
+    assert.deepEqual(runs.map((r) => r.length), [1, 6], "run lengths: user alone, the whole assistant step as one run");
+    assert.deepEqual(alignedMsgIdsForWireAuto(sid, { input }), ids, "the auto entry point reaches the same lowering");
 });
 
 test("opencode msgids: responses wire tool-call-only assistant (no message item) consumes the entry", () => {

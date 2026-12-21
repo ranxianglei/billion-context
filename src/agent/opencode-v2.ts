@@ -418,6 +418,15 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         // instance state: the SDK's ack machine (create/append shaping), plus
         // once-per-(session,reason) log dedup sets (cap 64, same discipline
         // as the pi/dsh lanes).
+        // #8753 ⑤: no client-side persistence. opencode 2.x runs a FRESH CLI
+        // process per turn (`opencode run -s ses_*`), so the in-memory ack
+        // boundary dies with it — but the server now stores the base
+        // (sessions.egress_base_rid), and a client with no ack sends its whole
+        // branch as cmd "base", which the server resolves in that same request
+        // (append of the remainder past the recorded prefix). The 2026-12-15
+        // create fence that once made on-disk persistence mandatory is lifted by
+        // the handshake: a post-restart turn resumes with an append, never a
+        // fenced create.
         const envelopeAttach = createEnvelopeAttach();
         const envelopeBailLogged = new Set<string>();
         const envelopeFaultLogged = new Set<string>();
@@ -544,6 +553,23 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (req === undefined || typeof req.headers?.get !== "function") return;
             const sid = req.headers.get("x-bili-plugin-conversation");
             if (sid === null || sid.length === 0) return;
+            // A SIDE request (agent "title") shares the conversation id but never
+            // sent an envelope — maybeAttachEnvelope skips it on the way out. Its
+            // response must not touch the ack state either. The title model is
+            // often absent, so the side dispatch 404s; that 404 hit
+            // noteResponse's non-200 branch and deleted the MAIN request's
+            // in-flight `sent`, so the main's real ack (same sid) landed on an
+            // empty `sent` and was dropped — the boundary never formed and the
+            // next request shaped a `create` the fence rejects
+            // (`envelope_create_not_first`), bricking every later turn. Mirrors
+            // the request-side skip above. The agent rides the stamped request
+            // header stampHeaders sets (x-bili-plugin-agent) — the same channel
+            // maybeAttachEnvelope reads e.agent from; e.agent on the response
+            // event is a belt-and-braces fallback.
+            const agentHdr = req.headers.get("x-bili-plugin-agent");
+            const evtAgent = typeof e.agent === "string" ? e.agent.trim() : "";
+            if ((agentHdr !== null && TITLE_SIDE_AGENTS.has(agentHdr.trim())) ||
+                (evtAgent.length > 0 && TITLE_SIDE_AGENTS.has(evtAgent))) return;
             envelopeAttach.noteResponse(sid, response.status, response.headers);
             const err = envelopeAttach.client.lastError;
             if (err.length === 0) return;

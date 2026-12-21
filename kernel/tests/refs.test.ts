@@ -164,3 +164,88 @@ test("parseBoundary accepts widened refs and keeps block refs unchanged (#483)",
   // Block refs were never width-coupled to message refs.
   assert.equal(parseBoundary("b3")!.kind, "block");
 });
+
+// #8797 tripwire: gated on the egress plane being ON (Config.egressPlaneOn,
+// host-injected). Off-plane, ledgerSeq also gets stamped by the incremental
+// lane / msgid pin, so h_ + ledgerSeq is the NORMAL state there — the
+// tripwire must stay dormant.
+test("#8797 tripwire fires on h_ ids only while the egress plane is on", () => {
+  const H = "h_a1b2c3d4e5f60718";
+  const opts = { existing: emptyRefMap(), nextIndex: 1 };
+  // Plane ON: an h_ id is a rid-channel identity violation, with or without
+  // a ledgerSeq riding along.
+  assert.throws(
+    () => assignRefs([msg(H)], { ...opts, egressPlaneOn: true }),
+    /rid-channel identity violation.*content hash on the egress plane/,
+  );
+  assert.throws(
+    () => assignRefs([{ ...msg(H), ledgerSeq: 1 }], { ...opts, egressPlaneOn: true }),
+    /rid-channel identity violation/,
+  );
+  assert.throws(
+    () => assignRefs([msg(`${H}_2`)], { ...opts, egressPlaneOn: true }),
+    /rid-channel identity violation/,
+  );
+  // Plane ON, non-content-hash ids WITH the ledgerSeq stamp the egress lane
+  // always applies: unaffected — the ledgerSeq path mints the ref directly.
+  const ok = assignRefs(
+    [{ ...msg("r1234567890ab"), ledgerSeq: 1 }, { ...msg("msg_client_1"), ledgerSeq: 2 }],
+    { ...opts, egressPlaneOn: true },
+  );
+  assert.equal(ok.newlyAssigned, 2);
+  assert.equal(ok.map.byRef["m00001"], "r1234567890ab");
+  assert.equal(ok.map.byRef["m00002"], "msg_client_1");
+  // Plane OFF / unset: h_ + ledgerSeq is the normal off-plane state — no throw.
+  assignRefs([{ ...msg(H), ledgerSeq: 1 }], { ...opts, egressPlaneOn: false });
+  assignRefs([{ ...msg(H), ledgerSeq: 1 }], opts);
+});
+
+// #9029 (kernel purity): on the egress plane the flow-table rid is the SOLE
+// numbering authority. A row that reaches assignRefs without a usable
+// ledgerSeq stamp — or with one already taken in the ref map — is a rid-channel
+// violation: the kernel must NOT counter-allocate its own ref number (that
+// diverges from the flow table and reintroduces the two-issuer split #9029
+// removes). Off-plane the counter path stays for the unified lane's rows.
+test("#9029 kernel counter fallback faults on the egress plane, stays off-plane", () => {
+  const opts = { existing: emptyRefMap(), nextIndex: 1 };
+  // Plane ON, no ledgerSeq stamp: hard fault.
+  assert.throws(
+    () => assignRefs([msg("msg_client_1")], { ...opts, egressPlaneOn: true }),
+    /rid-channel identity violation.*without a usable ledgerSeq.*#9029/,
+  );
+  // Plane ON, ledgerSeq already taken in the ref map (collision): fault, not counter.
+  const taken = emptyRefMap();
+  taken.byRef["m00001"] = "other";
+  assert.throws(
+    () => assignRefs([{ ...msg("msg_client_1"), ledgerSeq: 1 }], { existing: taken, nextIndex: 1, egressPlaneOn: true }),
+    /rid-channel identity violation.*#9029/,
+  );
+  // Plane ON, out-of-range ledgerSeq (below MIN_INDEX, negative, non-integer,
+  // above MAX_INDEX): the range check rejects them, so they reach the same
+  // fault rather than counter-minting a number (#9029).
+  for (const bad of [0, -1, 1.5, 10_000_000]) {
+    assert.throws(
+      () => assignRefs([{ ...msg("msg_client_1"), ledgerSeq: bad }], { existing: emptyRefMap(), nextIndex: 1, egressPlaneOn: true }),
+      /rid-channel identity violation.*#9029/,
+      `ledgerSeq=${bad} (out of range) must fault on the egress plane`,
+    );
+  }
+  // Plane OFF / unset: the counter path still allocates (unified lane).
+  const off = assignRefs([msg("msg_client_1")], { ...opts, egressPlaneOn: false });
+  assert.equal(off.newlyAssigned, 1);
+  assert.equal(off.map.byRef["m00001"], "msg_client_1");
+  const unset = assignRefs([msg("msg_client_1")], opts);
+  assert.equal(unset.newlyAssigned, 1);
+  assert.equal(unset.map.byRef["m00001"], "msg_client_1");
+});
+
+test("#8797 tripwire never sees skipped messages (retrieved injections)", () => {
+  const H = "h_a1b2c3d4e5f60718";
+  const res = assignRefs([{ id: `acp_retrieved_${H}`, role: "user", contentType: "text", text: "x" }], {
+    existing: emptyRefMap(),
+    nextIndex: 1,
+    egressPlaneOn: true,
+    shouldSkip: (m) => m.id.startsWith("acp_retrieved_"),
+  });
+  assert.equal(res.newlyAssigned, 0);
+});

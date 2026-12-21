@@ -21,13 +21,23 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressStateAppend } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, type EgressOp } from "../src/storage/egress-state.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { runStage0 } from "../src/snapshot/stage0.ts";
 import { FoundationRejectError } from "../src/snapshot/plane.ts";
 import type { BiliMessage } from "acp-kernel/wire";
+
+// egressStateAppend (the unguarded legacy append primitive) was deleted in the
+// eg-ON dead-code sweep — the production write path is egressAppendTurn (the
+// same body plus the baseSeq CAS guard). Test seeds recompute the guard value
+// exactly like UnifiedStore.egressStateMaxSeq (MAX(op_seq) of the flow).
+function seedAppend(db: SqliteDatabase, sid: string, ops: EgressOp[], nowMs: number): void {
+    const mx = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number };
+    egressAppendTurn(db, sid, ops, nowMs, { baseSeq: Number(mx.mx) || 0 });
+}
+
 const { _setStoreForTest, _resetStoreForTest } = await import("../src/persist.ts");
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -94,7 +104,7 @@ function egressOnRow(db: ReturnType<typeof openSqliteDatabase>["db"], sid: strin
     let rid = 0;
     for (const m of msgids) {
         rid += 1;
-        egressStateAppend(db, sid, [
+        seedAppend(db, sid, [
             { type: "I", rid, msgid: m, after, tokens: 3, typeTag: "text", bytes: `{"id":"${m}","role":"user","text":"${m}"}`, role: "user" },
         ], atMs);
         after = rid;
@@ -321,7 +331,7 @@ test("S5: GC — an egress-on session with RECENT op-log activity is not stale e
     const sid = "sess-gc-egress-active";
     try {
         insertSession(h.db, sid, Date.now() - 100 * 86_400_000, { egressAuthority: true }); // row froze 100 days ago
-        egressStateAppend(h.db, sid, [
+        seedAppend(h.db, sid, [
             { type: "I", rid: 1, msgid: "m1", after: null, tokens: 3, typeTag: "text", bytes: '{"id":"m1","role":"user","text":"m1"}', role: "user" },
         ], Date.now() - 60_000); // but the op log moved a minute ago
         const plan = h.store.gcPlan(30);

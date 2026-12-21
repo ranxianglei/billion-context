@@ -1301,6 +1301,16 @@ function createStampTimestampsNode(enabled: boolean): PipelineNode {
   };
 }
 
+// #8878: the outbound-only turn separator (host src/turn-separator.ts,
+// prefix "acp_turn_sep_") is a wire ordering marker, never a referenceable
+// message — the model must not be able to cite it, and it must not consume a
+// ref slot (mirrors the RETRIEVED_ID_PREFIX treatment in ccr.ts). It still
+// occupies a flow rid (owner principle: anything sent on the wire is in the
+// flow and recorded); it simply carries no kernel ref and no <acp> tag. The
+// prefix is mirrored here (kernel stays host-independent) exactly as
+// RETRIEVED_ID_PREFIX mirrors the host's acp_retrieved_ injection id.
+const RESPONSES_TURN_SEPARATOR_ID_PREFIX = "acp_turn_sep_";
+
 const assignRefsNode: PipelineNode = {
   name: "assign-refs",
   run(io, ctx) {
@@ -1359,9 +1369,14 @@ const assignRefsNode: PipelineNode = {
     const refResult = assignRefs(io.messages, {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
+      egressPlaneOn: ctx.config.egressPlaneOn,
       isProtected: protectedFn,
-      // Ephemeral retrieval injections never consume a ref slot.
-      shouldSkip: (m) => m.id.startsWith(RETRIEVED_ID_PREFIX),
+      // Ephemeral retrieval injections never consume a ref slot. #8878: the
+      // outbound turn separator is likewise never referenceable — it rides the
+      // flow (occupies a rid) but carries no ref and no tag.
+      shouldSkip: (m) =>
+        m.id.startsWith(RETRIEVED_ID_PREFIX) ||
+        m.id.startsWith(RESPONSES_TURN_SEPARATOR_ID_PREFIX),
     });
     // #3939 ②/#3805: a BLOCKED→numeric migration mints the ref NOW but the
     // carrier's <acp> tag render is DEFERRED to the next fold boundary —

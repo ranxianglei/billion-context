@@ -18,11 +18,14 @@
  *      kernel fold ATTESTS its interval [10,40] in flow number space; the
  *      stamped cores are per-turn views only — the bytes recorded into the
  *      flow carry no ledgerSeq (the identity hash already stripped it).
- *   B. rollback re-ingest (plane OFF, arm marker still saved): unified
- *      ingest runs again and the store binds block coordinates from the
- *      flow (live ids → their flow numbers) or from the block's own
- *      kernel attestation (covered ids already gone from the live view —
- *      only the attestation knows the interval; pre-fix: [-1,-1]).
+ *   B. rollback re-ingest (plane OFF, arm marker still saved): a
+ *      kernel-attested block binds from its own attestation (covered ids
+ *      already gone from the live view - only the attestation knows the
+ *      interval; pre-fix: [-1,-1]). A pre-arm block with no attestation
+ *      keeps its frozen-table numbers: the flow-view bridge is retired
+ *      (2026-12-21, owner ruling - egress-on does not support pre-arm or
+ *      legacy sessions; off-to-on auto-migration is a separate future
+ *      feature, not this bridge).
  *   C. buildEgressViewRows strips ledgerSeq (unit).
  *   D. the incremental tail pin maps at WIRE-ELEMENT granularity again:
  *      a split element (several cores, #pN siblings) counts as ONE
@@ -185,7 +188,11 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(blk.endSeq, 40, "block endSeq = flow rid of raw39 (m00039)");
 
         // --- (3) the flow bytes never carry a stamp
-        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000 });
+        // #8908: recording the FOLDED view is the compress-fold booking — the
+        // ONE writer that retires rows — so it takes the diff path (fold:true);
+        // the normal per-row upsert emits no D and would leave the 31 folded-away
+        // rows live (82 rows instead of 51).
+        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
         assert.equal(row2.length, 51, "system + 50 folded");
         const view = egressStateView(vd(), sid);
         const firstRow = view.find((r) => r.msgid === "raw0");
@@ -196,7 +203,7 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
     }
 });
 
-test("B: rollback re-ingest (plane OFF) — block coordinates bind to the flow, and a kernel-attested block beats a vanished look-up", async () => {
+test("B: rollback re-ingest (plane OFF) - a kernel-attested block beats a vanished look-up; a pre-arm block keeps its frozen numbers (bridge retired)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "c6-seq-"));
     const store = openStore(dir);
     let db: Db | null = null;
@@ -226,7 +233,7 @@ test("B: rollback re-ingest (plane OFF) — block coordinates bind to the flow, 
         recordEgressTurn({ store: ustore()!, sessionId: sid, prev: rowPre, conversation: ctx.messages, systemText: "sys", nowMs: 1_005_000 });
         await store.writeNow(persistable(ctx, ctx.messages));
         pre = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-pre") as { start_seq: number; end_seq: number };
-        assert.deepEqual([pre.start_seq, pre.end_seq], [1, 2], "arm marker present: coordinates rebind to the FLOW numbers b1=1, b2=2 (pre-fix: frozen-table 0..1)");
+        assert.deepEqual([pre.start_seq, pre.end_seq], [0, 1], "arm marker present: the pre-arm block keeps its frozen-table numbers (b1=0, b2=1) - the flow-view bridge is retired (2026-12-21, owner ruling: egress-on does not support pre-arm/legacy sessions; off-to-on auto-migration is deferred)");
 
         // a kernel-attested block whose covered ids are GONE from the live
         // view and from the projection: only the attestation knows.
