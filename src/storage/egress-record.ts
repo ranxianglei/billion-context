@@ -557,6 +557,16 @@ export function buildEgressViewRows(
             // "" (the server-issued rid is the identity), host ids pass through.
             msgid: m.orphan ? "" : msgid,
             ...(serverRid !== undefined ? { rid: serverRid } : {}),
+            // #9004: the carrier (acp_summary) carries its booked rid as
+            // ledgerSeq — the kernel stamps block.carrierRid onto the
+            // re-rendered carrier (prune renderSummary). A carrier's element id
+            // is the kernel-space acp_summary handle (never r<rid>), so
+            // serverRid is undefined and THIS is the row's rid: the record leg
+            // binds the carrier BY RID ALONE, retiring its last msgid-keyed
+            // lookup (#9016). Absent until the host writes the fold's booking
+            // back to block.carrierRid (legacy blocks, and the fold turn itself
+            // before the write-back) → the carrier enters fresh (#9010).
+            ...(serverRid === undefined && m.id.startsWith("acp_summary") && typeof m.ledgerSeq === "number" && m.ledgerSeq >= 1 ? { rid: m.ledgerSeq } : {}),
             ...(ordinal > 0 ? { partNum: ordinal } : {}),
             tokens: Math.max(1, Math.ceil(text.length / 4)),
             type: m.id.startsWith("acp_summary") ? "acp_summary" : m.role === "tool" ? "tool" : "text",

@@ -26,7 +26,7 @@ import { extractResponsesWireIds } from "../identity-codex.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, syncCarrierRidsFromLedger, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -821,6 +821,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                         egressPendingMaxRid = maxRid;
                     },
                 });
+                // #9004: backfill block.carrierRid from the booked carrier so the kernel
+                // stamps it with ledgerSeq on later turns — the carrier binds by rid, not msgid.
+                if (recorded !== null) syncCarrierRidsFromLedger(session, recorded);
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);

@@ -122,6 +122,14 @@ export interface CompressionBlock {
    *  Undefined = unstamped traffic or provably-loose coverage; never guessed. */
   startSeq?: number;
   endSeq?: number;
+  /** #9004: the egress-plane rid (message number) this block's summary
+   *  carrier binds to. The host writes it back when the fold books the
+   *  carrier (diffEgressView allocates the rid); the kernel then stamps it
+   *  onto the re-rendered carrier as CoreMessage.ledgerSeq, so the record
+   *  leg binds the carrier by rid — retiring the carrier's last msgid-keyed
+   *  lookup (#9016). Undefined = not yet booked (legacy blocks, or the fold
+   *  turn before the host writes back): the carrier enters fresh (#9010). */
+  carrierRid?: number;
 }
 
 /** A compression block's current ref span, pre-resolved for display. */

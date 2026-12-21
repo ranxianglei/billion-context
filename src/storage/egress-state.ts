@@ -796,19 +796,12 @@ export function upsertEgressRows(
     // re-inserted rows — that sit EARLIER in the view, so a numeric
     // `existing.rid <= cut` rejects them and re-mints them every turn.
     const prevPosByRid = new Map<number, number>();
-    const prevByMsgid = new Map<string, EgressViewRow>();
     for (const [pi, r] of prev.entries()) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             if (prevSystem === undefined) prevSystem = r;
-        } else {
-            if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
-                prevByRid.set(r.rid, r);
-                prevPosByRid.set(r.rid, pi);
-            }
-            // Last-wins on a duplicate msgid: a fork can book the same kernel id
-            // (acp_summary_bN) on two branches; the row a re-rendered carrier must
-            // re-bind to is the most-recently booked one (#9003).
-            if (r.msgid !== "") prevByMsgid.set(r.msgid, r);
+        } else if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
+            prevByRid.set(r.rid, r);
+            prevPosByRid.set(r.rid, pi);
         }
     }
     const consumed = new Set<number>();
@@ -838,45 +831,21 @@ export function upsertEgressRows(
             last = 0;
             continue;
         }
-        // #9004: a rendered summary CARRIER (type "acp_summary", kernel id
-        // acp_summary_bN) is booked ONCE — at compress time, by the fold
-        // (#8896, diffEgressView: the only path that emits D). The kernel never
-        // issues the carrier a rid and re-renders it from the block summary every
-        // turn, so the row that reaches this upsert carries NO rid of its own.
-        // Its stable rid IS the fold-time booking: recover that number here — the
-        // carrier's kernel id acp_summary_bN is a stable KERNEL-space handle (the
-        // kernel mints it and never issues the carrier a rid), not a client
-        // identity: stable by construction, a fork duplicate is last-wins (#9003),
-        // an idless client never mints one. It is the ONE msgid-keyed lookup left
-        // in the ledger (#9016) and stays until the kernel issues carriers a rid
-        // (or the fold tags them at booking). Recover the booked number and let
-        // the row bind BY RID like any other message below, instead of being
-        // skipped (#9003's bypass). Skipping kept the carrier out of the rid-bound
-        // ledger but left every other rid-addressing path (citation, replay,
-        // block-coordinate resolution) unable to see it; a rid-bound carrier is a
-        // first-class flow row. The `after` chain still runs through the carrier's
-        // booked rid (the bind below sets `last`), so rows that follow the carrier
-        // anchor on it. A carrier NOT in prev (the fold has not booked it:
-        // empty-ledger first turn, or a fold path that does not book — preflight,
-        // loop-core compress, a failed fold booking) FALLS THROUGH to the normal
-        // fresh-I bind below and is booked ONCE here, so the carrier never vanishes
-        // from ledger/wire (the egress-serve byte-identity contract); every later
-        // turn recovers the same booked rid — the once-only guarantee holds for
-        // both booking paths. The guard restricts recovery to a carrier that
-        // carries NO rid of its own: a declared acp-tag rid or a server-stamped
-        // r<rid> is left untouched so the normal bind below resolves it by that
-        // rid (recovery must never override a rid the row already declares). A
-        // carrier carrying a FORGED acp tag (declaredRid the ledger does not know)
-        // skips this recovery AND the skip-fallback below and would fresh-I every
-        // turn — but that is unreachable: the kernel re-renders carriers UNTAGGED
-        // (renderSummary mints no tag) and the client does not control carrier
-        // bytes, so a real carrier never arrives with a declaredRid (#9004 review).
-        if (r.type === "acp_summary" && r.rid === undefined && r.declaredRid === undefined) {
-            const booked = prevByMsgid.get(r.msgid);
-            if (booked !== undefined && typeof booked.rid === "number") {
-                r.rid = booked.rid;
-            }
-        }
+        // #9004: a rendered summary CARRIER (type "acp_summary") carries its own
+        // rid now. The kernel stamps block.carrierRid onto the carrier as
+        // ledgerSeq (prune renderSummary), and buildEgressViewRows turns that into
+        // r.rid, so the carrier binds BY RID below like any other message — the
+        // msgid-keyed lookup #9016 left for carriers is gone, and the carrier is a
+        // first-class flow row visible to every rid-addressing path (citation,
+        // replay, block-coordinate resolution). The `after` chain runs through the
+        // carrier's rid (the bind below sets `last`). A carrier with NO rid — a
+        // block booked before this change, or one the kernel has not stamped yet —
+        // has no bind target and falls through to the fresh-I path: it mints one
+        // number that the fold/record sync writes back to block.carrierRid, so the
+        // NEXT turn carries it and binds. That is a one-time jitter on a legacy
+        // carrier (it sits beside the old booked row until the next fold retires
+        // that row), never an accumulation — the #9003 loop needs a re-MINT every
+        // turn, and the sync backfill ends that after one turn.
         // Bind by rid: the declared acp tag first, else the server-issued
         // r<rid> the ingress stamped. No rid → the row enters fresh (I).
         const bindRid = r.declaredRid ?? r.rid;
@@ -924,10 +893,10 @@ export function upsertEgressRows(
         // reanchor / fork-child window), so cutPos is undefined and the numeric
         // fallback rejects the carrier whose booked rid sits above that stale
         // base. Re-minting would re-open #9003's accumulation loop: the upsert
-        // emits no D, so the old booked row stays in the ledger, prevByMsgid
-        // re-picks it next turn, the bind is rejected again, and the carrier
-        // count grows by one every turn (the 266-carrier/0-D ledger → prompt-
-        // cache death #9003 fixed). Fall back to #9003's skip semantics: the
+        // emits no D, so the old booked row stays in the ledger, the carrier's
+        // ledgerSeq still points at it, the bind is rejected again, and the
+        // carrier count grows by one every turn (the 266-carrier/0-D ledger →
+        // prompt-cache death #9003 fixed). Fall back to #9003's skip semantics: the
         // carrier is already ledgered at its booked rid, and every rid-
         // addressing path (citation, replay, block-coordinate resolution)
         // reads the LEDGER, so #9004's goal — the carrier visible to rid

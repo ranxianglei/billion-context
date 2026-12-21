@@ -39,6 +39,7 @@ export {
   summaryMessageId,
   isSummaryMessageId,
   isRenderedSummaryMessage,
+  summaryBlockIdOf,
 } from "./prune.js";
 export { syncBlocks } from "./sync.js";
 export {
