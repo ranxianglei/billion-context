@@ -502,6 +502,24 @@ export function lanePinnableContent(content: unknown): boolean {
  *  old fingerprint bails are gone), tool elements consume toolres
  *  candidates, and a mid-body system/developer element (no journal
  *  source) still bails. */
+/** #8712: pi's openai-completions converter appends a synthetic user message
+ *  (`{role:"user", content:[{type:"text", text:"Attached image(s) from tool
+ *  result:"}, ...image_url]}`) after a tool element whose toolResult carries
+ *  images on a vision model. It has no journal entry, so the walker bailed the
+ *  whole turn to no-ids. Recognise it by its exact carrier shape, directly
+ *  after a tool element, and stamp a derived stable id (`srv`). */
+function isSyntheticToolImageCarrier(els: Record<string, unknown>[], i: number): boolean {
+    const el = els[i];
+    if (el.role !== "user") return false;
+    const prev = i > 0 ? els[i - 1] : undefined;
+    if (prev === undefined || prev.role !== "tool") return false;
+    const c = el.content;
+    if (!Array.isArray(c) || c.length < 2) return false;
+    const head = c[0];
+    if (!isObj(head) || head.type !== "text" || head.text !== "Attached image(s) from tool result:") return false;
+    return c.slice(1).every((p) => isObj(p) && p.type === "image_url");
+}
+
 export function laneMsgIdsForOpenAiWire(wire: unknown, branch: unknown): string[] | undefined {
     if (!Array.isArray(wire) || wire.length === 0) return undefined;
     // #8098 (T1 review finding 6): a non-object element is a structurally
@@ -520,6 +538,7 @@ export function laneMsgIdsForOpenAiWire(wire: unknown, branch: unknown): string[
             return lead ? { kind: "ps" } : { kind: "skip" };
         }
         if (role === "tool") return { kind: "norm", cls: "toolres", k: 1 };
+        if (isSyntheticToolImageCarrier(els, i)) return { kind: "srv" };
         if (role === "user") return { kind: "norm", cls: "user", k: 1 };
         if (role === "assistant") return { kind: "norm", cls: "asst", k: 1 };
         return { kind: "skip" }; // no journal source for other roles
