@@ -168,10 +168,10 @@ export interface EnvelopeAttach {
 }
 
 /** NO client-side persistence (#8994 idless). The anchor lives IN the
- *  conversation (the #9041 wire anchor, or its `dir="res"` acp tag), so a
- *  client re-derives the cut point
- *  from the conversation it already holds — no ack, no on-disk boundary, no
- *  cmd "base" handshake. A per-turn-restarting process needs no persisted state:
+ *  conversation (the #9041 wire anchor, or its `dir="res"` acp tag), so the
+ *  client re-derives the cut point from the conversation it already holds —
+ *  no ack, no on-disk boundary, no cmd "base" handshake. A per-turn-restarting
+ *  process needs no persisted state:
  *  every turn re-cuts from the current conversation. `createEnvelopeAttach()`
  *  takes nothing and the SDK keeps no boundary state of its own. */
 export function createEnvelopeAttach(): EnvelopeAttach {
@@ -217,8 +217,11 @@ export function createEnvelopeAttach(): EnvelopeAttach {
             // legacy dir="res" acp tag (a reply that booked without an anchor
             // — an interrupted immediate-path row — can carry its res tag
             // later than the last anchor). Ties go to the anchor; the server
-            // re-picks the same way (probeFromScan), so the client's cut and
-            // the server's fork point never disagree. It lives IN the
+            // re-picks the same way (probeFromScan), so the two selectors
+            // never disagree. (When the server's probe then rejects the cut —
+            // its uniqueness / role gates — there is no fork point at all: a
+            // legacy full parse of whatever shipped, like res-tag rejections.)
+            // It lives IN the
             // conversation, so a restarted client re-derives it from the
             // conversation it already holds — no ack, no on-disk boundary
             // state (idless, #8994).
