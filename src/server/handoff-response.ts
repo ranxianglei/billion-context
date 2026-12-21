@@ -554,6 +554,17 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                             const earlyAt = deferredFirst && earlyRid !== null && earlyKey !== undefined && messages.has(earlyKey) ? allKeys.indexOf(earlyKey) : -1;
                             const orderedKeys = earlyAt >= 0 ? [earlyKey as string, ...allKeys.slice(0, earlyAt), ...allKeys.slice(earlyAt + 1)] : allKeys;
                             let beforeRid = earlyRid ?? undefined;
+                            // #9036 (review round-2): rids confirmed live THIS
+                            // save. recordedParts survives across saves, so a row
+                            // that vanished between saves (U-path update failed ->
+                            // warn + continue) leaves a STALE entry behind; the
+                            // rescan below must not name it, or the next turn's
+                            // probe 500s on "anchor rid X is not a res row in the
+                            // egress ledger". Tracking the live rids keeps the
+                            // anchor on rows that exist WITHOUT changing the
+                            // pre-existing "vanished parts are not re-booked"
+                            // behavior (that quirk predates #9036, out of scope).
+                            const liveRids = new Set<number>();
                             for (const [oi, key] of orderedKeys.entries()) {
                                 if (earlyAt >= 0) beforeRid = oi === 0 || earlyRid === null ? undefined : (oi <= earlyAt ? earlyRid : undefined);
                                 else if (key === earlyKey) beforeRid = undefined;
@@ -589,6 +600,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     if (updated) {
                                         if (existingRid === earlyRid) earlyBound = true;
                                         recorded = { rid: existingRid, tag: existingTag };
+                                        liveRids.add(existingRid);
                                     } else {
                                         loggerLog("warn", `[egress] capture row ${existingRid} vanished before save() for session ${session.id}`);
                                         continue;
@@ -614,6 +626,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 // parts (it backs save()'s return + fallback gate).
                                 if (recorded !== null) {
                                     recordedParts.set(key, { ...recorded, message: entry.message });
+                                    liveRids.add(recorded.rid);
                                     if (m.contentType === "text") {
                                         if (firstTextRid === null) { firstTextRid = recorded.rid; firstTextTag = recorded.tag; }
                                     } else if (captureRid === null) captureRid = recorded.rid;
@@ -631,10 +644,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                             // streaming = ledger-pos) order and take the last hit: that
                             // is the ledger's final res row, whatever the booking order
                             // was. The U-path re-books the same rids, so a re-save
-                            // converges to the same value.
+                            // converges to the same value. The liveRids guard skips
+                            // a row that vanished between saves (a stale recordedParts
+                            // entry -- see above), so the anchor never names a dead rid.
                             for (const wireKey of allKeys) {
                                 const rec = recordedParts.get(wireKey);
-                                if (rec !== undefined) lastBookedRid = rec.rid;
+                                if (rec !== undefined && liveRids.has(rec.rid)) lastBookedRid = rec.rid;
                             }
                         }
                     }

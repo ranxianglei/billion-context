@@ -31,6 +31,7 @@ import {
     scanAnchorTags,
 } from "../src/server/egress-anchor.ts";
 import { resolveLastAnchor } from "../src/server/body-stream.ts";
+import { stripRawStage } from "../src/marker/engine.ts";
 import {
     probeIncrResend,
     type IncrGate,
@@ -567,4 +568,28 @@ test("loop wire order: an anchor-less reply (nothing booked) streams exactly as 
     assert.equal(out.includes("bili-anchor"), false, "no booked row => no anchor frame");
     const finishPos = out.indexOf('"finish_reason":"stop"');
     assert.ok(finishPos > 0, "the completion still rides");
+});
+
+test("full-parse ingress: stripRawStage removes a booked anchor and leaves look-alikes byte-intact (#9036)", () => {
+    // The anchor rides at the END of a booked reply, so the NEXT turn echoes it
+    // back inside the request body. On the full-parse path that body is decoded
+    // and handed to the model, so the anchor must be stripped before it rides
+    // (issue #9036: the anchor must 到不了模型 -- unconditionally). The incremental
+    // path never decodes the anchor (it sits in the pre-anchor prefix), so only
+    // this path needs the strip. Look-alikes (extra attrs / broken / unclosed)
+    // ride byte-intact: the stripper is strict by design, and the probe's
+    // role+uniqueness gates fail-closed on anything the stripper does not eat.
+    {
+        const body = { messages: [{ role: "assistant", content: `hello world${renderAnchorTag(7)}` }] };
+        stripRawStage(body, "anthropic");
+        assert.equal(body.messages[0].content, "hello world", "booked anchor stripped from assistant content");
+    }
+    {
+        const look = `<bili-anchor rid="7" extra="1"></bili-anchor>`;
+        const broken = `<bili-anchor rid=7>`;
+        const unclosed = `<bili-anchor rid="8">`;
+        const body = { messages: [{ role: "assistant", content: `${look} ${broken} ${unclosed}` }] };
+        stripRawStage(body, "anthropic");
+        assert.equal(body.messages[0].content, `${look} ${broken} ${unclosed}`, "look-alike anchors ride byte-intact");
+    }
 });

@@ -77,6 +77,10 @@ function stripTextSlot(text: string, counts: RawStripCounts, opts?: { latestUser
     // and addStripCounts would both need the field, and an anchor is an
     // invisible wire artifact whose absence from clean history is the normal
     // state, not a marker anomaly worth a log line.
+    // Deliberately NOT deferred behind the #5812 latestUserTurn paste guard
+    // below: an anchor is a bili wire artifact, not user data, and issue
+    // #9036's "到不了模型" is unconditional -- even an anchor pasted into the
+    // latest user message must not ride into the model context.
     if (t.includes(ANCHOR_OPEN)) {
         t = t.replace(ANCHOR_TAG_STRIP_RE, "");
     }
