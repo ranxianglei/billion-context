@@ -97,7 +97,7 @@ export class EgressAuthorityRejectError extends Error {
 // owner ruling: with the egress plane ON, ANY self-generated h_ id reaching
 // an egress_flow write fails the whole request). Re-exported here so the
 // existing importers (prepare-openai, egress-lane-io, tests) keep working.
-export { EgressIdentityFaultError, EgressChainAnchorError } from "./egress-state.js";
+export { EgressIdentityFaultError, EgressChainAnchorError, EgressStateCorruptError } from "./egress-state.js";
 
 /** #8098 (owner ruling 2026-12-02): 500-class fault — a ledger invariant the
  * record path must never produce (an update op on a non-system row; a ledger
@@ -1105,6 +1105,10 @@ export function recordEgressTurn(args: {
      *  by the fold (only a bytes change turns an I into a U, and compress re-renders
      *  the summary carrier, it does not rewrite live rows). */
     fold?: boolean;
+    /** #9021: this record is the INCREMENTAL-RESEND arm (#8966) re-recording
+     *  the session's own ledger seed rows — skip the fork cutoff like the fold
+     *  (the ack watermark lags a raw-client resend that never acks). */
+    incrementalResend?: boolean;
     /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
      *  caller declares this turn a CHAIN turn — the responses lane passes it
      *  when the body carries a non-empty previous_response_id, i.e. the client
@@ -1189,9 +1193,14 @@ export function recordEgressTurn(args: {
     // was told to keep" fault (#8098) is retired with it (issue #8908 pt 5).
     // Retirement (D) is produced ONLY by the compress fold (#8896). The rid
     // allocation + the two binding guards (#8841 direction, #8841 fork cutoff —
-    // #9013 retired msgid agreement: the rid IS the identity) mirror
-    // diffEgressView exactly, so the number the ingress leg handed the kernel
-    // IS the number this leg claims.
+    // #9013 retired msgid agreement: the rid IS the identity). NOTE (#9021):
+    // this upsert path binds RID-FIRST (r.rid ?? r.declaredRid — the server
+    // stamp is the sole numbering authority, #9030), whereas diffEgressView
+    // (the reanchor/fold path) stays TAG-FIRST (r.declaredRid ?? r.rid — client
+    // tag rows on reanchor genuinely carry no server rid). The two therefore no
+    // longer mirror exactly for rows carrying both rids; the incremental arm
+    // (#8966) records through upsert, so #9021's bind divergence is fixed there.
+    // diff's tag-first bind is deliberate and out of #9021's scope.
     //
     // The REANCHOR (envelope cmd=create) path keeps diffEgressView's
     // force-retire: a create round re-anchors the session, retiring the prior
@@ -1218,7 +1227,10 @@ export function recordEgressTurn(args: {
     // cutoff here would reject any survivor whose rid sits above the ack (the tail,
     // after a fold) and re-mint it to a fresh rid — which the snapshot filter then
     // drops, losing the tail. So the fold binds by rid ALONE, with no cutoff.
-    const matchCutoffRid = args.fold === true ? undefined : (store.getEgressBaseRid?.(sessionId) ?? undefined);
+    // #9021: the incremental-resend arm (#8966) re-records the session's OWN
+    // ledger seed rows; like the compress fold it binds by rid alone with no
+    // fork cutoff (the ack watermark lags a raw-client resend that never acks).
+    const matchCutoffRid = (args.fold === true || args.incrementalResend === true) ? undefined : (store.getEgressBaseRid?.(sessionId) ?? undefined);
     const ops = useDiff
         ? diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor, matchCutoffRid })
         : upsertEgressRows(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { matchCutoffRid });
