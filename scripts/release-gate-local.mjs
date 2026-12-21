@@ -876,7 +876,7 @@ async function main() {
 
   // ---- report ----------------------------------------------------------------
   log("\n== gate summary ==");
-  for (const lane of ["A", "B", "E", "U"]) {
+  for (const lane of ["A", "B", "U"]) {
     const rs = results.filter((r) => r.lane === lane);
     if (rs.length) log(`${lane}: ${rs.filter((r) => r.pass).length}/${rs.length} green`);
   }

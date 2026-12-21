@@ -3320,6 +3320,33 @@ export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: s
     return Buffer.from(JSON.stringify(p), "utf8");
 }
 
+// #8994 envelope retirement (review F1): x_bili_env / x_bili_system are
+// bili-internal carriers. The envelope wire is retired, but a version-skewed
+// old client can still ship an envelope-only body, and a verbatim-forward
+// lane would relay those internal fields to the external upstream verbatim —
+// the #6539/#1757 contract ("bili-internal fields never reach the upstream")
+// demands the same scrub treatment the msgid carriers get. A body WITHOUT the
+// fields passes back byte-identical (same Buffer object), so #661's
+// fingerprinting contract is untouched in the normal case.
+export function scrubBiliEnvelopeFields(bodyBuffer: Buffer, log: (level: string, msg: string) => void): Buffer {
+    if (bodyBuffer.length === 0) return bodyBuffer;
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(bodyBuffer.toString("utf8"));
+    } catch {
+        return bodyBuffer;
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return bodyBuffer;
+    const p = parsed as Record<string, unknown>;
+    const hasEnv = Object.prototype.hasOwnProperty.call(p, "x_bili_env");
+    const hasSys = Object.prototype.hasOwnProperty.call(p, "x_bili_system");
+    if (!hasEnv && !hasSys) return bodyBuffer;
+    if (hasEnv) delete p["x_bili_env"];
+    if (hasSys) delete p["x_bili_system"];
+    log("debug", "stripped x_bili_env/x_bili_system from verbatim forward (envelope retired #8994 — internal fields never reach the upstream, #6539/#1757)");
+    return Buffer.from(JSON.stringify(p), "utf8");
+}
+
 // #1757: protocol-neutral companion to scrubAnthropicPck for opt-in
 // compat.dropFields — client-fixed fields some strict-schema gateways reject
 // (SenseNova Responses 400 'json: unknown field "summary"' on pi-ai's fixed
