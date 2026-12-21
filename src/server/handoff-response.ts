@@ -321,7 +321,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // #9036: the wire anchor for this reply's LAST booked res row — the rid
         // the incremental probe must fork at (ANY content type). null when
         // nothing was booked (plane off / interrupted / failed / idempotent
-        // skip): no anchor, the probe falls back to the res-tag behaviour.
+        // skip): no anchor, the probe returns null and the server full-parses
+        // (the res-tag fork fallback is retired -- rule 0, #9056).
         anchorTag(): string | null {
             return lastBookedRid === null ? null : renderAnchorTag(lastBookedRid);
         },

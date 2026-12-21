@@ -1027,7 +1027,7 @@ async function handleRequest(
         // present, unique, and a server-reply element.)
         // B#1: countTokens is a consumer of the (possibly synthesized) body
         // that the other deferred-body consumers already exclude; a >1MiB
-        // countTokens body carrying an echoed res tag would otherwise arm the
+        // countTokens body carrying a wire anchor would otherwise arm the
         // probe and hand prepareCountTokens a messages:null synth (count~0 or
         // an upstream 400). Keep countTokens on the legacy full parse.
         if (!bodyParseDeferred && protocol !== null && !countTokens) {
