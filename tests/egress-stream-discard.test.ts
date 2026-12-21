@@ -22,6 +22,7 @@ import {
     INCR_MIN_BODY_BYTES,
     type IncrGate,
 } from "../src/server/egress-incremental.ts";
+import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { imageTokensInRawBody } from "../src/image-tokens.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
@@ -40,7 +41,7 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 const NL = String.fromCharCode(10);
 
 const resContent = (rid: number, text: string, tokens = 1): string =>
-    acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + NL + text;
+    acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + NL + text + renderAnchorTag(rid);
 
 const openaiBody = (messages: unknown[], extra: Record<string, unknown> = {}): string =>
     JSON.stringify({ model: "test-model", messages, ...extra });

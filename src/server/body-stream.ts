@@ -548,8 +548,9 @@ export function resolveResTags(
  * fully read within a window-limited window returns null => the caller nulls
  * the probe view => the legacy full parse handles the body), with one
  * deliberate difference: only the LAST candidate is ever inspected. The probe
- * compares the body's LAST anchor against its LAST res tag and forks at
- * whichever sits later; every earlier anchor is older and can never be chosen.
+ * forks at the body's LAST anchor (the res-tag fork fallback is retired — an
+ * un-anchored res tag is ignored); every earlier anchor is older and can never
+ * be chosen.
  * The last anchor is minted at reply end (save()), i.e. at/after the last res
  * tag's element — exactly the range the discard controller's slide keeps — so
  * it is always inside the retained window. A null read there means bytes the
@@ -1575,7 +1576,6 @@ export function probeStreamedBody(
         gate,
         gateOn: egressPlaneGateOn(),
         view: scan.view,
-        tags: scan.tags,
         anchors: scan.anchors,
         body: streamed.body,
         imageProbeHit: scan.imageProbeHit,

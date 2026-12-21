@@ -24,6 +24,7 @@ import {
     type IncrGate,
     type IncrProbeHit,
 } from "../src/server/egress-incremental.ts";
+import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { egressAppendTurn, egressFlowWalkBack, egressStateAt, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -45,7 +46,7 @@ type Proto = "openai" | "anthropic" | "google" | "responses";
 /** The record-time res citation tag exactly as stampEgressOpCitations mints
  *  it: acpTag(indexToRef(rid), tokens, type, undefined, "res") + "\n" + body. */
 function resContent(rid: number, text: string, tokens = 1): string {
-    return acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + "\n" + text;
+    return acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + "\n" + text + renderAnchorTag(rid);
 }
 
 function openaiBody(messages: unknown[], extra: Record<string, unknown> = {}): string {
