@@ -1393,15 +1393,13 @@ export function appendEgressTurnBatch(args: {
         } else {
             stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
         }
-        if (ledger) ledgerEgressBlocks(store, sessionId, ledger, stamped, prev, nowMs);
+        if (ledger) ledgerEgressBlocks(store, sessionId, ledger, nowMs);
         return stamped;
     }
-    // The block batch is computed BEFORE the write (its coordinates resolve
-    // against the stamped view the fold is about to produce — the same pure
-    // replay egressAppendTurnBody runs internally, so plan and write cannot
-    // diverge).
-    const stampedPreview = ops.length === 0 ? prev : egressReplay(prev, ops, sessionId);
-    const foldPlan = computeFoldBlockPlan(store, sessionId, ledger, stampedPreview, prev);
+    // The block batch is computed BEFORE the write so plan and write ride
+    // the same fold transaction. #9052: the snapshots parse from the
+    // coverage ids (the rid lives in the id) — no view replay feeds them.
+    const foldPlan = computeFoldBlockPlan(store, sessionId, ledger);
     if (ops.length === 0 && foldPlan === null) return prev;
     if (foldPlan === undefined) {
         // Block plane unreadable: the message batch still lands (a corrupt
@@ -1631,7 +1629,7 @@ export function updateEgressOrphanRowBytes(args: {
 
 /** The block-plane half of a fold write (discussions/8312), computed BEFORE
  *  the write: the diff between the stored block replica and the snapshots
- *  the stamped view implies. `undefined` = the block plane is unreadable
+ *  the kernel ledger implies. `undefined` = the block plane is unreadable
  *  (warned; the caller still lands the message batch — a corrupt block
  *  table must not brick the message plane; the ledger re-diffs from the
  *  stored replica next turn). `null` = nothing to write. Otherwise the
@@ -1640,19 +1638,15 @@ function computeFoldBlockPlan(
     store: EgressOpLogStore,
     sessionId: string,
     ledger: EgressBlockLedgerInput,
-    view: EgressViewRow[],
-    prevView: EgressViewRow[],
 ): EgressFoldBlockWrite | null | undefined {
     if (typeof store.egressBlockView !== "function") return undefined;
     try {
         // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
         // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves against the flow views. Re-resolving
-        // every turn collapses the coords to 0/0 once the covered rids are
-        // D-retired (they are one-shot), emitting a spurious U per turn and
-        // clobbering the birth coords in the materialized state.
+        // a fresh block (I) resolves. #9052: resolution parses the coverage
+        // ids (the rid lives in the id) — no flow view feeds it anymore.
         const prev = store.egressBlockView(sessionId);
-        const current = buildEgressBlockSnapshots(ledger, view, prevView, prev);
+        const current = buildEgressBlockSnapshots(ledger, prev);
         const ops = diffBlockSet(prev, current);
         if (ops.length === 0) return null;
         return { ops, kstateJson: serializeKstateResidual(ledger.state) };
@@ -1680,23 +1674,16 @@ function ledgerEgressBlocks(
     store: EgressOpLogStore,
     sessionId: string,
     ledger: EgressBlockLedgerInput,
-    view: EgressViewRow[],
-    /** #8098: the pre-turn live view — ids D-retired by THIS turn (the fold
-     *  shape) still resolve their one-shot rids against it, so the block
-     *  plane's seq bounds join the flow clock instead of staying 0/0. */
-    prevView: EgressViewRow[],
     nowMs: number,
 ): void {
     if (typeof store.egressBlockView !== "function" || typeof store.egressBlockAppendOps !== "function") return;
     try {
         // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
         // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves against the flow views. Re-resolving
-        // every turn collapses the coords to 0/0 once the covered rids are
-        // D-retired (they are one-shot), emitting a spurious U per turn and
-        // clobbering the birth coords in the materialized state.
+        // a fresh block (I) resolves. #9052: resolution parses the coverage
+        // ids (the rid lives in the id) — no flow view feeds it anymore.
         const prev = store.egressBlockView(sessionId);
-        const current = buildEgressBlockSnapshots(ledger, view, prevView, prev);
+        const current = buildEgressBlockSnapshots(ledger, prev);
         const ops = diffBlockSet(prev, current);
         if (ops.length === 0) return;
         store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);

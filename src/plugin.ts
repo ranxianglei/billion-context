@@ -1633,12 +1633,26 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     const rebuilt = rebuildCoreFromLog(conversation);
     if (!rebuilt) return null;
     return rebuilt.map((m, i) => {
+        const row = conversation[i]!;
+        // #9052: bake the row's rid AT SOURCE. The rebuilt conversation is
+        // the fold's booked input and the record leg binds rows BY RID: an
+        // old carrier re-rendered from bytes carries no ledgerSeq, and the
+        // msgid table that used to stamp it is retired (#9013/#9052) —
+        // without this the carrier would re-enter the flow FRESH every fold
+        // and drift to a new rid. (The fork identity hash does not digest
+        // ledgerSeq — baking changes no fork identity; the kernel's own
+        // carrierRid stamp on re-renders is idempotent with this.)
+        if (typeof row.rid !== "number" || row.rid < 1) return m;
+        let out = m;
         // The carrier keeps its kernel identity (acp_summary_bN) — never re-key it to
         // r<rid>: it has no rid-backed ref, and re-keying would mint a fake identity that
         // forkSnapshot's byRaw check would then reject.
-        if (conversation[i]!.type === "acp_summary") return m;
-        const kernelId = `r${conversation[i]!.rid}`;
-        return m.id === kernelId ? m : { ...m, id: kernelId };
+        if (row.type !== "acp_summary") {
+            const kernelId = `r${row.rid}`;
+            if (out.id !== kernelId) out = { ...out, id: kernelId };
+        }
+        if (out.ledgerSeq !== row.rid) out = { ...out, ledgerSeq: row.rid };
+        return out;
     });
 }
 
@@ -2796,7 +2810,14 @@ export async function handlePluginTool(
             // The kernel attests a fold block's startSeq/endSeq only from
             // cores that carry ledgerSeq; without this, a plugin-channel fold
             // on an egress-on session lands an unattested block ([-1,-1]).
-            const messages = stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, rawMessages);
+            // #9052: the stamp parses r<rid> from the id, gated on THIS
+            // session being an egress session — the table lookup it replaced
+            // could not number a non-egress client's id by construction (an
+            // empty view stamped nothing), while a parse would happily stamp
+            // a client-picked id that merely looks like r<rid>.
+            const messages = session.metadata.egressAuthority === true
+                ? stampEgressSeqs(rawMessages)
+                : rawMessages;
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
@@ -2833,7 +2854,9 @@ export async function handlePluginTool(
                         ? egressSource
                         : (mem && mem.original.length > 0 ? mem.original : undefined);
                     if (!src || src.length === 0) return undefined;
-                    return stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, src);
+                    // #9052: id-parse stamp, gated like site 1 — the fallback
+                    // window also runs for non-egress sessions.
+                    return session.metadata.egressAuthority === true ? stampEgressSeqs(src) : src;
                 })(),
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
@@ -2866,7 +2889,7 @@ export async function handlePluginTool(
                 const foldStore = getStore()?.egressOpLogStore();
                 const foldSrc = egressOpLogSource(session);
                 if (foldStore && foldSrc && foldSrc.length > 0) {
-                    const foldMessages = stampEgressSeqs(foldStore, session.id, foldSrc);
+                    const foldMessages = stampEgressSeqs(foldSrc);
                     const turn = deps.core.processTurn({
                         messages: foldMessages,
                         state: session.state,

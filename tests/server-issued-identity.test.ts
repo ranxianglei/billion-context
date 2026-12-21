@@ -188,20 +188,23 @@ test("6: a server restart preserves every rid and seeds the citation space from 
     assert.deepEqual(stamped.map((m) => m.ledgerSeq), [1, 2], "stampEgressRids re-stamps the issued numbers after the restart");
 });
 
-test("7: both stampers reach idless cores — msgid path (bytes-id fallback) and the positional path", { timeout: 60_000 }, () => {
+test("7: both stampers reach idless cores — the id-parse path (#9052) and the positional path", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-idless-7";
-    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
-    const seqs = stampEgressSeqs(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")] as unknown as BiliMessage[]) as Array<{ ledgerSeq?: number }>;
-    assert.deepEqual(seqs.map((m) => m.ledgerSeq), [1, 2], "stampEgressSeqs keys the \"\" rows by their recorded bytes ids");
+    // #9052: the compress face parses the rid from the id — the recorded
+    // bytes of an id-less row carry the stamped r<rid> id (the record leg
+    // stamps ids before recording, #8908), and the parse needs no table.
+    turn(st, sid, [M("r1", "hello"), M("r2", "the answer", "assistant")]);
+    const seqs = stampEgressSeqs([M("r1", "hello"), M("r2", "the answer", "assistant")] as unknown as BiliMessage[]) as Array<{ ledgerSeq?: number }>;
+    assert.deepEqual(seqs.map((m) => m.ledgerSeq), [1, 2], "stampEgressSeqs parses the r<rid> from each id");
     // the positional stamper (the prepare lanes): rows already in the view
     // keep their issued numbers; a FRESH row takes the kernel counter number,
     // which IS the rid the diff will allocate (one space by construction —
     // the system row consumes no number, 2026-11-29).
-    const rids = stampEgressRids(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")] as unknown as BiliMessage[], undefined) as Array<{ ledgerSeq?: number }>;
+    const rids = stampEgressRids(st, sid, [M("r1", "hello"), M("r2", "the answer", "assistant")] as unknown as BiliMessage[], undefined) as Array<{ ledgerSeq?: number }>;
     assert.deepEqual(rids.map((m) => m.ledgerSeq), [1, 2], "stampEgressRids re-stamps the recorded rows positionally");
     // and after the record, the fresh row's number is its rid:
-    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant"), M(H(3), "fresh")]);
+    const view = turn(st, sid, [M("r1", "hello"), M("r2", "the answer", "assistant"), M("r3", "fresh")]);
     assert.equal(view[3]!.rid, 3, "the fresh row's issued number is rid 3 — the same number the counter hands it live");
 });
 

@@ -65,7 +65,7 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
+import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, EGRESS_R_ROOT_RE, type EgressViewRow } from "./egress-state.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
 import type { CompressionState, CompressionBlock } from "acp-kernel";
@@ -129,108 +129,39 @@ export type EgressBlockLedgerInput = {
 /** #7664 (PR-A): build the block set for the ledger from the IN-MEMORY
  *  kernel state — the unified-leg recorder's twin (store.ts ingest builds
  *  the same snapshots from its incoming rows). Coordinates resolve against
- *  the EGRESS flow view instead of unified rows (an egress-on session has
- *  none): a covered msgid still live in the view carries its canonical
- *  rid (the one-shot message number); covered ids already D-retired by THIS turn (the fold shape)
- *  resolve against `retiredView` (the pre-turn live view — their rids are
- *  one-shot and immutable, so the union never disagrees); only coverage
- *  absent from BOTH views keeps the 0/0 "unknown bounds" shape (ingest uses
- *  it for unresolvable coverage). Idless rows resolve through
- *  their citation-space core id (bytes.id) as well — an idless session's
- *  coverage keys ARE those ids (2026-12-16 audit F8/R3b fix; without it the
- *  msgid-keyed index missed every covered id and coords collapsed to 0/0).
- *  The msgid bounds are the
- *  self-contained keys (ruling 7439-2); seqs are best-effort evidence on
- *  the egress clock.
- *  #8098 fix (owner ruling: part ids are INT part numbers, not loose
- *  strings): a covered id resolves three ways — a part-level wire id
- *  (elem#pN) EXACTLY against its part row, a bare element id against the
- *  element's rid RANGE (the head part's rid through the last part's), and
- *  an id retired from the live view against the same tables built over the
- *  pre-turn view. Before this fix only the element id was keyed, so every
- *  #pN id fell through and startSeq/endSeq stayed 0/0 for every block —
- *  the block plane lost its join to the flow clock.
+ *  the EGRESS flow clock by PARSING the coverage ids (#9052): a row the
+ *  flow stamped carries its canonical rid inherent to the id — `r<rid>`
+ *  (or `r<rid>#p<ordinal>` for a split part, decoded through elementOfCore,
+ *  whose element IS the part row's own rid) — so no view index is built at
+ *  all. Ids D-retired by THIS turn (the fold shape) resolve just as well:
+ *  the rid lives in the id, not in the view's membership, and the old
+ *  msgid-keyed index (msgid + bytes-id fallback + pre-turn retired-view
+ *  union — #8098/#8242/audit-F8 history) is gone with it: the record leg
+ *  stamps ids `r<rid>` before recording (#8908/#9013). A legacy id (host-
+ *  issued element id, h_ content hash) carries no rid and keeps the 0/0
+ *  "unknown bounds" shape (ingest uses it for unresolvable coverage; the
+ *  msgids remain the self-contained keys — ruling 7439-2); its way back
+ *  onto the flow numbering is the h_→r<rid> migration (#8997). Seqs are
+ *  best-effort evidence on the egress clock.
  *  2026-12-04 (#8242, owner ruling: coords computed ONCE at birth): when
  *  `prev` (the materialized block table) holds the block and it is not
  *  reaped, its four coord fields are CARRIED FORWARD from storage — the
- *  resolution loop does not run for it (and when every block is carried,
- *  the view index is never built at all). A block's covered rids are
- *  one-shot: the first turn after a fold they D-retire and leave BOTH
- *  views, so re-resolving every turn collapses the coords to 0/0 (or
- *  regresses them when the pinned head survives), emits a spurious U per
- *  turn, and writes the collapsed value back — permanently losing the
- *  birth coords. Only a brand-new block (absent from `prev`) resolves
- *  against the views; the kernel-owned fields (active, one/full, …)
- *  always flow through. */
+ *  resolution loop does not run for it. A block's covered rids are
+ *  one-shot: the first turn after a fold they D-retire, and re-resolving
+ *  every turn would emit a spurious U per turn and write the collapsed
+ *  value back — permanently losing the birth coords. (#9052 parsing makes
+ *  the collapse itself structurally dead — the rid never leaves the id —
+ *  but the carry-forward stays the owner ruling: coords are a birth fact,
+ *  so a block whose coverage later changes (distillation) keeps its birth
+ *  coords.) Only a brand-new block (absent from `prev`) resolves; the
+ *  kernel-owned fields (active, one/full, …) always flow through. */
 export function buildEgressBlockSnapshots(
     ledger: EgressBlockLedgerInput,
-    view: readonly EgressViewRow[],
-    retiredView?: readonly EgressViewRow[],
     /** #8242: the materialized block table (the stored live view) — the
      *  carry-forward source. Blocks already in it are never re-resolved. */
     prev?: Map<string, EgressBlockSnapshot>,
 ): Map<string, EgressBlockSnapshot> {
     const out = new Map<string, EgressBlockSnapshot>();
-    // #8242: the view index exists ONLY to resolve coordinates — build it
-    // lazily, and only when a block actually needs resolving. The steady
-    // state carries every block forward: scanning the view there is pure
-    // overhead (the 1.4k-block / 100k-row shape).
-    let index: { numByKey: Map<string, number>; rangeByElement: Map<string, { lo: number; hi: number }> } | null = null;
-    if (ledger.state.blocks.some((b) => { const p = prev?.get(b.blockId); return p === undefined || p.reaped; })) {
-        // #8098 (owner ruling: part ids are INT part numbers, not loose
-        // strings): rows are keyed by the (element, part ordinal) pair — the
-        // same INT pair the schema stores (part_num column). A covered id
-        // decodes into that space through elementOfCore; neither side is
-        // parsed with a "#" scan (the loose-parse shape the original #pN
-        // boundary bug matched against).
-        const numByKey = new Map<string, number>(); // `${element}\u0000${ordinal}` → rid (exact row)
-        const rangeByElement = new Map<string, { lo: number; hi: number }>(); // element → rid span of every row of it
-        // #8098: ids D-retired by THIS turn (the fold shape) still resolve — the
-        // pre-turn live view (`retiredView`) carries their rids, and rids are
-        // one-shot and immutable, so the two views can never disagree on a rid.
-        for (const r of [...(retiredView ?? []), ...view]) {
-            if (typeof r.rid !== "number" || r.rid < 1) continue;
-            numByKey.set(`${r.msgid}\u0000${r.partNum ?? 0}`, r.rid);
-            const agg = rangeByElement.get(r.msgid);
-            if (agg === undefined) rangeByElement.set(r.msgid, { lo: r.rid, hi: r.rid });
-            else {
-                if (r.rid < agg.lo) agg.lo = r.rid;
-                if (r.rid > agg.hi) agg.hi = r.rid;
-            }
-            // Audit F8/R3b (2026-12-16): idless rows ALSO key
-            // by their citation-space core id (bytes.id) — an idless session's
-            // fold coverage IS those keys (the self-contained msgid bounds of
-            // ruling 7439-2), so without this every covered id missed the
-            // msgid-keyed index (msgid "" for every row) and the coords
-            // collapsed to the 0/0 unknown-bounds shape: the idless
-            // variant of the #8098 lost-join class ("the block plane lost its
-            // join to the flow clock"). Additive — rows with a client
-            // identity channel carry real msgids and never take this path
-            // (armed idless proxy rows — full resends post the 2026-12-18
-            // #8821 flip — still key by bytes.id exactly like before).
-            if (r.msgid === "" && typeof r.bytes === "string" && r.bytes.length > 0) {
-                let coreId: unknown;
-                try { coreId = (JSON.parse(r.bytes) as { id?: unknown }).id; } catch { coreId = undefined; }
-                if (typeof coreId === "string" && coreId.length > 0) {
-                    // Review round 2 (agent A, 2026-12-16): key by the DECODED
-                    // element — the lookup side decodes coverage ids via
-                    // elementOfCore (elem#pN → element + ordinal), so a raw
-                    // suffixed key here would miss the exact entry and fall
-                    // back to the range (silently resolving to the element's
-                    // head part). For bare ids the decode is the identity.
-                    const { element } = elementOfCore(coreId);
-                    numByKey.set(`${element}\u0000${r.partNum ?? 0}`, r.rid);
-                    const cagg = rangeByElement.get(element);
-                    if (cagg === undefined) rangeByElement.set(element, { lo: r.rid, hi: r.rid });
-                    else {
-                        if (r.rid < cagg.lo) cagg.lo = r.rid;
-                        if (r.rid > cagg.hi) cagg.hi = r.rid;
-                    }
-                }
-            }
-        }
-        index = { numByKey, rangeByElement };
-    }
     for (const b of ledger.state.blocks) {
         const c = ledger.blockContents.get(b.blockId);
         const carried = prev?.get(b.blockId);
@@ -263,26 +194,24 @@ export function buildEgressBlockSnapshots(
             startSeq = carried.startSeq;
             endMsgid = carried.endMsgid;
             endSeq = carried.endSeq;
-        } else if (index !== null) {
+        } else {
             for (const id of b.effectiveMessageIds) {
-                // A part-level wire id (elem#pN) decodes to (element, ordinal)
-                // and resolves EXACTLY against its part row; a bare element id
-                // spans the element's whole rid range (the head part's rid is
-                // the element's floor, the last part's its ceiling); an id
-                // absent from BOTH views keeps the 0/0 unknown-bounds shape
-                // (the msgids remain the self-contained keys — ruling 7439-2).
-                const { element, ordinal } = elementOfCore(id);
-                const exact = ordinal > 0 ? index.numByKey.get(`${element}\u0000${ordinal}`) : undefined;
-                const range = index.rangeByElement.get(element);
-                let lo: number | undefined;
-                let hi: number | undefined;
-                if (exact !== undefined) { lo = exact; hi = exact; }
-                else if (range !== undefined) { lo = range.lo; hi = range.hi; }
+                // #9052: the rid lives in the coverage id — elementOfCore
+                // decodes `r<rid>` (bare) and `r<rid>#p<ordinal>` (split
+                // part) alike, and a part's element IS the part row's own
+                // rid (withServerRowId renders each part with its own
+                // number), so a part id resolves exactly and a bare id
+                // resolves to itself. An id with no rid in it (a legacy
+                // host element id, an h_ content hash) keeps the 0/0
+                // unknown-bounds shape (the msgids remain the self-
+                // contained keys — ruling 7439-2).
+                const { element } = elementOfCore(id);
+                const rid = EGRESS_R_ROOT_RE.test(element) ? Number(element.slice(1)) : undefined;
                 if (startMsgid === null) startMsgid = id;
                 endMsgid = id;
-                if (lo === undefined || lo < 1) continue;
-                if (startSeq === 0 || lo < startSeq) startSeq = lo;
-                if (hi !== undefined && hi > endSeq) endSeq = hi;
+                if (rid === undefined || rid < 1) continue;
+                if (startSeq === 0 || rid < startSeq) startSeq = rid;
+                if (rid > endSeq) endSeq = rid;
             }
         }
         out.set(b.blockId, {

@@ -633,49 +633,31 @@ export function recordEgressTurnSafely(
  * the identical space, so seq coverage, block pruning and the ref ledger
  * all line up without any conversion.
  *
- * A core not yet in the flow (fresh this turn) is left un-stamped — its
- * number exists only after recordEgressTurn assigns it, and the id path
- * stays authoritative for it until then. Never fails: an absent store, the
- * flag off, an empty/corrupt view returns the input untouched (the id path
- * keeps working — a sequence stamp is an optimization, not an authority).
+ * #9052: the rid is inherent to the message id — every row the flow
+ * stamped carries `r<rid>` (or `r<rid>#p<ordinal>` for a split part), so
+ * the compress face resolves the sequence by PARSING the id. No view read,
+ * no msgid table: the table this replaces keyed rows by their BIRTH msgid
+ * (fallback: the bytes id of an id-less row), and #9013 demoted msgid to
+ * birth metadata — the record leg stamps the id `r<rid>` before recording
+ * (#8908), so both keys were redundant indirection over a value the id
+ * already encodes. A stamp is an optimization, not an authority: a legacy
+ * id (host-issued element id, h_ content hash) carries no rid and stays
+ * unstamped — its way back onto the flow numbering is the h_→r<rid>
+ * migration (#8997). The callers gate on the session actually being an
+ * egress session: a non-egress client may pick an id that merely looks
+ * like r<rid>, and the table lookup this replaced could not number it
+ * (an empty view stamped nothing) while a parse would.
+ *
+ * Never fails: with the flag off, returns the input untouched.
  */
-export function stampEgressSeqs(
-    st: EgressOpLogStore | undefined | null,
-    sessionId: string,
-    msgs: readonly BiliMessage[],
-): BiliMessage[] {
-    if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
-    let view: EgressViewRow[];
-    try {
-        view = st.egressStateView(sessionId);
-    } catch {
-        return msgs as BiliMessage[];
-    }
-    if (view.length === 0) return msgs as BiliMessage[];
-    const byId = new Map<string, number>();
-    for (const row of view) {
-        if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid > 0) {
-            if (row.msgid !== "") {
-                byId.set(row.msgid, row.rid);
-                continue;
-            }
-            // 2026-12-10 (server-issued identity): a "" row carries no client
-            // id — the core id recorded in its BYTES is the only handle the
-            // compress face has (deterministic content hash; a resend matches
-            // byte-for-byte). First-wins: duplicate-content rows share one
-            // hash (ClusterCounter gives the _N variants distinct hashes), so
-            // the map stays injective; the live lane stamps positionally.
-            try {
-                const parsed = JSON.parse(row.bytes) as { id?: unknown };
-                if (typeof parsed.id === "string" && parsed.id.length > 0 && !byId.has(parsed.id)) byId.set(parsed.id, row.rid);
-            } catch { /* not core JSON — the row stays unkeyed here */ }
-        }
-    }
-    if (byId.size === 0) return msgs as BiliMessage[];
+export function stampEgressSeqs(msgs: readonly BiliMessage[]): BiliMessage[] {
+    if (!egressPlaneGateOn()) return msgs as BiliMessage[];
     let touched = false;
     const out = msgs.map((m) => {
-        const n = byId.get(m.id);
-        if (n === undefined || m.ledgerSeq === n) return m;
+        const { element } = elementOfCore(m.id);
+        if (!EGRESS_R_ROOT_RE.test(element)) return m;
+        const n = Number(element.slice(1));
+        if (m.ledgerSeq === n) return m;
         touched = true;
         return { ...m, ledgerSeq: n };
     });
@@ -686,8 +668,9 @@ export function stampEgressSeqs(
 }
 
 /** Live-rid stamping (2026-11-29 owner ruling; supersedes the msgid→rid
- * lookup in stampEgressSeqs for the prepare lanes — that one stays for the
- * kernel compress face, which stamps from the existing view only).
+ * lookup in stampEgressSeqs for the prepare lanes — that lookup is retired
+ * outright (#9052): the compress face parses the rid from the id, with no
+ * view and no table).
  *
  * WHY: the kernel mints `mNNNNN` from a per-process in-memory counter for
  * messages that arrive UNstamped, and a message that already has a ref is
@@ -798,8 +781,9 @@ export function ingressEgressRows(
     // the sole address, #9013, and the kernel ref allocator now faults on
     // ledgerSeq-less rows, #9029), so returning these rows un-stamped would
     // only defer the failure into a misleading kernel fault. Let the real cause
-    // propagate instead. (stampEgressSeqs keeps its fail-open: on the compress
-    // face a sequence stamp is an optimization, not an authority.)
+    // propagate instead. (stampEgressSeqs no longer reads the view at all —
+    // since #9052 it parses the rid from the id, so the compress face has
+    // no view read to fail open or closed.)
     const view = st.egressStateView(sessionId);
     const next = buildEgressViewRows(msgs, systemText);
     // Live rid → row (first-wins), mirroring upsertEgressRows' prevByRid. The

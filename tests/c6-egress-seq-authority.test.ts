@@ -62,14 +62,16 @@ type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
 type SessionStoreType = InstanceType<typeof SessionStore>;
 
+// #9052: the conversation carries the flow's own ids — r<rid> (the record
+// leg demotes the msgid to "" and binds the row by its declared rid, so
+// r1..r80 enter the flow at rid 1..80; the system row is sentinel 0).
 const MESSAGES = Array.from({ length: 80 }, (_, i) => ({
-    id: `raw${i}`,
+    id: `r${i + 1}`,
     role: (i % 2 ? "assistant" : "user") as "assistant" | "user",
     text: "lorem ipsum dolor sit amet conseq ".repeat(8) + i,
 })) as unknown as CoreMessage[];
 
-// fold m00010..m00040 (refs) = raw9..raw39 → rids 11..41 (the rid
-// citation space: system row = 1, raw0 = 2).
+// fold m00010..m00040 (refs) = r10..r40 → flow rids 10..40.
 const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] });
 
 function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
@@ -161,13 +163,13 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(row1.length, 81, "system + 80");
         await store.writeNow(persistable(ctx, ctx.messages));
 
-        // --- (1) the stamp: ledgerSeq = flow rid (the system row is sentinel 0)
-        const stamped = stampEgressSeqs(ustore()!, sid, ctx.messages) as BiliMessage[];
-        assert.equal(stamped[0]!.ledgerSeq, 1, "raw0 is flow rid 1 (the system row is sentinel 0)");
-        assert.equal(stamped[9]!.ledgerSeq, 10, "raw9 (ref m00009) is flow rid 10");
+        // --- (1) the stamp: ledgerSeq = flow rid, parsed from the id (#9052)
+        const stamped = stampEgressSeqs(ctx.messages) as BiliMessage[];
+        assert.equal(stamped[0]!.ledgerSeq, 1, "r1 parses to flow rid 1 (the system row is sentinel 0)");
+        assert.equal(stamped[9]!.ledgerSeq, 10, "r10 (ref m00010) parses to flow rid 10");
         assert.equal(stamped[39]!.ledgerSeq, 40);
         assert.equal(ctx.messages[0]!.ledgerSeq, undefined, "source cores are never stamped in place");
-        const twice = stampEgressSeqs(ustore()!, sid, stamped) as BiliMessage[];
+        const twice = stampEgressSeqs(stamped) as BiliMessage[];
         assert.equal(twice, stamped, "a no-op re-stamp returns the same array (reference contract)");
 
         // --- (2) the REAL fold attests its interval in FLOW number space
@@ -184,8 +186,8 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(folded.length, 50, "80 - 31 + 1 summary");
         const blk = (ctx.session.state.blocks as { active?: boolean; startSeq?: number; endSeq?: number }[]).filter((b) => b.active)[0];
         assert.ok(blk, "an active block exists after the fold");
-        assert.equal(blk.startSeq, 10, "block startSeq = flow rid of raw9 (m00009)");
-        assert.equal(blk.endSeq, 40, "block endSeq = flow rid of raw39 (m00039)");
+        assert.equal(blk.startSeq, 10, "block startSeq = flow rid of r10 (m00010)");
+        assert.equal(blk.endSeq, 40, "block endSeq = flow rid of r40 (m00040)");
 
         // --- (3) the flow bytes never carry a stamp
         // #8908: recording the FOLDED view is the compress-fold booking — the
@@ -195,8 +197,9 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
         assert.equal(row2.length, 51, "system + 50 folded");
         const view = egressStateView(vd(), sid);
-        const firstRow = view.find((r) => r.msgid === "raw0");
-        assert.ok(firstRow, "raw0 row exists in the flow view");
+        const firstRow = view.find((r) => r.rid === 1);
+        assert.ok(firstRow, "the r1 row exists in the flow view (msgid demoted to \"\" — the rid is the address)");
+        assert.ok(((firstRow as { bytes?: string }).bytes ?? "").includes("\"r1\""), "the row's recorded bytes carry the r<rid> id");
         assert.doesNotMatch((firstRow as { bytes?: string }).bytes ?? "", /ledgerSeq/, "recorded row bytes contain no ledgerSeq");
     } finally {
         closeStore(store, dir, db);

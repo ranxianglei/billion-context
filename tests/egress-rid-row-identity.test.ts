@@ -471,8 +471,8 @@ test("#9029 ingressEgressRows: a corrupt (unreadable) view fails closed — the 
     // fix, silently minted its own numbers (the flow/kernel divergence this
     // retires). Fail closed: the corruption surfaces HERE, at the leg that read
     // the view, not downstream as a phantom-numbering fault. (The compress
-    // face's stampEgressSeqs keeps its fail-open — there a sequence stamp is an
-    // optimization, not an authority.)
+    // face's stampEgressSeqs no longer reads the view at all — since #9052 it
+    // parses the rid from the id, so there is nothing here to fail open.)
     const corruptView = () => {
         throw new EgressStateCorruptError("s-9029-failclosed", "pos jump 7 != 3");
     };
@@ -486,22 +486,28 @@ test("#9029 ingressEgressRows: a corrupt (unreadable) view fails closed — the 
     );
 });
 
-test("#9029 stampEgressSeqs: the compress face KEEPS its fail-open — a view that cannot be read returns the input untouched (the asymmetry is deliberate: there a sequence stamp is an optimization, not an authority)", () => {
-    // The authoritative rid leg (ingressEgressRows) fails closed on an
-    // unreadable view (the test above). stampEgressSeqs is a DIFFERENT
-    // contract: on the compress face the sequence stamp is an optimization,
-    // not an authority (the id path is), so it keeps its fail-open. This pins
-    // that asymmetry — a future "symmetrization" of stampEgressSeqs to
-    // fail-closed would break the compress face on unreadable views with zero
-    // test signal. (review #9030 MINOR-1)
-    const unreadableView = () => {
-        throw new Error("egress-state corrupt (session=s-9029-failopen): pos jump 7 != 3");
-    };
-    const mockStore = { egressStateView: unreadableView } as unknown as Parameters<typeof stampEgressSeqs>[0];
-    type StampMsgs = Parameters<typeof stampEgressSeqs>[2];
-    const msgs = [M("u1", "q")] as unknown as StampMsgs;
-    const out = stampEgressSeqs(mockStore, "s-9029-failopen", msgs);
-    assert.equal(out, msgs, "an unreadable view leaves the compress-face stamp untouched — same reference, fail-open preserved");
+test("#9052 stampEgressSeqs: the compress face parses the rid from the id — no store, no view, no table; legacy ids stay unstamped", () => {
+    // #9052 retired the msgid-keyed table: the rid is inherent to the id
+    // (r<rid>, or r<rid>#p<ordinal> for a split part), so the stamp is a
+    // pure parse of the message ids. There is no view read left — the
+    // fail-open vs fail-closed asymmetry with the authoritative rid leg
+    // (ingressEgressRows) is gone with it: a stamp remains an optimization,
+    // not an authority. (replaces the #9030 fail-open pin)
+    type StampMsgs = Parameters<typeof stampEgressSeqs>[0];
+    const msgs = [
+        M("r1", "q"),
+        M("r2#p1", "the answer", "assistant"),
+        M("u3", "a legacy host id"),
+        M("h_0000000000000003", "a legacy content hash"),
+    ] as unknown as StampMsgs;
+    const out = stampEgressSeqs(msgs);
+    assert.equal(out[0]!.ledgerSeq, 1, "r1 parses to rid 1");
+    assert.equal(out[1]!.ledgerSeq, 2, "r2#p1 parses through its element (r2)");
+    assert.equal(out[2]!.ledgerSeq, undefined, "a legacy host id carries no rid — unstamped");
+    assert.equal(out[3]!.ledgerSeq, undefined, "a legacy h_ id carries no rid — unstamped");
+    // the reference contract: nothing parseable → the SAME reference back.
+    const legacyOnly = [M("u9", "x")] as unknown as StampMsgs;
+    assert.equal(stampEgressSeqs(legacyOnly), legacyOnly, "a no-parse run returns the same array reference");
 });
 
 test("chain guard: the server-driven reanchor round is exempt — a create carrying previous_response_id re-prepares (retire + re-record) instead of faulting chain_anchor_unresolved (review B Minor-1)", () => {
