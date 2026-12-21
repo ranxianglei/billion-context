@@ -33,7 +33,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import http from "node:http";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -65,7 +66,7 @@ async function startStubUpstream() {
   // So every reply carries a corpus-describing body well over the gate. Uniqueness
   // (the answer-N prefix) keeps capture rows from colliding on content hash.
   const SUMMARY_BODY =
-    "the corpus documents the egress plane: every inbound message is recorded as an immutable row in the flow table, the live view is materialized in the state table, and covered ranges fold into summary blocks whose D operations retire the originals while the summary carrier keeps the compressed text reachable for the model and for decompress.";
+    "the corpus documents the egress plane: every inbound message is recorded as an immutable row in the flow table, the live view is materialized in the state table, and covered ranges fold into summary blocks that keep the compressed text reachable for the model and for decompress.";
   const upstream = http.createServer((req, res) => {
     req.on("data", () => {});
     req.on("end", () => {
@@ -75,6 +76,8 @@ async function startStubUpstream() {
         object: "chat.completion",
         model: MODEL_ID,
         choices: [{ index: 0, message: { role: "assistant", content: `answer-${++replyN}: ${SUMMARY_BODY}` }, finish_reason: "stop" }],
+        // Decorative usage numbers — the fold decision is driven by the real
+        // corpus mass + window-shrink, not by these fields.
         usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
       }));
     });
@@ -161,7 +164,22 @@ function makeCtx(tag: string, upstreamUrl: string): Ctx {
         2,
       ),
     );
-  const sqlRO = (stmt: string) => execFileSync("sqlite3", [`file:${dbPath}?mode=ro`, "-cmd", ".timeout 8000", stmt], { encoding: "utf8", timeout: 15000 }).trim();
+  // Read the egress tables straight off index.db with node:sqlite (the repo
+  // convention — tests/egress-fork-host-e2e.test.ts uses the same seam). The
+  // sqlite3 CLI is NOT guaranteed present on the CI runners (notably the
+  // windows-latest legs), so shelling out to it would make every count() return
+  // -1 there. busy_timeout mirrors the old CLI's ".timeout 8000" so a transient
+  // write lock from the still-running proxy waits instead of failing.
+  const sqlRO = (stmt: string): string => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 8000");
+      const rows = db.prepare(stmt).all() as Record<string, unknown>[];
+      return rows.map((row) => Object.values(row).map((v) => (v === null ? "" : String(v))).join("|")).join("\n");
+    } finally {
+      db.close();
+    }
+  };
   const count = (table: string, where = "") => {
     try {
       return Number(sqlRO(`SELECT COUNT(*) FROM ${table}${where ? ` WHERE ${where}` : ""}`));
@@ -208,6 +226,10 @@ function makeCtx(tag: string, upstreamUrl: string): Ctx {
     } catch {}
     for (let i = 0; i < 12 && procAlive(pid); i++) await sleep(250);
     if (procAlive(pid)) {
+      // Process-group kill is POSIX-only; on Windows
+      // process.kill(-pid) throws and the proxy.kill() fallback terminates the
+      // (single) proxy process via TerminateProcess. The detached spawn is what
+      // makes the group-kill work on POSIX; the ladder degrades on Windows.
       try {
         process.kill(-pid, "SIGKILL");
       } catch {
@@ -247,10 +269,10 @@ async function waitHealth(secs = 90): Promise<boolean> {
 
 // Lane-E-style scripted client on the [anchor+delta] incremental wire
 // (#8994/#9041), against the hermetic stub upstream. The x_bili_env envelope is
-// retired: the client
-// sends an ORDINARY openai-wire body and truncates the conversation to the
-// [anchor+delta] window the server's incremental probe expects. The cut is the
-// production pickCutIndex — the later of the last #9041 wire anchor (the
+// retired: the client sends an ORDINARY openai-wire body and truncates the
+// conversation to the [anchor+delta] window the server's incremental probe
+// expects. The cut is the production pickCutIndex — the later of the last
+// #9041 wire anchor (the
 // `<bili-anchor rid="N">` the server appends to every booked reply) and the
 // last dir="res" reply tag — the exact choice the server's fork point makes
 // (probeFromScan), so the client's cut and the server's fork never disagree.
@@ -258,7 +280,11 @@ async function waitHealth(secs = 90): Promise<boolean> {
 // the server full-parses. The same client instance spans the proxy restarts:
 // the cut re-derives from the conversation the client already holds each turn
 // (idless — no ack, no on-disk boundary), so it survives kill/restart between
-// the test phases untouched. That survival IS the assertion this file makes.
+// the test phases untouched. What this file actually asserts is that the fold
+// ARTIFACTS (blocks + summary + active state) survive the restart; whether the
+// server still accepts the re-derived cut after a cold rebuild is pinned at the
+// unit level by tests/incremental-lane.test.ts (cold-rebuild / divergent-resync),
+// which this e2e complements rather than re-proves.
 function envClient(sid: string, upstreamUrl: string) {
   const conv: Array<{ role: string; content: string }> = [];
   const post = async (label: string) => {
@@ -298,8 +324,12 @@ test("egress restart-survival e2e (hermetic stub): fold lands after window-shrin
   const flowI = () => ctx.count("egress_flow", `session_id='${SESSION}' AND row_type='I'`);
   const flowD = () => ctx.count("egress_flow", `session_id='${SESSION}' AND row_type='D'`);
   const blocks = () => ctx.count("egress_block_state", `session_id='${SESSION}'`);
+  // The block payload always carries the summaryText KEY (even when null), so a
+  // LIKE on the key name would match every block and prove nothing. Match the
+  // VALUE instead: the fold summary is the stub reply, which carries the unique
+  // "answer-N:" prefix.
   const summaryBlocks = () =>
-    ctx.count("egress_block_state", `session_id='${SESSION}' AND (payload LIKE '%summary%' OR payload LIKE '%Compressed%' OR payload LIKE '%"text"%')`);
+    ctx.count("egress_block_state", `session_id='${SESSION}' AND payload LIKE '%summaryText":"answer-%'`);
   const compressCall = () => ctx.count("egress_flow", `session_id='${SESSION}' AND bytes LIKE '%"toolName":"compress"%'`);
   // A block is ACTIVE when its payload carries "active":true. An active block is
   // the reachable summary — the #8319 bug deactivated it (orphaned compress
@@ -361,15 +391,14 @@ test("egress restart-survival e2e (hermetic stub): fold lands after window-shrin
     assert.ok(blocksAfterFold > 0, `fold must create blocks after the window-shrink, got ${blocksAfterFold} (corpus too small for WINDOW_SMALL=${WINDOW_SMALL}? raise EGRESS_E2E_SECTIONS or lower WINDOW_SMALL)`);
     assert.ok(summaryBlocks() > 0, "fold summary must be present in the block payload");
     // NOTE: a preflight fold emits NO compress tool call (freshFold=false) — it
-    // covers the aged originals with a summary block instead of retiring them,
-    // so the covered originals stay as I rows in egress_flow (no D rows) and the
-    // block's summary is the reachable artifact. (The block-plane "D-retire" in
-    // egress-block.ts is an in-memory coordinate-resolution step for the covered
-    // rids, not an egress_flow row_type='D' record.) The ACTIVE guard lives in
-    // phase 3 because this file's point is that the active summary block
-    // survives the kill/restart. (Model-driven compress — the actual #8319 path
-    // with a visible compress carrier — is covered by the hide-consumed unit
-    // tests, which keep freshFold true so blocks stay active.)
+    // covers the aged originals with a summary block, so the covered originals
+    // stay as I rows in egress_flow (no D rows) and the block's summary is the
+    // reachable artifact. The egress_flow D rows come from the fold:true diff
+    // path (model-driven compress, the actual #8319 carrier) — that path is
+    // covered by tests/egress-record.test.ts ("fold shape = -D range + +I
+    // summary") and tests/c6-egress-seq-authority.test.ts, not by this
+    // preflight-fold e2e. The ACTIVE guard lives in phase 3 because this file's
+    // point is that the active summary block survives the kill/restart.
     t.diagnostic(`phase2 active blocks: ${activeBlocks()} of ${blocksAfterFold}`);
     assert.ok(ctx.integrity(), "integrity ok after fold");
 
@@ -385,7 +414,7 @@ test("egress restart-survival e2e (hermetic stub): fold lands after window-shrin
     assert.ok(blocks() >= blocksAfterFold, `blocks must survive the restart (was ${blocksAfterFold}, now ${blocks()})`);
     assert.ok(summaryBlocks() > 0, "fold summary must survive the restart");
     assert.ok(activeBlocks() > 0, `the active summary block must survive the restart (the #8319 guard), got ${activeBlocks()} active of ${blocks()}`);
-    t.diagnostic(`compress-carrier rows in flow after fold: ${compressCall()} (preflight folds emit none; model-driven compress carriers are covered by the hide-consumed unit tests)`);
+    t.diagnostic(`compress-tool carrier rows in flow after fold: ${compressCall()} (preflight folds emit no compress-TOOL row; they emit type='acp_summary' carrier rows instead — the model-driven compress path is covered by tests/egress-record.test.ts, not here)`);
     assert.ok(ctx.integrity(), "integrity ok after restart + chat");
 
     // ---- Diagnostic dump (always, for post-mortem) -------------------------
