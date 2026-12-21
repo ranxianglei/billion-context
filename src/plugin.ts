@@ -626,12 +626,19 @@ interface PluginWireMetadata {
 
 /** Capture the raw request's snapshot evidence before prepare mutates its
  *  parsed view. Only these scalars need to survive forwarding. */
-export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, precomputedWireHash?: string): PluginWireMetadata {
+export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, precomputedWireHash?: string, deferredComparable?: boolean): PluginWireMetadata {
     let textComparable = false;
     try {
         if (parsedWire !== null && typeof parsedWire === "object") {
             const wire = parsedWire as Record<string, unknown>;
-            textComparable = comparableHistory(wire.messages ?? wire.input ?? wire.contents);
+            const marker = wire.messages ?? wire.input ?? wire.contents;
+            // #8966 deferred incremental arm: the conversation marker is absent
+            // (the synth body carries a null marker), so comparability cannot be
+            // read off `parsed` — the caller (handle.ts) computes the verdict from
+            // the real wire's delta element spans and hands it over here. Legacy
+            // full parse: the marker is present, read it directly (byte-identical
+            // to the pre-#8966 behaviour).
+            textComparable = marker === undefined ? (deferredComparable ?? false) : comparableHistory(marker);
         }
     } catch {
         textComparable = false;
@@ -1301,7 +1308,7 @@ export function resolveConversation(conversationId: string): { session: Session 
 type ForkIdentity = { rawId: string; ref: string | null; identityHash: string };
 
 // Only inspect message content, not arbitrary tool arguments containing a `type` key.
-function comparableHistory(value: unknown): boolean {
+export function comparableHistory(value: unknown): boolean {
     if (value === null || typeof value === "string") return true;
     if (Array.isArray(value)) return value.every(comparableHistory);
     if (!value || typeof value !== "object") return false;
