@@ -73,12 +73,12 @@ const DECL_RE = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|l
 // file references them today. This list is the ONLY hole in the gate — every
 // entry must carry its reason here and stay reviewable.
 const WAIVERS = new Map([
-    // discussions/7978: the two envelope wire types are the PUBLIC SDK
-    // contract (docs/envelope-client-spec.md §2): integrators type their
-    // branch extraction against EnvEntry/EnvPayload without importing the
-    // class; consumers reference them structurally (envelope-client.test.ts,
-    // the spec, the discussion), no nominal import in src/.
-    ["src/agent/envelope-client.ts", new Set(["EnvEntry", "EnvPayload"])],
+    // discussions/7978: EnvEntry is the PUBLIC SDK contract for integrators
+    // typing their branch extraction (docs/envelope-client-spec.md §2);
+    // consumers reference it structurally, no nominal import in src/.
+    // (EnvPayload was the retired x_bili_env payload type — removed with the
+    // #8994 wire retirement, so it is no longer waived.)
+    ["src/agent/envelope-client.ts", new Set(["EnvEntry"])],
     // 4-lane envelope (2026-12-04): EnvelopeLane is the union naming the four
     // host wires and appears in the EXPORTED signatures (parseEnvelopeForLane,
     // stripEnvelopeField callers type-check against it); dropping the export

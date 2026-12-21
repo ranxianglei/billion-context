@@ -511,12 +511,15 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                         continue;
                     }
                     yield* settleToolCalls();
+                    maybeWarnDegenerate("stop");
+                    maybeSummarizeStrips();
+                    // #9036: done BEFORE the [DONE] frame — the core holds the
+                    // terminal bytes until save() has run and the anchor frame is
+                    // minted (see the finish-chunk branch above).
+                    yield { kind: "done", finishReason: "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                     if (sawRealToolCall) {
                         yield { kind: "meta", chunk: Buffer.from(eventStr + "\n\n", "utf8") } as ParsedStreamEvent;
                     }
-                    maybeWarnDegenerate("stop");
-                    maybeSummarizeStrips();
-                    yield { kind: "done", finishReason: "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                     continue;
                 }
                 let parsed: Record<string, unknown>;
@@ -627,10 +630,15 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                         // (suppressCompletion); write it once and never fall through
                         // to the text/reasoning branches (which would re-emit the same
                         // bytes after the finish reason).
-                        yield { kind: "meta", chunk } as ParsedStreamEvent;
+                        // #9036: done BEFORE the finish chunk — the core holds
+                        // post-done meta frames until save() has run and the anchor
+                        // frame is minted, so the anchor lands between the reply body
+                        // and the upstream's terminal bytes (a frame after [DONE]
+                        // would never be echoed by the client).
                         maybeWarnDegenerate(finishReason);
                         maybeSummarizeStrips();
                         yield { kind: "done", finishReason, suppressCompletion: true, thinking: sawReasoning } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk } as ParsedStreamEvent;
                         continue;
                     } else {
                         maybeWarnDegenerate(finishReason);

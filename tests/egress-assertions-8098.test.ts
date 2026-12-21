@@ -91,7 +91,7 @@ const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user
  *  rid-only diff — the accepted proxy/idless-lane behavior. These tests model the
  *  tagged host-ledger lanes, where the deletion invariants must hold. */
 const TAG = (rid: number, tokens = 177) =>
-    `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+    `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 let now = 1_000;
 function turn(
     st: EgressOpLogStore,
@@ -115,7 +115,7 @@ function turn(
 const flowCount = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n);
 const uRows = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
-    (db.prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'U' ORDER BY op_seq").all(sid) as Array<{ rid: number; msgid: string }>);
+    (db.prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'U' ORDER BY op_seq").all(sid) as Array<{ rid: number; msgid: string | null }>);
 /** The kernel h_ shape (deriveMessageId): "h_" + 16 hex. */
 const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 /** A kernel block set (in-memory CompressionState shape) covering the given
@@ -162,17 +162,18 @@ test("#8098-6: reanchor (create) — the client's fresh truth retires old rows b
 
 
 
-test("#8098-7 (2026-12-10 amendment — server-issued identity): an IDLESS ledger takes h_ sources as server-issued rows — recorded under msgid \"\", the rid IS the identity", { timeout: 60_000 }, () => {
+test("#8098-7 (2026-12-10 amendment — server-issued identity; #8949 fixture): an IDLESS ledger takes identity-less (\"\") sources as server-issued rows — recorded under msgid \"\", the rid IS the identity", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-degrade";
     // the 2026-12-09 ruling refused every h_ at the flow write. The
     // 2026-12-10 owner task supersedes it for the case the plane exists
     // for: a client WITHOUT stable ids (pure proxy / MCP / idless lanes).
-    // An EMPTY ledger has no host ids to protect — the kernel's content-hash
-    // id is a fingerprint, buildEgressViewRows maps it to the server-issued
-    // "" identity, and the rid diffEgressView allocates is the message's
-    // number (the ACP tag). The turn records; nothing is lost on restart.
-    const view = turn(st, sid, [M(H(7), "idless first row")], { armed: false });
+    // An EMPTY ledger has no host ids to protect — #8949: the codec mints
+    // "" (no identity yet, never an h_ content hash) on the egress plane,
+    // buildEgressViewRows maps it to the server-issued "" identity, and the
+    // rid diffEgressView allocates is the message's number (the ACP tag). The
+    // turn records; nothing is lost on restart.
+    const view = turn(st, sid, [M("", "idless first row")], { armed: false });
     assert.ok(flowCount(dbOf(st), sid) > 0, "the idless turn recorded");
     const row = view.find((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
     assert.ok(row, "the row is in the view");
@@ -185,9 +186,9 @@ test("#8098-amendment (server-issued identity): distinct \"\" tool results must 
     const st = openStore();
     const sid = "s-idless-tool-reuse";
     const tool = (n: number, callId: string, text: string) =>
-        ({ id: H(n), role: "tool", contentType: "tool-result", text, toolCallId: callId }) as unknown as EgressSourceMsg;
+        ({ id: `r${n}`, role: "tool", contentType: "tool-result", text, toolCallId: callId }) as unknown as EgressSourceMsg;
     // Turn 1: the first tool result records under the server-issued "" identity
-    // (an idless ledger takes h_ sources as server-issued rows — #8098-7).
+    // (an idless ledger takes r<rid> sources as server-issued rows — #8098-7).
     turn(st, sid, [tool(1, "callA", "result A")], { armed: true });
     // Turn 2: a SECOND tool result (fresh toolCallId) joins. Its structural key
     // (tc:callB) differs from the ledger's (tc:callA), but BOTH carry the
@@ -211,7 +212,8 @@ test("#8098-9: the system row is the one designed U (cache-anchor refresh — ow
     const db = dbOf(st);
     const u = uRows(db, sid);
     assert.equal(u.length, 1, "exactly ONE U — the system row");
-    assert.equal(u[0]!.msgid, EGRESS_SYSTEM_MSGID, "the U is on the system row (rid 0)");
+    // #9013: the U flow row carries NO msgid — rid 0 IS the system address.
+    assert.equal(u[0]!.msgid, null, "the U flow row writes NULL msgid (rid is the sole address)");
     assert.equal(u[0]!.rid, 0, "system row sentinel rid 0");
     const sys = st.egressStateView(sid).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)!;
     assert.equal(sys.bytes, "SYS v2", "the system row carries the new bytes (the freeze exempts it)");

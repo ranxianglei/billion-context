@@ -76,10 +76,10 @@ export function openaiToCore(body: OpenAIRequestBody, opts: { egressPlaneOn?: bo
   const msgs: BiliMessage[] = [];
   const systemParts: string[] = [];
   const clusters = new ClusterCounter();
-  // #8781: on the egress plane the codec must NOT mint h_ content-hash ids —
-  // row identity is the flow rid. `cid` threads egressPlaneOn in so an id-less
-  // message gets the transient positional placeholder (acp_flow/_N) that
-  // stampEgressRids later rewrites to r<rid>.
+  // #8949: on the egress plane the codec mints NO id — row identity is the
+  // flow rid. `cid` threads egressPlaneOn in so an id-less message gets the
+  // "" (no-identity-yet) marker; the host's ingress leg stamps every row
+  // r<rid> before the kernel sees it.
   const cid = (
     role: string,
     contentType: string,

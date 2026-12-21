@@ -1,4 +1,5 @@
-import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, summaryBlockIdOf, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import type { EgressViewRow } from "./storage/egress-state.js";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
 import { getStore, effectiveFileStorageMode } from "./persist.js";
@@ -1854,6 +1855,41 @@ export function snapshotMessages(session: Session, messages: CoreMessage[]): voi
 export function markDirty(session: Session): void {
     session.revisionEpoch = (session.revisionEpoch ?? 0) + 1;
     getStore().scheduleSave(session);
+}
+
+/**
+ * #9004: write the egress plane's booked carrier rid back onto the block.
+ *
+ * The fold books the summary carrier (acp_summary) with a fresh rid; the
+ * kernel re-renders that carrier every turn from the block's stored summary.
+ * Persisting the booked rid on the block (CompressionBlock.carrierRid) lets
+ * the kernel stamp it onto the re-rendered carrier as CoreMessage.ledgerSeq,
+ * so the record leg binds the carrier BY RID ALONE — the carrier's msgid-keyed
+ * lookup (#9016's last one) is retired; the carrier is an ordinary flow row.
+ *
+ * Called after every recordEgressTurn that can book a carrier: the fold that
+ * creates the block, and the main turn that first records a legacy block's
+ * carrier (pre-carrierRid blocks book fresh, then get backfilled here). The
+ * view is the (projected or stamped) ledger view recordEgressTurn returns;
+ * each acp_summary row carrying a rid names its block via summaryBlockIdOf
+ * (msgid). Idempotent — a block whose carrierRid already equals the booked rid
+ * is left untouched, so repeat turns are no-ops.
+ */
+export function syncCarrierRidsFromLedger(session: Session, view: readonly EgressViewRow[]): void {
+    if (view.length === 0) return;
+    const byId = new Map(session.state.blocks.map((b) => [b.blockId, b] as const));
+    let changed = false;
+    for (const row of view) {
+        if (row.type !== "acp_summary" || typeof row.rid !== "number" || row.rid < 1) continue;
+        const blockId = summaryBlockIdOf(row.msgid);
+        if (blockId === null) continue;
+        const block = byId.get(blockId);
+        if (block !== undefined && block.carrierRid !== row.rid) {
+            block.carrierRid = row.rid;
+            changed = true;
+        }
+    }
+    if (changed) markDirty(session);
 }
 
 /** Record original block content at compress time. */

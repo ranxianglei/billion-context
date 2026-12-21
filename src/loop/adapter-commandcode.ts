@@ -208,12 +208,15 @@ export function createCommandcodeAdapter(
                     finalFinishReason = typeof ev.finishReason === "string" ? ev.finishReason : undefined;
                     sawTerminal = true;
                     maybeWarnDegenerate(finalFinishReason);
+                    // #9036: done BEFORE the provider's finish frame — the core
+                    // holds post-done meta frames until save() has run and the
+                    // anchor frame is minted (see adapter-openai).
+                    yield { kind: "done", finishReason: finalFinishReason ?? "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                     if (sawRealToolCall) {
                         // The provider-measured finish frame rides through
                         // verbatim — same as openai's raw finish chunk.
                         yield { kind: "meta", chunk: lineBuf(line) } as ParsedStreamEvent;
                     }
-                    yield { kind: "done", finishReason: finalFinishReason ?? "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                 } else if (type === "error") {
                     const message = typeof ev.message === "string" ? ev.message
                         : typeof ev.error === "string" ? ev.error

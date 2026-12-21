@@ -194,7 +194,7 @@ test("google parseStream: a real tool call replays its verbatim part as a meta f
 });
 
 test("google parseStream: an echoed render tag is stripped and the raw frame is re-serialized filtered", async () => {
-    const echoed = `before \x3cacp tokens="177" type="text">m00155\x3c/acp> after`;
+    const echoed = `before \x3cacp dir="req" tokens="177" type="text">m00155\x3c/acp> after`;
     const events = await collect(
         createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview"),
         sse({

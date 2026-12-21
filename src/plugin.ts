@@ -9,9 +9,9 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
-import { stampEgressSeqs, egressBlockLedgerFor } from "./server/egress-lane-io.js";
+import { stampEgressSeqs, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
-import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
+import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
@@ -626,37 +626,17 @@ interface PluginWireMetadata {
 
 /** Capture the raw request's snapshot evidence before prepare mutates its
  *  parsed view. Only these scalars need to survive forwarding. */
-export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown): PluginWireMetadata {
+export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, precomputedWireHash?: string): PluginWireMetadata {
     let textComparable = false;
     try {
         if (parsedWire !== null && typeof parsedWire === "object") {
             const wire = parsedWire as Record<string, unknown>;
-            // #8841: the x_bili_env envelope carries the conversation in
-            // `entries[].msg` (plus system blocks on `x_bili_system`) and has NO
-            // vendor `messages`/`input`/`contents` array — reading those yielded
-            // `comparableHistory(undefined)` = false, so EVERY envelope session was
-            // judged non-text-comparable and fork refused with 409 "multimodal or
-            // opaque content cannot be compared by text". Read the envelope's own
-            // payload instead; fall back to the legacy fields for non-envelope bodies.
-            const env = wire.x_bili_env;
-            const entries = env !== null && typeof env === "object"
-                ? (env as Record<string, unknown>).entries
-                : undefined;
-            if (Array.isArray(entries)) {
-                const sys = wire.x_bili_system;
-                const sysMsgs = Array.isArray(sys) ? sys : sys !== undefined && sys !== null ? [sys] : [];
-                textComparable = comparableHistory([
-                    ...sysMsgs,
-                    ...entries.map((e) => (e !== null && typeof e === "object" ? (e as Record<string, unknown>).msg : undefined)),
-                ]);
-            } else {
-                textComparable = comparableHistory(wire.messages ?? wire.input ?? wire.contents);
-            }
+            textComparable = comparableHistory(wire.messages ?? wire.input ?? wire.contents);
         }
     } catch {
         textComparable = false;
     }
-    return { wireHash: createHash("sha256").update(rawWire).digest("hex"), textComparable };
+    return { wireHash: precomputedWireHash ?? createHash("sha256").update(rawWire).digest("hex"), textComparable };
 }
 
 /** Keep the last prepare()'s view for a plugin session so tool-API execution
@@ -2895,7 +2875,7 @@ export async function handlePluginTool(
                     // booking would hide a broken receipt behind a warn — the fold is already committed
                     // in session.state, so the error must be loud, not swallowed (owner ruling
                     // 2026-12-19, AGENTS.md rule 0).
-                    recordEgressTurn({
+                    const foldView = recordEgressTurn({
                         store: foldStore,
                         sessionId: session.id,
                         prev: undefined,
@@ -2905,7 +2885,17 @@ export async function handlePluginTool(
                         armed: true,
                         fold: true,
                         blockLedger: egressBlockLedgerFor(session),
+                        // #8921: the fold booking re-renders the conversation through the
+                        // kernel, whose emergency-truncation latch clips old large tool
+                        // outputs — a clipped row's U is server-side rendering, exempt by
+                        // provenance (the latch's rids), never by bytes. Without this the
+                        // armed U-gate 500s on the issue's own reproduction path.
+                        truncatedRids: egressTruncationRids(session.state),
                     });
+                    // #9004: persist the booked carrier rid onto the block so the
+                    // kernel stamps it as ledgerSeq on every re-render — the record
+                    // leg then binds the carrier by rid, retiring its msgid lookup.
+                    syncCarrierRidsFromLedger(session, foldView);
                 }
             }
             return toolResult;

@@ -54,6 +54,7 @@ import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google
 import { prepareResponses, prepareResponsesCompact } from "./server/prepare-responses.js";
 import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
 import { stampEgressRids } from "./server/egress-lane-io.js";
+import { type EgressPendingTurn } from "./server/egress-pending.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
 export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, shouldInjectPromptCacheKey } from "./server/prepare-responses.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
@@ -111,7 +112,7 @@ import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInf
 import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
 import { tcpConnectable } from "./liveness.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
-import { computeAnthropicMessageMarks, stampAnthropicSystemCacheControl, anthropicToolsCarryCacheControl } from "./loop/cache-control.js";
+import { computeAnthropicMessageMarks, stampAnthropicSystemCacheControl, anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars } from "./loop/cache-control.js";
 import { reconcileSystemAnchor } from "./system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "./strict-echo.js";
 export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput };
@@ -121,7 +122,7 @@ import type { ZedEnvelopeMeta } from "./zed-wire.js";
 import { CODEX_COMPACT_HEALTH_RATIO, codexCompactMode, codexHealthBarApplies, hasCompactionTrigger, stripBiliCompactionItems, replaceBiliCompactionItems, codexCompactGate, codexCompactGatePre, buildTriggerForgeBody, mergeForgedSummaries } from "./codex-compact.js";
 import { emitPreflightError } from "./stream-error.js";
 import { agentProviderRecipes } from "./agent-providers.js";
-import { affinityToken, claudeSubagentAgentId, claudeSubagentSplit, clientConversationHeader, codexTurnIdentity, conversationHeaderSource, dshPersonaFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, type ConversationIdentity } from "./session-id.js";
+import { affinityToken, clientConversationHeader, codexTurnIdentity, conversationHeaderSource, dshPersonaFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, type ConversationIdentity } from "./session-id.js";
 import { prefixAffinity, type AnonymousAffinity } from "./prefix-affinity.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, reconcileDerivedLineage } from "./fork-adoption.js";
 import { flushPrefixAffinity, hydratePrefixAffinity, scheduleAffinityPersist } from "./affinity-persist.js";
@@ -174,6 +175,7 @@ import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snap
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
+import { DiscardedBodyError, IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
 
 // #1086/#1218: the per-session chain-verdict memory moved to plugin.ts
@@ -896,6 +898,39 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "invariant" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_invariant_fault" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #8966: the incremental-resend arm is ENGAGED (the probe located a
+            // rid anchor) but the ledger assembly failed — a loud 500, never the
+            // generic forward-on-client-bytes degrade. The arm has NO fallback by
+            // design (AGENTS.md rule 0), so this is the intended error surface;
+            // mirrors the egress hard-failure handlers above.
+            if (err instanceof IncrementalResendError) {
+                loggerLog("error", `[egress] incremental-resend assembly failed: ${err.message}${err.stack ? `\n${err.stack}` : ""}`);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "incremental" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_incremental_failed" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #8991 MAJOR-1: the streaming read DISCARDED the request body
+            // prefix after the incremental anchor was confirmed, and a later
+            // consumer needed the discarded bytes (full re-parse, materialize,
+            // or a not-armed fallback). The bytes are gone — retrying can never
+            // succeed — so this is a HARD 400 (client-body condition,
+            // non-retryable), never the retryable 502/503 class the generic
+            // funnel would produce. Mirrors the typed-error branches above
+            // (rule 0: loud, no silent fallback).
+            if (err instanceof DiscardedBodyError) {
+                loggerLog("warn", `[egress] discarded-body read: ${err.message}`);
+                if (!res.headersSent) {
+                    res.writeHead(400, { "content-type": "application/json", "x-bili-egress": "discarded" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_discarded_body" } }));
                 } else {
                     res.end();
                 }
@@ -2169,12 +2204,6 @@ export type Prepared = {
      *  count, for client-side watermark convergence). The relay's 2xx path
      *  merges them onto the upstream response headers. */
     responseExtraHeaders?: Record<string, string>;
-    /** Envelope (discussions/7978): the request's x_bili_env identity for the
-     *  egress_debug ids plane. The field is stripped from the outbound body during
-     *  prepare (never forwarded upstream), so the relay cannot regex it out of
-     *  the wire — the lane hands it over here. Identity only (cmd + anchorRid +
-     *  entry count), no message payloads. */
-     envDebug?: { cmd: "create" | "append"; anchorRid?: number; entries: number };
      /** #8100: the count of the CLIENT's original body msgid field
       *  (`biliMsgIds`, MSG_IDS_BODY_FIELD) as received — the body channel of
       *  the egress_debug ids plane. The field is stripped from the outbound
@@ -2275,6 +2304,10 @@ export type Prepared = {
      *  retry wrapper, the compress loop, and every usage-sniffing pipe; the
      *  #460 strip pipes in forward() run with session=undefined. */
     sidePassthrough?: boolean;
+    /** #8970: this turn's deferred req batch — the pending handle the
+     *  relay's reply flushes at res-done (save()). Undefined = legacy
+     *  immediate-booking turns (title generation, forge paths) — unchanged. */
+    egressPendingHandle?: EgressPendingTurn;
     /** Set when a codex native-compaction request was intercepted and a
      *  success response was forged locally (BILI_CODEX_COMPACT=intercept +
      *  gate passed). forward() serves `body` without contacting upstream. */
@@ -3287,6 +3320,33 @@ export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: s
     return Buffer.from(JSON.stringify(p), "utf8");
 }
 
+// #8994 envelope retirement (review F1): x_bili_env / x_bili_system are
+// bili-internal carriers. The envelope wire is retired, but a version-skewed
+// old client can still ship an envelope-only body, and a verbatim-forward
+// lane would relay those internal fields to the external upstream verbatim —
+// the #6539/#1757 contract ("bili-internal fields never reach the upstream")
+// demands the same scrub treatment the msgid carriers get. A body WITHOUT the
+// fields passes back byte-identical (same Buffer object), so #661's
+// fingerprinting contract is untouched in the normal case.
+export function scrubBiliEnvelopeFields(bodyBuffer: Buffer, log: (level: string, msg: string) => void): Buffer {
+    if (bodyBuffer.length === 0) return bodyBuffer;
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(bodyBuffer.toString("utf8"));
+    } catch {
+        return bodyBuffer;
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return bodyBuffer;
+    const p = parsed as Record<string, unknown>;
+    const hasEnv = Object.prototype.hasOwnProperty.call(p, "x_bili_env");
+    const hasSys = Object.prototype.hasOwnProperty.call(p, "x_bili_system");
+    if (!hasEnv && !hasSys) return bodyBuffer;
+    if (hasEnv) delete p["x_bili_env"];
+    if (hasSys) delete p["x_bili_system"];
+    log("debug", "stripped x_bili_env/x_bili_system from verbatim forward (envelope retired #8994 — internal fields never reach the upstream, #6539/#1757)");
+    return Buffer.from(JSON.stringify(p), "utf8");
+}
+
 // #1757: protocol-neutral companion to scrubAnthropicPck for opt-in
 // compat.dropFields — client-fixed fields some strict-schema gateways reject
 // (SenseNova Responses 400 'json: unknown field "summary"' on pi-ai's fixed
@@ -3327,20 +3387,26 @@ export function prepareCountTokens(
 ): Prepared {
     const sessionId = session.id;
     try {
-        // #8781: thread the egress-plane flag so an idless body mints the transient
-        // flow placeholder (acp_flow) instead of an h_ content hash; stampEgressRids
-        // below rewrites it to the prospective r<rid> before the kernel tripwire.
-        const { msgs, cacheControls } = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+        // #8949: thread the egress-plane flag so an idless body mints NO id
+        // ("" = no identity yet, the retired acp_flow placeholder's role)
+        // instead of an h_ content hash; stampEgressRids below stamps it to
+        // the prospective r<rid> before the kernel sees it.
+        // #8949: the codec's cacheControls map is keyed by the minted id, which
+        // collapses to "" on the egress plane; the breakpoints ride the
+        // per-message cacheControl sidecar instead (rebuilt below from the
+        // stamped ids). Destructure msgs only.
+        const { msgs } = anthropicToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // Read-only preview: same render strategy as the anthropic main lane
         // (#8523), so the returned count matches what is actually forwarded.
-        // #8781 follow-up: the plane is ARMED here (egressPlaneOn), and an idless body
-        // arrives as an h_ content hash, which the kernel's tripwire rejects. Stamp the
-        // prospective r<rid> first so the preview counts what the plane would actually
-        // serve instead of throwing through to passthrough. No-op when the plane is off.
+        // #8949 follow-up: the plane is ARMED here (egressPlaneOn) and an idless
+        // body arrives with no id. Stamp the prospective r<rid> first so the
+        // preview counts what the plane would actually serve — and so every
+        // row sits in the r<rid> citation space the kernel renders. No-op when
+        // the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
-        const rebuiltMessages = coreToAnthropic(stripped, cacheControls);
+        const rebuiltMessages = coreToAnthropic(stripped, clientCacheControlsFromSidecars(stripped));
         log("info", `[${sessionId}] count_tokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);
         const rebuilt: AnthropicRequestBody = { ...parsed, messages: rebuiltMessages };
         delete (rebuilt as Record<string, unknown>).prompt_cache_key;

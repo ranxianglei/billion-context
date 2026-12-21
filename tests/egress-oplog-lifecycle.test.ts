@@ -68,8 +68,8 @@ test("recording is content-table-free: rows carry bytes, content stays empty, re
         const rebuilt = rebuildCoreFromLog(view);
         assert.ok(rebuilt !== null, "the in-turn view rebuilds");
         assert.equal(JSON.stringify(rebuilt), JSON.stringify([
-            { id: "m1", role: "user", contentType: "text", text: `<acp tokens="2" type="text">m00001</acp>\nalpha` },
-            { id: "acp_summary_1", role: "system", contentType: "text", text: `<acp tokens="6" type="text">m00003</acp>\n<summary>beta</summary>` },
+            { id: "m1", role: "user", contentType: "text", text: `<acp dir="req" tokens="2" type="text">m00001</acp>\nalpha` },
+            { id: "acp_summary_1", role: "system", contentType: "text", text: `<acp dir="req" tokens="6" type="text">m00003</acp>\n<summary>beta</summary>` },
         ]), "rebuilt core equals the FROZEN conversation (with the #8856 record-time tag layer) — the turn-3 edit never overwrote the accepted bytes");
         const uRows = (db.prepare("SELECT count(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(sid) as { n: number }).n;
         assert.equal(uRows, 0, "no U row exists — the no-U contract holds (2026-12-16 owner ruling)");
@@ -104,7 +104,7 @@ test("deleteSession cascades egress_state/egress_flow (plain rows, no CAS to rel
             { type: "I", rid: 1, msgid: "m1", after: null, tokens: 5, typeTag: "text", bytes: '{"id":"m1","role":"user","text":"alpha"}', role: "user" },
             { type: "I", rid: 2, msgid: "m2", after: 1, tokens: 5, typeTag: "text", bytes: '{"id":"m2","role":"user","text":"beta"}', role: "user" },
             { type: "D", start: 1, end: 1 },
-            { type: "U", rid: 2, msgid: "m2", bytes: '{"id":"m2","role":"user","text":"beta!"}', role: "user" },
+            { type: "U", rid: 2, bytes: '{"id":"m2","role":"user","text":"beta!"}', role: "user" },
         ], Date.now());
         const count = (t: string) => (db.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n;
         assert.equal(count("egress_flow"), 4, "the flow keeps every op (append-only)");

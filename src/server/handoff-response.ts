@@ -7,8 +7,11 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, EgressStateCorruptError, appendEgressTurnBatch, mintEgressResTag } from "../storage/egress-record.js";
+import type { EgressViewRow } from "../storage/egress-state.js";
+import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { egressPlaneGateOn } from "../knobs.js";
+import { renderAnchorTag } from "./egress-anchor.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -81,7 +84,7 @@ function restampForJoin(protocol: string | undefined, m: CoreMessage): CoreMessa
     return m;
 }
 
-export function createHandoffReply(session: Session, canSave: () => boolean = () => true, protocol?: string) {
+export function createHandoffReply(session: Session, canSave: () => boolean = () => true, protocol?: string, egressPendingHandle?: EgressPendingTurn) {
     const request = session.stats.requests;
     const snapshot = session.lastMessages;
     const messages = new Map<string, { message: CoreMessage; bytes: number; textBytes: number; lastCodeUnit: number }>();
@@ -102,6 +105,25 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     let earlyTag: string | null = null;
     let earlyKey: string | undefined;
     let earlyBound = false;
+    // #9036: the rid of the LAST res row save() booked for this reply (ANY
+    // content type — text, tool-call, reasoning). Surfaced via anchorTag(): the
+    // wire anchor the incremental probe forks at. The value-start res tag only
+    // covers TEXT rows, so a reply ending on a tool-call / reasoning part used
+    // to leave the probe's anchor stuck on the last text row (stale-anchor 500
+    // on every resend, #9036). null = nothing booked (plane off / interrupted /
+    // failed) => no anchor.
+    let lastBookedRid: number | null = null;
+    // #8970 (deferred booking): this reply owns a pending req batch (the handle
+    // travels prepare -> Prepared -> relay -> here). deferredMint: the
+    // speculative res tag is on the wire (the row does NOT exist yet).
+    // deferredSettled: save()'s first pass ran (the flush was attempted).
+    // deferredSuppressed: nothing may book this turn's res (flush failed /
+    // pending lost) -- the recordEgressReply fallback must not fire either
+    // (a res row never books without its req batch).
+    const deferred = egressPendingHandle !== undefined;
+    let deferredMint = false;
+    let deferredSettled = false;
+    let deferredSuppressed = false;
     // A capture part keeps its ledger identity across save() calls. Keys are
     // local to this reply, so identical text in a new turn still gets a new RID.
     const recordedParts = new Map<string, { rid: number; tag: string | null; message: CoreMessage }>();
@@ -127,6 +149,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     // citation-tag assertion fault is logged loudly, not rethrown (this runs in a
     // finally / mid-stream, where throwing would mask the turn's real exit).
     const foldEarlyIntoRow = (): void => {
+        // #8970: a deferred turn's speculative row does not exist (nothing is
+        // booked until save()) -- there is nothing to fold into.
+        if (deferredMint) return;
         if (earlyRid === null || earlyBound) return;
         try {
             if (!egressPlaneGateOn()) return;
@@ -164,6 +189,49 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             }
         }
     };
+    // #8970 (deferred booking): the speculative mint -- NO row is booked at
+    // the first text chunk. The tag rides on the wire (the client reads the
+    // res rid off the response -- #8920) and the row itself lands atomically
+    // with the req batch at save(). The tag is computed with mintEgressResTag
+    // (the exact stamp formula for a res I row), so save() pre-stamps the
+    // message with it and the stamp pass's canonical-skip keeps it
+    // byte-identical -- wire tag and stored row tag can never drift.
+    const mintEarlyDeferred = (partKey?: string): string | null => {
+        if (discarded || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return null;
+        if (!egressPlaneGateOn()) return null;
+        const egressStore = getStore()?.egressOpLogStore?.();
+        if (egressStore == null) return null;
+        // The empty-view gate the immediate path uses (view.length === 0):
+        // a create/bootstrap turn has an empty store view but its pending I
+        // rows ARE the conversation -- the tag must still mint.
+        if (!hasEgressPendingRows(egressPendingHandle) && egressStore.egressStateView(session.id).length === 0) return null;
+        try {
+            for (const [key, entry] of messages) {
+                if (partKey !== undefined && key !== partKey) continue;
+                const m = restampForJoin(protocol, entry.message);
+                if (m.contentType !== "text") continue;
+                const base = baseIdOfCore(m);
+                if (base === null) continue;
+                const resRid = egressPendingFrontier(session.id, egressPendingHandle, egressStore) + 1;
+                const tag = mintEgressResTag({ ...m, id: base, orphan: true }, resRid);
+                if (tag === null) continue;
+                earlyRid = resRid;
+                earlyTag = tag;
+                earlyKey = key;
+                setEgressPendingResRid(egressPendingHandle, resRid);
+                deferredMint = true;
+                return earlyTag;
+            }
+            return null;
+        } catch (err) {
+            if (err instanceof EgressInvariantFaultError) {
+                loggerLog("error", `[egress] deferred early mint FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
+                throw err;
+            }
+            loggerLog("warn", `[egress] deferred early mint degraded (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
+            return null;
+        }
+    };
     const discard = () => {
         // #8920 (review HIGH #1): the reply just exceeded HANDOFF_REPLY_MAX_BYTES
         // and is being abandoned, but the early row's wire tag is ALREADY on the
@@ -172,6 +240,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // of only the first chunk (otherwise a dangling partial row). foldEarlyIntoRow
         // no-ops when nothing was minted or the row was already bound.
         foldEarlyIntoRow();
+        // #8970: a discarded reply never reaches save() -- drop the pending
+        // req batch now (foldEarly's finally-clear is the belt to these braces).
+        if (deferred) clearEgressPending(egressPendingHandle);
         discarded = true;
         messages.clear();
     };
@@ -247,6 +318,47 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // res wire stamps this onto the response so the client can read each
         // message's rid off the response instead of the flow table.
         citation(): string | null { return capturedCitationTag; },
+        // #9036: the wire anchor for this reply's LAST booked res row — the rid
+        // the incremental probe must fork at (ANY content type). null when
+        // nothing was booked (plane off / interrupted / failed / idempotent
+        // skip): no anchor, the probe falls back to the res-tag behaviour.
+        anchorTag(): string | null {
+            return lastBookedRid === null ? null : renderAnchorTag(lastBookedRid);
+        },
+        // #8970: terminal hook for stream pipes that never run the kernel loop
+        // (raw proxy passthrough / JSONL strip / reasoning guard / zed NDJSON /
+        // reset-after-success non-SSE / forged responses) — relay's outer
+        // finally calls it on EVERY exit. completed=true books the pending req
+        // batch (res-done = book); completed=false drops it (no done, no
+        // book). Idempotent w.r.t. save()/foldEarly(): once the pending was
+        // taken/cleared the hook is a no-op, so hooked lanes (loop/plugin/JSON)
+        // are unaffected.
+        finalizeStream(completed: boolean) {
+            if (!deferred) return;
+            if (!completed) {
+                // interrupted -> book nothing; never fold (deferredMint stays
+                // true so foldEarlyIntoRow no-ops -- review HIGH-2).
+                clearEgressPending(egressPendingHandle);
+                return;
+            }
+            const pending = takeEgressPending(egressPendingHandle);
+            if (pending === undefined) return;
+            const egressStore = getStore()?.egressOpLogStore?.();
+            if (egressStore == null) { deferredSuppressed = true; return; }
+            try {
+                appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger });
+            } catch (err) {
+                // #9021 (rule 0): a corrupt ledger point at finalize time is
+                // critical req-row history — propagate it (mirrors the save()
+                // flush above), not suppress into a silent loss. CAS-moved
+                // (concurrent write) still self-heals: the turn's rows re-record
+                // via the next echo. A speculative res wire tag minted earlier is
+                // left dangling — same class as a save() flush failure.
+                if (err instanceof EgressStateCorruptError) throw err;
+                deferredSuppressed = true;
+                loggerLog("warn", `[egress] deferred finalize flush failed (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
+            }
+        },
         // #8920 (early mint — kill the end-of-turn streaming buffer): mint the
         // reply's rid at the FIRST text chunk instead of at save()/end-of-turn,
         // so the res wire can prepend the tag in real time. The client then
@@ -259,6 +371,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // is off / no store / no text part yet / a genuine recording fault.
         mintEarly(partKey?: string): string | null {
             if (earlyTag !== null) return earlyTag;
+            // #8970: deferred turns mint SPECULATIVELY -- no row is booked at
+            // the first text chunk; the row lands atomically with the req
+            // batch at save().
+            if (deferred) return mintEarlyDeferred(partKey);
             if (discarded || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return null;
             if (!egressPlaneGateOn()) return null;
             try {
@@ -334,6 +450,16 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // Unlike save(), a citation-tag assertion fault is logged but NOT rethrown:
         // this runs in a finally, where throwing would mask the turn's real exit.
         foldEarly(): void {
+            // #8970: an interrupted turn books NOTHING -- drop the pending req
+            // batch (the turn never reached res-done). Before every guard: the
+            // pending belongs to this turn whatever the save guards say. Never
+            // reset deferredMint: a deferred turn's speculative row was never
+            // booked, so folding into rid===earlyRid could match and overwrite
+            // a CONCURRENT turn's booked row at that rid (review HIGH-2). With
+            // deferredMint left true, foldEarlyIntoRow no-ops for every
+            // deferred turn; a successful save() already took the pending, so
+            // this clear is a no-op there.
+            if (deferred) clearEgressPending(egressPendingHandle);
             if (earlyRid === null || earlyBound) return;
             if (discarded || !canSave()) return;
             foldEarlyIntoRow();
@@ -349,8 +475,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // Record-at-generation (#8452 h_ orphan): persist each reply message
             // into the egress flow NOW — before the client echoes it back — so the
             // rows exist with an empty msgid (the kernel h_… self-hash is forbidden
-            // on the log). Next turn's reconcileEchoedOrphans matches the echoed
-            // h_… rows by content and blanks them, so the response never faults on
+            // on the log). The stamp pass canonicalizes bytes.id to the server-issued
+            // r<rid>; next turn's reconcileEchoedOrphans binds the echoed rows BY
+            // RID (#8953 — no content guessing), so the response never faults on
             // the identity guard and never duplicates a row. No-op when the egress
             // plane is off (no egress store); a recording failure never breaks the
             // reply path.
@@ -378,12 +505,79 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 if (egressPlaneGateOn()) {
                     const egressStore = getStore()?.egressOpLogStore?.();
                     if (egressStore != null) {
-                        const view = egressStore.egressStateView(session.id);
+                        // #8970 (deferred booking): the FIRST save of a deferred
+                        // turn flushes the pending req batch (appendEgressTurnBatch,
+                        // CAS-guarded) and the res rows land on top of it in the
+                        // same pass. A failed flush (CAS moved / corrupt) suppresses
+                        // the whole pass -- a res row never books without its req.
+                        let view: EgressViewRow[];
+                        const pending = deferred ? takeEgressPending(egressPendingHandle) : undefined;
+                        if (deferredSuppressed) {
+                            view = [];
+                        } else if (pending !== undefined) {
+                            deferredSettled = true;
+                            try {
+                                view = appendEgressTurnBatch({
+                                    store: egressStore,
+                                    sessionId: session.id,
+                                    ops: pending.ops,
+                                    baseSeq: pending.baseSeq,
+                                    nowMs: pending.nowMs,
+                                    prev: pending.prev,
+                                    ledger: pending.ledger,
+                                });
+                            } catch (flushErr) {
+                                if (flushErr instanceof EgressInvariantFaultError) throw flushErr;
+                                // #9021 (rule 0): the deferred REQ batch is critical
+                                // history — a corrupt ledger point at flush time must
+                                // propagate, not be suppressed into a silent req-row
+                                // loss (the #9021 symptom itself).
+                                if (flushErr instanceof EgressStateCorruptError) throw flushErr;
+                                deferredSuppressed = true;
+                                view = [];
+                                loggerLog("warn", `[egress] deferred req flush failed (session=${session.id}): ${flushErr instanceof Error ? flushErr.message : String(flushErr)} -- res not booked alone`);
+                            }
+                        } else if (deferred && !deferredSettled) {
+                            // The pending was evicted (8+ in-flight turns) or
+                            // lost -- nothing computed a flushable batch here.
+                            deferredSettled = true;
+                            deferredSuppressed = true;
+                            view = [];
+                            loggerLog("warn", `[egress] deferred pending lost before save() (session=${session.id}) -- res not booked alone`);
+                        } else {
+                            view = egressStore.egressStateView(session.id);
+                        }
                         if (view.length > 0) {
                             const nowMs = Date.now();
+                            // #8970 deferred first-save ordering: the cited (early)
+                            // row lands FIRST -- it must take the speculative res
+                            // rid (the flush just appended the req batch and the
+                            // CAS guard proved nothing moved, so the diff's natural
+                            // allocation equals the pending frontier plus one).
+                            // Parts streamed BEFORE the first text chunk re-insert
+                            // before it; parts after it append in order -- the
+                            // original streaming order is preserved.
+                            const deferredFirst = pending !== undefined;
+                            const allKeys = [...messages.keys()];
+                            const earlyAt = deferredFirst && earlyRid !== null && earlyKey !== undefined && messages.has(earlyKey) ? allKeys.indexOf(earlyKey) : -1;
+                            const orderedKeys = earlyAt >= 0 ? [earlyKey as string, ...allKeys.slice(0, earlyAt), ...allKeys.slice(earlyAt + 1)] : allKeys;
                             let beforeRid = earlyRid ?? undefined;
-                            for (const [key, entry] of messages) {
-                                if (key === earlyKey) beforeRid = undefined;
+                            // #9036 (review round-2): rids confirmed live THIS
+                            // save. recordedParts survives across saves, so a row
+                            // that vanished between saves (U-path update failed ->
+                            // warn + continue) leaves a STALE entry behind; the
+                            // rescan below must not name it, or the next turn's
+                            // probe 500s on "anchor rid X is not a res row in the
+                            // egress ledger". Tracking the live rids keeps the
+                            // anchor on rows that exist WITHOUT changing the
+                            // pre-existing "vanished parts are not re-booked"
+                            // behavior (that quirk predates #9036, out of scope).
+                            const liveRids = new Set<number>();
+                            for (const [oi, key] of orderedKeys.entries()) {
+                                if (earlyAt >= 0) beforeRid = oi === 0 || earlyRid === null ? undefined : (oi <= earlyAt ? earlyRid : undefined);
+                                else if (key === earlyKey) beforeRid = undefined;
+                                const entry = messages.get(key);
+                                if (entry === undefined) continue;
                                 const m = restampForJoin(protocol, entry.message);
                                 const base = baseIdOfCore(m);
                                 if (base === null) continue;
@@ -392,7 +586,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 // place instead of allocating a second RID.
                                 const previous = recordedParts.get(key);
                                 const samePart = previous?.message.contentType === m.contentType ? previous : undefined;
-                                const existingRid: number | null = samePart?.rid ?? (m.contentType === "text" && key === earlyKey ? earlyRid : null);
+                                // #8970: the deferred FIRST save has no rows to
+                                // update (the flush just landed the req batch;
+                                // every res row enters fresh, the early row
+                                // pre-stamped with its speculative tag). Re-saves
+                                // take the recordedParts (U) path exactly as before.
+                                const existingRid: number | null = deferredFirst ? null : (samePart?.rid ?? (m.contentType === "text" && key === earlyKey ? earlyRid : null));
                                 const existingTag = samePart ? samePart.tag : earlyTag;
                                 let recorded: { rid: number; tag: string | null } | null = null;
                                 if (existingRid !== null) {
@@ -409,6 +608,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     if (updated) {
                                         if (existingRid === earlyRid) earlyBound = true;
                                         recorded = { rid: existingRid, tag: existingTag };
+                                        liveRids.add(existingRid);
                                     } else {
                                         loggerLog("warn", `[egress] capture row ${existingRid} vanished before save() for session ${session.id}`);
                                         continue;
@@ -417,7 +617,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 recorded ??= recordEgressGenerationOrphanEx({
                                     store: egressStore,
                                     sessionId: session.id,
-                                    message: { ...m, id: base, orphan: true },
+                                    // #8970: the early row is pre-stamped with its
+                                    // speculative wire tag -- the stamp pass's
+                                    // canonical-skip (declared rid === op.rid &&
+                                    // dir="res") then keeps it BYTE-IDENTICAL to
+                                    // the tag already on the wire.
+                                    message: deferredFirst && key === earlyKey && earlyTag !== null && m.contentType === "text"
+                                        ? { ...m, id: base, orphan: true, text: `${earlyTag}\n${m.text ?? ""}` }
+                                        : { ...m, id: base, orphan: true },
                                     nowMs,
                                     distinctGeneration: true,
                                     beforeRid,
@@ -427,10 +634,30 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 // parts (it backs save()'s return + fallback gate).
                                 if (recorded !== null) {
                                     recordedParts.set(key, { ...recorded, message: entry.message });
+                                    liveRids.add(recorded.rid);
                                     if (m.contentType === "text") {
                                         if (firstTextRid === null) { firstTextRid = recorded.rid; firstTextTag = recorded.tag; }
                                     } else if (captureRid === null) captureRid = recorded.rid;
                                 }
+                            }
+                            // #9036 (review B-1): the anchor names the ledger's LAST
+                            // res row by POSITION, not by booking order. orderedKeys
+                            // puts the early (cited) row first, and pre-parts re-insert
+                            // BEFORE it (beforeRid=earlyRid mints them a HIGHER rid at
+                            // a LOWER pos) — so for a [reasoning, text] reply the loop
+                            // books text first and reasoning last, while the ledger's
+                            // pos order ends on the early text row. Naming the last
+                            // BOOKED row would 500 the next turn's probe forever (stale
+                            // anchor). Rescan the recorded parts in wire (insertion =
+                            // streaming = ledger-pos) order and take the last hit: that
+                            // is the ledger's final res row, whatever the booking order
+                            // was. The U-path re-books the same rids, so a re-save
+                            // converges to the same value. The liveRids guard skips
+                            // a row that vanished between saves (a stale recordedParts
+                            // entry -- see above), so the anchor never names a dead rid.
+                            for (const wireKey of allKeys) {
+                                const rec = recordedParts.get(wireKey);
+                                if (rec !== undefined && liveRids.has(rec.rid)) lastBookedRid = rec.rid;
                             }
                         }
                     }
@@ -566,7 +793,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // mints a `_1` duplicate id that slips past recordEgressReply's
             // idempotency guard (it compares bytes.id, and `base_1` !== `base`),
             // appending a second identical reply row. Gate on captureRid === null.
-            if (Array.isArray(snapshot) && captureRid === null && recordedParts.size === 0) {
+            // #8970: a deferred turn whose flush failed (or whose pending was
+            // lost) must NOT fall through to recordEgressReply -- a res row
+            // never books without its req batch.
+            if (Array.isArray(snapshot) && captureRid === null && recordedParts.size === 0 && !deferredSuppressed) {
                 try {
                     let ledgerCore: BiliMessage[] | null = null;
                     if (session.lastMessagesFolded === true) {

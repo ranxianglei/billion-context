@@ -102,7 +102,7 @@ const stateRows = (st: EgressOpLogStore, sid: string) =>
 const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 /** A leading citation tag — \x3c/\x3e escapes per the repo source rule. */
 const TAG = (rid: number, tokens = 177) =>
-    `\x3cacp tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
+    `\x3cacp dir="req" tokens="${tokens}" type="text"\x3em${String(rid).padStart(5, "0")}\x3c/acp\x3e\n`;
 /** The rid a row's bytes DECLARE in their leading acp tag — null when the
  *  first leading tag is absent or carries no parseable ref. */
 function declaredRidOf(bytes: string): number | null {
@@ -281,12 +281,14 @@ test("#8856-10: a foreign leading tag SURVIVES — the canonical tag is prepende
 test("#8856-11: echoing a recorded conversation back adds no rows — the tag asymmetry is absorbed (no-U drop)", () => {
     const st = openStore();
     const sid = "s-8856-echo";
-    turn(st, sid, [M("u1", "q"), M("a1", "answer", "assistant")]);
+    turn(st, sid, [M("r1", "q"), M("r2", "answer", "assistant")]);
     const before = flowRows(st, sid);
-    // The client's copies carry no tag (the wire is clean by #8759): the diff
-    // binds them structurally onto the ledger rows, the no-U drop absorbs the
-    // tag-only U, and the ledger's tagged bytes stand.
-    turn(st, sid, [M("u1", "q"), M("a1", "answer", "assistant")]);
+    // #8953: the echoed copy carries the server-issued r<rid> identity (what the
+    // kernel stamp / the served log hand back on a real resend), so reconcile
+    // binds it by rid; the content check strips the acp tag, so the tag asymmetry
+    // between the ledger's stamped bytes and the untagged echo is absorbed — no
+    // new rows, no content-hash guessing.
+    turn(st, sid, [M("r1", "q"), M("r2", "answer", "assistant")]);
     assert.deepEqual(flowRows(st, sid), before, "an echo must record nothing new");
 });
 
@@ -313,7 +315,7 @@ test("#8856-13: e2e — reply.save() records the generated reply tagged with its
     const sid = "s-8856-save";
     const session = createSession(sid);
     session.stats.requests = 1;
-    turn(st, sid, [M(H(5), "q")]);
+    turn(st, sid, [M("r1", "q")]);
     const reply = createHandoffReply(session);
     reply.append("0", "text", "the answer");
     const captureRid = reply.save();
@@ -332,9 +334,9 @@ test("#8856-14: a tool-call row is EXEMPT — its text IS the wire arguments; a 
     const sid = "s-8856-toolcall";
     const args = '{"query":"what is egress?"}';
     turn(st, sid, [
-        M(H(1), "question with a call"),
-        { id: H(2), role: "assistant", contentType: "tool-call", text: args, toolCallId: "call_x1", toolName: "search" } as unknown as EgressSourceMsg,
-        M(H(3), "RESULT", "tool", "tool-result"),
+        M("r1", "question with a call"),
+        { id: "r2", role: "assistant", contentType: "tool-call", text: args, toolCallId: "call_x1", toolName: "search" } as unknown as EgressSourceMsg,
+        M("r3", "RESULT", "tool", "tool-result"),
     ]);
     const rows = flowRows(st, sid).filter((r) => r.row_type === "I" && r.rid > 0);
     const callRow = rows.find((r) => JSON.parse(r.bytes).contentType === "tool-call");
@@ -348,7 +350,7 @@ test("#8856-14: a tool-call row is EXEMPT — its text IS the wire arguments; a 
     assert.ok(resultRow !== undefined, "the tool-result row landed");
     const rText = JSON.parse(resultRow!.bytes).text as string;
     assert.ok(
-        rText.startsWith('\x3cacp tokens="2" type="tool"\x3em00003\x3c/acp\x3e\nRESULT'),
+        rText.startsWith('\x3cacp dir="req" tokens="2" type="tool"\x3em00003\x3c/acp\x3e\nRESULT'),
         `the tool-result IS tagged with type "tool" and its own rid ("RESULT"=6 chars → tokens 2), got: ${rText.slice(0, 140)}`,
     );
     for (const r of rows) {
@@ -362,7 +364,7 @@ test("#8856-14: a tool-call row is EXEMPT — its text IS the wire arguments; a 
 test("#8856-15: an invariant fault from the reply-record path PROPAGATES (rethrow) and is error-logged — never swallowed as a warn", () => {
     const st = openStore();
     const sid = "s-8856-rethrow";
-    turn(st, sid, [M(H(1), "question")]);
+    turn(st, sid, [M("r1", "question")]);
     // Spy store: every method inherited from the real store, but the append
     // throws the owner's fault — standing in for a stamped-rows assertion trip
     // inside recordEgressTurn (the last line before the wire).
@@ -372,7 +374,7 @@ test("#8856-15: an invariant fault from the reply-record path PROPAGATES (rethro
     };
     const lines: Array<[string, string]> = [];
     const log = (level: string, msg: string) => { lines.push([level, msg]); };
-    const reply = [{ id: H(2), role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
+    const reply = [{ id: "r2", role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
     assert.throws(
         () => recordEgressReply(sid, reply, log, spy),
         EgressInvariantFaultError,
@@ -391,14 +393,14 @@ test("#8856-15: an invariant fault from the reply-record path PROPAGATES (rethro
 test("#8856-16: a NON-assertion append failure still degrades to warn + false (best-effort contract kept; only the owner's assertion is hard)", () => {
     const st = openStore();
     const sid = "s-8856-degrade";
-    turn(st, sid, [M(H(1), "question")]);
+    turn(st, sid, [M("r1", "question")]);
     const spy = Object.create(st) as EgressOpLogStore;
     spy.egressAppendTurn = () => {
         throw new Error("simulated: concurrent write");
     };
     const lines: Array<[string, string]> = [];
     const log = (level: string, msg: string) => { lines.push([level, msg]); };
-    const reply = [{ id: H(2), role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
+    const reply = [{ id: "r2", role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
     const ok = recordEgressReply(sid, reply, log, spy);
     assert.equal(ok, false, "best-effort: a non-assertion failure returns false, the response is never blocked by bookkeeping");
     assert.ok(
@@ -415,7 +417,7 @@ test("#8856-17: capture-path (reply.save()) invariant fault is error-logged and 
     // Baseline turn so the flow table is non-empty — the capture path
     // (record-at-generation) only runs when the session already has a ledger,
     // exactly like the #13 happy path.
-    turn(st, sid, [M(H(5), "q")]);
+    turn(st, sid, [M("r1", "q")]);
     // Spy store: same shape as #15 — every method inherited from the real store,
     // but the append throws the owner's fault, standing in for an assertion trip
     // inside the capture recording path. save() reaches the store through

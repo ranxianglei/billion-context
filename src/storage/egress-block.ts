@@ -385,21 +385,13 @@ export function rebuildEgressKstateOverlay(
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
     const tsStamps: Record<string, number> = {};
-    // #8751: a host session's "" rows are capture-time reply rows (server
-    // replies recorded at generation time, msgid deliberately empty — the
-    // client has not minted an id yet). They must NOT pre-seed the citation
-    // space: the reply's number is minted once, when the host's echo gives it
-    // a real msgid identity. Pre-seeding it under its content hash here would
-    // create a phantom citation and — once the echo re-enters under a fresh
-    // rid — a second number for the same reply (tag drift). NOT every "" row on
-    // a host session is a capture row: tool-continuation rows (tool-call /
-    // tool-result, the 2026-12-10 stale-harvest exemption) keep their bytes'
-    // kernel id — see the per-row check below. An IDLESS session's "" rows ARE
-    // the conversation (no host msgid ever arrives), so all of them stay keyed
-    // by their bytes' kernel id (2026-12-10 server-issued identity).
-    // Distinguish by the view's contents: any real host msgid row means this
-    // is a host session.
-    const hostSession = view.some((r) => r.msgid !== "" && r.msgid !== EGRESS_SYSTEM_MSGID && !r.msgid.startsWith("acp_summary_"));
+    // 2026-12-21 (#9013 follow-up): every "" row — capture-time reply rows
+    // (assistant text/reasoning) and tool-continuation rows alike — is keyed by
+    // the core id recorded in its BYTES. #8751 used to hold a host session's
+    // reply rows OUT of the citation space pending the host echo's msgid; #9013
+    // retired msgid as an identity (the rid is the sole address), so the reply's
+    // number is its server-issued rid from the start and there is no echo-minted
+    // identity left to wait for. See the per-row note below.
     for (const row of view) {
         // 2026-11-28 (discussions/7903): the model-visible ref IS "m" + rid,
         // derived here and never stored; the system row stays outside the
@@ -414,28 +406,22 @@ export function rebuildEgressKstateOverlay(
         // idless session's restart.
         let idKey: string | undefined = row.msgid;
         if (idKey === "") {
-            let parsed: { id?: unknown; contentType?: string; role?: string; tool_calls?: unknown[] } | null = null;
+            let parsed: { id?: unknown } | null = null;
             try {
                 parsed = JSON.parse(row.bytes);
             } catch {
                 parsed = null; // not core JSON — nothing to key on
             }
-            // #8751 review MAJOR-2: a host session's "" rows are TWO kinds. (a)
-            // capture-time reply rows (assistant text/reasoning): the host's echo
-            // re-enters them under a fresh msgid, so pre-seeding a citation here
-            // would phantom-cite and tag-drift — they stay OUT. (b) tool-
-            // continuation rows (tool-call / tool-result with no client msgid —
-            // the 2026-12-10 stale-harvest exemption): the server-issued rid IS
-            // their permanent identity and they ARE citable, so they keep their
-            // bytes' kernel id (exactly as on an idless session). Distinguish by
-            // content shape (the same isToolForm the record path uses).
-            const isToolForm =
-                parsed != null &&
-                (parsed.contentType === "tool-call" ||
-                    parsed.contentType === "tool-result" ||
-                    parsed.role === "tool" ||
-                    (Array.isArray(parsed.tool_calls) && parsed.tool_calls.length > 0));
-            if (hostSession && !isToolForm) continue; // capture reply row — not citable
+            // 2026-12-21 (#9013 follow-up — res rows enter the citation space):
+            // capture-time reply rows (assistant text/reasoning) now key on their
+            // bytes' kernel id like every other "" row. #8751 used to keep them
+            // OUT pending the host echo's msgid; #9013 retired msgid as an
+            // identity (the rid is the sole address) and a res row's bytes id is
+            // canonicalized to `r<rid>` (#8908) — a stable, server-issued
+            // identity. Keying them here is what keeps the kernel's stamp pass
+            // from treating the echoed row as a new arrival and stamping a ts
+            // sidecar that would drift the frozen bytes. Tool-continuation rows
+            // keep working exactly as before.
             idKey = parsed != null && typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
         }
         if (idKey === undefined || idKey === EGRESS_SYSTEM_MSGID) continue;
@@ -578,8 +564,8 @@ interface EgressBlockStateRow {
     payload: string;
 }
 
-const INSERT_BLOCK_STATE = `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`;
-const UPDATE_BLOCK_STATE = `UPDATE egress_block_state SET op_seq = ?, flow_op_seq = ?, payload = ?, created_at = ? WHERE session_id = ? AND block_id = ?`;
+const INSERT_BLOCK_STATE = `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+const UPDATE_BLOCK_STATE = `UPDATE egress_block_state SET op_seq = ?, flow_op_seq = ?, payload = ?, kstate_json = ?, created_at = ? WHERE session_id = ? AND block_id = ?`;
 const DELETE_BLOCK_STATE = `DELETE FROM egress_block_state WHERE session_id = ? AND block_id = ?`;
 const INSERT_BLOCK_FLOW = `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 
@@ -773,9 +759,9 @@ export function egressBlockAppendBody(
         db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, op.type, op.blockId, payload, kstateJson, nowMs);
         if (op.type === "I") {
             const pos = (db.prepare("SELECT COALESCE(MAX(pos), -1) AS p FROM egress_block_state WHERE session_id = ?").get(sessionId) as { p: number }).p + 1;
-            db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, pos, opSeq, wm, payload, nowMs);
+            db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, pos, opSeq, wm, payload, kstateJson, nowMs);
         } else if (op.type === "U") {
-            db.prepare(UPDATE_BLOCK_STATE).run(opSeq, wm, payload, nowMs, sessionId, op.blockId);
+            db.prepare(UPDATE_BLOCK_STATE).run(opSeq, wm, payload, kstateJson, nowMs, sessionId, op.blockId);
         } else {
             const p = db
                 .prepare("SELECT pos FROM egress_block_state WHERE session_id = ? AND block_id = ?")
@@ -956,12 +942,12 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
                  SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             db.prepare(
-                `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at)
-                 SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at FROM egress_state WHERE session_id = ?`,
+                `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at)
+                 SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at FROM egress_state WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             db.prepare(
-                `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, created_at)
-                 SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, created_at FROM egress_block_state WHERE session_id = ?`,
+                `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
+                 SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             return Number(n.c);
         }
@@ -987,7 +973,7 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         let pos = 0;
         for (const [blockId, snapshot] of blockReplay.blocks) {
             const last = db.prepare("SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ? AND block_id = ? AND flow_op_seq <= ? ORDER BY op_seq DESC LIMIT 1").get(toSessionId, blockId, wm) as { op_seq: number; flow_op_seq: number } | undefined;
-            db.prepare(INSERT_BLOCK_STATE).run(toSessionId, blockId, pos++, last ? last.op_seq : 0, last ? last.flow_op_seq : 0, JSON.stringify(snapshot), nowMs);
+            db.prepare(INSERT_BLOCK_STATE).run(toSessionId, blockId, pos++, last ? last.op_seq : 0, last ? last.flow_op_seq : 0, JSON.stringify(snapshot), blockReplay.kstate, nowMs);
         }
         return Number(n.c);
     });

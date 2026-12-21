@@ -80,7 +80,7 @@ import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
-import { prependAcpTagToWire } from "./acp-tag-wire.js";
+import { prependAcpTagToWire, appendAnchorToWire } from "./acp-tag-wire.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -378,19 +378,60 @@ async function forwardCaptured(
     onWireBody?: (body?: Buffer | string) => void,
     releaseRequestInput?: () => void,
 ): Promise<void> {
+    // #4861: persistence answers "did the upstream turn finish?", not "is the
+    // client socket still open?" — a client that hangs up on the terminal frame
+    // (pi's shape) must not lose the finished reply. Partial turns (no terminal)
+    // are still never captured.
+    const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepared.session, () => true, prepared.protocol, prepared.egressPendingHandle) : undefined;
+    // #8970: terminal booking hook. Stream pipes that never run the kernel loop
+    // (raw passthrough / JSONL strip / reasoning guard / zed / non-SSE reset-after-
+    // success / forged responses) have no save()/foldEarly() of their own — the
+    // finally below books their deferred req batch when completion.done, and
+    // drops it on every error/abort exit (no done, no book). Hooked lanes settle
+    // their own pending, so the hook is a no-op there. The try/finally lives in
+    // THIS wrapper, not inside the body: TS closure narrowing breaks under try
+    // blocks, and the body's closures reference \`prepared\` and must keep it.
+    const completion = { done: false };
+    try {
+        await forwardCapturedInner(req, res, opts, body, prepared, core, config, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModelHint, onWireBody, releaseRequestInput, reply, completion);
+    } finally {
+        try { reply?.finalizeStream(completion.done); } catch (err) {
+            loggerLog("error", `[egress] deferred finalize fault: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
+}
+
+async function forwardCapturedInner(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    opts: ProxyOptions,
+    body: Buffer | string,
+    prepared: Prepared | null,
+    core: CompressionCore,
+    config: Config,
+    log: (level: string, msg: string) => void,
+    route: ReturnType<typeof resolveUpstream>,
+    instanceId: string,
+    affinity?: string,
+    overflowRefold?: (realWindow: number | undefined) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>,
+    v1Meta?: Record<string, unknown>,
+    throttleModelHint?: string,
+    onWireBody?: (body?: Buffer | string) => void,
+    releaseRequestInput?: () => void,
+    /** #8970: the turn's reply capture (created by the wrapper) + the
+     *  stream-completion flag the hook lanes set. */
+    reply?: ReturnType<typeof createHandoffReply> | undefined,
+    completion: { done: boolean } = { done: false },
+): Promise<void> {
     const forwardStartedAt = Date.now();
     const hostOwnsTruncationRecovery = req.headers[BILI_HOST_RECOVERY_OWNER_HEADER] === BILI_HOST_RECOVERY_OWNER_OMP;
-    // #4861: persistence answers "did the upstream turn finish?", not "is the
-// client socket still open?" — a client that hangs up on the terminal frame
-// (pi's shape) must not lose the finished reply. Partial turns (no terminal)
-// are still never captured.
-const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepared.session, () => true, prepared.protocol) : undefined;
-    // E2: a codex native-compaction request intercepted in prepare() carries a
+        // E2: a codex native-compaction request intercepted in prepare() carries a
     // forged success response — serve it without contacting upstream.
     if (prepared?.codexForge) {
         onWireBody?.();        releaseRequestInput?.();        log("info", `[${prepared.session.id}] codex compact served locally (${prepared.codexForge.kind}); upstream not contacted`);
         if (!res.headersSent) res.writeHead(200, { "content-type": prepared.codexForge.contentType });
         res.end(prepared.codexForge.body);
+        completion.done = true; // #8970: forged success = res done; book the req
         return;
     }
     // #2740: auto-mode classifier one-shots are answered locally — same
@@ -401,6 +442,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         log("info", `[${prepared.session.id}] auto-mode classifier served locally (${prepared.autoModeForge.variant}); upstream not contacted`);
         if (!res.headersSent) res.writeHead(200, { "content-type": prepared.autoModeForge.contentType });
         res.end(prepared.autoModeForge.body);
+        completion.done = true; // #8970: forged success = res done; book the req
         return;
     }
     // #300: stamp the chain marker ONLY when this instance actually processed
@@ -910,9 +952,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // is a SEPARATE plane: body biliMsgIds (MSG_IDS_BODY_FIELD) is a BODY
     // field (count only — it is stripped before forwarding), x-bili-pf-tail-ids
     // / x-bili-branch-
-    // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
-    // in prepare so it arrives via Prepared.envDebug (cmd/anchorRid/entry
-    // count) plus its x-bili-ack reply header. Never folded into the header
+    // ids are HEADERS. Never folded into the header
     // JSON. Evidence table: never pruned, and this must NEVER break the
     // request path.
     let egDebugRowId = 0;
@@ -938,11 +978,6 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
             const branch = req.headers["x-bili-branch-ids"];
             if (typeof branch === "string" && branch.length > 0) idsObj["hdr.x-bili-branch-ids"] = branch;
-            // Envelope (discussions/7978): x_bili_env is a BODY field stripped
-            // during prepare (never forwarded upstream), so the regex above
-            // can never see it — the prepare lane hands its identity over via
-            // Prepared.envDebug. Identity only: cmd + anchorRid + entry count.
-            if (prepared?.envDebug !== undefined) idsObj["body.x_bili_env"] = prepared.envDebug;
             // The matching ack (x-bili-ack, bili→client) is built at prepare
             // time and rides responseExtraHeaders — the upstream reply never
             // carries it, so it is recorded here too (it is the fence the
@@ -2336,6 +2371,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         prepared.session,
                         (msg) => log("info", `[${prepared.session.id}] ${msg}`),
                     );
+                    completion.done = true; // #8970: JSONL strip has no reply hook
                 } else if (prepared.protocol === "responses") {
                     // #732/#821 applies to this pipe too (#871): the agent's own
                     // body, held here with its URL and headers, is re-issued once
@@ -2437,6 +2473,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     config: rg,
                     log: (msg) => log("info", msg),
                 });
+                completion.done = true; // #8970: guard completed the turn
                 return;
             }
         }
@@ -2519,6 +2556,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // rewrites on this lane; an in-stream loop is structurally
             // unreachable, #3177 reasoning).
             await pipeThrough(responseBody, res);
+            completion.done = true; // #8970: raw passthrough completed
         } else if (prepared && prepared.resetAfterSuccess) {
             const [toClient, toObserve] = responseBody.tee();
             const observed = observeResponsesTerminalState(toObserve, prepared.stream);
@@ -2557,6 +2595,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 );
             } else {
                 await pipeThrough(toClient, res);
+                completion.done = true; // #8970: raw passthrough completed
             }
             const terminal = await observed;
             if (terminal === "completed") {
@@ -2571,6 +2610,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // same rationale as the SSE branch below).
             const p = prepared;
             await pipePluginJsonlWithStrip(responseBody, res, undefined, (msg) => log("info", `[${p.session.id}] ${msg}`));
+            completion.done = true; // #8970: JSONL strip has no reply hook
         } else if (
             prepared &&
             prepared.stream &&
@@ -2654,6 +2694,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             await pipePluginJson(responseBody, res, undefined, prepared.protocol, undefined, undefined, undefined, reply);
         } else {
             await pipeThrough(responseBody, res);
+            completion.done = true; // #8970: raw passthrough completed
         }
         // #2347: the raw-SSE dump is finished in the safety-net finally below —
         // an inline await here would be skipped when a pipe rejects.
@@ -2988,6 +3029,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 // content (not a side field); the host strips it when rendering.
                 const acpCitationTag = reply?.citation();
                 if (acpCitationTag != null && acpCitationTag !== "") prependAcpTagToWire(json, prepared.protocol, acpCitationTag);
+                // #9036: append the wire anchor (the reply's LAST booked ledger
+                // row, ANY content type) so the client's echoed body gives the
+                // incremental probe a fork point that tracks the ledger — a
+                // tool-call / reasoning ending included. Same record-time
+                // discipline as the citation tag; a frame this codec does not
+                // recognise simply does not carry the anchor (no corruption).
+                const egressAnchor = reply?.anchorTag();
+                if (egressAnchor != null) appendAnchorToWire(json, prepared.protocol, egressAnchor);
                 res.end(JSON.stringify(json));
             } catch (err) {
                 // #8856 (review P2-3): the owner's citation-tag assertion is a hard

@@ -30,6 +30,7 @@
 | msgid 三件套:`pluginLaneServerHistory` / `pluginMsgIdIncremental` / `pluginFullResendWatermark` | `pluginFullResendWatermark` **2026-11-29 回退为 0**(#7960 事故);另两项仍 GA(缺省 100);条目保留作退出 | 硬编码开的行为 | egressPlane GA（默认翻 100，待 owner 决定）+ 三个条目各自重新 GA 且至少一个版本期间零事故回滚 → 删注册表条目(硬编码开) | #7064 §8、#5469;默认翻 100 待 owner 决定;watermark 重新 GA 以漂移检测扩宽为前提(PR #7962 只覆盖 tool 配对形状) |
 | D-lane `snapshotRender` | **尚未 GA**(缺省 0)。服务*未 arm* 的插件会话;egress-on 轮次按构造绕过它(`snapshot-render.ts:529`) | egress op log(等每个插件会话都能 arm) | 全部满足才算:D-lane 才会对插件轮次不可达、才可退役——egressPlane 全量稳定 · 所有盖章宿主默认 pin · side 请求例外关闭。**不属于本 PR。** | #3756 vs 讨论 #7439 |
 | 注册表键 `egressOpLog` / `egressServeLog` | **已退役键**(设了只告警) | `egressPlane` | 无(条目已删;告警留到市面配置文件确认干净) | #7439 系列 |
+| 内核 `acp_flow` 传输占位符(egress 平面 codec 铸造) | **铸造已退役**(issue #8949,2026-12-20):egress 平面上四个 wire codec 不再铸造 `acp_flow` id——无 id 行以 `""` 出生,宿主入 flow 盖成 `r<rid>` 后才进内核;内核 tripwire 占位符分支删除(`""` 行被 skip,h_ 故障保留),记录腿把无身份行当**出生**处理(#8953 point-3 硬故障删除) | `""` + 入 flow 盖戳(`withServerRowId`,`src/server/egress-lane-io.ts`);`FLOW_PLACEHOLDER_RE` 在内核里纯粹作为 legacy 数据形态检测保留 | 宿主各消费者里的识别臂(msgid 降级/stamp backstop/迁移豁免/fold-reconcile 锚跳过,`src/storage/egress-record.ts`、`src/storage/store.ts`、`src/cache-ledger.ts`、`src/fold-reconcile.ts`)随 pre-#8949 行的物理 DROP 批次退役 | issue #8949;`tests/issue8949-acp-flow-retirement.test.ts` |
 
 ## 为什么"保留条目"是 GA 的默认形态
 

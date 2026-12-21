@@ -2927,18 +2927,17 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // pipeline — dropping it is a separate follow-up, not this PR.
     const INC_PENDING_TTL_MS = 30_000; // matches omp-native / opencode-native
     const incPendingAcks = new Map<string, { sid: string; url: string; messages: IncrementalWireMessage[]; system: unknown; base: string; at: number }>();
-    // #8187: the shared new-Envelope SDK (same instance state as pi) — base/
-    // append cmd, x-bili-ack bookkeeping, minimal-body build. Bail reasons
-    // (unsupported wire, walker failure, reanchor) degrade to the legacy
-    // x-bili-msg-ids stamp below, byte-identical to before — and log once
-    // per (session, reason) via logDshEnvelopeBail (gate-off bails stay
-    // silent steady-state; see the scoping note at the stamp site).
-    // #8753: dsh runs one-shot per turn (`dsh headless --session-id`), so the
-    // in-memory ack boundary dies with the process — that no longer matters:
-    // the base lives on the SERVER (sessions.egress_base_rid) and a restarted
-    // turn sends its whole branch as cmd "base", which the server resolves in
-    // that same request. The host-side boundary persistence this used to need
-    // (dsh-envelope-acks/) is gone.
+    // #8187 → #8994: the shared attach SDK is now stateless [anchor+delta]
+    // (the anchor lives on the conversation's res tag — no base/append cmd,
+    // no ack bookkeeping, no minimal-body build). Bail reasons (unsupported
+    // wire, walker failure) degrade to the legacy biliMsgIds full-resend
+    // stamp below — and log once per (session, reason) via logDshEnvelopeBail.
+    // #8753 → #8994: dsh runs one-shot per turn (`dsh headless --session-id`),
+    // so the in-memory ack boundary dies with the process — that no longer
+    // matters: the anchor is resolved server-side from the recorded ledger,
+    // and a restarted turn's whole branch re-anchors in that same request.
+    // The host-side boundary persistence this used to need (dsh-envelope-acks/)
+    // is gone.
     const dshEnvelope = createEnvelopeAttach();
     // 2026-12-04 review (PR #8225): the pre-attach bails used to ride the
     // legacy lane SILENTLY — a gate-on session whose id seam cannot prove
@@ -3190,19 +3189,17 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // it rides there — suppression is a per-WIRE decision, not a
         // per-session one.
         const fmt = detectWireFormat(parsed);
-        // #8187 + 4-LANE (2026-12-04 owner ruling): new-Envelope attempt —
-        // the shared SDK walks the SAME wire (all four: openai/anthropic/
-        // google/responses) and decides create/append from the ledger ack
-        // state. On success the request ships the minimal body (envelope
-        // field only; system content rides x_bili_system from the wire's own
-        // system carrier). On ANY pre-attach bail the legacy x-bili-msg-ids
-        // stamp below runs untouched — byte-identical to pre-envelope.
+        // #8994: the [anchor+delta] attach — the shared walker walks the SAME
+        // wire (all four: openai/anthropic/google/responses) and stamps the
+        // res anchor + delta entries over the conversation. On success the
+        // request ships the anchored body. On ANY pre-attach bail the legacy
+        // biliMsgIds full-resend stamp below runs untouched.
         // Scoping note (2026-12-04 review): the no-fallback ruling banned the
-        // SILENT post-400 lane switch (a malformed envelope must retry its
-        // wire loudly); this is a different, pre-existing case — a turn the
-        // SDK cannot prove ids for rides the legacy channel, which the
-        // server still supports. Such bails log once per (session, reason)
-        // instead of going quiet.
+        // SILENT post-400 lane switch (a malformed attach must retry its wire
+        // loudly); this is a different, pre-existing case — a turn the walker
+        // cannot prove ids for rides the legacy channel, which the server
+        // still supports. Such bails log once per (session, reason) instead
+        // of going quiet.
         if (fmt !== undefined) {
             const convKey = fmt === "google" ? "contents" : fmt === "responses" ? "input" : "messages";
             const env = dshEnvelope.attach(
@@ -3214,7 +3211,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 init.body = JSON.stringify(env);
                 if (envelopeStampedFor !== attr.sid) {
                     envelopeStampedFor = attr.sid;
-                    persistClientEvent(`dsh-envelope-new: switched to new Envelope (x_bili_env) on ${fmt} wire — legacy msg-id stamp disabled for this session`);
+                    persistClientEvent(`dsh-incremental: forwarding [anchor+delta] on ${fmt} wire — no envelope; legacy msg-id stamp disabled for this session`);
                 }
                 return;
             }
