@@ -58,7 +58,7 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
-import { EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER, rebuildAppendPrefix, restampTailCores } from "./envelope.js";
 import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
@@ -545,7 +545,7 @@ export async function prepareResponses(
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: egressIncrActive });
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -785,6 +785,8 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
+                    // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
+                    incrementalResend: egressIncrActive,
                     // #8856: the citation tag is minted at record time
                     // (stampEgressOpCitations in the storage layer) — the
                     // conversation goes in as-is; the old serve-time stamper
@@ -996,6 +998,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // half-built body (rebuiltInput would stay the null-marker, forwarding
         // input: null). Also revives the round-4 wire-rebuild throw above.
         if (err instanceof IncrementalResendError) throw err;
+        // #9021 (rule 0): a corrupt ledger point is a server-side record
+        // regression — propagate it loudly, not warn-and-keep-going (which
+        // would silently drop the turn rows). Mirrors prepare-openai.ts.
+        if (err instanceof EgressStateCorruptError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         // #8966 F-C: an ENGAGED incremental turn never decoded the client body
         // into rebuiltInput (parsed.input is the null-marker at the time

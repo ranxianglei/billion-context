@@ -7,7 +7,7 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, appendEgressTurnBatch, mintEgressResTag } from "../storage/egress-record.js";
+import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, EgressStateCorruptError, appendEgressTurnBatch, mintEgressResTag } from "../storage/egress-record.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { egressPlaneGateOn } from "../knobs.js";
@@ -332,10 +332,13 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             try {
                 appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger });
             } catch (err) {
-                // CAS moved / corrupt batch: the turn's rows re-record via the
-                // next echo (the existing self-heal class). A speculative res
-                // wire tag minted earlier is left dangling — same class as a
-                // save() flush failure.
+                // #9021 (rule 0): a corrupt ledger point at finalize time is
+                // critical req-row history — propagate it (mirrors the save()
+                // flush above), not suppress into a silent loss. CAS-moved
+                // (concurrent write) still self-heals: the turn's rows re-record
+                // via the next echo. A speculative res wire tag minted earlier is
+                // left dangling — same class as a save() flush failure.
+                if (err instanceof EgressStateCorruptError) throw err;
                 deferredSuppressed = true;
                 loggerLog("warn", `[egress] deferred finalize flush failed (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
             }
@@ -509,6 +512,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 });
                             } catch (flushErr) {
                                 if (flushErr instanceof EgressInvariantFaultError) throw flushErr;
+                                // #9021 (rule 0): the deferred REQ batch is critical
+                                // history — a corrupt ledger point at flush time must
+                                // propagate, not be suppressed into a silent req-row
+                                // loss (the #9021 symptom itself).
+                                if (flushErr instanceof EgressStateCorruptError) throw flushErr;
                                 deferredSuppressed = true;
                                 view = [];
                                 loggerLog("warn", `[egress] deferred req flush failed (session=${session.id}): ${flushErr instanceof Error ? flushErr.message : String(flushErr)} -- res not booked alone`);

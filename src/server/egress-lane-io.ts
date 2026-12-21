@@ -48,7 +48,7 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
@@ -559,6 +559,11 @@ export function recordEgressTurnSafely(
           *  egressTruncationRids). Forwarded to recordEgressTurn so the armed
           *  U-gate exempts the kernel's own truncation by provenance. */
         truncatedRids?: ReadonlySet<number>;
+        /** #9021: the incremental-resend arm re-records ledger seed rows the
+          *  session already owns; forwarded to recordEgressTurn so the fork
+          *  cutoff does not reject them (which re-mints each seed row every
+          *  turn and bloats the ledger). */
+        incrementalResend?: boolean;
         /** #8970: passed straight to recordEgressTurn — when present, the
           * append is DEFERRED (the batch is buffered as the turn's pending;
           * save() flushes it at res-done). */
@@ -579,6 +584,7 @@ export function recordEgressTurnSafely(
             reanchor: args.reanchor,
             chainDeclared: args.chainDeclared,
             truncatedRids: args.truncatedRids,
+            incrementalResend: args.incrementalResend,
             deferTo: args.deferTo,
         });
     } catch (err) {
@@ -599,6 +605,12 @@ export function recordEgressTurnSafely(
             throw new EnvelopeRejectError(sessionId, "chain_anchor_unresolved", err.message);
         }
         if (err instanceof EgressInvariantFaultError) {
+            throw err;
+        }
+        // #9021 (rule 0): a corrupt ledger point is a server-side record
+        // regression — propagate it loudly (500). A warn-and-keep-going here
+        // would silently drop the turn rows from the ledger.
+        if (err instanceof EgressStateCorruptError) {
             throw err;
         }
         if (err instanceof EgressConcurrentWriteError) {
@@ -713,7 +725,7 @@ export function stampEgressRids(
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
-    opts?: { reanchor?: boolean },
+    opts?: { reanchor?: boolean; incrementalResend?: boolean },
 ): BiliMessage[] {
     // #8908: the speculative full structural diff that used to live here is
     // retired. rid allocation is now the per-row pass in ingressEgressRows —
@@ -777,7 +789,7 @@ export function ingressEgressRows(
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
-    opts?: { reanchor?: boolean },
+    opts?: { reanchor?: boolean; incrementalResend?: boolean },
 ): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
     // #9029: fail closed when the view cannot be read. A view that cannot be
@@ -811,7 +823,14 @@ export function ingressEgressRows(
     }
     const forceRetire =
         opts?.reanchor === true && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
-    const cut = st.getEgressBaseRid?.(sessionId) ?? undefined;
+    // #9021: the incremental-resend arm (#8966) replays the session's OWN
+    // ledger seed rows (rebuilt from the recorded bytes) — the same "server
+    // re-recording its own view" category the compress fold is exempted under
+    // (recordEgressTurn matchCutoffRid). The ack watermark (egress_base_rid)
+    // lags a raw-client resend that never acks, so the fork cutoff would
+    // reject every seed row's bind and re-mint it to a fresh rid each turn
+    // (ledger bloat -> stale anchor). Skip the cutoff for the incremental arm.
+    const cut = opts?.incrementalResend === true ? undefined : (st.getEgressBaseRid?.(sessionId) ?? undefined);
     // #9014: the cutoff row's view position (undefined when it is not in the
     // live view — retired — and the numeric compare is the fallback below).
     const cutPos = cut !== undefined && cut >= 1 ? livePosByRid.get(cut) : undefined;
@@ -824,7 +843,9 @@ export function ingressEgressRows(
         // produce a row for are left untouched.
         if (!row || row.msgid === EGRESS_SYSTEM_MSGID) return m;
         let n: number;
-        const bindRid = forceRetire ? undefined : (row.declaredRid ?? row.rid);
+        // #9021: server-issued r<rid> first (sole numbering authority, #9030),
+        // declared tag only as the id-less fallback — mirrors upsertEgressRows.
+        const bindRid = forceRetire ? undefined : (row.rid ?? row.declaredRid);
         const existing = bindRid !== undefined && bindRid >= 1 ? liveByRid.get(bindRid) : undefined;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
             // Same guards as upsertEgressRows — #9013: the rid IS the identity
@@ -1008,6 +1029,16 @@ export function recordEgressReply(
         if (err instanceof EgressInvariantFaultError) {
             log?.("error", `[egress] reply record FAILED the citation-tag assertion (session=${sessionId}): ${err.message}`);
             throw err;
+        }
+        // #9021 (rule 0) + #8920: a corrupt ledger point on the reply shadow
+        // lane is observable but best-effort. #8920 makes the reply path never
+        // break the response, and the only caller swallows everything but
+        // EgressInvariantFaultError — so a rethrow here would be dead code over
+        // a zero-log silent drop (worse than master). Log loudly instead: the
+        // drop is never silent, and the response is never broken.
+        if (err instanceof EgressStateCorruptError) {
+            log?.("error", `[egress] reply record: corrupt ledger point (session=${sessionId}) — reply row dropped (best-effort, #8920): ${err.message}`);
+            return false;
         }
         log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
         return false;

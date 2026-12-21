@@ -476,9 +476,18 @@ export function rekeyWindowCores(
         const n = counts.get(base) ?? 0;
         counts.set(base, n + 1);
         const wi = (c as { wireIndex?: number }).wireIndex;
+        // #9021: an ID-LESS row (base === "") must stay ID-LESS. Minting a
+        // positional "_N" suffix here (e.g. "_1") leaks a HOST-LOCAL placeholder
+        // past ingress: withServerRowId only rewrites "", h_ and acp_flow ids, so
+        // "_1" survives into the kernel, where assignRefs keys the ref map BY ID
+        // and REUSES m00006 for every later "_1" across turns — two different
+        // tool results (call_t2 vs call_t4) then bind the SAME ledger row (rid 6)
+        // and the armed U-gate faults. Leaving base==="" empty lets ingress stamp
+        // a fresh, unique r<rid> per row (the egress plane's numbering authority).
+        // Non-empty bases (content-hash clusters) keep the _N disambiguation.
         out.push({
             ...c,
-            id: n === 0 ? base : `${base}_${n}`,
+            id: base === "" ? "" : (n === 0 ? base : `${base}_${n}`),
             ...(wi !== undefined ? { wireIndex: wi + k } : {}),
         } as CoreMessage);
     }

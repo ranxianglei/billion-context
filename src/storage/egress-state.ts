@@ -846,9 +846,12 @@ export function upsertEgressRows(
         // carrier (it sits beside the old booked row until the next fold retires
         // that row), never an accumulation — the #9003 loop needs a re-MINT every
         // turn, and the sync backfill ends that after one turn.
-        // Bind by rid: the declared acp tag first, else the server-issued
-        // r<rid> the ingress stamped. No rid → the row enters fresh (I).
-        const bindRid = r.declaredRid ?? r.rid;
+        // Bind by rid: the SERVER-ISSUED r<rid> first (the rid IS the sole
+        // numbering authority — #9030), the declared acp tag only as fallback
+        // for id-less rows. Binding by the tag first lets a re-minted/divergent
+        // tag (id r2 tagged m00003) bind the WRONG ledger row (#9021); the
+        // server-stamped id is the row's real address.
+        const bindRid = r.rid ?? r.declaredRid;
         const existing = bindRid !== undefined && bindRid >= 1 ? prevByRid.get(bindRid) : undefined;
         let bound = false;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
@@ -919,13 +922,24 @@ export function upsertEgressRows(
         // bind. A row with no rid at all (kernel output) allocates above the
         // frontier.
         let insRid: number;
-        if (existing === undefined && typeof r.rid === "number" && r.rid >= 1) {
+        // #9021: the stamped rid STANDS only if NO live prev row and NO row already
+        // bound this pass carries that number. The old check keyed on
+        // `existing === undefined` where `existing` was looked up by bindRid
+        // (the declared tag), so a row whose stamped rid collided with a DIFFERENT
+        // live row stood the colliding number → egressReplay "duplicate row id" →
+        // the whole req batch was soft-dropped (silent history loss). Reallocate
+        // above the frontier instead.
+        if (existing === undefined && typeof r.rid === "number" && r.rid >= 1
+                && !prevByRid.has(r.rid) && !consumed.has(r.rid)) {
             insRid = r.rid;
             if (insRid > rid) rid = insRid;
         } else {
             insRid = ++rid;
         }
         r.rid = insRid;
+        // #9021 (NIT-1): claim the number so a SECOND row stamped with the same
+        // rid this pass cannot fresh-I it too (egressReplay would see a duplicate).
+        consumed.add(insRid);
         const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
         if (r.role !== undefined) ins.role = r.role;
         if (r.partNum !== undefined) ins.partNum = r.partNum;
