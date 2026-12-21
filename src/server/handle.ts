@@ -94,6 +94,7 @@ import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js"
 import { handleIncrementalTurn, handleIncrementalProbe, incrementalTurnBodyShape, incrementalTurnsEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_PATH } from "../incremental-lane.js";
 import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
 import { inspectProtocolHeaders, protocolGuardApplies } from "./protocol-guard.js";
+import { inspectEnvelopeRetirement } from "./envelope.js";
 import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
@@ -387,6 +388,25 @@ async function handleRequest(
     // traffic falls through to the proxy pipeline below.
     await handleAdminRoute(req, res, adminCtx);
     if (res.writableEnded) return;
+
+    // RETIRED-PROTOCOL GUARD (#8994/#9011): the x-bili-env envelope wire
+    // protocol is retired. A request that still carries any envelope surface —
+    // the x-bili-ack / x-bili-env-fault headers (both response-only, with no
+    // consumer on a request) — is a stale or misbehaving client; reject it hard
+    // with a "retired" error before the protocol guard and every relay path, so
+    // no envelope traffic slips through.
+    const retiredHeaders = inspectEnvelopeRetirement(req.headers, null);
+    if (retiredHeaders.length > 0) {
+        log("warn", `envelope-retirement: rejecting request carrying retired envelope header(s): ${retiredHeaders.join(", ")}`);
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+            error: {
+                type: "invalid_request_error",
+                message: `the x-bili-env envelope protocol has been retired (#8994/#9011) and is no longer accepted; this request carries retired envelope header(s): ${retiredHeaders.join(", ")}`,
+            },
+        }));
+        return;
+    }
 
     // Egress-plane protocol guard: when the egress plane is on, a plugin-lane
     // request must stay on the plugin-lane header surface (the [anchor+delta]
@@ -1231,6 +1251,24 @@ async function handleRequest(
     const throttleModel = v1Model ?? googleModel ?? vertexModel ?? bodyModel;
     if (parsed !== null) {
         const p = typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+        // RETIRED-PROTOCOL GUARD (#8994/#9011): reject a request whose body still
+        // carries the retired envelope fields (x_bili_env / x_bili_system). This
+        // sits before the verbatim-relay (which would only scrub them) and before
+        // any lane consumes the body, so a stale client gets a hard "retired" 400
+        // instead of a silently-dropped field. (header envelope surface is already
+        // rejected earlier, so this scan only ever reports body fields.)
+        const retiredFields = inspectEnvelopeRetirement(req.headers, parsed);
+        if (retiredFields.length > 0) {
+            log("warn", `envelope-retirement: rejecting request carrying retired envelope field(s): ${retiredFields.join(", ")}`);
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+                error: {
+                    type: "invalid_request_error",
+                    message: `the x-bili-env envelope protocol has been retired (#8994/#9011) and is no longer accepted; this request carries retired envelope field(s): ${retiredFields.join(", ")}`,
+                },
+            }));
+            return;
+        }
         // Per-lane vendor conversation field: openai/anthropic = `messages`,
         // responses = `input`, google = `contents` (a string input is also a
         // valid responses body — the shape check below treats a string value

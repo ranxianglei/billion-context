@@ -39,6 +39,35 @@ import type { EgressBlockSnapshot } from "../storage/egress-block.js";
 export const ENV_ACK_HEADER = "x-bili-ack";
 export const ENV_FAULT_HEADER = "x-bili-env-fault";
 
+/** RETIRED-PROTOCOL GUARD (#8994/#9011 retired the x-bili-env envelope wire
+ *  protocol). Pure probe — returns the names (sorted) of any retired envelope
+ *  surface a request still carries, so the request gate can reject it with a
+ *  hard "retired" error instead of silently dropping the field. No gating, no
+ *  I/O here.
+ *
+ *  Surface checked (the complete envelope footprint):
+ *    - request headers `x-bili-ack` / `x-bili-env-fault` (both are RESPONSE
+ *      headers — a request carrying them has no consumer);
+ *    - body fields `x_bili_env` / `x_bili_system`.
+ *  Other x-bili-* headers (plugin-lane markers, pf watermark, hop/tunnel, ...)
+ *  are NOT part of the envelope and are never flagged here. */
+export function inspectEnvelopeRetirement(
+    headers: Record<string, string | string[] | undefined>,
+    parsedBody: unknown,
+): string[] {
+    const found: string[] = [];
+    for (const key of Object.keys(headers)) {
+        const lower = key.toLowerCase();
+        if (lower === ENV_ACK_HEADER || lower === ENV_FAULT_HEADER) found.push(lower);
+    }
+    if (parsedBody !== null && typeof parsedBody === "object" && !Array.isArray(parsedBody)) {
+        const body = parsedBody as Record<string, unknown>;
+        if ("x_bili_env" in body) found.push("x_bili_env");
+        if ("x_bili_system" in body) found.push("x_bili_system");
+    }
+    return found.sort();
+}
+
 /** The reject class the lane catch rethrows and the server funnel maps to
  *  a hard 400 (x-bili-env-fault header). The `envelope_*` fault values are
  *  wire-visible and kept for compatibility (an older server may still emit
