@@ -71,7 +71,7 @@ export const INCR_MAX_TAIL_ELEMENTS = 2048;
  * res tags on its FIRST turn, against an empty ledger — is handled by the
  * bootstrap guard in `tryAssembleIncrView`, not here.
  */
-export interface InternalFallbackLane {
+interface InternalFallbackLane {
     /** ZCode memory-worker marker present (zcodeMemory !== undefined). */
     readonly zcodeMemory: boolean;
     /** The plugin lane degraded to a zombie mid-demotion (#2155 self-heal). */
