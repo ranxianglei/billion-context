@@ -709,6 +709,56 @@ export function isZcodeAuxRequest(headers: Record<string, string | string[] | un
     return ZCODE_AUX_QUERY_SOURCES.has(source);
 }
 
+// #8982: CodeBuddy auxiliary (sidecar) identification via the client's OWN
+// categorical declaration — the x-agent-purpose header. CodeBuddy stamps EVERY
+// model call with a purpose (resolveAgentPurposeHeader); the values below are
+// exactly its AUXILIARY_PURPOSES + compaction-purpose sets (the client's own
+// "this is not the main conversation" classification, dist enum W e7/te). The
+// main-conversation purposes (conversation / conversation:compact / automation,
+// plus the custom_agent:/mod: prefixes) are deliberately NOT listed — they stay
+// on the main lane. Same trust tier as zcode's x-zcode-query-source: the header
+// value IS the identification, the main-turn paths can never emit an allowlisted
+// value.
+//
+// Why this closes a gap (vs the existing x-compaction clause): CodeBuddy keys
+// every request of a session with the SAME X-Conversation-ID (session.id), and
+// bili keys its session by that header (identity-codebuddy.ts). The compaction
+// request was already caught via x-compaction; the OTHER auxiliary purposes —
+// title (conversation_topic), handoff_summary, side_question, view_image,
+// memory_*, insights, prompt_hook, suggestion, the classifier/reviewer calls —
+// reuse the main conversation id too, so without this clause they land on the
+// main session and overwrite its usage/model/snapshot. Per-value evidence:
+// verify-closed source analysis of @tencent-ai/codebuddy-code 2.191.3
+// (dist/codebuddy-lite-wb.mjs enum W). Subagents are already separated by their
+// own X-Conversation-ID + X-Parent-Conversation-ID, so they are not this clause's
+// concern.
+const CODEBUDDY_AUX_PURPOSES: ReadonlySet<string> = new Set([
+    "summary",
+    "handoff_summary",
+    "webfetch",
+    "conversation_topic",
+    "memory_selection",
+    "insights",
+    "prompt_hook",
+    "agent_instructions",
+    "prompt_suggestion",
+    "memory_extraction",
+    "auto_mode_classifier",
+    "security_reviewer",
+    "content_security_reviewer",
+    "context_summary_pre_message",
+    "side_question",
+    "view_image",
+    "context_compact",
+    "context_summary_max_token",
+]);
+
+export function isCodebuddyAuxPurpose(headers: Record<string, string | string[] | undefined>): boolean {
+    const purpose = headers["x-agent-purpose"];
+    if (typeof purpose !== "string") return false;
+    return CODEBUDDY_AUX_PURPOSES.has(purpose);
+}
+
 // #9000: header-only auxiliary (sidecar) identification — the client's OWN wire
 // headers, the same trust tier as the roster, no body shape. The streaming gate
 // (body-stream.ts evaluateStreamCandidate) uses it to keep side traffic out of the
@@ -735,6 +785,11 @@ export function isAuxiliarySidecarByHeaders(headers: Record<string, string | str
     // CodeBuddy: the compaction request itself carries x-compaction (deliberately
     // NOT x-context-compacted, which marks an ordinary post-compaction MAIN turn).
     if (nonEmpty("x-compaction")) return true;
+    // CodeBuddy: the client's own auxiliary-purpose declaration (title,
+    // summary, side_question, view_image, memory_*, the classifier/reviewer
+    // calls). Main-conversation purposes never emit these values, so this is
+    // sidecar-specific. (#8982)
+    if (isCodebuddyAuxPurpose(headers)) return true;
     return false;
 }
 
