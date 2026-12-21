@@ -10,9 +10,8 @@
 // real last row.
 //
 // Covers: the anchor codec (render/scan/resolve, strict forms, fail-closed),
-// the probe's anchor-vs-res-tag candidate choice (anchor wins when later,
-// res tag wins when later — the interrupted-partial-row edge keeps master's
-// behaviour), the JSON non-streaming append, the handoff-reply anchorTag
+// the probe's anchor-only fork point (the res-tag fallback is retired — rule 0;
+// an un-anchored res tag is ignored), the JSON non-streaming append, the handoff-reply anchorTag
 // (last booked row, ANY content type), and the kernel loop's wire order
 // (anchor between the reply body and the upstream's terminal [DONE]).
 
@@ -111,7 +110,7 @@ test("resolveLastAnchor: only the LAST candidate is inspected; malformed/short r
     const tag = renderAnchorTag(5);
     const bytes = Buffer.from('x'.repeat(10) + tag);
     const read = (off: number, len: number) => bytes.subarray(off, Math.min(off + len, bytes.length));
-    // no candidates => no anchors (the probe falls back to res tags)
+    // no candidates => no anchors (the probe returns null -> full parse; the res-tag fork is retired)
     assert.deepEqual(resolveLastAnchor([], bytes.length, read), []);
     // well-formed single anchor
     assert.deepEqual(resolveLastAnchor([10], bytes.length, read), [{ rid: 5, pos: 10 }]);
@@ -174,11 +173,12 @@ test("probe: a pure anchor body (no res tag anywhere) arms on the anchor", () =>
     assert.equal(r.hit.anchorIndex, 1);
 });
 
-test("probe: a LATER res tag than the anchor wins — the interrupted-partial edge keeps master's behaviour", () => {
-    // An interrupted immediate-path turn left a partial booked row + a wire
-    // res tag but NO anchor (save() never ran). The echoed body's last res tag
-    // is newer than the last anchor => the probe forks at the res tag, exactly
-    // as master did. No new 500 class is introduced by the anchor.
+test("probe: a LATER un-anchored res tag is IGNORED — the probe forks at the anchor (rule 0: the interrupted-partial edge is discarded, the client re-sends)", () => {
+    // An interrupted turn's partial row was NEVER booked (deferred booking failed
+    // => the row is discarded and the client re-sends on the next request). Its
+    // wire res tag carries NO anchor; the probe ignores it and forks at the last
+    // real anchor. The res-tag fallback that used to fork here is retired — rule 0
+    // (no fallback for a fallback: it buries deep, hard-to-surface bugs).
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: "older reply" + renderAnchorTag(3) },
@@ -187,8 +187,27 @@ test("probe: a LATER res tag than the anchor wins — the interrupted-partial ed
     ]);
     const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
     assert.ok(r !== null);
-    assert.equal(r.hit.anchorRid, 7, "the later res tag wins over the older anchor");
-    assert.equal(r.hit.anchorIndex, 3);
+    assert.equal(r.hit.anchorRid, 3, "the probe forks at the anchor; an un-anchored res tag is ignored");
+    assert.equal(r.hit.anchorIndex, 1);
+});
+
+test("probe: a res tag with NO anchor anywhere -> null (the res-tag fork fallback is retired, rule 0)", () => {
+    // The first-turn / interrupted case from the ruling: a partial row that
+    // booked its res tag but NEVER minted an anchor (deferred booking failed,
+    // the row is discarded, the client re-sends next request). With the res-tag
+    // fork fallback retired the probe must NOT fork at the res tag -- it returns
+    // null and the server full-parses. A conditional revival
+    // (`if (!lastAnchor && lastTag) fork at lastTag`) would pass every other
+    // test in this suite yet break here -- this is the regression guard.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(7, "partial") },
+        { role: "user", content: "third" },
+    ]);
+    assert.equal(
+        probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }),
+        null,
+        "res tag present but no anchor anywhere -> null, never fork at the res tag");
 });
 
 test("probe: anchor quotes are rejected by the same uniqueness + role gates as res tags", () => {

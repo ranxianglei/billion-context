@@ -35,7 +35,7 @@ import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
-import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
+import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
 import { preferKiroConversationIdentity } from "../kiro.js";
 import { personaConversationOrder, type SessionOrderResolution } from "../session-resolve.js";
 
@@ -55,7 +55,7 @@ import { resetThreadTailTracking } from "./thread-tracking.js";
 import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
-import { consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
+import { comparableHistory, consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
 import { evaluateChain, extractChainCarriers } from "../chain-checkpoint.js";
 import { BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, isLoopbackAddress, normalizeUpstreamOrigin, provenCompletionReserve, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, type WireProtocol } from "../util.js";
@@ -70,7 +70,7 @@ import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoMo
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
+import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
@@ -1027,7 +1027,7 @@ async function handleRequest(
         // present, unique, and a server-reply element.)
         // B#1: countTokens is a consumer of the (possibly synthesized) body
         // that the other deferred-body consumers already exclude; a >1MiB
-        // countTokens body carrying an echoed res tag would otherwise arm the
+        // countTokens body carrying a wire anchor would otherwise arm the
         // probe and hand prepareCountTokens a messages:null synth (count~0 or
         // an upstream 400). Keep countTokens on the legacy full parse.
         if (!bodyParseDeferred && protocol !== null && !countTokens) {
@@ -1069,7 +1069,29 @@ async function handleRequest(
     if (!featureEnabled("passDshExtensions")) parsed = withoutDshClientExtensions(parsed);
     // Capture the raw-wire verdict before unwrapping or preparing can mutate
     // parsed. Only these scalars are needed for the post-forward bookkeeping.
-    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, streamed?.wireHash) : undefined;
+    // #8966 deferred arm: `parsed` is the synth marker (conversation array =
+    // null), so preparePluginWireMetadata cannot read comparability off it.
+    // Compute the verdict from the real wire's delta element spans — the
+    // post-anchor tail; the pre-anchor head is the already-booked ledger prefix
+    // (vetted when it arrived as a tail in an earlier turn) — and hand it over
+    // as the deferred override.
+    let incrComparable: boolean | undefined;
+    if (incrHit !== undefined) {
+        try {
+            const deltaEls: unknown[] = [];
+            for (const span of incrHit.elementSpans.slice(incrHit.anchorIndex + 1)) {
+                deltaEls.push(JSON.parse(incrHit.body.sliceText(span.start, span.end)));
+            }
+            incrComparable = comparableHistory(deltaEls);
+        } catch (err) {
+            // #9044: a delta element we cannot parse means we cannot certify this
+            // turn as text-comparable — fail closed (the fork gate refuses) rather
+            // than guess, and log so the degradation is not silent.
+            log("warn", `[incr-comparable] delta element parse failed (${err instanceof Error ? err.message : String(err)}) — treating the turn as non-comparable (fail-closed, #9044)`);
+            incrComparable = undefined;
+        }
+    }
+    const rawWireMetadata = protocol ? preparePluginWireMetadata(bodyBuffer, parsed, streamed?.wireHash, incrComparable) : undefined;
     // Only Claude Code answers the decline by dropping threads. It defers MCP tools behind tool
     // search, so its bili MCP registration (keyed by its session id) counts when the tools are off the wire.
     const ccSessionId = req.headers["x-claude-code-session-id"];
@@ -1669,12 +1691,23 @@ async function handleRequest(
         const anthropicSignal = protocol === "anthropic"
             ? conversationSignalAnthropic(parsed as AnthropicRequestBody, convHeader)
             : "";
+        // #8982 kimi: the anthropic lane carries no conversation header, but
+        // kimi stamps the session id into the body (metadata.user_id = cacheKey
+        // = sessionId) plus X-Msh-Client-Metadata.agent_role. Promote the body
+        // id for main roles only — subagents share the parent's sessionId, so
+        // they keep the content fingerprint (already distinct per task). Gated
+        // on the kimi-specific header → no other anthropic client is affected.
+        const kimiBodyUserId = protocol === "anthropic" && !convHeader
+            ? kimiMetadataUserId(req.headers, parsed)
+            : undefined;
         const anthropicIdentity = protocol === "anthropic"
             ? preferZedThreadIdIdentity(
                   preferPromptCacheKeyIdentity(
                       convHeader
                           ? { value: anthropicSignal, source: "header" as const, clientProvided: true }
-                          : { value: anthropicSignal, source: "content-fingerprint" as const, clientProvided: false },
+                          : kimiBodyUserId
+                              ? { value: kimiBodyUserId, source: "metadata-session" as const, clientProvided: true }
+                              : { value: anthropicSignal, source: "content-fingerprint" as const, clientProvided: false },
                       parsed as { prompt_cache_key?: unknown },
                   ),
                   zedThreadId,
@@ -1813,6 +1846,11 @@ async function handleRequest(
         const gooseSingleShotSidecar = hasNonEmptyHeader(req.headers, "agent-session-id")
             && isDshSingleShotSidecar(protocol, parsed);
         const codebuddyCompactionSidecar = hasNonEmptyHeader(req.headers, "x-compaction");
+        // #8982: CodeBuddy's other auxiliary purposes (title/summary/side_question/
+        // view_image/memory_*/classifier/reviewer/non-compaction context-summary)
+        // reuse the main X-Conversation-ID; the client declares them via
+        // x-agent-purpose. Same raw-key/anchor discipline as the compaction clause.
+        const codebuddyAuxSidecar = isCodebuddyAuxPurpose(req.headers);
         const opencodeTitleSidecar = isOpencodeTitleRequest(protocol, parsed)
             && (typeof req.headers["user-agent"] === "string"
                 && req.headers["user-agent"].startsWith("opencode/"));
@@ -1862,6 +1900,7 @@ async function handleRequest(
                  || mcodeTitleSidecar || mcodeOneShotSidecar
                  || gooseSingleShotSidecar
                  || codebuddyCompactionSidecar
+                 || codebuddyAuxSidecar
                  || opencodeTitleSidecar
                  || zcodeAuxSidecar
                  || (pluginAgentHeader(req.headers) !== undefined && sideAgent !== "main"
@@ -3323,7 +3362,7 @@ async function handleRequest(
         // the #388 passthrough (kernel state untouched) like every other
         // recognized side request.
         const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
-            || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || opencodeTitleSidecar || zcodeAuxSidecar;
+            || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || codebuddyAuxSidecar || opencodeTitleSidecar || zcodeAuxSidecar;
         // #388/#2157 follow-up: side requests must not touch kernel state under
         // a public-fork receipt either. The receipt's first-request check above
         // has already accepted this request (inherited prefix matched, or live
@@ -3347,7 +3386,7 @@ async function handleRequest(
         // #2500 server-tool utility shape) diverts under a receipt.
         // #2170 measure 1: the decision itself is resolveSideLane() (pure,
         // truth-table-tested); demotedSide ⊆ lane==="side" by construction.
-        const sideLane = resolveSideLane({ countTokens, responsesCompact, protocol, stripApplied: demotedSide, sideIntent, requestAgent, sideLabel: declaredPurpose !== undefined ? `declared purpose=${declaredPurpose} (#6880)` : serverToolUtility ? "server-tool utility call (#2500)" : structuredOutputUtility ? "structured-output utility call (#5073)" : audioOutputUtility ? "audio-output utility call (#6636)" : dshTitleSidecar ? "dsh title-gen sidecar (#2503)" : dshReviewSidecar ? "dsh auto-review sidecar (#4438)" : dshSingleShotSidecar ? "dsh single-shot sidecar (#5656)" : ccTitleSidecar ? "claude-code title-gen sidecar (#5135)" : grokAuxSidecar ? "grok auxiliary sidecar (#6884)" : mcodeTitleSidecar ? "mcode title sidecar (#6884)" : mcodeOneShotSidecar ? "mcode one-shot aux sidecar (#6884)" : gooseSingleShotSidecar ? "goose single-shot sidecar (#6884)" : codebuddyCompactionSidecar ? "codebuddy compaction sidecar (#6884)" : opencodeTitleSidecar ? "opencode title-gen sidecar (#6884)" : zcodeAuxSidecar ? "zcode aux sidecar (#8974)" : undefined });
+        const sideLane = resolveSideLane({ countTokens, responsesCompact, protocol, stripApplied: demotedSide, sideIntent, requestAgent, sideLabel: declaredPurpose !== undefined ? `declared purpose=${declaredPurpose} (#6880)` : serverToolUtility ? "server-tool utility call (#2500)" : structuredOutputUtility ? "structured-output utility call (#5073)" : audioOutputUtility ? "audio-output utility call (#6636)" : dshTitleSidecar ? "dsh title-gen sidecar (#2503)" : dshReviewSidecar ? "dsh auto-review sidecar (#4438)" : dshSingleShotSidecar ? "dsh single-shot sidecar (#5656)" : ccTitleSidecar ? "claude-code title-gen sidecar (#5135)" : grokAuxSidecar ? "grok auxiliary sidecar (#6884)" : mcodeTitleSidecar ? "mcode title sidecar (#6884)" : mcodeOneShotSidecar ? "mcode one-shot aux sidecar (#6884)" : gooseSingleShotSidecar ? "goose single-shot sidecar (#6884)" : codebuddyCompactionSidecar ? "codebuddy compaction sidecar (#6884)" : codebuddyAuxSidecar ? "codebuddy aux sidecar (#8982)" : opencodeTitleSidecar ? "opencode title-gen sidecar (#6884)" : zcodeAuxSidecar ? "zcode aux sidecar (#8974)" : undefined });
         if (sideLane.lane === "side") {
             // #554: the passthrough below skips EVERY input-side guard by design
             // (#388) — a full-history side request over the window is a

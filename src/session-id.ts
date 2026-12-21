@@ -501,6 +501,36 @@ export function preferZedThreadIdIdentity<T extends ConversationIdentity>(
 }
 
 /**
+ * kimi anthropic-lane body identity (#8982). kimi's anthropic lane sends no
+ * conversation header, but kimi stamps the session id into the body as
+ * `metadata.user_id` (cacheKey = sessionId, profileService.ts:616 →
+ * anthropic/lower.ts:414) and the role into `X-Msh-Client-Metadata`
+ * (requestMetadata.ts:112; requestMetadata:true for kimi on all three
+ * protocols). Subagents SHARE the parent's sessionId, so promoting
+ * metadata.user_id blindly would merge them into the main session — the exact
+ * pollution #8974 is fighting. Only promote it for main roles; subagents keep
+ * the content fingerprint (already distinct per task). Gated on the
+ * kimi-specific header → zero impact on any other anthropic client.
+ */
+export function kimiMetadataUserId(
+    headers: Record<string, string | string[] | undefined>,
+    body: unknown,
+): string | undefined {
+    const raw = headers["x-msh-client-metadata"] ?? headers["X-Msh-Client-Metadata"];
+    const rawStr = (Array.isArray(raw) ? raw[0] : raw) ?? "";
+    if (rawStr.length === 0) return undefined; // not kimi traffic
+    let role: unknown;
+    try {
+        role = (JSON.parse(rawStr) as { agent_role?: unknown } | null)?.agent_role;
+    } catch {
+        return undefined;
+    }
+    if (role === "subagent" || role === "tower_worker" || role === "swarm_member") return undefined;
+    const uid = (body as { metadata?: { user_id?: unknown } } | null)?.metadata?.user_id;
+    return typeof uid === "string" && uid.trim().length > 0 ? uid.trim() : undefined;
+}
+
+/**
  * Codex turn-metadata partitioning (#316 / PR-A).
  *
  * Codex (>=0.147) sends `x-codex-turn-metadata` (JSON) on every Responses

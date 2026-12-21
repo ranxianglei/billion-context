@@ -213,8 +213,7 @@ test("#8312-R2: the next fold after a restart emits ZERO U rows — content carr
         // blockContents map (it is not persisted for egress sessions).
         const ledger = { state: { blocks }, blockContents: new Map() } as unknown as EgressBlockLedgerInput;
         const prevBlocks = egressBlockView(H.db, S);
-        const view = egressStateRead(H.db, S);
-        const current = buildEgressBlockSnapshots(ledger, view, undefined, prevBlocks);
+        const current = buildEgressBlockSnapshots(ledger, prevBlocks);
         const ops = diffBlockSet(prevBlocks, current);
 
         // The carried content is the REAL one — not the degraded {text: summary}.

@@ -4,6 +4,7 @@ import { pipePluginChatWithStrip, pipePluginJson } from "../src/plugin.ts";
 import { setLogCapture } from "../src/logger.ts";
 import type { Session } from "../src/session.ts";
 import type { HandoffReply } from "../src/server/handoff-response.ts";
+import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 
 function makeSession(): Session {
     return {
@@ -447,4 +448,103 @@ test("plugin passthrough warns on degenerate zero-text openai stop turn (#673)",
     } finally {
         setLogCapture(null);
     }
+});
+
+
+// ─── #9036 follow-up: wire-level anchor emission (the two #9051 review blockers) ───
+// These drive pipePluginChatWithStrip with a booked reply and assert the EMITTED
+// wire — the coverage #9051 lacked (the blockers shipped undetected because the
+// existing tests only checked client-side cutting and unit-level anchorTag()).
+
+function mockReply(anchorRid: number | null): HandoffReply {
+    return {
+        get discarded() { return false; },
+        append() {},
+        tool() {},
+        setText() {},
+        replace() {},
+        discard() {},
+        mintEarly: () => null,
+        citation: () => null,
+        anchorTag: () => (anchorRid === null ? null : renderAnchorTag(anchorRid)),
+        foldEarly() {},
+        finalizeStream() {},
+        save() {},
+    } as unknown as HandoffReply;
+}
+
+// reply is the 11th positional arg of pipePluginChatWithStrip:
+// (stream, res, protocol, session, log, refetch, upstreamOrigin, absorbInstructed, requestText, upstreamMeta, reply).
+function pipeChat(stream: ReadableStream<Uint8Array>, res: unknown, protocol: "openai" | "anthropic" | "google", reply: HandoffReply): Promise<void> {
+    return pipePluginChatWithStrip(stream, res as never, protocol, makeSession(), undefined, undefined, undefined, undefined, undefined, undefined, reply);
+}
+
+const OPENAI_FINISH = `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "qwen", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`;
+
+const ANTHROPIC_THINKING_FIRST = [
+    "event: message_start\ndata: " + JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude", usage: { input_tokens: 10 } } }) + "\n\n",
+    "event: content_block_start\ndata: " + JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }) + "\n\n",
+    "event: content_block_delta\ndata: " + JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "hmm" } }) + "\n\n",
+    "event: content_block_stop\ndata: " + JSON.stringify({ type: "content_block_stop", index: 0 }) + "\n\n",
+    "event: content_block_start\ndata: " + JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } }) + "\n\n",
+    "event: content_block_delta\ndata: " + JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "hello" } }) + "\n\n",
+    "event: content_block_stop\ndata: " + JSON.stringify({ type: "content_block_stop", index: 1 }) + "\n\n",
+    "event: message_delta\ndata: " + JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 10 } }) + "\n\n",
+    "event: message_stop\ndata: " + JSON.stringify({ type: "message_stop" }) + "\n\n",
+];
+
+// The anchor text rides inside a JSON frame, so its quotes arrive wire-escaped
+// (rid=\\"5\\"). Decode the frame that carries the anchor and compare the decoded
+// text to renderAnchorTag — robust against the JSON escaping.
+function anchorFrameText(chunks: string[]): string | null {
+    for (const chunk of chunks) {
+        for (const line of chunk.split("\n")) {
+            if (!line.startsWith("data: ") || !line.includes("<bili-anchor")) continue;
+            try {
+                const parsed = JSON.parse(line.slice(6));
+                const c0 = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;
+                if (c0 && typeof c0.delta === "object" && typeof c0.delta?.content === "string") return c0.delta.content;
+                if (parsed.delta && typeof parsed.delta.text === "string") return parsed.delta.text;
+                if (parsed.delta && typeof parsed.delta.thinking === "string") return parsed.delta.thinking;
+            } catch { /* not the anchor frame */ }
+        }
+    }
+    return null;
+}
+
+test("wire anchor: openai emits EXACTLY one anchor frame per turn — the finish chunk + [DONE) must not double-emit (#9051 blocker 1)", async () => {
+    const out: string[] = [];
+    const res = makeRes(out);
+    const events: string[] = [chatChunk({ role: "assistant" }), chatChunk({ content: "hello" }), OPENAI_FINISH, DONE];
+    await pipeChat(streamOf(events), res, "openai", mockReply(5));
+    const wire = out.join("");
+    assert.equal(wire.split("<bili-anchor").length - 1, 1, "exactly one anchor frame per turn — the finish-chunk write books (wasSaved=false) and emits; the [DONE) write sees wasSaved=true and skips");
+    assert.equal(anchorFrameText(out), renderAnchorTag(5), "the decoded anchor frame carries the booked rid");
+    assert.ok(wire.indexOf("<bili-anchor") < wire.indexOf("[DONE]"), "the anchor precedes [DONE] — a frame after [DONE] is never echoed by the client");
+});
+
+test("wire anchor: anthropic emits a well-formed NEW text block at the next free index — never a bare delta on the thinking block (#9051 blocker 2)", async () => {
+    const out: string[] = [];
+    const res = makeRes(out);
+    await pipeChat(streamOf(ANTHROPIC_THINKING_FIRST), res, "anthropic", mockReply(5));
+    const wire = out.join("");
+    assert.equal(anchorFrameText(out), renderAnchorTag(5), "the decoded anchor frame carries the booked rid");
+    // The block carrying the anchor must be a text block opened at index 2 (the next free index after thinking=0 + text=1), NOT the thinking block (index 0).
+    const anchorIdx = wire.indexOf("<bili-anchor");
+    const startBefore = wire.lastIndexOf("content_block_start", anchorIdx);
+    const startSlice = wire.slice(startBefore, anchorIdx);
+    assert.ok(startSlice.includes('"index":2'), "the anchor block opens at the next free index (2), not index 0");
+    assert.ok(startSlice.includes('"type":"text"'), "the anchor block is a text block");
+    assert.ok(!startSlice.includes('"type":"thinking"'), "the anchor block is NOT the thinking block");
+    assert.ok(wire.includes('"type":"content_block_stop","index":2'), "the anchor block is closed (content_block_stop at index 2) — a well-formed start+delta+stop lifecycle");
+    assert.equal(wire.split("<bili-anchor").length - 1, 1, "exactly one anchor frame");
+});
+
+test("wire anchor: an anchor-less reply (nothing booked) emits no anchor frame — streams exactly as master", async () => {
+    const out: string[] = [];
+    const res = makeRes(out);
+    const events: string[] = [chatChunk({ role: "assistant" }), chatChunk({ content: "hello" }), OPENAI_FINISH, DONE];
+    await pipeChat(streamOf(events), res, "openai", mockReply(null));
+    const wire = out.join("");
+    assert.ok(!wire.includes("bili-anchor"), "anchorTag()===null => no anchor frame");
 });

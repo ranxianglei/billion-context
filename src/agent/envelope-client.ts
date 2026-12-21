@@ -5,85 +5,135 @@
 //
 // #8994 retired the `x_bili_env` envelope wire: the client now sends an
 // ORDINARY body whose conversation envelope-attach.ts truncates to
-// [anchor + delta]. The anchor is the conversation's last `dir="res"` tag
-// element (findLastResTagIndex below), re-derived from the client's own
-// conversation — idless, no ack, no on-disk boundary. This module keeps the
-// pieces that survive that shift: the res-tag anchor finder (tagInfo /
-// findLastResTagIndex / extractText) and the fault-observability seam
-// (markSent / noteResponse / lastError — a stuck-400 session is logged loudly
-// by the host instead of papered over by a quiet full-branch re-send).
+// [anchor + delta]. The anchor is re-derived from the client's own
+// conversation — idless, no ack, no on-disk boundary. Since #9041 the anchor
+// is the server's wire anchor appended to the END of the last booked reply
+// (findLastAnchorIndex below — a client-side mirror of
+// src/server/egress-anchor.ts). The `dir="res"` tag fallback
+// (findLastResTagIndex) is RETIRED (#9036, rule 0 — no silent fallback):
+// pickCutIndex now cuts ONLY by the wire anchor, and a conversation carrying
+// no anchor sends the full branch (fail closed, never a quiet stale-prefix
+// re-send). This module keeps the pieces that survive that shift: the anchor
+// finder (findLastAnchorIndex), pickCutIndex, and the fault-observability
+// seam (markSent / noteResponse / lastError — a stuck-400 session is logged
+// loudly by the host instead of papered over by a quiet full-branch re-send).
 //
 // The retired x_bili_env create/append/base state machine (shape / EnvPayload /
-// the acks map) is GONE (#8994): attach() cuts by res-tag, not by ack, so the
-// client no longer builds or tracks envelope payloads. What remains is the
-// res-tag anchor finder and the fault-observability seam below.
+// the acks map) is GONE (#8994): attach() cuts by in-conversation anchor, not
+// by ack, so the client no longer builds or tracks envelope payloads. What
+// remains is the anchor finders and the fault-observability seam below.
+
+import type { WireFormat } from "acp-kernel/wire";
 
 export interface EnvEntry {
     id: string;
     msg: unknown;
 }
 
-/** The rid an element's own leading acp tag declares: `<acp ... >mNNNNN</acp>`
- *  (the record-time tag stamped by the server — kernel render-refs acpTag).
- *  Also reports the tag's `dir` attribute so a response row (`dir="res"`) is
- *  recognised: the cut lands AFTER the last `dir="res"` element on the branch
- *  (the reply is never echoed back). */
-const LEADING_TAG_RE = /^\x3cacp\b([^>]*)>([^\x3c]*)\x3c\/acp\x3e/;
-const REF_RE = /^m0*(\d{1,7})$/;
+// ── #9041 wire anchor — client-side mirror of src/server/egress-anchor.ts ──
+//
+// Since #9041 the server appends a wire anchor (the strict rendered form
+// `<bili-anchor rid="N">` + close tag) to the END of every booked reply —
+// the streaming kernel loop and the non-streaming JSON path alike — so the
+// incremental probe can fork at the ledger's REAL last row whatever the
+// reply's content type (#9036: a reply ending on a tool-call / reasoning part
+// carries no res tag, and the fork point used to stick on the last TEXT row
+// while every resend re-sent the stale prefix). The client must cut at the
+// same anchor or its cut goes stale exactly the same way.
+//
+// KEEP IN SYNC with src/server/egress-anchor.ts (renderAnchorTag /
+// ANCHOR_ATTR_RE / ANCHOR_TAG_STRIP_RE) — the host bundle must not import
+// server modules, so the form is duplicated here, the same way
+// incremental-client.ts duplicates INCREMENTAL_TURN_MARKER_HEADER. The one
+// deliberate difference: this module scans PARSED conversation text, where
+// quotes are never escaped — only the unescaped rendered form is valid, and
+// an escaped `rid=\"N\"` here is a quoted-into-content look-alike that must
+// NOT match (fail closed, like the server's role/uniqueness gates).
 
-function tagInfo(entry: EnvEntry | undefined): { rid: number; dir: "req" | "res" } | undefined {
-    if (entry === undefined) return undefined;
-    const msg = entry.msg as Record<string, unknown> | null | undefined;
-    if (msg === null || typeof msg !== "object") return undefined;
-    const text = extractText(msg);
-    if (text === undefined) return undefined;
-    const m = LEADING_TAG_RE.exec(text);
-    if (m === null) return undefined;
-    const ref = REF_RE.exec(m[2]!);
-    if (ref === null) return undefined;
-    const rid = Number(ref[1]);
-    if (!Number.isInteger(rid) || rid < 1) return undefined;
-    return { rid, dir: /\bdir="res"/.test(m[1]!) ? "res" : "req" };
-}
+const ANCHOR_FORM_RE = /\x3cbili-anchor rid="\d{1,15}"\x3e\x3c\/bili-anchor\x3e/;
+// rid="0" note: the server never mints rid 0 (rids are 1-based across the chain
+// and scanAnchorTags rejects 0), so the width accepted here cannot diverge from
+// the server — a forged rid="0" fails the server probe and falls back to the
+// legacy path (fail closed, like every other look-alike).
+//
 
-/** The leading text of a wire entry message, across the four protocols. */
-function extractText(msg: Record<string, unknown>): string | undefined {
+/** All text segments of a wire message across the four protocols: the anchor
+ *  can ride ANY text segment of the element (openai/anthropic `{type:"text"}`
+ *  blocks, responses `{type:"output_text"}`/`{type:"input_text"}` blocks,
+ *  google bare `{text}` parts), and a string content is one segment. */
+function extractAllText(msg: Record<string, unknown>): string[] {
+    const out: string[] = [];
     const content = msg.content;
-    if (typeof content === "string") return content;
-    if (Array.isArray(content)) {
+    if (typeof content === "string") {
+        out.push(content);
+    } else if (Array.isArray(content)) {
         for (const block of content) {
+            if (typeof block === "string") { out.push(block); continue; }
             if (block !== null && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") {
                 const b = block as { type?: unknown; text: string };
-                if (b.type === undefined || b.type === "text" || b.type === "output_text" || b.type === "input_text") return b.text;
+                if (b.type === undefined || b.type === "text" || b.type === "output_text" || b.type === "input_text") out.push(b.text);
             }
         }
-        return undefined;
-    }
-    const parts = msg.parts;
-    if (Array.isArray(parts)) {
-        for (const block of parts) {
-            if (block !== null && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") return (block as { text: string }).text;
+    } else {
+        const parts = msg.parts;
+        if (Array.isArray(parts)) {
+            for (const block of parts) {
+                if (block !== null && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") {
+                    out.push((block as { text: string }).text);
+                }
+            }
         }
     }
-    if (msg.type === "function_call" || msg.type === "function_call_output") return undefined;
-    return undefined;
+    return out;
 }
 
-/** The index of the LAST element of `conv` carrying the server's reply tag
- *  (`dir="res"`), or -1 when none does. This is the anchor for the client-side
- *  full→incremental conversion (#8994): the element it names — and everything
- *  after it — is shipped; the prefix before it stays in the server's ledger.
- *  The anchor lives IN the conversation (its acp tag), so a restarted client
- *  re-derives it from the conversation it already holds — no ack, no on-disk
- *  boundary state (idless, mirroring the proxy channel). */
-export function findLastResTagIndex(conv: readonly unknown[]): number {
+/**
+ * The index of the LAST element of `conv` carrying the server's #9041 wire
+ * anchor (`<bili-anchor rid="N">` at the end of a booked reply), or -1 when
+ * none qualifies. Client-side twin of the probe's anchor selection
+ * (src/server/egress-incremental.ts probeFromScan):
+ *
+ *  - role gate: the anchor must ride on a SERVER-REPLY element (`role ===
+ *    "assistant"`; google `role === "model"`) — a copy quoted into a user
+ *    message or a tool result is plain text, never an anchor (mirrors
+ *    anchorElementIsServerReply).
+ *  - strict rendered form only: partial / foreign-attr / look-alike
+ *    fragments are plain text and never a cut point.
+ *  - last wins: the newest anchor element IS the ledger's real last booked
+ *    row (the anchor is minted from what save() just booked).
+ *
+ * Uniqueness is deliberately NOT re-checked here: the server re-validates
+ * whatever body arrives (probeFromScan), and a rejected cut degrades to the
+ * existing legacy path exactly like today's res-tag rejections — the client
+ * decides WHERE to cut, never whether the server accepts.
+ */
+export function findLastAnchorIndex(conv: readonly unknown[], wire: WireFormat): number {
+    const serverRole = wire === "google" ? "model" : "assistant";
     for (let i = conv.length - 1; i >= 0; i--) {
         const el = conv[i];
         if (el === null || typeof el !== "object") continue;
-        const info = tagInfo({ id: "", msg: el });
-        if (info !== undefined && info.dir === "res") return i;
+        const msg = el as Record<string, unknown>;
+        if (msg.role !== serverRole) continue;
+        for (const text of extractAllText(msg)) {
+            if (ANCHOR_FORM_RE.test(text)) return i;
+        }
     }
     return -1;
+}
+
+/**
+ * The cut index for the client-side full→incremental truncation (#8994 +
+ * #9041 + rule 0): the LAST wire-anchor element — the ONLY cut point. Since
+ * #9041 the server appends a wire anchor (`<bili-anchor rid="N">`) to the END
+ * of every booked reply whatever its content type, so the anchor names the
+ * ledger's real last row and the client cuts there. The res-tag fallback is
+ * RETIRED (rule 0: no fallback, no proof, no retreat) — a reply ending on a
+ * tool-call / reasoning part carries no res tag, and cutting at one re-sent
+ * the stale prefix (#9036). -1 (no anchor: first turn, or compaction rewrote
+ * history) = ship the FULL conversation.
+ */
+export function pickCutIndex(conv: readonly unknown[], wire: WireFormat): number {
+    return findLastAnchorIndex(conv, wire);
 }
 
 export class EnvelopeClientState {

@@ -27,8 +27,10 @@
 //    gates reject whatever could still mislead it (fail closed, never guess).
 //  - No anchor for no rows: a reply that books nothing (interrupted / failed /
 //    plane off) mints NO anchor — "有锚 ⟺ 已入账 ⟺ res 走到 save()" (issue
-//    #9036 core invariant). The probe then falls back to the last res tag,
-//    which is exactly master's behaviour for such bodies.
+//    #9036 core invariant). The probe then has no fork point and the request
+//    takes the full parse — there is NO res-tag fallback (retired, #9051 /
+//    rule 0): an interrupted row is never booked, is discarded, and the client
+//    re-sends on its next request.
 
 /** A `<bili-anchor>` located in a body source. Mirrors ResTag. */
 export interface AnchorTag {

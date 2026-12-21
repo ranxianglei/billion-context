@@ -22,11 +22,12 @@ import {
     INCR_MIN_BODY_BYTES,
     type IncrGate,
 } from "../src/server/egress-incremental.ts";
+import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { isAuxiliarySidecarByHeaders } from "../src/server/side-request.ts";
 import type { WireProtocol } from "../src/util.ts";
 
 const resContent = (rid: number, text: string, tokens = 1): string =>
-    acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + String.fromCharCode(10) + text;
+    acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + String.fromCharCode(10) + text + renderAnchorTag(rid);
 const openaiBody = (messages: unknown[], extra: Record<string, unknown> = {}): string =>
     JSON.stringify({ model: "test-model", messages, ...extra });
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({

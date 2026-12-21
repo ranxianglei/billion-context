@@ -7,13 +7,16 @@
 // rollout flag). The plugin now sends an ORDINARY body whose conversation the
 // client truncates to [anchor + delta] — the same full→incremental shape the
 // proxy channel sends — so both channels ride ONE server path (rid de-dup +
-// tailKey + deferred booking). The anchor is the conversation's last
-// `dir="res"` tag element (findLastResTagIndex), re-derived from the client's
-// own conversation: idless, no ack, no on-disk boundary. With no anchor (a
-// fresh conversation's first request, or the turn right after compaction
-// rewrites history) the whole conversation rides as a full body — the server
-// full-parses it. The egress plane gate (egressPlaneGateOn) is the ONLY gate;
-// egress off → the legacy full body goes out unchanged.
+// tailKey + deferred booking). The anchor is re-derived from the client's own
+// conversation: since #9041 the primary marker is the server's wire anchor
+// appended to the END of the last booked reply (findLastAnchorIndex), with
+// the legacy `dir="res"` tag element as the fallback for rows that booked
+// without an anchor — the LATER of the two wins (pickCutIndex), the exact
+// choice the server's probe makes. Idless: no ack, no on-disk boundary. With
+// no anchor (a fresh conversation's first request, or the turn right after
+// compaction rewrites history) the whole conversation rides as a full body —
+// the server full-parses it. The egress plane gate (egressPlaneGateOn) is the
+// ONLY gate; egress off → the legacy full body goes out unchanged.
 //
 // What this file owns (single source of truth, per-attach-instance state):
 //   - the gate mirror — egressPlaneGateOn() is the exact server-side gate;
@@ -21,7 +24,8 @@
 //     body (a 2026-11-30 field incident, #7884 follow-up, shaped a truncated
 //     body into a gate-off legacy path and died upstream — so the client must
 //     not shape unless the server would act).
-//   - the conversation truncation — cut at the last `dir="res"` element,
+//   - the conversation truncation — cut at the last anchor element (the
+//     #9041 wire anchor, or the `dir="res"` tag when no anchor is present),
 //     preserving the leading system/developer run for openai/responses
 //     (leadingSystemRunLen); anthropic/google carry the system in a top-level
 //     field the truncated body leaves untouched.
@@ -41,7 +45,7 @@
 
 import { detectWireFormat, type WireFormat } from "acp-kernel/wire";
 import { egressPlaneGateOn } from "../knobs.js";
-import { EnvelopeClientState, findLastResTagIndex, type EnvEntry } from "./envelope-client.js";
+import { EnvelopeClientState, pickCutIndex, type EnvEntry } from "./envelope-client.js";
 
 export type EnvelopeEntry = EnvEntry;
 
@@ -164,9 +168,10 @@ export interface EnvelopeAttach {
 }
 
 /** NO client-side persistence (#8994 idless). The anchor lives IN the
- *  conversation (its `dir="res"` acp tag), so a client re-derives the cut point
- *  from the conversation it already holds — no ack, no on-disk boundary, no
- *  cmd "base" handshake. A per-turn-restarting process needs no persisted state:
+ *  conversation (the #9041 wire anchor, or its `dir="res"` acp tag), so the
+ *  client re-derives the cut point from the conversation it already holds —
+ *  no ack, no on-disk boundary, no cmd "base" handshake. A per-turn-restarting
+ *  process needs no persisted state:
  *  every turn re-cuts from the current conversation. `createEnvelopeAttach()`
  *  takes nothing and the SDK keeps no boundary state of its own. */
 export function createEnvelopeAttach(): EnvelopeAttach {
@@ -207,11 +212,16 @@ export function createEnvelopeAttach(): EnvelopeAttach {
                 lastBail = `no usable conversation array on wire ${wire} (key "${convKey}")`;
                 return undefined;
             }
-            // Anchor = the last element carrying the server's reply tag
-            // (dir="res"). It lives IN the conversation (its acp tag), so a
+            // Anchor (#9041; res-tag fallback retired #9036/rule 0): the cut is
+            // by the wire anchor at the END of the last booked reply ONLY
+            // (pickCutIndex → findLastAnchorIndex). A reply that booked without
+            // an anchor (first turn, or compaction rewrote history) leaves no
+            // cut point — the FULL conversation ships and the server
+            // full-parses it (rule 0: never guess a truncation point, never a
+            // compat shim). The anchor lives IN the conversation, so a
             // restarted client re-derives it from the conversation it already
             // holds — no ack, no on-disk boundary state (idless, #8994).
-            const cut = findLastResTagIndex(conv);
+            const cut = pickCutIndex(conv, wire);
             let newConv: unknown[];
             if (cut === -1) {
                 // No anchor (first turn, or compaction rewrote history): ship
