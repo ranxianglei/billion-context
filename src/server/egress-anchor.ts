@@ -51,6 +51,19 @@ export const ANCHOR_CLOSE_LEN = ANCHOR_CLOSE.length;
  */
 export const ANCHOR_ATTR_RE = /^ rid=\\?"(\d{1,15})\\?"$/;
 
+/**
+ * Matches the EXACT rendered anchor form for INBOUND stripping (#9036). The
+ * incremental path never decodes the anchor (seed = ledger bytes, tail starts
+ * after the anchor element), so this is the full-parse path's counterpart:
+ * bodies < 1MiB and every probe miss parse the whole echoed body, and the
+ * anchor must not ride into the model context (issue #9036 "到不了模型").
+ * Matches ` rid="N"` and the JSON-escaped ` rid=\"N\"` alike; the close tag
+ * must be adjacent. Look-alikes (partial / foreign attrs / quoted-into-content
+ * fragments) do NOT match and are left byte-intact — the probe's role and
+ * uniqueness gates already reject whatever could still mislead it.
+ */
+export const ANCHOR_TAG_STRIP_RE = /<bili-anchor rid=\\?"\d{1,15}\\?"><\/bili-anchor>/g;
+
 /** Render the anchor tag for ledger row `rid` (the exact wire form). */
 export function renderAnchorTag(rid: number): string {
     return `${ANCHOR_OPEN} rid="${rid}">${ANCHOR_CLOSE}`;

@@ -394,6 +394,39 @@ test("anchorTag: a reasoning ending anchors on the REASONING row — no res tag 
     store.closeQuietly();
 });
 
+test("anchorTag: a [reasoning, text] deferred reply anchors on the LEDGER-LAST row (the early text row), not the last booked (review B-1)", { timeout: 60_000 }, () => {
+    const store = new SessionStore({ dir: path.join(dir, "s4"), enabled: true, debounceMs: 15 });
+    _setStoreForTest(store);
+    const st = store.egressOpLogStore()!;
+    assert.ok(st, "unified egress op-log store present");
+
+    // The thinking model's standard shape: reasoning streams first, text after.
+    // The first TEXT chunk mints the early (cited) row. The capture loop books
+    // the early text row FIRST (speculative rid) and the reasoning part AFTER
+    // (beforeRid=earlyRid re-inserts it before the early row: higher rid, lower
+    // pos). The ledger's last res row BY POSITION is therefore the early text
+    // row — the anchor must name it, or the next turn's probe 500s forever on
+    // a stale anchor (review B-1's reproduction).
+    const session = makeSession("sess-anchor-9036-rt");
+    const handle = prepareTurn(st, session.id, [M("m1", "hi")], "tail-rt", 1000);
+    const reply = createHandoffReply(session, () => true, "openai", handle);
+    reply.append("0", "reasoning", "weigh the tradeoffs");
+    reply.append("1", "text", "the answer");
+    const wireTag = reply.mintEarly("1");
+    assert.ok(wireTag !== null, "the first text chunk mints the res wire tag");
+    reply.save();
+    const view = st.egressStateView(session.id);
+    const resRows = view.filter((r) => r.direction === "res");
+    assert.ok(resRows.length >= 2, "reasoning + text booked two res rows");
+    const lastByPos = resRows.at(-1)!;
+    assert.equal(reply.anchorTag(), renderAnchorTag(lastByPos.rid!), "the anchor names the ledger's last row by position — the early text row, not the last booked reasoning row");
+    // the shape really lands the two rows on distinct rids (otherwise vacuous)
+    const reasoningRow = resRows.find((r) => JSON.parse(r.bytes).contentType === "reasoning");
+    assert.ok(reasoningRow !== undefined, "the reasoning row is in the ledger");
+    assert.notEqual(reasoningRow!.rid, lastByPos.rid!, "reasoning and text landed on distinct rids");
+    store.closeQuietly();
+});
+
 test("anchorTag: nothing booked (no capture) => no anchor — 有锚 ⟺ 已入账", { timeout: 60_000 }, () => {
     const store = new SessionStore({ dir: path.join(dir, "s2"), enabled: true, debounceMs: 15 });
     _setStoreForTest(store);

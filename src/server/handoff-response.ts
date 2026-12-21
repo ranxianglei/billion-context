@@ -614,16 +614,27 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 // parts (it backs save()'s return + fallback gate).
                                 if (recorded !== null) {
                                     recordedParts.set(key, { ...recorded, message: entry.message });
-                                    // #9036: the anchor tracks the LAST booked row —
-                                    // orderedKeys is wire order, so the final recorded
-                                    // part's rid IS the ledger's last res row for this
-                                    // reply (the U-path re-books the same rid; the
-                                    // value simply converges).
-                                    lastBookedRid = recorded.rid;
                                     if (m.contentType === "text") {
                                         if (firstTextRid === null) { firstTextRid = recorded.rid; firstTextTag = recorded.tag; }
                                     } else if (captureRid === null) captureRid = recorded.rid;
                                 }
+                            }
+                            // #9036 (review B-1): the anchor names the ledger's LAST
+                            // res row by POSITION, not by booking order. orderedKeys
+                            // puts the early (cited) row first, and pre-parts re-insert
+                            // BEFORE it (beforeRid=earlyRid mints them a HIGHER rid at
+                            // a LOWER pos) — so for a [reasoning, text] reply the loop
+                            // books text first and reasoning last, while the ledger's
+                            // pos order ends on the early text row. Naming the last
+                            // BOOKED row would 500 the next turn's probe forever (stale
+                            // anchor). Rescan the recorded parts in wire (insertion =
+                            // streaming = ledger-pos) order and take the last hit: that
+                            // is the ledger's final res row, whatever the booking order
+                            // was. The U-path re-books the same rids, so a re-save
+                            // converges to the same value.
+                            for (const wireKey of allKeys) {
+                                const rec = recordedParts.get(wireKey);
+                                if (rec !== undefined) lastBookedRid = rec.rid;
                             }
                         }
                     }
