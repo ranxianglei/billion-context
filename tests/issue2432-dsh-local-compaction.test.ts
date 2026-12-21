@@ -19,6 +19,9 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
+// Legacy-storage rig: the egress plane default flipped ON (#8452) and its
+// identity hard-fail turns every seed request into a 400 without this pin.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
@@ -29,6 +32,7 @@ import { getSession, _resetSessionsForTest } from "../src/session.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { conflictEventsOf } from "../src/conflict-watch.ts";
 import { carriesDshLocalCompactionSummary, DSH_CHECKPOINT_OPEN_TAG, DSH_CHECKPOINT_PREAMBLE_PREFIX } from "../src/server/dsh-compaction-guard.ts";
+import { consumedDshCheckpoints } from "../src/server/dsh-checkpoint-landing.ts";
 
 const MODEL = "deepseek-flash";
 const NUDGE_PREFIX = "This is an efficiency nudge";
@@ -472,6 +476,60 @@ test("#2432: per-turn nudge injection goes quiet while the compress breaker is a
         assert.equal(r.status, 200);
         await r.text();
         assert.ok(!rig.bodies[rig.bodies.length - 1].includes(NUDGE_PREFIX), "armed + permission spent → quiet again until a discharge reset (one-shot, not a stream)");
+    } finally {
+        await rig.close();
+    }
+});
+
+// #8362: the field shape — the session replays a dsh checkpoint while its ACP
+// state still holds a live fold, with NO reduction in the resent history (the
+// ids churn instead, which on this HTTP rig means fresh content-derived ids for
+// every message). Pre-fix that judged a landing and rebased
+// (resetSessionCompression): refs re-minted, blocks re-folded, and the context
+// grew to ~47x the window. Gate ② must keep the state and let the #1921
+// reconcile ladder deactivate the uncovered block instead — deactivation, not
+// destruction. (Gate ① needs host-msgid churn for byte-identical checkpoints,
+// which a plain HTTP rig cannot mint; issue8362-dsh-checkpoint-landing.test.ts
+// pins it directly.)
+function churnMessages(n: number) {
+    return Array.from({ length: n }, (_, i) => ({
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `CHURN_${i}_` + `never-seen-content-${i}-`.repeat(200),
+    }));
+}
+
+test("e2e #8362: a checkpoint replayed with an intact history does NOT rebase", async () => {
+    const rig = await startRig({ injectTool: true, injectNudge: false });
+    const conv = "dshc-8362-churn";
+    try {
+        await seedAndFold(rig, conv);
+        const s0 = getSession(conv)!;
+        const refsBefore = Object.keys(s0.state.messageRefs.byRaw).length;
+        const coveredBefore = s0.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : [])).length;
+        assert.ok(coveredBefore >= 8, "precondition: live fold covering >=8 ids");
+
+        // Same message count as everything bili already knows (14 seeded): 1
+        // checkpoint + 14 fresh ids ⇒ the resent history did NOT shrink.
+        const r = await fetch(chatUrl(rig), {
+            method: "POST",
+            headers: dshHeaders(conv),
+            body: JSON.stringify({ model: MODEL, messages: [checkpointMessage(), ...churnMessages(14)] }),
+        });
+        assert.equal(r.status, 200, "churn replay is forwarded normally");
+        await r.text();
+
+        const s = getSession(conv)!;
+        assert.ok(s.metadata.nativeCompactionBoundary === undefined, "#8362 ②: an intact history is NOT a landed compaction — no destructive rebase");
+        assert.equal(s.metadata.nativeCompactionAt, undefined, "no nativeCompactionAt stamp from a reset");
+        assert.ok(Object.keys(s.state.messageRefs.byRaw).length >= refsBefore, "refs are not re-seeded from scratch");
+        const events = conflictEventsOf(s);
+        assert.ok(events.some((e) => e.kind === "id-churn-adoption"), "the churn is classified in the conflict ledger");
+        assert.ok(!events.some((e) => e.kind === "native-compaction"), "not misattributed as a native compaction");
+        // The uncovered block is DEACTIVATED by syncBlocks (the #1921 ladder's
+        // non-destructive repair) — the block list itself is never reset.
+        assert.ok(!s.state.blocks.some((b) => b.active), "uncovered block deactivated, state preserved");
+        assert.ok((s.state.blocks ?? []).length >= 1, "the block record survives (deactivation, not truncation)");
+        assert.equal(consumedDshCheckpoints(s).length, 1, "the refused checkpoint is fingerprinted for gate ①");
     } finally {
         await rig.close();
     }
