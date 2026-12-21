@@ -432,8 +432,8 @@ async function main() {
   };
 
   // Rollout features for the current proxy config. --snapbase-full turns
-  // the plane on for the whole invocation; Lanes A/B keep measuring the
-  // baseline (plane-off) behavior.
+  // the plane on for the whole invocation; without it Lanes A/B/U measure
+  // the baseline (plane-off) behavior.
   // Default (no --snapbase-full): EXPLICIT egressPlane:false. The knob
   // flipped to DEFAULT-ON with the 2026-12-09 ruling (unset config key =
   // ON), and the 2026-12-14 identity ruling refuses anonymous requests
@@ -653,7 +653,7 @@ async function main() {
       const preflightHit = /preflight compressing/.test(s2);
       record("A", "nudge injected (hard)", nudgeHit, nudgeHit ? "nudge INJECT" : "no nudge INJECT line — preflight must not substitute");
       record("A", "preflight engaged", preflightHit, preflightHit ? "preflight compressing" : "no preflight compressing line");
-      // Model-nondeterminism guard (same as lane E): an empty or off-target
+      // Model-nondeterminism guard: an empty or off-target
       // final with the marker byte-verified in the folded state is a flaky
       // answer, not a fold defect — retry once before a red.
       let s07Final = t2.final;

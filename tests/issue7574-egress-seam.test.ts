@@ -175,10 +175,13 @@ test("one arming rule for all four lanes: plane on, not a side request, not an i
     // lanes alike — a turn arms when the plane is on, it is not a side request,
     // and it is NOT an internal fallback lane. Full→delta (server-side record +
     // swap) now happens for plugin AND proxy; the #8880 "idless/proxy retire to
-    // record-only" split is reversed. Internal fallback lanes (pi subagent
-    // #2268, degraded zombie #2155, compression proxy #4855, memory workers)
-    // stay unarmed: they do not carry the session's echoed conversation, so
-    // position-pairing would feed the model wrong bytes.
+    // record-only" split is reversed. Internal fallback lanes (degraded zombie
+    // #2155, compression proxy #4855, memory workers) stay unarmed: they do not
+    // carry the session's echoed conversation, so position-pairing would feed
+    // the model wrong bytes. The pi-subagent channel (#2268) is NOT one of them
+    // since #9006: a child's payload IS its own session's echoed conversation
+    // (own conversation key, session, ledger), so it arms like every other
+    // conversation lane.
     const armed = (input: { sideRequest: boolean; internalFallback: boolean }) => egressAuthorityArmed(input);
     assert.equal(armed({ sideRequest: false, internalFallback: false }), true, "a plugin OR proxy conversation turn arms — full→delta happens server-side for both");
     assert.equal(armed({ sideRequest: true, internalFallback: false }), false, "a title request (or any side request) never touches the log");

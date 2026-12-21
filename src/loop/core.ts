@@ -914,6 +914,13 @@ export async function* runCompressLoop(
             let suppressCompletion = false;
             let truncatedDone = false;
             let sawThinking = false;
+            // #9036: terminal meta frames yielded AFTER a suppressCompletion done
+            // (the upstream's own finish chunk / [DONE] on a passthrough round).
+            // Held until the round-end block has run save() and minted the anchor
+            // frame, then replayed verbatim in order — the anchor must sit between
+            // the reply body and the terminal frame on the wire: a frame after
+            // [DONE] would never be seen by the client's incremental resend.
+            const heldTail: { chunk: Buffer; stateless: boolean }[] = [];
             // #821: on wires that stream reasoning verbatim (openai/anthropic) a thinking-only
             // turn marks output forwarded before done, making the #732 retry unreachable there.
             // Track model-VISIBLE output separately: a reasoning prefix is invisible to host turn
@@ -974,6 +981,7 @@ export async function* runCompressLoop(
                 suppressCompletion = false;
                 truncatedDone = false;
                 sawThinking = false;
+                heldTail.length = 0;
                 forwardedFraming = false;
                 forwardedVisible = false;
                 unsignedThinkingOnWire = false;
@@ -1084,6 +1092,15 @@ export async function* runCompressLoop(
                         // this round forwards the frame — the gate reads it after
                         // the attempt ends, not per forwarded byte.
                         if (ev.thinkingStart) unsignedThinkingOnWire = true;
+                        // #9036: frames after a suppressCompletion done are the
+                        // upstream's own terminal bytes; hold them until the
+                        // round-end block mints the anchor, then replay in order.
+                        // The firstRoundOnly gate still applies — a frame this
+                        // round would drop is dropped, not held.
+                        if (suppressCompletion && sawDone && (round === 1 || !ev.firstRoundOnly)) {
+                            heldTail.push({ chunk: ev.chunk, stateless: ev.stateless === true });
+                            continue;
+                        }
                         if (round === 1 || !ev.firstRoundOnly) {
                             yield fwd(adapter.citeTextSnapshot?.(ev.chunk) ?? ev.chunk, false, ev.stateless === true);
                         }
@@ -1758,10 +1775,26 @@ export async function* runCompressLoop(
                 // (same rid the wire already carries); the tag went out in real
                 // time at the first text frame — nothing left to flush here.
                 if (!truncatedDone && streamError === undefined && finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error" && !signal?.aborted) ctx.reply?.save();
+                // #9036: mint the wire anchor from the row save() JUST booked —
+                // the ledger's last res row for this reply, ANY content type. A
+                // reply ending on a tool-call / reasoning part books rows the
+                // value-start res tag never covered; the anchor lets the
+                // incremental probe fork at the real last row instead of going
+                // stale on the last text row. Nothing booked (interrupted /
+                // failed / plane off) => no anchor. The frame rides the adapter's
+                // text channel (same as the res-tag frame, emitTextFrameLive) —
+                // never through fwd(): it is a bili-rendered tag, not forwarded
+                // upstream bytes.
+                const anchorTag = ctx.reply?.anchorTag() ?? null;
+                if (anchorTag !== null) yield adapter.emitText(anchorTag);
                 // A passthrough round already streamed the upstream's own finish
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
                 // regenerated completion would duplicate them.
-                if (!suppressCompletion) {
+                if (suppressCompletion) {
+                    // #9036: the held terminal frames replay verbatim, AFTER the
+                    // anchor — the anchor must precede the upstream's [DONE].
+                    for (const item of heldTail) yield fwd(adapter.citeTextSnapshot?.(item.chunk) ?? item.chunk, false, item.stateless);
+                } else {
                     const completion = adapter.emitCompletion({ finishReason, usage, terminalExtra });
                     yield adapter.citeTextSnapshot?.(completion) ?? completion;
                 }

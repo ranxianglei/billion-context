@@ -26,7 +26,7 @@ import { extractResponsesWireIds } from "../identity-codex.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, syncCarrierRidsFromLedger, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -58,7 +58,7 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
-import { EgressAuthorityRejectError } from "../storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER, rebuildAppendPrefix, restampTailCores } from "./envelope.js";
 import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
@@ -493,8 +493,10 @@ export async function prepareResponses(
         if (!egressSide && egressPlaneGateOn()) {
             // One egress seam for every lane (#8964): plugin AND anonymous
             // proxy/idle alike arm it; only internal-fallback lanes (memory /
-            // degraded / pi-subagent / compression-proxy) stay unarmed
-            // record-only (the permissive diff still records them).
+            // degraded / compression-proxy) stay unarmed record-only (the
+            // permissive diff still records them; the pi-subagent channel is
+            // armed since #9006 — its payload is the child session's own
+            // echoed conversation).
             egressArmed = egressAuthorityArmed({ sideRequest: egressSide, internalFallback });
             // #7574: resolve runs on EVERY egress-on turn, armed or not — a
             // damaged mirror log must log "turn not recorded" (record-only,
@@ -538,7 +540,7 @@ export async function prepareResponses(
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: egressIncrActive });
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
         // so the judged baseline is the rendered transcript, not the inbound.
@@ -778,6 +780,8 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 const recorded = recordEgressTurnSafely(st, sessionId, {
                     prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
                     baseSeq: egressAuth?.baseSeq ?? 0,
+                    // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
+                    incrementalResend: egressIncrActive,
                     // #8856: the citation tag is minted at record time
                     // (stampEgressOpCitations in the storage layer) — the
                     // conversation goes in as-is; the old serve-time stamper
@@ -814,6 +818,9 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                         egressPendingMaxRid = maxRid;
                     },
                 });
+                // #9004: backfill block.carrierRid from the booked carrier so the kernel
+                // stamps it with ledgerSeq on later turns — the carrier binds by rid, not msgid.
+                if (recorded !== null) syncCarrierRidsFromLedger(session, recorded);
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
@@ -986,6 +993,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // half-built body (rebuiltInput would stay the null-marker, forwarding
         // input: null). Also revives the round-4 wire-rebuild throw above.
         if (err instanceof IncrementalResendError) throw err;
+        // #9021 (rule 0): a corrupt ledger point is a server-side record
+        // regression — propagate it loudly, not warn-and-keep-going (which
+        // would silently drop the turn rows). Mirrors prepare-openai.ts.
+        if (err instanceof EgressStateCorruptError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         // #8966 F-C: an ENGAGED incremental turn never decoded the client body
         // into rebuiltInput (parsed.input is the null-marker at the time

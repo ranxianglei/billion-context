@@ -99,6 +99,16 @@ test("buildEgressViewRows: deterministic, system row first, content-edit visible
     assert.equal(s[0].type, "acp_summary");
 });
 
+test("buildEgressViewRows: a carrier carrying ledgerSeq gets its rid from it (#9004)", () => {
+  const withSeq = { id: "acp_summary_b1", role: "system" as const, contentType: "text" as const, text: "[Compressed conversation section] kept", ledgerSeq: 5 };
+  const noSeq = { id: "acp_summary_b2", role: "system" as const, contentType: "text" as const, text: "[Compressed conversation section] old" };
+  const rows = buildEgressViewRows([withSeq, noSeq], undefined);
+  const byId = new Map(rows.map((r) => [r.msgid, r]));
+  assert.equal(byId.get("acp_summary_b1")!.rid, 5, "ledgerSeq → rid (binds by rid, no msgid)");
+  assert.equal(byId.get("acp_summary_b2")!.rid, undefined, "no ledgerSeq → no rid (a legacy block books fresh on its first record)");
+  assert.equal(byId.get("acp_summary_b1")!.type, "acp_summary");
+});
+
 test("buildEgressViewRows: a #pN part-split coarsens to ONE shared element msgid (Path A, #7836)", () => {
     // The kernel splits one message into part-cores m1 / m1#p1 / m1#p2
     // (#pN). The op-log msgid must be the ELEMENT id (m1) for every part —

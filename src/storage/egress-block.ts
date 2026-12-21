@@ -385,21 +385,13 @@ export function rebuildEgressKstateOverlay(
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
     const tsStamps: Record<string, number> = {};
-    // #8751: a host session's "" rows are capture-time reply rows (server
-    // replies recorded at generation time, msgid deliberately empty — the
-    // client has not minted an id yet). They must NOT pre-seed the citation
-    // space: the reply's number is minted once, when the host's echo gives it
-    // a real msgid identity. Pre-seeding it under its content hash here would
-    // create a phantom citation and — once the echo re-enters under a fresh
-    // rid — a second number for the same reply (tag drift). NOT every "" row on
-    // a host session is a capture row: tool-continuation rows (tool-call /
-    // tool-result, the 2026-12-10 stale-harvest exemption) keep their bytes'
-    // kernel id — see the per-row check below. An IDLESS session's "" rows ARE
-    // the conversation (no host msgid ever arrives), so all of them stay keyed
-    // by their bytes' kernel id (2026-12-10 server-issued identity).
-    // Distinguish by the view's contents: any real host msgid row means this
-    // is a host session.
-    const hostSession = view.some((r) => r.msgid !== "" && r.msgid !== EGRESS_SYSTEM_MSGID && !r.msgid.startsWith("acp_summary_"));
+    // 2026-12-21 (#9013 follow-up): every "" row — capture-time reply rows
+    // (assistant text/reasoning) and tool-continuation rows alike — is keyed by
+    // the core id recorded in its BYTES. #8751 used to hold a host session's
+    // reply rows OUT of the citation space pending the host echo's msgid; #9013
+    // retired msgid as an identity (the rid is the sole address), so the reply's
+    // number is its server-issued rid from the start and there is no echo-minted
+    // identity left to wait for. See the per-row note below.
     for (const row of view) {
         // 2026-11-28 (discussions/7903): the model-visible ref IS "m" + rid,
         // derived here and never stored; the system row stays outside the
@@ -414,28 +406,22 @@ export function rebuildEgressKstateOverlay(
         // idless session's restart.
         let idKey: string | undefined = row.msgid;
         if (idKey === "") {
-            let parsed: { id?: unknown; contentType?: string; role?: string; tool_calls?: unknown[] } | null = null;
+            let parsed: { id?: unknown } | null = null;
             try {
                 parsed = JSON.parse(row.bytes);
             } catch {
                 parsed = null; // not core JSON — nothing to key on
             }
-            // #8751 review MAJOR-2: a host session's "" rows are TWO kinds. (a)
-            // capture-time reply rows (assistant text/reasoning): the host's echo
-            // re-enters them under a fresh msgid, so pre-seeding a citation here
-            // would phantom-cite and tag-drift — they stay OUT. (b) tool-
-            // continuation rows (tool-call / tool-result with no client msgid —
-            // the 2026-12-10 stale-harvest exemption): the server-issued rid IS
-            // their permanent identity and they ARE citable, so they keep their
-            // bytes' kernel id (exactly as on an idless session). Distinguish by
-            // content shape (the same isToolForm the record path uses).
-            const isToolForm =
-                parsed != null &&
-                (parsed.contentType === "tool-call" ||
-                    parsed.contentType === "tool-result" ||
-                    parsed.role === "tool" ||
-                    (Array.isArray(parsed.tool_calls) && parsed.tool_calls.length > 0));
-            if (hostSession && !isToolForm) continue; // capture reply row — not citable
+            // 2026-12-21 (#9013 follow-up — res rows enter the citation space):
+            // capture-time reply rows (assistant text/reasoning) now key on their
+            // bytes' kernel id like every other "" row. #8751 used to keep them
+            // OUT pending the host echo's msgid; #9013 retired msgid as an
+            // identity (the rid is the sole address) and a res row's bytes id is
+            // canonicalized to `r<rid>` (#8908) — a stable, server-issued
+            // identity. Keying them here is what keeps the kernel's stamp pass
+            // from treating the echoed row as a new arrival and stamping a ts
+            // sidecar that would drift the frozen bytes. Tool-continuation rows
+            // keep working exactly as before.
             idKey = parsed != null && typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
         }
         if (idKey === undefined || idKey === EGRESS_SYSTEM_MSGID) continue;

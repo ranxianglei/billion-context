@@ -592,7 +592,7 @@ async function drainStream(ctx: ReturnType<typeof makeCtx>, text: string): Promi
 }
 
 test("#8920-5: streaming — the record-time tag is flushed ahead of the first text chunk", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainStream(makeCtx("s-8920-stream", reply), "Hello");
     // The tag rides as a JSON string value, so its quotes are escaped in the frame.
     const tagFrame = JSON.stringify(CITATION);
@@ -604,7 +604,7 @@ test("#8920-5: streaming — the record-time tag is flushed ahead of the first t
 });
 
 test("#8920-6: streaming — no tag is prepended when citation() is null (wire unchanged)", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => null, mintEarly: () => null, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => null, mintEarly: () => null, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainStream(makeCtx("s-8920-stream-null", reply), "Hello");
     assert.ok(!out.includes(JSON.stringify(CITATION)), "no record-time tag when citation() is null");
     assert.ok(out.includes(JSON.stringify("Hello")), "the text content still streams");
@@ -622,7 +622,7 @@ test("#8920-7: streaming — a tag the model echoes from history is stripped; ex
     // A tag with a DIFFERENT rid than CITATION (m00006 vs m00007) so a surviving echo
     // is unambiguously detectable.
     const echoTag = '\x3cacp dir="req" tokens="41" type="text"\x3em00006\x3c/acp\x3e';
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     // The model emits the echoed tag (from history) followed by real content.
     const out = await drainStream(makeCtx("s-8920-stream-echo", reply), echoTag + "World");
     const tagFrame = JSON.stringify(CITATION);
@@ -694,7 +694,7 @@ function parseSseFrames(wire: string): Array<Record<string, unknown>> {
 }
 
 test("#8920-8: anthropic streaming — the tag is spliced into the first text block; it renders at the head, not as a trailing block", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainWith(makeCtx("s-8920-anthropic", reply), anthropicSse("Hello"), createAnthropicAdapter({ model: "claude" }), { model: "claude", messages: [], stream: true, max_tokens: 10 });
     const blocks = new Map<number, string>();
     for (const obj of parseSseFrames(out)) {
@@ -711,7 +711,7 @@ test("#8920-8: anthropic streaming — the tag is spliced into the first text bl
 });
 
 test("#8920-9: responses streaming — the tag is spliced into the first output_text item; it renders at the head, not as a trailing item", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainWith(makeCtx("s-8920-responses", reply), responsesSse("Hello"), createResponsesAdapter(), { model: "gpt", messages: [], stream: true });
     const items = new Map<number, string>();
     for (const obj of parseSseFrames(out)) {
@@ -745,7 +745,7 @@ test("#8920-11: streaming — the first text frame reaches the consumer BEFORE t
     const enc = new TextEncoder();
     let ctrl!: ReadableStreamDefaultController<Uint8Array>;
     const stream = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const ctx = makeCtx("s-8920-realtime", reply);
     const it = runCompressLoop(stream, ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())[Symbol.asyncIterator]();
     const chunkFrame = (delta: Record<string, unknown>, finish: string | null, usage?: Record<string, unknown>) =>
