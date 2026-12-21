@@ -938,8 +938,11 @@ export function createGoogleAdapter(
                         // so the stub carries NO parts — resending them duplicates
                         // the prose on the wire.
                         const finishChunk = parts.length > 0 ? sseFrame(cloneChunk(parsed, { parts: [] })) : rawBuf;
-                        yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
+                        // #9036: done BEFORE the finish stub — the core holds
+                        // post-done meta frames until save() has run and the
+                        // anchor frame is minted (see adapter-openai).
                         yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
                     } else {
                         yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
                     }

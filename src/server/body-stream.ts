@@ -29,6 +29,14 @@ import { promises, Transform, Writable } from "node:stream";
 import type { IncomingMessage, OutgoingHttpHeaders } from "node:http";
 import { refToIndex } from "acp-kernel";
 import {
+    ANCHOR_ATTR_RE,
+    ANCHOR_CLOSE,
+    ANCHOR_CLOSE_LEN,
+    ANCHOR_OPEN,
+    ANCHOR_OPEN_LEN,
+    type AnchorTag,
+} from "./egress-anchor.js";
+import {
     probeFromScan,
     DiscardedBodyError,
     RES_DIR_ATTR_RE,
@@ -447,6 +455,15 @@ export class StreamTagScanner {
     private quotePos = -1;
     private quoteUnescaped = false;
     readonly candidates: number[] = [];
+    // #9036: every `<bili-anchor` occurrence — NO value-start condition (the
+    // anchor rides at the END of a text value, after the reply's content, so
+    // it never starts a JSON string). Resolution happens once at EOF on the
+    // LAST candidate only (resolveLastAnchor): the probe's anchor choice is
+    // the body's last anchor, and that is provably inside the discard
+    // controller's retained window (minted at reply end, at/after the last
+    // res tag's element — exactly what the slide keeps).
+    private readonly anchorKmp = new ByteKMP(ANCHOR_OPEN);
+    readonly anchorCandidates: number[] = [];
 
     feed(chunk: Buffer, baseAbs: number): void {
         for (let i = 0; i < chunk.length; i++) {
@@ -462,6 +479,7 @@ export class StreamTagScanner {
                 const idx = pos - 3; // offset of the '<' in '<acp'
                 if (idx > 0 && this.quotePos === idx - 1 && this.quoteUnescaped) this.candidates.push(idx);
             }
+            if (this.anchorKmp.step(b)) this.anchorCandidates.push(pos - (ANCHOR_OPEN_LEN - 1));
         }
     }
 }
@@ -522,6 +540,53 @@ export function resolveResTags(
         tags.push({ rid, pos: idx });
     }
     return tags;
+}
+
+/**
+ * #9036: resolve the LAST anchor candidate — the probe's anchor choice. Same
+ * fail-closed contract as resolveResTags (a candidate whose bytes cannot be
+ * fully read within a window-limited window returns null => the caller nulls
+ * the probe view => the legacy full parse handles the body), with one
+ * deliberate difference: only the LAST candidate is ever inspected. The probe
+ * compares the body's LAST anchor against its LAST res tag and forks at
+ * whichever sits later; every earlier anchor is older and can never be chosen.
+ * The last anchor is minted at reply end (save()), i.e. at/after the last res
+ * tag's element — exactly the range the discard controller's slide keeps — so
+ * it is always inside the retained window. A null read there means bytes the
+ * invariant says are retained are gone; fail closed rather than guess.
+ */
+export function resolveLastAnchor(
+    candidates: readonly number[],
+    decBytes: number,
+    readWindow: (off: number, len: number) => Buffer | null,
+): AnchorTag[] | null {
+    if (candidates.length === 0) return [];
+    const idx = candidates[candidates.length - 1];
+    const remaining = decBytes - idx;
+    const len = Math.min(TAG_RESOLVE_WINDOW, remaining);
+    if (len <= 0) return null; // candidate at/past EOF — fail closed (the scanner never records these)
+    const windowLimited = remaining > TAG_RESOLVE_WINDOW;
+    const win = readWindow(idx, len);
+    if (win === null || win.length < len) return null; // discarded / short read => can't prove completeness
+    const gt = win.indexOf(0x3e, 0); // '>'
+    if (gt < 0) {
+        // No '>' in the window. Whole-remainder read => definitively not the
+        // rendered anchor form; window-limited => the attrs may extend past it.
+        if (windowLimited) return null;
+        return [];
+    }
+    if (gt - ANCHOR_OPEN_LEN > 64) return []; // rendered attrs are ~24 bytes — foreign fragment
+    const m = ANCHOR_ATTR_RE.exec(win.subarray(ANCHOR_OPEN_LEN, gt).toString("utf8"));
+    if (m === null) return []; // fully readable, not the rendered anchor form
+    const closeAt = gt + 1;
+    if (closeAt + ANCHOR_CLOSE_LEN > win.length) {
+        if (windowLimited) return null;
+        return []; // whole-remainder read: the close tag is genuinely absent
+    }
+    if (win.subarray(closeAt, closeAt + ANCHOR_CLOSE_LEN).toString("utf8") !== ANCHOR_CLOSE) return [];
+    const rid = Number(m[1]);
+    if (rid < 1 || !Number.isSafeInteger(rid)) return [];
+    return [{ rid, pos: idx }];
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,6 +1487,22 @@ export async function streamReadBody(
             tags = resolved;
         }
     }
+    // #9036: the probe's anchor — the LAST anchor candidate, resolved over the
+    // retained window (ctl path) or the whole decompressed body (non-ctl).
+    // null => fail closed => do not arm (same treatment as an unresolvable
+    // res tag).
+    let anchors: AnchorTag[] = [];
+    if (view !== null) {
+        const resolvedAnchors = resolveLastAnchor(
+            tagScanner.anchorCandidates,
+            decSize,
+            ctl !== null
+                ? (o, len) => ctl.readRetained(o, len)
+                : (o, len) => finalBuf.subarray(o, Math.min(o + len, finalBuf.length)),
+        );
+        if (resolvedAnchors === null) view = null;
+        else anchors = resolvedAnchors;
+    }
     let body: IncrBodySource;
     let residentBytes: number;
     if (ctl !== null && ctl.discarded > 0) {
@@ -1435,7 +1516,7 @@ export async function streamReadBody(
         body = bbs;
         residentBytes = decSize;
     }
-    const scan: StreamScanResult = { view, tags, imageProbeHit: imageProbe.hit, topLevelFields };
+    const scan: StreamScanResult = { view, tags, anchors, imageProbeHit: imageProbe.hit, topLevelFields };
     const wireHash = sha.digest("hex");
     const artifactSeed = artifact.hit;
     // Nothing to release: the decompressed bytes live in an off-heap Buffer
@@ -1468,6 +1549,8 @@ export interface StreamScanResult {
      *  legacy parse). */
     readonly view: ProbeScanView | null;
     readonly tags: ResTag[];
+    /** #9036: the resolved LAST anchor (0 or 1 entries) — see resolveLastAnchor. */
+    readonly anchors: AnchorTag[];
     readonly imageProbeHit: boolean;
     /** Top-level field spans when the object was structurally walked (model
      *  supplier reach), else null. */
@@ -1500,6 +1583,7 @@ export function probeStreamedBody(
         gateOn: egressPlaneGateOn(),
         view: scan.view,
         tags: scan.tags,
+        anchors: scan.anchors,
         body: streamed.body,
         imageProbeHit: scan.imageProbeHit,
     });
