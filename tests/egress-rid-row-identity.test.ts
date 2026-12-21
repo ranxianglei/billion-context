@@ -27,7 +27,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { diffEgressView, egressReplay, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { diffEgressView, egressReplay, EGRESS_SYSTEM_MSGID, EgressStateCorruptError, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recordEgressGenerationOrphan, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { stampEgressRids, stampEgressSeqs } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -474,7 +474,7 @@ test("#9029 ingressEgressRows: a corrupt (unreadable) view fails closed — the 
     // face's stampEgressSeqs keeps its fail-open — there a sequence stamp is an
     // optimization, not an authority.)
     const corruptView = () => {
-        throw new Error("egress-state corrupt (session=s-9029-failclosed): pos jump 7 != 3");
+        throw new EgressStateCorruptError("s-9029-failclosed", "pos jump 7 != 3");
     };
     const mockStore = { egressStateView: corruptView, egressStateMaxRid: () => 0 } as unknown as Parameters<typeof stampEgressRids>[0];
     type StampMsgs = Parameters<typeof stampEgressRids>[2];
