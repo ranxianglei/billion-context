@@ -61,7 +61,6 @@ import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./f
 import { logHostEvent } from "./host-log.js";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { egressPlaneGateOn } from "../knobs.js";
-import { featureEnabled } from "../rollout.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
 import { replaceRequestPayload } from "./native-intercept.js";
 

@@ -8,7 +8,7 @@ import { gateRolloutCfg } from "../scripts/gate/rollout-cfg.mjs";
 // tests pin the env matrix. (The GATE_ENVELOPE / pluginEnvelope x_bili_env
 // lane was retired with the envelope wire protocol — #8994.)
 test("gateRolloutCfg: GATE_SNAPBASE forces the egress plane", () => {
-  const cases = [
+  const cases: Array<[string, boolean]> = [
     ["", false],
     ["0", false],
     ["off", false],
