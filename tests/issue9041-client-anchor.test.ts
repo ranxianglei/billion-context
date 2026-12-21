@@ -114,7 +114,7 @@ test("strict form: look-alikes are plain text and never a cut point", () => {
         `${LT}bili-anchor rid="abc"${GT}${LT}/bili-anchor${GT}`,       // non-numeric rid
         `${LT}bili-anchor rid="1234567890123456"${GT}${LT}/bili-anchor${GT}`, // 16 digits (> 15)
         `${LT}BILI-ANCHOR rid="5"${GT}${LT}/BILI-ANCHOR${GT}`,         // wrong case
-        `${LT}bili-anchor rid=${bslash}"${bslash}5${GT}${LT}/bili-anchor${GT}`, // escaped-quote form (parsed text never escapes)
+        `${LT}bili-anchor rid=${bslash}"5${bslash}"${GT}${LT}/bili-anchor${GT}`, // the true wire-escaped form (backslash-quote on BOTH sides — the raw-wire spelling inside a JSON string); parsed text never carries backslashes, so a literal one here means double-encoded/quoted content
         anchor(5).slice(0, -1),                                           // partial (close tag truncated)
     ];
     for (const text of lookAlikes) {
@@ -292,5 +292,26 @@ test("attach(): responses wire cuts input at the assistant message item carrying
     assert.ok(out !== undefined);
     // No leading system/developer run in input → cut at index 2 (the anchor message item).
     assert.deepEqual(out.input, [input[2], input[3]]);
+    assert.equal(sdk.lastBail, "");
+});
+
+test("attach(): anthropic wire preserves the top-level system field and cuts messages at the anchor", () => {
+    const dir = mkdtempSync(join(tmpdir(), "client-anchor-6-"));
+    const saved = saveEnv();
+    test.after(() => { rmSync(dir, { recursive: true, force: true }); restoreEnv(saved); });
+    armEgress(dir);
+
+    const sdk = createEnvelopeAttach();
+    // anthropic carries the system prompt in a TOP-LEVEL field (not inside messages) —
+    // the `{ ...rest }` spread must preserve it while messages is re-cut, and the
+    // leading-system-run helper must contribute 0 (the anthropic branch, otherwise
+    // untested end-to-end).
+    const U1 = { role: "user", content: "hi" };
+    const A1 = { role: "assistant", content: [{ type: "text", text: `done ${anchor(2)}` }] };
+    const U2 = { role: "user", content: "next" };
+    const out = sdk.attach({ model: "claude-test", system: "you are t", messages: [U1, A1, U2] }, "sess-6", () => undefined) as Record<string, unknown>;
+    assert.ok(out !== undefined);
+    assert.equal(out.system, "you are t", "top-level system field preserved through the re-cut");
+    assert.deepEqual(out.messages, [A1, U2], "messages cut at the anchor element");
     assert.equal(sdk.lastBail, "");
 });

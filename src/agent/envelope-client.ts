@@ -116,6 +116,11 @@ export function findLastResTagIndex(conv: readonly unknown[]): number {
 // NOT match (fail closed, like the server's role/uniqueness gates).
 
 const ANCHOR_FORM_RE = /\x3cbili-anchor rid="\d{1,15}"\x3e\x3c\/bili-anchor\x3e/;
+// rid="0" note: the server never mints rid 0 (rids are 1-based across the chain
+// and scanAnchorTags rejects 0), so the width accepted here cannot diverge from
+// the server — a forged rid="0" fails the server probe and falls back to the
+// legacy path (fail closed, like every other look-alike).
+//
 
 /** All text segments of a wire message across the four protocols — the twin
  *  of extractText (which returns only the LEADING segment): the anchor can
