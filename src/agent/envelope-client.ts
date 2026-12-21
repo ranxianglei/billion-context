@@ -13,43 +13,14 @@
 // (markSent / noteResponse / lastError — a stuck-400 session is logged loudly
 // by the host instead of papered over by a quiet full-branch re-send).
 //
-// RETAINED (dead, pending removal): shape() / EnvPayload / the `acks` map are
-// the retired x_bili_env create/append/base state machine. No src/ caller
-// reaches shape() any more (attach() cuts by res-tag, not by ack); they are
-// kept only because shape() is a public exported method and EnvPayload is an
-// allowlisted export (scripts/check-unused-exports.mjs). Delete together when
-// the retired wire is purged.
+// The retired x_bili_env create/append/base state machine (shape / EnvPayload /
+// the acks map) is GONE (#8994): attach() cuts by res-tag, not by ack, so the
+// client no longer builds or tracks envelope payloads. What remains is the
+// res-tag anchor finder and the fault-observability seam below.
 
 export interface EnvEntry {
     id: string;
     msg: unknown;
-}
-
-export interface EnvPayload {
-    v: 1;
-    /** "base" (#8753 ③): the client's ENTIRE branch, sent when it has no ack
-     *  — the server resolves the continuation point (create on an empty
-     *  ledger, append of the remainder past the recorded prefix otherwise).
-     *  "create"/"append": the server still accepts them (pre-upgrade clients,
-     *  re-prepare replays); the client itself only ever emits "base" and
-     *  "append" now. */
-    cmd: "create" | "append" | "base";
-    /** append only (#8716, anchor) — the SERVER-ISSUED message
-     *  number (rid) of the last-acked element, echoed from the ack. The
-     *  server reconciles the ledger against THIS (a rid a client with no
-     *  msgid of its own can still anchor; it survives every fold because it
-     *  is dispatched once and never re-issued). */
-    anchorRid?: number;
-    /** The base the client SAVED from the last response (owner ruling
-     *  2026-12-16 m02371): the last-acked rid, echoed back so the server can
-     *  prove the client's ledger view has not diverged (restart/fork). A
-     *  mismatch with the server's current base is a hard 400
-     *  `envelope_base_mismatch`. Undefined on a fresh session (no ack yet) —
-     *  the server skips the check then. Equal to `anchorRid` on an append. */
-    base?: number;
-    /** create: the full branch. append: ONLY the entries after the anchor
-     *  (the anchor row's bytes stay in the server's ledger, never re-sent). */
-    entries: EnvEntry[];
 }
 
 /** The rid an element's own leading acp tag declares: `<acp ... >mNNNNN</acp>`
@@ -116,60 +87,16 @@ export function findLastResTagIndex(conv: readonly unknown[]): number {
 }
 
 export class EnvelopeClientState {
-    /** sid -> the last server-confirmed rid (the `x-bili-ack` value). The next
-     *  append anchors on it and echoes it as `base`. There is NO client-side
-     *  branch count any more (#8915): the tail is cut by locating the rid in
-     *  the branch, never by an observed length that a host compaction breaks. */
-    private acks = new Map<string, number>();
     /** sid -> true while a request is in flight (a response only stamps state
      *  for a sid that actually sent one; a concurrent legacy response never
      *  touches it). */
     private sent = new Set<string>();
-
-    constructor(private ackCap = 4096) {}
 
     /** Mark `sid` as in-flight so the next response stamps its state
      *  (#8994: the incremental body no longer rides an envelope, but the
      *  fault-observability seam — lastError — still keys off a real send). */
     markSent(sid: string): void {
         this.sent.add(sid);
-    }
-
-    /** The `x_bili_env` body field for the OUTBOUND request of `sid`, or
-     *  undefined when there is nothing to send (no entries).
-     *
-     *  With an ack: cmd "append", anchorRid = base = the acked rid. The tail is
-     *  every entry AFTER the last entry carrying the server's tag — normally
-     *  the reply the server just recorded (`dir="res"`), so the tail is the
-     *  entries after the reply and the reply itself is not shipped back (no
-     *  echo). A tagged entry that is itself the last one → empty tail append
-     *  (the server re-asks and re-acks the same boundary). When the tagged
-     *  reply is no longer on the branch (compaction rewrote it), only the
-     *  branch's last entry is shipped — the server holds the history; it
-     *  accepts what is new by rid.
-     *
-     *  Without an ack (fresh process after a restart): cmd "base" with the
-     *  entire branch — the server resolves the continuation point by rid. */
-    shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
-        if (!sid || entries.length === 0) return undefined;
-        this.sent.add(sid);
-        const base = this.acks.get(sid);
-        if (base === undefined || base <= 0) return { v: 1, cmd: "base", entries };
-        // Cut by rid: the reply the server just recorded carries its tag
-        // (dir="res") or, failing a dir attribute (older rows), the acked rid.
-        let cut = -1;
-        for (let i = entries.length - 1; i >= 0; i--) {
-            const t = tagInfo(entries[i]);
-            if (t === undefined) continue;
-            if (t.dir === "res") { cut = i; break; }
-            if (t.rid === base) { cut = i; break; }
-        }
-        if (cut === -1) {
-            // The tagged reply is gone from the branch (compaction). Ship the
-            // last entry only; the server splits accepted vs fresh by rid.
-            return { v: 1, cmd: "append", anchorRid: base, base, entries: entries.slice(-1) };
-        }
-        return { v: 1, cmd: "append", anchorRid: base, base, entries: entries.slice(cut + 1) };
     }
 
     /** The last response fault observed for a sid (status + fault header),
@@ -179,32 +106,28 @@ export class EnvelopeClientState {
      *  "" = none/healthy. */
     lastError = "";
 
-    /** Record the ack from a response. Only consulted for the sid that just
-     *  sent an envelope — a concurrent legacy response never stamps the state.
-     *  200 + well-formed ack → remember the rid. A non-200 surfaces the fault
-     *  via `lastError`; a malformed/missing ack (or a malformed base) on a 200
-     *  leaves the prior ack UNTOUCHED WITHOUT a `lastError` (a swallowed write
-     *  or concurrent response is not a fault). The silent create-resend
-     *  self-heal was removed on purpose (#8738). The ONE exception where the
-     *  ack is dropped is `envelope_base_mismatch` (#8753, review F2): the
-     *  stored base moved past our ack, so the next turn rides a "base"
-     *  handshake instead. */
+    /** Fault observability for a sent session (#8994: the envelope ack is gone,
+     *  so this no longer records a rid — it only surfaces the last fault and
+     *  gates on a real send). Only consulted for the sid that just sent
+     *  (markSent); a concurrent legacy response never touches the state. A
+     *  non-200 records the fault (status + the `x-bili-env-fault` header) in
+     *  `lastError`; a 200 with a well-formed ack clears `lastError`. A missing
+     *  or malformed ack on a 200 is not a fault (a swallowed write or a
+     *  concurrent response) — the in-flight marker is kept so the real response
+     *  still lands. */
     noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined): void {
         if (!this.sent.has(sid)) return;
         if (status !== 200) {
             this.sent.delete(sid);
             const fault = typeof headers?.["x-bili-env-fault"] === "string" ? headers["x-bili-env-fault"] : "";
             this.lastError = `status=${String(status)}${fault ? ` fault=${fault}` : ""}`;
-            if (fault === "envelope_base_mismatch") {
-                this.acks.delete(sid);
-            }
             return;
         }
         const ack = headers?.["x-bili-ack"];
         if (typeof ack !== "string" || !/^\d+$/.test(ack)) {
             // 200 WITHOUT a well-formed ack (swallowed write, or a concurrent
-            // aux response): keep `sent` so the acked response still lands; the
-            // prior ack stays.
+            // aux response): keep the in-flight marker so the real response
+            // still lands.
             return;
         }
         const base = Number(ack);
@@ -213,11 +136,6 @@ export class EnvelopeClientState {
             return;
         }
         this.sent.delete(sid);
-        this.acks.set(sid, base);
         this.lastError = "";
-        if (this.acks.size > this.ackCap) {
-            const oldest = this.acks.keys().next().value;
-            if (oldest !== undefined) this.acks.delete(oldest);
-        }
     }
 }

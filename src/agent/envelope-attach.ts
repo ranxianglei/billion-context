@@ -73,148 +73,6 @@ function leadingSystemRunLen(conv: readonly unknown[], wire: WireFormat): number
     return lead;
 }
 
-/** Vendor keys a minimal envelope body KEEPS per wire (upstream-call
- *  scalars + the model's capability surface). Everything else — the
- *  vendor conversation array, the vendor system carrier — is dropped.
- *  tools / tool_choice / parallel_tool_calls ARE host state, not
- *  conversation (v5 ruling 2026-11-30 — an agentic turn is dead without
- *  the tool schemas, same justification as x_bili_system). */
-const MINIMAL_BODY_KEYS_BY_WIRE: Record<WireFormat, readonly string[]> = {
-    openai: [
-        "model",
-        "stream",
-        "stream_options",
-        "temperature",
-        "top_p",
-        "max_tokens",
-        "max_completion_tokens",
-        "stop",
-        "presence_penalty",
-        "frequency_penalty",
-        "seed",
-        "n",
-        "user",
-        "logit_bias",
-        "response_format",
-        "tools",
-        "tool_choice",
-        "parallel_tool_calls",
-    ],
-    anthropic: [
-        "model",
-        "max_tokens",
-        "top_k",
-        "top_p",
-        "stop_sequences",
-        "temperature",
-        "stream",
-        "metadata",
-        "tools",
-        "tool_choice",
-        "thinking",
-        "service_tier",
-    ],
-    google: [
-        "tools",
-        "toolConfig",
-        "generationConfig",
-        "safetySettings",
-        "cachedContent",
-    ],
-    responses: [
-        "model",
-        "stream",
-        "temperature",
-        "top_p",
-        "top_logprobs",
-        "max_output_tokens",
-        "text",
-        "tools",
-        "tool_choice",
-        "parallel_tool_calls",
-        "reasoning",
-        "metadata",
-        "previous_response_id",
-        "prompt_cache_key",
-        "session_id",
-        "user",
-        "truncation",
-        "store",
-        "include",
-        "safety_identifier",
-    ],
-};
-
-/** Back-compat export (the openai key list — the v1 shape). */
-export const MINIMAL_BODY_KEYS = MINIMAL_BODY_KEYS_BY_WIRE.openai;
-
-/** The leading system/developer block as plain text (string content, or a
- *  pure-text parts array). undefined = no system block. "" = an exotic
- *  system (tool-bearing etc.) the minimal body can't carry — the caller
- *  then keeps the full body. OPENAI/WIRESHAPED (openai + responses — the
- *  same item shape with a `type` field on the items). */
-function extractLeadingSystemRun(items: unknown): string | undefined {
-    if (!Array.isArray(items)) return undefined;
-    for (const m of items as Record<string, unknown>[]) {
-        if (m === null || typeof m !== "object" || Array.isArray(m)) continue;
-        if ((m as Record<string, unknown>)["type"] === "system") continue; // responses item form
-        const role = m["role"];
-        if (role !== "system" && role !== "developer") break; // leading block only
-        const c = m["content"];
-        if (typeof c === "string") return c;
-        if (Array.isArray(c) && c.length > 0 && c.every((p) => p !== null && typeof p === "object" && !Array.isArray(p) && (p as Record<string, unknown>)["type"] === "text" && typeof (p as Record<string, unknown>)["text"] === "string")) {
-            return (c as Record<string, unknown>[]).map((p) => p["text"] as string).join("");
-        }
-        return "";
-    }
-    return undefined;
-}
-
-/** Back-compat: the openai-shape leading run. */
-export function extractSystemContent(payload: Record<string, unknown>): string | undefined {
-    return extractLeadingSystemRun(payload["messages"]);
-}
-
-/** The wire's system text as plain text — undefined = no system; "" = an
- *  exotic system the minimal body can't carry (the caller keeps the full
- *  body). Per wire: openai/responses = the leading system/developer run
- *  (responses: the `instructions` string when the input carries no
- *  leading run — the wire's native system carrier); anthropic = `system`
- *  (string or pure-text blocks); google = `systemInstruction.parts` text. */
-function extractSystemContentForWire(payload: Record<string, unknown>, wire: WireFormat): string | undefined {
-    if (wire === "openai") return extractLeadingSystemRun(payload["messages"]);
-    if (wire === "responses") {
-        // `instructions` is the wire's NATIVE system carrier — it wins (the
-        // host id seam never covers it). A leading system/developer run in
-        // the input rides the ENTRIES (positioned cores), not x_bili_system
-        // — using it here would double-carry (entries AND the system field)
-        // or drop the real instructions. The run fallback below only serves
-        // an exotic role-based run with no instructions at all; a canonical
-        // `{type:"system"}` item is NOT picked up (extractLeadingSystemRun
-        // skips the typed item form) — the host normalizes that shape into
-        // `instructions`, and a system item left in the entries is refused
-        // by the role table (the server would 400 it).
-        const ins = payload["instructions"];
-        if (typeof ins === "string") return ins.length > 0 ? ins : undefined;
-        return extractLeadingSystemRun(payload["input"]);
-    }
-    if (wire === "anthropic") {
-        const sys = payload["system"];
-        if (typeof sys === "string") return sys.length > 0 ? sys : undefined;
-        if (Array.isArray(sys) && sys.length > 0 && sys.every((b) => b !== null && typeof b === "object" && (b as Record<string, unknown>)["type"] === "text" && typeof (b as Record<string, unknown>)["text"] === "string")) {
-            return (sys as Record<string, unknown>[]).map((b) => b["text"] as string).join("\n\n");
-        }
-        return sys === undefined ? undefined : "";
-    }
-    // google
-    const parts = (payload["systemInstruction"] as Record<string, unknown> | undefined)?.["parts"];
-    if (!Array.isArray(parts) || parts.length === 0) return undefined;
-    if (parts.every((p) => p !== null && typeof p === "object" && typeof (p as Record<string, unknown>)["text"] === "string")) {
-        return parts.map((p) => (p as Record<string, unknown>)["text"] as string).join("");
-    }
-    return ""; // exotic part (code execution etc.) — keep the full body
-}
-
 /** The OUTBOUND body's wire elements as {id, msg}, 1:1 with the vendor
  *  conversation array (minus the leading system/developer run where the
  *  wire keeps system INSIDE the array — openai AND responses both do:
@@ -286,13 +144,12 @@ export interface EnvelopeAttach {
         sid: string | undefined,
         entriesOf: () => EnvelopeEntry[] | undefined,
     ): Record<string, unknown> | undefined;
-    /** Record (or reset) the ack from the response of `sid` — only call it
-     *  for a response that actually carried an envelope turn. Since #8821 the
-     *  server ALSO stamps x-bili-ack on proxy (non-plugin) turns (their full
-     *  resend is split server-side into the same create+append record shape),
-     *  but those carry no envelope this client attached, so noteResponse stays
-     *  envelope-turn-only and a stray proxy ack is inert here. A Headers
-     *  instance or a plain header record both work. */
+    /** Fault observability for the response of `sid` — only call it for a
+     *  response that actually carried a turn this client sent (markSent). The
+     *  underlying EnvelopeClientState no longer records an ack (#8994); it only
+     *  surfaces the last fault (status + x-bili-env-fault) in `lastError` and
+     *  clears it on a healthy 200. A Headers instance or a plain header record
+     *  both work. */
     noteResponse(
         sid: string,
         status: number,
@@ -301,7 +158,8 @@ export interface EnvelopeAttach {
     /** The last should-have-stamped bail ("" until one happens) — host
      *  observability, e.g. once-per-reason console.error. */
     readonly lastBail: string;
-    /** The underlying ack state machine (tests / introspection). */
+    /** The underlying fault-observability seam — markSent / noteResponse /
+     *  lastError (tests / introspection). */
     readonly client: EnvelopeClientState;
 }
 
