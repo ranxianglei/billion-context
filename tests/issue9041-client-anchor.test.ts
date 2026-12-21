@@ -4,8 +4,8 @@
 // and the client's full→incremental cut must fork at the SAME marker instead
 // of the stale res tag. Pins:
 //   - findLastAnchorIndex: role gate, strict rendered form, last-wins;
-//   - pickCutIndex: later of anchor / res tag wins (ties to the anchor) — the
-//     exact choice the server's probeFromScan makes;
+//   - pickCutIndex: cuts by the wire anchor ONLY (res-tag fallback retired,
+//     #9036/rule 0) — no anchor → -1 (ship the full branch);
 //   - attach() cutting at the anchor on a tool-call-ending reply — the #9036
 //     client-channel regression (the cut must NOT stick on the last TEXT row).
 //
@@ -17,7 +17,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { findLastAnchorIndex, findLastResTagIndex, pickCutIndex } from "../src/agent/envelope-client.ts";
+import { findLastAnchorIndex, pickCutIndex } from "../src/agent/envelope-client.ts";
 import { createEnvelopeAttach } from "../src/agent/envelope-attach.ts";
 
 const LT = "\x3c";
@@ -50,12 +50,12 @@ test("openai: a tool-call-ending reply — the anchor rides a text block beside 
         A2,
     ];
     assert.equal(findLastAnchorIndex(conv, "openai"), 1);
-    // The stale res tag sits on an EARLIER text reply — the anchor must win.
+    // The stale res tag sits on an EARLIER text reply — the anchor still wins
+    // (the res-tag fallback is retired; only the anchor is a cut point).
     const conv2 = [
         { role: "assistant", content: `${resTag("m00002")}earlier text` },
         A2,
     ];
-    assert.equal(findLastResTagIndex(conv2), 0);
     assert.equal(pickCutIndex(conv2, "openai"), 1);
 });
 
@@ -130,7 +130,7 @@ test("skips non-object elements without crashing", () => {
     assert.equal(findLastAnchorIndex(conv, "openai"), 2);
 });
 
-// ── pickCutIndex: the LATER of anchor / res tag wins, ties to the anchor ──
+// ── pickCutIndex: cuts by the wire anchor ONLY (res-tag fallback retired) ──
 
 test("pickCutIndex: anchor only → the anchor element", () => {
     const conv = [
@@ -140,32 +140,31 @@ test("pickCutIndex: anchor only → the anchor element", () => {
     assert.equal(pickCutIndex(conv, "openai"), 1);
 });
 
-test("pickCutIndex: res tag only (no anchor — pre-#9041 conversation) → the #8994 cut unchanged", () => {
+test("pickCutIndex: res tag only (no anchor) → -1, ship the FULL branch (res-tag fallback retired)", () => {
     const conv = [
         { role: "user", content: "hi" },
         { role: "assistant", content: `${resTag("m00002")}reply` },
         { role: "user", content: "next" },
     ];
     assert.equal(findLastAnchorIndex(conv, "openai"), -1);
-    assert.equal(pickCutIndex(conv, "openai"), 1);
+    assert.equal(pickCutIndex(conv, "openai"), -1, "no anchor → no cut; the res tag is NOT a fallback cut point");
 });
 
-test("pickCutIndex: same element carries both (a text reply) → that element (tie → anchor)", () => {
+test("pickCutIndex: a text reply carrying both res tag and anchor → cuts at the anchor (res tag ignored)", () => {
     const conv = [
         { role: "assistant", content: `${resTag("m00003")}text reply ${anchor(3)}` },
     ];
     assert.equal(pickCutIndex(conv, "openai"), 0);
 });
 
-test("pickCutIndex: res tag LATER than the anchor (interrupted immediate-path row) → the res tag", () => {
+test("pickCutIndex: res tag LATER than the anchor → the anchor wins (res-tag fallback retired)", () => {
     const conv = [
         { role: "assistant", content: `reply ${anchor(5)}` },
         { role: "user", content: "continue" },
         { role: "assistant", content: `${resTag("m00006")}interrupted row` },
     ];
     assert.equal(findLastAnchorIndex(conv, "openai"), 0);
-    assert.equal(findLastResTagIndex(conv), 2);
-    assert.equal(pickCutIndex(conv, "openai"), 2);
+    assert.equal(pickCutIndex(conv, "openai"), 0, "the later res tag is NOT a fallback cut point — the anchor holds");
 });
 
 test("pickCutIndex: neither marker → -1 (ship the FULL conversation)", () => {
@@ -239,7 +238,7 @@ test("attach(): an anchor quoted into a user message is not the cut point (role 
     assert.equal(sdk.lastBail, "");
 });
 
-test("attach(): res-tag-only conversation → the #8994 cut unchanged (pre-#9041 conversations)", () => {
+test("attach(): res-tag-only conversation → ships the FULL branch (res-tag fallback retired, #9036)", () => {
     const dir = mkdtempSync(join(tmpdir(), "client-anchor-3-"));
     const saved = saveEnv();
     test.after(() => { rmSync(dir, { recursive: true, force: true }); restoreEnv(saved); });
@@ -252,7 +251,7 @@ test("attach(): res-tag-only conversation → the #8994 cut unchanged (pre-#9041
     const U2 = { role: "user", content: "follow-up" };
     const out = sdk.attach({ model: "gpt-test", messages: [SYS, U1, A1, U2] }, "sess-3", () => undefined) as Record<string, unknown>;
     assert.ok(out !== undefined);
-    assert.deepEqual(out.messages, [SYS, A1, U2], "the res-tag fallback cut is untouched");
+    assert.deepEqual(out.messages, [SYS, U1, A1, U2], "no anchor → full branch; the res tag is not a fallback cut");
     assert.equal(sdk.lastBail, "");
 });
 
