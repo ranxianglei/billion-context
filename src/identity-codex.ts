@@ -34,21 +34,51 @@
 import type { BiliMessage } from "acp-kernel/wire";
 import { wirePinGroups, validateWireMsgIds } from "./msgid-pin.js";
 
-/** Lift the per-wire-element ids off a responses `input[]`, aligned to the
- *  kernel projection's wire groups. Returns `undefined` (⇒ whole-turn degrade
- *  to content-derived ids) when the grouping can't express the envelope, any
- *  element lacks a usable id, or the lifted list fails strict validation. */
+const ZERO_CORE_OPAQUE_TYPES = new Set([
+    "compaction",
+    "compaction_summary",
+    "additional_tools",
+    "mcp_list_tools",
+    "configuration_update",
+    "item_reference",
+    "reasoning",
+]);
+
+function isZeroCoreGapItem(item: unknown): boolean {
+    if (item === null || typeof item !== "object") return false;
+    const rec = item as Record<string, unknown>;
+    const type = rec.type;
+    if (typeof type === "string" && ZERO_CORE_OPAQUE_TYPES.has(type)) return true;
+    if (type !== "message" && type !== undefined) return false;
+    const role = rec.role;
+    if (role === "system" || role === "developer") return true;
+    if (role !== "assistant" && role !== "user") return false;
+    const content = rec.content;
+    if (typeof content === "string") return content.trim().length === 0;
+    if (!Array.isArray(content)) return content === undefined || content === null;
+    for (const part of content) {
+        if (part === null || typeof part !== "object") return false;
+        const p = part as Record<string, unknown>;
+        if (p.type === "input_image") return false;
+        if (typeof p.text === "string" && p.text.trim().length > 0) return false;
+    }
+    return true;
+}
+
 export function extractResponsesWireIds(
     input: unknown,
     msgs: BiliMessage[],
 ): string[] | undefined {
     if (!Array.isArray(input)) return undefined;
-    const groups = wirePinGroups(msgs);
+    const groups = wirePinGroups(msgs, { allowSparse: true });
     if (groups === null) return undefined;
-    // wireIndex == input[] index (kernel/src/wire/responses.ts stamps each
-    // surviving core with the index it was projected from). The groups' keys
-    // are exactly the input elements that own ≥1 core, in projection order.
-    const indices = [...groups.groups.keys()].sort((a, b) => a - b);
+    const indices = groups.order;
+    const max = indices[indices.length - 1]!;
+    if (max >= input.length) return undefined;
+    for (let g = groups.min + 1; g < max; g++) {
+        if (groups.groups.has(g)) continue;
+        if (!isZeroCoreGapItem(input[g])) return undefined;
+    }
     const ids: string[] = [];
     for (const w of indices) {
         const item: unknown = input[w];

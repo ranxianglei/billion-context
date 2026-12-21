@@ -204,6 +204,18 @@ export async function prepareResponses(
     let markerCounts = stripRawStage(parsed, "responses");
     logRawStripCounts(markerCounts, log, sessionId);
 
+    const postStripLen = Array.isArray(parsed.input) ? parsed.input.length : -1;
+    const postStripEmptyIdx = dropWhitespaceResponsesMessageIndices(parsed.input);
+    if (postStripEmptyIdx.length > 0) {
+        if (Array.isArray(parsed.input)) {
+            for (let i = postStripEmptyIdx.length - 1; i >= 0; i--) parsed.input.splice(postStripEmptyIdx[i], 1);
+        }
+        log("info", `[${sessionId}] dropped ${postStripEmptyIdx.length} post-strip empty message item(s) before projection`);
+        if (Array.isArray(incomingMsgIds) && incomingMsgIds.length === postStripLen) {
+            incomingMsgIds = shrinkParallelMsgIds(incomingMsgIds, postStripEmptyIdx);
+        }
+    }
+
     // #8970 「不收」: while a turn's res is not done its req rows are pending
     // (deferred booking). A resend of the SAME request (same conversation
     // tail) is a resend, not a new turn — reject it; the original turn owns
@@ -341,6 +353,10 @@ export async function prepareResponses(
                 // F-B (reviewer A2): re-strip the re-decoded full body (the initial
                 // stripRawStage ran on the null-marker synth, a no-op).
                 markerCounts = stripRawStage(parsed, "responses");
+                const fbEmptyIdx = dropWhitespaceResponsesMessageIndices(parsed.input);
+                if (fbEmptyIdx.length > 0 && Array.isArray(parsed.input)) {
+                    for (let i = fbEmptyIdx.length - 1; i >= 0; i--) parsed.input.splice(fbEmptyIdx[i], 1);
+                }
             } else {
                 try {
                     const { prefix } = rebuildAppendPrefix(sessionId, incrHit.anchorRid);

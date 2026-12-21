@@ -201,18 +201,14 @@ export function applyMsgIdPin(msgs: BiliMessage[], ids: string[]): BiliMessage[]
  *  integer wireIndex, or the index range has a gap (a vanished wire element
  *  has no group head to carry its host id → safe degrade to content-derived). */
 type WirePinGroups = {
-    /** Lowest wireIndex present (openai/responses hoist the leading
-     *  system/developer run, so the first surviving core may start past 0). */
     min: number;
-    /** Number of wire elements (groups) — the expected envelope length. */
     size: number;
-    /** True when at least one element owns more than one core. */
     split: boolean;
-    /** wireIndex → core indices into the msgs array (array order = core order). */
     groups: Map<number, number[]>;
+    order: number[];
 };
 
-export function wirePinGroups(msgs: BiliMessage[]): WirePinGroups | null {
+export function wirePinGroups(msgs: BiliMessage[], opts?: { allowSparse?: boolean }): WirePinGroups | null {
     const groups = new Map<number, number[]>();
     let split = false;
     for (let i = 0; i < msgs.length; i++) {
@@ -226,14 +222,11 @@ export function wirePinGroups(msgs: BiliMessage[]): WirePinGroups | null {
         }
     }
     if (groups.size === 0) return null;
-    let min = Infinity;
-    let max = -Infinity;
-    for (const w of groups.keys()) {
-        if (w < min) min = w;
-        if (w > max) max = w;
-    }
-    if (max - min + 1 !== groups.size) return null; // gap — orphan index
-    return { min, size: groups.size, split, groups };
+    const order = [...groups.keys()].sort((a, b) => a - b);
+    const min = order[0]!;
+    const max = order[order.length - 1]!;
+    if (!opts?.allowSparse && max - min + 1 !== groups.size) return null; // gap — orphan index
+    return { min, size: groups.size, split, groups, order };
 }
 
 /**
@@ -313,10 +306,10 @@ export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmp
  *  pin — every other lane validates without runs, so their ids never carry
  *  adjacent repeats past this function. */
 export function applyWireMsgIdPin(msgs: BiliMessage[], groups: WirePinGroups, ids: string[]): BiliMessage[] {
+    const rankByWire = new Map<number, number>();
+    for (let r = 0; r < groups.order.length; r++) rankByWire.set(groups.order[r]!, r);
     const coreCount: number[] = [];
-    for (let j = 0; j < ids.length; j++) coreCount.push(groups.groups.get(groups.min + j)?.length ?? 0);
-    // Ordinal base per group position: 0 at the run's first group, then the
-    // running core count across the run so far.
+    for (let j = 0; j < ids.length; j++) coreCount.push(groups.groups.get(groups.order[j]!)?.length ?? 0);
     const base: number[] = new Array(ids.length).fill(0);
     let j = 0;
     while (j < ids.length) {
@@ -333,7 +326,7 @@ export function applyWireMsgIdPin(msgs: BiliMessage[], groups: WirePinGroups, id
         const w = m.wireIndex as number;
         const g = groups.groups.get(w)!;
         const pos = g.indexOf(i);
-        const gp = w - groups.min;
+        const gp = rankByWire.get(w)!;
         return { ...m, id: renderCoreId(ids[gp]!, (base[gp] ?? 0) + pos) };
     });
 }
