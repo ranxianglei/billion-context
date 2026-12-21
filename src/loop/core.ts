@@ -920,7 +920,7 @@ export async function* runCompressLoop(
             // frame, then replayed verbatim in order — the anchor must sit between
             // the reply body and the terminal frame on the wire: a frame after
             // [DONE] would never be seen by the client's incremental resend.
-            const heldTail: Buffer[] = [];
+            const heldTail: { chunk: Buffer; stateless: boolean }[] = [];
             // #821: on wires that stream reasoning verbatim (openai/anthropic) a thinking-only
             // turn marks output forwarded before done, making the #732 retry unreachable there.
             // Track model-VISIBLE output separately: a reasoning prefix is invisible to host turn
@@ -1098,7 +1098,7 @@ export async function* runCompressLoop(
                         // The firstRoundOnly gate still applies — a frame this
                         // round would drop is dropped, not held.
                         if (suppressCompletion && sawDone && (round === 1 || !ev.firstRoundOnly)) {
-                            heldTail.push(ev.chunk);
+                            heldTail.push({ chunk: ev.chunk, stateless: ev.stateless === true });
                             continue;
                         }
                         if (round === 1 || !ev.firstRoundOnly) {
@@ -1793,7 +1793,7 @@ export async function* runCompressLoop(
                 if (suppressCompletion) {
                     // #9036: the held terminal frames replay verbatim, AFTER the
                     // anchor — the anchor must precede the upstream's [DONE].
-                    for (const buf of heldTail) yield fwd(adapter.citeTextSnapshot?.(buf) ?? buf);
+                    for (const item of heldTail) yield fwd(adapter.citeTextSnapshot?.(item.chunk) ?? item.chunk, false, item.stateless);
                 } else {
                     const completion = adapter.emitCompletion({ finishReason, usage, terminalExtra });
                     yield adapter.citeTextSnapshot?.(completion) ?? completion;

@@ -38,7 +38,8 @@ import {
 import { appendAnchorToWire } from "../src/server/acp-tag-wire.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { registerEgressPending, type EgressPendingTurn } from "../src/server/egress-pending.ts";
 import { runCompressLoop, createOpenaiAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
 import type { Session } from "../src/session.ts";
@@ -291,6 +292,38 @@ function makeSession(sid: string): Session {
     } as unknown as Session;
 }
 
+const M = (id: string, text: string, role = "user"): EgressSourceMsg =>
+    ({ id, role, contentType: "text", text }) as EgressSourceMsg;
+
+/** One prepare-phase turn: recordEgressTurn with deferTo — the req batch is
+ *  buffered, NOTHING lands in the flow; save() flushes it atomically with the
+ *  res rows (the #8970 deferred contract, same harness as
+ *  tests/egress-deferred-booking-8970.test.ts). The immediate path books
+ *  nothing on an empty store (the capture loop is guarded by a non-empty
+ *  view), so the anchor tests must go through a real pending turn. */
+function prepareTurn(
+    st: EgressOpLogStore,
+    sid: string,
+    conversation: EgressSourceMsg[],
+    tailKey: string,
+    nowMs: number,
+): EgressPendingTurn {
+    let handle: EgressPendingTurn | undefined;
+    recordEgressTurn({
+        store: st,
+        sessionId: sid,
+        prev: undefined,
+        conversation,
+        systemText: "SYS",
+        nowMs,
+        deferTo: (batch) => {
+            handle = registerEgressPending(sid, batch, tailKey);
+        },
+    });
+    assert.ok(handle !== undefined, "deferTo fired — the batch is buffered as pending");
+    return handle!;
+}
+
 test("anchorTag: a text reply anchors on the text row; a tool-call ending anchors on the TOOL-CALL row", { timeout: 60_000 }, () => {
     const store = new SessionStore({ dir: path.join(dir, "s1"), enabled: true, debounceMs: 15 });
     _setStoreForTest(store);
@@ -299,7 +332,8 @@ test("anchorTag: a text reply anchors on the text row; a tool-call ending anchor
 
     // text-only reply: one booked row, the anchor names it
     const sessionA = makeSession("sess-anchor-9036-text");
-    const replyA = createHandoffReply(sessionA, () => true, "openai");
+    const handleA = prepareTurn(st, sessionA.id, [M("m1", "hi")], "tail-a", 1000);
+    const replyA = createHandoffReply(sessionA, () => true, "openai", handleA);
     assert.equal(replyA.anchorTag(), null, "nothing booked yet => no anchor");
     replyA.append("0", "text", "hello world");
     const captureRidA = replyA.save();
@@ -308,13 +342,17 @@ test("anchorTag: a text reply anchors on the text row; a tool-call ending anchor
     // and the booked row really is the ledger's last res row
     const viewA = st.egressStateView(sessionA.id);
     const lastResA = viewA.filter((r) => r.direction === "res").at(-1)!;
-    assert.equal(replyA.anchorTag(), renderAnchorTag(Number(JSON.parse(lastResA.bytes).id.slice(1))));
+    // the row's rid field is what the probe compares against (bytes.id is the
+    // row's identity form — rN for text/reasoning rows, a canonical h_ hash
+    // for tool rows; the anchor names the NUMERIC rid, uniformly).
+    assert.equal(replyA.anchorTag(), renderAnchorTag(lastResA.rid!));
 
     // tool-call ending (the #9036 shape): text + a tool-call part. The ledger
     // books TWO rows; the anchor must name the LAST one (the tool-call row),
     // which no res wire tag ever covered.
     const sessionB = makeSession("sess-anchor-9036-tool");
-    const replyB = createHandoffReply(sessionB, () => true, "openai");
+    const handleB = prepareTurn(st, sessionB.id, [M("m2", "look")], "tail-b", 1000);
+    const replyB = createHandoffReply(sessionB, () => true, "openai", handleB);
     replyB.append("0", "text", "let me look");
     replyB.tool("1", "my_tool", "call_1", "{}");
     replyB.save();
@@ -322,9 +360,36 @@ test("anchorTag: a text reply anchors on the text row; a tool-call ending anchor
     const resRowsB = viewB.filter((r) => r.direction === "res");
     assert.ok(resRowsB.length >= 2, "text + tool-call booked two res rows");
     const lastB = resRowsB.at(-1)!;
-    const lastRidB = Number(JSON.parse(lastB.bytes).id.slice(1));
+    const lastRidB = lastB.rid!;
     assert.equal(replyB.anchorTag(), renderAnchorTag(lastRidB), "the anchor names the LAST booked row — the tool-call row, not the text row");
     assert.notEqual(lastRidB, captureRidA);
+
+    store.closeQuietly();
+});
+
+test("anchorTag: a reasoning ending anchors on the REASONING row — no res tag ever covered it", { timeout: 60_000 }, () => {
+    const store = new SessionStore({ dir: path.join(dir, "s3"), enabled: true, debounceMs: 15 });
+    _setStoreForTest(store);
+    const st = store.egressOpLogStore()!;
+    assert.ok(st, "unified egress op-log store present");
+
+    // The issue title says the reply ends on a tool-call OR thinking part. A
+    // reasoning-only ending books a res row like any other part, but no res
+    // wire tag ever covered reasoning (only text gets value-start res tags) —
+    // the anchor is the only thing that can name it.
+    const session = makeSession("sess-anchor-9036-reasoning");
+    const handle = prepareTurn(st, session.id, [M("m3", "think")], "tail-c", 1000);
+    const reply = createHandoffReply(session, () => true, "openai", handle);
+    reply.append("0", "reasoning", "the user wants X — let me weigh the tradeoffs");
+    const captureRid = reply.save();
+    assert.ok(captureRid !== null, "a reasoning-only reply books a row");
+    const view = st.egressStateView(session.id);
+    const resRows = view.filter((r) => r.direction === "res");
+    assert.ok(resRows.length >= 1, "reasoning part booked a res row");
+    const last = resRows.at(-1)!;
+    const lastRid = last.rid!;
+    assert.equal(reply.anchorTag(), renderAnchorTag(lastRid), "the anchor names the reasoning row — the last booked row");
+    assert.equal(reply.anchorTag(), renderAnchorTag(captureRid!), "and it equals the save() capture rid");
 
     store.closeQuietly();
 });
@@ -332,8 +397,11 @@ test("anchorTag: a text reply anchors on the text row; a tool-call ending anchor
 test("anchorTag: nothing booked (no capture) => no anchor — 有锚 ⟺ 已入账", { timeout: 60_000 }, () => {
     const store = new SessionStore({ dir: path.join(dir, "s2"), enabled: true, debounceMs: 15 });
     _setStoreForTest(store);
+    const st = store.egressOpLogStore()!;
+    assert.ok(st, "unified egress op-log store present");
     const session = makeSession("sess-anchor-9036-empty");
-    const reply = createHandoffReply(session, () => true, "openai");
+    const handle = prepareTurn(st, session.id, [M("m4", "hi")], "tail-d", 1000);
+    const reply = createHandoffReply(session, () => true, "openai", handle);
     reply.save(); // nothing appended
     assert.equal(reply.anchorTag(), null, "an empty reply books no row => no anchor");
     store.closeQuietly();
