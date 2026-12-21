@@ -75,3 +75,26 @@ test("default options stay byte-identical to pre-fix behavior (bare-name only)",
   const bare = prune(seq("compress"), stateWithActiveCoverage());
   assert.ok(bare.some((m) => m.id === "pend"), "bare-name exemption unchanged under defaults");
 });
+
+test("#8855: compress call whose result was pruned as covered is not shipped alone", () => {
+  // The failed-compress result text repeats an earlier failure, so its
+  // content-hash id matches a message already folded into an active block
+  // and rebuild drops it as covered. The call itself is in no block. Once a
+  // later user turn follows, the call is an orphan, not pending: keeping it
+  // ships a tool_use with no tool_result and the upstream 400s the session.
+  const s = createInitialState();
+  s.blocks.push(block({ blockId: "b1", effectiveMessageIds: ["raw1", "dup-result"] }));
+  const out = prune(
+    [
+      { id: "raw1", role: "user", contentType: "text", text: "a" },
+      { id: "call", role: "assistant", contentType: "tool-call", toolName: "compress", toolCallId: "c2", text: "{}" },
+      { id: "dup-result", role: "tool", contentType: "tool-result", toolName: "compress", toolCallId: "c2", text: "Compression FAILED again" },
+      { id: "later", role: "user", contentType: "text", text: "next" },
+    ],
+    s,
+    { isCompressTool: isMcp },
+  );
+  assert.ok(!out.some((m) => m.id === "dup-result"), "covered duplicate result pruned");
+  assert.ok(!out.some((m) => m.id === "call"), "orphaned compress call dropped with it");
+  assert.ok(out.some((m) => m.id === "later"), "later user turn kept");
+});
