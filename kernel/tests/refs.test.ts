@@ -220,6 +220,16 @@ test("#9029 kernel counter fallback faults on the egress plane, stays off-plane"
     () => assignRefs([{ ...msg("msg_client_1"), ledgerSeq: 1 }], { existing: taken, nextIndex: 1, egressPlaneOn: true }),
     /rid-channel identity violation.*#9029/,
   );
+  // Plane ON, out-of-range ledgerSeq (below MIN_INDEX, negative, non-integer,
+  // above MAX_INDEX): the range check rejects them, so they reach the same
+  // fault rather than counter-minting a number (#9029).
+  for (const bad of [0, -1, 1.5, 10_000_000]) {
+    assert.throws(
+      () => assignRefs([{ ...msg("msg_client_1"), ledgerSeq: bad }], { existing: emptyRefMap(), nextIndex: 1, egressPlaneOn: true }),
+      /rid-channel identity violation.*#9029/,
+      `ledgerSeq=${bad} (out of range) must fault on the egress plane`,
+    );
+  }
   // Plane OFF / unset: the counter path still allocates (unified lane).
   const off = assignRefs([msg("msg_client_1")], { ...opts, egressPlaneOn: false });
   assert.equal(off.newlyAssigned, 1);

@@ -704,8 +704,9 @@ export function stampEgressSeqs(
  * every citation the client echoes back would anchor on a retired row).
  * Same reference returned whenever nothing changed (reference-inequality
  * discriminators, like stampEgressSeqs). Returns the input untouched when
- * the plane is off / the store is unavailable; a corrupt (unreadable) view
- * fails closed rather than passing un-stamped rows to the kernel (#9029).
+ * the plane is off / the store is unavailable; a view that cannot be read
+ * (corrupt or transient IO) fails closed rather than passing un-stamped rows
+ * to the kernel (#9029).
  */
 export function stampEgressRids(
     st: EgressOpLogStore | undefined | null,
@@ -765,8 +766,8 @@ function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
  * withServerRowId) so the kernel renders m<rid> citations and the record leg
  * binds the row back by rid. Returns the SAME reference whenever nothing
  * changed; returns the input untouched when the plane is off / the store is
- * unavailable. A corrupt (unreadable) view fails closed rather than passing
- * un-stamped rows to the kernel (#9029).
+ * unavailable. A view that cannot be read (corrupt or transient IO) fails
+ * closed rather than passing un-stamped rows to the kernel (#9029).
  *
  * `reanchor` mirrors the diff's force-retire (#8774 review F2): a reanchor
  * round with no row declaring a rid binds NOTHING and mints fresh rids, so a
@@ -779,14 +780,14 @@ export function ingressEgressRows(
     opts?: { reanchor?: boolean },
 ): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
-    // #9029: fail closed when the view cannot be read. An unreadable view
-    // means the egress ledger is corrupt; the egress plane has no id-path
-    // fallback (rid is the sole address, #9013, and the kernel ref allocator
-    // now faults on ledgerSeq-less rows, #9029), so returning these rows
-    // un-stamped would only defer the failure into a misleading kernel fault.
-    // Let the corruption propagate instead. (stampEgressSeqs keeps its
-    // fail-open: on the compress face a sequence stamp is an optimization,
-    // not an authority.)
+    // #9029: fail closed when the view cannot be read. A view that cannot be
+    // read — corrupt state, or a transient IO error — must not silently
+    // de-authority numbering; the egress plane has no id-path fallback (rid is
+    // the sole address, #9013, and the kernel ref allocator now faults on
+    // ledgerSeq-less rows, #9029), so returning these rows un-stamped would
+    // only defer the failure into a misleading kernel fault. Let the real cause
+    // propagate instead. (stampEgressSeqs keeps its fail-open: on the compress
+    // face a sequence stamp is an optimization, not an authority.)
     const view = st.egressStateView(sessionId);
     const next = buildEgressViewRows(msgs, systemText);
     // Live rid → row (first-wins), mirroring upsertEgressRows' prevByRid. The
