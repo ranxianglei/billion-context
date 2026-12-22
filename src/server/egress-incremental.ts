@@ -424,16 +424,14 @@ export function probeFromScan(opts: {
     // conversation header (gate) OR a prompt_cache_key — a scanned top-level
     // string that neither depends on the conversation array.
     if (!gate.hasIdentity) {
-        // B3#F1: googleIdentity (handle.ts) does NOT promote prompt_cache_key to
-        // identity the way openai/anthropic/responses do (they call
-        // preferPromptCacheKeyIdentity; google uses v1ConvId ?? googleSignal only).
-        // A google request armed by pck alone gets a CONSTANT content-fingerprint
-        // sessionId (the synth body's contents is a null marker -> hashId("default")),
-        // so two such conversations would collide onto one shared egress ledger
-        // (cross-conversation read). Require a real conversation header for google
-        // so the probe gate stays in sync with googleIdentity; pck-alone google
-        // falls back to the byte-exact legacy full parse.
-        if (gate.protocol === "google") return null;
+        // #9114: googleIdentity (handle.ts) now promotes prompt_cache_key like
+        // openai/anthropic/responses do (preferPromptCacheKeyIdentity), so a
+        // pck-alone google body is accepted here the same way — the probe gate
+        // stays in sync with googleIdentity. The old B3#F1 rejection existed
+        // only because a pck-only google identity was a CONSTANT content-
+        // fingerprint (synth contents null marker -> hashId("default")), which
+        // would collide two conversations onto one shared egress ledger; with
+        // the pck promoted, the identity is the client's own stable session id.
         const pckSpan = view.fieldSpans.get("prompt_cache_key");
         let pck = "";
         if (pckSpan !== undefined) {

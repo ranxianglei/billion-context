@@ -28,6 +28,7 @@ import { installNativeFetchIntercept, noteRoutedOrigin, observeRoutedOrigin, rea
 import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { hostMsgIdHintFor, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, rememberOriginalBody, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
+import { detectWireFormat } from "acp-kernel/wire";
 import * as pfChannel from "./pf-channel.js";
 import { fetchProxyVersion, waitForProxyVersion } from "./shared.js";
 import { logHostEvent } from "./host-log.js";
@@ -147,7 +148,15 @@ export async function ompIncrementalBeforeSend(_url: string, init: RequestInit |
         }
         if (parsed === null || typeof parsed !== "object") return;
         const b = parsed as { messages?: unknown; model?: unknown; system?: unknown; prompt_cache_key?: unknown };
-        if (typeof b.model !== "string" || !Array.isArray(b.messages)) { return; }
+        // #9114: wire-shape guard, not vendor-shape (same contract as opencode
+        // V1's beforeSend). detectWireFormat names the conversation key per
+        // wire (google `contents` / responses `input` / anthropic+openai
+        // `messages`); the old messages-only guard left google/responses turns
+        // full-resent. The model requirement stays for the messages wire only —
+        // a google body carries no `model` field (the model rides the URL).
+        const wire = detectWireFormat(parsed);
+        if (wire === undefined) { return; }
+        if (wire !== "google" && typeof b.model !== "string") { return; }
         // omp's identity signal at the fetch layer: the prompt_cache_key the
         // plugin layer stamped into the body (omp never emits header events,
         // so there is no conversation header to read here).
@@ -177,11 +186,11 @@ export async function ompIncrementalBeforeSend(_url: string, init: RequestInit |
         // [anchor+delta] — the unified fetch-layer mechanism (owner). The cut
         // is WIRE-AGNOSTIC: the SDK is idless (_entriesOf is never read) and
         // locates the cut by the in-conversation wire anchor, so every wire
-        // whose body carries a conversation id is truncated here. That is
-        // anthropic + openai (both ride the `messages` array + prompt_cache_key;
-        // google `contents` / responses `input` never get a pck — a structural
-        // limit shared with opencode-native). The anthropicWire gate above
-        // shields ONLY the watermark channel (#5403/#5418), NOT the envelope.
+        // whose body carries a conversation id is truncated here. #9114 closed
+        // the last gap: google `contents` / responses `input` now get a pck too
+        // (stampPromptCacheKey gates on detectWireFormat), so all four wires
+        // ride the envelope. The anthropicWire gate above shields ONLY the
+        // watermark channel (#5403/#5418), NOT the envelope.
         // A bail leaves the body byte-identical; per AGENTS.md principle 0 there
         // is NO fallback lane — the turn proceeds with the original body and the
         // server decides identity (logged once per sid+bail).

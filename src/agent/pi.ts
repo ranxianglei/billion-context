@@ -527,8 +527,17 @@ export function stampPromptCacheKey(event: unknown, ctx: Ctx, agent: string): Re
     const payload = (event as { payload?: unknown } | undefined)?.payload;
     if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return undefined;
     const p = payload as Record<string, unknown>;
-    if (!Array.isArray(p.messages)) return undefined;
-    if (p.input !== undefined) return undefined;
+    // #9114: conversation-shape gate — a pck may only be stamped onto a body
+    // that carries a conversation array. detectWireFormat names the wire from
+    // the array key (messages/contents/input); undefined = no conversation at
+    // all, where there is no identity to carry. (A Gemini countTokens preview
+    // DOES carry `contents` and gets stamped — harmless: the probe excludes
+    // countTokens, prepareGoogleCountTokens strips the pck before the real
+    // upstream, and the session binding is the same conversation.) The old
+    // messages-only gate (plus the explicit `input` reject) was the
+    // structural limit that left google/responses turns without a client
+    // identity — such turns full-resent under a content-fingerprint key.
+    if (detectWireFormat(p) === undefined) return undefined;
     if (typeof p.prompt_cache_key === "string" && p.prompt_cache_key.trim().length > 0) return undefined;
     const sid = sessionIdOf(ctx);
     if (sid === undefined || sid.length === 0) return undefined;
