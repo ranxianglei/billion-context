@@ -1,192 +1,168 @@
-// #3248 phase 2 — omp native incremental adapter. omp never emits header
-// events, so the ONLY identity signal at the fetch layer is prompt_cache_key
-// (stamped into the body by the omp extension). These suites drive the two
-// exported seams (ompIncrementalBeforeSend / ompIncrementalOnResponse) with a
-// fake lane origin pinned via _setOmpOriginForTest. #3329: ack calls pass the
-// OUTGOING headers of the very request being acknowledged (the init.headers
-// the plan stamped, exactly as native-intercept threads them into onResponse)
-// — attribution is by the per-request turn id, never by URL.
-import { after, test } from "node:test";
+// @ts-nocheck
+// #9078(F2): omp incremental turns ride the SHARED envelope-attach SDK at the
+// fetch layer — the same anchor+delta path opencode-native and dsh-native
+// use — instead of the retired #3248 plugin-turn lane. omp never emits header
+// events, so the conversation id is the body's prompt_cache_key (stamped by
+// createBiliPlugin's stampPromptCacheKey); the fetch chokepoint calls
+// ompIncrementalBeforeSend, which truncates [anchor+delta] via
+// ompEnvelope.attach and surfaces faults through ompEnvelopeOnResponse.
+import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-process.env.NODE_TEST_CONTEXT = "1";
-
-const { ompIncrementalBeforeSend, ompIncrementalOnResponse, _setOmpOriginForTest, __resetOmpIncrementalForTests } = await import("../src/agent/omp-native.ts");
-const { __resetIncrementalClientForTests } = await import("../src/agent/incremental-client.ts");
+import {
+    ompIncrementalBeforeSend,
+    ompEnvelopeOnResponse,
+    __resetOmpIncrementalForTests,
+    _ompEnvelopeFaultForTests,
+} from "../src/agent/omp-native.js";
+import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.js";
 
 const MODEL_URL = "https://api.openai-anthropic.example/v1/messages";
+const anchor = (rid: number) => `\x3cbili-anchor rid="${rid}"\x3e\x3c/bili-anchor\x3e`;
 
-async function fakeLane(enabled: boolean): Promise<{ base: string; close: () => Promise<void> }> {
-    const srv = createServer((req, res) => {
-        if (req.method === "GET" && req.url === "/__bili/plugin/turn") {
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ ok: true, protocol: 1, feature: "pluginIncrementalTurns", enabled, storage: enabled ? "unified" : "legacy-only" }));
-            return;
-        }
-        res.writeHead(404); res.end("{}");
-    });
-    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
-    const { port } = srv.address() as AddressInfo;
-    return { base: `http://127.0.0.1:${port}`, close: () => new Promise<void>((r) => srv.close(() => r())) };
-}
-
-function initOf(body: unknown): RequestInit {
-    return { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
-}
-
-/** The outgoing headers of a planned init, normalized exactly like
- *  native-intercept's outgoingHeadersOf does (init.headers wins). */
-function headersOf(h: Headers): Record<string, string> {
-    const out: Record<string, string> = {};
-    for (const [k, v] of h) out[k.toLowerCase()] = v;
-    return out;
-}
-
-const lanes: { close: () => Promise<void> }[] = [];
-after(async () => {
-    for (const l of lanes) await l.close();
-    _setOmpOriginForTest(undefined);
-    __resetIncrementalClientForTests();
-    __resetOmpIncrementalForTests();
-});
-
-test("omp incremental: prompt_cache_key becomes the conversation id; plugin headers + marker land on init; delta after ack", async () => {
-    __resetIncrementalClientForTests();
-    __resetOmpIncrementalForTests();
-    const lane = await fakeLane(true);
-    lanes.push(lane);
-    _setOmpOriginForTest(lane.base);
-
-    const msgs1 = [{ role: "user", content: "hello omp" }];
-    const init = initOf({ model: "claude-test", max_tokens: 512, prompt_cache_key: "omp-inc-1", messages: msgs1 });
-    await ompIncrementalBeforeSend(MODEL_URL, init);
-    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-    assert.equal(body.conversationId, "omp-inc-1", "prompt_cache_key rides as the conversation id");
-    assert.equal(body.sinceSeq, 0);
-    assert.equal((body.messages as unknown[]).length, 1);
-    const headers = init.headers as Headers;
-    assert.equal(headers.get("x-bili-plugin"), "omp");
-    assert.equal(headers.get("x-bili-plugin-conversation"), "omp-inc-1");
-    assert.equal(headers.get("x-bili-plugin-turn"), "1");
-    assert.notEqual(headers.get("x-bili-turn-id"), null, "turn id stamped on the outgoing init (#3329)");
-
-    ompIncrementalOnResponse(MODEL_URL, new Response("{}", { status: 200, headers: { "x-bili-applied-seq": "1" } }), headersOf(headers));
-
-    const msgs2 = [...msgs1, { role: "assistant", content: "hi" }, { role: "user", content: "next" }];
-    const init2 = initOf({ model: "claude-test", max_tokens: 512, prompt_cache_key: "omp-inc-1", messages: msgs2 });
-    await ompIncrementalBeforeSend(MODEL_URL, init2);
-    const body2 = JSON.parse(String(init2.body)) as Record<string, unknown>;
-    assert.equal(body2.sinceSeq, 1, "acked watermark rides");
-    assert.equal((body2.messages as unknown[]).length, 2, "delta only");
-});
-
-test("omp incremental: no prompt_cache_key (plugin inactive) leaves the init untouched", async () => {
-    __resetIncrementalClientForTests();
-    __resetOmpIncrementalForTests();
-    const lane = await fakeLane(true);
-    lanes.push(lane);
-    _setOmpOriginForTest(lane.base);
-    const original = { model: "claude-test", max_tokens: 512, messages: [{ role: "user", content: "hi" }] };
-    const init = initOf(original);
-    await ompIncrementalBeforeSend(MODEL_URL, init);
-    assert.deepEqual(JSON.parse(String(init.body)), original, "unstamped body = extension inactive = full resend");
-    assert.deepEqual(init.headers, { "content-type": "application/json" }, "headers untouched when no plan lands");
-});
-
-test("omp incremental: probe disabled leaves the body untouched", async () => {
-    __resetIncrementalClientForTests();
-    __resetOmpIncrementalForTests();
-    const lane = await fakeLane(false);
-    lanes.push(lane);
-    _setOmpOriginForTest(lane.base);
-    const original = { model: "claude-test", max_tokens: 512, prompt_cache_key: "omp-inc-off", messages: [{ role: "user", content: "hi" }] };
-    const init = initOf(original);
-    await ompIncrementalBeforeSend(MODEL_URL, init);
-    assert.deepEqual(JSON.parse(String(init.body)), original);
-});
-
-test("omp incremental: late response crossing the TTL attributes by turn id, never by URL (#3329)", async () => {
-    __resetIncrementalClientForTests();
-    __resetOmpIncrementalForTests();
-    const lane = await fakeLane(true);
-    lanes.push(lane);
-    _setOmpOriginForTest(lane.base);
-    // Two conversations sharing ONE provider URL and the SAME host system
-    // prompt — the shape #3329 reports in the field. Sequenced for the #3378
-    // single-flight guard (kept over #3329's removal per the #3340 rebase
-    // decision): while a marker'd request for this URL is un-acked, a second
-    // conversion on the same URL rides full resend — so B's post-ack turn
-    // can only be exercised after B's OWN ack, and A's reseed after B's
-    // pending is consumed. Every original assertion intent survives the
-    // reordering (documented inline).
-    const system = "be terse";
-    const a1msgs = [{ role: "user", content: "a1" }];
-    const b1msgs = [{ role: "user", content: "b1" }];
-
-    const realNow = Date.now;
-    let t = realNow();
-    Date.now = () => t;
-    try {
-        const initA1 = initOf({ model: "claude-test", max_tokens: 512, system, prompt_cache_key: "omp-late-a", messages: a1msgs });
-        await ompIncrementalBeforeSend(MODEL_URL, initA1);
-        const aHeaders = headersOf(initA1.headers as Headers);
-        assert.notEqual(aHeaders["x-bili-turn-id"], undefined, "turn id stamped on A's outgoing init");
-
-        // A's round-trip outlives the pending TTL (slow non-streaming request)
-        // — the sweep frees the URL slot, so B converts under the guard.
-        t += 31_000;
-        const initB1 = initOf({ model: "claude-test", max_tokens: 512, system, prompt_cache_key: "omp-late-b", messages: b1msgs });
-        await ompIncrementalBeforeSend(MODEL_URL, initB1);
-        const bHeaders = headersOf(initB1.headers as Headers);
-        assert.notEqual(bHeaders["x-bili-turn-id"], undefined, "turn id stamped on B's outgoing init");
-        assert.notEqual(bHeaders["x-bili-turn-id"], aHeaders["x-bili-turn-id"], "each dispatch carries its own correlation id");
-        const b1Body = JSON.parse(String(initB1.body)) as Record<string, unknown>;
-        assert.equal(b1Body.sinceSeq, 0, "B's first turn seeds (not credited with anything yet)");
-        assert.equal(b1Body.resync, true, "B's first turn seeds");
-        assert.equal(b1Body.system, system, "seed carries B's own system — no taint from A");
-
-        // A's LATE response lands after B planned on the same URL. The old
-        // URL-keyed table credited this ack to B; now A's entry was swept and
-        // the response carries no live turn id — it cannot touch either state
-        // machine except through its own (expired) id.
-        ompIncrementalOnResponse(MODEL_URL, new Response("{}", { status: 200, headers: { "x-bili-applied-seq": "42" } }), aHeaders);
-
-        // B's OWN response then credits exactly B — and the delta it plans
-        // rides watermark 7, never 42: if A's late ack had been attributed to
-        // B (the URL-keyed bug), this sinceSeq would read 42.
-        ompIncrementalOnResponse(MODEL_URL, new Response("{}", { status: 200, headers: { "x-bili-applied-seq": "7" } }), bHeaders);
-        const b2msgs = [...b1msgs, { role: "assistant", content: "b1r" }, { role: "user", content: "b2" }];
-        const initB2 = initOf({ model: "claude-test", max_tokens: 512, system, prompt_cache_key: "omp-late-b", messages: b2msgs });
-        await ompIncrementalBeforeSend(MODEL_URL, initB2);
-        const b2Body = JSON.parse(String(initB2.body)) as Record<string, unknown>;
-        assert.equal(b2Body.sinceSeq, 7, "B was never credited with A's ack (42) — it rides its own (7)");
-        assert.equal((b2Body.messages as unknown[]).length, 2, "delta only — B's own watermark carries");
-
-        // B's chain keeps riding its own acks: ack b2 FIRST — the #3378
-        // single-flight guard holds the URL slot until b2's ack lands.
-        ompIncrementalOnResponse(MODEL_URL, new Response("{}", { status: 200, headers: { "x-bili-applied-seq": "9" } }), headersOf(initB2.headers as Headers));
-
-        // A's expired turn is an honest loss: A reseeds instead of riding a
-        // watermark it never actually received (b2's pending was consumed by
-        // its own ack above, so the URL slot is free again).
-        const a2msgs = [...a1msgs, { role: "assistant", content: "a1r" }, { role: "user", content: "a2" }];
-        const initA2 = initOf({ model: "claude-test", max_tokens: 512, system, prompt_cache_key: "omp-late-a", messages: a2msgs });
-        await ompIncrementalBeforeSend(MODEL_URL, initA2);
-        const a2Body = JSON.parse(String(initA2.body)) as Record<string, unknown>;
-        assert.equal(a2Body.sinceSeq, 0, "A's expired entry was swept — honest reseed");
-        assert.equal(a2Body.resync, true, "A reseeds wholesale, not on a watermark it never saw");
-
-        // A's reseed acks on ITS OWN turn id (a1's expired id stays dead);
-        // B's next delta is then free to convert under the guard.
-        ompIncrementalOnResponse(MODEL_URL, new Response("{}", { status: 200, headers: { "x-bili-applied-seq": "11" } }), headersOf(initA2.headers as Headers));
-        const b3msgs = [...b2msgs, { role: "assistant", content: "b2r" }, { role: "user", content: "b3" }];
-        const initB3 = initOf({ model: "claude-test", max_tokens: 512, system, prompt_cache_key: "omp-late-b", messages: b3msgs });
-        await ompIncrementalBeforeSend(MODEL_URL, initB3);
-        const b3Body = JSON.parse(String(initB3.body)) as { sinceSeq: number };
-        assert.equal(b3Body.sinceSeq, 9, "B rides its own watermark");
-    } finally {
-        Date.now = realNow;
+// ── hermetic egress-plane gate ──────────────────────────────────────────────
+// egressPlaneGateOn() reads BILI_ROLLOUT_EGRESS_PLANE first; "1" arms it.
+// node --test runs each file in its own process, so this cannot leak.
+let stateDir: string;
+const restoreEnv: Record<string, string | undefined> = {};
+before(() => {
+    stateDir = mkdtempSync(join(tmpdir(), "omp-envelope-"));
+    for (const k of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) {
+        restoreEnv[k] = process.env[k];
+        process.env[k] = stateDir;
     }
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+});
+after(() => {
+    for (const k of Object.keys(restoreEnv)) {
+        if (restoreEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = restoreEnv[k];
+    }
+    rmSync(stateDir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+    __resetIncrementalClientForTests();
+    __resetOmpIncrementalForTests();
+});
+
+const wire = (role: string, text: string) => ({ role, content: text });
+
+// A fully-formed anthropic turn: a stamped conversation id plus the leading
+// exchange. With an anchor on the last assistant element the SDK cuts at the
+// anchor and keeps only [anchor, delta]; without one (first turn) it ships the
+// whole conversation (rule 0 — the client never guesses a cut).
+function anthropicBody(messages: Array<Record<string, unknown>>, sid = "sess-omp"): Record<string, unknown> {
+    return {
+        model: "claude-test",
+        max_tokens: 1024,
+        prompt_cache_key: sid,
+        messages,
+    };
+}
+
+async function send(body: Record<string, unknown>): Promise<{ init: RequestInit; out: Record<string, unknown> | null }> {
+    const init: RequestInit = { method: "POST", body: JSON.stringify(body) };
+    await ompIncrementalBeforeSend(MODEL_URL, init);
+    let out: Record<string, unknown> | null = null;
+    if (typeof init.body === "string") {
+        try { out = JSON.parse(init.body) as Record<string, unknown>; } catch { out = null; }
+    }
+    return { init, out };
+}
+
+describe("omp fetch-layer envelope (#9078 F2)", () => {
+    it("turn 1 (no anchor): ships the full conversation, still marks + stamps", async () => {
+        const messages = [wire("user", "hello"), wire("assistant", "hi there")];
+        const body = anthropicBody(messages);
+        const { init, out } = await send(body);
+        assert.notEqual(out, null, "the turn is shaped");
+        assert.equal(JSON.stringify(out.messages), JSON.stringify(messages), "no anchor ⇒ the whole conversation rides (rule 0)");
+        assert.equal(out.prompt_cache_key, "sess-omp", "the conversation id survives the idless cut");
+        const headers = new Headers(init.headers);
+        assert.equal(headers.get("x-bili-plugin"), "omp", "ownership marker");
+        assert.equal(headers.get("x-bili-plugin-conversation"), "sess-omp", "conversation id header for the response path");
+        assert.ok(headers.has("x-bili-plugin-turn"), "incremental turn marker");
+        assert.ok((headers.get("x-bili-turn-id") ?? "").length > 0, "turn id for the direct-send guard");
+    });
+
+    it("turn 2 (anchored): cuts to [anchor+delta], keeps system + pck, drops the prefix", async () => {
+        const messages = [
+            wire("user", "hello"),
+            { role: "assistant", content: [{ type: "text", text: "done " + anchor(2) }] },
+            wire("user", "next"),
+        ];
+        const body = anthropicBody(messages, "sess-cut");
+        const { init, out } = await send(body);
+        assert.notEqual(out, null, "the turn is shaped");
+        const cut = out.messages as Array<Record<string, unknown>>;
+        assert.equal(cut.length, 2, "prefix dropped ⇒ only the anchored element + the delta ride");
+        assert.equal(cut[0].role, "assistant", "the cut keeps the anchor element");
+        const firstText = (cut[0].content as Array<Record<string, unknown>>)[0]?.text;
+        assert.match(String(firstText), /bili-anchor rid="2"/, "the anchor element is the first thing sent");
+        assert.equal(out.prompt_cache_key, "sess-cut", "pck survives");
+        const headers = new Headers(init.headers);
+        assert.equal(headers.get("x-bili-plugin-conversation"), "sess-cut", "sid stamped for the response path");
+        assert.ok(headers.has("x-bili-plugin-turn"), "marker stamped");
+    });
+
+    it("no prompt_cache_key: the body is left untouched (no sid ⇒ no cut)", async () => {
+        const body = { model: "claude-test", messages: [wire("user", "hi " + anchor(1))] };
+        const before = JSON.stringify(body);
+        const { init } = await send(body);
+        assert.equal(init.body, before, "no conversation id ⇒ the fetch layer leaves the body alone");
+    });
+
+    it("egress plane off: no shaping, no marker (the gate is the only switch)", async () => {
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+        try {
+            const messages = [wire("user", "hello"), { role: "assistant", content: [{ type: "text", text: "done " + anchor(2) }] }, wire("user", "next")];
+            const body = anthropicBody(messages, "sess-off");
+            const before = JSON.stringify(body);
+            const { init } = await send(body);
+            assert.equal(init.body, before, "gate off ⇒ byte-identical full resend");
+            const headers = new Headers(init.headers);
+            assert.equal(headers.has("x-bili-plugin-turn"), false, "no marker stamped");
+        } finally {
+            process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+        }
+    });
+
+    it("a rejected turn surfaces the fault; the next successful turn clears it", async () => {
+        const messages = [wire("user", "hello"), { role: "assistant", content: [{ type: "text", text: "done " + anchor(3) }] }, wire("user", "next")];
+        // Turn 1: shaped (markSent) then rejected — a 500 with no well-formed
+        // x-bili-ack parks the fault on the envelope instead of triggering a
+        // silent create-resend recovery (#8738/#9078).
+        const first = await send(anthropicBody(messages, "sess-fault"));
+        assert.notEqual(first.init.body, null, "the turn was shaped (markSent happened)");
+        ompEnvelopeOnResponse(MODEL_URL, new Response(null, { status: 500 }), { "x-bili-plugin-conversation": "sess-fault" });
+        assert.match(_ompEnvelopeFaultForTests(), /status=500/, "the fault is surfaced, not swallowed");
+        // Turn 2 (the host retries): a fresh send re-marks the sid, and a
+        // healthy 200 + well-formed ack clears the surfaced fault.
+        await send(anthropicBody(messages, "sess-fault"));
+        ompEnvelopeOnResponse(MODEL_URL, new Response(null, { status: 200, headers: { "x-bili-ack": "1" } }), { "x-bili-plugin-conversation": "sess-fault" });
+        assert.equal(_ompEnvelopeFaultForTests(), "", "the next successful turn clears the fault");
+    });
+
+    it("non-anthropic (openai) wire: not captured at the fetch layer", async () => {
+        // tool_calls / role:"tool" ⇒ wireMessagesLookAnthropic is false ⇒ the
+        // fetch layer leaves the body to the shared before_provider_request
+        // resolver (#2583); no envelope shaping, no marker.
+        const body = {
+            model: "gpt-test",
+            messages: [
+                { role: "user", content: "what time is it" },
+                { role: "assistant", content: "", tool_calls: [{ id: "call_1", type: "function", function: { name: "clock", arguments: "{}" } }] },
+            ],
+            prompt_cache_key: "sess-oai",
+        };
+        const before = JSON.stringify(body);
+        const { init } = await send(body);
+        assert.equal(init.body, before, "openai shape is not converted at the fetch layer");
+        const headers = new Headers(init.headers);
+        assert.equal(headers.has("x-bili-plugin-turn"), false, "no marker for the openai shape");
+    });
 });

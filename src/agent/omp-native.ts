@@ -26,7 +26,8 @@ import { createBiliPlugin, createOmpDirectSendGuard } from "./pi.js";
 import { applyOmpFirstEventTimeout, applyOmpMessageThreadsOff, markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, setNativeOriginWaiter, singleFlight } from "./native-bootstrap.js";
 import { installNativeFetchIntercept, noteRoutedOrigin, observeRoutedOrigin, readyOrigin, setDeclaredModelEndpoints, type NativeInterceptState } from "./native-intercept.js";
 import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
-import { clearIncrementalProbe, hostMsgIdHintFor, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalAck, noteIncrementalRejection, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
+import { hostMsgIdHintFor, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, rememberOriginalBody, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
+import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import * as pfChannel from "./pf-channel.js";
 import { fetchProxyVersion, waitForProxyVersion } from "./shared.js";
 import { logHostEvent } from "./host-log.js";
@@ -75,41 +76,23 @@ const state: NativeInterceptState = {
     headersFor: () => ({ [BILI_HOST_RECOVERY_OWNER_HEADER]: BILI_HOST_RECOVERY_OWNER_OMP }),
 };
 
-// #3248 phase 2: incremental-turn divert for omp. omp never emits header
-// events, so the ONLY identity signal at the fetch layer is the
-// `prompt_cache_key` body field the omp extension stamps (pi.ts
-// stampPromptCacheKey — present exactly when the plugin is active). The
-// beforeSend hook reads it as the conversation id, plans the incremental
-// body, swaps init.body and stamps the plugin headers DIRECTLY ON init —
-// plugin mode is safe here: x-bili-plugin-conversation gets the same value
-// wire mode already resolves to via preferPromptCacheKeyIdentity, so the
-// session id does not fork. #3329: each planned turn is keyed by a fresh
-// per-request turn id stamped onto init's headers (x-bili-turn-id) —
-// several sessions share one provider URL, and keying the pending table by
-// URL mis-attributes a late response to whichever session planned last on
-// that URL. The #3378 single-flight guard per URL is KEPT on top of turn-id
-// keying (#3340 rebase decision): while a marker'd request for this URL is
-// still awaiting its ack, later requests on the same URL ride the normal
-// pipeline — attribution answers "which ack consumes which pending", the
-// guard answers "no second conversion on this URL until the first is acked
-// or ages out"; dropping the guard is a separate follow-up.
-interface IncrementalPendingTurn {
-    sid: string;
-    url: string;
-    messages: IncrementalWireMessage[];
-    system: unknown;
-    base: string;
-    at: number;
-}
-/** Keyed by per-request turn id (#3329); each entry remembers the URL it
- *  was planned on so the #3378 single-flight guard can scan for live
- *  same-URL entries. */
-const incPendingOmp = new Map<string, IncrementalPendingTurn>();
-
-/** Planned turns age out (onResponse only fires on successful sends — a
- *  network-dead request must not pin its slot forever). Memory hygiene only
- *  (#3329): attribution is exact per turn id. Mirrors opencode. */
-const INC_PENDING_TTL_MS = 30_000;
+// #9078 (F2): omp's incremental conversion is now the SHARED envelope SDK
+// applied at this fetch chokepoint (owner directive: route omp through the
+// same fetch-layer mechanism as opencode-native/dsh-native). omp never emits
+// header events, so the ONLY identity signal at the fetch layer is the
+// `prompt_cache_key` body field the plugin layer stamped (pi.ts
+// stampPromptCacheKey — present exactly when the plugin is active); the
+// beforeSend hook reads it as the conversation id. The legacy #3248
+// plugin-incremental lane (probeIncrementalTurns + planIncrementalTurn + the
+// applied-seq ack collector + the #3378 single-flight guard) is RETIRED for
+// omp: the envelope truncates the conversation to [anchor+delta] from the
+// body's own wire anchor, and fault observability rides
+// envelope.noteResponse (x-bili-ack / x-bili-env-fault) — the SAME mechanism
+// opencode-native (opencodeV1EnvelopeBeforeSend) and dsh-native use.
+let ompEnvelope = createEnvelopeAttach();
+const ompStampedSids = new Set<string>();
+const ompBailLogged = new Set<string>();
+const ompFaultLogged = new Set<string>();
 
 /** #4491 omp msgids: align the host's branch-entry ids (stashed by the omp
  *  extension's before_provider_request for this conversation id) against the
@@ -133,30 +116,29 @@ function ompTurnMsgIds(sid: string, messages: IncrementalWireMessage[]): string[
     return ids;
 }
 
-/** Test hook: drop all planned turns (module state across suites). */
+/** Test hook: fresh envelope + bookkeeping (module state across suites). */
 export function __resetOmpIncrementalForTests(): void {
-    incPendingOmp.clear();
+    ompEnvelope = createEnvelopeAttach();
+    ompStampedSids.clear();
+    ompBailLogged.clear();
+    ompFaultLogged.clear();
 }
 
-export async function ompIncrementalBeforeSend(url: string, init: RequestInit | undefined): Promise<void> {
+/** Test hook: the current envelope fault for the last noted conversation
+ *  ("" = healthy). A non-200 with no well-formed x-bili-ack parks the fault
+ *  here instead of silently triggering recovery — the no-fallback discipline
+ *  the #9078(F2) surfacing makes observable. */
+export function _ompEnvelopeFaultForTests(): string {
+    return ompEnvelope.client.lastError;
+}
+
+export async function ompIncrementalBeforeSend(_url: string, init: RequestInit | undefined): Promise<void> {
     try {
         if (init === undefined || typeof init.body !== "string") { return; }
-        sweepStale(incPendingOmp, INC_PENDING_TTL_MS);
-        // #3378 single-flight (kept over #3329's removal per the rebase
-        // decision): while a marker'd request for this URL is still awaiting
-        // its ack, later requests ride the normal pipeline. Pending entries
-        // are keyed by turn id (#3329), so the guard scans for a live entry
-        // stashed on THIS url (sweepStale above already aged out the stale
-        // ones — an aged entry must not block a fresh conversion).
-        // The guard must run BEFORE planIncrementalTurn: planning claims the
-        // turn's msgIds client-side (#4491), and a plan this guard then
-        // discards would burn those ids — the host's retry screens against
-        // the burned claims and silently drops the whole msgIds field.
-        let inflight = false;
-        for (const pending of incPendingOmp.values()) {
-            if (pending.url === url && Date.now() - pending.at < INC_PENDING_TTL_MS) { inflight = true; break; }
-        }
-        if (inflight) { return; }
+        const headers = new Headers(init.headers);
+        // The envelope owns the converted turn — never re-convert an
+        // already-marker'd request (same guard as opencode-native).
+        if (headers.has(INCREMENTAL_TURN_MARKER_HEADER)) { return; }
         let parsed: unknown;
         try {
             parsed = JSON.parse(init.body);
@@ -166,6 +148,9 @@ export async function ompIncrementalBeforeSend(url: string, init: RequestInit | 
         if (parsed === null || typeof parsed !== "object") return;
         const b = parsed as { messages?: unknown; model?: unknown; system?: unknown; prompt_cache_key?: unknown };
         if (typeof b.model !== "string" || !Array.isArray(b.messages)) { return; }
+        // omp's identity signal at the fetch layer: the prompt_cache_key the
+        // plugin layer stamped into the body (omp never emits header events,
+        // so there is no conversation header to read here).
         const sid = typeof b.prompt_cache_key === "string" ? b.prompt_cache_key.trim() : "";
         if (sid.length === 0) { return; }
         // #5403/#5418: feed the SAME proven id list into the shared watermark
@@ -189,24 +174,38 @@ export async function ompIncrementalBeforeSend(url: string, init: RequestInit | 
             pfChannel.pfCaptureIds(sid, turnMsgIds);
         }
         if (!anthropicWire) { return; }
-        const base = state.origin;
-        if (base === undefined) { return; }
-        if (!(await probeIncrementalTurns(base))) { return; }
-        const plan = planIncrementalTurn({ conversationId: sid, path: "/v1/messages", messages: b.messages as IncrementalWireMessage[], system: b.system as unknown, request: b as { model?: unknown } & Record<string, unknown>, msgIds: turnMsgIds });
-        if (plan.mode === "skip") { return; }
-        const turnId = newIncrementalTurnId();
-        // #3304: stash the pre-swap body under this turn's id — if the proxy
-        // dies before the send lands, the direct-send guard restores these
-        // bytes instead of forwarding the lane-only payload upstream.
-        rememberOriginalBody(turnId, init.body);
-        init.body = plan.body;
-        const headers = new Headers(init.headers);
-        headers.set("x-bili-plugin", "omp");
-        headers.set("x-bili-plugin-conversation", sid);
-        headers.set(INCREMENTAL_TURN_MARKER_HEADER, "1");
-        headers.set(INCREMENTAL_TURN_ID_HEADER, turnId);
-        init.headers = headers;
-        incPendingOmp.set(turnId, { sid, url, messages: b.messages as IncrementalWireMessage[], system: b.system as unknown, base, at: Date.now() });
+        // #9078 (F2): the shared envelope SDK truncates the conversation to
+        // [anchor+delta] — the unified fetch-layer mechanism (owner). A bail
+        // leaves the body byte-identical; per AGENTS.md principle 0 there is
+        // NO fallback lane — the turn proceeds with the original body and the
+        // server decides identity (logged once per sid+bail).
+        const env = ompEnvelope.attach(b as Record<string, unknown>, sid, () => envelopeWireEntries(b as Record<string, unknown>, turnMsgIds));
+        if (env !== undefined) {
+            const turnId = newIncrementalTurnId();
+            // #3304: stash the pre-swap body under this turn's id — if the
+            // proxy dies before the send lands, the direct-send guard
+            // restores these bytes instead of forwarding the envelope.
+            rememberOriginalBody(turnId, init.body);
+            headers.set("x-bili-plugin", "omp");
+            headers.set("x-bili-plugin-conversation", sid);
+            headers.set(INCREMENTAL_TURN_MARKER_HEADER, "1");
+            headers.set(INCREMENTAL_TURN_ID_HEADER, turnId);
+            init.headers = headers;
+            init.body = JSON.stringify(env);
+            if (!ompStampedSids.has(sid)) {
+                ompStampedSids.add(sid);
+                logHostEvent("info", "[native-client]", `[omp] incremental: forwarding [anchor+delta] — legacy msg-id stamp disabled for this conversation (#9078)`);
+            }
+            return;
+        }
+        if (ompEnvelope.lastBail.length > 0) {
+            const key = `${sid}\u0000${ompEnvelope.lastBail}`;
+            if (!ompBailLogged.has(key)) {
+                if (ompBailLogged.size > 64) ompBailLogged.clear();
+                ompBailLogged.add(key);
+                logHostEvent("warn", "[native-client]", `[omp] envelope bail — sid=${sid} — ${ompEnvelope.lastBail} — turn proceeds WITHOUT client ids; the server assigns identity (no fallback lane)`);
+            }
+        }
     } catch (e) {
         // never break the host's request on adapter failure
     }
@@ -219,45 +218,32 @@ state.beforeSend = ompIncrementalBeforeSend;
 // strips it on that path).
 state.prepareDirectSend = createOmpDirectSendGuard();
 
-export function ompIncrementalOnResponse(_url: string, response: Response, headers?: Record<string, string>): void {
-    const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];
-    if (turnId === undefined) return; // not an incremental dispatch — nothing to attribute (#3329)
-    const pending = incPendingOmp.get(turnId);
-    if (pending === undefined) return; // unknown/stale turn — nothing to attribute
-    const seq = response.headers.get("x-bili-applied-seq");
-    if (response.status === 200 && (seq === null || !Number.isFinite(Number(seq)))) {
-        // 200 without an ack header CANNOT be the marker'd response — the
-        // lane stamps x-bili-applied-seq on every diverted response that
-        // reaches the forward (incremental-lane.ts writeHead wrap). It is a
-        // concurrent full-resend response on the shared model-endpoint URL:
-        // keep the pending entry for the marker'd response still in flight.
-        return;
-    }
-    incPendingOmp.delete(turnId);
+export function ompEnvelopeOnResponse(_url: string, response: Response, headers?: Record<string, string>): void {
+    // #9078 (F2): envelope fault observability — the proxy stamps x-bili-ack
+    // on every envelope turn's 200; the conversation id rides in the request
+    // headers (stamped by ompIncrementalBeforeSend). ANY non-200 must reach
+    // the SDK too: noteResponse records the fault through `lastError` (logged
+    // below), so a stuck session stays visible instead of failing silently
+    // (no-fallback ruling, 2026-12-04).
+    const conversationId = headers?.["x-bili-plugin-conversation"];
+    if (conversationId === undefined) return;
     try {
-        if (response.status === 200) {
-            noteIncrementalAck(pending.sid, Number(seq), pending.messages, pending.system);
-            return;
-        }
-        if (response.status === 409) {
-            // #3369: reset (re-seed next turn) unless the rejection circuit
-            // trips — one drift must not permanently kill the conversation.
-            const verdict = noteIncrementalRejection(pending.sid);
-            logHostEvent("warn", "[native-client]", `[omp] incremental turn rejected (409) — conversation ${pending.sid} ${verdict === "dead" ? "falls back to full resend (rejection circuit)" : "re-seeds with a full resync next turn"} (#3369)`);
-            return;
-        }
-        if (response.status === 503) {
-            // #3369: lane temporarily unavailable — keep the conversation's
-            // ack state; just force a re-probe on the next turn.
-            clearIncrementalProbe(pending.base);
-            logHostEvent("warn", "[native-client]", `[omp] incremental turns unavailable (503) — conversation ${pending.sid} state preserved, re-probing next turn (#3369)`);
+        ompEnvelope.noteResponse(conversationId, response.status, response.headers);
+        const err = ompEnvelope.client.lastError;
+        if (err.length > 0) {
+            const key = `${conversationId}\u0000${err}`;
+            if (!ompFaultLogged.has(key)) {
+                if (ompFaultLogged.size > 64) ompFaultLogged.clear();
+                ompFaultLogged.add(key);
+                logHostEvent("error", "[native-client]", `[omp] envelope FAULT for ${conversationId} — ${err} — the envelope anchor is kept; the fault is surfaced here, no silent recovery (#9078)`);
+            }
         }
     } catch {
         // observability only
     }
 }
 
-state.onResponse = ompIncrementalOnResponse;
+state.onResponse = ompEnvelopeOnResponse;
 
 async function bootstrap(): Promise<string | undefined> {
     try {

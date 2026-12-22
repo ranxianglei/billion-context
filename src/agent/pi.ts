@@ -2073,7 +2073,23 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // the shared SDK truncates the conversation to [anchor + delta] in
             // place (an ordinary body — model + scalars + the truncated
             // conversation); a bail leaves the body byte-identical.
-            if (out !== null && typeof out === "object" && !Array.isArray(out)) {
+            // #9078 (F1): a turn is only recognizable to the server once
+            // registerTools has succeeded (state.toolsReady). pi stamps its
+            // identity header in before_provider_headers gated on toolsReady,
+            // and the server trusts that header only when the ownership marker
+            // is present — so "server can identify this turn" <=> toolsReady.
+            // Truncating to [anchor+delta] WITHOUT a recognizable identity makes
+            // the server full-parse the truncated body and silently drop the
+            // conversation prefix (the client-side twin of the #9072-H1 server
+            // fix). toolsReady is monotonic (set once on success), so under any
+            // hook interleaving this is either "truncated => identified" or "full
+            // resend (lossless)" — never a silent prefix loss. When toolsReady is
+            // false we do NOT truncate: full resend is correct and safe.
+            // #9078 (F2): hosts that truncate at their fetch-chokepoint
+            // beforeSend (envelopeAtFetchLayer — omp, mirroring opencode-native/
+            // dsh-native) must NOT also truncate here — the registry declares it,
+            // no adapter-side name gate (#3417).
+            if (out !== null && typeof out === "object" && !Array.isArray(out) && state.toolsReady === true && !hostProfileFor(agent).envelopeAtFetchLayer) {
                 try {
                     const replaced = attachEnvelope(out as Record<string, unknown>, ctx);
                     if (replaced !== undefined) return replaced;
