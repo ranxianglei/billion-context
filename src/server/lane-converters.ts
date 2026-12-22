@@ -63,7 +63,7 @@ import { ccrLoopConfig, contentStoreOf, retrieveToolName } from "../store.js";
 import { egressPlaneGateOn, keepResponseId, renderNone as knobRenderNone } from "../knobs.js";
 import { stripDecisionReasoningFields } from "../nudge-decide.js";
 import { appendSystemText, hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
-import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
+import { anthropicSystemCacheControlCount, anthropicToolsCacheControlCount, anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, clientCarriesGlobalCacheScope, computeAnthropicMessageMarks, pinClientMessageMarks, stampSystemWithinAnthropicBudget } from "../loop/cache-control.js";
 import type { WireProtocol } from "../util.js";
 import { FORCE_TEXT_PROTOCOL, injectGoogleTool, injectOpenaiTool, injectResponsesTool, injectTool } from "./inject.js";
 import {
@@ -248,15 +248,29 @@ const anthropicAdapter: WireLaneAdapter = {
     computeCacheMarks: (a: CacheMarksArgs) => {
         const src = a.parsed as AnthropicRequestBody;
         const clientControls = clientCacheControlsFromSidecars(a.core);
-        const marks = clientControls.size > 0 || anthropicToolsCarryCacheControl(src.tools)
+        const clientSystemMarks = anthropicSystemCacheControlCount(src.system);
+        const clientToolMarks = anthropicToolsCacheControlCount(src.tools);
+        const reservedNonMsgMarks = clientSystemMarks + clientToolMarks;
+        const globalScopePresent = clientCarriesGlobalCacheScope(src.tools, src.system, clientControls);
+        const pureClientManaged = !a.pluginMode && (clientControls.size > 0 || anthropicToolsCarryCacheControl(src.tools));
+        const hasActiveFold = a.session.state.blocks.some((b) => b.active);
+        const marks = pureClientManaged
             ? undefined
-            : computeAnthropicMessageMarks(a.core as { id?: string }[], 0, a.session);
+            : computeAnthropicMessageMarks(
+                a.core as { id?: string; contentType?: string }[],
+                0,
+                a.session,
+                clientControls,
+                reservedNonMsgMarks,
+                globalScopePresent,
+                hasActiveFold,
+            );
         // #6861: a client-managed session's moving breakpoints are pinned
         // cumulatively (same discipline as our own marks) so the outbound
         // history stays append-stable. Proxy mode ONLY: in plugin mode the
         // host owns the rolling marks ("no accumulation" contract).
         if (marks === undefined && !a.pluginMode) {
-            const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(src.system) - countAnthropicToolsCacheControls(src.tools));
+            const messageCap = Math.max(0, 4 - reservedNonMsgMarks);
             const liveIds = new Set(a.core.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0));
             return { marks, clientControls: pinClientMessageMarks(clientControls, liveIds, a.session, messageCap) };
         }
@@ -285,9 +299,16 @@ const anthropicAdapter: WireLaneAdapter = {
             ? a.systemParts.slice(1)
             : a.systemParts;
         let system: AnthropicRequestBody["system"] = appendSystemText(biliParts.join("\n\n"), head);
-        // #1637/#1876: stamp bili's fallback breakpoint — only when the client
-        // does not manage its own caching (client marks win, never doubled).
-        system = stampAnthropicSystemCacheControl(system, cm !== undefined && cm.marks !== undefined);
+        // #1637/#1876: stamp bili's fallback breakpoint within the shared
+        // 4-breakpoint budget — only when the client does not manage its own
+        // caching (client marks win, never doubled).
+        system = stampSystemWithinAnthropicBudget(
+            system,
+            src.tools,
+            src.system,
+            cm ? (cm.marks ?? cm.clientControls) : undefined,
+            cm !== undefined && cm.marks !== undefined,
+        );
         const body: Record<string, unknown> = { ...src, messages, system, tools: a.tools };
         delete body.prompt_cache_key;
         return body;

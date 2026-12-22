@@ -64,7 +64,7 @@ export interface CacheMarksArgs {
     pluginMode: boolean;
 }
 export interface CacheMarksOutcome {
-    marks: Map<string, { type: "ephemeral" }> | undefined;
+    marks: Map<string, unknown> | undefined;
     clientControls: Map<string, unknown>;
 }
 
