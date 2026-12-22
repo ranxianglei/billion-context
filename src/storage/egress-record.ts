@@ -1212,7 +1212,7 @@ export function recordEgressTurn(args: {
     // retired with the pin mechanism — it protected the dual-identity system
     // (client msgid pinned onto rows vs server rid). Row identity is the rid
     // alone now; buildEgressViewRows demotes hash ids to the "" sentinel.
-    const next = buildEgressViewRows(conversation, systemText);
+    let next = buildEgressViewRows(conversation, systemText);
     // #9121 (owner directive 2026-12-22): the flow table stores REAL HISTORY
     // ONLY. The Responses ordering repair's turn separators (acp_turn_sep_*)
     // are OUTBOUND-ONLY markers (src/turn-separator.ts: "exclude them
@@ -1383,6 +1383,35 @@ export function recordEgressTurn(args: {
         // the sentinel rid 0 instead of the msgid constant.
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids);
         // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
+        // #9119 seam fix: `next` is the recording surface the assertion below
+        // inspects, and the reconcileEchoedOrphans contract is "the echoed prefix
+        // is cut away by rid, only the fresh tail enters". reconcile only ADOPTS
+        // res echoes (it leaves req echoes declaring their accepted rid), so the
+        // echoed prefix still sits in `next` re-declaring accepted rids — and the
+        // assertion (which reads `next`, not the op batch) flags every one as a
+        // full-mode rewrite. A row that BINDS an accepted rid is a sanctioned
+        // re-recording of that ledger row, not a fresh write: an echoed prefix
+        // (identical bytes, ZERO ops) or an exempt drift (id-migration / remint /
+        // truncation, whose U the armed U-gate above already validated). Both
+        // upsertEgressRows and diffEgressView stamp a bound row's `rid` to the
+        // accepted number it binds, so once the op batch is computed
+        // `row.rid ∈ prevRids` is exactly the bound set. Non-exempt drift is a U
+        // on an accepted rid and the armed U-gate (assertEgressOpsInvariants)
+        // threw on it BEFORE this point, so it never reaches the cut. An UNBOUND
+        // drift (a re-declared rid the #8841 direction / #9014 cutoff guards
+        // rejected) gets a FRESH rid ∉ prevRids, survives the cut, and the
+        // assertion still faults it via its declaredRid — the teeth stay. Cut
+        // exactly the bound rows so the assertion sees only the fresh tail; the
+        // write set (`ops`) is already computed and untouched. Unconditional, not
+        // gated on the sanctioned re-record arms: a plain client full resend
+        // (egress-authority-pinned "steady turn") echoes its accepted prefix too,
+        // and that steady traffic must record.
+        const prevRids = new Set<number>();
+        for (const row of prev) if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid >= 1) prevRids.add(row.rid);
+        next = next.filter((row) => {
+            if (row.msgid === EGRESS_SYSTEM_MSGID) return true;
+            return !(typeof row.rid === "number" && prevRids.has(row.rid));
+        });
         assertNoFullDuplicateWrites(prev, next);
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
