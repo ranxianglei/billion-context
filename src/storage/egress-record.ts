@@ -496,9 +496,18 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
+        // wireIndex is a volatile wire-element POSITION stamp — the wire codecs
+        // re-stamp it on every parse and rebuildAppendPrefix re-renders it
+        // contiguously for the outbound wire. It is NOT message content.
+        // Persisting it re-mints the row's bytes on every incremental resend (the
+        // re-stamp renumbers it 0→1→…), which the exact bytes comparison correctly
+        // reads as content drift and the armed no-U gate rejects (the rid-1 U
+        // fault). Drop it at WRITE time — like ledgerSeq/orphan/direction/cacheControl
+        // — so recorded bytes stay pure content and bytes== means bytes==.
+        delete (record as { wireIndex?: unknown }).wireIndex;
         // #8774: direction is a RECORDING hint like orphan/ledgerSeq — the
         // recorded bytes must stay byte-identical to what the serve path
         // rebuilds, so it never rides into bytes.
