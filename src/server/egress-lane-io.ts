@@ -57,6 +57,7 @@ import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
@@ -1013,6 +1014,11 @@ export function recordEgressReply(
         // the reply tail.
         const requestCore = rebuildCoreFromLog(view);
         if (requestCore === null) return false;
+        // #9121: legacy ledgers may still carry acp_turn_sep_* rows booked
+        // before the record seam started stripping them. The flow writer now
+        // refuses separator rows outright (EgressInvariantFaultError), so heal
+        // the rebuilt view at read time; new sessions have none — no-op.
+        const requestHistory = withoutTurnSeparators(requestCore);
         const baseSeq = st.egressStateMaxSeq(sessionId);
         const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
         const before = view.length;
@@ -1025,7 +1031,7 @@ export function recordEgressReply(
             // with the explicit 'res' direction, the same direction the
             // record-at-generation capture path gives them, so both recorders
             // agree on a row's source direction without any diff inference.
-            conversation: [...requestCore, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
+            conversation: [...requestHistory, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
             systemText,
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,
