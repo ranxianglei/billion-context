@@ -1842,7 +1842,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     : err.code === "EACCES"
                       ? ` — port ${lastTriedPort} requires privileges. Use a port >= 1024.`
                       : "";
-            const listenLine = formatListenFailureLine(err.code, err.message, lastTriedPort, opts.host, busyReason, hint);
+            const failedAddressRaw = (err as NodeJS.ErrnoException & { address?: unknown }).address;
+            const failedAddress = typeof failedAddressRaw === "string" ? failedAddressRaw : undefined;
+            const listenLine = formatListenFailureLine(err.code, err.message, lastTriedPort, opts.host, busyReason, hint, process.platform, failedAddress);
             log("error", listenLine);
             // #3654/#3116: a spawner's failure message points users at the per-port
             // log, but post-#2864 this child mutes its stderr leg into bili.log —

@@ -124,12 +124,24 @@ export function isPortBusyError(code: string | undefined, port: number, platform
     return platform === "win32" && code === "EACCES" && port >= 1024;
 }
 
-function netshAddressFamily(host: string): "ipv4" | "ipv6" {
-    return host.trim().replace(/^\[|\]$/g, "").includes(":") ? "ipv6" : "ipv4";
+function netshAddressFamily(address: string): "ipv4" | "ipv6" | undefined {
+    const literal = address.trim().replace(/^\[|\]$/g, "");
+    if (literal.includes(":")) return "ipv6";
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(literal) ? "ipv4" : undefined;
 }
 
-function windowsListenEaccesHint(port: number, host: string, reason: FailFastReason | undefined): string {
-    const check = `netsh int ${netshAddressFamily(host)} show excludedportrange protocol=tcp`;
+/** Node resolves a hostname before binding and reports the bound literal in
+ *  err.address; prefer it over opts.host (e.g. "localhost" -> "::1" on
+ *  Windows), and when only a bare hostname is known list both families'
+ *  read-only checks instead of guessing IPv4. */
+function netshExcludedPortCheck(host: string, boundAddress: string | undefined): string {
+    const family = (boundAddress !== undefined ? netshAddressFamily(boundAddress) : undefined) ?? netshAddressFamily(host);
+    if (family !== undefined) return `netsh int ${family} show excludedportrange protocol=tcp`;
+    return "netsh int ipv4 show excludedportrange protocol=tcp and netsh int ipv6 show excludedportrange protocol=tcp";
+}
+
+function windowsListenEaccesHint(port: number, host: string, reason: FailFastReason | undefined, boundAddress?: string): string {
+    const check = netshExcludedPortCheck(host, boundAddress);
     const causes = `the port may be in use by another process, blocked by permissions/security policy, or inside a Windows excluded port range (Hyper-V/WSL2/Docker/WinNAT) even when nothing is listening; check with: ${check}`;
     if (reason === "strict-port") {
         return ` — port ${port} is pinned (strict-port mode), but the Windows TCP bind failed with EACCES: ${causes}. Free the port or point the client at another port (e.g. BILI_CLAUDE_NATIVE_PORT for the claude native posture).`;
@@ -152,10 +164,11 @@ export function formatListenFailureLine(
     busyReason: FailFastReason | undefined,
     fallbackHint: string,
     platform: NodeJS.Platform = process.platform,
+    boundAddress?: string,
 ): string {
     const hint =
         platform === "win32" && code === "EACCES" && busyReason !== "twin-collision"
-            ? windowsListenEaccesHint(port, host, busyReason)
+            ? windowsListenEaccesHint(port, host, busyReason, boundAddress)
             : fallbackHint;
     return `listen failed: ${code ?? ""} ${message}${hint}`;
 }

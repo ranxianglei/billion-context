@@ -155,6 +155,23 @@ test("formatListenFailureLine: Windows EACCES uses possibility wording instead o
     assert.match(twin, /STRICTLY NEWER bili build/);
 });
 
+test("formatListenFailureLine: Windows EACCES with a resolved hostname uses the error's bound address", () => {
+    const busyHint = " — port 8033 is already in use. Stop the other process or use --port <N>.";
+    // Node resolves a hostname before binding and reports the resolved literal in
+    // err.address (e.g. opts.host "localhost" -> "::1" on Windows). The netsh hint
+    // must follow that address, not the unresolved hostname.
+    const v6 = formatListenFailureLine("EACCES", "listen EACCES: permission denied ::1:8033", 8033, "localhost", "port-busy", busyHint, "win32", "::1");
+    assert.match(v6, /^listen failed: EACCES listen EACCES: permission denied ::1:8033/);
+    assert.match(v6, /netsh int ipv6 show excludedportrange protocol=tcp/);
+    assert.doesNotMatch(v6, /netsh int ipv4/);
+    const v4 = formatListenFailureLine("EACCES", "listen EACCES: permission denied 127.0.0.1:8033", 8033, "my-alias", "port-busy", busyHint, "win32", "127.0.0.1");
+    assert.match(v4, /netsh int ipv4 show excludedportrange protocol=tcp/);
+    assert.doesNotMatch(v4, /netsh int ipv6/);
+    // Without a resolved address a bare hostname has no known family: show both.
+    const both = formatListenFailureLine("EACCES", "listen EACCES: permission denied my-alias:8033", 8033, "my-alias", "port-busy", busyHint, "win32");
+    assert.match(both, /netsh int ipv4 show excludedportrange protocol=tcp and netsh int ipv6 show excludedportrange protocol=tcp/);
+});
+
 test("formatListenFailureLine: EADDRINUSE and non-Windows EACCES keep their original hints", () => {
     const busyHint = " — port 8787 is already in use. Stop the other process or use --port <N>.";
     assert.equal(
