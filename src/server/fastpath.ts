@@ -43,7 +43,7 @@ import { type RawStripCounts, stripRawStage } from "../marker/engine.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "../incremental-lane.js";
 import { watermarkGateAllowed } from "./lane-decisions.js";
 import { scanMessagesSpans, type RawSpan } from "./fastpath-scan.js";
-import type { EgressViewRow } from "../storage/egress-state.js";
+import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
 export const PF_COUNT_HEADER = "x-bili-pf-count";
@@ -739,7 +739,9 @@ export function evaluateDeltaResend(
     let viewRows: EgressViewRow[];
     try {
         viewRows = st.egressStateView(session.id);
-    } catch {
+    } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         return reanchor("flow-corrupt");
     }
     const prefixCores = rebuildCoreFromLog(viewRows);

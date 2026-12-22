@@ -8,7 +8,7 @@ import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, EgressStateCorruptError, appendEgressTurnBatch, mintEgressResTag, markEgressRecordingFault } from "../storage/egress-record.js";
-import { EgressConcurrentWriteError, type EgressViewRow } from "../storage/egress-state.js";
+import { EgressConcurrentWriteError, EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { renderAnchorTag } from "./egress-anchor.js";
@@ -415,6 +415,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 }
                 return null;
             } catch (err) {
+                // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+                if (err instanceof EgressFullTableLoadError) throw err;
                 if (err instanceof EgressInvariantFaultError) {
                     loggerLog("error", `[egress] early mint FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
                     throw err;
@@ -705,6 +707,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 }
                 dirty = false;
             } catch (err) {
+                // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+                if (err instanceof EgressFullTableLoadError) throw err;
                 // egress recording is best-effort in non-eg mode (shadow lane,
                 // zero impact): a store or write failure must never break the
                 // reply path. In eg mode that is REVERSED — a recording failure is
@@ -884,6 +888,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                     }
                     if (derived.length > 0) recordEgressReply(session.id, derived, loggerLog);
                 } catch (err) {
+                    // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+                    if (err instanceof EgressFullTableLoadError) throw err;
                     // #8856 (review P1-1/P2-2): the owner's citation-tag assertion
                     // is a hard fault in ALL modes — same rethrow rule as the
                     // capture path above.

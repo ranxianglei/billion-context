@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
+import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { renderAnchorTag } from "./server/egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
@@ -1605,6 +1606,8 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     try {
         view = st.egressStateView(session.id);
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
         return null;
     }

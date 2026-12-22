@@ -43,6 +43,7 @@ import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
+import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
 import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
 import { contentStoreOf } from "./store.js";
@@ -2357,12 +2358,15 @@ export class SessionStore {
      *  twin routes through the backend — see shadow.cloneSessionRowsAsync).
      *  False when the unified store is unavailable or the clone failed — the
      *  fork endpoint then proceeds exactly as before (kernel-only clone).
-     *  Never throws. */
+     *  Never throws — EXCEPT the #9130 full-table-load assertion
+     *  (EgressFullTableLoadError), which must surface, never degrade. */
     unifiedCloneSessionRowsAsync(parentId: string, childId: string, throughSeq: number): Promise<boolean> {
         if (!this.shadow) return Promise.resolve(false);
         try {
             return this.shadow.cloneSessionRowsAsync(parentId, childId, throughSeq);
-        } catch {
+        } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+            if (err instanceof EgressFullTableLoadError) throw err;
             return Promise.resolve(false);
         }
     }

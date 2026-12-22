@@ -35,6 +35,7 @@ import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, Legacy
 import type { CcrLedgerRow } from "./slim.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
+import { EgressFullTableLoadError } from "./egress-state.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
@@ -1011,6 +1012,8 @@ export class UnifiedShadow {
                             : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
                         Object.assign(view.state, rebuildEgressKstateOverlay(replay, store.egressStateView(id)));
                     } catch (err) {
+                        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+                        if (err instanceof EgressFullTableLoadError) throw err;
                         loggerLog("warn", `[storage] egress kstate rebuild failed for ${id} (${String(err)}) — stored kstate kept`);
                     }
                     if (view.state.tsStamps === undefined) {
