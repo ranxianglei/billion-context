@@ -228,7 +228,7 @@ test("unit: carriesDshLocalCompactionSummary novelty gate — old ids never matc
         true, "no knownIds set → novelty gate skipped, carrier gate decides");
 });
 
-test("e2e #2432: dsh replaying [checkpoint, retained tail] rebases the ACP state instead of drifting forever", async () => {
+test("e2e #2432: dsh replaying [checkpoint, retained tail] is absorbed as an ordinary increment — no rebase, ledger intact (#9062)", async () => {
     const rig = await startRig({ injectTool: true, injectNudge: false });
     const conv = "dshc-openai-main";
     try {
@@ -246,17 +246,17 @@ test("e2e #2432: dsh replaying [checkpoint, retained tail] rebases the ACP state
         await r.text();
 
         const s = getSession(conv)!;
-        assert.equal((s.state.blocks ?? []).length, 0, "block list empty after the rebase reset");
-        const boundary = s.metadata.nativeCompactionBoundary as { pendingRebase?: boolean } | undefined;
-        assert.ok(boundary, "native-compaction boundary recorded");
-        assert.equal(boundary?.pendingRebase, false, "rebase consumed within the same request");
-        assert.ok(s.metadata.nativeCompactionAt, "nativeCompactionAt recorded by the reset");
-        // #2592/F5: 3 re-seeded entries + the pinned ref floor.
-        assert.equal(Object.keys(s.state.messageRefs.byRaw).length, 4, "refs re-seeded onto exactly the compacted view (checkpoint + 2 retained + ref-floor)");
+        // #9062: client-side compaction is an ordinary increment. No rebase, no
+        // state reset — the fold block persists in the ledger (deactivated, since
+        // the compacted replay no longer carries its presence signal).
+        assert.equal(s.metadata.nativeCompactionBoundary, undefined, "no native-compaction boundary — dsh detection retired (#9062)");
+        assert.equal(s.metadata.nativeCompactionAt, undefined, "no rebase reset");
+        assert.equal((s.state.blocks ?? []).length, 1, "the fold block persists in the ledger (#9062: never reset)");
+        assert.equal((s.state.blocks ?? [])[0]?.active, false, "fold deactivated — the compacted replay no longer carries its presence signal");
+        assert.equal(Object.keys(s.state.messageRefs.byRaw).length, 15, "refs accumulate append-only (14 seeded + 1 checkpoint)");
 
         const events = conflictEventsOf(s);
-        assert.ok(events.some((e) => e.kind === "native-compaction"), "classified as native-compaction in the conflict ledger");
-        assert.ok(!events.some((e) => e.kind === "unannounced-rewrite"), "no double-record as unannounced-rewrite beside it");
+        assert.ok(!events.some((e) => e.kind === "unannounced-rewrite"), "no unannounced-rewrite conflict (dsh checkpoint is recognized framing, not a rewrite)");
 
         const forward = rig.bodies[rig.bodies.length - 1];
         assert.ok(forward.includes(DSH_CHECKPOINT_OPEN_TAG), "checkpoint framing forwarded upstream");
@@ -271,7 +271,7 @@ test("e2e #2432: dsh replaying [checkpoint, retained tail] rebases the ACP state
         assert.equal(r2.status, 200, "post-compaction turn succeeds");
         await r2.text();
         const s2 = getSession(conv)!;
-        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 5, "refs accumulate append-only after the rebase");
+        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 16, "refs accumulate append-only after the increment (15 + 1 new append)");
     } finally {
         await rig.close();
     }
