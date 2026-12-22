@@ -43,6 +43,10 @@ function makeMsgs(): CoreMessage[] {
     for (let i = 0; i < 20; i++) {
         msgs.push({
             id: `h_${i}`,
+            // #9062: block coverage keys on the rid interval (CoreMessage.ledgerSeq);
+            // the kernel-standalone harness leaves assignRefs stamping dormant, so the
+            // fixture stamps its own messages (the flow table is the sole production stamper).
+            ledgerSeq: i + 1,
             role: i % 2 === 0 ? "user" : "assistant",
             contentType: "text",
             text: `\x3cacp dir="req" tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(2000)}`,
