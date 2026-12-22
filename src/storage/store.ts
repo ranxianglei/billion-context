@@ -2028,14 +2028,14 @@ export class UnifiedStore {
                 start_ref: number | null; end_ref: number | null; tier: number;
                 summary_hash: string; one_hash: string | null; supersedes_block_id: string | null;
                 active: number; created_at: number; covered_hash: string; payload_json: string;
-                summary_bytes: Buffer | null; start_msgid: string | null; end_msgid: string | null;
+                summary_bytes: Buffer | null;
             };
             const storedBlocks = new Map<string, StoredBlockRow>();
             for (const row of this.db
                 .prepare(
                     "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, " +
                     "summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, " +
-                    "summary_bytes, start_msgid, end_msgid " +
+                    "summary_bytes " +
                     "FROM blocks WHERE session_id = ?",
                 )
                 .all(s.sessionId) as StoredBlockRow[]) {
@@ -2303,7 +2303,7 @@ export class UnifiedStore {
                 // against the +1 bump and cannot reach zero while the row
                 // itself holds the reference.
                 // Re-saves bind the TRANSCRIPT-resolved bounds, never the
-                // plan-local b.startSeq/endSeq: those are positions in THIS
+                // plan-local block bounds: those are positions in THIS
                 // plan's log, and once a covered id's old generation is
                 // tombstoned (an in-place edit lands the new one past
                 // max(seq)) they no longer coincide with absolute seqs —

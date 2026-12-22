@@ -155,13 +155,13 @@ export type EgressBlockLedgerInput = {
  *  reads those structured fields directly: no id parsing, no view index.
  *  The old msgid-keyed index (msgid + bytes-id fallback + pre-turn
  *  retired-view union — #8098/#8242/audit-F8 history) is gone with it. A
- *  block the kernel did NOT prove (startSeq/endSeq absent — an unattested
- *  fold) keeps the 0/0 "unknown bounds" shape (ingest uses it for
- *  unresolvable coverage; the msgids remain the self-contained keys —
- *  ruling 7439-2). Seqs are best-effort evidence on the egress clock.
+ *  block the kernel did NOT prove (no coveredRanges — an unattested fold)
+ *  keeps the empty-ranges "unknown coverage" shape (ingest uses it for
+ *  unresolvable coverage; the message ids remain the self-contained keys —
+ *  ruling 7439-2). Ranges are best-effort evidence on the egress clock.
  *  2026-12-04 (#8242, owner ruling: coords computed ONCE at birth): when
  *  `prev` (the materialized block table) holds the block and it is not
- *  reaped, its four coord fields are CARRIED FORWARD from storage — the
+ *  reaped, its coveredRanges are CARRIED FORWARD from storage — the
  *  resolution does not run for it. A block's covered rids are one-shot:
  *  the first turn after a fold they D-retire, and re-deriving every turn
  *  would emit a spurious U per turn and write the collapsed value back —
@@ -623,7 +623,7 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
                 && (r as CoverageRange).end >= (r as CoverageRange).start)
             .map((r) => ({ start: r.start, end: r.end }));
     } else if (typeof p.startSeq === "number" && typeof p.endSeq === "number"
-        && p.startSeq >= 0 && p.endSeq >= p.startSeq) {
+        && p.startSeq >= 1 && p.endSeq >= p.startSeq) {
         coveredRanges = [{ start: p.startSeq, end: p.endSeq }];
     }
     return {

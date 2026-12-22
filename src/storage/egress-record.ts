@@ -1436,8 +1436,8 @@ export function appendEgressTurnBatch(args: {
         return stamped;
     }
     // The block batch is computed BEFORE the write so plan and write ride
-    // the same fold transaction. #9052: the snapshots read the kernel's
-    // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+    // the same fold transaction. #9120: the snapshots read the kernel's
+    // proven coverage intervals (block.coveredRanges) — no id parsing.
     const foldPlan = computeFoldBlockPlan(store, sessionId, ledger);
     if (ops.length === 0 && foldPlan === null) return prev;
     if (foldPlan === undefined) {
@@ -1670,9 +1670,9 @@ function computeFoldBlockPlan(
     // self-heals next turn" degrade. A block ledger that cannot be read/diffed is
     // a bug — propagate loudly instead of silently dropping the block plane.
     // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
-    // an existing block CARRIES its stored startSeq/endSeq forward; only
-    // a fresh block (I) resolves. #9052: resolution reads the kernel's
-    // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+    // an existing block CARRIES its stored coveredRanges forward; only
+    // a fresh block (I) resolves. #9120: resolution reads the kernel's
+    // proven coverage intervals (block.coveredRanges) — no id parsing.
     const prev = store.egressBlockView(sessionId);
     const current = buildEgressBlockSnapshots(ledger, prev);
     const ops = diffBlockSet(prev, current);
@@ -1700,9 +1700,9 @@ function ledgerEgressBlocks(
     if (typeof store.egressBlockView !== "function" || typeof store.egressBlockAppendOps !== "function") return;
     try {
         // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
-        // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves. #9052: resolution reads the kernel's
-        // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+        // an existing block CARRIES its stored coveredRanges forward; only
+        // a fresh block (I) resolves. #9120: resolution reads the kernel's
+        // proven coverage intervals (block.coveredRanges) — no id parsing.
         const prev = store.egressBlockView(sessionId);
         const current = buildEgressBlockSnapshots(ledger, prev);
         const ops = diffBlockSet(prev, current);

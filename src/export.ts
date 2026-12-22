@@ -356,8 +356,8 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
     for (const b of await backend.getBlocks(sessionId)) {
         // #5765: lifecycle flags ride the verbatim payload blob (the table
         // projection predates them); parse failure degrades to absent fields.
-        let payload: { retired?: boolean; rewrittenAt?: number } | undefined;
-        try { payload = JSON.parse(b.payloadJson) as { retired?: boolean; rewrittenAt?: number }; } catch { /* legacy row */ }
+        let payload: { retired?: boolean; rewrittenAt?: number; coveredRanges?: Array<{ start: number; end: number }> } | undefined;
+        try { payload = JSON.parse(b.payloadJson) as { retired?: boolean; rewrittenAt?: number; coveredRanges?: Array<{ start: number; end: number }> }; } catch { /* legacy row */ }
         lines.push(
             JSON.stringify({
                 type: "block",
@@ -366,6 +366,10 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
                 tier: b.tier,
                 startSeq: b.startSeq,
                 endSeq: b.endSeq,
+                // #9120: the kernel's multi-interval coverage proof rides the
+                // payload — the startSeq/endSeq columns are the min/max
+                // envelope (holes collapse); the ranges keep them exact.
+                ...(payload?.coveredRanges ? { coveredRanges: payload.coveredRanges } : {}),
                 startRef: b.startRef,
                 endRef: b.endRef,
                 active: b.active,
