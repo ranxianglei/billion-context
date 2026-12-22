@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { decideEaddrinuse, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type EaddrinuseContext } from "../src/listen-policy.ts";
+import { decideEaddrinuse, formatListenFailureLine, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type EaddrinuseContext } from "../src/listen-policy.ts";
 
 const base: EaddrinuseContext = {
     upgradeReplacement: false,
@@ -125,4 +125,50 @@ test("isPortBusyError: Windows cross-family collisions count as busy, real privi
     // Unrelated codes never ladder.
     assert.equal(isPortBusyError("EAFNOSUPPORT", 18787, "win32"), false);
     assert.equal(isPortBusyError(undefined, 18787, "win32"), false);
+});
+
+test("formatListenFailureLine: Windows EACCES uses possibility wording instead of definite busy/privilege hints", () => {
+    const message = "listen EACCES: permission denied 127.0.0.1:8787";
+    const legacyBusyHint = " — port 8787 is already in use. Stop the other process or use --port <N>.";
+    const line = formatListenFailureLine("EACCES", message, 8787, "127.0.0.1", "port-busy", legacyBusyHint, "win32");
+    assert.match(line, /^listen failed: EACCES listen EACCES: permission denied 127\.0\.0\.1:8787/);
+    assert.match(line, /8787/);
+    assert.match(line, /may be in use/i);
+    assert.match(line, /permissions/i);
+    assert.match(line, /excluded port range/i);
+    assert.match(line, /netsh int ipv4 show excludedportrange protocol=tcp/);
+    assert.doesNotMatch(line, /is already in use/i);
+    assert.doesNotMatch(line, /requires privileges/i);
+    // IPv6 literals (including the wildcard) get the ipv6 netsh command.
+    assert.match(formatListenFailureLine("EACCES", message, 8787, "::1", "port-busy", legacyBusyHint, "win32"), /netsh int ipv6 show excludedportrange protocol=tcp/);
+    assert.match(formatListenFailureLine("EACCES", message, 8787, "::", "port-busy", legacyBusyHint, "win32"), /netsh int ipv6 show excludedportrange protocol=tcp/);
+    // strict-port / upgrade contexts survive without claiming definite occupancy.
+    const strict = formatListenFailureLine("EACCES", message, 8787, "127.0.0.1", "strict-port", " — port 8787 is pinned (strict-port mode) but already in use. Free it or point the client at another port (e.g. BILI_CLAUDE_NATIVE_PORT for the claude native posture).", "win32");
+    assert.match(strict, /pinned \(strict-port mode\)/);
+    assert.doesNotMatch(strict, /already in use/i);
+    assert.doesNotMatch(strict, /requires privileges/i);
+    const replacement = formatListenFailureLine("EACCES", message, 8787, "127.0.0.1", "upgrade-replacement", " — this process is an upgrade-restart replacement", "win32");
+    assert.match(replacement, /upgrade-restart replacement/);
+    assert.doesNotMatch(replacement, /already in use/i);
+    // Verified twin evidence keeps its existing hint.
+    const twin = formatListenFailureLine("EACCES", message, 8787, "127.0.0.1", "twin-collision", " — port 8787 holds a STRICTLY NEWER bili build", "win32");
+    assert.match(twin, /STRICTLY NEWER bili build/);
+});
+
+test("formatListenFailureLine: EADDRINUSE and non-Windows EACCES keep their original hints", () => {
+    const busyHint = " — port 8787 is already in use. Stop the other process or use --port <N>.";
+    assert.equal(
+        formatListenFailureLine("EADDRINUSE", "listen EADDRINUSE: address already in use 127.0.0.1:8787", 8787, "127.0.0.1", "port-busy", busyHint, "win32"),
+        "listen failed: EADDRINUSE listen EADDRINUSE: address already in use 127.0.0.1:8787" + busyHint,
+    );
+    const privHint = " — port 443 requires privileges. Use a port >= 1024.";
+    assert.equal(
+        formatListenFailureLine("EACCES", "listen EACCES: permission denied 127.0.0.1:443", 443, "127.0.0.1", undefined, privHint, "linux"),
+        "listen failed: EACCES listen EACCES: permission denied 127.0.0.1:443" + privHint,
+    );
+    // Windows EACCES below 1024 also avoids the affirmative privilege claim.
+    const winLow = formatListenFailureLine("EACCES", "listen EACCES: permission denied 127.0.0.1:443", 443, "127.0.0.1", undefined, privHint, "win32");
+    assert.match(winLow, /excluded port range/i);
+    assert.doesNotMatch(winLow, /requires privileges/i);
+    assert.doesNotMatch(winLow, /is already in use/i);
 });
