@@ -68,7 +68,7 @@ import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, bui
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
-import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
+import { tryAssembleIncrView, readLastAnchorRid, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
@@ -248,7 +248,7 @@ export async function prepareOpenai(
     // IncrementalResendError (no silent full-parse fallback).
     let incrView: IncrAssembledView | undefined;
     if (incrHit !== undefined) {
-        incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+        incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
     }
     // #5403/#5418 watermark fastpath (rollout-gated; plugin lane only): a
     // verified hit ASSERTS the re-sent prefix is unchanged, so this turn skips

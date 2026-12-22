@@ -61,7 +61,7 @@ import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRef
 import { EgressAuthorityRejectError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER, rebuildAppendPrefix, restampTailCores } from "./envelope.js";
-import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
+import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -335,7 +335,7 @@ export async function prepareResponses(
         // irrelevant — only the rid anchor and the decoded tail matter.
         let egressIncrActive = false;
         if (incrHit !== undefined) {
-            const incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+            const incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
                 parsed = JSON.parse(await incrHit.body.fullText()) as ResponsesRequestBody;
                 // F-B (reviewer A2): re-strip the re-decoded full body (the initial

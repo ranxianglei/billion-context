@@ -43,6 +43,7 @@ import { responsesToCoreWithToolImages } from "../responses-tool-output.js";
 import type { EgressOpLogStore } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { scanMessagesSpans, type FastpathScanResult, type RawSpan } from "./fastpath-scan.js";
+import { getStore } from "../persist.js";
 import { rekeyWindowCores } from "./fastpath.js";
 import { stripRawStage } from "../marker/engine.js";
 import type { WireProtocol } from "../util.js";
@@ -606,13 +607,33 @@ export class DiscardedBodyError extends Error {
     }
 }
 
+/** #9076: session_ext key holding the last anchor rid the server issued. */
+export const EGRESS_LAST_ANCHOR_KEY = "egress:lastAnchorRid";
+
+/** #9076: read the last anchor rid the server issued (persisted by save()).
+ *  Undefined when absent (a pre-fix session, or the best-effort write failed) —
+ *  the anchor check then falls back to the ledger's last res rid (old behavior). */
+export function readLastAnchorRid(sessionId: string): number | undefined {
+    try {
+        const v = getStore()?.getSessionExt(sessionId, EGRESS_LAST_ANCHOR_KEY);
+        return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
 export function assembleIncrementalView(opts: {
     readonly hit: IncrProbeHit;
     readonly st: EgressOpLogStore;
     readonly sessionId: string;
     readonly log: (level: string, msg: string) => void;
+    // #9076: the last anchor rid the server ISSUED (persisted by save()). See
+    // readLastAnchorRid. Staleness is judged against THIS, not the ledger's last
+    // res row — an interrupted turn's early-minted res row advances the latter
+    // WITHOUT reaching save() (no anchor), which deadlocked the next probe.
+    readonly lastAnchorRid?: number;
 }): IncrAssembledView {
-    const { hit, st, sessionId, log } = opts;
+    const { hit, st, sessionId, log, lastAnchorRid } = opts;
     let view: EgressViewRow[];
     try {
         view = st.egressStateView(sessionId);
@@ -639,9 +660,14 @@ export function assembleIncrementalView(opts: {
         log("error", `[incr] anchor rid ${hit.anchorRid} not a res row in ledger — hard fail`);
         throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a res row in the egress ledger`);
     }
-    if (hit.anchorRid !== lastResRid) {
-        log("error", `[incr] anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastResRid} — stale anchor, hard fail`);
-        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastResRid} — stale anchor`);
+    // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to
+    // the scanned last res rid for pre-fix sessions. The anchorRowIdx>=0 check
+    // above still requires the anchor to be a LIVE res row (tail replay needs it),
+    // so a fold that retired the anchored row still fails loud here.
+    const lastAnchoredRid = lastAnchorRid ?? lastResRid;
+    if (hit.anchorRid !== lastAnchoredRid) {
+        log("error", `[incr] anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastAnchoredRid} — stale anchor, hard fail`);
+        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastAnchoredRid} — stale anchor`);
     }
 
     const seed = rebuildCoreFromLog(view.slice(0, anchorRowIdx + 1));
@@ -731,8 +757,10 @@ export function tryAssembleIncrView(opts: {
     readonly st: EgressOpLogStore | null;
     readonly sessionId: string;
     readonly log: (level: string, msg: string) => void;
+    // #9076: the last anchor rid the server issued (see readLastAnchorRid).
+    readonly lastAnchorRid?: number;
 }): IncrAssembledView | undefined {
-    const { incrHit, internalFallback, st, sessionId, log } = opts;
+    const { incrHit, internalFallback, st, sessionId, log, lastAnchorRid } = opts;
     if (incrHit === undefined) return undefined;
     if (st === null) {
         // #8991: a discarded body has no full text to re-parse, and with no store
@@ -786,5 +814,5 @@ export function tryAssembleIncrView(opts: {
     // re-prepare (isReprepare) or discarded body re-assembles against the CURRENT
     // ledger instead: the anchor is re-validated (it must still be the ledger's
     // last res rid); a stale anchor throws IncrementalResendError (loud).
-    return assembleIncrementalView({ hit: incrHit, st, sessionId, log });
+    return assembleIncrementalView({ hit: incrHit, st, sessionId, log, lastAnchorRid });
 }
