@@ -55,7 +55,7 @@ for (const legacyTables of [false, true]) {
                     { type: "I", rid: 2, msgid: "m1", after: 1, typeTag: "text", role: "user", tokens: 2, bytes: "hello 🌊" },
                 ], 0, 2);
                 store.egressBlockAppendOps(sessionId, [{ type: "I", blockId: "b1", snapshot: {
-                    tier: 1, startMsgid: "m1", startSeq: 1, endMsgid: "m1", endSeq: 1, supersedesBlockId: null,
+                    tier: 1, coveredRanges: [{ start: 1, end: 1 }], supersedesBlockId: null,
                     active: true, reaped: false, one: null, full: '{"text":"概要","count":1}',
                 } }], "{}", 3);
                 store.egressUsageAppend(sessionId, [{ type: "M", at: 4 }]);

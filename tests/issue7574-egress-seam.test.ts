@@ -10,7 +10,8 @@
 //     a pin) is served normally when the log is unreadable — before, it was
 //     failed with 500 on three of the four wires;
 //   - a turn that lost the race against another request on the same session
-//     is served, not recorded, not failed;
+//     throws loudly (rule 0, 2026-12-22: the warn-and-skip "served, not
+//     recorded, not failed" contract is retired);
 //   - one arming rule for all four lanes.
 
 import { test } from "node:test";
@@ -152,21 +153,25 @@ test("a healthy log + a session that is not on it: the turn is recorded, the out
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
 });
 
-test("another request on the same session recorded first: this turn is served, not recorded, not failed", () => {
+test("another request on the same session recorded first: this turn throws loudly instead of being silently skipped (rule 0, 2026-12-22)", () => {
     const st = new MemStore();
     const session = { metadata: {} } as Session;
     const quiet = () => undefined;
     recordOutcome(st, "s", resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true }), quiet);
-    const lines: string[] = [];
-    const log = (_lvl: string, m: string) => { lines.push(m); };
     // turn 2 started from turn 1's view, but another request wrote in between
     st.race = true;
     const next = [...CORE, M("d", "4")];
-    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: next, log, armed: true });
+    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: next, log: quiet, armed: true });
     assert.deepEqual(out.swappedCore?.map((m) => m.id), ["a", "b", "c", "d"], "the three known rows come from the log, the new one from the client");
     assert.equal(out.swappedCore?.[3], next[3], "the new message is the client's object, untouched");
-    recordOutcome(st, "s", out, log);
-    assert.ok(lines.some((l) => l.includes("recorded first")), `the race is named in the log (log: ${lines.slice(-3).join(" | ")})`);
+    // rule 0 (2026-12-22): losing the record race is now a LOUD failure —
+    // recordEgressTurnSafely rethrows EgressConcurrentWriteError instead of
+    // warn-and-skip (return null). The old "served, not recorded, not failed"
+    // contract is retired.
+    assert.throws(
+        () => recordOutcome(st, "s", out, quiet),
+        (err: unknown) => err instanceof EgressConcurrentWriteError,
+    );
     assert.equal(st.rows.length, 4, "nothing was written on top of the other request's turn");
 });
 

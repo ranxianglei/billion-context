@@ -43,12 +43,13 @@
  *  5. the system row is the ONE designed exception: a system-text change
  *     records as a +U (the cache-anchor refresh — owner-confirmed).
  *  6. buildEgressBlockSnapshots gives every block a real join to the flow
- *     clock (startSeq/endSeq, never 0/0 for a proven fold). The mechanism
- *     moved twice: #8098 resolved #pN part ids by INT part number, #9052
- *     first parsed the rid out of the coverage id, and now (owner ruling:
- *     "禁止正则解析") reads the kernel's OWN proven range — CompressionBlock
- *     .startSeq/endSeq, recorded only when the fold proved the claim exact.
- *     An unproven fold honestly keeps 0/0.
+ *     clock (coveredRanges, the kernel's multi-interval rid proof — never
+ *     empty for a proven fold). The mechanism moved three times: #8098
+ *     resolved #pN part ids by INT part number, #9052 first parsed the rid
+ *     out of the coverage id, and #9120 (owner ruling: "禁止正则解析") reads
+ *     the kernel's OWN proven coverage — CompressionBlock.coveredRanges,
+ *     recorded only when the fold proved the claim exact. An unproven fold
+ *     honestly keeps the empty-ranges shape ([] = no claim).
  *
  * Faults are atomic: they throw BEFORE egressAppendTurn, so a refused turn
  * records NOTHING (the flow never advances past a fault).
@@ -122,8 +123,8 @@ const uRows = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
 const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 /** A kernel block set (in-memory CompressionState shape) covering the given
  *  wire ids — what a fold hands the recorder. `coords` is the kernel's proof
- *  of the covered range (startSeq/endSeq); omit it for an unproven fold. */
-const fold = (blockId: string, ids: string[], coords?: { startSeq: number; endSeq: number }): EgressBlockLedgerInput =>
+ *  of the covered ranges (coveredRanges); omit it for an unproven fold. */
+const fold = (blockId: string, ids: string[], coords?: { coveredRanges: Array<{ start: number; end: number }> }): EgressBlockLedgerInput =>
     ({
         state: {
             blocks: [{ blockId, tier: 1, active: true, summary: `summary of ${ids.join(", ")}`, effectiveMessageIds: ids, ...(coords ?? {}) }],
@@ -222,50 +223,43 @@ test("#8098-9: the system row is the one designed U (cache-anchor refresh — ow
     assert.equal(sys.bytes, "SYS v2", "the system row carries the new bytes (the freeze exempts it)");
 });
 
-test("#8098-10: buildEgressBlockSnapshots — coords are the kernel's proven coverage (#9052), an unproven fold stays 0/0", { timeout: 60_000 }, () => {
-    const snap = (blockId: string, ids: string[], coords?: { startSeq: number; endSeq: number }) =>
+test("#8098-10: buildEgressBlockSnapshots — coverage is the kernel's proven ranges (#9120), an unproven fold carries none", { timeout: 60_000 }, () => {
+    const snap = (blockId: string, ids: string[], coords?: { coveredRanges: Array<{ start: number; end: number }> }) =>
         buildEgressBlockSnapshots(fold(blockId, ids, coords)).get(blockId)!;
-    // a kernel-PROVEN block carries its proven range (the kernel recorded
-    // startSeq/endSeq because every direct folded message carried a ledgerSeq)
-    const p = snap("b-parts", ["r3#p1", "r4#p2"], { startSeq: 3, endSeq: 4 });
-    assert.equal(p.startSeq, 3, "the kernel-proven range (was 0/0 before the block plane joined the flow clock)");
-    assert.equal(p.endSeq, 4);
-    assert.equal(p.startMsgid, "r3#p1");
-    assert.equal(p.endMsgid, "r4#p2");
-    // a bare id is just the self-contained msgid key — the coords come from
+    // a kernel-PROVEN block carries its proven ranges (the kernel recorded
+    // coveredRanges because every direct folded message carried a ledgerSeq)
+    const p = snap("b-parts", ["r3#p1", "r4#p2"], { coveredRanges: [{ start: 3, end: 4 }] });
+    assert.deepEqual(p.coveredRanges, [{ start: 3, end: 4 }], "the kernel-proven ranges (the msgid span lane is retired)");
+    // a bare id is just the self-contained msgid key — the coverage comes from
     // the kernel proof, not from the id (no parsing, owner ruling)
-    const e = snap("b-element", ["r3"], { startSeq: 3, endSeq: 3 });
-    assert.equal(e.startSeq, 3);
-    assert.equal(e.endSeq, 3);
-    // the fold shape: the covered ids D-retire in the SAME turn — the coords
-    // are the kernel proof, so resolution needs no view (pre-#9052 the
+    const e = snap("b-element", ["r3"], { coveredRanges: [{ start: 3, end: 3 }] });
+    assert.deepEqual(e.coveredRanges, [{ start: 3, end: 3 }]);
+    // the fold shape: the covered ids D-retire in the SAME turn — the coverage
+    // is the kernel proof, so resolution needs no view (pre-#9052 the
     // pre-turn view was unioned into the index for exactly this)
-    const f = snap("b-folded", ["r2", "r3#p1"], { startSeq: 2, endSeq: 3 });
-    assert.equal(f.startSeq, 2, "a D-retired coverage still carries its proven range");
-    assert.equal(f.endSeq, 3);
-    // an UNPROVEN fold (no startSeq/endSeq) honestly keeps the unknown-bounds
-    // shape (the ingest contract — 0/0, never a guess)
+    const f = snap("b-folded", ["r2", "r3#p1"], { coveredRanges: [{ start: 2, end: 3 }] });
+    assert.deepEqual(f.coveredRanges, [{ start: 2, end: 3 }], "a D-retired coverage still carries its proven ranges");
+    // an UNPROVEN fold (no coveredRanges) honestly carries NO ranges (the
+    // ingest contract — empty, never a guess); the ids remain the
+    // self-contained key (ruling 7439-2)
     const none = snap("b-none", ["zz1"]);
-    assert.equal(none.startSeq, 0);
-    assert.equal(none.endSeq, 0);
-    assert.equal(none.startMsgid, "zz1", "the msgid bound remains the self-contained key");
+    assert.deepEqual(none.coveredRanges, []);
+    assert.deepEqual(none.effectiveMessageIds, ["zz1"], "the ids remain the self-contained key");
 });
 
 test("#8098-11: end-to-end fold through the DB — the block plane rows carry real seq bounds (the two tables join)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-e2e-fold";
-    // #9052: the fold block carries the kernel's proven range (startSeq/
-    // endSeq) — the coords the record leg writes, read structurally (no id
-    // parsing). The conversation carries the flow's own ids (r<rid>).
+    // #9120: the fold block carries the kernel's proven multi-interval
+    // coverage (coveredRanges) — the coverage the record leg writes, read
+    // structurally (no id parsing). The conversation carries the flow's own
+    // ids (r<rid>).
     turn(st, sid, [M("r1", "hello"), M("r2", "reasoning…", "assistant"), M("r3#p1", "the answer", "assistant"), M("r4", "bye")]);
-    turn(st, sid, [M("acp_summary_y2", "fold summary"), M("r4", "bye")], { blockLedger: fold("blk1", ["r1", "r2", "r3#p1"], { startSeq: 1, endSeq: 3 }) });
+    turn(st, sid, [M("acp_summary_y2", "fold summary"), M("r4", "bye")], { blockLedger: fold("blk1", ["r1", "r2", "r3#p1"], { coveredRanges: [{ start: 1, end: 3 }] }) });
     const db = dbOf(st);
     const stateRow = db.prepare("SELECT payload, flow_op_seq FROM egress_block_state WHERE session_id = ? AND block_id = ?").get(sid, "blk1") as { payload: string; flow_op_seq: number };
     const p = JSON.parse(stateRow.payload) as Record<string, unknown>;
-    assert.equal(p["startSeq"], 1, "startSeq = the kernel-proven range start (r1) — non-zero, joins to egress_state.rid (was 0 before the fix)");
-    assert.equal(p["endSeq"], 3, "endSeq = the kernel-proven range end (the fold proved [1,3])");
-    assert.equal(p["startMsgid"], "r1");
-    assert.equal(p["endMsgid"], "r3#p1");
+    assert.deepEqual(p["coveredRanges"], [{ start: 1, end: 3 }], "coveredRanges = the kernel-proven coverage (r1..r3) — joins to egress_state.rid");
     // the JOIN: every covered rid exists in the flow (append-only — the D
     // rows never remove the I rows, so the retired ids still join back)
     const joined = db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND rid BETWEEN ? AND ?").get(sid, 1, 3) as { n: number };
@@ -284,18 +278,20 @@ test("#8098-12: sidecar-only drift (wireIndex restamped, content identical) — 
     const st = openStore();
     const sid = "s-sidecar";
     turn(st, sid, [MS("a1", TAG(1) + "alpha", "user", 0), MS("b1", TAG(2) + "bravo", "assistant", 1)], { armed: false });
-    // The kernel re-stamps wireIndex on every request (wirePinGroups). The old
-    // freeze model normalized the volatile sidecar away (ledger bytes won, no U).
-    // With the freeze retired (ruling 2026-12-18 ①) the diff compares raw bytes,
-    // so a re-stamped sidecar now surfaces as a U — recorded directly in the
-    // record-only lane. (armed lanes would 500 on the non-system U.)
+    // wireIndex is a volatile wire-element position stamp — the wire codecs
+    // re-stamp it on every request. buildEgressViewRows strips it at WRITE time
+    // (it is not message content), so the re-stamp never reaches the recorded
+    // bytes. The raw-bytes diff (ruling 2026-12-18 ①) therefore sees pure
+    // content: a re-stamped wireIndex is NOT a drift — no U op, and the armed
+    // no-U gate stays green. (Persisting it re-minted the row on every
+    // incremental resend and 500'd the armed lane — the rid-1 U fault.)
     const before = flowCount(dbOf(st), sid);
     const view = turn(st, sid, [MS("a1", TAG(1) + "alpha", "user", 9), MS("b1", TAG(2) + "bravo", "assistant", 10), M("c1", TAG(3) + "charlie")], { armed: false });
     assert.ok(view.length > 0, "the turn recorded (no invariant fault on a sidecar drift)");
     const db = dbOf(st);
-    assert.equal(uRows(db, sid).length, 2, "sidecar drift on both rows surfaces as two U ops (the freeze that normalized them is retired)");
+    assert.equal(uRows(db, sid).length, 0, "a re-stamped wireIndex is not content drift — no U op (wireIndex is stripped at write time, bytes stay pure)");
     const a = st.egressStateView(sid).find((r) => r.msgid === "a1")!;
-    assert.ok(a.bytes.includes('"wireIndex":9'), `the U adopted the re-stamped sidecar (got: ${a.bytes.slice(0, 120)})`);
+    assert.ok(!a.bytes.includes("wireIndex"), `recorded bytes carry no wireIndex (got: ${a.bytes.slice(0, 120)})`);
     assert.ok(flowCount(db, sid) > before, "the turn's fresh rows recorded normally");
 });
 
@@ -336,13 +332,13 @@ test("a PURE h_→r<rid> id migration U on an armed lane is exempt — no perman
     // the server-issued r<rid> — bytes identical apart from the id field. This
     // is a PURE id migration (#8781 owner ruling), not content drift.
     //
-    // The armed U check must exempt it (isServerIdMigrationU — the SAME
+    // The armed U check must exempt it (isIdRemintU — the SAME
     // exemption the chain guard below uses). Without it, the client's faithful
     // resend re-mints this migration U every turn and the gate rejects it
     // before anything is written: a permanent 500 loop on a legacy idless row
     // that can never converge. Ruling ① still WRITES the migration U.
     const t2 = turn(st, sid, [M("r1", TAG(1) + "legacy body", "assistant")], { armed: true });
-    assert.ok(t2.length >= 1, "turn 2 records without faulting — the migration U is exempted by isServerIdMigrationU");
+    assert.ok(t2.length >= 1, "turn 2 records without faulting — the migration U is exempted by isIdRemintU");
     const u = uRows(dbOf(st), sid);
     assert.ok(u.some((r) => r.rid === 1), "the migration U is WRITTEN on rid 1 (ruling ①), not faulted, not dropped");
 });
@@ -358,11 +354,11 @@ test("a PURE h_…#p1 → r<rid>#p1 PART id migration U on an armed lane is exem
     assert.ok(t1.length >= 1, "turn 1 records the legacy h_ part row");
     // Turn 2: the SAME part row after stampEgressRids rewrote h_<hex>#p1 to the
     // server-issued r<rid>#p1 — bytes identical apart from the id field. The
-    // migration exemption must accept the #p1 part suffix (MIGRATION_H_ID_RE /
-    // MIGRATION_R_ID_RE), else the armed U check faults 500 on every resend of a
+    // migration exemption (isIdRemintU — a pure id change) must accept the #p1
+    // part suffix, else the armed U check faults 500 on every resend of a
     // faithful legacy client that can never converge.
     const t2 = turn(st, sid, [M("r1#p1", TAG(1) + "legacy part body", "assistant")], { armed: true });
-    assert.ok(t2.length >= 1, "turn 2 records without faulting — the part migration U is exempted by isServerIdMigrationU");
+    assert.ok(t2.length >= 1, "turn 2 records without faulting — the part migration U is exempted by isIdRemintU");
     const u = uRows(dbOf(st), sid);
     assert.ok(u.some((r) => r.rid === 1), "the part migration U is WRITTEN on rid 1 (ruling ①), not faulted");
 });

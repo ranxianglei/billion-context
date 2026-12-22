@@ -328,6 +328,33 @@ test("blocked tag after activation: scan view nulls, probe nulls, materialize fa
     streamed.dispose();
 });
 
+test("readable malformed anchor (close-tag mismatch) in a server-reply element: V_SKIP, never slides", async () => {
+    // #9071 review (finding 2): verdictForAnchor's close-tag-mismatch V_SKIP
+    // branch had no controller-level coverage - deleting the check kept the whole
+    // suite green. A fully readable anchor whose close tag is NOT </bili-anchor>
+    // must be skipped: it never becomes the slide target. The candidate sits in a
+    // server-reply element (the only place a slide can trigger), so if the
+    // close-tag check were removed the anchor would resolve V_TAG and the body
+    // would slide - this asserts full retention, giving the check teeth.
+    const Q = String.fromCharCode(34);
+    const malformed = "<bili-anchor rid=" + Q + "8" + Q + "></not-the-close-tag>";
+    const bodyStr = openaiBody([
+        { role: "system", content: "SYS" },
+        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "assistant", content: malformed },
+        { role: "user", content: "third" },
+    ]);
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
+    assert.equal(streamed.residentBytes, streamed.decompressedBytes,
+        "V_SKIP anchor never slides -> full retention");
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({}));
+    assert.equal(probe, null, "probe null (malformed close tag is not armed)");
+    const legacy = probeIncrResend({ gate: baseGate({}), bodyText: bodyStr, gateOn: true });
+    assert.equal(legacy, null, "legacy probe agrees (no well-formed anchor)");
+    streamed.dispose();
+});
+
 test("prompt_cache_key activation: no conversation header, pck field arms the discard", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
@@ -439,7 +466,7 @@ test("zstd (non-streamable coding): never discards, full off-heap as today", { s
     streamed.dispose();
 });
 
-test("google + prompt_cache_key only: NEVER discards (probe refuses pck-alone; B3#F1)", async () => {
+test("google + prompt_cache_key only: DISCARDS and arms (#9114: pck promotes google identity; probe accepts pck-alone)", async () => {
     const contents = [
         { role: "user", parts: [{ text: "x".repeat(INCR_MIN_BODY_BYTES) }] },
         { role: "model", parts: [{ text: resContent(7, "world") }] },
@@ -447,11 +474,12 @@ test("google + prompt_cache_key only: NEVER discards (probe refuses pck-alone; B
     ];
     const bodyStr = JSON.stringify({ model: "test-model", prompt_cache_key: "sess-google", contents });
     const streamed = await streamOnceReq(chunkedReq(bodyStr, {}), "google");
-    assert.equal(streamed.body.discardedBody, undefined, "google+pck never activates the discard (MAJOR-2)");
-    assert.equal(streamed.residentBytes, streamed.decompressedBytes, "google+pck: full retention");
+    assert.equal(streamed.body.discardedBody, true, "google+pck activates the discard (#9114: identity via pck)");
+    assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "google+pck: resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
     const scan = scanStreamed(streamed);
     const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google", hasIdentity: false }));
-    assert.equal(probe, null, "google+pck-alone probe refusal (unchanged)");
+    assert.ok(probe !== null, "google pck-alone probe arms (#9114: B3#F1 refusal retired)");
+    assert.equal(probe!.hit.anchorRid, 7);
     streamed.dispose();
 });
 
@@ -472,7 +500,7 @@ test("google + header: DISCARDS and arms (google lane under discard; incrArrayKe
     streamed.dispose();
 });
 
-test("role-gate (class 4): anchor ONLY in a user element -> no slide, full retention, legacy 200 path intact", async () => {
+test("role-gate (class 4): anchor ONLY in a user element -> no slide, full retention, LOUD reject on the anchored body (#9072-H1)", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
         { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
@@ -483,9 +511,16 @@ test("role-gate (class 4): anchor ONLY in a user element -> no slide, full reten
     assert.equal(streamed.body.discardedBody, undefined, "role-gate: no discard when the only tag is in a user element");
     assert.equal(streamed.residentBytes, streamed.decompressedBytes, "role-gate: full retention");
     const scan = scanStreamed(streamed);
-    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({  }));
-    assert.equal(probe, null, "probe rejects: anchor element is a user role (anchorElementIsServerReply false)");
-    assert.equal(await streamed.body.fullText(), bodyStr, "full retention -> legacy parse intact (master 200 path)");
+    // #9072-H1: the body carries an anchor on a non-server-reply element — the
+    // fork point is unusable, so the probe LOUDLY rejects (throw -> 500) rather
+    // than silently full-parsing a body that may carry a ledger-only prefix.
+    assert.throws(
+        () => probeStreamedBody(scan, streamed, "openai", baseGate({  })),
+        /non-server-reply element/,
+        "probe rejects loudly: anchor element is a user role (#9072-H1)");
+    // The slide role-gate still holds: no discard, the body stayed fully
+    // resident (fullText intact) — it is the PROBE that rejects, not the body.
+    assert.equal(await streamed.body.fullText(), bodyStr, "full retention -> body bytes intact (the reject is the probe's, #9072-H1)");
     streamed.dispose();
 });
 

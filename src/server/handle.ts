@@ -1039,13 +1039,18 @@ async function handleRequest(
         // JSON.parses all of it each turn. This probe locates the fork anchor
         // by the server-issued ACP rid tag the client echoed back — NEVER by
         // byte prefix, which churns — so the lane prepare can take the prefix
-        // from the egress ledger and decode ONLY the delta tail. Every probe
-        // checkpoint that is not certain (no anchor, ambiguous anchor, oversized
-        // tail, no safe identity, wrong lane) returns null and falls through to
-        // the legacy full parse below, byte-identical to the pre-#8966 behavior.
-        // (A stale/absent anchor is detected later, at assemble time, where it
-        // THROWS IncrementalResendError — the probe only checks the anchor is
-        // present, unique, and a server-reply element.)
+        // from the egress ledger and decode ONLY the delta tail. Two outcomes
+        // (#9072-H1): a GATE MISS — NO anchor (cold start / the whole
+        // conversation), no safe identity, wrong lane — returns null and falls
+        // through to the legacy full parse below, byte-identical to the pre-#8966
+        // behavior (an anchor-less body IS the full conversation, so a full parse
+        // loses nothing). An ANCHORED REJECTION — ambiguous anchor, oversized
+        // tail, anchor on a non-server-reply element, undecodable system —
+        // THROWS IncrementalResendError (loud 500): a body that carries an anchor
+        // may be a client-truncated [anchor+delta] whose prefix lives ONLY in the
+        // ledger, and a full parse would silently drop it (rule 0). A
+        // stale/absent anchor is still detected later, at assemble time, where
+        // it THROWS as well.
         // B#1: countTokens is a consumer of the (possibly synthesized) body
         // that the other deferred-body consumers already exclude; a >1MiB
         // countTokens body carrying a wire anchor would otherwise arm the
@@ -1734,11 +1739,14 @@ async function handleRequest(
                   zedThreadId,
               )
             : undefined;
-        // Gemini native wire: no conversation-header convention, and no
-        // prompt_cache_key to promote (a Gemini body has no such field, so the
-        // omp plugin cannot stamp one). Identity therefore rests on the
-        // client's own conversation header when it sends one, and on content
-        // prefix affinity over `contents` otherwise (anonymous branch, #309).
+        // Gemini native wire: identity rests on the client's own conversation
+        // header when it sends one. #9114 adds prompt_cache_key promotion — the
+        // omp plugin now stamps a pck onto google `contents` bodies too (a
+        // Gemini body has no NATIVE pck field, so prepareGoogle strips it before
+        // the real upstream, mirroring prepareAnthropic #268). Without the
+        // promotion a pck-bearing google turn keyed on the content fingerprint
+        // while its next truncated turn keyed on the header/pck — the ledger
+        // would fork and the incremental anchor could never resolve.
         const googleSignal = protocol === "google"
             ? conversationSignalGoogle(parsed as GoogleRequestBody, convHeader)
             : "";
@@ -1748,11 +1756,14 @@ async function handleRequest(
         // collides on the constant FNV-1a sessionId / empty-prefix affinity.
         const googleIdentity = protocol === "google"
             ? preferZedThreadIdIdentity(
-                  {
-                      value: v1ConvId ?? googleSignal,
-                      source: v1ConvId || convHeader ? ("header" as const) : ("content-fingerprint" as const),
-                      clientProvided: !!v1ConvId || !!convHeader,
-                  },
+                  preferPromptCacheKeyIdentity(
+                      {
+                          value: v1ConvId ?? googleSignal,
+                          source: v1ConvId || convHeader ? ("header" as const) : ("content-fingerprint" as const),
+                          clientProvided: !!v1ConvId || !!convHeader,
+                      },
+                      parsed as { prompt_cache_key?: unknown },
+                  ),
                   zedThreadId,
               )
             : undefined;
@@ -2963,16 +2974,16 @@ async function handleRequest(
                 log("warn", `[${session.id}] [derived] parent link from ${derivedParent} failed (${String(err)}); continuing fresh (#1333)`);
             }
         }
-        // Responses, OpenAI-chat AND Anthropic-wire clients that send their
-        // own session id as `prompt_cache_key` (omp) get that conversation
-        // recorded even WITHOUT the x-bili-plugin header, so the /acp command
-        // — which looks the session up by the client's session id — can find
-        // it. The session id itself now ALSO derives from prompt_cache_key (the
-        // preferPromptCacheKeyIdentity calls above, which only kick in when the
-        // kernel would have fallen to a per-request content fingerprint) — this
-        // lookup binding remains for clients that send a real conversation
-        // header or session_id.
-        if (zcodeMemory === undefined && (protocol === "responses" || protocol === "openai" || protocol === "anthropic")) {
+        // Responses, OpenAI-chat, Anthropic-wire AND Google-wire clients that
+        // send their own session id as `prompt_cache_key` (omp) get that
+        // conversation recorded even WITHOUT the x-bili-plugin header, so the
+        // /acp command — which looks the session up by the client's session id —
+        // can find it. The session id itself now ALSO derives from
+        // prompt_cache_key (the preferPromptCacheKeyIdentity calls above, which
+        // only kick in when the kernel would have fallen to a per-request
+        // content fingerprint) — this lookup binding remains for clients that
+        // send a real conversation header or session_id.
+        if (zcodeMemory === undefined && (protocol === "responses" || protocol === "openai" || protocol === "anthropic" || protocol === "google")) {
             const pck = (parsed as { prompt_cache_key?: unknown }).prompt_cache_key;
             if (typeof pck === "string" && pck.trim().length > 0) {
                 recordPluginSession(pck.trim(), session.id);

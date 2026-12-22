@@ -759,18 +759,11 @@ class DiscardController {
 
     private readonly arrayKey: string;
     private readonly pinLeading: boolean; // openai: bodySystemText reads the leading run
-    private readonly pckCountsAsIdentity: boolean; // google does NOT promote pck (B3#F1)
     private readonly serverReplyRole: string; // mirror anchorElementIsServerReply
 
     constructor(protocol: WireProtocol, identityHeaderKnown: boolean) {
         this.arrayKey = incrArrayKey(protocol);
         this.pinLeading = protocol === "openai";
-        // MAJOR-2: mirror probeFromScan's identity rule exactly — google refuses
-        // prompt_cache_key-alone bodies (B3#F1 cross-conversation collision
-        // guard), so a google body must NEVER activate on pck alone: discarding
-        // bytes for a body the probe categorically will not arm would turn a
-        // master-200 legacy parse into a 4xx.
-        this.pckCountsAsIdentity = protocol !== "google";
         // Reviewer A B1 class 4 / fix (c): only slide onto elements the probe
         // would accept as an anchor - an anchor quoted inside a user element
         // (pasted transcripts, side-request context) must never trigger a
@@ -948,12 +941,13 @@ class DiscardController {
     private maybeActivate(): void {
         if (this.activated || this.stopped) return;
         // Identity: conversation header (known pre-read) or a completed
-        // prompt_cache_key — EXCEPT google, which does not promote pck to
-        // identity (B3#F1; probeFromScan refuses pck-alone google bodies), so
-        // pck never activates there (MAJOR-2). Size floor: the decoded byte
-        // count is authoritative — a body the probe would reject for size never
-        // activates (no 4xx where legacy would parse).
-        const identity = this.identityKnown || (this.pckCountsAsIdentity && this.pckKnown);
+        // prompt_cache_key — #9114: google promotes pck to identity too
+        // (handle.ts preferPromptCacheKeyIdentity), so pck activates on EVERY
+        // wire, mirroring probeFromScan's rule exactly (MAJOR-2's sync invariant
+        // now holds for google as well). Size floor: the decoded byte count is
+        // authoritative — a body the probe would reject for size never activates
+        // (no 4xx where legacy would parse).
+        const identity = this.identityKnown || this.pckKnown;
         if (!identity || this.decBytes < INCR_MIN_BODY_BYTES) return;
         this.activated = true;
     }
@@ -1014,7 +1008,8 @@ class DiscardController {
 
     /** Mirror of anchorElementIsServerReply (egress-incremental.ts): the probe
      *  anchors on the LAST wire anchor and requires its element to be a server
-     *  reply. An unparseable/unreadable element is treated as NOT a server
+     *  reply or a tool-result carrier (#9076: the compress receipt anchor rides
+     *  a tool result). An unparseable/unreadable element is treated as NOT a server
      *  reply (the probe would reject it too) — the slide is skipped, bytes stay
      *  resident (safe degradation to full retention). */
     private elementIsServerReply(sp: { start: number; end: number }): boolean {
@@ -1022,7 +1017,23 @@ class DiscardController {
         if (raw === null) return false;
         try {
             const el: unknown = JSON.parse(raw.toString("utf8"));
-            return el !== null && typeof el === "object" && (el as Record<string, unknown>).role === this.serverReplyRole;
+            if (el === null || typeof el !== "object") return false;
+            const o = el as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
+            // Mirror anchorElementIsServerReply's accept set exactly (egress-incremental.ts).
+            if (o.role === this.serverReplyRole) return true;
+            if (o.role === "tool") return true;
+            if (Array.isArray(o.content)) {
+                return o.content.some((block: unknown) =>
+                    block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+                );
+            }
+            if (Array.isArray(o.parts)) {
+                return o.parts.some((p: unknown) =>
+                    p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+                );
+            }
+            if (o.type === "function_call_output" || o.type === "custom_tool_call_output") return true;
+            return false;
         } catch {
             return false;
         }

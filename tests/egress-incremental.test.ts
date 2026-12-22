@@ -169,19 +169,26 @@ test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is 
         { role: "user", content: resContent(2, "quoting the bot verbatim") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true }), null,
-        "a duplicated res rid (the real reply + a quote) is ambiguous -> reject");
+    // #9072-H1: ambiguous cut point = LOUD reject (throw -> 500), not a silent
+    // full parse — the body carries an anchor, so it may be a truncated
+    // [anchor+delta] whose prefix lives only in the ledger.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true }),
+        /ambiguous cut point/,
+        "a duplicated res rid (the real reply + a quote) is ambiguous -> loud reject (#9072-H1)");
     //  (b) role: the LAST value-start res tag sits on a non-assistant element.
     const roleBad = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: resContent(5, "a tool result opening with a stray res tag") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true }), null,
-        "the anchored element must BE the server reply (assistant), not a user quote");
+    // #9072-H1: same rule-0 path — the fork point is unusable, the full parse
+    // would silently drop the truncated conversation's prefix.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true }),
+        /non-server-reply element/,
+        "the anchored element must BE the server reply (assistant), not a user quote (#9072-H1)");
 });
 
-test("probe: gates off / lane owned / small body / oversized tail -> null", () => {
+test("probe: gates off / lane owned / small body -> null; oversized tail -> loud reject (#9072-H1)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -193,7 +200,11 @@ test("probe: gates off / lane owned / small body / oversized tail -> null", () =
     assert.ok(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }) !== null, "a body below the old 1MiB floor now arms (floor retired #8994)");
     const many = [{ role: "user", content: "hello" }, { role: "assistant", content: resContent(2, "world") }];
     for (let i = 0; i < INCR_MAX_TAIL_ELEMENTS + 1; i++) many.push({ role: "user", content: "x" + i });
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }), null, "tail over the cap");
+    // #9072-H1: an oversized tail is a stalled booking loop or a corrupt body —
+    // NOT a reason to silently full-parse a body that may carry a ledger prefix.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }),
+        /booking stalled or body corrupt/,
+        "tail over the cap -> loud reject (#9072-H1)");
 });
 
 test("probe: #7857 identity — no conversation header AND no prompt_cache_key -> null", () => {
@@ -219,13 +230,17 @@ test("probe: #7857 identity — prompt_cache_key alone is a safe identity when n
     assert.equal(r.hit.anchorRid, 2);
 });
 
-test("probe: #7857 identity — google rejects pck-alone (googleIdentity does not promote prompt_cache_key)", () => {
-    // B3#F1: googleIdentity uses v1ConvId ?? googleSignal only (it does NOT call
-    // preferPromptCacheKeyIdentity like openai/anthropic/responses). A pck-alone
-    // google request would get a CONSTANT content-fingerprint sessionId (the synth
-    // body's contents is a null marker), colliding two conversations onto one
-    // egress ledger. The probe requires a real conversation header for google;
-    // pck-alone google falls back to the byte-exact legacy full parse.
+test("probe: #9114 identity — google pck-alone arms (googleIdentity promotes prompt_cache_key)", () => {
+    // #9114: handle.ts's googleIdentity now calls preferPromptCacheKeyIdentity,
+    // mirroring openai/anthropic/responses. The omp plugin stamps pck onto
+    // google `contents` bodies (Gemini has no native pck field — prepareGoogle
+    // strips it before the real upstream, #268 parity), so a pck-bearing google
+    // turn keys on the client's stable session id. The old B3#F1 rejection
+    // existed ONLY because a pck-only google identity was a CONSTANT
+    // content-fingerprint (synth contents null marker → hashId("default")),
+    // which would collide two conversations onto one shared egress ledger —
+    // with the pck promoted, the identity IS the client's session id, and the
+    // probe arms like every other wire.
     const body = googleBody(
         [
             { role: "user", parts: [{ text: "hello" }] },
@@ -234,15 +249,13 @@ test("probe: #7857 identity — google rejects pck-alone (googleIdentity does no
         ],
         { prompt_cache_key: "sess-abc" },
     );
-    assert.equal(
-        probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: false }), bodyText: body, gateOn: true }),
-        null,
-        "google pck-alone is rejected (would collide on a constant sessionId)",
-    );
-    // Contrast: google WITH a real conversation header still arms.
-    const r = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: true }), bodyText: body, gateOn: true });
-    assert.ok(r !== null, "google with a conversation header arms");
+    const r = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: false }), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "google pck-alone arms (identity promoted like the other wires)");
     assert.equal(r.hit.anchorRid, 2);
+    // Contrast: google WITH a real conversation header still arms.
+    const r2 = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: true }), bodyText: body, gateOn: true });
+    assert.ok(r2 !== null, "google with a conversation header arms");
+    assert.equal(r2.hit.anchorRid, 2);
 });
 
 test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the ledger's", () => {
@@ -312,6 +325,56 @@ test("probe: all four protocols resolve their conversation array key", () => {
     assert.ok(a !== null);
     assert.equal(a.hit.arrayKey, "messages");
     assert.equal(a.hit.anchorRid, 2);
+});
+
+test("probe: google accepts a compress receipt anchor on a functionResponse part (#9076)", () => {
+    // The compress receipt is a tool result; on google it rides a user-side
+    // functionResponse part. The probe must accept it as an anchor carrier,
+    // else a fold that retired the anchored row wedges the re-send.
+    const body = googleBody([
+        { role: "user", parts: [{ text: "hello" }] },
+        { role: "user", parts: [{ functionResponse: { name: "compress", response: { output: "folded " + renderAnchorTag(2) } } }] },
+    ]);
+    const g = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: body, gateOn: true });
+    assert.ok(g !== null, "the probe must accept a receipt anchor on a functionResponse part");
+    assert.equal(g.hit.anchorRid, 2);
+});
+
+test("probe: responses accepts a compress receipt anchor on a function_call_output item (#9076)", () => {
+    // The compress receipt is a tool result; on responses it rides a
+    // function_call_output item (no role/content; the anchor is in `output`).
+    const body = responsesBody([
+        { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
+        { type: "function_call_output", call_id: "c1", output: "folded " + renderAnchorTag(2) },
+    ]);
+    const r = probeIncrResend({ gate: baseGate({ protocol: "responses" }), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "the probe must accept a receipt anchor on a function_call_output item");
+    assert.equal(r.hit.anchorRid, 2);
+});
+
+test("probe: anthropic accepts a compress receipt anchor on a tool_result block (#9076)", () => {
+    // The compress receipt is a tool result; on anthropic it rides a
+    // tool_result content block in a user element. The probe must accept it
+    // as an anchor carrier, else a fold that retired the anchored row wedges.
+    const body = anthropicBody([
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "tu1", content: "folded " + renderAnchorTag(2) }] },
+    ]);
+    const a = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: body, gateOn: true });
+    assert.ok(a !== null, "the probe must accept a receipt anchor on a tool_result block");
+    assert.equal(a.hit.anchorRid, 2);
+});
+
+test("probe: openai accepts a compress receipt anchor on a tool message (#9076)", () => {
+    // The compress receipt is a tool result; on openai it rides a role:"tool"
+    // message (string content). The probe must accept it as an anchor carrier.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "tool", tool_call_id: "call_1", content: "folded " + renderAnchorTag(2) },
+    ]);
+    const o = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: body, gateOn: true });
+    assert.ok(o !== null, "the probe must accept a receipt anchor on a tool message");
+    assert.equal(o.hit.anchorRid, 2);
 });
 
 // --- assembleIncrementalView: ledger seed + decoded tail ---------------------
@@ -398,6 +461,40 @@ test("assemble: a STALE anchor (not the ledger's last res rid) -> throws Increme
         IncrementalResendError,
         "stale anchor is a hard fail once engaged (no silent full-parse fallback)",
     );
+});
+
+test("assemble: #9076 — a later res row booked WITHOUT an anchor (interrupted turn) must not stale the anchor once lastAnchorRid names the issued anchor", () => {
+    // Same ledger as the stale test above: res rid2 (the anchored reply) PLUS res
+    // rid4 booked by a turn that never reached save() — so it minted a res row
+    // (advancing the ledger's last res rid) but issued NO anchor. The client's
+    // anchor is rid2: the last anchor the server actually issued.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(4, "a4", "assistant", "newer", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 2);
+    // WITHOUT lastAnchorRid: the check falls back to the scanned last res rid (4),
+    // so the pre-fix behavior is preserved (migration shim) — throws.
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "without lastAnchorRid the check still falls back to the ledger's last res rid",
+    );
+    // WITH lastAnchorRid = 2 (the last ISSUED anchor, persisted by save()): the
+    // un-anchored res rid4 is ignored — the anchor is NOT stale and the turn
+    // assembles instead of hard-500ing every retry (#9076 deadlock broken).
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.ok(v !== null, "the last issued anchor (2) wins over the un-anchored res rid4 — no stale-anchor deadlock");
+    assert.equal(v.tailCount, 1);
+    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
 });
 
 test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalResendError", () => {

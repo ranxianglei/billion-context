@@ -174,7 +174,8 @@ import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRollo
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
-import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { DiscardedBodyError, IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
 
@@ -871,8 +872,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // #6785 ruling 7439-5: a pinned session whose op-log has no
             // healthy point fails the turn — a 500 with the unreadable
             // marker, never the generic forward-on-client-bytes degrade.
-            // The session latches metadata.egressFlowUnreadable, so retries
-            // hit the same error until session-level recovery.
+            // The no-healthy-flow-point throw site latches
+            // metadata.egressFlowUnreadable (retries hit the same error until
+            // session-level recovery); the A3 probe-fail throw site
+            // (egress-lane-io.ts) deliberately does NOT latch — its reordered-
+            // echo divergence is per-turn and self-heals on a conforming turn —
+            // so retries there are not guaranteed to hit the same error.
             if (err instanceof EgressAuthorityRejectError) {
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "unreadable" });
@@ -931,6 +936,36 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", "x-bili-egress": "discarded" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_discarded_body" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #9061 batch-3 (rule 0 — 兜底移除): an eg-mode reply-recording fault
+            // (marked at its throw site via markEgressRecordingFault) is a hard
+            // fault — a loud 500 with egress attribution, never the generic 502
+            // "acp-proxy failure" below that misattributes it to upstream/transport.
+            // The marker is only ever set inside eg-mode catches, so this branch is
+            // eg-gated by construction. Mirrors the EgressInvariantFaultError branch.
+            if (isEgressRecordingFault(err)) {
+                loggerLog("error", `[egress] reply recording fault: ${err instanceof Error ? err.message : String(err)}${err instanceof Error && err.stack ? `\n${err.stack}` : ""}`);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "recording" });
+                    res.end(JSON.stringify({ error: { message: err instanceof Error ? err.message : String(err), type: "egress_recording_fault" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #9130 (owner ruling "不要留活口"): a full-table load of egress_flow /
+            // egress_block_flow is forbidden — the assertion is a hard fault, answered
+            // loudly with egress attribution instead of the generic 502 below that would
+            // misattribute it to upstream/transport. Mirrors the sibling branches.
+            if (err instanceof EgressFullTableLoadError) {
+                loggerLog("error", "[egress] full-table-load assertion: " + err.message);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "full-table-load" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_full_table_load" } }));
                 } else {
                     res.end();
                 }
@@ -3422,6 +3457,8 @@ export function prepareCountTokens(
             compressInjected: false,
         };
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         log("warn", `[${sessionId}] count_tokens prune failed, forwarding unchanged: ${String(err)}`);
         const fallback: AnthropicRequestBody = { ...parsed };
         delete (fallback as Record<string, unknown>).prompt_cache_key;
@@ -4152,6 +4189,13 @@ function responsesPreflightMeter(prepared: Prepared, limit: number) {
     };
 }
 
+// #9103: one skip line per egress session per process — the decision is stable
+// across a session's turns, so per-request logging is pure noise (the repo's
+// noise discipline, cf. loggedUpstreamProxyDecisions above). A process restart
+// (fresh module instance) re-logs once, which keeps the skip observable per
+// phase in tests/egress-restart-e2e.test.ts.
+const egressPreflightSkippedLogged = new Set<string>();
+
 export async function preflightCompressIfNeeded(
     prepared: Prepared,
     // `runPrepare` re-runs the prepare pipeline (it may re-derive state after
@@ -4177,6 +4221,29 @@ export async function preflightCompressIfNeeded(
     v1Meta?: Record<string, unknown>,
 ): Promise<Prepared | PreflightFailFast> {
     const session = prepared.session;
+    // #9103: an egress-ledger session skips the preflight fold gate entirely.
+    // The op log (flow table) is the sole content authority of an egress-on
+    // session — the latch is what makes a session egress-on, not the arm
+    // verdict of the current turn (resolveEgressAuthority, egress-lane-io).
+    // Preflight explores its own blind view (session state replayed raw) and
+    // never reads the flow table, so its fold decisions diverge from the
+    // server ledger: the outbound of an armed turn is the TABLE view, not the
+    // blind view (empirically ~3.7× apart in tokens — the #5974 divergence),
+    // and a preflight fold mutates session.state without writing the ledger.
+    // Folding in eg mode belongs to the ledger: the model-driven compress
+    // path (#8887) books D+I into the flow table in one transaction; the
+    // eg-mode over-window fold trigger is a tracked follow-up of #9103.
+    // Non-egress sessions (gate off, or session never latched — internal
+    // fallback lanes, legacy installs) keep preflight unchanged. The latch is
+    // session-level: a fallback-lane turn on an ALREADY-latched session still
+    // skips (egress-lane-io), which is correct — the session is egress-on.
+    if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
+        if (!egressPreflightSkippedLogged.has(session.id)) {
+            egressPreflightSkippedLogged.add(session.id);
+            log("info", `[${session.id}] [preflight] skipped — the egress flow table is this session's content authority; blind-view fold decisions would diverge from the ledger (#9103)`);
+        }
+        return prepared;
+    }
     // #3450: when an upstream-stated overflow proved this provider bills the
     // COMPLETION against the same wall ("N in the messages, N in the
     // completion"), the foldable quantity is MESSAGES — every payload-vs-wall

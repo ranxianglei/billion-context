@@ -28,6 +28,7 @@
 import type { CoreMessage, CompressionBlock } from "../../kernel/src/types.js";
 import type { BlockView } from "../session.js";
 import { refToIndex } from "../../kernel/src/refs.js";
+import { coveredRangesOf } from "../../kernel/src/prune.js";
 import { sha256Hex, type BlockRow, type CcrEntryRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store.js";
 import { CcrLedgerRow, hydrateSlimCcrStore, isEmptyStateValue, slimCcrEnvelope, splitKstate } from "./slim.js";
 import { log as loggerLog } from "../logger.js";
@@ -531,9 +532,17 @@ function finishPlan(
         // table space and is what eg-off keeps; egress-on sessions bind from
         // these (see the per-block rule in ingestSession) — without it the
         // flow-folded ids are already D'd from the view at save time and the
-        // bound would resolve to the honest no-claim sentinel.
-        const proven = typeof b.startSeq === "number" && typeof b.endSeq === "number" && b.startSeq >= 1 && b.endSeq >= b.startSeq
-            ? { provenStartSeq: b.startSeq, provenEndSeq: b.endSeq }
+        // bound would resolve to the honest no-claim sentinel. #9120: the
+        // attestation is now the kernel's MULTI-INTERVAL coveredRanges (a
+        // hole stays a hole); the durable start_seq/end_seq columns keep the
+        // min/max envelope of the exact intervals — the exact form lives in
+        // the verbatim payload (payloadJson) and the egress block ledger.
+        const provenRanges = coveredRangesOf(b);
+        const proven = provenRanges.length > 0
+            ? {
+                provenStartSeq: Math.min(...provenRanges.map((r) => r.start)),
+                provenEndSeq: Math.max(...provenRanges.map((r) => r.end)),
+            }
             : {};
         return {
             blockId: b.blockId,

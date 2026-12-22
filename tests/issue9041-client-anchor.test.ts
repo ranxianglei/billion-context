@@ -80,6 +80,38 @@ test("responses wire: a message item with output_text carries the anchor", () =>
     assert.equal(findLastAnchorIndex(conv, "responses"), 1);
 });
 
+test("google wire: a functionResponse part carries the compress receipt anchor (#9076)", () => {
+    // The compress receipt is a tool result; on google it rides a user-side
+    // functionResponse part (jsonValue wraps the plain receipt text as
+    // {output: text}), so the anchor sits in response.output.
+    const conv = [
+        { role: "user", parts: [{ text: "hi" }] },
+        { role: "user", parts: [{ functionResponse: { name: "compress", response: { output: `folded ${anchor(7)}` } } }] },
+    ];
+    assert.equal(findLastAnchorIndex(conv, "google"), 1);
+});
+
+test("responses wire: a function_call_output item carries the compress receipt anchor (#9076)", () => {
+    // The compress receipt is a tool result; on responses it rides a
+    // function_call_output item (no role/content; the anchor is in `output`).
+    const conv = [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+        { type: "function_call_output", call_id: "c1", output: `folded ${anchor(7)}` },
+    ];
+    assert.equal(findLastAnchorIndex(conv, "responses"), 1);
+});
+
+test("google wire: a bare-text user part quoting the anchor is never the cut (#9076)", () => {
+    // The functionResponse gate must NOT widen to bare-text user parts: a
+    // quote of the anchor in a user text part stays plain text (the model
+    // reply at index 0 is the cut, not the user quote at index 1).
+    const conv = [
+        { role: "model", parts: [{ text: `real ${anchor(7)}` }] },
+        { role: "user", parts: [{ text: `look: ${anchor(7)}` }] },
+    ];
+    assert.equal(findLastAnchorIndex(conv, "google"), 0);
+});
+
 test("role gate: an anchor quoted into a USER element is plain text, never the cut", () => {
     const conv = [
         { role: "assistant", content: `real ${anchor(5)}` },

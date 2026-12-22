@@ -208,6 +208,18 @@ Exact env vars, phases, and the CI trigger file-list: [reference/testing.md](ref
 
 Every gate (suppression / degradation / fallback / exemption) ships with **both directions** asserted: "triggers when it should" AND "does NOT trigger when it should not." A gate that lands with only the positive case is incomplete by definition — #3401 shipped that way and over-suppressed the dsh compress surface for two releases; #3600's shape had no row at all in the decision matrix, so the gate closed the whole surface silently while CI stayed green. Row-driven truth tables (`tests/lane-decisions-matrix.test.ts`) take each new tool-shape/profile as a positive+negative row pair; the decision functions in `src/server/lane-decisions.ts` carry doc comments pointing at their matrix file.
 
+### No-Fallback Discipline — make errors loud (owner ruling 2026-12-22)
+
+**兜底 (fallback) patterns are BANNED.** billion-context is **not in production yet** — the whole point is to surface problems as early as possible during development, not to paper over them at runtime. On the request path (egress-plane ON in particular), any failure MUST surface loudly through the server error funnel (4xx/5xx), never a `try/catch` that swallows it, warns, and continues degraded ("self-heals next turn", "best-effort", "forward unchanged").
+
+Why (owner rule 0): a fallback masks the bug during development, produces a rare hard-to-locate fault in production, and breeds more fallbacks to paper over it — a vicious cycle. Most bugs come from fallback behavior that silently absorbs an error a test or smoke run should have caught.
+
+Hard rules:
+1. **No `catch` → warn/continue on the request path.** A failure that should fail the request is rethrown to the error funnel (`src/server.ts`: `FoundationRejectError`/`EnvelopeRejectError` → 400, `EgressAuthorityRejectError`/`EgressInvariantFaultError` → 500). Do not add new `try/catch` arms that swallow-and-degrade.
+2. **Typed hard faults are the contract and stay loud:** `EgressIdentityFaultError`/`EgressChainAnchorError` → 400, `EgressInvariantFaultError`/`EgressStateCorruptError` → loud 5xx.
+3. **A degrade / legacy READ path is data-compat, not error-swallowing.** Reading old stored bytes (legacy-format arms) is legitimate; swallowing a fresh runtime error and continuing is not. When in doubt, make it loud.
+4. **A genuine fallback need** (e.g. a derived cache whose source of truth lives elsewhere) must be **explicitly declared with an owner ruling + loud logging**, never inherited silently.
+
 ### Configuration Surface Discipline (owner-gated)
 
 The config surface — every field of `~/.config/billion-context/billion-context.json`, every `BILI_*` env var, every CLI flag, mirrored across docs/configuration.md en/zh — is **owner-design territory**. Hard rules:

@@ -8,10 +8,14 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
+import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
+import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
+import { renderAnchorTag } from "./server/egress-anchor.js";
+import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
+import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
@@ -1589,7 +1593,7 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
  *  from. Last resort after the raw snapshot and the raw-tail
  *  reconstruction, so sessions where those still work keep today's
  *  behavior. */
-function egressOpLogSource(session: Session): CoreMessage[] | null {
+export function egressOpLogSource(session: Session): CoreMessage[] | null {
     if (session.metadata.egressAuthority !== true) return null;
     const st = getStore().egressOpLogStore();
     if (!st) return null;
@@ -1603,6 +1607,8 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     try {
         view = st.egressStateView(session.id);
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
         return null;
     }
@@ -1629,7 +1635,11 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     // (kernel ccr: "no ref is ever assigned"), so it has NO r<rid> entry in byRaw. Keep it
     // beside the ref-backed rows, else a folded parent loses its summary on the fork
     // identity path (the carrier row would be filtered out and the fold invisible to fork).
-    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
+    // #9121: legacy ledgers may carry acp_turn_sep_* rows (booked before the
+    // flow writer refused them). They are OUTBOUND-ONLY artifacts — drop them
+    // at the source so every consumer (fold/fork/compress) replays a clean
+    // conversation and the fold's full diff force-retires the stale rows.
+    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
     if (conversation.length === 0) return null;
     const rebuilt = rebuildCoreFromLog(conversation);
     if (!rebuilt) return null;
@@ -2876,9 +2886,10 @@ export async function handlePluginTool(
                     // flow's STRUCTURED rid at source (stampFlowNumbers) — the
                     // kernel attests the fold block from those stamps, no table
                     // and no id parsing.
-                    const foldMessages = foldSrc;
+                    // #9121: egressOpLogSource already drops legacy acp_turn_sep_*
+                    // rows at the source, so foldSrc is a clean replay.
                     const turn = deps.core.processTurn({
-                        messages: foldMessages,
+                        messages: foldSrc,
                         state: session.state,
                         config: ccrLoopConfig(session, effectiveConfig(session, deps.config)),
                         tokenCount: statusInputBaseline(session),
@@ -2923,6 +2934,47 @@ export async function handlePluginTool(
                     // kernel stamps it as ledgerSeq on every re-render — the record
                     // leg then binds the carrier by rid, retiring its msgid lookup.
                     syncCarrierRidsFromLedger(session, foldView);
+                    // #9076: the compress fold retires the ledger row the client's
+                    // incremental anchor points at, and the receipt below is the next
+                    // thing the client sees — so mint a fresh anchor ON the receipt and
+                    // persist it as the issued anchor. This deliberately breaks the
+                    // "an anchor is only ever written by save()" invariant
+                    // (handoff-response.ts): a fold happens mid-turn and the folding
+                    // turn never reaches save(), so without this the client keeps its
+                    // dead anchor and every resend 500s ("anchor rid N is not a res
+                    // row in the egress ledger"). The anchor rides the receipt text
+                    // (render-invisible HTML, "echoed never booked"); the client scans
+                    // tool-result elements for it (envelope-client findLastAnchorIndex).
+                    //
+                    // #9076 review: anchor on the LAST LIVE ledger row (any direction),
+                    // NOT the last RES row. The message that triggered compress is a REQ
+                    // (user) row booked AFTER the last res row; anchoring on the last res
+                    // row cuts the seed below it and the model silently loses the user's
+                    // message. The last live row is always at or after the triggering
+                    // message (that message is live), so it is the safe cut. Re-read the
+                    // view (op_seq ASC) so the anchor is chosen from exactly the rows
+                    // assembleIncrementalView will scan — never from a stale in-memory list.
+                    const postFoldView = foldStore.egressStateView(session.id);
+                    const liveRows = postFoldView.filter((row) => typeof row.rid === "number" && row.rid >= 1);
+                    if (liveRows.length > 0) {
+                        const anchorRid = liveRows[liveRows.length - 1]!.rid as number;
+                        try {
+                            getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, anchorRid);
+                            toolResult.text = `${toolResult.text}\n${renderAnchorTag(anchorRid)}`;
+                        } catch (anchorErr) {
+                            // Mirror save()'s contract (handoff-response.ts): a failed ext
+                            // write suppresses THIS turn's anchor instead of half-committing
+                            // — the client keeps its previous anchor, which stays consistent
+                            // with the persisted ext value. Never silently best-effort
+                            // (AGENTS.md rule 0); the next fold/save re-mints.
+                            deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: ext write failed (${String(anchorErr)})`);
+                        }
+                    } else {
+                        // Degenerate fold retired every numbered row — nothing live to
+                        // anchor. Loud, never silent (rule 0): the client keeps its
+                        // previous anchor; the next fold/save re-mints.
+                        deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: fold left no live ledger row to anchor`);
+                    }
                 }
             }
             return toolResult;
@@ -4626,6 +4678,18 @@ export async function pipePluginChatWithStrip(
         // as "upstream read failed" and would send an in-band truncation signal).
         // The top-level handler answers the fault loudly instead.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // #9130 ruling: the full-table-load assertion is a hard fault — rethrow it
+        // before the misattribution branches below, which would read it as "upstream
+        // read failed" and emit an in-band truncation signal over HTTP 200.
+        if (e instanceof EgressFullTableLoadError) throw e;
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
+        // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
+        // rethrow it (same rule as the citation-tag assertion above) so the top-level
+        // handler answers it loudly, instead of falling into the "upstream read
+        // failed" branch below which would misattribute a recording failure as a
+        // transport error and emit a truncation signal. Marked at the save() throw
+        // site, so only egress faults land here.
+        if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
@@ -5971,6 +6035,16 @@ export async function pipePluginResponsesWithStrip(
         // #8856 (review P1-1): same rule as the chat pipe — the owner's
         // citation-tag assertion is a hard fault, never an upstream-read failure.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // #9130 ruling: the full-table-load assertion is a hard fault — same rule as
+        // the chat lane, never an in-band "stream error" frame over HTTP 200.
+        if (e instanceof EgressFullTableLoadError) throw e;
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
+        // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
+        // rethrow it (same rule as the citation-tag assertion above) so the top-level
+        // handler answers it loudly, instead of the "upstream read failed" branch
+        // below misattributing it as a transport error. Marked at the save() throw
+        // site, so only egress faults land here.
+        if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.

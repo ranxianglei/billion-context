@@ -55,10 +55,11 @@ import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
+import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { EgressAuthorityRejectError, EgressStateCorruptError } from "../storage/egress-record.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 
 export async function prepareAnthropic(
@@ -197,16 +198,17 @@ export async function prepareAnthropic(
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let rebuiltMessages = parsed.messages;
     // #8718 (Review B major): the envelope ack must only be stamped when THIS
-    // turn's rows actually landed in the op-log. recordEgressTurnSafely swallows
-    // a concurrent-write / corrupt-log failure (returns null, warns) and the
-    // turn keeps its default outbound — stamping an ack anyway would advance the
-    // client's tail boundary past elements the server never recorded, silently
-    // losing that turn's context for the rest of the session (the old server-count
-    // ack happened to self-heal by resending). No ack → the client keeps its prior
-    // ack (#8738 removed the forget-ack self-heal) and re-ships the swallowed tail
-    // as an append next turn — a create on a live ledger is fenced
-    // (envelope_create_not_first), so the convergence path is a re-append, never a
-    // silent re-create.
+    // turn's rows actually landed in the op-log. recordEgressTurnSafely now
+    // THROWS on a concurrent-write / corrupt-log failure (rule 0, 2026-12-22 —
+    // the old swallow-and-return-null is gone); when it throws, egressRecordOk
+    // stays false and the turn keeps its default outbound. Stamping an ack
+    // anyway would advance the client's tail boundary past elements the server
+    // never recorded, silently losing that turn's context for the rest of the
+    // session (the old server-count ack happened to self-heal by resending).
+    // No ack → the client keeps its prior ack (#8738 removed the forget-ack
+    // self-heal) and re-ships the un-recorded tail as an append next turn — a
+    // create on a live ledger is fenced (envelope_create_not_first), so the
+    // convergence path is a re-append, never a silent re-create.
     let egressRecordOk = false;
     // #8964: function-level so the ack (outside the request try-block below) can read it;
     // the armed flag itself is set inside the try via egressAuthorityArmed(...).
@@ -290,7 +292,7 @@ export async function prepareAnthropic(
         // undefined => the legacy full parse below runs (byte-identical).
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
-            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
                 // The incremental path does not APPLY (reprepare, internal
                 // fallback, or no store): the probe left a null conversation
@@ -782,7 +784,9 @@ export async function prepareAnthropic(
                     baseSeq: egressAuth?.baseSeq ?? 0,
                     // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
                     incrementalResend: incrView !== undefined,
-                    conversation: laneCoreForRecord,
+                    // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
+                    // through this lane must not re-book them (the record seam would fault).
+                    conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: extractSystem(systemOut) ?? "",
                     log,
                     blockLedger: egressBlockLedgerFor(session),
@@ -857,7 +861,12 @@ export async function prepareAnthropic(
                     } else {
                         nudgeOutcome = "skipped";
                     }
-                } catch {
+                } catch (err) {
+                    // #9072-L2: a render throw is NOT a silent skip — the
+                    // legitimate empty-nudge case is the else branch above; a
+                    // failure here must be loud like every other nudge outcome
+                    // (the decision path logs too).
+                    log("warn", `[${sessionId}] [acp-nudge] renderNudgeText failed (anthropic) — nudge injection skipped: ${err instanceof Error ? err.message : String(err)}`);
                     nudgeOutcome = "skipped";
                 }
             } else if (useDecide) {
@@ -900,7 +909,12 @@ export async function prepareAnthropic(
                     } else {
                         nudgeOutcome = "skipped";
                     }
-                } catch {
+                } catch (err) {
+                    // #9072-L2: a render throw is NOT a silent skip — the
+                    // legitimate empty-nudge case is the else branch above; a
+                    // failure here must be loud like every other nudge outcome
+                    // (the decision path logs too).
+                    log("warn", `[${sessionId}] [acp-nudge] renderNudgeText failed (anthropic) — nudge injection skipped: ${err instanceof Error ? err.message : String(err)}`);
                     nudgeOutcome = "skipped";
                 }
             }
@@ -942,6 +956,20 @@ export async function prepareAnthropic(
         // regression — propagate it loudly, not warn-and-keep-going (which
         // would silently drop the turn rows). Mirrors prepare-openai.ts.
         if (err instanceof EgressStateCorruptError) throw err;
+        // #8098: a server-side egress invariant fault is a loud 500 — the
+        // generic forward below would serve the client's bytes on a regression.
+        // 2026-12-22 (rule 0 — 兜底移除): this is the lane-side half of the record
+        // fault ladder — recordEgressTurnSafely rethrows EIF, and WITHOUT this
+        // rethrow the outer catch below would swallow it into "forwarding
+        // unchanged" (serving the CLIENT's bytes on a server-side regression).
+        if (err instanceof EgressInvariantFaultError) throw err;
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling): in egress mode a kernel-transform
+        // failure IS the failure — surface it loudly through the server funnel (5xx).
+        // NEVER fall through to "forward the CLIENT's raw bytes unrecorded": that
+        // degrade is precisely the fallback that masks dev-phase bugs (owner: eg 模式
+        // 失败就是失败，不要兜底). The typed hard faults above already rethrow; this
+        // catches everything else. (Non-eg / legacy keeps the forward below.)
+        if (egressPlaneGateOn()) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         // #8966 F-C: an ENGAGED incremental turn never decoded the client body
         // (parsed is the synth null-marker), so rebuiltMessages is null here and

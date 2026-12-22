@@ -1065,8 +1065,8 @@ async function runLane(agent, recipe) {
   // Only when the plane was armed (GATE_SNAPBASE): the old gate stays
   // byte-identical. Runs AFTER killInstances so the WAL is settled (a hot
   // WAL right after a kill reads torn rows). Verdict = scripts/gate/
-  // egress-db-assert.mjs: >= marathonMinFolds folds booked, block coords
-  // join real flow rids (#8098), each D batch stays inside its fold target,
+  // egress-db-assert.mjs: >= marathonMinFolds folds booked, coveredRanges
+  // join real flow rids (#8098/#9120), each D batch stays inside its fold target,
   // summaries survive, zero U including system rows, no h_ ids, state ==
   // flow replay (#8152 brick class).
   if (recipe.marathon && snapbaseOn()) {

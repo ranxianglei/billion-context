@@ -54,7 +54,8 @@ import { injectOpenaiTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { featureEnabled } from "../rollout.js";
 import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
-import type { EgressViewRow } from "../storage/egress-state.js";
+import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 // Structural mirror of egress-record.ts's EgressSourceMsg (kept private
 // there by the unused-export gate): the recording seam only reads this shape.
 interface EgressRecordSourceMsg {
@@ -66,9 +67,8 @@ interface EgressRecordSourceMsg {
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
-import { EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
-import { tryAssembleIncrView, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
+import { tryAssembleIncrView, readLastAnchorRid, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
@@ -248,7 +248,7 @@ export async function prepareOpenai(
     // IncrementalResendError (no silent full-parse fallback).
     let incrView: IncrAssembledView | undefined;
     if (incrHit !== undefined) {
-        incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+        incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
     }
     // #5403/#5418 watermark fastpath (rollout-gated; plugin lane only): a
     // verified hit ASSERTS the re-sent prefix is unchanged, so this turn skips
@@ -738,12 +738,11 @@ export async function prepareOpenai(
         // title). Re-upsert now that session.meta.title is set. egressArmed
         // excludes title-gen side requests, so this is a no-op there.
         if (egressArmed && session.meta.title) {
-            try {
-                const st = getStore().egressOpLogStore();
-                st?.ensureEgressIdentity?.(buildEgressIdentityInput(session));
-            } catch (err) {
-                log("warn", `[${sessionId}] egress: turn-1 title re-upsert failed (best-effort): ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
-            }
+            // 2026-12-22 (rule 0 — 兜底移除, owner ruling): gated on egressArmed (eg
+            // mode) — a failed identity upsert IS the failure; propagate it loudly
+            // instead of the "best-effort" warn-and-continue.
+            const st = getStore().egressOpLogStore();
+            st?.ensureEgressIdentity?.(buildEgressIdentityInput(session));
         }
         log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
         // #3004: a tier-1 arm that would route through the model-decided gate.
@@ -872,7 +871,9 @@ export async function prepareOpenai(
                         sessionId,
                         prev: egressBaseRows ?? undefined,
                         baseSeq: egressBaseSeq,
-                        conversation: egressMessages,
+                        // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
+                        // through this lane must not re-book them (the record seam would fault).
+                        conversation: withoutTurnSeparators(egressMessages),
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),
@@ -981,7 +982,12 @@ export async function prepareOpenai(
                     } else {
                         nudgeOutcome = "skipped";
                     }
-                } catch {
+                } catch (err) {
+                    // #9072-L2: a render throw is NOT a silent skip — the
+                    // legitimate empty-nudge case is the else branch above; a
+                    // failure here must be loud like every other nudge outcome
+                    // (the decision path logs too).
+                    log("warn", `[${sessionId}] [acp-nudge] renderNudgeText failed (openai) — nudge injection skipped: ${err instanceof Error ? err.message : String(err)}`);
                     nudgeOutcome = "skipped";
                 }
             } else if (useDecide) {
@@ -1024,7 +1030,12 @@ export async function prepareOpenai(
                     } else {
                         nudgeOutcome = "skipped";
                     }
-                } catch {
+                } catch (err) {
+                    // #9072-L2: a render throw is NOT a silent skip — the
+                    // legitimate empty-nudge case is the else branch above; a
+                    // failure here must be loud like every other nudge outcome
+                    // (the decision path logs too).
+                    log("warn", `[${sessionId}] [acp-nudge] renderNudgeText failed (openai) — nudge injection skipped: ${err instanceof Error ? err.message : String(err)}`);
                     nudgeOutcome = "skipped";
                 }
             }
@@ -1069,6 +1080,13 @@ export async function prepareOpenai(
         // would otherwise swallow it into the generic forward and silently drop
         // the turn rows. Propagate loudly.
         if (err instanceof EgressStateCorruptError) throw err;
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling): in egress mode a kernel-transform
+        // failure IS the failure — surface it loudly through the server funnel (5xx).
+        // NEVER fall through to "forward the CLIENT's raw bytes unrecorded": that
+        // degrade is precisely the fallback that masks dev-phase bugs (owner: eg 模式
+        // 失败就是失败，不要兜底). The typed hard faults above already rethrow; this
+        // catches everything else. (Non-eg / legacy keeps the forward below.)
+        if (egressPlaneGateOn()) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         // #8966 F-C: an ENGAGED incremental turn never decoded the client body
         // (parsed is the synth null-marker), so rebuiltMessages is null here and
@@ -1194,7 +1212,8 @@ export async function prepareOpenai(
     // ops (rollout-gated, default off — zero rows, zero cost). Skipped when
     // the serve path already ran or when the authority seam ran but did not
     // swap (ruling 7439-5: never advance the flow with untrusted client
-    // bytes); a corrupt log skips this turn and self-heals next.
+    // bytes); a corrupt log is a hard fault under rule 0 (eg mode: failure=
+    // failure — the record throw propagates, no silent skip; see the catch below).
     // The bootstrap exception (ruling 7439-5 turn 1): an armed turn with an
     // empty flow records the client view ONCE — that is the cold start, not
     // "untrusted bytes advancing the flow" (there is no flow to advance
@@ -1203,26 +1222,28 @@ export async function prepareOpenai(
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
+                // #8949: never record UNSTAMPED codec output. On the egress
+                // plane its ids are the "" birth handle; if the kernel
+                // transform failed (processedMessages empty) and the primary
+                // never set egressRecordSource, the old fallback would
+                // persist "" bytes.id into the ledger — a row with no server
+                // identity to bind back by. Stamp them to the server-issued
+                // r<rid> with the SAME prospective diff the primary uses, so
+                // the ledger only ever sees r<rid>. (isServerIdMigrationU
+                // accepting ""/placeholder/h_ oldId is the backstop.) No-op
+                // when the plane is off.
+                // #9121: turn separators are OUTBOUND-ONLY (see the primary record above).
+                const tailConversation = withoutTurnSeparators([...(egressRecordSource ??
+                    (processedMessages.length > 0
+                        ? processedMessages
+                        : stampEgressRids(st, sessionId, originalMessages, openaiOutboundSystem ?? openaiSystemText, { incrementalResend: incrView !== undefined })))]);
                 const tailRecorded = recordEgressTurn({
                     store: st,
                     sessionId,
                     prev: egressBaseRows ?? undefined,
                     baseSeq: egressBaseSeq,
-                    // #8949: never record UNSTAMPED codec output. On the egress
-                    // plane its ids are the "" birth handle; if the kernel
-                    // transform failed (processedMessages empty) and the primary
-                    // never set egressRecordSource, the old fallback would
-                    // persist "" bytes.id into the ledger — a row with no server
-                    // identity to bind back by. Stamp them to the server-issued
-                    // r<rid> with the SAME prospective diff the primary uses, so
-                    // the ledger only ever sees r<rid>. (isServerIdMigrationU
-                    // accepting ""/placeholder/h_ oldId is the backstop.) No-op
-                    // when the plane is off.
-                    conversation:
-                        egressRecordSource ??
-                        (processedMessages.length > 0
-                            ? processedMessages
-                            : stampEgressRids(st, sessionId, originalMessages, openaiOutboundSystem ?? openaiSystemText, { incrementalResend: incrView !== undefined })),                    systemText: openaiOutboundSystem ?? openaiSystemText,
+                    conversation: tailConversation,
+                    systemText: openaiOutboundSystem ?? openaiSystemText,
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
@@ -1266,16 +1287,12 @@ export async function prepareOpenai(
             if (err instanceof EgressStateCorruptError) {
                 throw err;
             }
-            if (err instanceof EgressConcurrentWriteError) {
-                log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
-            } else {
-                // Honest wording (2026-11-28, incident #7884 follow-up): a
-                // corrupt log point does NOT self-heal by itself — the same
-                // batch is re-derived every turn and refuses every turn,
-                // so the log simply stops advancing until the point is
-                // repaired (rebuild from the flow, or a fresh session).
-                log("warn", `[${sessionId}] egress op-log recording skipped this turn (corrupt log point — the log will NOT advance until the corruption is repaired; this turn serves the last healthy base): ${String(err)}`);
-            }
+            // 2026-12-22 (rule 0 — 兜底移除, owner ruling): this whole block runs only
+            // on the egress plane (the egressPlaneGateOn() gate above). A concurrent
+            // write or any other record failure IS the failure — propagate it loudly
+            // through the server funnel, never "recording skipped this turn" (the
+            // fallback that masks bugs and silently stops the log advancing).
+            throw err;
         }
     }
     // #7398 seg 4a: SHADOW comparison — rebuild the outbound core portion
@@ -1298,6 +1315,8 @@ export async function prepareOpenai(
                 }
             }
         } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+            if (err instanceof EgressFullTableLoadError) throw err;
             log("warn", `[${sessionId}] egress-serve shadow comparison failed: ${String(err)}`);
         }
     }

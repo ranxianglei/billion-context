@@ -45,16 +45,19 @@
 // the lane's OUTBOUND system text (post-injection), so system drift is
 // visible as a +U op on that row.
 //
-// Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
-// are owned by the caller.
+// Rollout gate (egressPlane — knobs.ts egressPlaneGateOn(), DEFAULT-ON per the
+// 2026-12-09 owner ruling; env BILI_ROLLOUT_EGRESS_PLANE=0/false or config
+// egressPlane:false to disable) and each lane's arming condition are owned by
+// the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EgressConcurrentWriteError, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
@@ -399,15 +402,15 @@ export function resolveEgressAuthority(args: {
     // refreshing the row forever: title/origin/label never land or go stale
     // (the field report: a pi thinking session whose title stayed NULL while
     // its flow rows accumulated). Idempotent upsert = self-healing +
-    // updated_at keeps the sessions row fresh. Best-effort: a failure
-    // degrades to the existing fallback (isEgressOnSession probes
-    // egress_flow directly) — it never fails the request.
+    // updated_at keeps the sessions row fresh. 2026-12-22 (rule 0): NO
+    // best-effort degrade — a failed upsert propagates and fails the request
+    // loudly; the isEgressOnSession egress_flow probe is not a fallback.
     if (armed || session.metadata["egressAuthority"] === true) {
-        try {
+        // 2026-12-22 (rule 0 — 兜底移除): a failed identity upsert is a loud
+        // fault, not a best-effort degrade. It propagates and fails the request
+        // so broken persistence surfaces immediately, instead of leaving the
+        // session invisible to list/GC/load after a restart behind a warn.
         st.ensureEgressIdentity?.(buildEgressIdentityInput(session));
-        } catch (err) {
-            log("warn", `[${sessionId}] egress: identity row upsert failed (best-effort; the egress_flow probe still covers identity): ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
-        }
     }
     if (!armed) {
         // Record-only turn: the lane's own core is written as-is and served
@@ -452,6 +455,20 @@ export function resolveEgressAuthority(args: {
     });
     const base = rebuildCoreFromLog(swapBaseView) ?? [];
     if (base.length === 0 || !egressAuthorityProbe(base, core, sessionId, log)) {
+        // 2026-12-22 (rule 0 — owner ruling "eg mode: failure is failure";
+        // "a3 不要回退，eg 模式不能回退到其他模式"): in eg mode a probe failure
+        // (client echo reordered OR the view failed to rebuild) is a LOUD fault —
+        // the turn fails, the flow is NOT advanced, and we NEVER fall back to
+        // legacy client bytes. The non-eg best-effort degrade below (serve client
+        // bytes, re-attempt next turn) is retained ONLY outside eg mode. NO
+        // egressFlowUnreadable latch here: a probe failure is a per-turn
+        // divergence (the flow itself is healthy and a later conforming turn can
+        // still swap), unlike the "no healthy flow point" case above, which is
+        // whole-flow-unreadable and latches for an operator reset.
+        if (egressPlaneGateOn()) {
+            log("error", `[${sessionId}] egress-authority: probe/rebuild failed — flow NOT advanced; eg mode refuses the legacy fallback (turn fails; a later turn re-attempts if the client echo converges)`);
+            throw new EgressAuthorityRejectError(`egress-authority: session ${sessionId} conversation flow failed the probe (reordered echo or unrebuildable view) — eg mode refuses to fall back to legacy bytes`);
+        }
         if (base.length > 0) {
             log("warn", `[${sessionId}] egress-authority: probe failed — flow NOT advanced this turn; legacy bytes served (re-attempts next turn)`);
         }
@@ -522,11 +539,14 @@ export function egressTruncationRids(state: CompressionState | undefined): Reado
  * Authority above), so what gets recorded is the KERNEL'S OUTPUT — and the
  * return is the stamped view the tables now hold (the lane serves it back
  * through rebuildCoreFromLog), not a core. The ladder: identity fault → 400
- * envelope reject (the client lost its ids);
- * invariant fault → loud 500 (server-side regression); concurrent write /
- * corrupt point → warn + skip this turn (null = the lane keeps its own
- * core; the flow does not advance). ORDER MATTERS: record BEFORE any
- * serve-from-log — the served view must contain THIS turn's row. */
+ * envelope reject (the client lost its ids); invariant / corrupt /
+ * concurrent-write / any other recording fault → rethrown loudly (rule 0,
+ * 2026-12-22: there is NO warn-and-skip-this-turn any more — the turn's rows
+ * are never dropped behind a warn). Whether a rethrown fault becomes a loud
+ * 500 or a lane-level warn-and-forward depends on the CALLING lane's outer
+ * catch (named record faults are rethrown there; the generic tail is still a
+ * lane fallback pending the batch-2 owner decision). ORDER MATTERS: record
+ * BEFORE any serve-from-log — the served view must contain THIS turn's row. */
 export function recordEgressTurnSafely(
     st: EgressOpLogStore,
     sessionId: string,
@@ -569,7 +589,7 @@ export function recordEgressTurnSafely(
           * save() flushes it at res-done). */
         deferTo?: Parameters<typeof recordEgressTurn>[0]["deferTo"];
     },
-): EgressViewRow[] | null {
+): EgressViewRow[] {
     try {
         return recordEgressTurn({
             store: st,
@@ -613,12 +633,13 @@ export function recordEgressTurnSafely(
         if (err instanceof EgressStateCorruptError) {
             throw err;
         }
-        if (err instanceof EgressConcurrentWriteError) {
-            args.log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
-        } else {
-            args.log("warn", `[${sessionId}] egress op-log recording skipped this turn (record failed — the log will not advance until the corruption is resolved; this turn keeps the lane's own outbound): ${String(err)}`);
-        }
-        return null;
+        // 2026-12-22 (rule 0 — 兜底移除): NO silent skip. A concurrent write or
+        // any other recording failure propagates OUT of this function instead of
+        // dropping this turn's rows and leaving the flow unadvanced. NOTE: this
+        // function no longer swallows; whether the caller turns the throw into a
+        // loud 500 or logs-and-forwards is the CALLING lane's outer-catch policy
+        // (see prepare-{google,anthropic,responses}.ts) — a batch-2 owner call.
+        throw err;
     }
 }
 
@@ -627,9 +648,9 @@ export function recordEgressTurnSafely(
  *  one-shot dense per-session number that IS the row's identity (#9013) —
  *  and this stamps that number onto the core as `ledgerSeq`, the same space
  *  the kernel's refs/prune/compress consume (CoreMessage .ledgerSeq, refs
- *  #4316 L3). The block coordinates the kernel later proves from these
- *  stamps (CompressionBlock.startSeq/endSeq, "recorded only when the fold
- *  can prove the claim exact") therefore live in the identical flow space:
+ *  #4316 L3). The coverage intervals the kernel later proves from these
+ *  stamps (CompressionBlock.coveredRanges — #9120, "recorded only when the
+ *  fold can prove the claim exact") therefore live in the identical flow space:
  *  no conversion, no view lookup, no id parsing.
  *
  *  The rid is read from the ROW, never parsed out of an id string. The id
@@ -993,6 +1014,11 @@ export function recordEgressReply(
         // the reply tail.
         const requestCore = rebuildCoreFromLog(view);
         if (requestCore === null) return false;
+        // #9121: legacy ledgers may still carry acp_turn_sep_* rows booked
+        // before the record seam started stripping them. The flow writer now
+        // refuses separator rows outright (EgressInvariantFaultError), so heal
+        // the rebuilt view at read time; new sessions have none — no-op.
+        const requestHistory = withoutTurnSeparators(requestCore);
         const baseSeq = st.egressStateMaxSeq(sessionId);
         const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
         const before = view.length;
@@ -1005,7 +1031,7 @@ export function recordEgressReply(
             // with the explicit 'res' direction, the same direction the
             // record-at-generation capture path gives them, so both recorders
             // agree on a row's source direction without any diff inference.
-            conversation: [...requestCore, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
+            conversation: [...requestHistory, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
             systemText,
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,
@@ -1019,9 +1045,11 @@ export function recordEgressReply(
         });
         return recorded.length > before;
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         // #8856 (review P1): the owner's citation-tag assertion is a hard fault —
         // never degrade it to a warn line on the response path. Same rule as
-        // recordEgressTurnSafely's rethrow (:776): the row must not land untagged.
+        // recordEgressTurnSafely's rethrow ladder: the row must not land untagged.
         // Log it first, then rethrow — the throw silences every downstream warn,
         // and a silent invariant fault is the one thing we must not ship (review
         // P1-1: observability must not regress when the fault is loud).
@@ -1029,12 +1057,25 @@ export function recordEgressReply(
             log?.("error", `[egress] reply record FAILED the citation-tag assertion (session=${sessionId}): ${err.message}`);
             throw err;
         }
-        // #9021 (rule 0) + #8920: a corrupt ledger point on the reply shadow
-        // lane is observable but best-effort. #8920 makes the reply path never
-        // break the response, and the only caller swallows everything but
-        // EgressInvariantFaultError — so a rethrow here would be dead code over
-        // a zero-log silent drop (worse than master). Log loudly instead: the
-        // drop is never silent, and the response is never broken.
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is
+        // failure", #9061 batch-3 review MAJOR-1): in eg mode a reply-record
+        // failure is a hard fault — mark + rethrow so the caller's eg block
+        // (handoff-response.ts, the "reply record fallback FAILED" catch) surfaces
+        // it loudly, instead of the best-effort swallow below letting the turn
+        // "succeed" with a missing reply row. The caller logs the surfacing
+        // decision, so this throws without a duplicate log line. EXCEPTION:
+        // EgressConcurrentWriteError is the #8970 benign CAS guard (a concurrent
+        // writer won the flush; nothing was written; the dangling wire tag
+        // self-heals via the client's echo re-record) — it falls through to the
+        // best-effort path in BOTH modes, consistent with handoff-response.ts:706.
+        // Non-eg keeps the best-effort ladder below (shadow lane, out of scope).
+        if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) {
+            markEgressRecordingFault(err);
+            throw err;
+        }
+        // #9021 (rule 0) + #8920 (non-eg best-effort): a corrupt ledger point on
+        // the reply shadow lane is observable but best-effort — the reply path
+        // never breaks the response. (In eg mode the gate above rethrows first.)
         if (err instanceof EgressStateCorruptError) {
             log?.("error", `[egress] reply record: corrupt ledger point (session=${sessionId}) — reply row dropped (best-effort, #8920): ${err.message}`);
             return false;

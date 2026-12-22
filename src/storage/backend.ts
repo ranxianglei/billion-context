@@ -3,6 +3,7 @@ import type { MessageContentStore } from "acp-kernel";
 import type { Mysql2Module } from "./mysql.js";
 import { UnifiedStore } from "./store.ts";
 import { rebuildCoreForExport, type EgressExportMessage } from "./egress-serve.ts";
+import { EgressFullTableLoadError } from "./egress-state.ts";
 
 /** #3931 / #3388 step 1 — the storage backend contract.
  *
@@ -221,7 +222,9 @@ export class SqliteBackend implements StorageBackend {
             const view = this.store.egressStateView(sessionId);
             if (view.length === 0) return Promise.resolve(null);
             return Promise.resolve(rebuildCoreForExport(view));
-        } catch {
+        } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+            if (err instanceof EgressFullTableLoadError) throw err;
             // Corrupt op log (EgressStateCorruptError) — degrade to no export
             // rows rather than fail the whole dump.
             return Promise.resolve(null);

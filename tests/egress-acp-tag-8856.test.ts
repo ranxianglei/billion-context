@@ -33,6 +33,7 @@ import {
     stampEgressOpCitations,
     assertEgressCitationInvariant,
     EgressInvariantFaultError,
+    isEgressRecordingFault,
     LEADING_ACP_TAG_RE,
     type EgressOpLogStore,
     type EgressSourceMsg,
@@ -188,11 +189,23 @@ test("#8856-3: the tag's rid comes from the RECORD diff, never a message's looka
     }
 });
 
-test("#8856-4: separator-shaped rows are tagged like any row", () => {
+test("#8856-4 → #9121: separator-shaped rows never reach the ledger — the record seam refuses them loudly", () => {
     const st = openStore();
     const sid = "s-8856-sep";
-    turn(st, sid, [M("u1", "q"), M("acp_turn_sep_1", "───", "user"), M("a1", "a", "assistant")]);
-    for (const r of stateRows(st, sid).filter((x) => x.rid > 0)) assertRowTagged(r, "sep");
+    // #9121 (owner ruling 2026-12-22): turn separators are OUTBOUND-ONLY
+    // ordering markers (src/turn-separator.ts). Booking one into the flow
+    // re-minted the same positional id (acp_turn_sep_1) under a fresh rid
+    // every turn — the rid-inflation / #9029-collision / ts-drift class.
+    // This test's OLD premise ("separator rows tag like any row") encoded
+    // that bug; the record seam now refuses separator rows before any write
+    // (rule 0 — loud fault, nothing booked). The tagging generality it used
+    // to pin stays covered by #8856-3/-6 (drift ledgerSeq, empty text).
+    assert.throws(
+        () => turn(st, sid, [M("u1", "q"), M("acp_turn_sep_1", "───", "user"), M("a1", "a", "assistant")]),
+        (err: unknown) => err instanceof EgressInvariantFaultError && /turn separator row acp_turn_sep_1 reached the flow writer/.test(String(err)),
+        "the guard names the offending row and the contract it broke",
+    );
+    assert.deepEqual(flowRows(st, sid), [], "the refused turn wrote NOTHING — not even the system row");
 });
 
 test("#8856-5: the system row (sentinel rid 0) is exempt — raw bytes, no tag, no fault", () => {
@@ -390,22 +403,32 @@ test("#8856-15: an invariant fault from the reply-record path PROPAGATES (rethro
     );
 });
 
-test("#8856-16: a NON-assertion append failure still degrades to warn + false (best-effort contract kept; only the owner's assertion is hard)", () => {
+test("#8856-16: a NON-assertion append failure in eg mode is MARKED and RETHROWN — the old best-effort warn+false is now non-eg only (rule 0 — 兜底移除, owner ruling 'eg mode: failure is failure', #9061 batch-3)", () => {
     const st = openStore();
     const sid = "s-8856-degrade";
     turn(st, sid, [M("r1", "question")]);
     const spy = Object.create(st) as EgressOpLogStore;
     spy.egressAppendTurn = () => {
-        throw new Error("simulated: concurrent write");
+        // a GENERIC (non-assertion, non-CAS) append failure — e.g. disk busy /
+        // transient I/O. NOT an EgressInvariantFaultError (the owner's hard
+        // assertion, #8856-15) and NOT an EgressConcurrentWriteError (the #8970
+        // benign CAS guard, exempted in both modes).
+        throw new Error("simulated: transient append failure");
     };
     const lines: Array<[string, string]> = [];
     const log = (level: string, msg: string) => { lines.push([level, msg]); };
     const reply = [{ id: "r2", role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
-    const ok = recordEgressReply(sid, reply, log, spy);
-    assert.equal(ok, false, "best-effort: a non-assertion failure returns false, the response is never blocked by bookkeeping");
+    let threw: unknown;
+    try {
+        recordEgressReply(sid, reply, log, spy);
+    } catch (e) {
+        threw = e;
+    }
+    assert.ok(threw !== undefined, "eg mode: a non-assertion append failure must rethrow (failure=failure) — the turn must not 'succeed' with a silently missing reply row; the old best-effort warn+false contract is non-eg only now");
+    assert.ok(isEgressRecordingFault(threw), "the rethrown fault is MARKED so every landing site attributes it to egress recording, never to upstream/transport");
     assert.ok(
-        lines.some(([level, msg]) => level === "warn" && msg.includes("reply record skipped")),
-        `a warn line explains the skip: ${JSON.stringify(lines)}`,
+        !lines.some(([level]) => level === "warn"),
+        "no degraded warn on the eg fault path — recordEgressReply throws for the caller (handoff-response.ts) to log the surfacing: " + JSON.stringify(lines),
     );
 });
 

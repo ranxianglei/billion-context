@@ -60,15 +60,17 @@
  * op_seq <= wm (else the caller uses a fresh default).
  *
  * Any duplicate I, U with a missing target, or D with a missing target is a
- * HARD ERROR (EgressBlockCorruptError) — the caller degrades per the degrade
- * ladder (no fuzzy guessing, same discipline as the message log).
+ * HARD ERROR (EgressBlockCorruptError) — the caller propagates it loudly
+ * (rule 0, 2026-12-22: no message-plane-only degrade; no fuzzy guessing,
+ * same discipline as the message log).
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
+import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, EgressFullTableLoadError, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
-import type { CompressionState, CompressionBlock } from "acp-kernel";
+import { coveredRangesOf } from "acp-kernel";
+import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kernel";
 
 /**
  * The bounded kstate residual (D4): the CompressionState fields that are NOT
@@ -103,12 +105,28 @@ export function serializeKstateResidual(state: CompressionState): string {
  *  fields. Used by the block recorder (store.ts ingest) which only has the
  *  SessionRow, not the in-memory CompressionState. */
 export function serializeKstateResidualFromKstateJson(kstateJson: string): string {
-    let kstate: Record<string, unknown>;
+    // #9072-A7: an EMPTY column is a legitimate "no kstate" (residual "{}"); a
+    // non-empty UNPARSEABLE column is corruption — silently writing "{}" drops
+    // the kstate residual and the next cold rebuild synthesizes it from the
+    // flow (wrong token accounting). Fail loud on corruption only.
+    if (kstateJson.trim().length === 0) return "{}";
+    let parsed: unknown;
     try {
-        kstate = JSON.parse(kstateJson) as Record<string, unknown>;
-    } catch {
-        return "{}";
+        parsed = JSON.parse(kstateJson);
+    } catch (err) {
+        throw new Error(
+            `[egress-block] corrupt kstate_json: ${err instanceof Error ? err.message : String(err)} (#9072-A7: refusing to silently residualize to {})`,
+        );
     }
+    // #9072-A7: a non-object JSON (null / array / number / string) parses but
+    // is not a residual map — reading fields off it would be a TypeError or
+    // silently yield {}. Require a real object.
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new Error(
+            `[egress-block] corrupt kstate_json: not a JSON object (#9072-A7: refusing to silently residualize to {})`,
+        );
+    }
+    const kstate = parsed as Record<string, unknown>;
     const residual: Record<string, unknown> = {};
     for (const field of KSTATE_RESIDUAL_FIELDS) {
         if (field === "deadRefs") continue; // not in kstateJson (dedicated table)
@@ -129,19 +147,21 @@ export type EgressBlockLedgerInput = {
 /** #7664 (PR-A): build the block set for the ledger from the IN-MEMORY
  *  kernel state — the unified-leg recorder's twin (store.ts ingest builds
  *  the same snapshots from its incoming rows). Coordinates are the
- *  kernel's OWN proof of a fold's coverage — CompressionBlock.startSeq /
- *  endSeq, recorded ONLY when the fold could prove the claim exact (every
+ *  kernel's OWN proof of a fold's coverage — CompressionBlock.coveredRanges
+ *  (#9120: MULTIPLE rid(seq) intervals per fold — a protected message or a
+ *  host-deleted stretch inside the fold range stays a HOLE, never a
+ *  swallowed span), recorded ONLY when the fold could prove the claim exact (every
  *  direct folded message carried a ledgerSeq; kernel compress.ts). #9052
  *  reads those structured fields directly: no id parsing, no view index.
  *  The old msgid-keyed index (msgid + bytes-id fallback + pre-turn
  *  retired-view union — #8098/#8242/audit-F8 history) is gone with it. A
- *  block the kernel did NOT prove (startSeq/endSeq absent — an unattested
- *  fold) keeps the 0/0 "unknown bounds" shape (ingest uses it for
- *  unresolvable coverage; the msgids remain the self-contained keys —
- *  ruling 7439-2). Seqs are best-effort evidence on the egress clock.
+ *  block the kernel did NOT prove (no coveredRanges — an unattested fold)
+ *  keeps the empty-ranges "unknown coverage" shape (ingest uses it for
+ *  unresolvable coverage; the message ids remain the self-contained keys —
+ *  ruling 7439-2). Ranges are best-effort evidence on the egress clock.
  *  2026-12-04 (#8242, owner ruling: coords computed ONCE at birth): when
  *  `prev` (the materialized block table) holds the block and it is not
- *  reaped, its four coord fields are CARRIED FORWARD from storage — the
+ *  reaped, its coveredRanges are CARRIED FORWARD from storage — the
  *  resolution does not run for it. A block's covered rids are one-shot:
  *  the first turn after a fold they D-retire, and re-deriving every turn
  *  would emit a spurious U per turn and write the collapsed value back —
@@ -172,43 +192,33 @@ export function buildEgressBlockSnapshots(
             full = c.full;
             one = c.one;
         } else if (carried !== undefined && !carried.reaped) {
-            full = parseStoredJson(carried.full, b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 });
-            one = carried.one === null ? null : parseStoredJson(carried.one, null);
+            full = parseStoredJson(carried.full, b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 }, `block ${b.blockId} full`);
+            one = carried.one === null ? null : parseStoredJson(carried.one, null, `block ${b.blockId} one`);
         } else {
             full = b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 };
             one = null;
         }
-        let startMsgid: string | null = null;
-        let endMsgid: string | null = null;
-        let startSeq = 0;
-        let endSeq = 0;
+        // #9120: coverage is the kernel's OWN proof — multiple rid(seq)
+        // intervals (coveredRangesOf reads CompressionBlock.coveredRanges and
+        // keeps a compat shim for pre-#9120 persisted states). A hole inside
+        // the fold range stays a hole: the intervals are exact, never a
+        // min/max span. The msgid coords (startMsgid/endMsgid) are retired
+        // with them — the rid IS the address on this plane (#9013).
+        let coveredRanges: CoverageRange[];
         if (carried !== undefined && !carried.reaped) {
             // #8242: coords are a birth fact — carry the stored ones forward,
             // never re-resolve against the (shrinking) views.
-            startMsgid = carried.startMsgid;
-            startSeq = carried.startSeq;
-            endMsgid = carried.endMsgid;
-            endSeq = carried.endSeq;
+            coveredRanges = carried.coveredRanges;
         } else {
-            // #9052: the seqs are the kernel's OWN proof of the fold's
-            // coverage (CompressionBlock.startSeq/endSeq — recorded ONLY
-            // when every direct folded message carried a ledgerSeq), read
-            // as structured fields. No id parsing, no view. A block the
-            // kernel did not prove keeps the 0/0 unknown-bounds shape (the
-            // msgids remain the self-contained keys — ruling 7439-2).
-            for (const id of b.effectiveMessageIds) {
-                if (startMsgid === null) startMsgid = id;
-                endMsgid = id;
-            }
-            startSeq = typeof b.startSeq === "number" ? b.startSeq : 0;
-            endSeq = typeof b.endSeq === "number" ? b.endSeq : 0;
+            // #9052/#9120: structured kernel proof, no id parsing, no view.
+            // A block the kernel did not prove carries NO ranges (empty =
+            // unknown bounds; the effectiveMessageIds remain the self-
+            // contained identity — ruling 7439-2).
+            coveredRanges = coveredRangesOf(b);
         }
         out.set(b.blockId, {
             tier: b.tier,
-            startMsgid,
-            startSeq,
-            endMsgid,
-            endSeq,
+            coveredRanges,
             supersedesBlockId: null,
             active: b.active,
             reaped: false,
@@ -259,13 +269,30 @@ export function rebuildEgressKstateOverlay(
 ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     if (blockReplay.kstate !== null) {
-        try {
-            const sidecar = JSON.parse(blockReplay.kstate) as Record<string, unknown>;
+        // #9072-A8: an empty sidecar is a legitimate "no kstate residual"
+        // (restore nothing); a non-empty UNPARSEABLE sidecar is corruption —
+        // silently keeping the stored (possibly stale) kstate lets a restart
+        // serve the wrong token accounting. Fail loud.
+        if (blockReplay.kstate.trim().length > 0) {
+            let parsed: unknown;
+            try {
+                parsed = JSON.parse(blockReplay.kstate);
+            } catch (err) {
+                throw new Error(
+                    `[egress-block] corrupt kstate sidecar: ${err instanceof Error ? err.message : String(err)} (#9072-A8: refusing to keep a stale kstate on corruption)`,
+                );
+            }
+            // #9072-A8: a non-object JSON sidecar (null / array / number /
+            // string) parses but is not a residual map — require a real object.
+            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+                throw new Error(
+                    `[egress-block] corrupt kstate sidecar: not a JSON object (#9072-A8: refusing to keep a stale kstate on corruption)`,
+                );
+            }
+            const sidecar = parsed as Record<string, unknown>;
             for (const field of KSTATE_RESIDUAL_FIELDS) {
                 if (sidecar[field] !== undefined) out[field] = sidecar[field];
             }
-        } catch {
-            // corrupt sidecar: keep the stored fields for this turn.
         }
     }
     if (blockReplay.blocks.size > 0) {
@@ -287,6 +314,11 @@ export function rebuildEgressKstateOverlay(
                 runId: s.runId ?? "",
                 tier: s.tier,
                 topic: undefined,
+                // #9120: pre-#8312 rows rebuild their coverage from the
+                // payload's ranges (the parseSnapshot shim lifts the retired
+                // single startSeq/endSeq interval when present; 0/0 or absent
+                // reads as [] — the field is ALWAYS present, [] = unproven).
+                coveredRanges: s.coveredRanges,
                 summary: s.summaryText ?? "",
                 directMessageIds: s.directMessageIds ?? [],
                 effectiveMessageIds: s.effectiveMessageIds ?? [],
@@ -327,8 +359,18 @@ export function rebuildEgressKstateOverlay(
             let parsed: { id?: unknown } | null = null;
             try {
                 parsed = JSON.parse(row.bytes);
-            } catch {
-                parsed = null; // not core JSON — nothing to key on
+            } catch (err) {
+                // #9072-A9: ""-row bytes are ALWAYS core JSON (egress-record.ts
+                // writes `bytes: JSON.stringify(record)`). The system row carries
+                // raw text but never reaches here — its msgid is the non-empty
+                // EGRESS_SYSTEM_MSGID sentinel, so the `idKey === ""` branch
+                // condition excludes it (the EGRESS_SYSTEM_MSGID check below is a
+                // second layer). Non-JSON bytes here are corruption, not a keyable
+                // identity — silently dropping the row loses its identity handle
+                // (tag-drift on the next restart). Fail loud.
+                throw new Error(
+                    `[egress-block] corrupt idless flow row bytes (msgid ""): ${err instanceof Error ? err.message : String(err)} (#9072-A9: refusing to silently drop the row)`,
+                );
             }
             // 2026-12-21 (#9013 follow-up — res rows enter the citation space):
             // capture-time reply rows (assistant text/reasoning) now key on their
@@ -407,10 +449,14 @@ export class EgressBlockCorruptError extends Error {
  *  (D2: zero content-CAS refs — replay/fork need nothing but this log). */
 export interface EgressBlockSnapshot {
     tier: number;
-    startMsgid: string | null;
-    startSeq: number;
-    endMsgid: string | null;
-    endSeq: number;
+    /** #9120: the block's coverage as MULTIPLE rid(seq) intervals — one
+     *  compression call can cover several disjoint segments (a protected or
+     *  host-deleted stretch inside the fold range is a HOLE, never swallowed
+     *  by a min/max span). Canonical form: sorted, adjacent/overlapping
+     *  merged. Empty = the kernel proved nothing (unknown bounds). Retired
+     *  with the msgid coords: startMsgid/endMsgid/startSeq/endSeq are gone
+     *  (#9120, msgid retired as identity by #9013). */
+    coveredRanges: CoverageRange[];
     supersedesBlockId: string | null;
     active: boolean;
     reaped: boolean;
@@ -514,10 +560,7 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean {
     return a.tier === b.tier
-        && a.startMsgid === b.startMsgid
-        && a.startSeq === b.startSeq
-        && a.endMsgid === b.endMsgid
-        && a.endSeq === b.endSeq
+        && sameJson(a.coveredRanges, b.coveredRanges)
         && a.supersedesBlockId === b.supersedesBlockId
         && a.active === b.active
         && a.reaped === b.reaped
@@ -538,14 +581,19 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
 
 /** #8312: parse a stored JSON-string payload. The carry-forward path reads
  *  strings back out of the materialized block table; the live path reads
- *  objects off the blockContents map. Falls back on absent/corrupt content —
- *  never throws inside a fold. */
-function parseStoredJson(s: string | null | undefined, fallback: unknown): unknown {
+ *  objects off the blockContents map. An ABSENT payload (null/undefined) is a
+ *  legitimate "no content" and falls back; an UNPARSEABLE payload is
+ *  corruption and throws (#9072-A4 — synthesizing the fallback silently
+ *  fabricates an empty block snapshot, a spurious U on the next restart). */
+function parseStoredJson(s: string | null | undefined, fallback: unknown, context?: string): unknown {
     if (s === null || s === undefined) return fallback;
     try {
         return JSON.parse(s);
-    } catch {
-        return fallback;
+    } catch (err) {
+        throw new Error(
+            `[egress-block] corrupt stored snapshot${context ? ` (${context})` : ""}: ` +
+            `${err instanceof Error ? err.message : String(err)} (#9072-A4: refusing to synthesize a fallback)`,
+        );
     }
 }
 
@@ -559,12 +607,29 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
     if (typeof p.tier !== "number" || typeof p.active !== "boolean" || typeof p.reaped !== "boolean" || typeof p.full !== "string") {
         throw new EgressBlockCorruptError(sessionId, `malformed snapshot at op_seq=${opSeq}`);
     }
+    // #9120: coverage reads as multiple rid(seq) intervals. Pre-#9120 rows
+    // carry the retired single startSeq/endSeq interval (or the 0/0 unknown
+    // shape) — the shim lifts them to a one-element ranges array; a 0/0 row
+    // reads as [] (unknown bounds, same meaning as before). The msgid coords
+    // (startMsgid/endMsgid) are ignored on read — retired, not migrated
+    // (pre-GA tables are drop-rebuilt).
+    let coveredRanges: CoverageRange[] = [];
+    if (Array.isArray(p.coveredRanges)) {
+        coveredRanges = (p.coveredRanges as unknown[])
+            .filter((r): r is CoverageRange =>
+                typeof r === "object" && r !== null
+                && typeof (r as CoverageRange).start === "number"
+                && typeof (r as CoverageRange).end === "number"
+                && (r as CoverageRange).start >= 0
+                && (r as CoverageRange).end >= (r as CoverageRange).start)
+            .map((r) => ({ start: r.start, end: r.end }));
+    } else if (typeof p.startSeq === "number" && typeof p.endSeq === "number"
+        && p.startSeq >= 1 && p.endSeq >= p.startSeq) {
+        coveredRanges = [{ start: p.startSeq, end: p.endSeq }];
+    }
     return {
         tier: p.tier,
-        startMsgid: typeof p.startMsgid === "string" ? p.startMsgid : null,
-        startSeq: typeof p.startSeq === "number" ? p.startSeq : 0,
-        endMsgid: typeof p.endMsgid === "string" ? p.endMsgid : null,
-        endSeq: typeof p.endSeq === "number" ? p.endSeq : 0,
+        coveredRanges,
         supersedesBlockId: typeof p.supersedesBlockId === "string" ? p.supersedesBlockId : null,
         active: p.active,
         reaped: p.reaped,
@@ -754,8 +819,31 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
  *  is the terminal snapshot, kept in the flow for the record). Returns the
  *  LIVE block set AND the kstate sidecar from the last row (I/U/D) with
  *  op_seq <= x (null = no sidecar yet — the caller uses a fresh default).
- *  Throws like egressBlockView. */
+ *  Throws like egressBlockView.
+ *
+ * 2026-12-23 owner ruling (#9130 — forcing function): ALWAYS throws
+ * EgressFullTableLoadError until the streaming/paged rewrite lands — the
+ * full egress_block_flow replay is forbidden. Original implementation
+ * preserved below as egressBlockReplayLegacy (unused). */
 export function egressBlockReplay(
+    db: SqliteDatabase,
+    sessionId: string,
+    x: number,
+): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
+    // 2026-12-23 owner ruling (#9130 — forcing function): this replay loads the
+    // session's ENTIRE egress_block_flow history (payload column included) into
+    // one in-memory Map. Forbidden until the streaming/paged rewrite lands —
+    // stream or page instead. The original implementation is preserved below
+    // (unused) per #9127's "the old machinery stays until it is replaced or
+    // deleted then". Do not "fix" the red by reverting; the fix is the
+    // streaming rewrite.
+    throw new EgressFullTableLoadError(sessionId, `egressBlockReplay (full egress_block_flow replay up to op_seq ${x})`);
+}
+
+/** Original implementation — unused pending the streaming rewrite (#9130).
+ *  Never call this from the egress-on path; the public entry above is the
+ *  only sanctioned one and it hard-fails. */
+function egressBlockReplayLegacy(
     db: SqliteDatabase,
     sessionId: string,
     x: number,
