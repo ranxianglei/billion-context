@@ -236,8 +236,11 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         if (eview.length === 0) {
             console.log("FOLD-COORDS-DEBUG egressBlockView empty | logs:", logs.filter((l) => /fold|compress|block|ingest|egress/i.test(l)).slice(-12).join(" | ").slice(0, 1400));
         }
-        const blk = eview.find((b) => b.startSeq === 6 && b.endSeq === 20);
-        assert.ok(blk, `the rollback unified save landed the fold block in the egress block table with the SAME flow-space coordinates ([6,20]; egress blocks: ${JSON.stringify(eview.map((b) => [b.startMsgid, b.startSeq, b.endMsgid, b.endSeq]))})`);
+        const envelope = (b: { coveredRanges: Array<{ start: number; end: number }> }): [number, number] | null =>
+            b.coveredRanges.length === 0 ? null
+                : [Math.min(...b.coveredRanges.map((r) => r.start)), Math.max(...b.coveredRanges.map((r) => r.end))];
+        const blk = eview.find((b) => { const e = envelope(b); return e !== null && e[0] === 6 && e[1] === 20; });
+        assert.ok(blk, `the rollback unified save landed the fold block in the egress block table with the SAME flow-space coordinates ([6,20]; egress blocks: ${JSON.stringify(eview.map((b) => b.coveredRanges))})`);
     } finally {
         process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
         setLogCapture(null);

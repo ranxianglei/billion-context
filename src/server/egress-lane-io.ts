@@ -647,9 +647,9 @@ export function recordEgressTurnSafely(
  *  one-shot dense per-session number that IS the row's identity (#9013) —
  *  and this stamps that number onto the core as `ledgerSeq`, the same space
  *  the kernel's refs/prune/compress consume (CoreMessage .ledgerSeq, refs
- *  #4316 L3). The block coordinates the kernel later proves from these
- *  stamps (CompressionBlock.startSeq/endSeq, "recorded only when the fold
- *  can prove the claim exact") therefore live in the identical flow space:
+ *  #4316 L3). The coverage intervals the kernel later proves from these
+ *  stamps (CompressionBlock.coveredRanges — #9120, "recorded only when the
+ *  fold can prove the claim exact") therefore live in the identical flow space:
  *  no conversion, no view lookup, no id parsing.
  *
  *  The rid is read from the ROW, never parsed out of an id string. The id

@@ -114,10 +114,7 @@ const blockMaxWatermark = (db: Harness["db"], sid: string) =>
 
 const snap = (over: Partial<EgressBlockSnapshot> = {}): EgressBlockSnapshot => ({
     tier: 1,
-    startMsgid: "m00001",
-    startSeq: 1,
-    endMsgid: "m00005",
-    endSeq: 5,
+    coveredRanges: [{ start: 1, end: 5 }],
     supersedesBlockId: null,
     active: true,
     reaped: false,

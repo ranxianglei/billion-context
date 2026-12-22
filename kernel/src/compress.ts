@@ -1,6 +1,6 @@
 import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refToIndex } from "./refs.js";
 import { remintCoveredLiveIds } from "./instance-reid.js";
-import { prune } from "./prune.js";
+import { coveredRangesOf, prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
 import { advanceSurvival, activeBlocks, blockById } from "./state.js";
 import { allocateBlockId, allocateRunId, createInitialState } from "./state.js";
@@ -19,7 +19,7 @@ import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
 import { applyRetrieve, ccrStoreNode, RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
 import type { ApplyRetrieveResult, CcrEffect } from "./ccr.js";
-import type { EmergencyTruncateLatchEntry } from "./types.js";
+import type { CoverageRange, EmergencyTruncateLatchEntry } from "./types.js";
 import { createContentStore } from "./content-store.js";
 import type { MessageContentStore } from "./content-store.js";
 import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
@@ -2041,10 +2041,10 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   ).map(scrubLoneSurrogates);
 
   const blockId = allocateBlockId(input.state);
-  // #4316 layer 3: resolve the fold's ledger interval before constructing the
-  // block. The claim is recorded only when it is EXACT — see
-  // resolveCoverageInterval.
-  const interval = resolveCoverageInterval(
+  // #4316 layer 3 / #9120: resolve the fold's ledger coverage ranges before
+  // constructing the block. The claim is recorded only when it is EXACT —
+  // see resolveCoverageRanges.
+  const coveredRanges = resolveCoverageRanges(
     filteredIds.map((id) => input.messages.find((entry) => entry.id === id)),
     consumedBlockIds.map((id) => blockById(input.state, id)),
   );
@@ -2083,8 +2083,8 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     compressCallId: input.spec.compressCallId,
     startRef: ledgerStartRef,
     endRef: ledgerEndRef,
-    ...(interval
-      ? { startSeq: interval.start, endSeq: interval.end }
+    ...(coveredRanges && coveredRanges.length > 0
+      ? { coveredRanges }
       : {}),
   };
   input.state.blocks.push(block);
@@ -2098,22 +2098,25 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
 }
 
 /**
- * #4316 layer 3: compute a fold's unified-ledger interval claim from its
- * direct (folded) messages and consumed blocks. Returns [start, end] ONLY
- * when the claim is exact:
+ * #4316 layer 3 / #9120: compute a fold's unified-ledger coverage claim from
+ * its direct (folded) messages and consumed blocks. Returns the merged
+ * range list ONLY when the claim is exact:
  *   - every direct message carries an integer ledgerSeq stamp;
- *   - every consumed block carries its own startSeq/endSeq bounds;
- *   - merging the resulting segments (direct seq points + consumed
- *     intervals, overlaps/adjacency merged) yields exactly ONE contiguous
- *     segment — a hole between them means [min, max] would swallow messages
- *     the fold does not actually cover, so no bounds are recorded and the
- *     id path stays authoritative for this block. Never guessed.
+ *   - every consumed block carries its own ranges (coveredRangesOf);
+ *   - merging the resulting segments (direct seq points + consumed ranges,
+ *     overlaps/adjacency merged) yields the EXACT union the fold covers.
+ * #9120: holes are FIRST-CLASS — a protected message inside the fold range
+ * is a gap between segments and simply stays a gap (the retired single
+ * [startSeq, endSeq] interval could not express a hole, so any hole used to
+ * void the whole claim and the id path — fragile to id churn — stayed
+ * authoritative). Never guessed: an unstamped message or an unbounded
+ * consumed block voids the claim entirely (undefined).
  */
-function resolveCoverageInterval(
+function resolveCoverageRanges(
   directMessages: Array<CoreMessage | undefined>,
   consumedBlocks: Array<CompressionBlock | undefined>,
-): { start: number; end: number } | undefined {
-  const segments: Array<{ start: number; end: number }> = [];
+): CoverageRange[] | undefined {
+  const segments: CoverageRange[] = [];
   for (const message of directMessages) {
     if (
       !message ||
@@ -2125,28 +2128,26 @@ function resolveCoverageInterval(
     segments.push({ start: message.ledgerSeq, end: message.ledgerSeq });
   }
   for (const consumed of consumedBlocks) {
-    if (
-      !consumed ||
-      typeof consumed.startSeq !== "number" ||
-      typeof consumed.endSeq !== "number" ||
-      consumed.endSeq < consumed.startSeq ||
-      consumed.startSeq < 0 ||
-      consumed.endSeq < 0
-    ) {
+    if (!consumed) return undefined; // missing consumed block — never guess
+    const ranges = coveredRangesOf(consumed);
+    if (ranges.length === 0) {
       return undefined; // unbounded consumed block (or legacy) — never guess
     }
-    segments.push({ start: consumed.startSeq, end: consumed.endSeq });
+    segments.push(...ranges);
   }
   if (segments.length === 0) return undefined;
   segments.sort((a, b) => a.start - b.start || a.end - b.end);
-  let merged = { ...segments[0]! };
+  // Merge adjacent/overlapping segments; holes stay as segment breaks — the
+  // union of the returned ranges is exactly the covered set (#9120).
+  const merged: CoverageRange[] = [{ ...segments[0]! }];
   for (const segment of segments.slice(1)) {
-    if (segment.start <= merged.end + 1) {
+    const last = merged[merged.length - 1]!;
+    if (segment.start <= last.end + 1) {
       // Adjacent or overlapping — merge (overlap can only shrink the union,
-      // keeping the [min,max] claim exact).
-      if (segment.end > merged.end) merged.end = segment.end;
+      // keeping the claim exact).
+      if (segment.end > last.end) last.end = segment.end;
     } else {
-      return undefined; // hole — a [min,max] claim would over-cover
+      merged.push({ ...segment });
     }
   }
   return merged;
