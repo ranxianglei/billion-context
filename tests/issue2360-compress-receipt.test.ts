@@ -118,6 +118,9 @@ test("#2360: unknown-ref failures label stale-ref; covered ranges label covered-
         textMsg("raw_2", "assistant", "b".repeat(800)),
     ];
     for (let i = 3; i <= 8; i++) all.push(textMsg(`raw_${i}`, "assistant", "x".repeat(5000)));
+    // #9062: block coverage keys on the rid interval (CoreMessage.ledgerSeq);
+    // the fixture stamps its messages so the covered-range no-op resolves.
+    all.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const session = makeSession();
     const res = assignRefs(all, { existing: emptyRefMap(), nextIndex: 0 });
     session.state.messageRefs = res.map;
