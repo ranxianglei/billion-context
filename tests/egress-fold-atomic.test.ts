@@ -10,11 +10,10 @@
  *   - recordEgressTurn with a fold-capable store takes the atomic path;
  *     with a legacy shim (no egressAppendFold) the two-phase path still
  *     works byte-for-byte;
- *   - a corrupt block batch at write time degrades to message-plane-only
- *     (the message plane must never be bricked by the block plane; the
- *     block ledger self-heals on the next turn's diff);
- *   - an unreadable block plane (egressBlockView throws) also keeps the
- *     message plane recording;
+ *   - a corrupt block batch at write time throws loudly (rule 0, 2026-12-22:
+ *     the message-plane-only degrade is retired — a rejected block batch is a
+ *     bug and the atomic fold rolls back whole);
+ *   - an unreadable block plane (egressBlockView throws) also propagates loudly;
  *   - zero-op turns write nothing; block-only turns write the block batch
  *     with an empty message batch.
  */
@@ -265,7 +264,7 @@ test("#8312-5: a legacy shim (no egressAppendFold) keeps the two-phase path — 
     }
 });
 
-test("#8312-6: a corrupt block batch at write time degrades to message-plane-only — the fold still records, the block plane self-heals next turn", () => {
+test("#8312-6 (inverted per rule 0, 2026-12-22): a corrupt block batch at write time throws loudly — NO message-plane-only degrade", () => {
     const H = open();
     try {
         const S = "s-fold-degrade";
@@ -279,43 +278,41 @@ test("#8312-6: a corrupt block batch at write time degrades to message-plane-onl
             return realFold(sid, ops, baseSeq, nowMs, block);
         };
         turn(H, S, [M("a1", "alpha")]);
-        const stamped = turn(H, S, [M("acp_summary_blk1", "summary of a1", "assistant"), M("c1", "charlie")], { blockLedger: foldLedger("blk1", ["a1"]), fold: true });
-        // the message plane landed (degraded retry) — no throw, fold recorded.
+        // rule 0 (2026-12-22): a rejected block batch is a bug, NOT a signal to
+        // silently retry the message batch alone. appendFold is the single write
+        // path — the fault propagates and NOTHING lands (no half-fold, no hidden
+        // self-heal). The old "degrade to message-plane-only, self-heals next
+        // turn" contract is retired.
+        assert.throws(
+            () => turn(H, S, [M("acp_summary_blk1", "summary of a1", "assistant"), M("c1", "charlie")], { blockLedger: foldLedger("blk1", ["a1"]), fold: true }),
+            (err: unknown) => err instanceof EgressBlockCorruptError,
+        );
+        // nothing landed: the atomic fold rolled back, the message batch included.
         const view = H.store.egressStateView(S);
-        assert.ok(!view.some((r) => r.msgid === "a1"), "the message batch landed despite the block failure");
-        assert.ok(view.some((r) => r.msgid === "acp_summary_blk1"));
-        assert.equal(stamped.length, view.length);
-        // the block plane is EMPTY this turn (the batch was rejected)...
+        assert.ok(!view.some((r) => r.msgid === "acp_summary_blk1"), "no message-plane-only degrade — the corrupt fold landed nothing");
         assert.equal(blockStateCount(H.db, S), 0, "the corrupt block batch never landed");
-        // ...and self-heals: restore the real fold, next turn diffs the
-        // missing block and lands it.
-        H.store.egressAppendFold = realFold;
-        turn(H, S, [M("acp_summary_blk1", "summary of a1", "assistant"), M("c1", "charlie"), M("d1", "delta")], { blockLedger: foldLedger("blk1", ["a1"]) });
-        assert.ok(egressBlockView(H.db, S).has("blk1"), "the block ledger self-healed on the next turn");
     } finally {
         close(H);
     }
 });
 
-test("#8312-7: an unreadable block plane (egressBlockView throws) keeps the message plane recording", () => {
+test("#8312-7 (inverted per rule 0, 2026-12-22): an unreadable block plane (egressBlockView throws) propagates loudly — the message plane is NOT kept recording behind it", () => {
     const H = open();
     try {
         const S = "s-fold-unreadable";
+        turn(H, S, [M("a1", TAG(1) + "alpha")]);
+        const before = flowCount(H.db, S);
         H.store.egressBlockView = () => {
             throw new EgressBlockCorruptError(S, "injected unreadable block plane");
         };
-        turn(H, S, [M("a1", TAG(1) + "alpha")]);
-        const before = flowCount(H.db, S);
-        // plan computation catches the unreadable plane → undefined → the
-        // message batch still lands through the plain append.
-        turn(H, S, [M("a1", TAG(1) + "alpha"), M("b1", TAG(2) + "bravo")], { blockLedger: foldLedger("blk1", ["a1"]) });
-        assert.ok(flowCount(H.db, S) > before, "the message batch landed despite the unreadable block plane");
-        assert.ok(H.store.egressStateView(S).some((r) => r.msgid === "b1"));
-        // an idle turn with an unreadable plane returns the prev view.
-        const idleBefore = flowCount(H.db, S);
-        const idle = turn(H, S, [M("a1", TAG(1) + "alpha"), M("b1", TAG(2) + "bravo")], { blockLedger: foldLedger("blk1", ["a1"]) });
-        assert.equal(flowCount(H.db, S), idleBefore, "no throw, no write");
-        assert.ok(Array.isArray(idle));
+        // rule 0 (2026-12-22): an unreadable block plane is a bug — the fold read
+        // propagates instead of degrading to a message-only write. The old
+        // "keeps the message plane recording" contract is retired.
+        assert.throws(
+            () => turn(H, S, [M("a1", TAG(1) + "alpha"), M("b1", TAG(2) + "bravo")], { blockLedger: foldLedger("blk1", ["a1"]) }),
+            (err: unknown) => err instanceof EgressBlockCorruptError,
+        );
+        assert.equal(flowCount(H.db, S), before, "nothing landed — the unreadable block plane failed the turn loudly");
     } finally {
         close(H);
     }

@@ -56,10 +56,10 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
-import { EgressAuthorityRejectError, EgressStateCorruptError } from "../storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER, rebuildAppendPrefix, restampTailCores } from "./envelope.js";
-import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
+import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -333,7 +333,7 @@ export async function prepareResponses(
         // irrelevant — only the rid anchor and the decoded tail matter.
         let egressIncrActive = false;
         if (incrHit !== undefined) {
-            const incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+            const incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
                 parsed = JSON.parse(await incrHit.body.fullText()) as ResponsesRequestBody;
                 // F-B (reviewer A2): re-strip the re-decoded full body (the initial
@@ -867,7 +867,12 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     } else {
                         nudgeOutcome = "skipped";
                     }
-                } catch {
+                } catch (err) {
+                    // #9072-L2: a render throw is NOT a silent skip — the
+                    // legitimate empty-nudge case is the else branch above; a
+                    // failure here must be loud like every other nudge outcome
+                    // (the decision path logs too).
+                    log("warn", `[${sessionId}] [acp-nudge] renderNudgeText failed (responses) — nudge injection skipped: ${err instanceof Error ? err.message : String(err)}`);
                     nudgeOutcome = "skipped";
                 }
             } else if (useDecide) {
@@ -914,7 +919,12 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     } else {
                         nudgeOutcome = "skipped";
                     }
-                } catch {
+                } catch (err) {
+                    // #9072-L2: a render throw is NOT a silent skip — the
+                    // legitimate empty-nudge case is the else branch above; a
+                    // failure here must be loud like every other nudge outcome
+                    // (the decision path logs too).
+                    log("warn", `[${sessionId}] [acp-nudge] renderNudgeText failed (responses) — nudge injection skipped: ${err instanceof Error ? err.message : String(err)}`);
                     nudgeOutcome = "skipped";
                 }
             }
@@ -952,6 +962,20 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // regression — propagate it loudly, not warn-and-keep-going (which
         // would silently drop the turn rows). Mirrors prepare-openai.ts.
         if (err instanceof EgressStateCorruptError) throw err;
+        // #8098: a server-side egress invariant fault is a loud 500 — the
+        // generic forward below would serve the client's bytes on a regression.
+        // 2026-12-22 (rule 0 — 兜底移除): this is the lane-side half of the record
+        // fault ladder — recordEgressTurnSafely rethrows EIF, and WITHOUT this
+        // rethrow the outer catch below would swallow it into "forwarding
+        // unchanged" (serving the CLIENT's bytes on a server-side regression).
+        if (err instanceof EgressInvariantFaultError) throw err;
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling): in egress mode a kernel-transform
+        // failure IS the failure — surface it loudly through the server funnel (5xx).
+        // NEVER fall through to "forward the CLIENT's raw bytes unrecorded": that
+        // degrade is precisely the fallback that masks dev-phase bugs (owner: eg 模式
+        // 失败就是失败，不要兜底). The typed hard faults above already rethrow; this
+        // catches everything else. (Non-eg / legacy keeps the forward below.)
+        if (egressPlaneGateOn()) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         // #8966 F-C: an ENGAGED incremental turn never decoded the client body
         // into rebuiltInput (parsed.input is the null-marker at the time

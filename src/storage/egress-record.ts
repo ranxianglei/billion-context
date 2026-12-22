@@ -47,8 +47,9 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
-import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, EgressBlockCorruptError, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
@@ -110,6 +111,25 @@ export class EgressInvariantFaultError extends Error {
         super(message);
         this.name = "EgressInvariantFaultError";
     }
+}
+
+// 2026-12-22 (rule 0 — no-fallback discipline, owner ruling "eg mode: failure is
+// failure", #9061 batch-3): eg-mode egress RECORDING faults are rethrown loudly by
+// the save() capture path (handoff-response.ts) and every downstream hop rethrows
+// (plugin streaming pipe, relay headerless catch, server funnel). Landing sites
+// must attribute such a fault correctly ("egress recording failed") instead of
+// misreading it as an upstream/transport error. The throw site marks the error with
+// a WeakSet tag (no property pollution, identity survives rethrows); landing sites
+// check the tag. Only eg-mode faults are marked, so non-eg behavior is untouched.
+const egressRecordingFaults = new WeakSet<object>();
+export function markEgressRecordingFault(err: unknown): void {
+    if (err !== null && (typeof err === "object" || typeof err === "function")) {
+        egressRecordingFaults.add(err as object);
+    }
+}
+export function isEgressRecordingFault(err: unknown): boolean {
+    return err !== null && (typeof err === "object" || typeof err === "function")
+        && egressRecordingFaults.has(err as object);
 }
 
 // One warn per (session, element) for the D-gate's part-trim exemption
@@ -226,9 +246,9 @@ function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: 
             if (hit.direction !== undefined && row.direction !== undefined && hit.direction !== row.direction) continue;
             // #8908: ONLY a res echo is absorbed here. A req row coming back
             // (including a legacy h_→r<rid> id migration) is a real event the
-            // diff must handle (a U op, exempted by isServerIdMigrationU) — not
-            // an echo to swallow. Absorbing req rows would erase the migration U
-            // and break the #8781 convergence guarantee.
+            // diff must handle (a U op, exempted by isIdRemintU — any id-only
+            // change, #9013) — not an echo to swallow. Absorbing req rows would
+            // erase the migration U and break the #8781 convergence guarantee.
             if (row.direction !== "res") continue;
             if (!egressEchoContentEq(hit.bytes, row.bytes)) continue;
             row.rid = hit.rid;
@@ -305,11 +325,12 @@ function assertEgressOpsInvariants(
     // diff-produced U ops (the unconditional drop is gone), so this gate rejects
     // a non-system U before anything is written. Record-only lanes skip this gate
     // and record the U. Restores the check #8767 removed.
-    // Exemption: a PURE h_→r<rid> id migration (isServerIdMigrationU — bytes
-    // identical apart from the server-managed id field) is NOT content drift.
-    // The chain guard below already exempts it (#8781); this gate must agree or
-    // a legacy idless row re-stamped after the upgrade would 500 in a permanent
-    // loop — the client's faithful resend re-mints the same migration every turn.
+    // Exemption: an id-only change (bytes identical apart from the
+    // server-managed id field) is NOT content drift. isServerIdMigrationU
+    // covers placeholder/""→r<rid>; the general isIdRemintU (#9013) below
+    // covers ANY id-only change (incl. residual h_→r<rid>). Without these a
+    // faithful client resend re-mints the same id change every turn → permanent
+    // 500 loop.
     // Exemption #8921 (SOURCE-based): a U on a ledger row the KERNEL's own
     // emergency-truncation latch declared it clipped (truncatedRids). When the
     // context crosses the truncation threshold, kernel truncateLargeToolOutputs
@@ -542,9 +563,9 @@ export function buildEgressViewRows(
         const declaredDir = egressDeclaredDirection(text);
         // Owner directive 2026-12-19 (#8908): ONLY a res row's bytes id is
         // canonicalized to `r<rid>` (a res row's identity is its rid, never a
-        // content hash). A req row keeps the id the client/kernel gave it — a
-        // legacy h_ fingerprint must survive so the #8781 h_→r<rid> id
-        // migration still records as a U (exempted, not faulted).
+        // content hash). A req row keeps the id the client/kernel gave it.
+        // (h_ retired: a residual req-row h_ is no longer preserved for a
+        // migration U — an id-only h_→r<rid> change is exempt via isIdRemintU.)
         if (declaredRid !== undefined && msgid === "" && !m.orphan && declaredDir === "res") {
             (record as { id?: unknown }).id = `r${declaredRid}`;
         }
@@ -732,22 +753,17 @@ export function sanitizeEgressIdentityMetadata(metadata: Record<string, unknown>
  *  carries its record-time tag while the client's resend rides the clean
  *  wire, so a leading-tag asymmetry is server metadata, never drift (same
  *  rule the swap layer's egressRowsEquivalent applies). */
-// fix-2 (#8856 dual-review, HIGH-#2): a migration id may carry the `#pN`
-// part suffix of a multi-part split element — store.ts persists that form
-// (EGRESS_MINTED_PIN_ID_RE accepts `#p\d+`). The shared EGRESS_H_ROOT_RE /
-// EGRESS_R_ROOT_RE are base-shape only and are relied on with that narrower
-// meaning at six other call sites, so accept the part form here instead of
-// widening the shared regexes. Without this a legitimate h_…#p1 → r<rid>#p1
-// migration is not exempted and the armed U check faults 500 on every resend.
-const MIGRATION_H_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?(?:#p\d+)?$/;
+// #pN part suffix: a migration id may carry the `#pN` suffix of a multi-part
+// split element — store.ts persists that form (EGRESS_MINTED_PIN_ID_RE
+// accepts `#p\d+`). The shared EGRESS_H_ROOT_RE / EGRESS_R_ROOT_RE are
+// base-shape only and are relied on with that narrower meaning at six other
+// call sites, so accept the part form here instead of widening them.
 const MIGRATION_R_ID_RE = /^r[1-9]\d*(?:#p\d+)?$/;
-// #8781: on the egress plane the kernel used to mint the transient flow
-// placeholder (`acp_flow`) instead of an h_ content hash, and that placeholder
-// migrates to the flow row id r<rid> exactly like a legacy h_ row. Accept the
-// `#pN` part suffix here (same reason as MIGRATION_H_ID_RE above) so a
-// multi-part placeholder row is exempt too; the base FLOW_PLACEHOLDER_RE has
-// no #pN arm. #8949: legacy — post-retirement rows carry "" or r<rid>; the arm
-// stays for placeholder-era ledger rows (see isServerIdMigrationU).
+// #8781/#8949: the transient flow placeholder (`acp_flow`) migrates to the
+// flow row id r<rid>; accept the `#pN` part suffix so a multi-part placeholder
+// row is exempt too (the base FLOW_PLACEHOLDER_RE has no #pN arm). Legacy —
+// post-retirement rows carry "" or r<rid>; the arm stays for placeholder-era
+// ledger rows (see isServerIdMigrationU).
 const MIGRATION_PLACEHOLDER_ID_RE = /^acp_flow(?:_\d+)?(?:#p\d+)?$/;
 
 function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
@@ -765,17 +781,13 @@ function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boo
     if (typeof oldObj !== "object" || oldObj === null || typeof newObj !== "object" || newObj === null) return false;
     const oldId = (oldObj as { id?: unknown }).id;
     const newId = (newObj as { id?: unknown }).id;
-    // #8781: the old id may be a kernel h_ content hash (legacy rows) OR a
-    // transient flow placeholder (`acp_flow*`) recorded before the rewrite —
-    // BOTH are server-minted identities migrating to the flow row id r<rid>.
-    // A placeholder→rid rewrite is the same identity unification #8781 mandates,
-    // so it must be exempt exactly like h_→rid; otherwise a placeholder-era row
-    // faults every armed turn after it (permanent 500, no self-heal).
-    // #8949: "" (the post-retirement birth handle, where the placeholder used
-    // to sit) gets the same exemption — a ""→r<rid> change is a row receiving
-    // its server identity for the first time, the same identity-only change
-    // class; without it a leaked ""-era row faults every armed turn after it.
-    if (typeof oldId !== "string" || (oldId !== "" && !MIGRATION_H_ID_RE.test(oldId) && !MIGRATION_PLACEHOLDER_ID_RE.test(oldId))) return false;
+    // The old id may be a transient flow placeholder (`acp_flow*`) recorded
+    // before the rewrite, or "" (the post-retirement birth handle) — both are
+    // server-minted identities migrating to the flow row id r<rid>, an
+    // identity-only change class that must not fault. (h_ is retired: a
+    // residual h_→r<rid> id-only change is still exempt, but via the general
+    // isIdRemintU (#9013) below, which covers ANY id-only change.)
+    if (typeof oldId !== "string" || (oldId !== "" && !MIGRATION_PLACEHOLDER_ID_RE.test(oldId))) return false;
     if (typeof newId !== "string" || !MIGRATION_R_ID_RE.test(newId)) return false;
     const oldRest = { ...(oldObj as Record<string, unknown>) };
     const newRest = { ...(newObj as Record<string, unknown>) };
@@ -848,8 +860,9 @@ function isKernelTruncationU(op: EgressOp, truncatedRids: ReadonlySet<number> | 
 // them (a chain-declaring resend against a tagged ledger would otherwise
 // fault 400 on every echoed row). #9013: the ledger row is found by rid —
 // the rid IS the address (the retired msgid-equality check guarded a U's
-// msgid column that no longer exists; an id change is isServerIdMigrationU's
-// business or a genuine fault, and the content check below decides). 
+// msgid column that no longer exists; an id change is isIdRemintU's business
+// (the general id-only-change rule, #9013) or a genuine fault, and the content
+// check below decides). 
 // Unparseable bytes are NOT exempt (egressRecordBytesContentEq returns
 // false) — a corrupt resend still faults loudly.
 export function isTagOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
@@ -1302,7 +1315,7 @@ export function recordEgressTurn(args: {
     // to keep it from tripping the armed U-check. Real content drift is NOT
     // dropped: it reaches the armed gate (throw) or record-only (written), per
     // ruling ①. A pure h_→r<rid> id migration is also not content-equal, so it
-    // survives to the armed gate, where isServerIdMigrationU exempts it.
+    // survives to the armed gate, where isIdRemintU exempts it (#9013).
     ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
     // #8856 (owner ruling 2026-12-18): mint the citation tag into the batch's
     // recorded bytes and assert the owner's two invariants BEFORE any write —
@@ -1351,13 +1364,30 @@ export function recordEgressTurn(args: {
         args.deferTo({ ops, baseSeq, nowMs, prev, ledger: args.blockLedger, projected });
         return projected;
     }
-    return appendEgressTurnBatch({ store, sessionId, ops, baseSeq, nowMs, prev, ledger: args.blockLedger });
+    // rule 0 / #9061 (re-review nit-3): the NON-deferred booking path. A recording
+    // write failure here (e.g. EgressBlockCorruptError from a corrupt carry-forward
+    // batch via computeFoldBlockPlan) must be marked so the dispatch funnel answers
+    // it with egress attribution — never a generic, misattributed 502. The deferred
+    // path (save()'s flush) marks at its own catch in handoff-response.ts. CAS
+    // (EgressConcurrentWriteError) is the benign deferred-booking signal, not a
+    // recording fault — exempt (matches the save() catch's exemption). The mark is
+    // eg-gated like every other mark site (handoff-response.ts save()/fallback
+    // catches, egress-lane-io.ts reply-record catch), preserving the funnel's
+    // invariant that the marker is only ever set inside eg-mode catches; non-eg
+    // keeps its best-effort legacy behavior and the mark is not set.
+    try {
+        return appendEgressTurnBatch({ store, sessionId, ops, baseSeq, nowMs, prev, ledger: args.blockLedger });
+    } catch (err) {
+        if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) markEgressRecordingFault(err);
+        throw err;
+    }
 }
 
 /**
  * #8970: the append half of recordEgressTurn, extracted verbatim so the
  * deferred flush (save() at res-done) runs the IDENTICAL write path — same
- * CAS guard, same fold write, same block-corrupt degradation ladder. The
+ * CAS guard, same fold write, same loud-failure contract (rule 0, 2026-12-22:
+ * a corrupt block batch rethrows, there is NO message-plane-only degrade). The
  * deferred path buffers the batch instead of calling this at prepare time;
  * save() calls it when the turn's res reaches done.
  */
@@ -1402,31 +1432,18 @@ export function appendEgressTurnBatch(args: {
     const foldPlan = computeFoldBlockPlan(store, sessionId, ledger);
     if (ops.length === 0 && foldPlan === null) return prev;
     if (foldPlan === undefined) {
-        // Block plane unreadable: the message batch still lands (a corrupt
-        // block table must not brick the message plane); the ledger re-diffs
-        // from the stored replica next turn — the warn already fired in the
-        // plan computation.
+        // Legacy store with no block plane (egressBlockView absent): the message
+        // batch is the whole log — record it alone. (2026-12-22 rule 0: the old
+        // "block ledger unreadable → message-only, self-heals next turn" degrade
+        // is GONE; computeFoldBlockPlan now propagates a read/diff failure loudly.)
         if (ops.length === 0) return prev;
         return store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
     }
-    try {
-        return appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan);
-    } catch (err) {
-        if (foldPlan !== null && err instanceof EgressBlockCorruptError) {
-            // The block batch itself is corrupt (duplicate I / U·D on a
-            // missing target): the whole fold transaction rolled back —
-            // retry the message batch alone (the guard still passes: nothing
-            // moved). The block plane self-heals next turn's diff, exactly
-            // as the legacy best-effort path did.
-            loggerLog(
-                "warn",
-                `[storage] egress session=${sessionId}: fold degraded to message-plane-only (block batch rejected; self-heals next turn): ${String(err)}`,
-            );
-            if (ops.length === 0) return prev;
-            return store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
-        }
-        throw err;
-    }
+    // 2026-12-22 (rule 0 — 兜底移除): NO message-plane-only degrade on a corrupt
+    // block batch. appendFold is the single write path — a rejected block batch
+    // (duplicate I / U·D on a missing target) is a bug; rethrow loudly instead of
+    // silently retrying the message batch alone and "self-healing" next turn.
+    return appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan);
 }
 
 /** Record-at-generation seam: persist a server-generated assistant response
@@ -1504,14 +1521,14 @@ export function recordEgressGenerationOrphanEx(args: {
     for (const op of ops) {
         if (op.type === "I" && op.rid > 0) {
             let tag: string | null = null;
-            try {
-                const rec = JSON.parse(op.bytes) as { text?: unknown };
-                if (typeof rec.text === "string") {
-                    const m = LEADING_ACP_TAG_RE.exec(rec.text);
-                    if (m !== null) tag = m[0];
-                }
-            } catch {
-                // tag extraction is best-effort; the rid is the contract.
+            // 2026-12-22 (rule 0 — 兜底移除): the op bytes were just appended and
+            // MUST be valid JSON. A parse failure is a record-side bug, not a
+            // best-effort degrade — propagate it loudly instead of silently
+            // returning a null tag and hiding the corruption.
+            const rec = JSON.parse(op.bytes) as { text?: unknown };
+            if (typeof rec.text === "string") {
+                const m = LEADING_ACP_TAG_RE.exec(rec.text);
+                if (m !== null) tag = m[0];
             }
             return { rid: op.rid, tag };
         }
@@ -1555,11 +1572,11 @@ export function mintEgressResTag(message: EgressSourceMsg, rid: number): string 
     const row = built[0];
     if (row === undefined) return null;
     let rec: Record<string, unknown>;
-    try {
-        rec = JSON.parse(row.bytes) as Record<string, unknown>;
-    } catch {
-        return null;
-    }
+    // 2026-12-22 (rule 0 — 兜底移除, owner ruling): row.bytes was JUST built by
+    // buildEgressViewRows above — it MUST be valid JSON. A parse failure is a
+    // server-side bug; propagate it loudly instead of returning null (which
+    // silently drops the res tag and masks the corruption).
+    rec = JSON.parse(row.bytes) as Record<string, unknown>;
     const text = typeof rec.text === "string" ? rec.text : "";
     const tokens = defaultCountTokens(text) + thinkingTokenValue(typeof rec.thinkingTokens === "number" ? rec.thinkingTokens : undefined);
     return acpTag(indexToRef(rid), tokens, classifyType(rec as unknown as CoreMessage), undefined, "res");
@@ -1640,23 +1657,18 @@ function computeFoldBlockPlan(
     ledger: EgressBlockLedgerInput,
 ): EgressFoldBlockWrite | null | undefined {
     if (typeof store.egressBlockView !== "function") return undefined;
-    try {
-        // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
-        // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves. #9052: resolution reads the kernel's
-        // proven coverage coords (block.startSeq/endSeq) — no id parsing.
-        const prev = store.egressBlockView(sessionId);
-        const current = buildEgressBlockSnapshots(ledger, prev);
-        const ops = diffBlockSet(prev, current);
-        if (ops.length === 0) return null;
-        return { ops, kstateJson: serializeKstateResidual(ledger.state) };
-    } catch (err) {
-        loggerLog(
-            "warn",
-            `[storage] egress session=${sessionId}: block ledger unreadable this turn (message plane still recorded; self-heals next turn): ${String(err)}`,
-        );
-        return undefined;
-    }
+    // 2026-12-22 (rule 0 — 兜底移除): NO "block ledger unreadable → message-only,
+    // self-heals next turn" degrade. A block ledger that cannot be read/diffed is
+    // a bug — propagate loudly instead of silently dropping the block plane.
+    // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
+    // an existing block CARRIES its stored startSeq/endSeq forward; only
+    // a fresh block (I) resolves. #9052: resolution reads the kernel's
+    // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+    const prev = store.egressBlockView(sessionId);
+    const current = buildEgressBlockSnapshots(ledger, prev);
+    const ops = diffBlockSet(prev, current);
+    if (ops.length === 0) return null;
+    return { ops, kstateJson: serializeKstateResidual(ledger.state) };
 }
 
 /** #7664 (PR-A): the egress-on twin of the unified-leg block recorder

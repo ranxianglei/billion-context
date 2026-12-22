@@ -21,16 +21,17 @@
 //    rebuilt from ledger bytes and the decoded tail starts AFTER the anchor.
 //    No stripping mechanism exists or is needed (issue #9036, user's words).
 //  - Strict rendered form only: `<bili-anchor rid="N"></bili-anchor>`, with
-//    wire-escaped quotes inside JSON string values (`rid=\"N\"` — the same
-//    treatment RES_DIR_ATTR_RE gives `dir=\"res\"`). A partial, foreign, or
+//    wire-escaped quotes inside JSON string values. A partial, foreign, or
 //    quoted-into-content look-alike is plain text; the probe's role/uniqueness
 //    gates reject whatever could still mislead it (fail closed, never guess).
 //  - No anchor for no rows: a reply that books nothing (interrupted / failed /
 //    plane off) mints NO anchor — "有锚 ⟺ 已入账 ⟺ res 走到 save()" (issue
-//    #9036 core invariant). The probe then falls back to the last res tag,
-//    which is exactly master's behaviour for such bodies.
+//    #9036 core invariant). The probe then has no fork point and the request
+//    takes the full parse — there is NO res-tag fallback (retired, #9051 /
+//    rule 0): an interrupted row is never booked, is discarded, and the client
+//    re-sends on its next request.
 
-/** A `<bili-anchor>` located in a body source. Mirrors ResTag. */
+/** A `<bili-anchor>` located in a body source. */
 export interface AnchorTag {
     readonly rid: number;
     /** byte/char offset of the `<bili-anchor` start in the body source. */

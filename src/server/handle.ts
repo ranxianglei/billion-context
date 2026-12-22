@@ -1018,16 +1018,21 @@ async function handleRequest(
         // JSON.parses all of it each turn. This probe locates the fork anchor
         // by the server-issued ACP rid tag the client echoed back — NEVER by
         // byte prefix, which churns — so the lane prepare can take the prefix
-        // from the egress ledger and decode ONLY the delta tail. Every probe
-        // checkpoint that is not certain (no anchor, ambiguous anchor, oversized
-        // tail, no safe identity, wrong lane) returns null and falls through to
-        // the legacy full parse below, byte-identical to the pre-#8966 behavior.
-        // (A stale/absent anchor is detected later, at assemble time, where it
-        // THROWS IncrementalResendError — the probe only checks the anchor is
-        // present, unique, and a server-reply element.)
+        // from the egress ledger and decode ONLY the delta tail. Two outcomes
+        // (#9072-H1): a GATE MISS — NO anchor (cold start / the whole
+        // conversation), no safe identity, wrong lane — returns null and falls
+        // through to the legacy full parse below, byte-identical to the pre-#8966
+        // behavior (an anchor-less body IS the full conversation, so a full parse
+        // loses nothing). An ANCHORED REJECTION — ambiguous anchor, oversized
+        // tail, anchor on a non-server-reply element, undecodable system —
+        // THROWS IncrementalResendError (loud 500): a body that carries an anchor
+        // may be a client-truncated [anchor+delta] whose prefix lives ONLY in the
+        // ledger, and a full parse would silently drop it (rule 0). A
+        // stale/absent anchor is still detected later, at assemble time, where
+        // it THROWS as well.
         // B#1: countTokens is a consumer of the (possibly synthesized) body
         // that the other deferred-body consumers already exclude; a >1MiB
-        // countTokens body carrying an echoed res tag would otherwise arm the
+        // countTokens body carrying a wire anchor would otherwise arm the
         // probe and hand prepareCountTokens a messages:null synth (count~0 or
         // an upstream 400). Keep countTokens on the legacy full parse.
         if (!bodyParseDeferred && protocol !== null && !countTokens) {

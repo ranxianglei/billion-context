@@ -269,10 +269,6 @@ export interface BlockRow {
     payloadJson: string;
     /** #7439 ruling 2: self-contained summary bytes (inline, no content JOIN). */
     summaryBytes?: string | null;
-    /** #7439 ruling 2: msgid of the first message in the block. */
-    startMsgid?: string | null;
-    /** #7439 ruling 2: msgid of the last message in the block. */
-    endMsgid?: string | null;
     /** #7439 follow-up (C6): kernel-attested coverage bounds in the 1-based
      *  flow display space (CoreMessage.ledgerSeq / refs #4316 L3). Bound when
      *  the kernel could prove the fold covered a single contiguous span of
@@ -2073,9 +2069,33 @@ export class UnifiedStore {
             // and suppress the seq-0 message (PR #4725 N1); -1 keeps the
             // #4608 CASE guard honest (unknown < 0 → preserve stored bounds).
             let egressOn = false;
-            try {
-                egressOn = (JSON.parse(s.metadataJson) as Record<string, unknown>)["egressAuthority"] === true;
-            } catch { /* metadataJson parse failure → not egress-on */ }
+            {
+                // #9072-A3: egress authority is an identity flag. Empty/absent
+                // metadata is a legitimate legacy state (the latch is not set
+                // yet) → not egress-on. But NON-EMPTY metadata that fails to
+                // parse is CORRUPTION: reading it as "not egress-on" would
+                // silently skip the egress block-ledger gate below (:2380) and
+                // corrupt the ledger. Fail loud instead — rule 0: an identity
+                // flag is never silently downgraded. (Mirrors the authoritative
+                // isEgressOnSession gate, which treats null/"" as "{}".)
+                const mdText = (s.metadataJson ?? "").trim();
+                if (mdText !== "") {
+                    let md: unknown;
+                    try {
+                        md = JSON.parse(mdText);
+                    } catch (err) {
+                        throw new Error(`[storage] session ${s.sessionId}: metadataJson is corrupt — cannot decide egress authority, refusing to silently downgrade (#9072-A3): ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                    // #9072-A3: a non-object JSON (null / array / number /
+                    // string) parses but is not a metadata map — reading it
+                    // would yield undefined and silently downgrade the identity
+                    // flag. Require a real object (rule 0).
+                    if (typeof md !== "object" || md === null || Array.isArray(md)) {
+                        throw new Error(`[storage] session ${s.sessionId}: metadataJson is not a JSON object — cannot decide egress authority, refusing to silently downgrade (#9072-A3): ${mdText.slice(0, 80)}`);
+                    }
+                    egressOn = (md as Record<string, unknown>)["egressAuthority"] === true;
+                }
+            }
             // Steady-state detection — every incoming block is the
             // stored row, byte for byte. Then nothing below can produce a
             // write: the coverage span queries (40-50k covered ids on a long
@@ -2786,9 +2806,11 @@ export class UnifiedStore {
 
     /** #7474 P2 (ruling 7439): ONE pin-ledger entry for both storage
      *  authorities — the egress op log when the session has one, the messages
-     *  rows otherwise (identical output for every non-egress session). A
-     *  corrupt op log degrades to the messages ledger: the tail-overlap check
-     *  then mismatches and takes the full signal — never a reject.
+     *  rows otherwise (identical output for every non-egress session). An
+     *  EMPTY/absent op log falls through to the messages ledger (legitimate);
+     *  a CORRUPT op log that even the rebuild could not recover from propagates
+     *  instead of degrading (#9072-A11 — a stale/wrong pin source risks tag
+     *  drift, and the old "never a reject" fallback hid the corruption).
      *
      *  #7574: the op log is the ledger only while the plane is ON for this
      *  install. Once it is switched off nothing maintains the log, while the
@@ -2798,13 +2820,14 @@ export class UnifiedStore {
      *  as on an install that never ran the plane. */
     snapPinLiveIds(sid: string): string[] {
         if (egressPlaneGateOn()) {
-            try {
-                const view = egressStateRead(this.db, sid);
-                if (view.length > 0) {
-                    return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
-                }
-            } catch {
-                // EgressStateCorruptError — degrade to the messages ledger below.
+            // #9072-A11: a CORRUPT op log that even egressStateRead's rebuild
+            // could not recover from propagates — it must NOT silently degrade
+            // to the messages ledger (the old "never a reject" fallback hid the
+            // corruption and risked tag drift). The legitimate empty/no-flow
+            // case (view.length === 0) falls through below, not through a catch.
+            const view = egressStateRead(this.db, sid);
+            if (view.length > 0) {
+                return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
             }
         }
         return this.snapMsgIdLiveIds(sid);
@@ -2959,7 +2982,12 @@ export class UnifiedStore {
         let raws = new Set<string>([input.sessionId]);
         try {
             raws.add(this.snapSessRawOf(input.sessionId));
-        } catch { /* no conversations table in a fresh eg db */ }
+        } catch (err) {
+            // 2026-12-22 (rule 0 — 兜底移除): narrow the swallow to the ONLY
+            // expected case — a fresh eg-mode DB has no conversations table.
+            // Any other failure (SQLITE_BUSY, corruption, …) is a real fault.
+            if (!/no such table/i.test(String((err as Error)?.message ?? err))) throw err;
+        }
         this.db.transaction(() => {
             this.db.prepare(`
                 INSERT INTO sessions (
@@ -2989,8 +3017,11 @@ export class UnifiedStore {
                     WHERE ledger_id = ? AND sess_raw IN (${[...raws].map(() => "?").join(", ")})
                       AND armed_at IS NULL AND r3_latched_at IS NULL AND witness_probe <> ''
                 `).run(input.sessionId, ...raws);
-            } catch {
-                // eg-mode fresh DB: l1_world was never created — nothing to clean.
+            } catch (err) {
+                // 2026-12-22 (rule 0 — 兜底移除): only "l1_world never created"
+                // (fresh eg-mode DB) is expected; rethrow everything else (this is
+                // inside db.transaction — a real fault rolls the whole booking back).
+                if (!/no such table/i.test(String((err as Error)?.message ?? err))) throw err;
             }
         });
     }
@@ -3245,8 +3276,9 @@ export class UnifiedStore {
 
     /** #7577: EGRESS BLOCK LIFECYCLE LOG — the store surface over
      *  src/storage/egress-block.ts (dual table: materialized live block view +
-     *  append-only flow, 7773). Corruption throws EgressBlockCorruptError —
-     *  callers degrade per the degrade ladder. */
+     *  append-only flow, 7773). Corruption throws EgressBlockCorruptError — in
+     *  eg mode it propagates loudly (rule 0, no degrade ladder); non-eg callers
+     *  may still degrade per the legacy ladder. */
     egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[] {
         return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs);
     }

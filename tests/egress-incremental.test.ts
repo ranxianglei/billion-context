@@ -24,6 +24,7 @@ import {
     type IncrGate,
     type IncrProbeHit,
 } from "../src/server/egress-incremental.ts";
+import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { egressAppendTurn, egressFlowWalkBack, egressStateAt, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -42,10 +43,13 @@ type Proto = "openai" | "anthropic" | "google" | "responses";
 
 // --- body builders -----------------------------------------------------------
 
-/** The record-time res citation tag exactly as stampEgressOpCitations mints
- *  it: acpTag(indexToRef(rid), tokens, type, undefined, "res") + "\n" + body. */
+/** The record-time res citation tag as the wire carries it: the res tag
+ *  (acpTag(indexToRef(rid), tokens, type, undefined, "res") + "\n" + body) plus
+ *  the reply-end wire anchor renderAnchorTag(rid) that anchorTag()
+ *  (handoff-response.ts) mints for every booked reply (#9036). The probe forks
+ *  at the anchor, so the fixture must carry it. */
 function resContent(rid: number, text: string, tokens = 1): string {
-    return acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + "\n" + text;
+    return acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + "\n" + text + renderAnchorTag(rid);
 }
 
 function openaiBody(messages: unknown[], extra: Record<string, unknown> = {}): string {
@@ -93,7 +97,7 @@ const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
 
 // --- probeIncrResend: anchor location ----------------------------------------
 
-test("probe: openai locates the last value-start res tag as the rid anchor", () => {
+test("probe: openai locates the booked reply's wire anchor as the rid anchor", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -112,7 +116,7 @@ test("probe: openai locates the last value-start res tag as the rid anchor", () 
     assert.equal(r.synth.messages, null);
 });
 
-test("probe: a model echo of a res tag mid-text is NOT an anchor (value-start only)", () => {
+test("probe: a mid-text res tag echo is not an anchor (the probe reads wire anchors only)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -126,7 +130,7 @@ test("probe: a model echo of a res tag mid-text is NOT an anchor (value-start on
     assert.equal(r.hit.anchorIndex, 1);
 });
 
-test("probe: no res tag -> null (legacy full parse)", () => {
+test("probe: no anchor -> null (legacy full parse)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: "third" },
@@ -165,19 +169,26 @@ test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is 
         { role: "user", content: resContent(2, "quoting the bot verbatim") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true }), null,
-        "a duplicated res rid (the real reply + a quote) is ambiguous -> reject");
+    // #9072-H1: ambiguous cut point = LOUD reject (throw -> 500), not a silent
+    // full parse — the body carries an anchor, so it may be a truncated
+    // [anchor+delta] whose prefix lives only in the ledger.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true }),
+        /ambiguous cut point/,
+        "a duplicated res rid (the real reply + a quote) is ambiguous -> loud reject (#9072-H1)");
     //  (b) role: the LAST value-start res tag sits on a non-assistant element.
     const roleBad = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: resContent(5, "a tool result opening with a stray res tag") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true }), null,
-        "the anchored element must BE the server reply (assistant), not a user quote");
+    // #9072-H1: same rule-0 path — the fork point is unusable, the full parse
+    // would silently drop the truncated conversation's prefix.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true }),
+        /non-server-reply element/,
+        "the anchored element must BE the server reply (assistant), not a user quote (#9072-H1)");
 });
 
-test("probe: gates off / lane owned / small body / oversized tail -> null", () => {
+test("probe: gates off / lane owned / small body -> null; oversized tail -> loud reject (#9072-H1)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -189,7 +200,11 @@ test("probe: gates off / lane owned / small body / oversized tail -> null", () =
     assert.ok(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }) !== null, "a body below the old 1MiB floor now arms (floor retired #8994)");
     const many = [{ role: "user", content: "hello" }, { role: "assistant", content: resContent(2, "world") }];
     for (let i = 0; i < INCR_MAX_TAIL_ELEMENTS + 1; i++) many.push({ role: "user", content: "x" + i });
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }), null, "tail over the cap");
+    // #9072-H1: an oversized tail is a stalled booking loop or a corrupt body —
+    // NOT a reason to silently full-parse a body that may carry a ledger prefix.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }),
+        /booking stalled or body corrupt/,
+        "tail over the cap -> loud reject (#9072-H1)");
 });
 
 test("probe: #7857 identity — no conversation header AND no prompt_cache_key -> null", () => {
@@ -394,6 +409,40 @@ test("assemble: a STALE anchor (not the ledger's last res rid) -> throws Increme
         IncrementalResendError,
         "stale anchor is a hard fail once engaged (no silent full-parse fallback)",
     );
+});
+
+test("assemble: #9076 — a later res row booked WITHOUT an anchor (interrupted turn) must not stale the anchor once lastAnchorRid names the issued anchor", () => {
+    // Same ledger as the stale test above: res rid2 (the anchored reply) PLUS res
+    // rid4 booked by a turn that never reached save() — so it minted a res row
+    // (advancing the ledger's last res rid) but issued NO anchor. The client's
+    // anchor is rid2: the last anchor the server actually issued.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(4, "a4", "assistant", "newer", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 2);
+    // WITHOUT lastAnchorRid: the check falls back to the scanned last res rid (4),
+    // so the pre-fix behavior is preserved (migration shim) — throws.
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "without lastAnchorRid the check still falls back to the ledger's last res rid",
+    );
+    // WITH lastAnchorRid = 2 (the last ISSUED anchor, persisted by save()): the
+    // un-anchored res rid4 is ignored — the anchor is NOT stale and the turn
+    // assembles instead of hard-500ing every retry (#9076 deadlock broken).
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.ok(v !== null, "the last issued anchor (2) wins over the un-anchored res rid4 — no stale-anchor deadlock");
+    assert.equal(v.tailCount, 1);
+    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
 });
 
 test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalResendError", () => {

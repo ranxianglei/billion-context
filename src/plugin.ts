@@ -8,7 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
+import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
@@ -21,6 +21,7 @@ import { salvageCompressArgs } from "./plugin-compress-salvage.js";
 import { absorbEnabled, effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
+import { buildMessageItemSequence } from "./loop/adapter-responses.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
@@ -4625,6 +4626,14 @@ export async function pipePluginChatWithStrip(
         // as "upstream read failed" and would send an in-band truncation signal).
         // The top-level handler answers the fault loudly instead.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
+        // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
+        // rethrow it (same rule as the citation-tag assertion above) so the top-level
+        // handler answers it loudly, instead of falling into the "upstream read
+        // failed" branch below which would misattribute a recording failure as a
+        // transport error and emit a truncation signal. Marked at the save() throw
+        // site, so only egress faults land here.
+        if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
@@ -4975,6 +4984,9 @@ export async function pipePluginResponsesWithStrip(
     let replyBytes = 0;
     let replyDropped = false;
     let sawReplyDelta = false;
+    // #9054: highest output_index seen on the wire; the synthesized anchor item
+    // takes the next slot so it lands after every upstream item.
+    let maxOutputIndex = -1;
     type ReplyPart = { output: number; content: number; itemId: unknown };
     let firstReplyPart: ReplyPart | undefined;
     let citedPart: (ReplyPart & { tag: string; text: string }) | undefined;
@@ -5652,6 +5664,10 @@ export async function pipePluginResponsesWithStrip(
                     const sample = usageFromSseEvent(ev);
                     if (sample) mergeUsageSample(acc, sample);
                     const type = ev["type"];
+                    // #9054: track the highest output_index seen so the synthesized
+                    // anchor message item lands AFTER every upstream item (next slot).
+                    const outputIndexMeta = ev["output_index"];
+                    if (typeof outputIndexMeta === "number" && outputIndexMeta > maxOutputIndex) maxOutputIndex = outputIndexMeta;
                     if (typeof type === "string") {
                         if (type.startsWith("response.reasoning")) sawReasoning = true;
                         if (type === "response.output_item.added" || type === "response.output_item.done") {
@@ -5842,7 +5858,31 @@ export async function pipePluginResponsesWithStrip(
                             if (citeEvent(evOut)) rebuild = true;
                         }
                         if (type !== "response.completed") reply?.discard();
-                        if (type === "response.completed" && !replySaved) { replySaved = true; reply?.save(); }
+                        if (type === "response.completed" && !replySaved) {
+                            replySaved = true;
+                            reply?.save();
+                            // #9054: the wire anchor rides its own message item just BEFORE
+                            // the terminal event, so the client's incremental cut forks at the
+                            // ledger's real last row whatever the reply's content type. A reply
+                            // ending on a tool-call / reasoning part carries no text and no res
+                            // tag, so without this anchor the next request's probe forks stale
+                            // (the res tag sticks on the last TEXT row — stale-anchor 500 on
+                            // every resend). Mirrors core.ts streaming emitText(anchorTag) and
+                            // the chat pipe's synthetic tail (#9051); this responses plugin pipe
+                            // was the one STREAMING emission site #9041 missed (the
+                            // non-streaming pipePluginJson path carries a parallel
+                            // pre-existing gap, tracked separately), so dsh/opencode/pi/omp
+                            // IR streaming all cut stale. cite=false: the anchor is a
+                            // bili-rendered control tag, never a reply part to capture or cite.
+                            // Nested inside the !replySaved guard so a rule-violating upstream
+                            // that repeats response.completed emits the anchor exactly once.
+                            if (!replyDropped && !reply?.discarded) {
+                                const anchorTag = reply?.anchorTag() ?? null;
+                                if (anchorTag !== null) {
+                                    await write(buildMessageItemSequence(`msg-bili-anchor-${Date.now()}`, maxOutputIndex + 1, anchorTag).toString("utf8"), false);
+                                }
+                            }
+                        }
                         await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n", false);
                         continue;
                     }
@@ -5939,6 +5979,13 @@ export async function pipePluginResponsesWithStrip(
         // #8856 (review P1-1): same rule as the chat pipe — the owner's
         // citation-tag assertion is a hard fault, never an upstream-read failure.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
+        // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
+        // rethrow it (same rule as the citation-tag assertion above) so the top-level
+        // handler answers it loudly, instead of the "upstream read failed" branch
+        // below misattributing it as a transport error. Marked at the save() throw
+        // site, so only egress faults land here.
+        if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.
