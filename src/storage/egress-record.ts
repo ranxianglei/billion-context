@@ -374,22 +374,6 @@ function assertEgressOpsInvariants(
     // / hidden-compress-residue exemptions + the EgressInvariantFaultError throw.)
 }
 
-// 2026-12-22 (owner ruling): full-duplicate-write assertion. Egress is
-// incremental by default, so ANY non-system row re-writing an already-accepted
-// rid is a full-mode fault. The armed U-gate above only inspects ops, so an
-// identical-bytes re-write (no U) slips past it; this closes that hole. Only the
-// system row is exempt — no other fallbacks (owner: 先红后修).
-function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[]): void {
-    const rids = new Set<number>();
-    for (const row of prev) if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid >= 1) rids.add(row.rid);
-    for (const row of next) {
-        if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
-        const hit = row.declaredRid !== undefined && rids.has(row.declaredRid) ? row.declaredRid
-            : row.rid !== undefined && rids.has(row.rid) ? row.rid : undefined;
-        if (hit !== undefined) throw new EgressInvariantFaultError(`full-duplicate write to existing ledger row rid ${hit} — egress is incremental by default; re-writing an accepted (frozen) rid is a full-mode fault`);
-    }
-}
-
 /** Constant msgid of the system block row (no hash — identity is the
  * role, not the content; a system change is a +U carrying the new bytes).
  * Defined in egress-state.js (the replay validation names it); re-exported
@@ -1360,8 +1344,22 @@ export function recordEgressTurn(args: {
         // in the gate body), and the gate's system-U exemption now keys on
         // the sentinel rid 0 instead of the msgid constant.
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids);
-        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
-        assertNoFullDuplicateWrites(prev, next);
+    }
+    // Owner ruling 2026-12-22 (revised per owner): ANY egress-plane turn that
+    // tries to U an accepted row (a non-system U on an existing rid) faults at
+    // prepare time, before anything is written — a duplicate-write rewrite is a
+    // bug and must be caught early on every lane. The three server-side U shapes
+    // (id migration / id remint / kernel truncation) stay exempt exactly as in
+    // the armed gate; tag-only drift was filtered above.
+    if (egressPlaneGateOn()) {
+        for (const op of ops) {
+            if (op.type === "U" && op.rid !== 0
+                && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isKernelTruncationU(op, args.truncatedRids)) {
+                throw new EgressInvariantFaultError(
+                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U is the system row (sentinel rid 0)`,
+                );
+            }
+        }
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is

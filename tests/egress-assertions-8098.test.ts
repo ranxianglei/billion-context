@@ -131,20 +131,24 @@ const fold = (blockId: string, ids: string[], coords?: { startSeq: number; endSe
         blockContents: new Map(),
     }) as unknown as EgressBlockLedgerInput;
 
-test("#8098-1: drift on a recorded row produces a U — the no-U freeze is retired (ruling 2026-12-18 ①)", { timeout: 60_000 }, () => {
+test("#8098-1: drift on a recorded row on the FULL record path faults — a non-system U on an existing rid is rejected on every lane (owner ruling 2026-12-22: full-mode duplicate writes must fault early)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-freeze";
     turn(st, sid, [M("a1", TAG(1) + "alpha"), M("b1", TAG(2) + "bravo")], { armed: false });
-    turn(st, sid, [M("a1", TAG(1) + "ALPHA rewritten by the client"), M("b1", TAG(2) + "bravo"), M("c1", TAG(3) + "charlie")], { systemText: "SYS", armed: false });
+    // The second turn is a FULL (non-incremental) record whose client rewrote
+    // the row bound to rid 1 — the duplicate-write U must fault BEFORE
+    // anything is written (the armed gate already rejected this shape; the
+    // record-only lanes used to record the U silently, #8880).
+    assert.throws(
+        () => turn(st, sid, [M("a1", TAG(1) + "ALPHA rewritten by the client"), M("b1", TAG(2) + "bravo"), M("c1", TAG(3) + "charlie")], { systemText: "SYS", armed: false }),
+        (err: unknown) => err instanceof EgressInvariantFaultError && /unauthorized update on ledger row rid 1/.test(err.message),
+    );
     const db = dbOf(st);
-    // a U op exists: the drift is recorded as an update (the old freeze dropped it)
-    const u = uRows(db, sid);
-    assert.equal(u.length, 1, `exactly one U op for the drifted row (got ${u.length})`);
-    // the ledger now carries the client's bytes (U written directly — ruling ①)
+    // Faults are atomic: the ledger still carries the original bytes, nothing else landed.
     const a = st.egressStateView(sid).find((r) => r.msgid === "a1")!;
-    assert.ok(a.bytes.includes("ALPHA rewritten"), `the U updated the row to the client's bytes (got: ${a.bytes.slice(0, 120)})`);
-    // the rest of the turn recorded normally
-    assert.ok(st.egressStateView(sid).some((r) => r.msgid === "c1"), "the fresh message still recorded");
+    assert.ok(a.bytes.includes("alpha"), `the ledger still carries the original bytes (got: ${a.bytes.slice(0, 120)})`);
+    assert.ok(!st.egressStateView(sid).some((r) => r.msgid === "c1"), "the faulted turn wrote nothing");
+    assert.equal(uRows(db, sid).length, 0, "no U op landed");
 });
 
 // #8098-2 (wire id reused for a different message → 400) REMOVED (owner

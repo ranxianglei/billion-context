@@ -28,7 +28,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { diffEgressView, egressReplay, EGRESS_SYSTEM_MSGID, EgressStateCorruptError, type EgressViewRow } from "../src/storage/egress-state.ts";
-import { recordEgressTurn, recordEgressGenerationOrphan, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressGenerationOrphan, EgressChainAnchorError, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { stampEgressRids, stampFlowNumbers } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
@@ -325,25 +325,29 @@ test("end-to-end: a full resend of tagged rows keeps every rid — zero new flow
     assert.equal(after.length, before.length, `resend must be silent, got: ${JSON.stringify(after.slice(before.length))}`);
 });
 
-test("end-to-end: drifted bytes on a rid-declared row — the rid binds, the byte change is a U (no freeze, no churn)", () => {
+test("end-to-end: drifted bytes on a rid-declared row on the FULL record path fault — a rewrite U of an accepted rid is refused before anything is written (owner ruling 2026-12-22)", () => {
     const st = openStore();
     const sid = "s-rid-drift";
     const tagged = TAG(1);
     turn(st, sid, [M("u1", tagged + "q")]);
     const before = flowRows(st, sid).length;
-    // Drifted resend: same declared rid, different text. rid-only binds the row
-    // by its rid (no churn — the row keeps rid 1), and because the bytes differ
-    // the diff emits a U. The freeze layer that used to rewrite drifted bytes
-    // back to the ledger is retired (#8767), so the U is written (record lane).
-    turn(st, sid, [M("u1", tagged + "q DRIFTED")]);
+    // Drifted resend: same declared rid, different bytes. The 2026-12-18
+    // write-the-U ruling is superseded on this lane by the 2026-12-22 owner
+    // ruling: a full (non-incremental) rewrite of an accepted row is a
+    // full-mode bug — the U is refused at prepare time and the ledger keeps
+    // the original bytes. The incremental arm stays exempt; the armed gate
+    // already refused every non-system U.
+    assert.throws(
+        () => turn(st, sid, [M("u1", tagged + "q DRIFTED")]),
+        (err: unknown) => err instanceof EgressInvariantFaultError && /unauthorized update on ledger row rid 1/.test(err.message),
+    );
     const after = stateRows(st, sid);
-    assert.equal(after.length, stateRows(st, sid).length);
-    assert.ok(after.find((r) => r.rid === 1)?.bytes?.includes("DRIFTED"), "the drifted bytes land on rid 1 via U");
+    assert.ok(!after.find((r) => r.rid === 1)?.bytes?.includes("DRIFTED"), "the ledger keeps the original bytes — the rewrite never lands");
     const us = dbOf(st)
         .prepare("SELECT rid FROM egress_flow WHERE session_id = ? AND row_type = 'U' ORDER BY op_seq")
         .all(sid) as Array<{ rid: number }>;
-    assert.deepEqual(us.map((r) => r.rid), [1], "exactly one U, on rid 1");
-    assert.equal(flowRows(st, sid).length, before + 1, "the U is the only new flow row (no D+I churn)");
+    assert.deepEqual(us.map((r) => r.rid), [], "no U is written — the fault precedes the append");
+    assert.equal(flowRows(st, sid).length, before, "zero new flow rows (no churn, no U)");
 });
 
 test("end-to-end: an incremental client — the existing rid-tagged row keeps its rid; only the new row enters as I", () => {

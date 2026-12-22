@@ -6,9 +6,9 @@
  *     edit → bytes change only; system block row present);
  *   - turn 1 = one +I per row; turn 2 tail append = exactly ONE +I op;
  *   - the four upper-layer shapes produce the expected op batches
- *     (append / nudge-excluded / fold = -D + +I summary / edit = FROZEN:
- *     zero ops, the ledger's bytes win — 2026-12-16 owner ruling: a U row
- *     in the record-only table is an error, drift is dropped + logged);
+ *     (append / nudge-excluded / fold = -D + +I summary / edit = FAULT:
+ *     a full-conversation rewrite of an accepted rid throws at prepare time
+ *     — 2026-12-22 owner ruling: full-mode duplicate writes must fault early);
  *   - a -D batch physically deletes the state rows (7773 materialized
  *     view — there is no compaction step, no base row; the flow keeps its
  *     full history and its letter alphabet is I/D/U);
@@ -33,7 +33,7 @@ import {
     egressStateView,
     type EgressOp,
 } from "../src/storage/egress-state.ts";
-import { EGRESS_SYSTEM_MSGID, buildEgressViewRows, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { EGRESS_SYSTEM_MSGID, EgressInvariantFaultError, buildEgressViewRows, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { egressPlaneGateOn } from "../src/knobs.ts";
 
@@ -206,20 +206,26 @@ test("recording: fold shape = -D range + +I summary, state rows physically delet
     }
 });
 
-test("recording: content edit of one row produces U (ruling 2026-12-18: a diff-produced U is written directly, the unconditional drop is gone)", () => {
+test("recording: content edit of one row on the FULL record path faults (owner ruling 2026-12-22: a full-conversation rewrite of an accepted rid is a full-mode bug — the 2026-12-18 write-the-U ruling is superseded on this lane)", () => {
     const H = open();
     try {
         const S = "sess-r3";
         const store = H.store;
         const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2", "assistant"), M("c", TAG(3) + "3")], systemText: "SYS", nowMs: 1000 });
         // turn 2 edits row b's bytes. b carries TAG(2) so it binds to itself by rid;
-        // the bytes differ, so the diff emits a U — and under ruling ① that U is
-        // WRITTEN to the flow table (the 2026-12-16 unconditional drop is gone).
-        recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2-edited", "assistant"), M("c", TAG(3) + "3")], systemText: "SYS", nowMs: 2000 });
+        // the bytes differ, so the diff emits a U — and under the 2026-12-22 owner
+        // ruling that U FAULTS at prepare time: a full (non-incremental) record
+        // rewriting an accepted (frozen) rid is a full-mode bug, caught early.
+        assert.throws(
+            () => recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2-edited", "assistant"), M("c", TAG(3) + "3")], systemText: "SYS", nowMs: 2000 }),
+            (err: unknown) => err instanceof EgressInvariantFaultError && /unauthorized update on ledger row rid 2/.test(err.message),
+        );
+        // the rejected rewrite leaves the ledger frozen: no U row was written
+        // and row b keeps its accepted bytes.
         const uRows = H.db.prepare("SELECT rid, bytes FROM egress_flow WHERE session_id = ? AND row_type = 'U'").all(S) as { rid: number | null; bytes: string | null }[];
-        assert.equal(uRows.length, 1, "the edit produced exactly one U row (ruling ①: a diff-produced U is written, not dropped)");
-        assert.equal(uRows[0]!.rid, 2, "the U carries the edited row's rid (b = second message = rid 2)");
-        assert.ok(uRows[0]!.bytes!.includes("2-edited"), "the U carries the edited bytes");
+        assert.equal(uRows.length, 0, "the rejected rewrite wrote no U row");
+        const bRow = H.db.prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND rid = 2 ORDER BY op_seq LIMIT 1").get(S) as { bytes: string };
+        assert.ok(!bRow.bytes.includes("2-edited"), "row b keeps its accepted bytes — the edit never reached the ledger");
     } finally {
         close(H);
     }
