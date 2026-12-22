@@ -1,4 +1,4 @@
-import type { CoreMessage, CompressionState } from "acp-kernel";
+import { blockCoveredIds, type CoreMessage, type CompressionState } from "acp-kernel";
 import type { Session } from "./session.js";
 
 /**
@@ -50,7 +50,7 @@ export function reapOrphanBlocks(
     const reaped: string[] = [];
     for (const block of session.state.blocks) {
         if (!block.active) continue;
-        const hasHit = block.effectiveMessageIds.some((id) => presentIds.has(id));
+        const hasHit = blockCoveredIds(visible, block).size > 0;
         if (hasHit) {
             orphanStreaks.delete(block);
             continue;

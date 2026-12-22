@@ -393,15 +393,19 @@ test("#8434 regression: apply-side shared keeps a post-fold steer visible (#3236
     msg("u2", "mid-turn addition"),       // m00005 steer once c1..a2 are covered
     msg("a3", "more work", "assistant"),  // m00006 foldable
     msg("u3", "next task"),               // m00007 anchor (also newest user)
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const { state, config } = setup(msgs, { turnAligned: true });
+  // #9062: coverage is the rid interval [startSeq, endSeq] over covered
+  // ledger positions. c1/r1/a2 sit at ledgerSeq 2/3/4 — one contiguous span,
+  // so the block records the interval. u2 (ledgerSeq 5) is a carved steer
+  // outside it and stays visible.
   const coveredBlock: CompressionBlock = {
     blockId: "b1",
     runId: "run1",
     tier: 1,
     summary: "folded work",
-    directMessageIds: ["c1", "r1", "a2"],
-    effectiveMessageIds: ["c1", "r1", "a2"],
+    startSeq: 2,
+    endSeq: 4,
     directBlockIds: [],
     compressedTokens: 30,
     createdAt: 1,
@@ -464,7 +468,7 @@ test("#8434 regression: successive folds grow the covered set — classification
     toolResult("t3", "call_3"),                     // m00007 fold-2 work
     msg("u3", "mid-turn addition #2"),              // m00008 steer (pred t3)
     msg("a4", "fold-2 tail work text", "assistant"), // m00009 fold-2 work
-  ];
+  ].map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
   const { state, config } = setup(msgs, { turnAligned: true });
 
   // Fully grown covered set: both folds landed (u2/u3 carved, never covered).
@@ -486,8 +490,12 @@ test("#8434 regression: successive folds grow the covered set — classification
     runId: "run1",
     tier: 1,
     summary: "fold-1 work",
-    directMessageIds: ["c1", "r1", "a2"],
-    effectiveMessageIds: ["c1", "r1", "a2"],
+    // #9062: fold-1 covers c1/r1/a2 (ledgerSeq 2/3/5) but the carved steer u2
+    // (ledgerSeq 4) sits between r1 and a2 — the covered span has a HOLE, so
+    // min/max would swallow u2. Per the interval contract a holed coverage is
+    // never proven exact, so NO bounds are recorded: the block covers nothing
+    // (there is no msgid-list fallback). Fold-2's projection below is what the
+    // assertions exercise; b1's coverage is intentionally empty here.
     directBlockIds: [],
     compressedTokens: 30,
     createdAt: 1,

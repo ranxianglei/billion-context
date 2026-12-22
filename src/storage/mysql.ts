@@ -917,58 +917,24 @@ export class MysqlBackend implements StorageBackend {
                 await this.releaseContent(c, str(stale.summary_hash));
                 if (stale.one_hash !== null && stale.one_hash !== undefined) await this.releaseContent(c, str(stale.one_hash));
             }
-            // #4316 layer 3 (mirror of store.ts): resolve coverage to canonical
-            // seq bounds from the append-only transcript; unresolvable stores
-            // the -1 "no claim" sentinel (PR #4725 N1) — a [0,0] would pass
-            // the #4608 IF(>=0) guard and overwrite real bounds with a bogus
-            // claim over seq 0. Point query over the covered ids only
-            // (PR #4725 N3): a full-session scan taxed every save.
-            const seqSpanById = new Map<string, [number, number]>();
-            if (input.blocks.length > 0) {
-                const wanted = new Set<string>();
-                for (const b of input.blocks) {
-                    try {
-                        const cov = JSON.parse(b.payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                        for (const id of [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])]) wanted.add(id);
-                    } catch { /* malformed payload: no covered ids to resolve */ }
-                }
-                const wantedIds = Array.from(wanted);
-                for (let i = 0; i < wantedIds.length; i += SEQ_SPAN_QUERY_BATCH) {
-                    const ids = wantedIds.slice(i, i + SEQ_SPAN_QUERY_BATCH);
-                    // LIVE rows only (mirror of store.ts): block bounds describe
-                    // the CURRENT replay — getMessages filters retired rows, so
-                    // a tombstoned generation must never widen the stored span.
-                    // No live rows for a covered id → -1 sentinel → the upsert's
-                    // IF(VALUES(start_seq)>=0,...) preserves stored bounds (#4608).
-                    const spanRows = (await c.query(
-                        `SELECT msg_id, seq FROM messages WHERE session_id = ? AND msg_id IN (${ids.map(() => "?").join(", ")}) AND retired_at IS NULL`,
-                        [s.sessionId, ...ids],
-                    )) as unknown as Row[][];
-                    for (const r of spanRows[0]) {
-                        const msgId = str(r.msg_id);
-                        const seq = Number(r.seq);
-                        const cur = seqSpanById.get(msgId);
-                        if (!cur) seqSpanById.set(msgId, [seq, seq]);
-                        else {
-                            if (seq < cur[0]) cur[0] = seq;
-                            if (seq > cur[1]) cur[1] = seq;
-                        }
-                    }
-                }
-            }
+            // #9062: coverage is the rid interval [startSeq, endSeq] the kernel
+            // stamps on the block (1-based ledger, inclusive) — read it straight
+            // off the payload, no transcript re-resolution. The msgid coverage list
+            // (effectiveMessageIds/directMessageIds) is retired. An absent or
+            // non-interval payload stores the -1 "no claim" sentinel (PR #4725 N1)
+            // so the upsert's IF(>=0) guard preserves stored bounds rather than
+            // overwriting real ones with a bogus claim over seq 0.
             const boundsForCovered = (payloadJson: string): [number, number] => {
-                let lo = Number.POSITIVE_INFINITY;
-                let hi = -1;
                 try {
-                    const cov = JSON.parse(payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                    for (const id of [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])]) {
-                        const sp = seqSpanById.get(id);
-                        if (!sp) continue;
-                        if (sp[0] < lo) lo = sp[0];
-                        if (sp[1] > hi) hi = sp[1];
+                    const cov = JSON.parse(payloadJson) as { startSeq?: number; endSeq?: number };
+                    const ps = cov.startSeq;
+                    const pe = cov.endSeq;
+                    if (typeof ps === "number" && typeof pe === "number"
+                        && Number.isInteger(ps) && Number.isInteger(pe) && ps >= 1 && pe >= ps) {
+                        return [ps - 1, pe - 1];
                     }
                 } catch { /* malformed payload: keep the no-claim sentinel */ }
-                return hi < 0 ? [-1, -1] : [lo, hi];
+                return [-1, -1];
             };
             for (const b of input.blocks) {
                 const [bStartSeq, bEndSeq] = boundsForCovered(b.payloadJson);

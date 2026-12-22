@@ -20,7 +20,7 @@ for (const sparse of [false, true]) {
         };
         for (let i = 0; i < count; i++) {
             source.state.blocks.push({ blockId: `b${i}`, runId: "r1", tier: 1, summary: `fallback ${i}`,
-                directMessageIds: [], effectiveMessageIds: [], directBlockIds: [], compressedTokens: 2,
+                directBlockIds: [], compressedTokens: 2,
                 createdAt: 1000, survivedCount: 1, generation: "young", active: i % 2 === 0 });
             if (!sparse || i % 2 === 0) views.set(`b${i}`, { one: null, full: { text: `exact λ\u0000 ${i}`, count: 1 } });
         }

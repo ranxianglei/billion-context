@@ -699,7 +699,7 @@ test("a carrier carrying its booked rid via ledgerSeq binds BY RID as an ordinar
 function mkBlock(blockId: string, overrides: Partial<CompressionBlock> = {}): CompressionBlock {
     return {
         blockId, runId: "carrier-rid-sync", tier: 1, summary: `summary ${blockId}`,
-        directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 100, createdAt: Date.parse("2026-11-01T00:00:00Z"), survivedCount: 0,
         generation: "young", active: true, ...overrides,
     };

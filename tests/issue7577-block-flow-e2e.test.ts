@@ -161,14 +161,14 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.ok(bsnap, "block keyed by its id");
         assert.equal(bsnap.active, true);
         assert.equal(bsnap.reaped, false);
-        // Coordinate semantics, pinned to the REAL production behavior:
-        // startMsgid/endMsgid resolve against the egress LIVE view at save
-        // time (snapEgressPinLiveIds) — but this block's covered rows were D'd
-        // from that view by THIS turn's ops before the save runs, so a fold's
-        // OWN block coordinates are honestly NULL. The self-contained content
-        // guarantee (#7439-2) is the one/full payload, not the coordinates.
-        assert.equal(bsnap.startMsgid, null, "fold's own block: covered rows already left the live view");
-        assert.equal(bsnap.endMsgid, null);
+        // #9062: coordinates are the kernel-proven rid interval (startSeq/
+        // endSeq); the live-view msgid pins (snapEgressPinLiveIds) are retired.
+        // This fold's OWN block: its covered rows left the live view before the
+        // save ran, so no ledger interval is provable — the coordinates are the
+        // degenerate 0/0 (no claim). The self-contained content guarantee
+        // (#7439-2) is the one/full payload, not the coordinates.
+        assert.equal(bsnap.startSeq, 0, "fold's own block: covered rows left the view before save, no provable interval");
+        assert.equal(bsnap.endSeq, 0);
         // one/full carry the covered ORIGINALS (collectBlockContent, cached at
         // applyRanges) — the SUMMARY text itself lives in the FLOW as the
         // summary message. Both sides of that split, asserted on the raw data:

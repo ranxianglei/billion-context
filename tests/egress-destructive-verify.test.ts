@@ -115,11 +115,13 @@ const blockStateCount = (db: Harness["db"], sid: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_block_state WHERE session_id = ?").get(sid) as { n: number }).n);
 /** The kernel block set a fold hands the recorder — EMPTY (no blocks). */
 const emptyLedger = { state: { blocks: [] }, blockContents: new Map() } as unknown as EgressBlockLedgerInput;
-/** A kernel block set covering the given wire ids (same shape as the 8098 suite). */
-const foldLedger = (blockId: string, ids: string[]): EgressBlockLedgerInput =>
+/** A kernel block set a fold hands the recorder — one block with an ATTESTED
+ *  rid interval [startSeq, endSeq] (#9062: coverage is the interval, not a
+ *  msgid list; the recorder reads CompressionBlock.startSeq/endSeq). */
+const foldLedger = (blockId: string, startSeq: number, endSeq: number): EgressBlockLedgerInput =>
     ({
         state: {
-            blocks: [{ blockId, tier: 1, active: true, summary: `summary of ${ids.join(", ")}`, effectiveMessageIds: ids }],
+            blocks: [{ blockId, tier: 1, active: true, summary: `summary ${startSeq}..${endSeq}`, startSeq, endSeq }],
         },
         blockContents: new Map(),
     }) as unknown as EgressBlockLedgerInput;
@@ -279,7 +281,8 @@ test("#8312-D3: corrupt the BLOCK state → the message plane keeps recording; t
     const H = open();
     try {
         const S = "s-destructive-block";
-        const ledger = foldLedger("blk1", ["u1", "a1"]);
+        // u1=rid 1, a1=rid 2 in the flow (system is sentinel rid 0) → [1, 2].
+        const ledger = foldLedger("blk1", 1, 2);
         // steady turns rebuild from the log (rid-tagged) so the rid-only
         // upsert binds existing rows instead of re-entering them fresh —
         // #8908, mirrors production requestCore (egress-lane-io.ts).

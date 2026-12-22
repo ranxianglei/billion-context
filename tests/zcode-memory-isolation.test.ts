@@ -17,7 +17,7 @@ after(() => envKeys.forEach((key, i) => {
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
 
-const { defaultConfig } = await import("acp-kernel");
+const { defaultConfig, blockCoveredRawIds } = await import("acp-kernel");
 const { startServer } = await import("../src/server.ts");
 const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
 const { _setForTest: setRegistry } = await import("../src/registry.ts");
@@ -167,7 +167,7 @@ for (const plugin of [false, true]) test(`memory tool rounds isolate state and m
         assert.ok(!workerWire.includes("History 1:"), "inherited originals stay folded");
         assert.equal(prefixAffinity.peekChain(childId), undefined, "workers must not become resume-parent candidates");
         for (const block of child.state.blocks.filter((b) => b.active)) {
-            for (const raw of block.effectiveMessageIds) assert.equal(child.state.messageRefs.byRaw[raw], parent.state.messageRefs.byRaw[raw]);
+            for (const raw of blockCoveredRawIds(child.state, block)) assert.equal(child.state.messageRefs.byRaw[raw], parent.state.messageRefs.byRaw[raw]);
         }
         worker.push(
             { role: "assistant", content: null, tool_calls: [{ id: "read-memory", type: "function", function: { name: "Read", arguments: '{"path":"memory.md"}' } }] },

@@ -1,4 +1,4 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, isRenderedSummaryMessage, parseStoredPlaceholder, prune } from "acp-kernel";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, blockCoveredRawIds, countMessageTokens, isRenderedSummaryMessage, parseStoredPlaceholder, prune } from "acp-kernel";
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
@@ -2003,8 +2003,8 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             }
             const rawIds = new Set(prefix.map((m) => m.rawId));
             const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
-            const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && !b.effectiveMessageIds.every((id) => rawIds.has(id)));
-            const blocks = parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => rawIds.has(id)));
+            const crossing = parent.state.blocks.filter((b) => { const c = blockCoveredRawIds(parent.state, b); return [...c].some((id) => rawIds.has(id)) && ![...c].every((id) => rawIds.has(id)); });
+            const blocks = parent.state.blocks.filter((b) => { const c = blockCoveredRawIds(parent.state, b); return c.size > 0 && [...c].every((id) => rawIds.has(id)); });
             const blockIds = new Set(blocks.map((b) => b.blockId));
             const expandedChildren = new Set(crossing.flatMap((b) => b.directBlockIds));
             for (const b of [...blocks, ...crossing]) {

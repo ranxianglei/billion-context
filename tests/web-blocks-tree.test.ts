@@ -26,8 +26,10 @@ function mkBlock(
     blockId: string,
     tier: number,
     summary: string,
-    direct: string[],
-    effective: string[],
+    // #9062: coverage is the rid interval [startSeq, endSeq] in 1-based ledger
+    // space (resolved against the live messageRefs.byRaw); omitted = covers
+    // nothing (no msgid-list fallback).
+    coverage?: [number, number],
     kids: string[] = [],
     span?: [string, string],
 ): CompressionBlock {
@@ -36,8 +38,7 @@ function mkBlock(
         runId: "run-1",
         tier: tier as CompressionBlock["tier"],
         summary,
-        directMessageIds: direct,
-        effectiveMessageIds: effective,
+        ...(coverage ? { startSeq: coverage[0], endSeq: coverage[1] } : {}),
         directBlockIds: kids,
         compressedTokens: 1000 * tier,
         createdAt: 1_700_000_000_000 - 1000 * tier,
@@ -58,9 +59,15 @@ function seedSession(id: string, blocks: CompressionBlock[]): ReturnType<typeof 
 }
 
 test("#3917: detail carries fold-parent links and summary accounting for the tree", async () => {
-    const t1 = mkBlock("b1", 1, "## T1 summary\n- point one", ["rm1", "rm2"], ["rm1", "rm2"], [], ["m00001", "m00002"]);
-    const t2 = mkBlock("b2", 2, "T2 summary", ["rm3"], ["rm1", "rm2", "rm3"], ["b1"], ["m00001", "m00003"]);
-    seedSession("tree-1", [t1, t2]);
+    const t1 = mkBlock("b1", 1, "## T1 summary\n- point one", [1, 2], [], ["m00001", "m00002"]);
+    const t2 = mkBlock("b2", 2, "T2 summary", [1, 3], ["b1"], ["m00001", "m00003"]);
+    const s = seedSession("tree-1", [t1, t2]);
+    // #9062: coverage resolves through the live ref map; rm1/rm2/rm3 carry
+    // refs m00001..m00003 (ledger seqs 1..3).
+    s.state.messageRefs = {
+        byRaw: { rm1: "m00001", rm2: "m00002", rm3: "m00003" },
+        byRef: { m00001: "rm1", m00002: "rm2", m00003: "rm3" },
+    };
     _resetDiskCacheForTest();
     const d = await buildSessionDetail("tree-1");
     assert.ok(d, "live session resolves");
@@ -80,7 +87,7 @@ test("#3917: detail carries fold-parent links and summary accounting for the tre
 });
 
 test("#3917: buildBlockContent serves one/full views and reports honest misses", async () => {
-    const s = seedSession("tree-content", [mkBlock("b1", 1, "s", ["m1"], ["m1"])]);
+    const s = seedSession("tree-content", [mkBlock("b1", 1, "s", [1, 1])]);
     s.blockContents.set("b1", { one: { text: "one-body", count: 1 }, full: { text: "full-body-longer", count: 3 } });
 
     const one = await buildBlockContent("tree-content", "b1", "one");
@@ -100,12 +107,12 @@ test("#3917: buildBlockContent serves one/full views and reports honest misses",
     assert.deepEqual(await buildBlockContent("tree-content", "missing", "one"), { ok: false, reason: "unknown-block" });
     assert.deepEqual(await buildBlockContent("no-such-session", "b1", "one"), { ok: false, reason: "unknown-session" });
 
-    s.state.blocks.push(mkBlock("b2", 1, "no snapshot", [], []));
+    s.state.blocks.push(mkBlock("b2", 1, "no snapshot", undefined, []));
     assert.deepEqual(await buildBlockContent("tree-content", "b2", "one"), { ok: false, reason: "no-content-snapshot" });
 });
 
 test("#3917: an oversized block truncates at the byte cap and still reports the full size", async () => {
-    const s = seedSession("tree-big", [mkBlock("b1", 1, "s", ["m1"], ["m1"])]);
+    const s = seedSession("tree-big", [mkBlock("b1", 1, "s", [1, 1])]);
     const huge = "x".repeat(2 * 1024 * 1024 + 64);
     s.blockContents.set("b1", { one: { text: huge, count: 9 }, full: { text: huge, count: 9 } });
     const r = await buildBlockContent("tree-big", "b1", "full");
@@ -117,10 +124,11 @@ test("#3917: an oversized block truncates at the byte cap and still reports the 
 });
 
 test("#3917: a block stored before directBlockIds existed neither throws nor nests", async () => {
-    const legacy = mkBlock("b1", 1, "s", ["m1"], ["m1"]);
+    // #9062: a block stored before directBlockIds existed carried no msgid-list
+    // coverage fields (gone from CompressionBlock entirely) and no rid interval,
+    // so its coverage resolves to nothing.
+    const legacy = mkBlock("b1", 1, "s");
     delete (legacy as { directBlockIds?: string[] }).directBlockIds;
-    delete (legacy as { effectiveMessageIds?: string[] }).effectiveMessageIds;
-    delete (legacy as { directMessageIds?: string[] }).directMessageIds;
     seedSession("tree-legacy", [legacy]);
     _resetDiskCacheForTest();
     const d = await buildSessionDetail("tree-legacy");
@@ -134,7 +142,7 @@ test("#3917: a block stored before directBlockIds existed neither throws nor nes
 });
 
 test("#3917: message leaves name each folded message and serve its text lazily", async () => {
-    const s = seedSession("tree-msgs", [mkBlock("b1", 1, "s", ["rm1", "rm2"], ["rm1", "rm2"])]);
+    const s = seedSession("tree-msgs", [mkBlock("b1", 1, "s", [1, 2])]);
     s.state.messageRefs = { byRaw: { rm1: "m00001", rm2: "m00002" }, byRef: { m00001: "rm1", m00002: "rm2" } };
     s.lastMessages = [
         { id: "rm1", role: "user", contentType: "text", text: "hello   there\nworld" },
@@ -171,7 +179,7 @@ for (const [name, text, preview] of [
     ["existing lone surrogate", "x".repeat(109) + "\ud800tail", "x".repeat(109) + "\ud800…"],
 ] as const) {
     test(`message preview preserves ${name}`, async () => {
-        const s = seedSession("preview-boundary", [mkBlock("b1", 1, "summary", ["rm1"], ["rm1"])]);
+        const s = seedSession("preview-boundary", [mkBlock("b1", 1, "summary", [1, 1])]);
         s.state.messageRefs = { byRaw: { rm1: "m00001" }, byRef: { m00001: "rm1" } };
         s.lastMessages = [{ id: "rm1", role: "tool", contentType: "text", text }];
         const detail = await buildSessionDetail(s.id);
@@ -182,7 +190,7 @@ for (const [name, text, preview] of [
 }
 
 test("#3917: a folded message the host pruned reports a miss instead of a guess", async () => {
-    const s = seedSession("tree-pruned", [mkBlock("b1", 1, "s", ["rm1"], ["rm1"])]);
+    const s = seedSession("tree-pruned", [mkBlock("b1", 1, "s", [1, 1])]);
     s.state.messageRefs = { byRaw: { rm1: "m00001" }, byRef: { m00001: "rm1" } };
     s.lastMessages = [];
     _resetDiskCacheForTest();
@@ -195,7 +203,7 @@ test("#3917: a folded message the host pruned reports a miss instead of a guess"
 });
 
 test("frozen-snapshot hydration: a leaf block's pruned messages re-align by position", async () => {
-    const s = seedSession("tree-snap", [mkBlock("b1", 1, "s", ["rm1", "rm2", "rm3"], ["rm1", "rm2", "rm3"])]);
+    const s = seedSession("tree-snap", [mkBlock("b1", 1, "s", [1, 3])]);
     s.state.messageRefs = { byRaw: { rm1: "m00001", rm2: "m00002", rm3: "m00003" }, byRef: { m00001: "rm1", m00002: "rm2", m00003: "rm3" } };
     s.lastMessages = [];
     // collectBlockContent's full view: [role] (or [role • toolName]) header
@@ -237,7 +245,7 @@ for (const [label, text] of [
     for (const at of [0, 1, 2]) {
         test(`frozen snapshot preserves ${label} at message ${at + 1}`, async () => {
             const ids = ["raw-1", "raw-2", "raw-3"];
-            const block = mkBlock("b1", 1, "summary", ids, ids);
+            const block = mkBlock("b1", 1, "summary", [1, 3]);
             const session = seedSession(`snapshot-${label}-${at}`, [block]);
             session.state.messageRefs = {
                 byRaw: { "raw-1": "m00001", "raw-2": "m00002", "raw-3": "m00003" },
@@ -245,6 +253,7 @@ for (const [label, text] of [
             };
             const originals: CoreMessage[] = ids.map((id, index) => ({
                 id,
+                ledgerSeq: index + 1,
                 role: index === 1 ? "assistant" : "user",
                 contentType: "text",
                 text: index === at ? text : `neighbor ${index + 1}`,
@@ -269,12 +278,12 @@ for (const [label, text] of [
 
 for (const leading of ["", "\n", "\n\n"]) {
     test(`frozen snapshot keeps ${leading.length} leading blank lines around its ref marker`, async () => {
-        const block = mkBlock("b1", 1, "summary", ["raw"], ["raw"]);
+        const block = mkBlock("b1", 1, "summary", [1, 1]);
         const session = seedSession(`snapshot-marker-${leading.length}`, [block]);
         session.state.messageRefs = { byRaw: { raw: "m00001" }, byRef: { m00001: "raw" } };
         const text = leading + '\x3cacp dir="req" tokens="2" type="text"\x3em00001\x3c/acp\x3e\n\n body\n\n';
         const full = collectBlockContent(session.state, block, [
-            { id: "raw", role: "user", contentType: "text", text },
+            { id: "raw", ledgerSeq: 1, role: "user", contentType: "text", text },
         ], { full: true });
         session.blockContents.set(block.blockId, { one: null, full });
         session.lastMessages = [];
@@ -289,7 +298,7 @@ for (const leading of ["", "\n", "\n\n"]) {
 test("frozen-snapshot hydration refuses a partial, shifted or non-leaf parse", async () => {
     // Count mismatch: the snapshot captured only 2 of the block's 3 messages
     // (host pruned the third before capture) — no half-alignment allowed.
-    const s = seedSession("tree-snap-short", [mkBlock("b1", 1, "s", ["rm1", "rm2", "rm3"], ["rm1", "rm2", "rm3"])]);
+    const s = seedSession("tree-snap-short", [mkBlock("b1", 1, "s", [1, 3])]);
     s.state.messageRefs = { byRaw: { rm1: "m00001", rm2: "m00002", rm3: "m00003" }, byRef: { m00001: "rm1", m00002: "rm2", m00003: "rm3" } };
     s.lastMessages = [];
     s.blockContents.set("b1", { one: null, full: { text: "[user]\nfirst\n\n[assistant]\nsecond", count: 2 } });
@@ -310,7 +319,7 @@ test("frozen-snapshot hydration refuses a partial, shifted or non-leaf parse", a
     // m00001–m00002 does NOT arithmetically anchor item 0 (2 − 1 = 1 ≠ 0), so
     // this case exercises the legacy current-ref pin, not the restamp-proof
     // arithmetic anchor.
-    const s2 = seedSession("tree-snap-shift", [mkBlock("b1", 1, "s", ["rm1", "rm2"], ["rm1", "rm2"], [], ["m00001", "m00002"])])
+    const s2 = seedSession("tree-snap-shift", [mkBlock("b1", 1, "s", [1, 2], [], ["m00001", "m00002"])])
     s2.state.messageRefs = { byRaw: { rm1: "m00001", rm2: "m00002" }, byRef: { m00001: "rm1", m00002: "rm2" } };
     s2.lastMessages = [];
     s2.blockContents.set("b2", { one: null, full: { text: "unused", count: 0 } });
@@ -326,7 +335,13 @@ test("frozen-snapshot hydration refuses a partial, shifted or non-leaf parse", a
 
     // Non-leaf span (direct \u2260 effective): children live inside the full
     // text, so position means nothing — stays a miss even when counts look right.
-    const s3 = seedSession("tree-snap-nonleaf", [mkBlock("b1", 2, "s", ["rm1"], ["rm1", "rm2"])]);
+    // #9062: a child block bc covers rm2, so the direct coverage of b1 is
+    // rm1 only -- direct is a strict subset of effective, pinless => non-leaf
+    // => rm1 stays an honest miss.
+    const s3 = seedSession("tree-snap-nonleaf", [
+        mkBlock("b1", 2, "s", [1, 2], ["bc"]),
+        mkBlock("bc", 1, "child", [2, 2]),
+    ]);
     s3.state.messageRefs = { byRaw: { rm1: "m00001", rm2: "m00002" }, byRef: { m00001: "rm1", m00002: "rm2" } };
     s3.lastMessages = [];
     s3.blockContents.set("b1", { one: null, full: { text: "[user]\nonly direct\n\n[assistant]\nchild message", count: 2 } });
@@ -341,7 +356,7 @@ test("frozen-snapshot hydration anchors on markers when the host pruned a messag
     // host pruned the first one before capture). The ACP marker in item 0 pins
     // it to the SECOND ref — the leading segment no longer balances (m00001
     // stays an honest miss) but the tail balances and zips positionally.
-    const s = seedSession("tree-snap-anchor", [mkBlock("b1", 1, "s", ["rm1", "rm2", "rm3", "rm4"], ["rm1", "rm2", "rm3", "rm4"])]);
+    const s = seedSession("tree-snap-anchor", [mkBlock("b1", 1, "s", [1, 4])]);
     s.state.messageRefs = { byRaw: { rm1: "m00001", rm2: "m00002", rm3: "m00003", rm4: "m00004" }, byRef: { m00001: "rm1", m00002: "rm2", m00003: "rm3", m00004: "rm4" } };
     s.lastMessages = [];
     s.blockContents.set("b1", {
@@ -369,7 +384,7 @@ test("frozen-snapshot hydration: restamp-proof arithmetic anchor recovers a renu
     // the frozen span m00001–m00003 was written WITH the markers, so
     // `frozenNumber − spanStart === snapshot position` still holds for every
     // marker, and the whole block zips positionally.
-    const s = seedSession("tree-snap-restamp", [mkBlock("b1", 1, "s", ["ra", "rb", "rc"], ["ra", "rb", "rc"], [], ["m00001", "m00003"])]) ;
+    const s = seedSession("tree-snap-restamp", [mkBlock("b1", 1, "s", [90001, 90003], [], ["m00001", "m00003"])]) ;
     s.state.messageRefs = { byRaw: { ra: "m90001", rb: "m90002", rc: "m90003" }, byRef: { m90001: "ra", m90002: "rb", m90003: "rc" } };
     s.lastMessages = [];
     s.blockContents.set("b1", {
@@ -399,7 +414,7 @@ test("frozen-snapshot hydration: arithmetic beats a coincidental current-ref mat
     // position 0) proves item 0 IS the marked message — the coincidental
     // dref[1] number match must not steal the pin (a legacy pin (0,1) would
     // leave both outer rows missing instead).
-    const s = seedSession("tree-snap-trap", [mkBlock("b1", 1, "s", ["ra", "rb", "rc"], ["ra", "rb", "rc"], [], ["m00002", "m00004"])]) ;
+    const s = seedSession("tree-snap-trap", [mkBlock("b1", 1, "s", [90001, 90003], [], ["m00002", "m00004"])]) ;
     s.state.messageRefs = { byRaw: { ra: "m90001", rb: "m90002", rc: "m90003" }, byRef: { m90001: "ra", m90002: "rb", m90003: "rc" } };
     s.lastMessages = [];
     s.blockContents.set("b1", {
@@ -422,7 +437,7 @@ test("frozen-snapshot hydration: a marker proving neither anchor rejects the who
     // m00001–m00003 — the frozen context mixed in foreign messages. No part of
     // the block may be served (two-sided assertion: hydrated preview AND
     // click-to-open both stay honest misses).
-    const s = seedSession("tree-snap-foreign", [mkBlock("b1", 1, "s", ["ra", "rb"], ["ra", "rb"], [], ["m00001", "m00003"])]) ;
+    const s = seedSession("tree-snap-foreign", [mkBlock("b1", 1, "s", [90001, 90002], [], ["m00001", "m00003"])]) ;
     s.state.messageRefs = { byRaw: { ra: "m90001", rb: "m90002" }, byRef: { m90001: "ra", m90002: "rb" } };
     s.lastMessages = [];
     s.blockContents.set("b1", {
@@ -442,8 +457,8 @@ test("frozen-snapshot hydration: a marker proving neither anchor rejects the who
 test("#4173: the live tree endpoint ships ids/tiers/edges/spans — no summaries", async () => {
     // #4173 review: nodes label their covered message span; non-monotonic
     // stored spans are canonicalized ascending before leaving the server.
-    const t1 = mkBlock("b1", 1, "## T1 summary\n- point one", ["rm1"], ["rm1"], [], ["m00010", "m00005"]);
-    const t2 = mkBlock("b2", 2, "T2 summary", ["rm3"], ["rm1", "rm3"], ["b1"], ["m00001", "m00030"]);
+    const t1 = mkBlock("b1", 1, "## T1 summary\n- point one", [1, 1], [], ["m00010", "m00005"]);
+    const t2 = mkBlock("b2", 2, "T2 summary", [1, 1], ["b1"], ["m00001", "m00030"]);
     seedSession("tree-live", [t1, t2]);
     const tree = await buildSessionTree("tree-live");
     assert.ok(tree);

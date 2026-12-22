@@ -29,23 +29,11 @@ export function withoutTurnSeparators<T extends { id?: string }>(messages: T[]):
     return messages.some(isSep) ? messages.filter((m) => !isSep(m)) : messages;
 }
 
-/** #2627: strip turn-separator ids from block coverage IN PLACE (load-time heal
- *  of persisted state + post-commit scrub). Returns how many ids were removed;
- *  0 means the state was already clean. */
-export function scrubTurnSeparatorIds(
-    blocks: ReadonlyArray<{ directMessageIds?: string[]; effectiveMessageIds?: string[] }>,
-): number {
-    let removed = 0;
-    for (const block of blocks) {
-        for (const key of ["directMessageIds", "effectiveMessageIds"] as const) {
-            const ids = block[key];
-            if (!ids) continue;
-            const kept = ids.filter((id) => !isResponsesTurnSeparatorId(id));
-            if (kept.length !== ids.length) {
-                removed += ids.length - kept.length;
-                block[key] = kept;
-            }
-        }
-    }
-    return removed;
+/** #2627 (RETIRED by #9062): used to strip outbound-only turn-separator ids
+ *  from block coverage in place. #9062 made the rid interval [startSeq,
+ *  endSeq] the sole coverage record — blocks no longer carry id lists, so
+ *  there is nothing left to scrub. Kept as a no-op for the hydration/stream
+ *  seams (and their existing callers); returns 0 (nothing removed). */
+export function scrubTurnSeparatorIds(_blocks: ReadonlyArray<object>): number {
+    return 0;
 }

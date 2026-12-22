@@ -7,7 +7,7 @@ function search(summary: string, query: string): string {
     const state = createInitialState();
     const block: CompressionBlock = {
         blockId: "b-unicode", runId: "test", tier: 1, topic: "Evidence", summary,
-        directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 0, createdAt: 0, survivedCount: 0, generation: "young", active: true,
     };
     state.blocks.push(block);

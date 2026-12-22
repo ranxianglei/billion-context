@@ -33,7 +33,7 @@ test("bili export lists sessions and renders a handoff doc with summaries and or
     s.state.blocks.push({
         blockId: "b0", runId: "r0", tier: 1, topic: "auth debug",
         summary: "Debugged the auth flow; root cause was a stale token in config.ts:12.",
-        directMessageIds: ["m1", "m2"], effectiveMessageIds: ["m1", "m2"], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 4200, createdAt: Date.now(), survivedCount: 2, generation: "young", active: true,
     });
     cacheBlockContent(s, "b0", {

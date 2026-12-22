@@ -245,9 +245,7 @@ test("#8312-R3: a pre-#8312 row (no `block` field) still reads without throwing 
             blockId: "legacy1",
             snapshot: {
                 tier: 1,
-                startMsgid: "m1",
                 startSeq: 1,
-                endMsgid: "m2",
                 endSeq: 2,
                 supersedesBlockId: null,
                 active: true,
@@ -256,8 +254,6 @@ test("#8312-R3: a pre-#8312 row (no `block` field) still reads without throwing 
                 full: JSON.stringify({ text: "legacy full", count: 1 }),
                 summaryText: "legacy summary",
                 runId: "run-old",
-                effectiveMessageIds: ["m1"],
-                directMessageIds: ["m1"],
                 directBlockIds: [],
                 compressedTokens: 10,
                 createdAt: 500,

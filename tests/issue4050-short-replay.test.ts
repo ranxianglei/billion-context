@@ -124,7 +124,8 @@ for (const scenario of ["isolated-normalized", "short-exact", "short-normalized"
             assert.equal(session.state.blocks.length, 1);
             assert.ok(session.state.blocks[0].active);
             const baselineWireBytes = Buffer.byteLength(calls.at(-1)!.body);
-            const before = session.state.blocks[0].effectiveMessageIds.slice();
+            // #9062: coverage is the rid interval — snapshot the interval, not an id list.
+            const before = { startSeq: session.state.blocks[0].startSeq, endSeq: session.state.blocks[0].endSeq };
             let activeAfterShort: number | null = null;
             if (scenario.startsWith("short-")) {
                 const short = Array.from({ length: 3 }, (_, i) => ({
@@ -144,7 +145,7 @@ for (const scenario of ["isolated-normalized", "short-exact", "short-normalized"
             const result = {
                 scenario, activeAfterShort, retainedBlocks: session.state.blocks.length,
                 finalActiveBlocks: session.state.blocks.filter(b => b.active).length,
-                coveredIdsChanged: JSON.stringify(before) !== JSON.stringify(session.state.blocks[0]?.effectiveMessageIds),
+                coveredIdsChanged: JSON.stringify(before) !== JSON.stringify(session.state.blocks[0] ? { startSeq: session.state.blocks[0].startSeq, endSeq: session.state.blocks[0].endSeq } : null),
                 summaryOnWire: wire.includes("Compressed main history: seven early turns"),
                 foldedAssistantOriginalOnWire: wire.includes("UNIQUE_1_stable_text"),
                 baselineWireBytes, replayWireBytes: Buffer.byteLength(wire),

@@ -473,8 +473,10 @@ test("storage engine: CAS refcounts conserve shared content across deleteSession
                         runId: "r1",
                         tier: 1,
                         summary: "SHARED-SUMMARY-BODY",
-                        directMessageIds: ["raw1", "raw2"],
-                        effectiveMessageIds: ["raw1", "raw2"],
+                        // #9062: the msgid-list coverage fields are retired.
+                        // This fixture only exercises CAS content interning
+                        // (no ledger positions exist), so the block honestly
+                        // carries NO interval — it covers nothing.
                         directBlockIds: [],
                         compressedTokens: 100,
                         createdAt: 1_500,

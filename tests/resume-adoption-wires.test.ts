@@ -5,7 +5,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { defaultConfig } from "acp-kernel";
+import { defaultConfig, blockCoveredRawIds } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { listSessions } from "../src/session.ts";
@@ -310,7 +310,9 @@ test("responses wire: identified resume inherits refs, blocks and lineage (#1853
         assert.ok(parent, "parent session must exist");
         const parentRefs = { ...parent.state.messageRefs.byRaw };
         const activeBlocks = parent.state.blocks.filter((b) => b.active);
-        const coveredRawIds = new Set(activeBlocks.flatMap((b) => b.effectiveMessageIds));
+        // #9062: coverage is the rid interval; resolve each active parent block's covered
+        // raw ids through the kernel ref map instead of the retired msgid list.
+        const coveredRawIds = new Set(activeBlocks.flatMap((b) => [...blockCoveredRawIds(parent.state, b)]));
         const parentBlockIds = activeBlocks.map((b) => b.blockId);
         assert.ok(Object.keys(parentRefs).length >= 5, "parent must have assigned refs");
         assert.ok(parentBlockIds.length >= 1, `parent must have folded a block (got ${parentBlockIds.length})`);
@@ -424,7 +426,9 @@ test("google wire: identified resume inherits refs, blocks and lineage (#1853)",
         assert.ok(parent, "parent session must exist");
         const parentRefs = { ...parent.state.messageRefs.byRaw };
         const activeBlocks = parent.state.blocks.filter((b) => b.active);
-        const coveredRawIds = new Set(activeBlocks.flatMap((b) => b.effectiveMessageIds));
+        // #9062: coverage is the rid interval; resolve each active parent block's covered
+        // raw ids through the kernel ref map instead of the retired msgid list.
+        const coveredRawIds = new Set(activeBlocks.flatMap((b) => [...blockCoveredRawIds(parent.state, b)]));
         const parentBlockIds = activeBlocks.map((b) => b.blockId);
         assert.ok(Object.keys(parentRefs).length >= 5, "parent must have assigned refs");
         assert.ok(parentBlockIds.length >= 1, `parent must have folded a block (got ${parentBlockIds.length})`);

@@ -278,9 +278,13 @@ test("render handles a fold covering 150000 rows without a function-argument lim
         t.mock.method(h.store, "unifiedTailViewRows", () => rows);
         t.mock.method(h.store, "unifiedTailSeqs", () => rows.map((row) => row.seq));
         const session = getSession(conv);
+        // #9062: fold coverage is a ledger interval, not an id list. The covered
+        // rows sit at ledger positions 1,3,…,2*count-1 (row seq = i*2 → ledgerSeq
+        // = i*2+1); the interval [1, 2*count-1] attests exactly that span. The
+        // tail row (i=count, ledgerSeq 2*count+1) falls outside it.
         (session.state.blocks as unknown[]).push({
             blockId: "large", active: true,
-            effectiveMessageIds: [...rows.slice(0, count).map((row) => row.msgId).reverse(), "outside-view"],
+            startSeq: 1, endSeq: 2 * count - 1,
         });
         const rendered = await h.render({ conversationId: conv, untilSeq: count + 1 });
         assert.equal(rendered.status, 200, JSON.stringify(rendered.body));
@@ -288,7 +292,10 @@ test("render handles a fold covering 150000 rows without a function-argument lim
         assert.equal(output.appliedSeq, count + 1);
         assert.deepEqual(output.messages.flatMap((message) => message.content.map((part) => part.text)), ["", "uncovered tail"]);
 
-        rows = [{ ...rows[count]!, seq: 0 }];
+        // The fold's interval [1, 2*count-1] resolves against NO row in this
+        // single-row window (the tail sits at ledgerSeq 2*count+1, outside the
+        // interval), so the block is skipped and its row stays live-visible.
+        rows = [rows[count]!];
         const unresolved = await h.render({ conversationId: conv, untilSeq: 1 });
         assert.equal(unresolved.status, 200);
         const unchanged = unresolved.body as { messages: { content: { text?: string }[] }[] };

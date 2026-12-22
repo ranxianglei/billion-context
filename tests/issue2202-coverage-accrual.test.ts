@@ -38,14 +38,23 @@ const shadowedPass = (): CoreMessage[] =>
     Array.from({ length: 12 }, (_, i) => mk(`sh${i}`, `post-shadow turn index ${i} padding words`));
 
 function materializeFold(session: Session, at: number): void {
+    // #9062: a block's coverage is its rid interval [startSeq, endSeq], not a
+    // msgid list. Build the kernel ref map (byRaw: message.id -> "mNNNNN") and
+    // give the block the interval over those refs so blockCoveredRawIds resolves
+    // the covered set the way it does for real kernel state.
+    const ids = [...COVERED];
+    const byRaw: Record<string, string> = {};
+    ids.forEach((id, i) => { byRaw[id] = `m${String(i + 1).padStart(5, "0")}`; });
     const b = {
         active: true,
         blockId: "b1",
         createdAt: at,
         compressedTokens: 5000,
         summary: "s".repeat(400),
-        effectiveMessageIds: [...COVERED],
+        startSeq: 1,
+        endSeq: ids.length,
     } as never;
+    session.state.messageRefs.byRaw = byRaw;
     // Production shape: applyRanges writes the kernel state back, so the block
     // is IN session.state.blocks by the time the next pass reconciles.
     session.state.blocks.push(b);
@@ -116,14 +125,20 @@ const dropSwitchedPass = (): CoreMessage[] => [
 ];
 
 function materializeDropFold(session: Session, at: number): void {
+    // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+    const ids = [...DROP_TEXT, ...DROP_REASONING];
+    const byRaw: Record<string, string> = {};
+    ids.forEach((id, i) => { byRaw[id] = `m${String(i + 1).padStart(5, "0")}`; });
     const b = {
         active: true,
         blockId: "b1",
         createdAt: at,
         compressedTokens: 5000,
         summary: "s".repeat(400),
-        effectiveMessageIds: [...DROP_TEXT, ...DROP_REASONING],
+        startSeq: 1,
+        endSeq: ids.length,
     } as never;
+    session.state.messageRefs.byRaw = byRaw;
     session.state.blocks.push(b);
     recordCacheFoldsFromBlocks(session, [b], { V: 10000, Vp: 2000 });
 }

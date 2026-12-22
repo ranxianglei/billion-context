@@ -89,9 +89,12 @@ function once0(server: { once: (e: string, cb: () => void) => void }): Promise<v
 }
 
 
-function plantBlock(conv: string, coveredIds: string[]): void {
+// #9062: block coverage is the ledger rid interval (1-based; render sets
+// message.ledgerSeq = row.seq + 1). Covering rows[0]/rows[1] (table seq
+// 0-1) = ledger interval [1, 2].
+function plantBlock(conv: string, startSeq: number, endSeq: number): void {
     const session = getSession(conv);
-    (session.state.blocks as unknown[]).push({ blockId: "b_tail", active: true, effectiveMessageIds: coveredIds });
+    (session.state.blocks as unknown[]).push({ blockId: "b_tail", active: true, startSeq, endSeq });
 }
 
 function textBlocks(body: unknown): string[] {
@@ -118,7 +121,7 @@ test("#4732: a fold covering the window's last rows keeps its anchor at the tail
         // placeholder system rows that the wire codec merges into the
         // neighboring user turn as an empty text block; the corpus texts are
         // never empty, so empty text blocks ARE anchors here.
-        plantBlock(CONV, [rows[0]!.msgId, rows[1]!.msgId]);
+        plantBlock(CONV, 1, 2);
         const mid = await h.render({ conversationId: CONV, untilSeq: 3 });
         assert.equal(mid.status, 200, JSON.stringify(mid.body));
         const midTexts = textBlocks(mid.body);
@@ -129,7 +132,7 @@ test("#4732: a fold covering the window's last rows keeps its anchor at the tail
         // Fold covers ALL rows (anchor scan finds no row after maxCover):
         // the anchor must land at the tail, not vanish.
         const session = getSession(CONV);
-        (session.state.blocks as unknown[]).push({ blockId: "b_full", active: true, effectiveMessageIds: [rows[0]!.msgId, rows[1]!.msgId, rows[2]!.msgId] });
+        (session.state.blocks as unknown[]).push({ blockId: "b_full", active: true, startSeq: 1, endSeq: 3 });
         const tail = await h.render({ conversationId: CONV, untilSeq: 3 });
         assert.equal(tail.status, 200, JSON.stringify(tail.body));
         const tailTexts = textBlocks(tail.body);

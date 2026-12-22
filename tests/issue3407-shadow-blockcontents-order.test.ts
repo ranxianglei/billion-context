@@ -55,8 +55,6 @@ function mkBlock(blockId: string, summary: string): CompressionBlock {
         runId: `run_${blockId}`,
         tier: 1,
         summary,
-        directMessageIds: [],
-        effectiveMessageIds: [],
         directBlockIds: [],
         compressedTokens: 100,
         createdAt: 1_500,

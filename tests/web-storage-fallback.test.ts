@@ -15,14 +15,17 @@ process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_SESSIONS_DIR = mkdtempSync(path.join(tmpdir(), "bili-web-fallback-sess-"));
 process.env.BILI_CONFIG_FILE = path.join(mkdtempSync(path.join(tmpdir(), "bili-web-fallback-cfg-")), "no-config.json");
 
-function mkBlock(blockId: string, direct: string[], effective: string[]): CompressionBlock {
+function mkBlock(blockId: string, startSeq: number, endSeq: number): CompressionBlock {
     return {
         blockId,
         runId: "run-1",
         tier: 1 as CompressionBlock["tier"],
         summary: "s",
-        directMessageIds: direct,
-        effectiveMessageIds: effective,
+        // #9062: a block's coverage is its rid interval [startSeq, endSeq] in
+        // 1-based ref space (resolved against the live messageRefs.byRaw by
+        // blockCoveredRawIds); the retired msgid-list fields are gone.
+        startSeq,
+        endSeq,
         directBlockIds: [],
         compressedTokens: 1000,
         createdAt: 1_700_000_000_000,
@@ -36,7 +39,9 @@ test("#4738: messages pruned from the resident window hydrate previews + full te
     _resetSessionsForTest();
     const s = getSession("fallback-msgs", { protocol: "openai" });
     s.state = createInitialState();
-    s.state.blocks = [mkBlock("b1", ["rm1", "rm2", "rm3"], ["rm1", "rm2", "rm3"])];
+    // rm1/rm2/rm3 carry refs m00001/m00002/m00099 → ref indices 1/2/99, so the
+    // covering interval is [1, 99].
+    s.state.blocks = [mkBlock("b1", 1, 99)];
     s.state.messageRefs = {
         byRaw: { rm1: "m00001", rm2: "m00002", rm3: "m00099" },
         byRef: { m00001: "rm1", m00002: "rm2", m00099: "rm3" },
@@ -92,7 +97,7 @@ test("#4738 fail-open: with no unified store the pruned leaf stays an honest mis
     _resetSessionsForTest();
     const s = getSession("fallback-miss", { protocol: "openai" });
     s.state = createInitialState();
-    s.state.blocks = [mkBlock("b1", ["rm1"], ["rm1"])];
+    s.state.blocks = [mkBlock("b1", 1, 1)];
     s.state.messageRefs = { byRaw: { rm1: "m00001" }, byRef: { m00001: "rm1" } };
     s.lastMessages = [];
     s.blockContents = new LazyBlockContents("fallback-miss", {}, () => null);
@@ -112,7 +117,9 @@ test("#6029: leaves whose live ref was restamped onto a fresh number still hydra
     _resetSessionsForTest();
     const s = getSession("restamp-msgs", { protocol: "openai" });
     s.state = createInitialState();
-    const block = mkBlock("b1", ["rm1", "rm2", "rm3"], ["rm1", "rm2", "rm3"]);
+    // #9062: after the restamp below, rm1/rm2/rm3/rm4 carry ref indices
+    // 1/1503/1504/1505, so the covering interval is [1, 1505].
+    const block = mkBlock("b1", 1, 1505);
     s.state.blocks = [block];
     // Seed-time state: refs are ALIGNED with position (ref_num == seq+1), exactly
     // as ingest records them.
@@ -144,8 +151,8 @@ test("#6029: leaves whose live ref was restamped onto a fresh number still hydra
         byRaw: { rm1: "m00001", rm2: "m01503", rm3: "m01504", rm4: "m01505" },
         byRef: { m00001: "rm1", m01503: "rm2", m01504: "rm3", m01505: "rm4" },
     };
-    block.directMessageIds.push("rm4");
-    block.effectiveMessageIds.push("rm4");
+    // #9062: rm4 (ref index 1505) falls inside the block's [1, 1505] interval,
+    // so no coverage list needs extending — it was never stored → honest miss.
     s.lastMessages = []; // everything now needs storage hydration
     _resetDiskCacheForTest();
     try {

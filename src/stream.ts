@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { blockCoveredIds, blockCoveredRawIds, collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -739,7 +739,7 @@ export function blockCoverageTimes(block: CompressionBlock, state: CompressionSt
         if (!id || covered.has(id)) return;
         covered.set(id, stamps[id]);
     };
-    for (const id of block.effectiveMessageIds) consider(id);
+    for (const id of blockCoveredRawIds(state, block)) consider(id);
     consider(block.startRef ? state.messageRefs.byRef[block.startRef] : undefined);
     consider(block.endRef ? state.messageRefs.byRef[block.endRef] : undefined);
     for (const ts of covered.values()) {
@@ -1042,9 +1042,8 @@ export function noVisibleContextRefusal(
     // yielded deliberately: the kernel then only re-records ids already dead
     // (#3302, idempotent) or skips unknown ones — it can never corrupt a live ref.
     const byRef = ctx.session.state.messageRefs?.byRef ?? {};
-    const coveredRawIds = new Set(
-        ctx.session.state.blocks.filter((b) => b.active).flatMap((b) => b.effectiveMessageIds),
-    );
+    const coveredRawIds = new Set<string>();
+    for (const b of ctx.session.state.blocks) if (b.active) for (const id of blockCoveredRawIds(ctx.session.state, b)) coveredRawIds.add(id);
     const unvouchable = ranges.some((r) => [r.startRef, r.endRef].some((ref) => {
         const parsed = parseBoundary(ref);
         if (!parsed || parsed.kind !== "message") return false;
@@ -1277,7 +1276,7 @@ function coveredRefRuns(state: CompressionState): Array<[number, number]> {
     const nums = new Set<number>();
     for (const block of state.blocks) {
         if (!block.active) continue;
-        for (const raw of block.effectiveMessageIds) {
+        for (const raw of blockCoveredRawIds(state, block)) {
             const ref = byRaw[raw];
             if (!ref) continue;
             const n = refToIndex(ref);
@@ -1595,17 +1594,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // folds add it, refolds preserve it, integrity withdrawals only touch
         // direct ids of the range being folded.
         {
-            const coveredAfter = new Set<string>();
-            for (const b of res.state.blocks) {
-                if (!b.active) continue;
-                for (const id of b.effectiveMessageIds) coveredAfter.add(id);
-            }
+            // #9062: coverage is the rid interval — a view message is covered when
+            // its ledgerSeq falls inside some active block's [startSeq, endSeq].
+            const view = ctx.compressMessages ?? ctx.messages;
+            const activeBefore = ctx.session.state.blocks.filter((b) => b.active);
+            const activeAfter = res.state.blocks.filter((b) => b.active);
+            const coversSeq = (blocks: CompressionBlock[], seq: number): boolean =>
+                blocks.some((b) => {
+                    const { startSeq, endSeq } = b;
+                    return typeof startSeq === "number" && typeof endSeq === "number" && seq >= startSeq && seq <= endSeq;
+                });
             const lostCoverage = new Set<string>();
-            for (const b of ctx.session.state.blocks) {
-                if (!b.active) continue;
-                for (const id of b.effectiveMessageIds) {
-                    if (!coveredAfter.has(id)) lostCoverage.add(id);
-                }
+            for (const m of view) {
+                const seq = m.ledgerSeq;
+                if (typeof seq !== "number") continue;
+                if (coversSeq(activeBefore, seq) && !coversSeq(activeAfter, seq)) lostCoverage.add(m.id);
             }
             if (lostCoverage.size > 0) {
                 const detail = ranges.map((rg) => `${rg.startRef}–${rg.endRef}`).join(", ");
@@ -1627,7 +1630,16 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const byRaw = res.state.messageRefs?.byRaw;
             let messagesById: Map<string, CoreMessage> | undefined;
             for (const b of res.state.blocks) {
-                if (beforeIds.has(b.blockId) || b.directMessageIds.length === 0) continue;
+                if (beforeIds.has(b.blockId)) continue;
+                // #9062: direct messages = the fold's rid interval minus consumed
+                // child-block coverage (children already noted their own images).
+                const coveredIds = [...blockCoveredIds(view, b)];
+                if (coveredIds.length === 0) continue;
+                const childCovered = new Set<string>();
+                for (const nid of b.directBlockIds) {
+                    const nb = res.state.blocks.find((x) => x.blockId === nid);
+                    if (nb) for (const id of blockCoveredIds(view, nb)) childCovered.add(id);
+                }
                 if (!messagesById) {
                     messagesById = new Map();
                     for (const message of view) {
@@ -1635,7 +1647,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     }
                 }
                 const notes: string[] = [];
-                for (const id of b.directMessageIds) {
+                for (const id of coveredIds) {
+                    if (childCovered.has(id)) continue;
                     const m = messagesById.get(id);
                     if (!m) continue;
                     notes.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
@@ -1939,7 +1952,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // old value (union == this fold); re-entering anchors stay reported
         // separately as anchor≈ below, so nothing double-counts.
         const coveredIds = new Set<string>();
-        for (const b of res.state.blocks) if (b.active) for (const id of b.effectiveMessageIds) coveredIds.add(id);
+        for (const b of res.state.blocks) if (b.active) for (const id of blockCoveredIds(ctx.messages, b)) coveredIds.add(id);
         let coveredTok = 0;
         let clientPruned = 0;
         for (const id of coveredIds) {

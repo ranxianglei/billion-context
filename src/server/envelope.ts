@@ -85,48 +85,15 @@ function reject(sessionId: string, fault: "envelope_reanchor" | "envelope_malfor
     throw new EnvelopeRejectError(sessionId, fault, detail);
 }
 
-/** Resolve an anchor msgid to its position in the live view. A live row
- *  matches directly; a fold may have retired it into a block, in which case
- *  the anchor maps to that block's summary carrier position. Returns the view
- *  index, or -1 when genuinely absent (never a false resolution). */
-function resolveAnchorIndex(
-    st: { egressBlockView?: (sessionId: string) => Map<string, EgressBlockSnapshot> } | null | undefined,
-    sessionId: string,
-    view: readonly { msgid: string }[],
-    anchorId: string,
-): number {
-    let idx = -1;
-    for (let i = 0; i < view.length; i++) if (view[i]!.msgid === anchorId) idx = i;
-    if (idx >= 0) return idx;
-    // Not a live row: it may have been folded into a block. Resolve the anchor
-    // to that block's summary carrier position in the live view.
-    if (!st || typeof st.egressBlockView !== "function") return idx;
-    let blocks: Map<string, EgressBlockSnapshot>;
-    try {
-        blocks = st.egressBlockView(sessionId);
-    } catch {
-        return idx;
-    }
-    for (const [blockId, snap] of blocks) {
-        if (snap.effectiveMessageIds?.includes(anchorId)) {
-            const summaryId = `acp_summary_${blockId}`;
-            for (let i = view.length - 1; i >= 0; i--) {
-                if (view[i]!.msgid === summaryId) return i;
-            }
-        }
-    }
-    return idx;
-}
-
-/** #8716: resolve an append anchor by its SERVER-ISSUED message number (rid).
- *  A live row carries the rid directly; a fold may have retired it, in which
- *  case the append-only flow log still holds the rid→msgid I-row, and that
- *  msgid resolves to the block's summary carrier exactly like the msgid path.
- *  Returns the view index, or -1 when genuinely absent (caller faults
- *  envelope_reanchor). A store without the rid lookup degrades to the direct
- *  answer — never a false resolution. */
+/** #8716/#9052/#9062: resolve an append anchor by its SERVER-ISSUED message
+ *  number (rid). A live row carries the rid directly; a fold may have retired
+ *  it, in which case the anchor resolves to the block whose rid interval
+ *  [startSeq, endSeq] contains it — the rid interval is the sole coverage
+ *  record (#9062), no msgid detour — returning that block's summary carrier
+ *  position. Returns the view index, or -1 when genuinely absent (caller
+ *  faults envelope_reanchor). */
 function resolveAnchorIndexByRid(
-    st: { egressBlockView?: (sessionId: string) => Map<string, EgressBlockSnapshot>; egressFlowMsgidByRid?: (sessionId: string, rid: number) => string | null } | null | undefined,
+    st: { egressBlockView?: (sessionId: string) => Map<string, EgressBlockSnapshot> } | null | undefined,
     sessionId: string,
     view: readonly { msgid: string; rid?: number }[],
     baseRid: number,
@@ -134,18 +101,26 @@ function resolveAnchorIndexByRid(
     let idx = -1;
     for (let i = 0; i < view.length; i++) if (view[i]!.rid === baseRid) idx = i;
     if (idx >= 0) return idx;
-    // Not a live row: a fold may have retired it into a block. The flow log is
-    // append-only (retired rows' I-ops persist), so the rid→msgid mapping is
-    // durable; then reuse the msgid resolver's fold→carrier logic.
-    if (!st || typeof st.egressFlowMsgidByRid !== "function") return idx;
-    let msgid: string | null;
+    // Not a live row: a fold may have retired it into a block. Resolve the
+    // anchor straight to the block whose [startSeq, endSeq] contains baseRid.
+    if (!st || typeof st.egressBlockView !== "function") return -1;
+    let blocks: Map<string, EgressBlockSnapshot>;
     try {
-        msgid = st.egressFlowMsgidByRid(sessionId, baseRid);
+        blocks = st.egressBlockView(sessionId);
     } catch {
-        return idx;
+        return -1;
     }
-    if (msgid === null || msgid.length === 0) return idx;
-    return resolveAnchorIndex(st, sessionId, view, msgid);
+    for (const [blockId, snap] of blocks) {
+        const { startSeq, endSeq } = snap;
+        if (Number.isInteger(startSeq) && Number.isInteger(endSeq) && startSeq <= endSeq
+            && baseRid >= startSeq && baseRid <= endSeq) {
+            const summaryId = `acp_summary_${blockId}`;
+            for (let i = view.length - 1; i >= 0; i--) {
+                if (view[i]!.msgid === summaryId) return i;
+            }
+        }
+    }
+    return -1;
 }
 
 /** #8908: the ack anchor is the last CLIENT cell (direction "req"), NEVER a

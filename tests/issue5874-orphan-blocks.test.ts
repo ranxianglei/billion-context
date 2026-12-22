@@ -45,8 +45,6 @@ const block = (i: number, summary: string): CompressionBlock => ({
     runId: `r${i}`,
     tier: 1,
     summary,
-    directMessageIds: [],
-    effectiveMessageIds: [`m${i}`],
     directBlockIds: [],
     compressedTokens: 10,
     createdAt: 1_000 + i,

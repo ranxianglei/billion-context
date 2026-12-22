@@ -15,12 +15,14 @@
 //   I3 block id/edge sanity   blockId /^b\d+$/ strictly below nextBlockId;
 //                             directBlockIds reference existing blocks; the
 //                             supersede graph is acyclic.
-//   I4 active disjointness    the effectiveMessageIds of ACTIVE blocks are
-//                             pairwise disjoint (the fold view is a partition,
-//                             never a double cover).
-//   I5 coverage resolvable    every effectiveMessageId of every block is a
-//                             known raw id in byRaw (blocks only cover real
-//                             history, never invented ids).
+//   I4 active disjointness    the rid intervals [startSeq, endSeq] of ACTIVE
+//                             blocks are pairwise disjoint (the fold view is a
+//                             partition, never a double cover).
+//   I5 coverage resolvable    every recorded rid interval is well-formed
+//                             (integers, startSeq >= 1, endSeq >= startSeq) and
+//                             every raw id it resolves to via byRaw is a known
+//                             raw id (blocks only cover real history, never
+//                             invented ids).
 //   I6 tombstone semantics    deadRefs are known refs, unique+sorted, and
 //                             NEVER cover a currently-visible message
 //                             (tombstone-with-clear, #2362/#2370).
@@ -33,7 +35,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CoreMessage, CompressionState } from "acp-kernel";
-import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap, deactivateBlock } from "acp-kernel";
+import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap, deactivateBlock, blockCoveredRawIds } from "acp-kernel";
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
@@ -91,19 +93,33 @@ function checkInvariants(state: CompressionState, messages: CoreMessage[], label
         }
     }
 
-    // I4 active disjointness + I5 coverage resolvable
-    const active = state.blocks.filter((b) => b.active);
-    const claimed: Map<string, string> = new Map();
+    // I4 active disjointness + I5 coverage resolvable (#9062: coverage is the rid
+    // interval [startSeq, endSeq], not a msgid list — a block with no recorded
+    // interval covers nothing, so it contributes no claims.)
+    const claimedPos: Map<number, string> = new Map();
     for (const b of state.blocks) {
-        for (const id of b.effectiveMessageIds) {
+        const startSeq = (b as { startSeq?: number }).startSeq;
+        const endSeq = (b as { endSeq?: number }).endSeq;
+        if (startSeq === undefined && endSeq === undefined) continue;
+        assert.ok(
+            Number.isInteger(startSeq) && Number.isInteger(endSeq),
+            `${label} I5: ${b.blockId} interval [${startSeq}, ${endSeq}] is not a pair of integers`,
+        );
+        assert.ok(
+            startSeq! >= 1 && endSeq! >= startSeq!,
+            `${label} I5: ${b.blockId} interval [${startSeq}, ${endSeq}] is malformed`,
+        );
+        for (const id of blockCoveredRawIds(state, b)) {
             assert.ok(
                 Object.prototype.hasOwnProperty.call(byRaw, id),
                 `${label} I5: ${b.blockId} covers ${id} which is not a known raw id`,
             );
-            if (!b.active) continue;
-            const prior = claimed.get(id);
-            assert.equal(prior, undefined, `${label} I4: ${id} covered by both ${prior} and ${b.blockId} (active)`);
-            claimed.set(id, b.blockId);
+        }
+        if (!b.active) continue;
+        for (let pos = startSeq!; pos <= endSeq!; pos++) {
+            const prior = claimedPos.get(pos);
+            assert.equal(prior, undefined, `${label} I4: ledger position ${pos} covered by both ${prior} and ${b.blockId} (active)`);
+            claimedPos.set(pos, b.blockId);
         }
     }
 
@@ -141,6 +157,8 @@ interface Engine {
     state: CompressionState;
     messages: CoreMessage[];
     nextIndex: number;
+    /** #9062: monotonic 1-based ledger-position counter for stamping messages. */
+    nextLedger: number;
     /** All-time ref→raw assignments: a ref number may never flip identity. */
     refIdentities: Map<string, string>;
     foldCount: number;
@@ -153,9 +171,26 @@ function newEngine(): Engine {
         state: createInitialState(),
         messages: [],
         nextIndex: 0,
+        nextLedger: 0,
         refIdentities: new Map(),
         foldCount: 0,
     };
+}
+
+/** #9062: stamp unstamped messages with unique monotonic ledger positions so folds
+ *  record provable coverage intervals. Already-stamped messages are left alone (a
+ *  re-stamp would move a ref and trip I2). Not used for S2/B: its client-edit rename
+ *  (raw17 -> raw17-edited) keeps a ledger position, which assignRefs would re-mint a
+ *  ref for, tripping I2 — S2/B exercises ghosts/tombstones, which need no interval. */
+function stamp(e: Engine, msgs: CoreMessage[]): CoreMessage[] {
+    for (const m of msgs) {
+        const lm = m as { ledgerSeq?: number };
+        if (lm.ledgerSeq === undefined) {
+            e.nextLedger++;
+            lm.ledgerSeq = e.nextLedger;
+        }
+    }
+    return msgs;
 }
 
 /** Re-run assignRefs over the current view (what the request pipeline does),
@@ -198,7 +233,7 @@ function fold(e: Engine, startRef: string, endRef: string, summary: string): { c
 
 test("S2/A grow → fold → supersede → deactivate keeps all invariants", () => {
     const e = newEngine();
-    e.messages = makeMsgs(60);
+    e.messages = stamp(e, makeMsgs(60));
     syncRefs(e);
     checkInvariants(e.state, e.messages, "A/initial");
 
@@ -216,7 +251,9 @@ test("S2/A grow → fold → supersede → deactivate keeps all invariants", () 
     const f3 = fold(e, b1, b1, "tier-2 distillation of the same span ".repeat(6));
     assert.ok(f3.created >= 1, `f3 (supersede) must create a block: ${f3.errors.join("; ")}`);
     checkInvariants(e.state, e.messages, "A/after-t2");
-    const superseded = e.state.blocks.filter((b) => !b.active && b.effectiveMessageIds.includes("raw2"));
+    // #9062: coverage is the rid interval; the superseded T1 block is the inactive
+    // block whose covered set (resolved through byRaw) still contains raw2.
+    const superseded = e.state.blocks.filter((b) => !b.active && blockCoveredRawIds(e.state, b).has("raw2"));
     assert.ok(superseded.length > 0, "A: the T1 block must be inactive after supersede");
 
     // decompress path: deactivate the T2 block — coverage drops, invariants hold.
@@ -224,7 +261,7 @@ test("S2/A grow → fold → supersede → deactivate keeps all invariants", () 
     checkInvariants(e.state, e.messages, "A/after-deactivate");
 
     // more traffic after decompress, then another fold — steady state stays sane
-    e.messages = [...e.messages, ...makeMsgs(10, "tail")];
+    e.messages = stamp(e, [...e.messages, ...makeMsgs(10, "tail")]);
     syncRefs(e);
     checkInvariants(e.state, e.messages, "A/after-grow");
 });
@@ -276,7 +313,7 @@ test("S3 seeded command fuzz: 400 random steps, invariants after every step", ()
     let steps = 0;
     let counter = 0;
 
-    e.messages = makeMsgs(12);
+    e.messages = stamp(e, makeMsgs(12));
     syncRefs(e);
 
     for (let step = 0; step < 400; step++) {
@@ -284,7 +321,7 @@ test("S3 seeded command fuzz: 400 random steps, invariants after every step", ()
         if (op < 0.35) {
             // grow
             counter++;
-            e.messages = [...e.messages, ...makeMsgs(1 + Math.floor(rand() * 4), `g${counter}-`)];
+            e.messages = stamp(e, [...e.messages, ...makeMsgs(1 + Math.floor(rand() * 4), `g${counter}-`)]);
             syncRefs(e);
         } else if (op < 0.6) {
             // fold a random span of visible refs

@@ -16,7 +16,7 @@
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createCore, defaultConfig, refForRaw, type CompressionCore, type Config, type CoreMessage } from "acp-kernel";
+import { blockCoveredIds, createCore, defaultConfig, refForRaw, type CompressionCore, type Config, type CoreMessage } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import { getSession } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -100,6 +100,10 @@ function setupFixture(build: () => CoreMessage[]): Fixture {
     const session = getSession(`issue5139-${randomUUID()}`);
     const config = makeConfig();
     const original = build();
+    // #9062: coverage is proven through ledger positions — stamp every
+    // original message with its 1-based ledgerSeq (the render view and send
+    // view spread message fields through, so uncovered audits resolve too).
+    for (let i = 0; i < original.length; i++) original[i].ledgerSeq = i + 1;
     const prep = core.processTurn({ messages: original, state: session.state, config, tokenCount: 0, renderTags: "text-only" });
     session.state = prep.state;
     const processed = stripKernelSummaries(prep.messages as BiliMessage[], prep.state) as CoreMessage[];
@@ -186,7 +190,7 @@ test("#5139: post-compress internal re-request keeps offering everything around 
     fx.session.state = folded.state;
     const block = fx.session.state.blocks.find((b) => b.active);
     assert.ok(block, "fold committed a block");
-    assert.ok(block!.effectiveMessageIds.includes("mid1"), "block covers the folded middle");
+    assert.ok(blockCoveredIds(fx.original, block!).has("mid1"), "block covers the folded middle");
 
     const ctx = { core: fx.core, config: fx.config, messages: fx.sendView, compressMessages: fx.original, session: fx.session, log: () => {} };
     const live = liveCompressionRanges(ctx);

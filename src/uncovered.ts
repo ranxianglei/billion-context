@@ -178,7 +178,7 @@ export function uncoveredAudit(input: UncoveredAuditInput): UncoveredAuditResult
   //    numbered, not folded into an active block, carrying tokens. Hard
   //    protection (BLOCKED sentinel) is tallied separately here — it was
   //    skipped on every surface before #7463.
-  const covered = coveredMessageIds(state);
+  const covered = coveredMessageIds(state, messages);
   const entries: RunEntry[] = [];
   const hardCarriers: ProtectedCarrier[] = [];
   messages.forEach((msg, index) => {

@@ -99,7 +99,7 @@ test("stripBiliCompactionItems: removes ours, keeps real blobs + messages", () =
 function block(active: boolean): CompressionBlock {
     return {
         blockId: "b1", runId: "r1", tier: 1, summary: "S",
-        directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 100, createdAt: 0, survivedCount: 0, generation: "young", active,
     };
 }

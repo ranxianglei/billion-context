@@ -191,13 +191,13 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         // kernel used to attest its interval. Pre-fix the covered ids never
         // existed in the frozen unified-index table, so no seq space was left
         // on the block (startSeq/endSeq unset).
-        const kernelBlocks = (peekSession(SID)?.state?.blocks ?? []) as Array<{ blockId: string; startSeq?: number; endSeq?: number; active: boolean; directMessageIds: string[] }>;
+        const kernelBlocks = (peekSession(SID)?.state?.blocks ?? []) as Array<{ blockId: string; startSeq?: number; endSeq?: number; active: boolean }>;
         if (kernelBlocks.length === 0 || (kernelBlocks[0]?.startSeq ?? -1) < 1) {
-            console.log("FOLD-COORDS-DEBUG kernel blocks:", JSON.stringify(kernelBlocks.map((b) => [b.blockId, b.startSeq, b.endSeq, b.active, b.directMessageIds?.length])));
+            console.log("FOLD-COORDS-DEBUG kernel blocks:", JSON.stringify(kernelBlocks.map((b) => [b.blockId, b.startSeq, b.endSeq, b.active])));
         }
         const kblk = kernelBlocks.find((b) => b.startSeq === 6 && b.endSeq === 20);
         assert.ok(kblk, `the fold attested the EXACT flow-space interval of d0..d14 — [6,20] (kernel blocks: ${JSON.stringify(kernelBlocks.map((b) => [b.blockId, b.startSeq, b.endSeq]))})`);
-        console.log(`  ✓ plugin-channel fold attested flow-space interval [${kblk.startSeq},${kblk.endSeq}] over ${kblk.directMessageIds.length} direct messages`);
+        console.log(`  ✓ plugin-channel fold attested flow-space interval [${kblk.startSeq},${kblk.endSeq}]`);
 
         // ---- turn 3: the host resends the post-fold view (summary + tail) -
         // (the production interleave: the NEXT egress turn is what lands the
@@ -237,7 +237,7 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
             console.log("FOLD-COORDS-DEBUG egressBlockView empty | logs:", logs.filter((l) => /fold|compress|block|ingest|egress/i.test(l)).slice(-12).join(" | ").slice(0, 1400));
         }
         const blk = eview.find((b) => b.startSeq === 6 && b.endSeq === 20);
-        assert.ok(blk, `the rollback unified save landed the fold block in the egress block table with the SAME flow-space coordinates ([6,20]; egress blocks: ${JSON.stringify(eview.map((b) => [b.startMsgid, b.startSeq, b.endMsgid, b.endSeq]))})`);
+        assert.ok(blk, `the rollback unified save landed the fold block in the egress block table with the SAME flow-space coordinates ([6,20]; egress blocks: ${JSON.stringify(eview.map((b) => [b.startSeq, b.endSeq]))})`);
     } finally {
         process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
         setLogCapture(null);

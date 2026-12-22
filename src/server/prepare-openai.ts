@@ -22,11 +22,8 @@ import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, syncCarrierRidsFromLedger, type PendingRetrieval, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, syncCarrierRidsFromLedger, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
-import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
-import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
-import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING, isCodexHost } from "../codex-compact.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, RULE_TOOL_OPENAI, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
@@ -175,7 +172,7 @@ export async function prepareOpenai(
     let attachedRetrievals: PendingRetrieval[] = [];
     let attachedRetrievalNoteIds: string[] = [];
     let originalMessages: CoreMessage[] = [];
-    let judgeBaseline: readonly CoreMessage[] | undefined;
+    let judgeBaseline: CoreMessage[] | undefined;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
@@ -537,68 +534,14 @@ export async function prepareOpenai(
         // (src/agent/dsh-native.ts); the server-side guard only sees calls
         // that DO transit. First notice = this request replaying
         // [checkpoint summary, retained tail…] against the same session id.
-        // Same signature+rebase pattern as codex local compaction (#2373):
-        // dsh-bound session + checkpoint framing in resent history + decimated
-        // fold coverage → mark AND rebase NOW so this turn's processTurn seeds
-        // fresh refs onto the compacted view instead of poisoning anchors
-        // first (without it: syncBlocks keeps partially-alive blocks forever,
-        // fold anchors self-destruct, and every later compress fails "cannot
-        // be anchored" — the #2432 death spiral). Detection runs BEFORE
-        // reconcileFoldCoverage/processTurn for exactly the reason the codex
-        // lane does (#2373 commit note). Either signal alone stays on the
-        // existing paths: framing paste with intact history has no gap; a gap
-        // without framing falls through to detectUnannouncedHistoryRewrite.
+        // #9062: client-side compaction (dsh native / codex local auto-compaction)
+        // is an ordinary increment — the ledger records everything and
+        // session.state is never reset for it. The old "detect → record
+        // native-compaction → rebase ACP state" block is retired; the flags
+        // stay false so the unannounced-rewrite detector below always runs
+        // (nothing to skip past).
         let dshRebased = false;
-        if (!isTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
-            const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks);
-            const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
-            // #2621: pass the pre-turn ref map so the framing match also demands
-            // NOVELTY — a freshly-landed checkpoint is a NEW id, while every
-            // historical quote/replay of the marker string hits an old id.
-            if (dshGap && (carriesDshLocalCompactionSummary(msgs, knownRefsBefore) || carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore))) {
-                const missing = dshGap.expected - dshGap.matched;
-                if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
-                    // #3733: a checkpoint carrying our <bili-snapshot v1 …/> tag is one
-                    // WE authored (answered locally at the #1729 guard) — same rebase
-                    // as a foreign one, but recorded + logged as the intended event.
-                    const authored = carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore);
-                    if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
-                    recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
-                    log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
-                    markNativeCompactionBoundary(session);
-                    dshRebased = reconcileNativeCompactionBoundary(session);
-                }
-            }
-        }
-        // #4521: codex's local auto-compaction lands on THIS wire too — a codex
-        // configured for chat completions (wire_api=chat, or a declared
-        // providers[].protocol=openai outranking the URL heuristics, #1909)
-        // never transits /v1/responses, so the #2372 detector there cannot see
-        // it. Before this it fell into the generic unannounced-rewrite path
-        // below: misclassified (unconfirmed-signal tier instead of handled
-        // native-compaction) and WITHOUT the immediate rebase — partially-alive
-        // blocks survived syncBlocks and only the #2695 zombie reap cleaned them
-        // up passes later, leaving a dead-anchor window in between. Same
-        // signature+rebase as the responses lane (#2372): codex identity + its
-        // summary template prefix in resent history + decimated fold coverage →
-        // mark AND rebase NOW so this turn's processTurn seeds fresh refs onto
-        // the compacted view instead of poisoning anchors first (the #2432
-        // death spiral). Runs after the dsh block so a profile matching both
-        // keeps the dsh precedence the responses lane has (dshHit wins there).
         let codexRebased = false;
-        if (!dshRebased && !isTitleGen && isCodexHost(req.headers) && session.state.blocks.some((b) => b.active)) {
-            const coveredBeforeCodexCompact = coveredRealHistoryIds(session.state.blocks);
-            const codexGap = foldCoverage(coveredBeforeCodexCompact, msgs.map((m) => m.id));
-            if (codexGap && carriesCodexLocalCompactionSummary(msgs)) {
-                const missing = codexGap.expected - codexGap.matched;
-                if (missing >= CODEX_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= codexGap.expected) {
-                    recordConflict(session, "native-compaction", `codex local auto-compaction: ${missing}/${codexGap.expected} covered id(s) replaced by the compacted history; rebasing ACP state (#2372)`);
-                    log("warn", `[${sessionId}] codex local auto-compaction detected (${codexGap.matched}/${codexGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372/#4521)`);
-                    markNativeCompactionBoundary(session);
-                    codexRebased = reconcileNativeCompactionBoundary(session);
-                }
-            }
-        }
         // [#1921] re-anchor fold coverage onto churned-but-same messages
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts). The verdict
@@ -614,7 +557,7 @@ export async function prepareOpenai(
         // #1195: pre-turn snapshot of the fold's covered ids — syncBlocks inside
         // processTurn may deactivate fully-drifted blocks, erasing them.
         const foldCoveredBefore = session.stats.pendingFoldUsage === true
-            ? coveredRealHistoryIds(session.state.blocks)
+            ? coveredRealHistoryIds(session.state)
             : null;
         // #3222: BEFORE processTurn — its hide-compress-calls node removes
         // inactive call+result pairs inside, which would strip the anchors

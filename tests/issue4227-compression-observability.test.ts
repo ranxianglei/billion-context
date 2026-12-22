@@ -97,6 +97,9 @@ test("#4227 metric: postCtx/cumulative count EVERY active block's covered mass, 
         textMsg("raw_11", "user", "x".repeat(5000)),
         textMsg("raw_12", "assistant", "x".repeat(5000)),
     ];
+    // #9062: stamp 1-based ledger positions — block intervals and every
+    // coverage read resolve over these positions.
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const ctx = withRefs(makeCtx(msgs));
     // id "b0": a valid numeric block id below any id the kernel will mint for
     // the fold under test, so the ledger's high-water bootstrap stays clear of it.
@@ -105,8 +108,8 @@ test("#4227 metric: postCtx/cumulative count EVERY active block's covered mass, 
         runId: "r-seed",
         tier: 1,
         summary: "S".repeat(40),
-        directMessageIds: ["raw_9", "raw_10", "raw_11", "raw_12"],
-        effectiveMessageIds: ["raw_9", "raw_10", "raw_11", "raw_12"],
+        startSeq: 9,
+        endSeq: 12,
         directBlockIds: [],
         compressedTokens: 5000,
         createdAt: Date.now(),
@@ -139,6 +142,8 @@ test("#4227 metric: single-block sessions stay byte-identical to the old meter",
         textMsg("raw_6", "assistant", "x".repeat(5000)),
         textMsg("raw_7", "user", "x".repeat(5000)),
     ];
+    // #9062: stamp 1-based ledger positions (the fold's interval resolves over them).
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const ctx = withRefs(makeCtx(msgs));
     const out = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "OBS-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] }), ctx).text;
     assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out.slice(0, 120)}`);
@@ -148,12 +153,14 @@ test("#4227 metric: single-block sessions stay byte-identical to the old meter",
     assert.ok(obs.includes("postCtx≈6250"), obs);
 });
 
-test("#8219 meter: client-pruned covered ids surface as a separate row (native-fold lane)", () => {
+test("#8219 meter: client-pruned ids never resolve as covered under interval semantics (native-fold lane)", () => {
     // #1685 shape: the client natively applied a fold and DELETED the folded
     // originals from its own resend — the covered ids are ABSENT from the live
-    // view, so coveredTok reads 0 and the cumulative ratio is structurally ~0%.
-    // The meter must surface the client-pruned count so the structural artifact
-    // is visible next to the on-wire covered tokens.
+    // view. #9062 retires the client-pruned row: coverage is resolved by ledger
+    // position over the LIVE view (blockCoveredIds), so a pruned id carries no
+    // ledger position in the view and can never resolve as covered — the meter
+    // reads on-wire coverage only, which is the honest reading of the row's
+    // original intent (the cumulative ratio counts what is on the wire).
     const msgs = [
         textMsg("raw_1", "user", "x".repeat(20000)),
         textMsg("raw_2", "assistant", "x".repeat(20000)),
@@ -163,6 +170,8 @@ test("#8219 meter: client-pruned covered ids surface as a separate row (native-f
         textMsg("raw_6", "assistant", "x".repeat(5000)),
         textMsg("raw_7", "user", "x".repeat(5000)),
     ];
+    // #9062: stamp 1-based ledger positions before the client prune simulation.
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const ctx = withRefs(makeCtx(msgs));
     // A pre-existing active block covers raw_1..raw_2 — but the client has
     // already pruned them from its resend (native fold), so they are NOT in
@@ -172,8 +181,8 @@ test("#8219 meter: client-pruned covered ids surface as a separate row (native-f
         runId: "r-seed",
         tier: 1,
         summary: "S".repeat(40),
-        directMessageIds: ["raw_1", "raw_2"],
-        effectiveMessageIds: ["raw_1", "raw_2"],
+        startSeq: 1,
+        endSeq: 2,
         directBlockIds: [],
         compressedTokens: 5000,
         createdAt: Date.now(),
@@ -184,17 +193,31 @@ test("#8219 meter: client-pruned covered ids surface as a separate row (native-f
     // Remove the pruned ids from the live view (the client deleted them).
     ctx.messages = msgs.filter((m) => m.id !== "raw_1" && m.id !== "raw_2");
     // Re-assign refs over the pruned view (the client's resend is shorter).
+    // #9062: refs ARE ledger numbers (refs.ts stamps ref = indexToRef(ledgerSeq)),
+    // so the surviving messages keep their ledger-position refs m00003..m00007.
     const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 });
     ctx.session.state.messageRefs = res.map;
-    // Apply a fold that removes raw_3..raw_4 (still in the live view).
-    const out = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "OBS-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] }), ctx).text;
+    // Apply a fold that removes raw_3..raw_4 (still in the live view) — cited
+    // by their ledger-position refs.
+    const out = applyRanges(parseCompressInput({ content: [{ startId: "m00003", endId: "m00004", summary: "OBS-TEST-SUMMARY-PAYLOAD-LONG-ENOUGH-FOR-THE-KERNEL-MIN-LENGTH-CHECK" }] }), ctx).text;
     assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out.slice(0, 120)}`);
     const obs = ctx.logs.find((l) => l.includes("[acp-compress-obs]")) ?? "";
-    // The client-pruned count must surface: raw_1..raw_2 are covered by b0 but
-    // absent from the live view (the client pruned them).
-    assert.ok(obs.includes("client-pruned 2 covered id(s) off the wire"), `client-pruned row missing:\n${obs}`);
-    // The cumulative ratio reads on-wire only (the pruned ids don't count).
+    // #9062: the client-pruned row is structurally retired. Coverage is now
+    // resolved by ledger position over the LIVE view (blockCoveredIds), so an
+    // id the client pruned carries no ledger position in the view and can
+    // never resolve as covered — the meter reads on-wire coverage only.
+    // b0's interval [1, 2] points at positions the pruned view no longer
+    // carries; the fold's own interval [3, 4] (raw_3/raw_4) is the only
+    // covered mass.
+    assert.ok(!obs.includes("client-pruned"), `pruned ids must not surface as covered under interval resolution:\n${obs}`);
+    // The cumulative ratio reads on-wire only (the pruned ids don't count):
+    // the fold takes raw_3 only (raw_4..raw_7 sit in the preserveRecentTokens
+    // zone), b0's pruned interval [1, 2] contributes nothing — so the covered
+    // mass is exactly 1250 of 6250, NOT 11250 (which a pre-prune ledger
+    // reading of raw_1/raw_2 would have produced).
     assert.ok(obs.includes("on-wire covered"), `on-wire covered label missing:\n${obs}`);
+    assert.ok(obs.includes("cumulative 20% (~1250/6250 tok on-wire covered)"), `cumulative must count only on-wire covered mass (raw_3 = 1250 of 6250; pruned raw_1/raw_2 must not count):\n${obs}`);
+    assert.ok(obs.includes("postCtx≈5000"), `postCtx must read the live view minus on-wire covered mass:\n${obs}`);
 });
 
 function filler(chars: number, tag: string): string {
@@ -220,6 +243,8 @@ test("#4227 wiring: internal-lane receipts judge on the round's own offer, not t
         role: i % 2 === 0 ? "user" : "assistant",
         contentType: "text",
         text: filler(5000, `MSG${i}`),
+        // #9062: 1-based ledger positions so the seed fold proves an interval.
+        ledgerSeq: i + 1,
     }));
     const turn0 = core.processTurn({ messages, state: createInitialState(), config: { ...config, modelContextLimit: limit * 100 }, tokenCount: limit * 100, renderTags: "text-only" });
     const foldCfg = { ...config, preserveRecentMessages: 0, preserveRecentTokens: 0 };

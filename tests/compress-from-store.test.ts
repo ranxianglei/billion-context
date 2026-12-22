@@ -26,17 +26,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { CoreMessage } from "acp-kernel";
-import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap } from "acp-kernel";
+import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap, blockCoveredIds } from "acp-kernel";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void; logs: string[] };
 
+// #9062: ledgerSeq stamps every message's 1-based ledger position — the fold's
+// covered interval is attested from these (store round-trip keeps them: the
+// content column is the verbatim message JSON, only `ts` is split out).
 const MESSAGES = Array.from({ length: 80 }, (_, i) => ({
     id: `raw${i}`,
     role: (i % 2 ? "assistant" : "user") as "assistant" | "user",
     text: "lorem ipsum dolor sit amet conseq ".repeat(8) + i,
+    ledgerSeq: i + 1,
 })) as unknown as CoreMessage[];
 
 const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "y".repeat(100) }] });
@@ -94,7 +98,11 @@ test("compress-from-store: evicted view is recovered from the unified store and 
         assert.ok(ctx.logs.some((l) => l.includes("view recovered from the unified store")), "recovery is logged");
         const active = ctx.session.state.blocks.filter((b) => b.active);
         assert.equal(active.length, 1);
-        assert.equal(active[0].effectiveMessageIds.length, 31, "m00010..m00040 coverage");
+        // #9062: coverage is the attested rid interval — m00010..m00040 are
+        // ledger positions 10..40 of the recovered view (raw9..raw39).
+        assert.equal(active[0].startSeq, 10, "m00010 coverage start");
+        assert.equal(active[0].endSeq, 40, "m00040 coverage end");
+        assert.equal([...blockCoveredIds(ctx.compressMessages ?? [], active[0])].length, 31, "m00010..m00040 coverage");
         // #3982 review: a recovered fold must cache its block content like the
         // live-view path does — collecting against the empty ctx.messages would
         // leave later decompress/range-restore of this block empty.
@@ -158,7 +166,8 @@ test("compress-from-store: a live view keeps the store out of the path", async (
         assert.ok(!ctx.logs.some((l) => l.includes("view recovered from the unified store")), "no recovery when a live view exists");
         const active = ctx.session.state.blocks.filter((b) => b.active);
         assert.equal(active.length, 1);
-        assert.ok(active[0].effectiveMessageIds.includes("raw10"), "coverage follows the LIVE view ids");
+        // #9062: the covered set is derived from the LIVE view's ledger positions.
+        assert.ok(blockCoveredIds(ctx.messages, active[0]).has("raw10"), "coverage follows the LIVE view ids");
     } finally {
         await store.closeQuietly();
         rmSync(dir, { recursive: true, force: true });

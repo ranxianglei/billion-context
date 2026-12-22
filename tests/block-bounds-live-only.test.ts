@@ -12,16 +12,18 @@ process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_STORAGE_UNIFIED = "legacy"; // hermetic tier baseline; tests drive UnifiedStore directly
 
 /**
- * #4801 review (P2 storage): a block's start_seq/end_seq describe what the
- * unified replay CURRENTLY serves — getMessages filters retired rows, so a
- * bound spanning a tombstoned generation claims coverage over rows the
- * replay never returns. Realistic trigger: a message is edited in place
- * (same client id, new bytes → new identity); a complete-log save sweeps the
- * old generation to a tombstone and lands the new one past max(seq), so the
- * covered id spans two generations. Pre-fix resolution took min/max over ALL
- * rows including retired, widening the bound onto the dead row. Post-fix an
- * all-retired id yields no span and boundsForCovered demotes it honestly (if
- * that empties the whole claim the -1 sentinel preserves stored bounds, #4608).
+ * #4801 review (P2 storage), re-expressed under #9062: a block's coverage is
+ * the kernel-attested rid interval [startSeq, endSeq] (1-based ledger), and
+ * the store persists it VERBATIM — boundsForCovered maps the interval to
+ * 0-based table bounds [ps-1, pe-1] and never re-resolves it from covered ids
+ * (the id point-query resolution is retired). Realistic trigger: a message is
+ * edited in place (same client id, new bytes → new identity); a complete-log
+ * save sweeps the old generation to a tombstone and lands the new one past
+ * max(seq). The attested interval must survive that edit untouched — it is
+ * neither widened onto the new generation (the fold never covered it) nor
+ * clobbered by plan-relative numbers from the re-save. An unattested block
+ * keeps the -1/-1 sentinel, which preserves stored bounds on re-save (#4608;
+ * pinned in issue4725-covered-seq-sentinel.test.ts).
  */
 
 function msg(id: string): CoreMessage {
@@ -45,8 +47,10 @@ function session(id: string, tail: CoreMessage[]): LegacySessionLike {
         summary: "summary body",
         kind: "fold",
         reason: "test",
-        effectiveMessageIds: tail.map((m) => m.id),
-        directMessageIds: [] as string[],
+        // #9062: coverage is the rid interval — the kernel attests the folded
+        // span's ledger positions; the msgid coverage list is retired.
+        startSeq: 1,
+        endSeq: tail.length,
     };
     return {
         id,
@@ -95,22 +99,23 @@ function open(label: string): Handle {
     };
 }
 
-test("block seq bounds follow LIVE rows only: a retired generation never widens the span", () => {
+test("block seq bounds are the attested interval: an in-place edit never re-resolves or widens them", () => {
     const h = open("retired");
     try {
         const S = session("sess-bounds", ["A", "B", "C"].map(msg));
         h.store.ingestSession(planIngest(S));
-        assert.deepEqual(h.bounds(), [0, 2], "fixture sanity: full live coverage resolves to [0,2]");
+        assert.deepEqual(h.bounds(), [0, 2], "fixture sanity: attested interval [1,3] maps to table bounds [0,2]");
 
         // Pinned-id edit shape: A is rewritten in place (same id, new bytes →
         // new identity). A complete-log save tombstones the old generation
         // (its identity is absent from the incoming log) and lands the new one
-        // past max(seq) — covered id A now spans two generations.
+        // past max(seq) — the block's covered span now straddles two
+        // generations, but the ATTESTED interval is what the fold proved, and
+        // the store never re-derives it from ids.
         const edited = ["A", "B", "C"].map((id) => (id === "A" ? { ...msg(id), text: "body A v2" } : msg(id)));
         h.store.ingestSession(planIngest(session("sess-bounds", edited)), undefined, { completeLog: true });
 
-        assert.equal(h.bounds()[0], 1, "start bound follows the FIRST LIVE covered row (B@1) — pre-fix the retired A@0 leaked in and widened it to 0");
-        assert.equal(h.bounds()[1], 3, "end bound follows the newest live generation (A'@3)");
+        assert.deepEqual(h.bounds(), [0, 2], "the attested interval survives the edit verbatim: no widening onto the new generation A'@3 (the fold never covered it), no re-resolution onto live rows, no plan-relative clobber from the re-save");
     } finally {
         h.close();
     }

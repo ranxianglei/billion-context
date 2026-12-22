@@ -64,7 +64,9 @@ function fakeStore(rows: RawRow[]): SessionStore {
 
 let nextSessionId = 0;
 
-function anchorRender(blocks: { blockId: string; active: boolean; effectiveMessageIds: string[] }[], tail: BiliMessage[], rows: RawRow[], probeSig: string | null): ReturnType<typeof buildAnchoredView> {
+// #9062: block coverage is the ledger rid interval — buildAnchoredView
+// covers a row when row.seq + 1 falls inside [startSeq, endSeq].
+function anchorRender(blocks: { blockId: string; active: boolean; startSeq?: number; endSeq?: number }[], tail: BiliMessage[], rows: RawRow[], probeSig: string | null): ReturnType<typeof buildAnchoredView> {
     _setStoreForTest(fakeStore(rows));
     nextSessionId++;
     const session = {
@@ -89,7 +91,8 @@ test("#4804 anchored: probe parity renders all rows + verbatim tail (nothing fol
 
 test("#4804 anchored: covered region suppressed behind its synthetic anchor", () => {
     const rows = [msg("r1", "one"), msg("r2", "folded"), msg("r3", "folded-too"), msg("r4", "four")];
-    const result = anchorRender([{ blockId: "b1", active: true, effectiveMessageIds: ["r2", "r3"] }], [msg("t1", "tail")], rowsOf(rows), identitySig(rows[3]));
+    // rowsOf assigns seq i+1: r2/r3 are table seq 2/3 → ledger 3/4.
+    const result = anchorRender([{ blockId: "b1", active: true, startSeq: 3, endSeq: 4 }], [msg("t1", "tail")], rowsOf(rows), identitySig(rows[3]));
     assert.equal(result.ok, true, JSON.stringify(result));
     if (!result.ok) return;
     assert.deepEqual(result.view.map((m) => m.id), ["r1", "acp_summary_b1", "r4", "t1"]);

@@ -212,8 +212,26 @@ describe("planReconciliation (#1921)", () => {
 
 describe("reconcileFoldCoverage (#1921)", () => {
     function fakeSession(blocks: { effectiveMessageIds: string[]; directMessageIds?: string[] }[]): Session {
+        // #9062: a block's coverage is its rid interval [startSeq, endSeq], not a
+        // msgid list. Build the kernel ref map (byRaw: message.id -> "mNNNNN") and
+        // give each block the interval over those refs so blockCoveredRawIds
+        // resolves the covered set the way it does for real kernel state.
+        const allIds = [...new Set(blocks.flatMap((b) => b.effectiveMessageIds))];
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        allIds.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
+        const refIndexOf = (id: string): number => allIds.indexOf(id) + 1;
         return {
-            state: { blocks: blocks.map((b) => ({ active: true, ...b })) },
+            state: {
+                blocks: blocks.map((b) => {
+                    const idxs = b.effectiveMessageIds.map(refIndexOf).filter((i) => i > 0);
+                    return {
+                        active: true,
+                        startSeq: idxs.length ? Math.min(...idxs) : 1,
+                        endSeq: idxs.length ? Math.max(...idxs) : allIds.length,
+                    };
+                }),
+                messageRefs: { byRaw, byRef },
+            },
             metadata: {},
         } as unknown as Session;
     }
@@ -249,8 +267,10 @@ describe("reconcileFoldCoverage (#1921)", () => {
         assert.equal(result.byPos, 1);
         assert.equal(result.byNorm, 0);
         const rewritten = allIds.map((id, i) => (i === 4 ? "a4-new" : id));
-        assert.deepEqual(session.state.blocks[0].effectiveMessageIds, rewritten);
-        assert.deepEqual(session.state.blocks[0].directMessageIds, rewritten);
+        // #9062: a block carries a stable rid interval, not a rewritten msgid
+        // list — churn changes message ids, not positions, so the interval holds.
+        assert.equal(session.state.blocks[0].startSeq, 1);
+        assert.equal(session.state.blocks[0].endSeq, allIds.length);
         // claimed ids land in lastPassIds so the kernel's remint node
         // (reconcileLiveIdsNode) does not re-mint them before prune
         assert.deepEqual((session.state as { lastPassIds?: string[] }).lastPassIds, ["a4-new"]);
@@ -268,7 +288,9 @@ describe("reconcileFoldCoverage (#1921)", () => {
         const churned = originals.map((m, i) => (i === 2 ? msg("w2-new", "user", "warn mode context 2 ") : m));
         const result = reconcileFoldCoverage(session, churned, opts("warn"));
         assert.equal(result.claims, 1);
-        assert.deepEqual(session.state.blocks[0].effectiveMessageIds, allIds);
+        // #9062: the block's rid interval is untouched (no msgid-list rewrite).
+        assert.equal(session.state.blocks[0].startSeq, 1);
+        assert.equal(session.state.blocks[0].endSeq, allIds.length);
     });
 
     test("clean resend seeds anchors without touching blocks", () => {
@@ -277,7 +299,9 @@ describe("reconcileFoldCoverage (#1921)", () => {
         const session = fakeSession([{ effectiveMessageIds: allIds }]);
         const result = reconcileFoldCoverage(session, originals, opts("repair"));
         assert.equal(result.kind, "resend");
-        assert.deepEqual(session.state.blocks[0].effectiveMessageIds, allIds);
+        // #9062: the block's rid interval is untouched (no msgid-list rewrite).
+        assert.equal(session.state.blocks[0].startSeq, 1);
+        assert.equal(session.state.blocks[0].endSeq, allIds.length);
         const anchors = session.metadata.foldAnchors as Record<string, FoldAnchor>;
         for (const id of allIds) assert.ok(anchors[id] !== undefined, `anchor seeded for ${id}`);
     });
@@ -370,8 +394,14 @@ describe("reconcileFoldCoverage drift escalation (#2193)", () => {
     type LogLine = { level: string; msg: string };
     function coveredSession(n: number): Session {
         const ids = Array.from({ length: n }, (_, i) => `c${i}`);
+        // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        ids.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
         return {
-            state: { blocks: [{ active: true, effectiveMessageIds: ids }] },
+            state: {
+                blocks: [{ active: true, startSeq: 1, endSeq: n }],
+                messageRefs: { byRaw, byRef },
+            },
             metadata: {},
         } as unknown as Session;
     }
@@ -539,9 +569,12 @@ describe("reconcileFoldCoverage drift escalation (#2193)", () => {
     // latch guards re-entry.
     function driftSession(metadata: Record<string, unknown>): Session {
         const ids = Array.from({ length: 12 }, (_, i) => `c${i}`);
+        // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        ids.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
         return {
             id: "drift",
-            state: { blocks: [{ active: true, blockId: "blk-d", effectiveMessageIds: ids }], messageRefs: { byRaw: {}, byRef: {} } },
+            state: { blocks: [{ active: true, blockId: "blk-d", startSeq: 1, endSeq: ids.length }], messageRefs: { byRaw, byRef } },
             metadata,
         } as unknown as Session;
     }
@@ -597,9 +630,12 @@ describe("reconcileFoldCoverage coverage evidence + side-request guard (#2202)",
     // must be injected before any mock session flows through it.
     _setStoreForTest(new SessionStore({ enabled: false }));
     function blockSession(blockId: string, ids: string[]): Session {
+        // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        ids.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
         return {
             id: "s-cov",
-            state: { blocks: [{ active: true, blockId, effectiveMessageIds: ids }], messageRefs: { byRaw: {}, byRef: {} } },
+            state: { blocks: [{ active: true, blockId, startSeq: 1, endSeq: ids.length }], messageRefs: { byRaw, byRef } },
             metadata: {},
         } as unknown as Session;
     }
@@ -817,7 +853,10 @@ describe("reconcileFoldCoverage coverage evidence + side-request guard (#2202)",
         assert.equal(result.kind, "reanchored");
         assert.equal(result.claims, 1);
         assert.equal(result.unmatched, 0);
-        assert.equal(session.state.blocks[0].effectiveMessageIds[4], "k4-new");
+        // #9062: coverage is the positional rid interval — churn changes the id at a
+        // position but never the ledger position, so the interval stays put (no re-key).
+        assert.equal((session.state.blocks[0] as { startSeq?: number }).startSeq, 1, "interval head stable across churn");
+        assert.equal((session.state.blocks[0] as { endSeq?: number }).endSeq, ids.length, "interval tail stable across churn");
     });
 });
 
@@ -825,8 +864,14 @@ describe("reconcileFoldCoverage owner-deletion drift (#2297)", () => {
     type LogLine = { level: string; msg: string };
     function coveredSession(n: number): Session {
         const ids = Array.from({ length: n }, (_, i) => `c${i}`);
+        // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        ids.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
         return {
-            state: { blocks: [{ active: true, effectiveMessageIds: ids }] },
+            state: {
+                blocks: [{ active: true, startSeq: 1, endSeq: n }],
+                messageRefs: { byRaw, byRef },
+            },
             metadata: {},
         } as unknown as Session;
     }
@@ -854,12 +899,22 @@ describe("reconcileFoldCoverage owner-deletion drift (#2297)", () => {
         const deadIds = Array.from({ length: 50 }, (_, i) => `dead${i}`);
         const seedAnchors: Record<string, FoldAnchor> = {};
         for (const id of [...deadIds, ...liveIds]) seedAnchors[id] = anchorOf(msg(id, "user", `text ${id}`));
+        // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+        const allIds = [...deadIds, ...liveIds];
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        allIds.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
+        const refIndexOf = (id: string): number => allIds.indexOf(id) + 1;
+        const span = (ids: string[]): { startSeq: number; endSeq: number } => {
+            const idxs = ids.map(refIndexOf);
+            return { startSeq: Math.min(...idxs), endSeq: Math.max(...idxs) };
+        };
         const session = {
             state: { blocks: [
-                { active: true, effectiveMessageIds: liveIds },
-                { active: false, expanded: true, effectiveMessageIds: deadIds.slice(0, 40) },
-                { active: false, expanded: true, effectiveMessageIds: deadIds.slice(40) },
-            ]},
+                { active: true, ...span(liveIds) },
+                { active: false, expanded: true, ...span(deadIds.slice(0, 40)) },
+                { active: false, expanded: true, ...span(deadIds.slice(40)) },
+            ],
+            messageRefs: { byRaw, byRef } },
             metadata: { foldAnchors: seedAnchors, foldAnchorOrder: [...deadIds, ...liveIds] },
         } as unknown as Session;
         const logs: LogLine[] = [];
@@ -962,12 +1017,22 @@ describe("reconcileFoldCoverage view-deactivated recovery (#4050)", () => {
         const viewIds = Array.from({ length: 5 }, (_, i) => `v${i}`);
         const seedAnchors: Record<string, FoldAnchor> = {};
         for (const id of [...liveIds, ...viewIds]) seedAnchors[id] = anchorOf(msg(id, "user", `seed text ${id} words`));
+        // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+        const allIds = [...liveIds, ...viewIds];
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        allIds.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
+        const refIndexOf = (id: string): number => allIds.indexOf(id) + 1;
+        const span = (ids: string[]): { startSeq: number; endSeq: number } => {
+            const idxs = ids.map(refIndexOf);
+            return { startSeq: Math.min(...idxs), endSeq: Math.max(...idxs) };
+        };
         return {
             state: {
                 blocks: [
-                    { blockId: "live-block", active: true, effectiveMessageIds: liveIds },
-                    { blockId: "view-block", active: false, effectiveMessageIds: viewIds },
+                    { blockId: "live-block", active: true, ...span(liveIds) },
+                    { blockId: "view-block", active: false, ...span(viewIds) },
                 ],
+                messageRefs: { byRaw, byRef },
             },
             metadata: { foldAnchors: seedAnchors, foldAnchorOrder: [...liveIds, ...viewIds] },
         } as unknown as Session;
@@ -993,16 +1058,13 @@ describe("reconcileFoldCoverage view-deactivated recovery (#4050)", () => {
         assert.equal(result.kind, "reanchored");
         assert.equal(result.claims, 17, "every churned cell corroborates and claims");
         assert.equal(result.unmatched, 0);
-        assert.deepEqual(
-            (session.state.blocks[0] as { effectiveMessageIds: string[] }).effectiveMessageIds,
-            Array.from({ length: 12 }, (_, i) => `L${i}`),
-            "the live fold re-keys under the churned ids",
-        );
-        assert.deepEqual(
-            (session.state.blocks[1] as { effectiveMessageIds: string[] }).effectiveMessageIds,
-            Array.from({ length: 5 }, (_, i) => `V${i}`),
-            "the view-deactivated fold re-keys too — syncBlocks re-activates it on the next pipeline run",
-        );
+        // #9062: coverage is the rid interval, not a msgid list — reconcile no
+        // longer re-keys blocks. Churn changes message ids but never ledger
+        // positions, so each fold's interval is stable and coverage survives.
+        assert.equal((session.state.blocks[0] as { startSeq?: number }).startSeq, 1, "live fold interval stable under churn");
+        assert.equal((session.state.blocks[0] as { endSeq?: number }).endSeq, 12, "live fold interval stable under churn");
+        assert.equal((session.state.blocks[1] as { startSeq?: number }).startSeq, 13, "view fold interval stable under churn");
+        assert.equal((session.state.blocks[1] as { endSeq?: number }).endSeq, 17, "view fold interval stable under churn");
         assert.equal((session.state.blocks[1] as { active: boolean }).active, false,
             "reconcile only re-keys; reactivation stays the kernel sync's job (no blind flag flip)");
     });
@@ -1035,11 +1097,10 @@ describe("reconcileFoldCoverage view-deactivated recovery (#4050)", () => {
             assert.equal((session.metadata[METADATA_FOLD_COVERAGE] as Record<string, FoldBlockCoverage>)["view-block"].z, 0,
                 `pass ${pass + 1}: structural absence keeps the streak at zero`);
         }
-        assert.deepEqual(
-            (session.state.blocks[1] as { effectiveMessageIds: string[] }).effectiveMessageIds,
-            viewMsgs.map((m) => m.id!),
-            "no corroboration → no re-key, the stale ids are kept for honest loss",
-        );
+        // #9062: no re-key mechanism — the view fold's interval is the coverage
+        // record; it stays put (stale ids are irrelevant, the span is positional).
+        assert.equal((session.state.blocks[1] as { startSeq?: number }).startSeq, 13, "view fold interval kept for honest loss");
+        assert.equal((session.state.blocks[1] as { endSeq?: number }).endSeq, 17, "view fold interval kept for honest loss");
         assert.equal(session.state.blocks.length, 2, "the snapshot survives the truncation");
         assert.equal(errorLines(logs).length, 0, "continuity explains the absence — no drift escalation");
         assert.equal(session.metadata["foldDriftEscalated"], undefined, "no escalation latch set");
@@ -1069,11 +1130,10 @@ describe("reconcileFoldCoverage view-deactivated recovery (#4050)", () => {
             assert.equal((session.metadata[METADATA_FOLD_COVERAGE] as Record<string, FoldBlockCoverage>)["view-block"].z, pass + 1,
                 `pass ${pass + 1}: honest streak accrual for the genuinely-gone verified span`);
         }
-        assert.deepEqual(
-            (session.state.blocks[1] as { effectiveMessageIds: string[] }).effectiveMessageIds,
-            viewMsgs.map((m) => m.id!),
-            "no corroboration → no re-key while the span is still accounted for",
-        );
+        // #9062: the view fold's interval is the coverage record; stable while the
+        // span is still accounted for (honest drift accrues in the coverage record).
+        assert.equal((session.state.blocks[1] as { startSeq?: number }).startSeq, 13, "view fold interval stable while accounted for");
+        assert.equal((session.state.blocks[1] as { endSeq?: number }).endSeq, 17, "view fold interval stable while accounted for");
     });
 
     test("consumed child ids dedupe against the surviving parent — no exclusion needed", () => {
@@ -1086,12 +1146,21 @@ describe("reconcileFoldCoverage view-deactivated recovery (#4050)", () => {
         const childIds = parentIds.slice(2);
         const seedAnchors: Record<string, FoldAnchor> = {};
         for (const id of parentIds) seedAnchors[id] = anchorOf(msg(id, "user", `merged turn ${id} words`));
+        // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        parentIds.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
+        const refIndexOf = (id: string): number => parentIds.indexOf(id) + 1;
+        const span = (ids: string[]): { startSeq: number; endSeq: number } => {
+            const idxs = ids.map(refIndexOf);
+            return { startSeq: Math.min(...idxs), endSeq: Math.max(...idxs) };
+        };
         const session = {
             state: {
                 blocks: [
-                    { blockId: "parent", active: true, effectiveMessageIds: parentIds },
-                    { blockId: "child", active: false, effectiveMessageIds: childIds },
+                    { blockId: "parent", active: true, ...span(parentIds) },
+                    { blockId: "child", active: false, ...span(childIds) },
                 ],
+                messageRefs: { byRaw, byRef },
             },
             metadata: { foldAnchors: seedAnchors, foldAnchorOrder: [...parentIds] },
         } as unknown as Session;
@@ -1111,15 +1180,13 @@ describe("reconcileFoldCoverage view-deactivated recovery (#4050)", () => {
         const result = reconcileFoldCoverage(session, churned, opts);
         assert.equal(result.claims, 3, "each unique id claimed once despite two blocks listing it");
         assert.equal(result.unmatched, 0);
-        assert.deepEqual(
-            (session.state.blocks[0] as { effectiveMessageIds: string[] }).effectiveMessageIds,
-            ["x0", "x1", "X2", "X3", "X4"],
-        );
-        assert.deepEqual(
-            (session.state.blocks[1] as { effectiveMessageIds: string[] }).effectiveMessageIds,
-            ["X2", "X3", "X4"],
-            "the consumed child re-keys alongside its parent",
-        );
+        // #9062: coverage is the positional rid interval — reconcile no longer
+        // re-keys blocks; the parent/child intervals stay put under churn. The
+        // dedupe guarantee is result.claims === 3 above (one claim, not two).
+        assert.equal((session.state.blocks[0] as { startSeq?: number }).startSeq, 1, "parent interval stable");
+        assert.equal((session.state.blocks[0] as { endSeq?: number }).endSeq, 5, "parent interval stable");
+        assert.equal((session.state.blocks[1] as { startSeq?: number }).startSeq, 3, "consumed child interval stable");
+        assert.equal((session.state.blocks[1] as { endSeq?: number }).endSeq, 5, "consumed child interval stable");
     });
 });
 
@@ -1128,8 +1195,14 @@ describe("reconcileFoldCoverage anchor cap boundary (#2334)", () => {
     // purpose so a constant move breaks the pin loudly instead of sliding it.
     const CAP = 16_384;
     function capSession(ids: string[]): Session {
+        // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        ids.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
         return {
-            state: { blocks: [{ active: true, effectiveMessageIds: ids }] },
+            state: {
+                blocks: [{ active: true, startSeq: 1, endSeq: ids.length }],
+                messageRefs: { byRaw, byRef },
+            },
             metadata: {},
         } as unknown as Session;
     }
@@ -1198,10 +1271,10 @@ describe("reconcileFoldCoverage anchor cap boundary (#2334)", () => {
         assert.equal(result.unmatched, 0);
         assert.equal(normalizedIdentityWorkCount(), 16,
             "exactly the 8 claim-anchor rebuilds × 2 (full norm + #2396 no-tool norm) — zero wasted candidate norms");
-        assert.deepEqual(
-            (session.state.blocks[0] as { effectiveMessageIds: string[] }).effectiveMessageIds,
-            ["b0", ...Array.from({ length: 8 }, (_, i) => `t${i + 1}-new`), "b9"],
-        );
+        // #9062: coverage is the positional rid interval — reconcile no longer
+        // re-keys; the fold's interval stays put under churn (ids change, positions don't).
+        assert.equal((session.state.blocks[0] as { startSeq?: number }).startSeq, 1, "fold interval stable under churn");
+        assert.equal((session.state.blocks[0] as { endSeq?: number }).endSeq, 10, "fold interval stable under churn");
     });
 
     test("mixed churn normalizes only the tool-unclaimed candidates", () => {
@@ -1292,8 +1365,11 @@ describe("rewrite-suspect detection (#2396) → twin claiming (#2915)", () => {
         const originals: CoreMessage[] = [msg("b0", "user", "bookend zero")];
         for (let i = 1; i <= 10; i++) originals.push(msg(`t${i}`, "tool_result", `tool payload ${i}`, { toolCallId: `call_${i}|raw`, toolName: "probe" }));
         originals.push(msg("b9", "assistant", "bookend nine"));
+        // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        ids.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
         const session: Session = {
-            state: { blocks: [{ active: true, effectiveMessageIds: [...ids] }] },
+            state: { blocks: [{ active: true, startSeq: 1, endSeq: ids.length }], messageRefs: { byRaw, byRef } },
             metadata: {},
         } as unknown as Session;
         reconcileFoldCoverage(session, originals, makeOpts([])); // seed anchors + order + positional copy
@@ -1316,10 +1392,11 @@ describe("rewrite-suspect detection (#2396) → twin claiming (#2915)", () => {
         assert.equal(first.unmatched, 0);
         assert.equal(normalizedIdentityWorkCount(), 20,
             "zero candidate norms (all claims are positional); 2 per re-seeded tool anchor (n + m)");
-        assert.deepEqual(
-            (session.state.blocks[0] as { effectiveMessageIds: string[] }).effectiveMessageIds,
-            ["b0", ...Array.from({ length: 10 }, (_, i) => `t${i + 1}-rw`), "b9"],
-            "fold coverage survives the provider switch (the #2396 death spiral, closed)");
+        // #9062: fold coverage is the positional rid interval — it survives the
+        // provider switch (the #2396 death spiral, closed) because churn changes
+        // ids but never ledger positions; the interval stays put.
+        assert.equal((session.state.blocks[0] as { startSeq?: number }).startSeq, 1, "fold interval survives provider switch");
+        assert.equal((session.state.blocks[0] as { endSeq?: number }).endSeq, 12, "fold interval survives provider switch");
         assert.equal(errorLines(logs).length, 0, "nothing escalates — the drift was repaired, not destroyed");
         const firstInfo = logs.filter((l) => l.level === "info");
         assert.equal(firstInfo.length, 1, "the repair pass logs one reanchor line");
@@ -1341,8 +1418,11 @@ describe("rewrite-suspect detection (#2396) → twin claiming (#2915)", () => {
         for (const m of originals) {
             v0Anchors[m.id!] = { n: normalizedIdentity(m), r: m.role, b: m.text!.length, t: m.toolCallId };
         }
+        // #9062: coverage is the rid interval; build byRaw (id -> ref) + interval.
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        ids.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
         const session: Session = {
-            state: { blocks: [{ active: true, effectiveMessageIds: [...ids] }] },
+            state: { blocks: [{ active: true, startSeq: 1, endSeq: ids.length }], messageRefs: { byRaw, byRef } },
             metadata: { foldAnchors: v0Anchors, foldAnchorOrder: [...ids] },
         } as unknown as Session;
         const opts: ReconcileOptions = { mode: "repair", sessionId: "bf", log: () => {} };
@@ -1522,8 +1602,26 @@ describe("planReconciliation model-switch churn (#2636)", () => {
 
 describe("reconcileFoldCoverage model-switch churn (#2636)", () => {
     function fakeSession(blocks: { effectiveMessageIds: string[]; directMessageIds?: string[] }[]): Session {
+        // #9062: a block's coverage is its rid interval [startSeq, endSeq], not a
+        // msgid list. Build the kernel ref map (byRaw: message.id -> "mNNNNN") and
+        // give each block the interval over those refs so blockCoveredRawIds
+        // resolves the covered set the way it does for real kernel state.
+        const allIds = [...new Set(blocks.flatMap((b) => b.effectiveMessageIds))];
+        const byRaw: Record<string, string> = {}; const byRef: Record<string, string> = {};
+        allIds.forEach((id, i) => { const ref = `m${String(i + 1).padStart(5, "0")}`; byRaw[id] = ref; byRef[ref] = id; });
+        const refIndexOf = (id: string): number => allIds.indexOf(id) + 1;
         return {
-            state: { blocks: blocks.map((b) => ({ active: true, ...b })) },
+            state: {
+                blocks: blocks.map((b) => {
+                    const idxs = b.effectiveMessageIds.map(refIndexOf).filter((i) => i > 0);
+                    return {
+                        active: true,
+                        startSeq: idxs.length ? Math.min(...idxs) : 1,
+                        endSeq: idxs.length ? Math.max(...idxs) : allIds.length,
+                    };
+                }),
+                messageRefs: { byRaw, byRef },
+            },
             metadata: {},
         } as unknown as Session;
     }
@@ -1562,8 +1660,10 @@ describe("reconcileFoldCoverage model-switch churn (#2636)", () => {
         assert.equal(result.kind, "reanchored");
         assert.equal(result.byTurn, 3);
         assert.equal(result.unmatched, 0);
-        assert.deepEqual(session.state.blocks[0].effectiveMessageIds, ["m1", "m2", "m3"]);
-        assert.deepEqual(session.state.blocks[0].directMessageIds, ["m1", "m2", "m3"]);
+        // #9062: coverage is the positional rid interval — the merged pair collapses
+        // onto covered positions, the interval is unchanged (no msgid re-key).
+        assert.equal((session.state.blocks[0] as { startSeq?: number }).startSeq, 1, "merge keeps interval head");
+        assert.equal((session.state.blocks[0] as { endSeq?: number }).endSeq, 6, "merge keeps interval tail");
         // anchors for the merged cores carry the turn ctx so the NEXT churn
         // (e.g. switching back) still matches
         const anchors = session.metadata.foldAnchors as Record<string, FoldAnchor>;

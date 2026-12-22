@@ -1,5 +1,5 @@
 import { anthropicToCore, googleToCore, openaiToCore } from "acp-kernel/wire";
-import { BLOCKED_REF, STORED_PLACEHOLDER_MARKER, highestUsedIndex, type CompressionBlock, type CoreMessage } from "acp-kernel";
+import { BLOCKED_REF, STORED_PLACEHOLDER_MARKER, blockCoveredRawIds, highestUsedIndex, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import { stripRawStage } from "./marker/engine.js";
 import { normalizeResponsesMessageItems, sanitizeResponsesInputIds, dropWhitespaceResponsesMessages } from "./loop/adapter-responses.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
@@ -176,8 +176,9 @@ export function planForkAdoption(
             // a retained span that view omitted. Intentional expansion and
             // tier consumption remain inactive, as in kernel syncBlocks.
             if (b.expanded || consumed.has(b.blockId)) continue;
-            if (b.effectiveMessageIds.length === 0) continue;
-            if (b.effectiveMessageIds.every((id) => incomingIds.has(id))) active.push(b);
+            const covered = blockCoveredRawIds(parent.state, b);
+            if (covered.size === 0) continue;
+            if ([...covered].every((id) => incomingIds.has(id))) active.push(b);
             else straddled++;
         }
     }
@@ -201,7 +202,7 @@ export function planForkAdoption(
         const b = byId.get(id);
         if (!b) continue;
         blocks.push({ ...structuredClone(b), active: activeIds.has(id) });
-        for (const mid of b.effectiveMessageIds) rawIds.add(mid);
+        for (const mid of blockCoveredRawIds(parent.state, b)) rawIds.add(mid);
     }
     if (opts?.seedAllRefs) {
         for (const id of incomingIds) {

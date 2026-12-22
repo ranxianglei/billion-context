@@ -54,7 +54,7 @@ test("cold load recovers the pre-fix orphan freeze before processing a request",
     const fresh = snapshot(876, 4);
     fresh.state.blocks.push({
         blockId: "b3", runId: "r1", tier: 1, summary: "current fold",
-        directMessageIds: ["raw-new"], effectiveMessageIds: ["raw-new"], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 5000, createdAt: 2000, survivedCount: 0, generation: "young", active: true,
     });
     fresh.state.messageRefs = { byRaw: { "raw-new": "m00003" }, byRef: { m00003: "raw-new" } };

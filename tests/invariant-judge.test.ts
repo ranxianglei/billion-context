@@ -687,15 +687,19 @@ test("#4401 multi-fold steady state: several riding pairs, each span covered -> 
 });
 
 test("activeBlockCoveredIds: union of ACTIVE blocks only; undefined when nothing covered", () => {
-  const blk = (ids: string[], active: boolean): CompressionBlock => ({
-    blockId: `b${ids.join("")}`, runId: "r", tier: 1, summary: "s", directMessageIds: [], effectiveMessageIds: ids,
+  // #9062: coverage is the block's rid interval over the ledger — x,y sit at
+  // ledger positions 1-2 (refs m00001/m00002), z at 3. The active block
+  // attests [1,2]; the inactive one attests [3,3] and never contributes.
+  const blk = (id: string, startSeq: number, endSeq: number, active: boolean): CompressionBlock => ({
+    blockId: id, runId: "r", tier: 1, summary: "s", startSeq, endSeq,
     directBlockIds: [], compressedTokens: 1, createdAt: 0, survivedCount: 0, generation: "young", active,
   });
   assert.equal(activeBlockCoveredIds(undefined), undefined);
   const s0 = createInitialState();
   assert.equal(activeBlockCoveredIds(s0), undefined);
   const s1 = createInitialState();
-  s1.blocks = [blk(["x", "y"], true), blk(["z"], false)];
+  s1.messageRefs.byRaw = { x: "m00001", y: "m00002", z: "m00003" };
+  s1.blocks = [blk("b-xy", 1, 2, true), blk("b-z", 3, 3, false)];
   const set = activeBlockCoveredIds(s1);
   assert.deepEqual([...(set ?? [])].sort(), ["x", "y"]);
 });

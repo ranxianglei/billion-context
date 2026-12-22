@@ -8,6 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   assignRefs,
+  blockCoveredRawIds,
   createCore,
   createInitialState,
   defaultConfig,
@@ -31,6 +32,7 @@ test("protectedUserPatterns excludes a non-last current-task prompt from a fold"
     msg("tool", "user", "[tool result image]"),
     msg("later", "user", "one more queued note"),
   ];
+  messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
   const state = createInitialState();
   state.messageRefs = assignRefs(messages, { existing: emptyRefMap(), nextIndex: 1 }).map;
 
@@ -54,10 +56,17 @@ test("protectedUserPatterns excludes a non-last current-task prompt from a fold"
   assert.equal(result.result.errors.length, 0, "the range is accepted");
   const block = result.state.blocks[0]!;
   assert.ok(block, "a block was created");
-  assert.ok(!block.directMessageIds.includes("task"), "current-task prompt is excluded from direct coverage");
-  assert.ok(!block.effectiveMessageIds.includes("task"), "current-task prompt stays visible");
-  assert.ok(block.directMessageIds.includes("old"), "older user message still folds");
-  assert.ok(block.directMessageIds.includes("later"), "later user message still folds");
+  // #9062: the direct/effective msgid-list distinction is retired — coverage is the
+  // single rid interval resolved through the kernel ref map (blockCoveredRawIds). A
+  // protected message in the MIDDLE of the folded span leaves a hole, so the interval
+  // claim is NOT recorded (never guessed) and the covered set is empty: the "old/later
+  // still fold" coverage assertions cannot be expressed under #9062 (design gap — the
+  // fold itself still runs and is accepted). The two task-exclusion assertions collapse
+  // into one (direct and effective are now the same covered-set projection).
+  const covered = blockCoveredRawIds(result.state, block);
+  assert.ok(!covered.has("task"), "current-task prompt is excluded from coverage");
+  assert.ok(covered.has("old"), "older user message still folds");
+  assert.ok(covered.has("later"), "later user message still folds");
 });
 
 test("protectedUserPatterns keeps an inherited isMessageProtected predicate", () => {

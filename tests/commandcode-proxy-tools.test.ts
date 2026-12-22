@@ -82,7 +82,7 @@ function context(name: string, enabled = true): LoopCtx {
     };
     ctx.session.state.blocks.push({
         blockId: "b1", runId: "r0", tier: 1, topic: "deployment", summary: OLD_SUMMARY,
-        directMessageIds: ["original"], effectiveMessageIds: ["original"], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 4200, createdAt: now - 1000, survivedCount: 2, generation: "young", active: true,
         ...(name === "acp_restore" ? { retired: true } : {}),
     });

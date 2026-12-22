@@ -81,6 +81,7 @@ test("protectedTools: explicit compress range cannot fold ANY skill load", () =>
     const state = createInitialState();
     const config = { ...defaultConfig(200000), protectedTools: ["skill"], preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const { msgs } = anthropicToCore(buildBody());
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
 
     const turn = core.processTurn({ messages: msgs, state, config, tokenCount: 9999, renderTags: "text-only" });
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
@@ -105,7 +106,7 @@ test("protectedTools: explicit compress range cannot fold ANY skill load", () =>
     });
     assert.equal(res.result.errors.length, 0, `no errors: ${res.result.errors.join("; ")}`);
 
-    const covered = coveredMessageIds(res.state);
+    const covered = coveredMessageIds(res.state, turn.messages);
     for (const id of ["sk-alpha", "sk-beta", "sk-gamma"]) {
         const call = msgs.find((m) => m.contentType === "tool-call" && m.toolCallId === id)!;
         const result = msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === id)!;
@@ -123,6 +124,7 @@ test("without protectedTools every skill load is foldable (default stays off)", 
     const config = { ...defaultConfig(200000), preserveRecentMessages: 0, preserveRecentTokens: 0 };
     assert.equal((config.protectedTools ?? []).length, 0, "default off");
     const { msgs } = anthropicToCore(buildBody());
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
 
     const turn = core.processTurn({ messages: msgs, state, config, tokenCount: 9999, renderTags: "text-only" });
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
@@ -155,6 +157,7 @@ test("protectedTools matching is case-insensitive: \"Read\" pattern protects ope
     const state = createInitialState();
     const config = { ...defaultConfig(200000), protectedTools: ["Read"], preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const { msgs } = anthropicToCore(body);
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
 
     const turn = core.processTurn({ messages: msgs, state, config, tokenCount: 9999, renderTags: "text-only" });
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
@@ -171,7 +174,7 @@ test("protectedTools matching is case-insensitive: \"Read\" pattern protects ope
         messages: turn.messages,
     });
     assert.equal(res.result.errors.length, 0, `no errors: ${res.result.errors.join("; ")}`);
-    const covered = coveredMessageIds(res.state);
+    const covered = coveredMessageIds(res.state, turn.messages);
     assert.ok(!covered.has(call.id) && !covered.has(result.id), "the case-mismatched read pair is NOT covered");
 
     const turn2 = core.processTurn({ messages: msgs, state: res.state, config, tokenCount: 9999, renderTags: "text-only" });

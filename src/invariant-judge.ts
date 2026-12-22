@@ -50,7 +50,7 @@
 // Pure: no I/O, no mutation. `judgeInboundOutbound` never throws on well-formed
 // input; the runtime wrapper records events only and never blocks traffic.
 
-import { parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
+import { parseStoredPlaceholder, refToIndex, type CompressionState, type CoreMessage } from "acp-kernel";
 import { openaiToCore, anthropicToCore, responsesToCore, googleToCore } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
 import { invariantJudgeEnabled } from "./knobs.js";
@@ -800,11 +800,20 @@ interface InvariantJudgeInput {
 // covered — growth-only requests pay no allocation.
 export function activeBlockCoveredIds(state: CompressionState | null | undefined): Set<string> | undefined {
   if (!state || state.blocks.length === 0) return undefined;
+  // #9062: the block's rid interval is the sole coverage record — a message is
+  // covered when its ledger position (ref number, via the ref registry) lies
+  // inside an active block's [startSeq, endSeq].
+  const entries = Object.entries(state.messageRefs.byRaw);
   let set: Set<string> | undefined;
   for (const b of state.blocks) {
-    if (!b.active || b.effectiveMessageIds.length === 0) continue;
-    (set ??= new Set());
-    for (const id of b.effectiveMessageIds) set.add(id);
+    if (!b.active) continue;
+    const { startSeq, endSeq } = b;
+    if (typeof startSeq !== "number" || !Number.isInteger(startSeq)
+      || typeof endSeq !== "number" || !Number.isInteger(endSeq) || startSeq > endSeq) continue;
+    for (const [rawId, ref] of entries) {
+      const num = refToIndex(ref);
+      if (num !== null && num >= startSeq && num <= endSeq) (set ??= new Set()).add(rawId);
+    }
   }
   return set;
 }

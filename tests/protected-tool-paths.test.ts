@@ -118,6 +118,7 @@ test("protectedLatestTools [\"skill/*\"]: newest load PER skill survives, older 
     const core = createCore();
     const config = { ...defaultConfig(200000), protectedLatestTools: ["skill/*"], preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const { msgs } = anthropicToCore(body);
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const turn = core.processTurn({ messages: msgs, state: createInitialState(), config, tokenCount: 9999, renderTags: "text-only" });
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
 
@@ -130,13 +131,24 @@ test("protectedLatestTools [\"skill/*\"]: newest load PER skill survives, older 
     }
 
     // Folding the whole early history keeps exactly the newest of each name.
+    // The two latest loads (beta-1, alpha-2) sit mid-range and stay BLOCKED,
+    // so the fold wraps around them with two contiguous ranges: the prefix up
+    // to the older alpha load, and the tail after the protected pairs.
+    const preRef = refOf(oldAlpha.result);
+    assert.ok(preRef !== null && /^m\d+$/.test(preRef), `pre-pair range end ref resolved, got ${preRef}`);
+    const tailStart = msgs.find((m) => m.contentType === "text" && m.text?.startsWith("tail message 0"))!;
+    const tailStartRef = refOf(tailStart);
+    assert.ok(tailStartRef !== null && /^m\d+$/.test(tailStartRef), `tail range start ref resolved, got ${tailStartRef}`);
     const spanEnd = msgs.find((m) => m.contentType === "text" && m.text?.startsWith("tail message 20"))!;
     const res = core.applyCompression({
-        ranges: [{ startRef: "m00001", endRef: refOf(spanEnd)!, summary: "fold early history; per-skill snapshots survive".repeat(3) }],
+        ranges: [
+            { startRef: "m00001", endRef: preRef, summary: "fold early history; per-skill snapshots survive".repeat(3) },
+            { startRef: tailStartRef, endRef: refOf(spanEnd)!, summary: "fold the tail work after the latest skill loads".repeat(3) },
+        ],
         state: turn.state, config, messages: turn.messages,
     });
     assert.equal(res.result.errors.length, 0, `no errors: ${res.result.errors.join("; ")}`);
-    const covered = coveredMessageIds(res.state);
+    const covered = coveredMessageIds(res.state, turn.messages);
     assert.ok(covered.has(oldAlpha.call.id), "older alpha load folded");
     for (const id of ["oc-alpha-2", "oc-beta-1"]) {
         const { call, result } = pairOf(msgs, id);

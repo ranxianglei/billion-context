@@ -2179,7 +2179,7 @@ export type Prepared = {
      *  every render turn (covered/overridden originals are legitimately absent
      *  from the frozen prefix). Undefined = client-authoritative turn, the
      *  judge keeps originalMessages (byte-identical behavior). */
-    judgeBaseline?: readonly CoreMessage[];
+    judgeBaseline?: CoreMessage[];
     /** #564/#2627: producer-owned Responses ordering separators resolved into
      *  the exact indexes of `parsedBody.input`. Handed to the invariant judge
      *  as an explicit argument so it can exempt ONLY bili's own outbound-only

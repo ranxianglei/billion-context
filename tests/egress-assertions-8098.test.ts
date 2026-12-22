@@ -230,10 +230,8 @@ test("#8098-10: buildEgressBlockSnapshots — coords are the kernel's proven cov
     const p = snap("b-parts", ["r3#p1", "r4#p2"], { startSeq: 3, endSeq: 4 });
     assert.equal(p.startSeq, 3, "the kernel-proven range (was 0/0 before the block plane joined the flow clock)");
     assert.equal(p.endSeq, 4);
-    assert.equal(p.startMsgid, "r3#p1");
-    assert.equal(p.endMsgid, "r4#p2");
-    // a bare id is just the self-contained msgid key — the coords come from
-    // the kernel proof, not from the id (no parsing, owner ruling)
+    // the coords come from the kernel proof, not from the id (no parsing,
+    // owner ruling)
     const e = snap("b-element", ["r3"], { startSeq: 3, endSeq: 3 });
     assert.equal(e.startSeq, 3);
     assert.equal(e.endSeq, 3);
@@ -248,7 +246,6 @@ test("#8098-10: buildEgressBlockSnapshots — coords are the kernel's proven cov
     const none = snap("b-none", ["zz1"]);
     assert.equal(none.startSeq, 0);
     assert.equal(none.endSeq, 0);
-    assert.equal(none.startMsgid, "zz1", "the msgid bound remains the self-contained key");
 });
 
 test("#8098-11: end-to-end fold through the DB — the block plane rows carry real seq bounds (the two tables join)", { timeout: 60_000 }, () => {
@@ -264,8 +261,6 @@ test("#8098-11: end-to-end fold through the DB — the block plane rows carry re
     const p = JSON.parse(stateRow.payload) as Record<string, unknown>;
     assert.equal(p["startSeq"], 1, "startSeq = the kernel-proven range start (r1) — non-zero, joins to egress_state.rid (was 0 before the fix)");
     assert.equal(p["endSeq"], 3, "endSeq = the kernel-proven range end (the fold proved [1,3])");
-    assert.equal(p["startMsgid"], "r1");
-    assert.equal(p["endMsgid"], "r3#p1");
     // the JOIN: every covered rid exists in the flow (append-only — the D
     // rows never remove the I rows, so the retired ids still join back)
     const joined = db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND rid BETWEEN ? AND ?").get(sid, 1, 3) as { n: number };

@@ -30,7 +30,11 @@ function input(sessionId = "target"): IngestSessionInput {
                 tier: i % 2, summary, one, summaryHash: sha256Hex(summary), oneHash: one === null ? null : sha256Hex(one),
                 supersedesBlockId: i === 2 ? "b-c" : null, active: i !== 2, createdAt: 1000 + i,
                 coveredHash: `coverage-${i}`, payloadJson: JSON.stringify({
-                    blockId, directMessageIds: [`m${i}`, `m${i + 1}`], effectiveMessageIds: [`m${i}`, `m${i + 1}`], untouched: true,
+                    // #9062: the payload carries the block's attested rid
+                    // interval (1-based ledger positions); rows m_i/m_{i+1}
+                    // sit at ledger i+1..i+2, and the store maps the interval
+                    // back to 0-based table bounds [i, i+1] on write.
+                    blockId, startSeq: i + 1, endSeq: i + 2, untouched: true,
                 }),
             };
         }),

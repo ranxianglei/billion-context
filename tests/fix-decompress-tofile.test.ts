@@ -41,6 +41,9 @@ function foldBlock(tag: string, endRef: number, log?: (msg: string) => void) {
     }
     const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
     session.state = turn.state;
+    // #9062: stamp 1-based ledger positions on the view the fold resolves over —
+    // refs ARE ledger numbers; the block interval and every coverage read resolve over them.
+    turn.messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const ctx = { core, config, messages: turn.messages, session, log: log ?? (() => {}) };
     applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: `m${pad(endRef)}`, summary: `Folded span ${tag}: initial setup, baseline notes, and configuration details for messages 0-${endRef - 1} of the compression pipeline.` }] }), ctx);
     const blockId = [...session.state.blocks].slice(-1)[0]?.blockId!;
@@ -149,6 +152,9 @@ function foldCcr() {
     }
     const turn = core.processTurn({ messages: raw, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
     session.state = turn.state;
+    // #9062: stamp 1-based ledger positions on the view the fold resolves over —
+    // refs ARE ledger numbers; the block interval and every coverage read resolve over them.
+    turn.messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const ctx = { core, config, messages: turn.messages, session, log: () => {} };
     applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00007", summary: "Early history: messages 1-7 covered initial setup.", topic: "Early history" }] }), ctx);
     const block = [...session.state.blocks].find((b) => b.active)!;

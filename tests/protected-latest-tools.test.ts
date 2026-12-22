@@ -76,13 +76,22 @@ test("protectedLatestTools: explicit compress range cannot fold the latest todo 
     const state = createInitialState();
     const config = { ...defaultConfig(200000), protectedLatestTools: ["todo_list"], preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const { msgs } = anthropicToCore(buildBody());
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
 
     const turn = core.processTurn({ messages: msgs, state, config, tokenCount: 9999, renderTags: "text-only" });
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
     const latestCall = msgs.find((m) => m.contentType === "tool-call" && m.toolCallId === "todo-3")!;
     const latestResult = msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "todo-3")!;
-    // A tail message sitting AFTER the latest todo pair: a range ending here
-    // SPANS the latest snapshot — the hard exclusion must carve it out.
+    // The latest todo pair (todo-3) sits mid-history, so a fold wraps AROUND
+    // it with two contiguous ranges: everything before the pair, and the tail
+    // after it. The hard exclusion must carve the pair out of both — the gap
+    // between the two recorded rid intervals is exactly the protected pair.
+    const prePairEnd = msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "todo-2")!;
+    const preRef = refOf(prePairEnd);
+    assert.ok(preRef !== null && /^m\d+$/.test(preRef), `pre-pair range end ref resolved, got ${preRef}`);
+    const tailStart = msgs.find((m) => m.contentType === "text" && m.text?.startsWith("tail message 0"))!;
+    const tailStartRef = refOf(tailStart);
+    assert.ok(tailStartRef !== null && /^m\d+$/.test(tailStartRef), `tail range start ref resolved, got ${tailStartRef}`);
     const spanEnd = msgs.find((m) => m.contentType === "text" && m.text?.startsWith("tail message 20"))!;
     const endRef = refOf(spanEnd);
     assert.ok(endRef !== null && /^m\d+$/.test(endRef), `range end ref resolved, got ${endRef}`);
@@ -92,10 +101,14 @@ test("protectedLatestTools: explicit compress range cannot fold the latest todo 
     assert.equal(refOf(latestCall), "BLOCKED", "latest todo call ref is BLOCKED");
     assert.equal(refOf(latestResult), "BLOCKED", "latest todo result ref is BLOCKED");
 
-    // An explicit range spanning everything up to AND INCLUDING the latest
-    // todo pair — the hard exclusion must carve the latest instance out.
+    // Two explicit ranges wrapping the latest todo pair: before it (start +
+    // todo-1 + todo-2) and after it (the tail) — the hard exclusion must keep
+    // the latest instance out of both folds.
     const res = core.applyCompression({
-        ranges: [{ startRef: "m00001", endRef, summary: "fold the whole early history including every todo snapshot".repeat(3) }],
+        ranges: [
+            { startRef: "m00001", endRef: preRef, summary: "fold the whole early history including every todo snapshot".repeat(3) },
+            { startRef: tailStartRef, endRef, summary: "fold the tail work after the latest todo snapshot".repeat(3) },
+        ],
         state: turn.state,
         config,
         messages: turn.messages,
@@ -103,7 +116,7 @@ test("protectedLatestTools: explicit compress range cannot fold the latest todo 
     assert.equal(res.result.errors.length, 0, `no errors: ${res.result.errors.join("; ")}`);
 
     // The older revisions folded; the latest call+result did not.
-    const covered = coveredMessageIds(res.state);
+    const covered = coveredMessageIds(res.state, turn.messages);
     assert.ok(!covered.has(latestCall.id) && !covered.has(latestResult.id), "latest todo pair NOT covered");
 
     // Next turn view: exactly one todo_list call remains — the real, latest
@@ -124,6 +137,7 @@ test("without protectedLatestTools every todo snapshot is foldable (default stay
     const config = { ...defaultConfig(200000), preserveRecentMessages: 0, preserveRecentTokens: 0 };
     assert.equal((config.protectedLatestTools ?? []).length, 0, "default off");
     const { msgs } = anthropicToCore(buildBody());
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
 
     const turn = core.processTurn({ messages: msgs, state, config, tokenCount: 9999, renderTags: "text-only" });
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);

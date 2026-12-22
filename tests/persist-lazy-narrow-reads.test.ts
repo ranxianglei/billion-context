@@ -30,7 +30,7 @@ type StoreInternals = {
 function makeBlock(blockId: string, active = true): CompressionBlock {
     return {
         blockId, runId: "r0", tier: 1, summary: `summary ${blockId}`,
-        directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 0, createdAt: 1, survivedCount: 0, generation: "young", active,
     };
 }

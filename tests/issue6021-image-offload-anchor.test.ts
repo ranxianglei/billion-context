@@ -12,7 +12,7 @@
 // end-to-end anchor geometry through the REAL dsh classifier).
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { assignRefs, createCore, createInitialState, defaultConfig } from "acp-kernel";
+import { assignRefs, blockCoveredIds, createCore, createInitialState, defaultConfig } from "acp-kernel";
 import type { CoreMessage } from "acp-kernel";
 import {
     dshImageHandlePath,
@@ -92,10 +92,13 @@ describe("#6021 end-to-end anchor geometry", () => {
                 mk("ph", "user", `${PLACEHOLDER}有点小问题，这些unknown的按键应该是手柄按键，不应该统计`),
                 mk("a3", "assistant", `working on it ${PAD}`),
             ];
+            // #9062: coverage is proven through ledger positions — stamp the
+            // 1-based ledgerSeq so the fold's interval records exact.
+            msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
             const res = run(msgs, "m00001", "m00004");
             assert.equal(res.result.blocksCreated, 1, `expected one block, got errors=${JSON.stringify(res.result.errors)} warnings=${JSON.stringify(res.result.warnings)}`);
             const block = res.state.blocks.find((b) => b.active)!;
-            assert.deepEqual([...block.effectiveMessageIds].sort(), ["o1", "o2"], "only pre-anchor content folds; #3953 keeps everything at/after the live request visible");
+            assert.deepEqual([...blockCoveredIds(msgs, block)].sort(), ["o1", "o2"], "only pre-anchor content folds; #3953 keeps everything at/after the live request visible");
             assert.ok(
                 res.result.warnings.some((w) => w.startsWith("Excluded") && w.includes("Last-user anchor (historical quote, NOT a new user message): m00003")),
                 `receipt names the anchor ref, got: ${JSON.stringify(res.result.warnings)}`,
@@ -113,10 +116,11 @@ describe("#6021 end-to-end anchor geometry", () => {
                 mk("ph1", "user", PLACEHOLDER),
                 mk("live", "user", "current live request: continue"),
             ];
+            msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
             const res = run(msgs, "m00001", "m00003");
             assert.equal(res.result.blocksCreated, 1, `expected one block, got errors=${JSON.stringify(res.result.errors)} warnings=${JSON.stringify(res.result.warnings)}`);
             const block = res.state.blocks.find((b) => b.active)!;
-            assert.deepEqual([...block.effectiveMessageIds].sort(), ["a1", "ph1", "q1"].sort(), "classified placeholders fold normally when they are ahead of the live request");
+            assert.deepEqual([...blockCoveredIds(msgs, block)].sort(), ["a1", "ph1", "q1"].sort(), "classified placeholders fold normally when they are ahead of the live request");
         }
     });
 });

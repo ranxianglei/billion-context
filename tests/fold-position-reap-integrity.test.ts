@@ -10,9 +10,12 @@ test('reaping a partially surviving fold preserves position fingerprint associat
     const message = (id: string): CoreMessage => ({ id, role: 'user', contentType: 'text', text: `Unique invented payload ${id}` });
     const covered = ['a','b','c'].map(message);
     const tail = Array.from({ length: 12 }, (_, index) => message(`tail-${index}`));
+    // #9062: coverage is the rid interval [startSeq, endSeq]; build byRaw
+    // (message.id -> ref) so blockCoveredRawIds resolves {a,b,c}.
+    const byRaw: Record<string, string> = { a: 'm00001', b: 'm00002', c: 'm00003' };
     const session = {
         id: 'synthetic-reap-position-integrity',
-        state: { blocks: [{ active: true, blockId: 'synthetic-fold', effectiveMessageIds: ['a','b','c'] }], messageRefs: { byRaw: {}, byRef: {} } },
+        state: { blocks: [{ active: true, blockId: 'synthetic-fold', startSeq: 1, endSeq: 3 }], messageRefs: { byRaw, byRef: {} } },
         metadata: {},
     } as unknown as Session;
     reconcileFoldCoverage(session, [...covered,...tail], { mode: 'repair' });

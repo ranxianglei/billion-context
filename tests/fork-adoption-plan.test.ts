@@ -30,7 +30,7 @@ function fakeParent(): Session {
     const s: MinimalSession = {
         state: {
             blocks: [
-                { blockId: "b1", active: true, effectiveMessageIds: ["raw1", "raw2", "raw3"], directBlockIds: [], compressedTokens: 900 },
+                { blockId: "b1", active: true, startSeq: 1, endSeq: 3, directBlockIds: [], compressedTokens: 900 },
             ],
             messageRefs: { byRaw, byRef },
             tokenSnapshot: {},
@@ -90,24 +90,33 @@ test("resume adoption never writes the kernel BLOCKED sentinel into byRef (#2620
 });
 
 function retainedParent(blocks: CompressionBlock[]): Session {
-    return {
+    const s = {
         state: { ...createInitialState(), blocks },
         blockContents: new Map(),
     } as Session;
+    // #9062: coverage is the interval resolved through the kernel ref map —
+    // seed refs for the raws retainedBlock's interval [1,2] covers.
+    s.state.messageRefs.byRaw.raw1 = "m00001";
+    s.state.messageRefs.byRaw.raw2 = "m00002";
+    s.state.messageRefs.byRef["m00001"] = "raw1";
+    s.state.messageRefs.byRef["m00002"] = "raw2";
+    return s;
 }
 
 function retainedBlock(blockId = "b1"): CompressionBlock {
     return {
         blockId, runId: "r1", tier: 1, summary: "saved summary",
-        directMessageIds: ["raw1", "raw2"], effectiveMessageIds: ["raw1", "raw2"],
+        startSeq: 1, endSeq: 2,
         directBlockIds: [], compressedTokens: 2000, createdAt: 1,
         survivedCount: 0, generation: "young", active: true,
     };
 }
 
+// #9062: replay recovers a retained fold via interval presence (ledgerSeq
+// stamps inside the block's [startSeq, endSeq]); the msgid-presence path is retired.
 const returningPrefix: CoreMessage[] = [
-    { id: "raw1", role: "user", contentType: "text", text: "question" },
-    { id: "raw2", role: "assistant", contentType: "text", text: "answer" },
+    { id: "raw1", role: "user", contentType: "text", text: "question", ledgerSeq: 1 },
+    { id: "raw2", role: "assistant", contentType: "text", text: "answer", ledgerSeq: 2 },
 ];
 
 test("fork adoption restores fully present folds deactivated by the parent's last short view", () => {
@@ -121,7 +130,7 @@ test("fork adoption restores fully present folds deactivated by the parent's las
     assert.equal(plan.blocks[0].active, true);
     assert.equal(plan.adoptedTokens, 2000);
     assert.deepEqual(parent.state, before, "planning never changes the source session");
-    plan.blocks[0].effectiveMessageIds.push("child-only");
+    plan.blocks[0].startSeq = 99;
     assert.deepEqual(parent.state, before, "the restored block is independently owned");
 });
 
@@ -150,9 +159,9 @@ test("fork adoption deep-copies adopted blocks: mutating the child never leaks i
     assert.equal(child.state.blocks.length, 1);
     assert.equal(child.state.blocks[0].active, true);
     child.state.blocks[0].summary = "MUTATED";
-    child.state.blocks[0].directMessageIds.push("leak");
+    child.state.blocks[0].startSeq = 99;
     assert.equal(parent.state.blocks[0].summary, "saved summary", "mutating the adopted child must not touch the source summary");
-    assert.deepEqual(parent.state.blocks[0].directMessageIds, ["raw1", "raw2"], "mutating the adopted child must not touch the source ids");
+    assert.deepEqual([parent.state.blocks[0].startSeq, parent.state.blocks[0].endSeq], [1, 2], "mutating the adopted child must not touch the source interval");
 });
 
 test("fork recovery counts incomplete spans as straddled even while inactive in the source", () => {
@@ -165,10 +174,6 @@ test("fork recovery counts incomplete spans as straddled even while inactive in 
 
 test("fork adoption carries the covered refs of adopted folds into the child numbering", () => {
     const parent = retainedParent([retainedBlock()]);
-    parent.state.messageRefs.byRaw.raw1 = "m00001";
-    parent.state.messageRefs.byRaw.raw2 = "m00002";
-    parent.state.messageRefs.byRef["m00001"] = "raw1";
-    parent.state.messageRefs.byRef["m00002"] = "raw2";
     const plan = planForkAdoption(parent, new Set(["raw1", "raw2"]));
     assert.equal(plan.refs.byRaw.raw1, "m00001", "covered ref rides along with its fold");
     assert.equal(plan.refs.byRaw.raw2, "m00002");

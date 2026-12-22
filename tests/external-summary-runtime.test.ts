@@ -44,6 +44,9 @@ function context(externalSummary?: unknown): RewriteCtx {
         { id: "history", role: "assistant", contentType: "text", text: RAW },
         { id: "current-task", role: "user", contentType: "text", text: "Current task: finish tests without deployment." },
     ];
+    // #9062: coverage is the rid interval derived from ledgerSeq; stamp the ledger
+    // so the probe fold has provable coverage (msgid coverage retired, no fallback).
+    messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     session.state = core.processTurn({ messages, state: session.state, config, tokenCount: 10000, renderTags: "text-only" }).state;
     return { core, config, session, messages, log: () => {} };
 }
@@ -515,6 +518,7 @@ test("batch protection checks the aggregate range length instead of rejecting va
             { id: "second", role: "assistant", contentType: "text", text: "b".repeat(600) },
             ctx.messages[1],
         ];
+        ctx.messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
         ctx.session.state = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 1000 }).state;
         const input = { content: ["first", "second"].map((id) => ({ startId: ctx.session.state.messageRefs.byRaw[id], endId: ctx.session.state.messageRefs.byRaw[id] })) };
         const result = await applyConfiguredCompression(input, ctx);
@@ -537,6 +541,7 @@ test("external refolds index selected block ids once while preserving reference 
             })),
             ctx.messages[1],
         ];
+        ctx.messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
         ctx.session.state = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 200_000 }).state;
         const seeded = ctx.core.applyCompression({
             messages: ctx.messages, state: ctx.session.state, config: ctx.config,

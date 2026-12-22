@@ -3,7 +3,7 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
-import { createCore, defaultConfig, assignRefs, createInitialState, restampRefsToLedger, emptyRefMap, type CoreMessage, type CompressionState } from "acp-kernel";
+import { blockCoveredIds, createCore, defaultConfig, assignRefs, createInitialState, restampRefsToLedger, emptyRefMap, type CoreMessage, type CompressionState } from "acp-kernel";
 import { applyRanges, supersededRefRejection, type RewriteCtx } from "../src/stream.ts";
 
 // #4797: the ledger-alignment restamp's superseded map collided with the LIVE
@@ -39,12 +39,18 @@ function restampedSession(): { session: RewriteCtx["session"]; messages: CoreMes
     state.messageRefs = map;
     const seq = new Map([["a", 0], ["b", 1], ["c", 2], ["d", 3], ["e", 4], ["f", 5]]);
     const outcome = restampRefsToLedger(state, seq);
+    // #9062: the stamped lane gives every row message its ledger position
+    // (ledgerSeq = row seq + 1, same space restampRefsToLedger aligns refs
+    // to). The kernel records a block's coverage interval ONLY from these
+    // stamps — the retired msgid list is gone, so the fixtures must carry
+    // them. f's ROW sits at ledger 6 even though its parked DISPLAY ref is
+    // m8; coverage resolves off ledgerSeq, never off the parked ref number.
     const messages: CoreMessage[] = [
-        { id: "a", role: "user", contentType: "text", text: "message a body " + "with enough substance to be worth folding someday. ".repeat(120) },
-        { id: "b", role: "assistant", contentType: "text", text: "message b body " + "with enough substance to be worth folding someday. ".repeat(120) },
-        { id: "d", role: "user", contentType: "text", text: "message d body " + "with enough substance to be worth folding someday. ".repeat(120) },
-        { id: "e", role: "assistant", contentType: "text", text: "message e body " + "with enough substance to be worth folding someday. ".repeat(120) },
-        { id: "f", role: "user", contentType: "text", text: "message f body " + "with enough substance to be worth folding someday. ".repeat(120) },
+        { id: "a", role: "user", contentType: "text", ledgerSeq: 1, text: "message a body " + "with enough substance to be worth folding someday. ".repeat(120) },
+        { id: "b", role: "assistant", contentType: "text", ledgerSeq: 2, text: "message b body " + "with enough substance to be worth folding someday. ".repeat(120) },
+        { id: "d", role: "user", contentType: "text", ledgerSeq: 4, text: "message d body " + "with enough substance to be worth folding someday. ".repeat(120) },
+        { id: "e", role: "assistant", contentType: "text", ledgerSeq: 5, text: "message e body " + "with enough substance to be worth folding someday. ".repeat(120) },
+        { id: "f", role: "user", contentType: "text", ledgerSeq: 6, text: "message f body " + "with enough substance to be worth folding someday. ".repeat(120) },
     ];
     const session = {
         id: "issue4797",
@@ -93,9 +99,12 @@ test("T1: refs exactly as acp_status advertises them (live, inside the collision
     const res = applyRanges(spec("m00004", "m00008") as never, ctx);
     const text = typeof (res as { text?: string }).text === "string" ? (res as { text?: string }).text! : "";
     assert.ok(!text.includes("REFUSED"), `live advertised refs must not be refused; got: ${text.slice(0, 200)}`);
-    // The fold actually happened and covered d, e, f.
-    const covered = ctx.session.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : []));
-    for (const id of ["d", "e", "f"]) assert.ok(covered.includes(id), `fold must cover ${id}`);
+    // The fold actually happened and covered d, e, f. #9062: coverage is the
+    // ledger rid interval — resolve covered ids via the kernel helper over the
+    // stamped message array (d/e/f sit at ledger 4/5/6 — one contiguous claim).
+    const covered = new Set<string>();
+    for (const b of ctx.session.state.blocks) if (b.active) for (const id of blockCoveredIds(ctx.messages, b)) covered.add(id);
+    for (const id of ["d", "e", "f"]) assert.ok(covered.has(id), `fold must cover ${id}`);
     assert.ok(logs.some((l) => l.includes("compress requested")), "compress executed");
 });
 
@@ -107,9 +116,11 @@ test("T2: a genuinely OLD cite (superseded, not live) translates onto the SAME m
     const res = applyRanges(spec("m00003", "m00003") as never, ctx);
     const text = typeof (res as { text?: string }).text === "string" ? (res as { text?: string }).text! : "";
     assert.ok(!text.includes("REFUSED"), `translatable old cite must not be refused; got: ${text.slice(0, 200)}`);
-    const covered = ctx.session.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : []));
-    assert.ok(covered.includes("b"), "translated fold covers the cited message b");
-    assert.ok(!covered.includes("a"), "neighbor a untouched");
+    // #9062: interval-resolved coverage — b's ledger position 2 is the claim.
+    const covered = new Set<string>();
+    for (const b of ctx.session.state.blocks) if (b.active) for (const id of blockCoveredIds(ctx.messages, b)) covered.add(id);
+    assert.ok(covered.has("b"), "translated fold covers the cited message b");
+    assert.ok(!covered.has("a"), "neighbor a untouched");
     assert.ok(logs.some((l) => l.includes("translated") && l.includes("superseded")), "translation is logged for diagnosability");
 });
 

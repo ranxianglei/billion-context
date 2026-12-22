@@ -37,6 +37,9 @@ function makeCtx(messages: CoreMessage[]): Ctx {
 }
 
 function withRefs(ctx: Ctx): Ctx {
+    // #9062: stamp 1-based ledger positions before refs are assigned — refs ARE
+    // ledger numbers and every coverage read (block intervals) resolves over them.
+    ctx.messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 });
     ctx.session.state.messageRefs = res.map;
     return ctx;

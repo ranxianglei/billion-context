@@ -9,7 +9,7 @@ const T0 = Date.parse("2026-11-01T00:00:00Z");
 function block(id: number, overrides: Partial<CompressionBlock> = {}): CompressionBlock {
     return {
         blockId: `b${id}`, runId: "fold-registration", tier: 1, summary: `summary ${id}`,
-        directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: id * 100, createdAt: T0 + id, survivedCount: 0,
         generation: "young", active: true, ...overrides,
     };

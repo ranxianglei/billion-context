@@ -18,6 +18,9 @@ const MESSAGES = Array.from({ length: 80 }, (_, i) => ({
     role: (i % 2 ? "assistant" : "user") as "assistant" | "user",
     text: "lorem ipsum dolor sit amet conseq ".repeat(8) + i,
 })) as unknown as CoreMessage[];
+// #9062: stamp 1-based ledger positions — block intervals and every coverage
+// read resolve over these positions (refs ARE ledger numbers).
+MESSAGES.forEach((m, i) => { m.ledgerSeq = i + 1; });
 
 function makeCtx(): Ctx {
     const logs: string[] = [];

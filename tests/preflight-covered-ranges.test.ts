@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
-import { createCore, createInitialState, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
+import { blockCoveredRawIds, createCore, createInitialState, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
 import { preflightCompress } from "../src/preflight.ts";
 import type { Session } from "../src/session.ts";
 
@@ -25,6 +25,10 @@ async function runCoveredRange(protectLatest = false, pairBoundary = false, unkn
         { id: "large-call", role: "assistant", contentType: "tool-call", toolName: "large_result", toolCallId: "large", text: "{}" },
         { id: "large-result", role: "tool", contentType: "tool-result", toolName: "large_result", toolCallId: "large", text: "LATEST_LARGE ".repeat(unknownBaseline ? 40000 : 90000) },
     ];
+    // #9062: block coverage is the rid interval, resolved through ledgerSeq
+    // stamps. Stamp every fixture message with its 1-based ledger position so
+    // the kernel records a provable interval on each fold (no msgid-list path).
+    messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const turn = core.processTurn({ messages, state: createInitialState(), config: { ...config, modelContextLimit: 27200000 }, tokenCount: 300000, renderTags: "text-only" });
     const coveredRef = turn.state.messageRefs.byRaw.covered;
     const compressed = core.applyCompression({ messages, state: turn.state, config: { ...config, preserveRecentMessages: 0, preserveRecentTokens: 0 }, ranges: [{ startRef: coveredRef, endRef: coveredRef, summary: SUMMARY }] });
@@ -112,7 +116,7 @@ test("unknown-baseline preflight relaxes protection when the calibrated estimate
 test("preflight does not apply a segmented summary with a missing part", async () => {
     const { result, session } = await runCoveredRange(false, true, false, "missing");
     assert.equal(result.fitsWindow, false);
-    assert.ok(session.state.blocks.filter((block) => block.active).every((block) => !block.effectiveMessageIds.includes("large-result")), "the original tool result remains available when a summary part is missing");
+    assert.ok(session.state.blocks.filter((block) => block.active).every((block) => !blockCoveredRawIds(session.state, block).has("large-result")), "the original tool result remains available when a summary part is missing");
 });
 
 // #1775: an assembly that exceeds maxSummaryLength but is still shorter than the folded content is now
@@ -121,7 +125,7 @@ test("preflight does not apply a segmented summary with a missing part", async (
 test("preflight rescues an over-limit segmented summary by truncating it to the cap", async () => {
     const { result, session } = await runCoveredRange(false, true, false, "over-limit");
     assert.equal(result.fitsWindow, true, JSON.stringify(result));
-    const folded = session.state.blocks.find((block) => block.active && block.effectiveMessageIds.includes("large-result"));
+    const folded = session.state.blocks.find((block) => block.active && blockCoveredRawIds(session.state, block).has("large-result"));
     assert.ok(folded, "the tool result is folded with its truncated summary");
     assert.ok(folded!.summary.length <= 200, `rescued summary stays within maxSummaryLength (got ${folded!.summary.length})`);
     assert.ok(folded!.summary.endsWith("[truncated]"), folded!.summary);

@@ -5,7 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
+import { blockCoveredRawIds, createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
 import { preflightCompress } from "../src/preflight.ts";
 import { createSession } from "../src/session.ts";
 import { SessionStore } from "../src/persist.ts";
@@ -35,6 +35,11 @@ for (const mode of ["unchanged", "equivalent", "direct", "persistence", "covered
     fresh.stats.lastInputTokens = 15_000;
     assert.equal(fresh.state.messageRefs.byRef[first], "raw-9");
     assert.equal(fresh.state.messageRefs.byRef[last], "raw-12");
+    // #9062: stamp 1-based ledger positions so the fold records a provable
+    // coverage interval (the msgid-list path is retired). Placed AFTER the
+    // position-based ref-ordering assertions above, which exercise the kernel
+    // counter path for unstamped messages.
+    messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const covered = core.applyCompression({ messages, state: session.state, config, ranges: [{ startRef: first, endRef: session.state.messageRefs.byRaw["raw-2"], summary: "NEWER SUMMARY: the first two messages have already been folded and their decisions preserved independently." }] }).state;
     assert.ok(covered.blocks.length > 0);
     const equivalent = structuredClone(session.state);
@@ -83,12 +88,13 @@ for (const mode of ["unchanged", "equivalent", "direct", "persistence", "covered
         assert.ok(calls > 0, logs.join("\n"));
         const stale = session.state.blocks.find(b => b.summary === staleSummary);
         if (mode === "unchanged" || mode === "equivalent" || mode === "batch-unchanged") {
-            assert.deepEqual(stale?.effectiveMessageIds, ["raw-1", "raw-2", "raw-3", "raw-4"], logs.join("\n"));
+            assert.ok(stale, logs.join("\n"));
+            assert.deepEqual([...blockCoveredRawIds(session.state, stale!)].sort(), ["raw-1", "raw-2", "raw-3", "raw-4"], logs.join("\n"));
             if (mode === "batch-unchanged") assert.equal(session.state.blocks.length, 2, logs.join("\n"));
         }
         else {
             if (mode === "persistence") assert.ok(logs.some(msg => msg.includes("converging in-memory state")), logs.join("\n"));
-            assert.equal(stale, undefined, `stale summary was attached to ${stale?.effectiveMessageIds.join(",")}`);
+            assert.equal(stale, undefined, `stale summary was attached (block ${stale?.blockId})`);
             if (mode === "batch-remapped") assert.equal(session.state.blocks.length, 0, "every stale batch entry must be discarded");
         }
     } finally {
@@ -113,6 +119,9 @@ for (const changedField of ["summary", "topic"] as const) test(`tier distillatio
         messages.push({ id: `a${i}`, role: "assistant", contentType: "text", text: text(120, `REPLY${i}`) });
     }
     messages.push({ id: "tail", role: "user", contentType: "text", text: text(200, "tail") });
+    // #9062: stamp 1-based ledger positions so each fold records a provable
+    // coverage interval (the msgid-list path is retired).
+    messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const session = createSession("tier-state-race");
     session.state = core.processTurn({ messages, state: session.state, config: { ...config, modelContextLimit: 12_000_000 }, tokenCount: 12_000_000, renderTags: "text-only" }).state;
     for (let i = 0; i < 6; i++) {

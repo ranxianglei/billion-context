@@ -8,7 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import { defaultConfig } from "acp-kernel";
+import { defaultConfig, blockCoveredRawIds } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { listSessions } from "../src/session.ts";
@@ -271,7 +271,7 @@ async function runForkScenario(forkAdoption: boolean): Promise<{ parentId: strin
             // every adopted id. Order-based assignment only coincides with it
             // while the edit sits AFTER the folded span — pin the contract.
             for (const b of child.state.blocks.filter((x) => x.active)) {
-                for (const raw of b.effectiveMessageIds) {
+                for (const raw of blockCoveredRawIds(child.state, b)) {
                     const parentRef = parent.state.messageRefs.byRaw[raw];
                     assert.ok(parentRef, `parent must hold a ref for adopted id (${b.blockId})`);
                     assert.equal(child.state.messageRefs.byRaw[raw], parentRef, `child ref for ${raw} must equal the parent's seeded ref`);

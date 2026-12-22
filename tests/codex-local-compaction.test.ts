@@ -14,7 +14,7 @@ import { responsesToCoreWithToolImages as responsesToCore } from "../src/respons
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { listSessions, _resetSessionsForTest } from "../src/session.ts";
+import { listSessions, _resetSessionsForTest, coveredRealHistoryIds } from "../src/session.ts";
 import { CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX, CODEX_COMPACT_ID_PREFIX, CODEX_COMPACT_SENTINEL, nativeCompactionKey } from "../src/codex-compact.ts";
 
 // Issue #2372 regression: codex's LOCAL auto-compaction (rollout event
@@ -186,8 +186,10 @@ test("opaque native compaction recovers a pending epoch with fewer than eight mi
         await seedFoldedSession(h);
         const session = listSessions().find(s => s.meta.label === "codex-sess-a")!;
         for (const block of session.state.blocks) {
-            block.effectiveMessageIds = block.effectiveMessageIds.slice(0, 4);
-            block.directMessageIds = block.directMessageIds.slice(0, 4);
+            // #9062: coverage is the rid interval — shrink it to 4 ledger
+            // slots, below the 8-id missing-evidence floor the epoch path
+            // tests. An unproven fold (no interval) already covers nothing.
+            if (typeof block.startSeq === "number") block.endSeq = block.startSeq + 3;
         }
         session.metadata.foldEpochConfirmPending = true;
         session.stats.lastInputTokens = 299_686;
@@ -288,7 +290,9 @@ test("e2e #2372: codex replaying [summary, retained tail] rebases the ACP state 
     try {
         await seedFoldedSession(h);
         const before = listSessions().find((x) => x.meta.label === "codex-sess-a")!;
-        const coveredBefore = new Set(before.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
+        // #9062: coverage resolves through the active blocks' rid intervals
+        // (blockCoveredRawIds over the ref map), not a msgid list.
+        const coveredBefore = coveredRealHistoryIds(before.state);
         assert.ok(coveredBefore.size >= 8, `seed fold covers >=8 ids (got ${coveredBefore.size})`);
 
         // The compacted replay: same session id, codex UA, summary + retained

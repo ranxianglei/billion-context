@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { afterEach, test } from "node:test";
-import { createCore, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
+import { blockCoveredRawIds, createCore, defaultConfig, type Config, type CoreMessage, type CompressionBlock, type CompressionState } from "acp-kernel";
 import { applyRanges } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { getSession } from "../src/session.ts";
@@ -43,6 +43,10 @@ function makeCtx(prefix: string) {
             id: `h_${i}`,
             role: i % 2 === 0 ? "user" : "assistant",
             contentType: "text",
+            // #9062: ledger position stamp — coverage is the rid interval,
+            // resolved per message through ledgerSeq (the host lanes stamp it;
+            // see src/incremental-lane.ts / src/msgid-pin.ts).
+            ledgerSeq: i + 1,
             text: `\x3cacp dir="req" tokens="2K" type="text"\x3em${String(i + 1).padStart(5, "0")}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(3000)}`,
         });
     }
@@ -53,11 +57,14 @@ function makeCtx(prefix: string) {
     return { core, session, logs, ctx };
 }
 
-function coveredIds(state: { blocks: Array<{ active: boolean; effectiveMessageIds: string[] }> }): Set<string> {
+// #9062: coverage is the active blocks' rid intervals; the covered raw ids
+// resolve through the state's ref map — same caliber as the guard itself
+// (src/stream.ts blockCoveredRawIds measurement).
+function coveredIds(state: CompressionState): Set<string> {
     const out = new Set<string>();
     for (const b of state.blocks) {
         if (!b.active) continue;
-        for (const id of b.effectiveMessageIds) out.add(id);
+        for (const id of blockCoveredRawIds(state, b)) out.add(id);
     }
     return out;
 }
@@ -81,7 +88,7 @@ test("#3322 a fold that regresses coverage is refused BEFORE commit (state + cac
         const out = realApply(args);
         const beforeIds = new Set(session.state.blocks.map((b) => b.blockId));
         for (const b of out.state.blocks) {
-            if (!beforeIds.has(b.blockId)) b.effectiveMessageIds = [];
+            if (!beforeIds.has(b.blockId)) { b.startSeq = undefined; b.endSeq = undefined; }
         }
         return out;
     };

@@ -95,8 +95,6 @@ const mkBlock = (blockId: string, compressedTokens: number, active: boolean, top
     tier: 1,
     topic,
     summary: "S",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     compressedTokens,
     createdAt: Date.now(),

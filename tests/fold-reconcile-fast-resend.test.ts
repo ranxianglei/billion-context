@@ -46,15 +46,27 @@ function sessionOf(opts: {
     clean?: boolean;
 }): Session {
     const ids = opts.order.map((m) => m.id as string);
+    // #9062: coverage is the rid interval resolved through the live ref map —
+    // seed byRaw sequentially (the way host ingest does) and key the block on
+    // [1, coveredIds.length]. A covered id may legitimately be off the wire
+    // ("gone") — it still holds its ref.
+    const byRaw: Record<string, string> = {};
+    const byRef: Record<string, string> = {};
+    opts.coveredIds.forEach((id, i) => {
+        const ref = `m${String(i + 1).padStart(5, "0")}`;
+        byRaw[id] = ref;
+        byRef[ref] = id;
+    });
     return {
         id: "s1",
         state: {
             blocks: [{
                 active: true,
                 blockId: "b1",
-                effectiveMessageIds: [...opts.coveredIds],
-                directMessageIds: [...opts.coveredIds],
+                startSeq: 1,
+                endSeq: opts.coveredIds.length,
             }],
+            messageRefs: { byRaw, byRef },
         },
         metadata: {
             foldAnchorOrder: ids,
@@ -82,6 +94,7 @@ describe("fold-reconcile clean-resend fast path", () => {
         const covered = ["m0", "m1", "m4"];
         const session = sessionOf({ order: previous, coveredIds: covered });
         const extended = [...previous, ...wire("n", 2)];
+        const stateBefore = JSON.stringify(session.state);
 
         let result!: ReturnType<typeof reconcileFoldCoverage>;
         const work = fingerprintWork(() => { result = reconcileFoldCoverage(session, extended, opts()); });
@@ -93,11 +106,9 @@ describe("fold-reconcile clean-resend fast path", () => {
         assert.deepEqual(positions.ids, extended.slice(2).map((m) => m.id));
         assert.equal(positions.canon.length, positions.ids.length);
         assert.deepEqual(session.metadata.foldAnchorOrder, positions.ids);
-        assert.deepEqual(
-            (session.state.blocks as { effectiveMessageIds: string[] }[])[0]!.effectiveMessageIds,
-            covered,
-            "the fast path must not touch coverage",
-        );
+        // #9062: coverage lives in the block's rid interval + the live ref
+        // map — the fast path must leave BOTH byte-identical.
+        assert.equal(JSON.stringify(session.state), stateBefore, "the fast path must not touch coverage");
     });
 
     test("an id that changes inside the window falls back to the claim ladder", () => {

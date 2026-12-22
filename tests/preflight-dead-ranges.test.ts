@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
-import { createCore, createInitialState, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
+import { blockCoveredRawIds, createCore, createInitialState, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
 import { preflightCompress } from "../src/preflight.ts";
 import type { Session } from "../src/session.ts";
 
@@ -28,8 +28,10 @@ async function buildDeadSpanFixture() {
     config.compress.minCompressRange = 1000; // chars — merge batch gate: carrier cluster must clear it alone to be advertised
     const H: CoreMessage[] = [];
     let n = 0;
-    const pushU = (text: string) => { n++; const id = `msg-${n}`; H.push({ id, role: "user", contentType: "text", text }); return id; };
-    const pushA = (text: string) => { n++; const id = `msg-${n}`; H.push({ id, role: "assistant", contentType: "text", text }); return id; };
+    // #9062: stamp 1-based ledger positions so each fold records a provable
+    // coverage interval (the msgid-list path is retired).
+    const pushU = (text: string) => { n++; const id = `msg-${n}`; H.push({ id, role: "user", contentType: "text", text, ledgerSeq: n }); return id; };
+    const pushA = (text: string) => { n++; const id = `msg-${n}`; H.push({ id, role: "assistant", contentType: "text", text, ledgerSeq: n }); return id; };
     let state = createInitialState();
     const refresh = () => {
         const t = core.processTurn({ messages: H, state, config, tokenCount: 9000, renderTags: "text-only" });
@@ -66,9 +68,9 @@ async function buildDeadSpanFixture() {
     (H.find((m) => m.id === M37) as CoreMessage).summaryOfBlockId = head.blockId;
     fold("msg-23", "msg-36", "TAILBLOCK");
     const bHead = state.blocks.find((b) => b.blockId === head.blockId)!;
-    assert.equal(bHead.effectiveMessageIds.length, 6, "geometry precondition: head block covers the whole head");
+    assert.equal(blockCoveredRawIds(state, bHead).size, 6, "geometry precondition: head block covers the whole head");
     const bMid = state.blocks.find((b) => b.blockId === mid.blockId)!;
-    assert.ok(bMid.active && !bMid.effectiveMessageIds.includes(A) && !bMid.effectiveMessageIds.includes(B) && !bMid.effectiveMessageIds.includes(M22), "geometry precondition: mid block must exclude its live carriers");
+    assert.ok(bMid.active && !blockCoveredRawIds(state, bMid).has(A) && !blockCoveredRawIds(state, bMid).has(B) && !blockCoveredRawIds(state, bMid).has(M22), "geometry precondition: mid block must exclude its live carriers");
     assert.ok(mid.result.warnings.some((w) => w.includes("checkpoint")), "setup must show the carrier exclusion");
     return { core, config, H, state };
 }

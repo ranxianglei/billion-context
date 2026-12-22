@@ -8,7 +8,7 @@ import { executeSearchContext } from "../src/decompress-shared.ts";
 function mkBlock(id: string, summary: string, topic?: string, active = true): CompressionBlock {
     return {
         blockId: id, runId: "run-test", tier: 1, topic, summary,
-        directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 0, createdAt: 0, survivedCount: 0, generation: "young", active,
     };
 }

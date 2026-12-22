@@ -3,7 +3,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { afterEach, test } from "node:test";
-import { createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
+import { blockCoveredRawIds, createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
 import { preflightCompress, type PreflightDeps } from "../src/preflight.ts";
 import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../src/fetch-util.ts";
 import { getSession } from "../src/session.ts";
@@ -58,6 +58,9 @@ async function runLengthBudget(opts: { fillerRepeats: number; summaryText: strin
         { id: "large", role: "assistant", contentType: "text", text: "FILLER_".repeat(opts.fillerRepeats) },
         { id: "last", role: "user", contentType: "text", text: "Continue the task." },
     ];
+    // #9062: stamp 1-based ledger positions so the kernel records a provable
+    // coverage interval on the fold (the msgid-list path is retired).
+    messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const deps: PreflightDeps = {
         core: createCore(), session, config, prompts: defaultPrompts, protocol: "openai",
         url: `http://127.0.0.1:${port}/v1/messages`, headers: {}, model: "test-model",
@@ -104,7 +107,7 @@ test("#1775 an over-limit assembled summary is truncated to the cap instead of d
     assert.equal(result.failure, undefined, JSON.stringify(result));
     assert.equal(result.compressedRanges, 1, "the range folds with its rescued summary");
     assert.equal(result.fitsWindow, true);
-    const block = session.state.blocks.find((b) => b.active && b.effectiveMessageIds.includes("large"));
+    const block = session.state.blocks.find((b) => b.active && blockCoveredRawIds(session.state, b).has("large"));
     assert.ok(block, "the oversized message is consumed into a block");
     assert.ok(block!.summary.length <= MAX_SUMMARY, `rescued summary respects the cap (got ${block!.summary.length})`);
     assert.ok(block!.summary.endsWith("[truncated]"), block!.summary.slice(-80));
@@ -120,7 +123,7 @@ test("#1775 no rescue when the summary is not shorter than the folded content", 
     assert.equal(result.compressedRanges, 0, "no fold may be applied");
     assert.equal(result.fitsWindow, false);
     assert.equal(result.failure?.kind, "exhausted", JSON.stringify(result.failure));
-    assert.ok(session.state.blocks.every((b) => !b.effectiveMessageIds.includes("large")), "the original message remains available");
+    assert.ok(session.state.blocks.every((b) => !blockCoveredRawIds(session.state, b).has("large")), "the original message remains available");
 });
 
 test("#1775 a disabled cap (maxSummaryLength = 0) keeps the unlimited behavior", async () => {
@@ -129,7 +132,7 @@ test("#1775 a disabled cap (maxSummaryLength = 0) keeps the unlimited behavior",
         assert.ok(!systemOf(b).includes("LENGTH BUDGET"), "no budget instruction when the cap is disabled");
     }
     assert.equal(result.compressedRanges, 1);
-    const block = session.state.blocks.find((b) => b.active && b.effectiveMessageIds.includes("large"));
+    const block = session.state.blocks.find((b) => b.active && blockCoveredRawIds(session.state, b).has("large"));
     assert.ok(block, "the oversized message is folded");
     assert.equal(block!.summary, `${OVER}\n\n${OVER}`, "the assembly passes through unmodified when the cap is disabled");
 });

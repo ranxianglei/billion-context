@@ -9,9 +9,11 @@
  *   2. the reader prefers the inline bytes; a corrupted content row no longer
  *      breaks block reads; legacy rows (NULL inline) keep the content-table
  *      read;
- *   3. msgid coordinates: a session the egress flow recorded gets
- *      start_msgid/end_msgid = the covered ids' min/max position in the flow
- *      view; a session with no flow stays NULL;
+ *   3. coverage coordinates (#9062): block coverage is the rid interval
+ *      [startSeq, endSeq]; an attested interval binds as the table bounds, an
+ *      unattested block keeps the -1/-1 no-claim sentinel. The old msgid
+ *      coordinate pair (start_msgid/end_msgid) is RETIRED — the columns stay in
+ *      the schema but ingest writes NULL and nothing reads them;
  *   4. backfill + steady state: a legacy row re-stamps on the next ingest,
  *      after which the inline bytes win over the content table again.
  * Both directions asserted (#3617): inline bytes win AND the legacy
@@ -52,8 +54,16 @@ function openStore(): { store: UnifiedStore; db: Db; close: () => void } {
     };
 }
 
-function blockRow(covered: string[]): BlockRow {
-    const payloadJson = JSON.stringify({ effectiveMessageIds: covered, directMessageIds: [], summary: SUMMARY_TEXT });
+function blockRow(covered: string[], proven?: [number, number]): BlockRow {
+    // #9062: coverage is the rid interval [startSeq, endSeq] (1-based ledger);
+    // the covered-msgid list (`covered`) is retired and no longer serializes
+    // into the block payload. `proven` (when a valid, contiguous, >=1 interval)
+    // is the kernel-attested bound the eg-on ingest path binds as table bounds.
+    const hasProven = proven !== undefined && proven[0] >= 1 && proven[1] >= proven[0];
+    const payloadJson = JSON.stringify({
+        ...(hasProven ? { startSeq: proven[0], endSeq: proven[1] } : {}),
+        summary: SUMMARY_TEXT,
+    });
     return {
         blockId: "blk0",
         ord: 0,
@@ -71,6 +81,8 @@ function blockRow(covered: string[]): BlockRow {
         createdAt: 1_000,
         coveredHash: sha256Hex("cov0"),
         payloadJson,
+        provenStartSeq: hasProven ? proven[0] : undefined,
+        provenEndSeq: hasProven ? proven[1] : undefined,
     };
 }
 
@@ -154,23 +166,37 @@ test("legacy row (NULL inline) keeps the content-table read", () => {
     } finally { close(); }
 });
 
-test("msgid coordinates: egress-recorded session gets the covered min/max id; no-flow session stays NULL", () => {
+test("coverage coordinates: an attested rid interval binds as table bounds; the retired msgid columns stay NULL", () => {
     const { store, db, close } = openStore();
     try {
-        // session A: the flow recorded exactly the covered ids, in order.
+        const boundsOf = (sessionId: string) =>
+            db.prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = 'blk0'").get(sessionId) as { start_seq: number; end_seq: number };
+
+        // session A: the block carries a kernel-attested rid interval [1, 3].
         const ops = opsFor(store);
         const M = (id: string, text: string) => ({ id, role: "user" as const, contentType: "text" as const, text });
         recordEgressTurn({ store: ops, sessionId: "sess-flow", prev: undefined, conversation: [M("h_msg1", "a"), M("h_msg2", "b"), M("h_msg3", "c")], systemText: "sys", nowMs: 1000 });
-        assert.ok(store.ingestSession(ingestInput("sess-flow", ["h_msg1", "h_msg2", "h_msg3"]), undefined, { completeLog: true }));
+        assert.ok(store.ingestSession({ ...ingestInput("sess-flow", []), blocks: [blockRow([], [1, 3])] }, undefined, { completeLog: true }));
         const flowRow = blockRowRaw(db, "sess-flow");
-        assert.equal(flowRow.start_msgid, "h_msg1");
-        assert.equal(flowRow.end_msgid, "h_msg3");
+        // #9062: start_msgid/end_msgid are retired — the flow-view coordinate
+        // bridge is gone; ingest writes NULL and nothing reads them.
+        assert.equal(flowRow.start_msgid, null, "retired msgid coordinate: start_msgid stays NULL");
+        assert.equal(flowRow.end_msgid, null, "retired msgid coordinate: end_msgid stays NULL");
+        // the attested interval binds as the table bounds: the 1-based ledger
+        // interval [1, 3] maps to the 0-based row window [0, 2] (ledgerSeq = seq + 1).
+        const flowBounds = boundsOf("sess-flow");
+        assert.equal(flowBounds.start_seq, 0, "attested interval start binds as table start_seq");
+        assert.equal(flowBounds.end_seq, 2, "attested interval end binds as table end_seq");
 
-        // session B: no flow at all — coordinates stay NULL.
-        assert.ok(store.ingestSession(ingestInput("sess-noflow", ["h_msg1", "h_msg2"]), undefined, { completeLog: true }));
+        // session B: no attested interval — the honest no-claim sentinel; the
+        // retired msgid columns stay NULL regardless.
+        assert.ok(store.ingestSession(ingestInput("sess-noflow", []), undefined, { completeLog: true }));
         const noflowRow = blockRowRaw(db, "sess-noflow");
-        assert.ok(noflowRow.start_msgid === null, "no-flow session: start_msgid stays NULL");
-        assert.ok(noflowRow.end_msgid === null, "no-flow session: end_msgid stays NULL");
+        assert.ok(noflowRow.start_msgid === null, "unattested block: start_msgid stays NULL");
+        assert.ok(noflowRow.end_msgid === null, "unattested block: end_msgid stays NULL");
+        const noflowBounds = boundsOf("sess-noflow");
+        assert.equal(noflowBounds.start_seq, -1, "unattested block keeps the -1/-1 no-claim sentinel");
+        assert.equal(noflowBounds.end_seq, -1, "unattested block keeps the -1/-1 no-claim sentinel");
     } finally { close(); }
 });
 

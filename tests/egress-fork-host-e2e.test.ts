@@ -614,15 +614,13 @@ test("#7658 T9: the egress BLOCK LEDGER is written on the egress record path (th
         const sidecar = iRow!["kstate_json"];
         assert(typeof sidecar === "string" && sidecar.length > 0, "the kstate residual sidecar rides the row");
         JSON.parse(sidecar as string);
-        // #8841 behaviour assertion (was: `startMsgid === "p9-id-1"` /
-        // `endMsgid === "p9-id-3"`). Since #8804 the covered cells carry
-        // msgid="" and the coverage coordinates are recorded on the egress rid
-        // clock ("r<rid>"), so the host-msgid pins are meaningless. The
-        // behaviour: the ledger I row records a coverage RANGE (both bounds
-        // present) so replay/reconstruction knows what the block covers — the
-        // covered CONTENT is asserted above via the row's `full` bytes.
-        assert(typeof payload["startMsgid"] === "string" && (payload["startMsgid"] as string).length > 0, "coverage start coordinate recorded");
-        assert(typeof payload["endMsgid"] === "string" && (payload["endMsgid"] as string).length > 0, "coverage end coordinate recorded");
+        // #8841/#9062: the ledger I row records the coverage rid interval
+        // (startSeq/endSeq on the payload); the host-msgid pins are retired.
+        // b1's covered cells are D-retired by THIS turn, so no interval is
+        // provable — the bounds are present but degenerate (0/0). The covered
+        // CONTENT is the real guarantee, asserted above via the row's `full` bytes.
+        assert.equal(payload["startSeq"], 0, "coverage bounds present; degenerate 0/0 — covered cells D-retired this turn");
+        assert.equal(payload["endSeq"], 0);
         // Replay reconstructs the block set from the ledger alone.
         const rep = h.store.egressOpLogStore()!.egressBlockReplay("p9", Number(stateRows[0]!["op_seq"]));
         assert(rep.blocks.has("b1"), "replay returns b1");

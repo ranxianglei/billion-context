@@ -82,8 +82,6 @@ function block(overrides: Partial<CompressionBlock>): CompressionBlock {
         runId: "r0",
         tier: 1,
         summary: "summary",
-        directMessageIds: [],
-        effectiveMessageIds: [],
         directBlockIds: [],
         createdAt: Date.now(),
         survivedCount: 0,

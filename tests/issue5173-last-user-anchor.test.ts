@@ -10,7 +10,7 @@
 // classifier rather than an id-based stub.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { assignRefs, createCore, createInitialState, defaultConfig } from "acp-kernel";
+import { assignRefs, blockCoveredIds, createCore, createInitialState, defaultConfig } from "acp-kernel";
 import type { CoreMessage } from "acp-kernel";
 import {
     dshAgentRelayPath,
@@ -121,6 +121,9 @@ describe("#5173 end-to-end anchor geometry", () => {
             mk("p12", "user", `[image omitted to fit request image limits; "x.png" (sha256:2e896b95dec003df). Normalized copy (read-only; may be resized or re-encoded): "normalized/x.png" (1600x900px, image/png).] these keys are controller keys ${PAD}`),
             mk("p13", "assistant", `working on the migration ${PAD}`),
         ];
+        // #9062: coverage is proven through ledger positions — stamp the
+        // 1-based ledgerSeq so the fold's interval records exact.
+        all.forEach((m, i) => { m.ledgerSeq = i + 1; });
         const core = createCore();
         const state = createInitialState();
         state.messageRefs = assignRefs(all, { existing: state.messageRefs, nextIndex: 1 }).map;
@@ -156,7 +159,7 @@ describe("#5173 end-to-end anchor geometry", () => {
             const res = run(all, "m00002", "m00010");
             assert.equal(res.result.blocksCreated, 1, `expected one block, got errors=${JSON.stringify(res.result.errors)} warnings=${JSON.stringify(res.result.warnings)}`);
             const block = res.state.blocks.find((b) => b.active)!;
-            assert.deepEqual([...block.effectiveMessageIds].sort(), ["p2"], "only pre-anchor content folds; #3953 keeps everything at/after the live request visible");
+            assert.deepEqual([...blockCoveredIds(all, block)].sort(), ["p2"], "only pre-anchor content folds; #3953 keeps everything at/after the live request visible");
             assert.ok(
                 res.result.warnings.some((w) => w.startsWith("Excluded") && w.includes("Last-user anchor (historical quote, NOT a new user message): m00003")),
                 `receipt names the anchor ref, got: ${JSON.stringify(res.result.warnings)}`,
@@ -179,10 +182,11 @@ describe("#5173 end-to-end anchor geometry", () => {
                 mk("n1", "user", `[MNEMON] recall: prefer terse diffs ${PAD2}`),
                 mk("live", "user", LIVE),
             ];
+            msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
             const res = run(msgs, "m00001", "m00004");
             assert.equal(res.result.blocksCreated, 1, `expected one block, got errors=${JSON.stringify(res.result.errors)} warnings=${JSON.stringify(res.result.warnings)}`);
             const block = res.state.blocks.find((b) => b.active)!;
-            assert.deepEqual([...block.effectiveMessageIds].sort(), ["a1", "n1", "q1", "t1"].sort(), "classified injections fold normally when they are ahead of the live request");
+            assert.deepEqual([...blockCoveredIds(msgs, block)].sort(), ["a1", "n1", "q1", "t1"].sort(), "classified injections fold normally when they are ahead of the live request");
         }
     });
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { assignRefs, createCore, defaultConfig, emptyRefMap } from "acp-kernel";
+import { assignRefs, blockCoveredIds, createCore, defaultConfig, emptyRefMap } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import { parseCompressInput } from "../src/compress-tool.js";
 import { createSession } from "../src/session.js";
@@ -11,9 +11,14 @@ const summary = "Historical work completed; preserve the decisions and the captu
 const footer = (notes: string[]) => `\n\n[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
 
 function context(): RewriteCtx & { messages: BiliMessage[] } {
+    // #9062: ledger stamps make the fold's coverage an attested rid interval
+    // (the kernel records startSeq/endSeq only when every folded message
+    // carries a ledgerSeq; the host image-note path resolves coverage through
+    // blockCoveredIds, which reads the stamps).
     const messages: BiliMessage[] = Array.from({ length: 16 }, (_, i) => ({
         id: `history_${i}`, role: i % 2 === 0 ? "user" : "assistant", contentType: "text",
         text: `Historical detail ${i}. ${"retained context ".repeat(200)}`,
+        ledgerSeq: i + 1,
     }));
     const session = createSession("fold-image-note-test");
     session.state.messageRefs = assignRefs(messages, { existing: emptyRefMap(), nextIndex: 0 }).map;
@@ -41,7 +46,11 @@ test("a real fold retains image order, repeated images and exact recovery refs a
         "[image: png 1x1 · m00001]", "[image: png 1x1 · m00003]",
         "[image: png 1x1 · m00004]", "[image: png 1x1 · m00004]", "[image: png 1x1 · m00005]",
     ]));
-    assert.deepEqual(block.directMessageIds, ctx.messages.slice(0, 6).map(m => m.id));
+    // #9062: coverage is the rid interval, not a msgid list — the fold of
+    // m00001..m00006 over stamped ledger 1..16 attests [1, 6].
+    assert.equal(block.startSeq, 1, "the block's coverage interval starts at the fold's first ledger position");
+    assert.equal(block.endSeq, 6, "the block's coverage interval ends at the fold's last ledger position");
+    assert.deepEqual([...blockCoveredIds(ctx.messages, block)], ctx.messages.slice(0, 6).map(m => m.id));
     assert.equal(JSON.stringify(ctx.messages), before, "source sidecars remain byte-identical");
     assert.ok(!block.summary.includes(png));
 });
@@ -60,7 +69,17 @@ test("a repeated raw id keeps the first visible message's image note", () => {
     const ctx = context();
     ctx.messages[0].imageBase64 = png;
     ctx.messages[0].imageMediaType = "image/png";
+    // #9062: the duplicate shares the first occurrence's raw id. assignRefs
+    // skips repeated ids — the duplicate gets neither a ref nor a ledger
+    // slot — so the ledger stays dense over the stamped rows (the tail shifts
+    // down one) and refs are re-derived from the stamps. The folded span's
+    // coverage is then one contiguous provable interval, and the note lookup
+    // below still pins first-occurrence-wins (a last-wins lookup would find
+    // the imageless duplicate and drop the note).
     ctx.messages[1] = { ...ctx.messages[0], imageBase64: "", imageMediaType: "image/jpeg" };
+    delete ctx.messages[1].ledgerSeq;
+    for (let i = 2; i < ctx.messages.length; i++) ctx.messages[i].ledgerSeq = i;
+    ctx.session.state.messageRefs = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 }).map;
     assert.equal(fold(ctx).outcome, "applied");
     assert.equal(ctx.session.state.blocks[0].summary, summary + footer(["[image: png 1x1 · m00001]"]));
 });

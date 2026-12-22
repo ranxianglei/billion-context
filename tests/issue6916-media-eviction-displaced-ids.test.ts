@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
+import { blockCoveredIds, createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
 import { anthropicToCore } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { reconcileFoldCoverage } from "../src/fold-reconcile.ts";
@@ -35,6 +35,10 @@ function foldEarlyScreenshots() {
     const core = createCore();
     const config = defaultConfig(200000);
     const before = body(0);
+    // #9062: coverage is proven through ledger positions — stamp the 1-based
+    // ledgerSeq so the fold records its interval exact (the render view
+    // spreads message fields, so turn.messages carries the stamps too).
+    before.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const s = makeSession();
     const turn = core.processTurn({ messages: before, state: s.state, config, tokenCount: 9999, renderTags: "text-only" });
     const res = core.applyCompression({ ranges: [{ startRef: "m00001", endRef: "m00030", summary: "folded the early screenshots, their tool calls and their captions" }], messages: turn.messages, state: turn.state, config });
@@ -44,8 +48,16 @@ function foldEarlyScreenshots() {
     return s;
 }
 
+// #9062: a block's coverage is its rid interval — resolve it against the
+// CURRENT history (the documented caller pattern: callers with the message
+// array use blockCoveredIds, which reads each message's ledgerSeq stamp).
+// The ref-map variant (blockCoveredRawIds) resolves FOLD-TIME ids, and
+// eviction churn recycles those id strings onto later screenshots (the
+// content hash excludes image bytes, so the suffix numbering restarts) —
+// exactly the displaced-id pathology #6916 guards; positions do not lie.
 const coveredToolCalls = (s: Session, msgs: CoreMessage[]) => {
-    const cov = new Set(s.state.blocks.flatMap((b) => b.effectiveMessageIds));
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
+    const cov = new Set(s.state.blocks.flatMap((b) => [...blockCoveredIds(msgs, b)]));
     return msgs.filter((m) => m.role === "tool" && m.id !== undefined && cov.has(m.id)).map((m) => Number(m.toolCallId?.slice(6)));
 };
 

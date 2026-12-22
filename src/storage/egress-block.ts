@@ -178,36 +178,24 @@ export function buildEgressBlockSnapshots(
             full = b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 };
             one = null;
         }
-        let startMsgid: string | null = null;
-        let endMsgid: string | null = null;
         let startSeq = 0;
         let endSeq = 0;
         if (carried !== undefined && !carried.reaped) {
             // #8242: coords are a birth fact — carry the stored ones forward,
             // never re-resolve against the (shrinking) views.
-            startMsgid = carried.startMsgid;
             startSeq = carried.startSeq;
-            endMsgid = carried.endMsgid;
             endSeq = carried.endSeq;
         } else {
-            // #9052: the seqs are the kernel's OWN proof of the fold's
-            // coverage (CompressionBlock.startSeq/endSeq — recorded ONLY
-            // when every direct folded message carried a ledgerSeq), read
-            // as structured fields. No id parsing, no view. A block the
-            // kernel did not prove keeps the 0/0 unknown-bounds shape (the
-            // msgids remain the self-contained keys — ruling 7439-2).
-            for (const id of b.effectiveMessageIds) {
-                if (startMsgid === null) startMsgid = id;
-                endMsgid = id;
-            }
+            // #9062: the rid interval (CompressionBlock.startSeq/endSeq) is the
+            // kernel's OWN proof of the fold's coverage — the sole coverage
+            // record (the msgid coordinate list is retired). A block the kernel
+            // did not prove keeps the 0/0 unknown-bounds shape (no coverage).
             startSeq = typeof b.startSeq === "number" ? b.startSeq : 0;
             endSeq = typeof b.endSeq === "number" ? b.endSeq : 0;
         }
         out.set(b.blockId, {
             tier: b.tier,
-            startMsgid,
             startSeq,
-            endMsgid,
             endSeq,
             supersedesBlockId: null,
             active: b.active,
@@ -217,8 +205,6 @@ export function buildEgressBlockSnapshots(
             // #7658 PR-B: the load-rebuild fields (see EgressBlockSnapshot).
             summaryText: typeof b.summary === "string" ? b.summary : null,
             runId: typeof b.runId === "string" ? b.runId : null,
-            effectiveMessageIds: Array.isArray(b.effectiveMessageIds) ? [...b.effectiveMessageIds] : null,
-            directMessageIds: Array.isArray(b.directMessageIds) ? [...b.directMessageIds] : null,
             directBlockIds: Array.isArray(b.directBlockIds) ? [...b.directBlockIds] : null,
             compressedTokens: typeof b.compressedTokens === "number" ? b.compressedTokens : null,
             createdAt: typeof b.createdAt === "number" ? b.createdAt : null,
@@ -288,8 +274,9 @@ export function rebuildEgressKstateOverlay(
                 tier: s.tier,
                 topic: undefined,
                 summary: s.summaryText ?? "",
-                directMessageIds: s.directMessageIds ?? [],
-                effectiveMessageIds: s.effectiveMessageIds ?? [],
+                // #9062: coverage is the rid interval; the msgid list is gone.
+                startSeq: s.startSeq,
+                endSeq: s.endSeq,
                 directBlockIds: s.directBlockIds ?? [],
                 compressedTokens: s.compressedTokens ?? 0,
                 createdAt: s.createdAt ?? 0,
@@ -402,14 +389,13 @@ export class EgressBlockCorruptError extends Error {
 
 /** One block's full snapshot — the self-contained payload of an I/U row, a
  *  state-replica row, and a B-row entry. `one` is the one-line summary (JSON
- *  or null), `full` is the full block content (JSON). The coordinates
- *  (seq/msgid) describe the block's coverage; the content is self-contained
- *  (D2: zero content-CAS refs — replay/fork need nothing but this log). */
+ *  or null), `full` is the full block content (JSON). The rid interval
+ *  (startSeq..endSeq) is the sole coverage record (#9062: the msgid
+ *  coordinate list is retired); the content is self-contained (D2: zero
+ *  content-CAS refs — replay/fork need nothing but this log). */
 export interface EgressBlockSnapshot {
     tier: number;
-    startMsgid: string | null;
     startSeq: number;
-    endMsgid: string | null;
     endSeq: number;
     supersedesBlockId: string | null;
     active: boolean;
@@ -419,12 +405,11 @@ export interface EgressBlockSnapshot {
     /** #7658 PR-B: the kernel fields a LOAD REBUILD of state.blocks needs —
      *  carried in the JSON payload (probe-first: old rows and legacy-leg
      *  writers simply omit them, and parseSnapshot keeps null/empty
-     *  defaults). The msgid coverage is the self-contained identity;
-     *  everything else is display/behavior state. */
+     *  defaults). The rid interval coverage (startSeq..endSeq) is the
+     *  self-contained identity (#9062); everything else is display/behavior
+     *  state. */
     summaryText?: string | null | undefined;
     runId?: string | null | undefined;
-    effectiveMessageIds?: string[] | null | undefined;
-    directMessageIds?: string[] | null | undefined;
     directBlockIds?: string[] | null | undefined;
     compressedTokens?: number | null | undefined;
     createdAt?: number | null | undefined;
@@ -514,9 +499,7 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean {
     return a.tier === b.tier
-        && a.startMsgid === b.startMsgid
         && a.startSeq === b.startSeq
-        && a.endMsgid === b.endMsgid
         && a.endSeq === b.endSeq
         && a.supersedesBlockId === b.supersedesBlockId
         && a.active === b.active
@@ -525,8 +508,6 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && a.full === b.full
         && a.summaryText === b.summaryText
         && a.runId === b.runId
-        && sameJson(a.effectiveMessageIds, b.effectiveMessageIds)
-        && sameJson(a.directMessageIds, b.directMessageIds)
         && sameJson(a.directBlockIds, b.directBlockIds)
         && a.compressedTokens === b.compressedTokens
         && a.createdAt === b.createdAt
@@ -561,9 +542,7 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
     }
     return {
         tier: p.tier,
-        startMsgid: typeof p.startMsgid === "string" ? p.startMsgid : null,
         startSeq: typeof p.startSeq === "number" ? p.startSeq : 0,
-        endMsgid: typeof p.endMsgid === "string" ? p.endMsgid : null,
         endSeq: typeof p.endSeq === "number" ? p.endSeq : 0,
         supersedesBlockId: typeof p.supersedesBlockId === "string" ? p.supersedesBlockId : null,
         active: p.active,
@@ -573,8 +552,6 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
         // #7658 PR-B rebuild fields — probe-first: pre-PR-B rows lack them.
         summaryText: typeof p.summaryText === "string" ? p.summaryText : null,
         runId: typeof p.runId === "string" ? p.runId : null,
-        effectiveMessageIds: Array.isArray(p.effectiveMessageIds) ? (p.effectiveMessageIds as string[]) : null,
-        directMessageIds: Array.isArray(p.directMessageIds) ? (p.directMessageIds as string[]) : null,
         directBlockIds: Array.isArray(p.directBlockIds) ? (p.directBlockIds as string[]) : null,
         compressedTokens: typeof p.compressedTokens === "number" ? p.compressedTokens : null,
         createdAt: typeof p.createdAt === "number" ? p.createdAt : null,

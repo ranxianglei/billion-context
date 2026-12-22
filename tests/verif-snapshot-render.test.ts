@@ -84,11 +84,14 @@ test("bug3756 judge: buildView keeps the client tail and the summary anchor (sym
   const iF = ctx.String.const("iF"), tF = ctx.String.const("tF");
   const client = arrv([msg(r1, t1), msg(r2, t2), msg(iF, tF)]);
 
-  // Active block whose fold-time ids resolve against the rows (anchored).
+  // Active block whose rid interval covers a row (anchored). rows below are
+  // numbered seq 1..3; the ledger space is 1-based (row.seq + 1), so r2 (the
+  // 2nd row, seq 2) sits at ledger position 3 — the interval [3,3] anchors it.
   const block = objv([
     ["active", { kind: "bool", t: ctx.Bool.val(true) } as SymVal],
     ["blockId", strv(ctx.String.val("b1"))],
-    ["effectiveMessageIds", arrv([strv(r2)])],
+    ["startSeq", numv(3)],
+    ["endSeq", numv(3)],
   ]);
   const session = objv([
     ["id", strv(ctx.String.val("s1"))],
@@ -206,10 +209,14 @@ test("bug3756 replay: maybeSnapshotView end-to-end on real JS (success / #3812 l
         (list ? list.filter((r) => !intervals.some(([a, b]) => r.seq >= a && r.seq <= b)) : null),
     }) as unknown as SessionStore;
   };
-  const mkSession = (blockIds: string[]): { session: never; blocks: never } => {
+  // #9062: a block's coverage is its rid interval [startSeq, endSeq] (store
+  // row.seq is 0-based, ledger space 1-based, so a row is covered when
+  // row.seq + 1 lands in the interval). rowsOf below numbers rows seq 1..N, so
+  // r2 (the 2nd row) sits at ledger position 3. `cov` null => no block.
+  const mkSession = (cov: [number, number] | null): { session: never; blocks: never } => {
     const session = {
       id: "s1",
-      state: { blocks: blockIds.length ? [{ blockId: "b1", runId: "r", tier: 1, summary: "S", directMessageIds: blockIds, effectiveMessageIds: blockIds, directBlockIds: [], compressedTokens: 9, createdAt: 0, survivedCount: 0, generation: 1, active: true }] : [] },
+      state: { blocks: cov ? [{ blockId: "b1", runId: "r", tier: 1, summary: "S", startSeq: cov[0], endSeq: cov[1], directBlockIds: [], compressedTokens: 9, createdAt: 0, survivedCount: 0, generation: 1, active: true }] : [] },
       metadata: {},
     };
     return { session: session as never, blocks: undefined as never };
@@ -220,7 +227,7 @@ test("bug3756 replay: maybeSnapshotView end-to-end on real JS (success / #3812 l
   try {
     // (a) success shape: 3 rows, block anchored at row 2, client = [r1, r2, NEW].
     _setStoreForTest(fakeStore(rowsOf(["r1", "r2", "r3"])));
-    const { session: sA } = mkSession(["r2"]);
+    const { session: sA } = mkSession([3, 3]);
     const clientA: BiliMessage[] = [
       { id: "r1", role: "user", contentType: "text", text: "body-r1" },
       { id: "r2", role: "user", contentType: "text", text: "body-r2" },
@@ -234,7 +241,7 @@ test("bug3756 replay: maybeSnapshotView end-to-end on real JS (success / #3812 l
 
     // (b) #3812 lone-duplicate: only ONE client id resolves (seam < MIN_SEAM_RUN).
     _setStoreForTest(fakeStore(rowsOf(["r1", "r2", "r3"])));
-    const { session: sB } = mkSession(["r2"]);
+    const { session: sB } = mkSession([3, 3]);
     const clientB: BiliMessage[] = [
       { id: "X1", role: "user", contentType: "text", text: "a" },
       { id: "r2", role: "user", contentType: "text", text: "body-r2" },
@@ -246,7 +253,7 @@ test("bug3756 replay: maybeSnapshotView end-to-end on real JS (success / #3812 l
 
     // (c) block-unanchored: fold-time ids resolve against nothing.
     _setStoreForTest(fakeStore(rowsOf(["r1", "r2", "r3"])));
-    const { session: sC } = mkSession(["GHOST"]);
+    const { session: sC } = mkSession([99, 99]);
     const clientC: BiliMessage[] = [
       { id: "r1", role: "user", contentType: "text", text: "body-r1" },
       { id: "r2", role: "user", contentType: "text", text: "body-r2" },

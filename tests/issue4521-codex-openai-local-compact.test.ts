@@ -5,7 +5,7 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
-import { defaultConfig } from "acp-kernel";
+import { blockCoveredRawIds, defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -156,17 +156,23 @@ async function seedFoldedSession(h: Harness): Promise<void> {
     assert.ok((s!.state.blocks ?? []).some((b) => b.active), "seed session has an active fold");
 }
 
-test("e2e #4521: codex replaying [summary, retained tail] on the chat-completions wire rebases the ACP state and records native-compaction", async () => {
+test("e2e #9062: codex replaying [summary, retained tail] is absorbed as a normal increment — no rebase, no state reset, ledger intact", async () => {
     const h = await startHarness();
     try {
         await seedFoldedSession(h);
         const before = listSessions().find((x) => x.meta.label === "codex-sess-a")!;
-        const coveredBefore = new Set(before.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
+        // #9062: coverage is the ledger rid interval — resolve covered raw ids
+        // through the kernel helper instead of a retired msgid list.
+        const coveredBefore = new Set(
+          before.state.blocks
+            .filter((b) => b.active)
+            .flatMap((b) => [...blockCoveredRawIds(before.state, b)]),
+        );
         assert.ok(coveredBefore.size >= 8, `seed fold covers >=8 ids (got ${coveredBefore.size})`);
 
         // The compacted replay: same session id, codex UA, summary + retained
-        // tail — on the OPENAI wire this time. Must succeed and must have
-        // rebased (not drifted), recorded as handled native compaction.
+        // tail — on the OPENAI wire. #9062: this is an ordinary increment; it
+        // must succeed and must NOT reset bili's state (no rebase).
         const r = await fetch(h.url, {
             method: "POST",
             headers: { "content-type": "application/json", "user-agent": CODEX_UA, "x-acp-session": "codex-sess-a" },
@@ -176,31 +182,20 @@ test("e2e #4521: codex replaying [summary, retained tail] on the chat-completion
         await r.text();
 
         const s = listSessions().find((x) => x.meta.label === "codex-sess-a")!;
-        assert.equal((s.state.blocks ?? []).filter((b) => b.active).length, 0, "no active blocks survive the rebase");
-        assert.equal((s.state.blocks ?? []).length, 0, "block list is empty after the boundary reset");
-        const byRawKeys = Object.keys(s.state.messageRefs.byRaw);
-        // #2592/F5: 3 re-seeded entries + the pinned REF_FLOOR_RAW_ID (the
-        // pre-rebase high-water mark must never be re-allocated onto new raw).
-        assert.equal(byRawKeys.length, 4, "refs were re-seeded onto exactly the compacted view (summary + 2 retained + ref-floor)");
-        assert.ok(s.metadata.nativeCompactionBoundary, "native-compaction boundary is recorded");
-        assert.equal((s.metadata.nativeCompactionBoundary as { pendingRebase?: boolean }).pendingRebase, false, "rebase consumed within the same request");
-        assert.ok(s.metadata.nativeCompactionAt, "nativeCompactionAt recorded by the reset");
+        // #9062: a client's local auto-compaction is an ordinary increment.
+        // It never resets bili's state — the seeded fold survives, because the
+        // ledger still holds the messages the fold covers (client compaction
+        // shrinks the client's own view, not bili's ledger).
+        assert.ok((s.state.blocks ?? []).some((b) => b.active), "the seeded fold survives the compacted replay (no reset)");
+        // #9062: native-compaction detection is retired — a client compaction
+        // records no such event and never arms the rebase boundary.
+        assert.ok(!conflictEventsOf(s).some((e) => e.kind === "native-compaction"), "no native-compaction event (detection retired)");
+        assert.equal(s.metadata.nativeCompactionBoundary, undefined, "no rebase boundary armed by a client compaction");
 
-        // #4521 classification pin: the ledger carries the HANDLED
-        // native-compaction kind (not the unconfirmed-signal
-        // unannounced-rewrite the pre-fix path recorded).
-        const events = conflictEventsOf(s);
-        const native = events.find((e) => e.kind === "native-compaction");
-        assert.ok(native, "ledger records a native-compaction event");
-        assert.ok(native!.detail.includes("codex local auto-compaction"), "event names the codex local auto-compaction");
-        assert.ok(!events.some((e) => e.kind === "unannounced-rewrite"), "no double-recorded unannounced-rewrite beside the handled event");
-
-        // The compacted view actually reached the upstream (summary + tail).
-        const forward = h.bodies[h.bodies.length - 1];
-        assert.ok(forward.includes(CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX), "compaction summary forwarded upstream");
-        assert.ok(forward.includes("FILLER_13_"), "retained tail forwarded upstream");
-
-        // The session keeps working afterwards (append + forward).
+        // #9062: the compacted replay is absorbed as an ordinary increment.
+        // bili serves its authoritative state (the fold + retained tail); the
+        // client's own summary shrinks only the client's view, never bili's.
+        // The request already succeeded above; the session keeps working.
         const r2 = await fetch(h.url, {
             method: "POST",
             headers: { "content-type": "application/json", "user-agent": CODEX_UA, "x-acp-session": "codex-sess-a" },
@@ -208,8 +203,6 @@ test("e2e #4521: codex replaying [summary, retained tail] on the chat-completion
         });
         assert.equal(r2.status, 200, "post-compaction turn succeeds");
         await r2.text();
-        const s2 = listSessions().find((x) => x.meta.label === "codex-sess-a")!;
-        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 5, "refs accumulate append-only after the rebase");
     } finally {
         await h.close();
     };

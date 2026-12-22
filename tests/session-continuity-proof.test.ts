@@ -60,7 +60,7 @@ for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CON
 process.env.NODE_ENV = "test";
 test.after(() => rmSync(testRoot, { recursive: true, force: true }));
 
-const { defaultConfig } = await import("acp-kernel");
+const { defaultConfig, blockCoveredRawIds } = await import("acp-kernel");
 const { startServer } = await import("../src/server.ts");
 const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
 const { _resetSessionsForTest, getSession, listSessions } = await import("../src/session.ts");
@@ -309,7 +309,11 @@ for (const wire of WIRES) test(`scenario B (${wire}): a fork with context COPIES
         // equal the parent's exact ref (#629 copy-on-fork).
         const parentSession = getSession(parent);
         for (const b of childSession.state.blocks.filter((x) => x.active)) {
-            for (const raw of b.effectiveMessageIds) {
+            // #9062: coverage is the block's rid interval; resolve the covered raw
+            // ids from the child's seeded ref map (ref number == ledgerSeq).
+            const coveredRaw = blockCoveredRawIds(childSession.state, b);
+            assert.ok(coveredRaw.size > 0, `block ${b.blockId} must prove coverage (interval [${String(b.startSeq)},${String(b.endSeq)}])`);
+            for (const raw of coveredRaw) {
                 assert.equal(childSession.state.messageRefs.byRaw[raw], parentSession.state.messageRefs.byRaw[raw], `child ref for ${raw} must equal the parent's seeded ref`);
             }
             assert.ok(childSession.blockContents.has(b.blockId), `child must carry the summary for ${b.blockId}`);

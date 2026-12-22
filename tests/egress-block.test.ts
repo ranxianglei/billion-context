@@ -60,9 +60,7 @@ function close(h: Harness): void {
 
 const snap = (over: Partial<EgressBlockSnapshot> = {}): EgressBlockSnapshot => ({
     tier: 1,
-    startMsgid: "m00001",
     startSeq: 1,
-    endMsgid: "m00005",
     endSeq: 5,
     supersedesBlockId: null,
     active: true,
@@ -78,7 +76,7 @@ test("replay determinism: I/U op sequence → same block set", () => {
         const S = "sess-1";
         egressBlockAppend(H.db, S, [
             { type: "I", blockId: "b1", snapshot: snap() },
-            { type: "I", blockId: "b2", snapshot: snap({ tier: 2, startMsgid: "m00006", startSeq: 6, endMsgid: "m00010", endSeq: 10 }) },
+            { type: "I", blockId: "b2", snapshot: snap({ tier: 2, startSeq: 6, endSeq: 10 }) },
         ], null, 1_000);
         egressBlockAppend(H.db, S, [
             { type: "U", blockId: "b1", snapshot: snap({ active: false, supersedesBlockId: "b2" }) },
@@ -337,8 +335,6 @@ test("diffBlockSet: a refold that changes only its summary emits U", () => {
         runId,
         tier: 1,
         summary,
-        directMessageIds: ["a", "b"],
-        effectiveMessageIds: ["a", "b"],
         directBlockIds: [],
         compressedTokens: 20,
         createdAt: 1_000,
@@ -349,13 +345,11 @@ test("diffBlockSet: a refold that changes only its summary emits U", () => {
     const prev = new Map<string, EgressBlockSnapshot>([["b1", snap({
         summaryText: "first summary",
         runId: "run-1",
-        effectiveMessageIds: ["a", "b"],
         block: block("first summary", "run-1"),
     })]]);
     const next = new Map<string, EgressBlockSnapshot>([["b1", snap({
         summaryText: "refolded summary",
         runId: "run-2",
-        effectiveMessageIds: ["a", "b"],
         block: block("refolded summary", "run-2"),
     })]]);
 

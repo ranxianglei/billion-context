@@ -55,7 +55,7 @@ function addBlock(s: Session, blockId: string, opts: { active?: boolean; retired
     s.state.blocks.push({
         blockId, runId: "r0", tier: 1, topic: "topic",
         summary: opts.summary ?? `summary body of ${blockId}`,
-        directMessageIds: [`m-${blockId}`], effectiveMessageIds: [`m-${blockId}`], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 4200, createdAt: Date.now() - 5000, survivedCount: 2, generation: "young",
         active: opts.active ?? true,
         ...(opts.retired ? { retired: true } : {}),

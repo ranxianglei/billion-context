@@ -31,9 +31,22 @@ function anchorOf(m: CoreMessage): FoldAnchor {
     if (m.toolCallId) a.t = m.toolCallId;
     return a;
 }
-function fakeSession(blocks: { effectiveMessageIds: string[]; directMessageIds?: string[] }[]): Session {
+function fakeSession(coveredIds: string[]): Session {
+    // #9062: coverage is the rid interval resolved through the live ref map —
+    // seed byRaw sequentially (the way host ingest does) and key the block on
+    // [1, coveredIds.length]. Churn changes ids, never ledger positions.
+    const byRaw: Record<string, string> = {};
+    const byRef: Record<string, string> = {};
+    coveredIds.forEach((id, i) => {
+        const ref = `m${String(i + 1).padStart(5, "0")}`;
+        byRaw[id] = ref;
+        byRef[ref] = id;
+    });
     return {
-        state: { blocks: blocks.map((b) => ({ active: true, blockId: `blk-${Math.random().toString(36).slice(2)}`, ...b })) },
+        state: {
+            blocks: [{ active: true, blockId: "blk-1", startSeq: 1, endSeq: coveredIds.length }],
+            messageRefs: { byRaw, byRef },
+        },
         metadata: {},
     } as unknown as Session;
 }
@@ -304,7 +317,7 @@ describe("planReconciliation Pass 0 (#2480)", () => {
 describe("reconcileFoldCoverage positional wiring (#2480)", () => {
     test("full lifecycle: steady pass stores the copy, codec switch repairs by position, next pass self-heals", () => {
         const old = oldHistory();
-        const session = fakeSession([{ effectiveMessageIds: old.map((m) => m.id as string) }]);
+        const session = fakeSession(old.map((m) => m.id as string));
         // Pass 1 — steady state: establishes anchors/order/positions copy.
         resetPositionalFingerprintWork();
         const r1 = reconcileFoldCoverage(session, old, opts("repair"));
@@ -321,8 +334,12 @@ describe("reconcileFoldCoverage positional wiring (#2480)", () => {
         assert.equal(r2.kind, "reanchored");
         assert.equal(r2.byPos, 10);
         assert.equal(r2.unmatched, 0);
-        const coveredNow = (session.state.blocks as { effectiveMessageIds: string[] }[])[0].effectiveMessageIds;
-        assert.deepEqual(coveredNow.sort(), next.map((m) => m.id as string).sort());
+        // #9062: coverage is the rid interval — the codec switch churns ids
+        // but never ledger positions, so the block keeps its exact interval
+        // and coverage resolution follows the live ids.
+        const blockNow = session.state.blocks[0]!;
+        assert.equal(blockNow.startSeq, 1);
+        assert.equal(blockNow.endSeq, old.length);
         // the copy rolled forward to the new ids (aligned with the new order)
         const stored2 = session.metadata.foldPositions as { ids: string[]; canon: string[] };
         assert.deepEqual(stored2.canon, next.map((m) => positionalFingerprint(m)));
@@ -330,6 +347,14 @@ describe("reconcileFoldCoverage positional wiring (#2480)", () => {
 
         // Pass 3 — append on the new ids: steady again; only the appended
         // message hashes (resent prefix rides the fast path).
+        // #9062 ISSUE2915-FAMILY DIVERGENCE — pending owner decision, do not "fix"
+        // by re-keying byRaw per pass: this direct-call fixture never re-mints
+        // the live ref map (production does — host ingest + kernel
+        // remintCoveredLiveIds), so coveredRealHistoryIds stays frozen at the
+        // original ids while the reconcile rolls the positional backbone to
+        // the churned ids. rewriteBlocks is a #9062 no-op with no replacement
+        // (src/fold-reconcile.ts:1766), so a 2nd+ drift pass sees the frozen
+        // coverage as missing against a backbone whose ids no longer match.
         resetPositionalFingerprintWork();
         const r3 = reconcileFoldCoverage(session, [...next, msg("post_1", "user", "later turn")], opts("repair"));
         assert.equal(r3.kind, "resend");
@@ -338,7 +363,7 @@ describe("reconcileFoldCoverage positional wiring (#2480)", () => {
 
     test("legacy session without foldPositions: steady pass rebuilds the copy, so the NEXT drift is fully positional (migration is free)", () => {
         const old = oldHistory();
-        const session = fakeSession([{ effectiveMessageIds: old.map((m) => m.id as string) }]);
+        const session = fakeSession(old.map((m) => m.id as string));
         // Seed only anchors/order the legacy way (no positions key).
         reconcileFoldCoverage(session, old, opts("repair"));
         assert.ok(Array.isArray((session.metadata.foldPositions as { ids: string[] }).ids), "copy established on the very first steady pass");
@@ -353,7 +378,7 @@ describe("reconcileFoldCoverage positional wiring (#2480)", () => {
 
     test("upgrade landing mid-drift-episode: recovery is partial but honest, and never worse than legacy", () => {
         const old = oldHistory();
-        const session = fakeSession([{ effectiveMessageIds: old.map((m) => m.id as string) }]);
+        const session = fakeSession(old.map((m) => m.id as string));
         reconcileFoldCoverage(session, old, opts("repair"));
         delete session.metadata.foldPositions;
         // Drift A — copy missing: the legacy anchor passes still claim the
@@ -369,6 +394,14 @@ describe("reconcileFoldCoverage positional wiring (#2480)", () => {
         // Drift B — another codec hop: the 7 reanchored ids are now positional;
         // the 3 legacy remnants (still keyed by their pre-upgrade ids) honestly
         // stay unmatched — blocks keep them, the #2193 machinery reports.
+        // #9062 ISSUE2915-FAMILY DIVERGENCE — pending owner decision, do not "fix"
+        // by re-keying byRaw per pass: this direct-call fixture never re-mints
+        // the live ref map (production does — host ingest + kernel
+        // remintCoveredLiveIds), so coveredRealHistoryIds stays frozen at the
+        // original ids while the reconcile rolls the positional backbone to
+        // the churned ids. rewriteBlocks is a #9062 no-op with no replacement
+        // (src/fold-reconcile.ts:1766), so a 2nd+ drift pass sees the frozen
+        // coverage as missing against a backbone whose ids no longer match.
         const driftB = codecSwitch(driftA, undefined, "b");
         const rB = reconcileFoldCoverage(session, driftB, opts("repair"));
         assert.equal(rB.byPos, 7);
@@ -380,7 +413,7 @@ describe("reconcileFoldCoverage positional wiring (#2480)", () => {
             ...oldHistory(),
             ...Array.from({ length: 6 }, (_, i) => msg(`old_${10 + i}`, i % 2 === 0 ? "user" : "assistant", `tail turn ${i} body`)),
         ];
-        const session = fakeSession([{ effectiveMessageIds: old.map((m) => m.id as string) }]);
+        const session = fakeSession(old.map((m) => m.id as string));
         reconcileFoldCoverage(session, old, opts("repair"));
         // compaction replaces the head with a summary and replays the tail —
         // conversation-sized payload (>=10), so the pass qualifies as evidence
@@ -388,9 +421,12 @@ describe("reconcileFoldCoverage positional wiring (#2480)", () => {
         const r = reconcileFoldCoverage(session, compacted, opts("repair"));
         assert.equal(r.byPos, 10);
         assert.equal(r.unmatched, 6, "compacted-away head honestly lost, tail kept");
-        const coveredNow = (session.state.blocks as { effectiveMessageIds: string[] }[])[0].effectiveMessageIds;
-        const tailIds = compacted.slice(1).map((m) => m.id as string);
-        for (const id of tailIds) assert.ok(coveredNow.includes(id), `tail id ${id} stays covered`);
+        // #9062: coverage is the rid interval — the tail's survival is proven
+        // by the 10 positional claims above (spared onto the churned bytes);
+        // the block keeps its exact interval across the compaction boundary.
+        const blockNow = session.state.blocks[0]!;
+        assert.equal(blockNow.startSeq, 1);
+        assert.equal(blockNow.endSeq, old.length);
         // #3641 doctrine: the compacted-away head is a sanctioned host-side
         // deletion (summary + surviving tail = wire suffix-continuation of the
         // previous order). The fold keeps the snapshot, no drift streak ever
@@ -403,7 +439,7 @@ describe("reconcileFoldCoverage positional wiring (#2480)", () => {
 
     test("side-request-shaped passes take no positional evidence", () => {
         const old = oldHistory();
-        const session = fakeSession([{ effectiveMessageIds: old.map((m) => m.id as string) }]);
+        const session = fakeSession(old.map((m) => m.id as string));
         reconcileFoldCoverage(session, old, opts("repair"));
         const before = JSON.stringify(session.metadata.foldPositions);
         reconcileFoldCoverage(session, codecSwitch(old.slice(0, 5)), opts("repair"));
@@ -412,17 +448,19 @@ describe("reconcileFoldCoverage positional wiring (#2480)", () => {
 
     test("warn mode computes positional claims but does not rewrite blocks", () => {
         const old = oldHistory();
-        const session = fakeSession([{ effectiveMessageIds: old.map((m) => m.id as string) }]);
+        const session = fakeSession(old.map((m) => m.id as string));
         reconcileFoldCoverage(session, old, opts("repair"));
-        const before = JSON.stringify((session.state.blocks as { effectiveMessageIds: string[] }[])[0].effectiveMessageIds);
+        // #9062: coverage lives in the block's rid interval + the live ref
+        // map — warn mode must leave BOTH byte-identical.
+        const stateBefore = JSON.stringify(session.state);
         const r = reconcileFoldCoverage(session, codecSwitch(old), opts("warn"));
         assert.equal(r.byPos, 10);
-        assert.equal(JSON.stringify((session.state.blocks as { effectiveMessageIds: string[] }[])[0].effectiveMessageIds), before);
+        assert.equal(JSON.stringify(session.state), stateBefore);
     });
 
     test("repair log line names the positional pass", () => {
         const old = oldHistory();
-        const session = fakeSession([{ effectiveMessageIds: old.map((m) => m.id as string) }]);
+        const session = fakeSession(old.map((m) => m.id as string));
         reconcileFoldCoverage(session, old, opts("repair"));
         const lines: string[] = [];
         reconcileFoldCoverage(session, codecSwitch(old), { mode: "repair", sessionId: "s1", log: (_l, m) => lines.push(m) });

@@ -225,8 +225,6 @@ function makeBlock(blockId: string): CompressionBlock {
         runId: "r0",
         tier: 1,
         summary: "",
-        directMessageIds: [],
-        effectiveMessageIds: [],
         directBlockIds: [],
         compressedTokens: 0,
         createdAt: Date.now(),

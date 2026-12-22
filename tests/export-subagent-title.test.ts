@@ -44,7 +44,7 @@ function addBlock(s: Session, blockId: string, topic: string): void {
     s.state.blocks.push({
         blockId, runId: "r0", tier: 1, topic,
         summary: `summary for ${topic}`,
-        directMessageIds: ["m1", "m2"], effectiveMessageIds: ["m1", "m2"], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 4200, createdAt: Date.now(), survivedCount: 2, generation: "young", active: true,
     });
     cacheBlockContent(s, blockId, {

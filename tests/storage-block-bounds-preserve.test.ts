@@ -18,7 +18,7 @@ function wmsg(id: string, role: "user" | "assistant", text: string): CoreLike {
     return { id, role, contentType: "text", text };
 }
 
-function histLike(sessionId: string, messages: CoreLike[], blocks: Array<{ blockId: string; effectiveMessageIds: string[] }>) {
+function histLike(sessionId: string, messages: CoreLike[], blocks: Array<{ blockId: string; startSeq?: number; endSeq?: number }>) {
     const state = { ...createInitialState(), requests: 1 };
     state.nextBlockId = blocks.length + 1;
     state.blocks = blocks.map((b) => ({
@@ -26,8 +26,12 @@ function histLike(sessionId: string, messages: CoreLike[], blocks: Array<{ block
         runId: "r1",
         tier: 1 as const,
         summary: `summary for ${b.blockId} — covered history retained in the block store, recoverable via decompress`,
-        directMessageIds: b.effectiveMessageIds,
-        effectiveMessageIds: b.effectiveMessageIds,
+        // #9062: coverage is the attested rid interval [startSeq, endSeq]
+        // (1-based ledger positions); a block without one covers nothing and
+        // the store keeps the honest -1/-1 no-claim sentinel.
+        ...(b.startSeq !== undefined && b.endSeq !== undefined
+            ? { startSeq: b.startSeq, endSeq: b.endSeq }
+            : {}),
         directBlockIds: [],
         compressedTokens: 500,
         createdAt: Date.now(),
@@ -61,7 +65,7 @@ test("block interval bounds survive a resave whose batch no longer contains the 
             const m2 = wmsg("h_2", "assistant", "answer one with some content so the row carries bytes");
             const m3 = wmsg("h_3", "user", "question two about the durable ledger bounds");
             // first ingest: rows land together with a block covering them → real bounds
-            store.ingestSession(planIngest(histLike("bounds-1", [m1, m2, m3], [{ blockId: "b1", effectiveMessageIds: ["h_1", "h_2", "h_3"] }])));
+            store.ingestSession(planIngest(histLike("bounds-1", [m1, m2, m3], [{ blockId: "b1", startSeq: 1, endSeq: 3 }])));
             let row = (store as unknown as { db: { prepare(q: string): { get(...a: unknown[]): { start_seq: number; end_seq: number } } } })
                 .db.prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?")
                 .get("bounds-1", "b1");
@@ -71,11 +75,13 @@ test("block interval bounds survive a resave whose batch no longer contains the 
             // summary anchor + a fresh tail message ride; the same block re-saves.
             const anchor = wmsg("acp_summary_b1", "user", "[Compressed b1 — summary anchor]");
             const tail = wmsg("h_4", "user", "tail message after the fold");
-            store.ingestSession(planIngest(histLike("bounds-1", [anchor, tail], [{ blockId: "b1", effectiveMessageIds: ["h_1", "h_2", "h_3"] }])));
+            store.ingestSession(planIngest(histLike("bounds-1", [anchor, tail], [{ blockId: "b1", startSeq: 1, endSeq: 3 }])));
             row = (store as unknown as { db: { prepare(q: string): { get(...a: unknown[]): { start_seq: number; end_seq: number } } } })
                 .db.prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?")
                 .get("bounds-1", "b1");
-            // the regression: the second batch re-derived -1/-1 and clobbered the evidence
+            // the regression: the second batch (covered raws gone) re-derived
+            // -1/-1 and clobbered the evidence; under the rid interval the
+            // bounds ride on the block itself and re-save identically
             assert.deepEqual(
                 { start: row.start_seq, end: row.end_seq },
                 { start: 0, end: 2 },
@@ -96,7 +102,7 @@ test("a block that never resolved keeps the honest -1/-1 gap", () => {
         const store = UnifiedStore.open(dbPath);
         try {
             const m1 = wmsg("h_1", "user", "one shot imported history without covered rows");
-            store.ingestSession(planIngest(histLike("bounds-2", [m1], [{ blockId: "b-ghost", effectiveMessageIds: ["h_ghost1", "h_ghost2"] }])));
+            store.ingestSession(planIngest(histLike("bounds-2", [m1], [{ blockId: "b-ghost" }])));
             const row = (store as unknown as { db: { prepare(q: string): { get(...a: unknown[]): { start_seq: number; end_seq: number } } } })
                 .db.prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?")
                 .get("bounds-2", "b-ghost");

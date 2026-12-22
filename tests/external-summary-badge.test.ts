@@ -31,8 +31,6 @@ function makeBlock(blockId: string, compressCallId?: string): CompressionBlock {
         tier: 1,
         topic: `topic ${blockId}`,
         summary: "summary text",
-        directMessageIds: [],
-        effectiveMessageIds: [],
         directBlockIds: [],
         compressedTokens: 1200,
         createdAt: Date.now(),

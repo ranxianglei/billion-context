@@ -342,12 +342,18 @@ function refNum(ref: string): number | null {
 function coveredMessages(state: CompressionState, block: CompressionBlock): CoveredRefs | null {
     const byRaw = state.messageRefs.byRaw;
     const raws: Array<{ raw: string; num: number }> = [];
-    for (const raw of block.effectiveMessageIds) {
-        const ref = byRaw[raw];
-        if (!ref) continue;
-        const num = refNum(ref);
-        if (num === null) continue;
-        raws.push({ raw, num });
+    // #9062: the block's rid interval is the sole coverage record — a message
+    // is covered when its ledger position (ref number) lies inside the interval.
+    const { startSeq, endSeq } = block;
+    if (typeof startSeq === "number" && Number.isInteger(startSeq)
+        && typeof endSeq === "number" && Number.isInteger(endSeq) && startSeq <= endSeq) {
+        for (const raw of Object.keys(byRaw)) {
+            const ref = byRaw[raw];
+            if (!ref) continue;
+            const num = refNum(ref);
+            if (num === null) continue;
+            if (num >= startSeq && num <= endSeq) raws.push({ raw, num });
+        }
     }
     if (raws.length === 0) return null;
     raws.sort((a, z) => a.num - z.num);

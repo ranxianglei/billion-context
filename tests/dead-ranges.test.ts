@@ -27,7 +27,7 @@ test("parseStructuralEmptyVerdict survives kernel truncation of the name list", 
     assert.deepEqual(parseStructuralEmptyVerdict(truncated), ["b2", "b5"]);
 });
 
-const block = (id: string): CompressionBlock => ({ blockId: id, runId: "r0", tier: 1, summary: "", directMessageIds: [], effectiveMessageIds: [], directBlockIds: [], compressedTokens: 0, createdAt: Date.now(), survivedCount: 0, generation: "young", active: true });
+const block = (id: string): CompressionBlock => ({ blockId: id, runId: "r0", tier: 1, summary: "", directBlockIds: [], compressedTokens: 0, createdAt: Date.now(), survivedCount: 0, generation: "young", active: true });
 
 function makeSession(blockIds: string[]): Session {
     return {

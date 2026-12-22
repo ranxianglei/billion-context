@@ -500,15 +500,6 @@ function finishPlan(
         ...(typeof e.ts === "number" ? { ts: e.ts } : {}),
     }));
 
-    // #4316 layer 3: the ledger positions of a block's covered messages —
-    // min/max seq over the rows its coverage resolves to. Ghost ids (no row
-    // in this plan's log) are skipped; a block whose coverage resolves to no
-    // row keeps the -1/-1 "unknown bounds" shape (pre-layer-3
-    // rows stored 0/0 placeholders; both are simply "no interval evidence"). These bounds are the durable interval form of coverage:
-    // independent of message ids, so byte churn can never invalidate them.
-    const seqById = new Map<string, number>();
-    for (const e of log) if (!seqById.has(e.msgId)) seqById.set(e.msgId, e.seq);
-
     const completedViews = completeBlockContents(session.blockContents, session.state.blocks);
     const blocks: BlockRow[] = session.state.blocks.map((b, ord) => {
         const views = completedViews.get(b.blockId);
@@ -516,14 +507,17 @@ function finishPlan(
         const one = views?.one ?? null;
         const summaryJson = JSON.stringify(full);
         const oneJson = one === null ? null : JSON.stringify(one);
-        const covered = { effectiveMessageIds: b.effectiveMessageIds, directMessageIds: b.directMessageIds };
+        // #9062: the block's coverage is its rid interval [startSeq, endSeq]
+        // (1-based ledger, kernel-attested). coveredHash fingerprints the
+        // interval (the coverage record); the 0-based table bounds map from it
+        // (ledgerSeq = row.seq + 1). An unproven block keeps the -1/-1
+        // "unknown bounds" sentinel — the msgid coverage list is retired.
+        const covered = { startSeq: b.startSeq ?? null, endSeq: b.endSeq ?? null };
         let startSeq = -1;
         let endSeq = -1;
-        for (const id of b.effectiveMessageIds) {
-            const s = seqById.get(id);
-            if (s === undefined) continue;
-            if (startSeq === -1 || s < startSeq) startSeq = s;
-            if (s > endSeq) endSeq = s;
+        if (typeof b.startSeq === "number" && typeof b.endSeq === "number" && b.startSeq >= 1 && b.endSeq >= b.startSeq) {
+            startSeq = b.startSeq - 1;
+            endSeq = b.endSeq - 1;
         }
         // #7439 follow-up (C6): the kernel's OWN attested coverage bounds,
         // carried on their native 1-based display space (CoreMessage.ledgerSeq

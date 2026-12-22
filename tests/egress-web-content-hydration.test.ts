@@ -77,9 +77,7 @@ const FULL_TEXT = "[user]\nm00004 — archived turn body\n\n[user]\nm00005 — a
 
 const SNAPSHOT: EgressBlockSnapshot = {
     tier: 1,
-    startMsgid: "u4",
     startSeq: 4,
-    endMsgid: "u5",
     endSeq: 5,
     supersedesBlockId: null,
     active: true,
@@ -88,8 +86,6 @@ const SNAPSHOT: EgressBlockSnapshot = {
     full: JSON.stringify({ text: FULL_TEXT, count: 2 }),
     summaryText: "archived turn (part 1)",
     runId: "run-1",
-    directMessageIds: ["u4", "u5"],
-    effectiveMessageIds: ["u4", "u5"],
     directBlockIds: [],
     compressedTokens: 1000,
     createdAt: 1_700_000_000_000,

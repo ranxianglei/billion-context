@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
+import { blockCoveredIds, coveredMessageIds, createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
 import type { Session } from "../src/session.ts";
-import { foldCoverage } from "../src/session.ts";
+import { coveredRealHistoryIds, foldCoverage } from "../src/session.ts";
 import { responsesToCore } from "acp-kernel/wire";
 import { reconcileFoldCoverage, METADATA_DRIFT_ESCALATED, type FoldAnchor } from "../src/fold-reconcile.ts";
 
@@ -28,7 +28,12 @@ test("projected short requests preserve real kernel folds until the main history
     session.state = core.processTurn({ messages: stableResend, state: session.state, config, tokenCount: 0 }).state;
     assert.deepEqual(session.state.blocks.map((b) => b.blockId), blockIds);
     assert.ok(session.state.blocks.every((b) => b.active));
-    assert.deepEqual(session.state.blocks[0].effectiveMessageIds, coveredIds);
+    // #9062: coverage is the ledger interval [startSeq, endSeq] — the churn
+    // rounds changed ids but never ledger positions, so the interval must be
+    // intact and still resolve to exactly the covered ids.
+    assert.equal(session.state.blocks[0].startSeq, 1);
+    assert.equal(session.state.blocks[0].endSeq, 7);
+    assert.deepEqual([...coveredMessageIds(session.state, stableResend)].sort(), [...coveredIds].sort());
 });
 
 function makeSession(): Session {
@@ -58,7 +63,10 @@ function driftFixture(): { session: Session; coveredIds: string[]; stableResend:
     const session = makeSession();
     const core = createCore();
     const config = defaultConfig(200000);
-    const mk = (i: number): CoreMessage => ({ id: `h_stable${i}`, role: i % 2 === 0 ? "user" : "assistant", contentType: "text", text: `message ${i} ${"x".repeat(2000)}` });
+    // #9062: stamp the ledger position on every message — the kernel only
+    // records a fold's coverage interval when every covered message carries
+    // an integer ledgerSeq (the store-served/D-lane stamp shape, #4316).
+    const mk = (i: number): CoreMessage => ({ id: `h_stable${i}`, role: i % 2 === 0 ? "user" : "assistant", contentType: "text", text: `message ${i} ${"x".repeat(2000)}`, ledgerSeq: i + 1 });
     const msgs: CoreMessage[] = [];
     for (let i = 0; i < 24; i++) msgs.push(mk(i));
     const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
@@ -72,8 +80,10 @@ function driftFixture(): { session: Session; coveredIds: string[]; stableResend:
     session.state = res.state;
     const block = session.state.blocks[session.state.blocks.length - 1];
     assert.ok(block.active, "fixture block must be active");
-    assert.ok(block.effectiveMessageIds.length > 0, "fixture block must cover message ids");
-    const coveredIds = [...block.effectiveMessageIds];
+    assert.equal(block.startSeq, 1, "fixture fold must record its ledger interval");
+    assert.equal(block.endSeq, 7, "fixture fold must record its ledger interval");
+    const coveredIds = [...blockCoveredIds(msgs, block)];
+    assert.ok(coveredIds.length > 0, "fixture block must cover message ids");
     const fullResend = (): CoreMessage[] => {
         const out: CoreMessage[] = [];
         for (let i = 0; i < 24; i++) out.push(mk(i));
@@ -113,8 +123,10 @@ test("server-side materialization check stays silent on stable resend and fires 
         session.stats.pendingFoldUsage = true;
         const core = createCore();
         const config = defaultConfig(200000);
+        // #9062: the server's capture caliber is coveredRealHistoryIds —
+        // active blocks' rid intervals resolved through the kernel ref map.
         const foldCoveredBefore = session.stats.pendingFoldUsage === true
-            ? new Set(session.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : [])))
+            ? coveredRealHistoryIds(session.state)
             : null;
         assert.deepEqual([...foldCoveredBefore!].sort(), [...coveredIds].sort());
         const turn = core.processTurn({ messages: resend, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
@@ -153,9 +165,16 @@ function escalationFixture(legacyCount: number, realCount: number): { session: S
         coveredIds.push(id);
         anchors[id] = { n: `anc_real_${i}`, r: "user", c: "text", b: 128 }; // known non-reasoning
     }
+    // #9062: the block's coverage is its ledger interval [startSeq, endSeq]
+    // resolved through the kernel ref map (byRaw: id -> "mNNNNN") — every
+    // covered id gets the next ref number, the interval spans them all.
+    const byRaw: Record<string, string> = {};
+    coveredIds.forEach((id, i) => { byRaw[id] = `m${String(i + 1).padStart(5, "0")}`; });
+    session.state.messageRefs.byRaw = byRaw;
     session.state.blocks = [{
-        blockId: "b0", runId: "r0", tier: 1, summary: "fold", directMessageIds: coveredIds,
-        effectiveMessageIds: coveredIds, directBlockIds: [], compressedTokens: 1000, createdAt: Date.now(),
+        blockId: "b0", runId: "r0", tier: 1, summary: "fold",
+        startSeq: 1, endSeq: coveredIds.length,
+        directBlockIds: [], compressedTokens: 1000, createdAt: Date.now(),
         survivedCount: 0, generation: "young", active: true,
     }];
     // Mirror the victim lane (dsh plugin): disables the proxy-only orphan-reap so

@@ -23,7 +23,7 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
 
-import { defaultConfig } from "acp-kernel";
+import { blockCoveredRawIds, defaultConfig, type CompressionState } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -32,6 +32,18 @@ import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { conflictEventsOf } from "../src/conflict-watch.ts";
 import { DSH_CHECKPOINT_OPEN_TAG, DSH_CHECKPOINT_PREAMBLE_PREFIX } from "../src/server/dsh-compaction-guard.ts";
 import { CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX } from "../src/codex-compact.ts";
+
+// #9062: block coverage is the rid interval [startSeq, endSeq]; the covered
+// raw ids resolve through the state's ref map (blockCoveredRawIds) - the same
+// caliber the host consumers use.
+function coveredRawIds(state: CompressionState): Set<string> {
+    const out = new Set<string>();
+    for (const b of state.blocks) {
+        if (!b.active) continue;
+        for (const id of blockCoveredRawIds(state, b)) out.add(id);
+    }
+    return out;
+}
 
 // Same SSE upstream as the codex #2372 fixture. With modelFold=true the
 // first (seed) turn returns a compress function_call — that path only lands
@@ -186,7 +198,7 @@ async function seedFoldedSession(h: Harness, conv: string): Promise<void> {
     const j = (await r2.json()) as { ok: boolean; result?: string };
     assert.ok(j.ok, `fold accepted (${r2.status})`);
     assert.ok(!j.result?.includes("[Compression FAILED"), `fold succeeded: ${j.result?.slice(0, 200)}`);
-    const covered = new Set((s!.state.blocks ?? []).flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
+    const covered = coveredRawIds(s!.state);
     assert.ok(covered.size >= 8, `fold covers >=8 ids (got ${covered.size})`);
 }
 
@@ -196,7 +208,7 @@ test("e2e #2451: dsh replaying [checkpoint, retained tail] on /v1/responses reba
     try {
         await seedFoldedSession(h, conv);
         const before = dshSession(conv)!;
-        const coveredBefore = new Set(before.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
+        const coveredBefore = coveredRawIds(before.state);
         assert.ok(coveredBefore.size >= 8, `seed fold covers >=8 ids (got ${coveredBefore.size})`);
 
         const r = await fetch(h.url, {
@@ -281,7 +293,7 @@ test("negative #2451: decimated checkpoint replay on a session that was NEVER ds
         const s0 = listSessions().find((x) => x.meta.label === conv)!;
         assert.ok(s0, "seed session exists");
         assert.equal(s0.metadata.pluginAgent, undefined, "session is not plugin-bound");
-        const covered = new Set(s0.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
+        const covered = coveredRawIds(s0.state);
         assert.ok(covered.size >= 8, `model-driven fold covers >=8 ids (got ${covered.size})`);
 
         const r = await fetch(h.url, {

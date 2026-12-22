@@ -17,6 +17,8 @@ for (const batch of [false, true]) for (const unknownBaseline of [true, false]) 
     const messages: CoreMessage[] = Array.from({ length: count }, (_, i) => ({
         id: `raw-${i}`, role: i === 0 || i === count - 1 ? "user" : "assistant", contentType: "text",
         text: `${i}: ${"working context and concrete decisions ".repeat(25)}`,
+        // #9062: 1-based ledger position so each fold records a provable coverage interval.
+        ledgerSeq: i + 1,
     }));
     const core = createCore();
     const config = defaultConfig(1_000_000, { preserveRecentMessages: 0, preserveRecentTokens: 0 });
@@ -36,21 +38,9 @@ for (const batch of [false, true]) for (const unknownBaseline of [true, false]) 
         }));
         return { ...turn, nudge: { ...turn.nudge!, compressibleRanges: ranges } };
     };
-    let coveredIdReads = 0;
-    const realApply = core.applyCompression.bind(core);
-    core.applyCompression = args => {
-        const known = new Set(args.state.blocks.map(block => block.blockId));
-        const result = realApply(args);
-        for (const block of result.state.blocks) if (!known.has(block.blockId)) {
-            block.effectiveMessageIds = new Proxy(block.effectiveMessageIds, {
-                get(target, key, receiver) {
-                    if (typeof key === "string" && /^\d+$/.test(key)) coveredIdReads++;
-                    return Reflect.get(target, key, receiver);
-                },
-            });
-        }
-        return result;
-    };
+    // #9062: the effectiveMessageIds list (and the Proxy-based per-ID read counter that
+    // fed it) is retired — coverage is now an O(1) rid interval per block, so the
+    // "linear in covered message IDs" budget it measured no longer has a mechanism.
     let calls = 0;
     const server = http.createServer((req, res) => {
         req.resume();
@@ -75,10 +65,12 @@ for (const batch of [false, true]) for (const unknownBaseline of [true, false]) 
         assert.equal(result.compressedRanges, batch ? 2 : 1, logs.join("\n"));
         assert.ok(session.state.blocks.every(block => block.summary === SUMMARY));
         const expected = batch ? [messages.slice(0, 255), messages.slice(256, 510)] : [messages.slice(0, 511)];
-        const coverage = session.state.blocks.map(block => [...block.effectiveMessageIds]);
-        assert.deepEqual(coverage, expected.map(span => span.map(message => message.id)));
-        t.diagnostic(JSON.stringify({ coveredIdReads, calls, result, coverage: coverage.map(ids => ids.length) }));
-        assert.ok(coveredIdReads <= count * 100, `covered message IDs were visited ${coveredIdReads} times for ${count} messages`);
+        // #9062: assert the exact coverage interval [startSeq, endSeq] per block instead
+        // of the retired effectiveMessageIds span.
+        const coverage = session.state.blocks.map(block => [(block as { startSeq?: number }).startSeq, (block as { endSeq?: number }).endSeq]);
+        const expectedIntervals = expected.map(span => [span[0].ledgerSeq, span[span.length - 1].ledgerSeq]);
+        assert.deepEqual(coverage, expectedIntervals, logs.join("\n"));
+        t.diagnostic(JSON.stringify({ calls, result, coverage }));
     } finally {
         const closed = once(server, "close");
         server.close();

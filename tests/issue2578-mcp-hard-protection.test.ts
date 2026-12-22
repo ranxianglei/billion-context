@@ -77,6 +77,10 @@ test("MCP acp_rule pair is BLOCKED and survives an explicit full-history fold", 
     const state = createInitialState();
     const config = { ...loadOptions({}).kernelConfig, preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const { msgs } = anthropicToCore(buildBody());
+    // #9062: the host pipeline stamps every ledger-bound message with its
+    // position; applyCompression proves a coverage interval only from stamped
+    // substrate (resolveCoverageInterval), so the fixture must stamp too.
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
 
     const turn = core.processTurn({ messages: msgs, state, config, tokenCount: 9999, renderTags: "text-only" });
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
@@ -93,7 +97,7 @@ test("MCP acp_rule pair is BLOCKED and survives an explicit full-history fold", 
         messages: turn.messages,
     });
     assert.equal(res.result.errors.length, 0, `no errors: ${res.result.errors.join("; ")}`);
-    const covered = coveredMessageIds(res.state);
+    const covered = coveredMessageIds(res.state, msgs);
     assert.ok(!covered.has(call.id) && !covered.has(result.id), "the MCP acp_rule pair is NOT covered");
 
     const turn2 = core.processTurn({ messages: msgs, state: res.state, config, tokenCount: 9999, renderTags: "text-only" });
@@ -105,6 +109,10 @@ test("control: without the host hook the same MCP pair folds (original bug)", ()
     const state = createInitialState();
     const config = { ...defaultConfig(200000), preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const { msgs } = anthropicToCore(buildBody());
+    // #9062: the host pipeline stamps every ledger-bound message with its
+    // position; applyCompression proves a coverage interval only from stamped
+    // substrate (resolveCoverageInterval), so the fixture must stamp too.
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
 
     const turn = core.processTurn({ messages: msgs, state, config, tokenCount: 9999, renderTags: "text-only" });
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
@@ -139,6 +147,10 @@ test("parity control: bare acp_rule survives an explicit full-history fold under
     const state = createInitialState();
     const config = { ...defaultConfig(200000), preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const { msgs } = anthropicToCore(body);
+    // #9062: the host pipeline stamps every ledger-bound message with its
+    // position; applyCompression proves a coverage interval only from stamped
+    // substrate (resolveCoverageInterval), so the fixture must stamp too.
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const turn = core.processTurn({ messages: msgs, state, config, tokenCount: 9999, renderTags: "text-only" });
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
     const spanEnd = msgs.find((m) => m.contentType === "text" && m.text?.startsWith("tail message 20"))!;
@@ -149,7 +161,7 @@ test("parity control: bare acp_rule survives an explicit full-history fold under
         messages: turn.messages,
     });
     assert.equal(res.result.errors.length, 0, `no errors: ${res.result.errors.join("; ")}`);
-    const covered = coveredMessageIds(res.state);
+    const covered = coveredMessageIds(res.state, msgs);
     const call = msgs.find((m) => m.contentType === "tool-call" && m.toolCallId === "r-bare")!;
     const result = msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "r-bare")!;
     assert.ok(!covered.has(call.id) && !covered.has(result.id), "bare acp_rule pair carved out of the fold");

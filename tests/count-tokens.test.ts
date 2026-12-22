@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createCore, createInitialState, defaultConfig, coveredMessageIds } from "acp-kernel";
+import { createCore, createInitialState, defaultConfig, coveredMessageIds, type CoreMessage } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 import { prepareCountTokens, isCountTokensRequest } from "../src/server.ts";
 import { anthropicToCore, type AnthropicRequestBody } from "acp-kernel/wire";
@@ -55,7 +55,7 @@ function makeSession(): Session {
 // prepareCountTokens does internally), so the session state and the counted
 // messages share one id-space and the coverage refs resolve — the production
 // shape post-#8832.
-function buildSessionWithCoverage(): { session: Session; core: ReturnType<typeof createCore>; body: AnthropicRequestBody } {
+function buildSessionWithCoverage(): { session: Session; core: ReturnType<typeof createCore>; body: AnthropicRequestBody; messages: CoreMessage[] } {
     const session = makeSession();
     const core = createCore();
     const config = defaultConfig(200000);
@@ -78,8 +78,10 @@ function buildSessionWithCoverage(): { session: Session; core: ReturnType<typeof
     });
     session.state = res.state;
     assert.equal(res.result.blocksCreated, 1, "compression block should be created");
-    assert.equal(coveredMessageIds(session.state).size, 15, "all 15 messages should be covered (no protection)");
-    return { session, core, body };
+    // #9062: coverage resolves against the rid-stamped message array the fold
+    // proved its interval over.
+    assert.equal(coveredMessageIds(session.state, turn.messages).size, 15, "all 15 messages should be covered (no protection)");
+    return { session, core, body, messages: turn.messages };
 }
 
 test("prepareCountTokens prunes covered messages when a compression block is active", () => {
@@ -154,7 +156,7 @@ test("prepareCountTokens strips the redundant in-place anchor when the compress 
 });
 
 test("prepareCountTokens is READ-ONLY: session.state + stats unchanged", () => {
-    const { session, core, body } = buildSessionWithCoverage();
+    const { session, core, body, messages } = buildSessionWithCoverage();
     const config = defaultConfig(200000);
     const stateBefore = JSON.stringify(session.state);
     const statsBefore = JSON.stringify(session.stats);
@@ -163,7 +165,7 @@ test("prepareCountTokens is READ-ONLY: session.state + stats unchanged", () => {
     assert.equal(JSON.stringify(session.state), stateBefore, "session.state byte-identical (incl. survivedCount/generation/nudge baselines)");
     assert.equal(JSON.stringify(session.stats), statsBefore, "session.stats unchanged (requests/lastInputTokens)");
     assert.equal(session.state.blocks.length, blockCountBefore, "no new blocks created");
-    assert.equal(coveredMessageIds(session.state).size, 15, "coverage unchanged");
+    assert.equal(coveredMessageIds(session.state, messages).size, 15, "coverage unchanged");
 });
 
 test("prepareCountTokens leaves messages unchanged when no compression blocks exist", () => {

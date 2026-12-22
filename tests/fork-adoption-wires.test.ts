@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
-import { defaultConfig } from "acp-kernel";
+import { defaultConfig, blockCoveredRawIds } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { listSessions, _resetSessionsForTest } from "../src/session.ts";
@@ -448,7 +448,7 @@ async function runForkScenario<M>(driver: WireDriver<M>): Promise<{ parentBlockI
         assert.equal(snapshot.lineage, "forked", `${driver.name} child lineage must record the fork`);
 
         for (const b of child.state.blocks.filter((x) => x.active)) {
-            for (const raw of b.effectiveMessageIds) {
+            for (const raw of blockCoveredRawIds(child.state, b)) {
                 const parentRef = parent.state.messageRefs.byRaw[raw];
                 assert.ok(parentRef, `${driver.name} parent must hold a ref for adopted id (${b.blockId})`);
                 assert.equal(child.state.messageRefs.byRaw[raw], parentRef, `${driver.name} child ref for ${raw} must equal the parent's seeded ref`);

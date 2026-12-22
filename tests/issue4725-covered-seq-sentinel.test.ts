@@ -16,19 +16,24 @@ import type { CoreMessage, CompressionBlock } from "acp-kernel";
 // the -1/-1 "no claim" sentinel, which the #4608 CASE guard already treats as
 // unknown-bounds and the kernel's coveredSeqIntervals/blockSeqPresent skip
 // (kernel side: kernel/tests/covered-seq-sentinel.test.ts).
+//
+// #9062: boundsForCovered now reads the block's kernel-attested rid interval
+// (startSeq/endSeq, 1-based ledger) instead of resolving a covered-id list;
+// an unproven block (no interval) keeps the -1/-1 sentinel. The fixtures
+// below carry intervals directly.
 
 function msg(id: string, role: "user" | "assistant"): CoreMessage {
     return { id, role, contentType: "text", text: `body ${id}` };
 }
 
-function block(id: string, covered: string[]): CompressionBlock {
+function block(id: string, startSeq?: number, endSeq?: number): CompressionBlock {
     return {
         blockId: id,
         runId: `run-${id}`,
         tier: 1,
         summary: `summary ${id}`,
-        directMessageIds: [],
-        effectiveMessageIds: covered,
+        startSeq,
+        endSeq,
         directBlockIds: [],
         compressedTokens: 10,
         createdAt: 1_000,
@@ -75,10 +80,11 @@ test("#4725 N1: unresolvable covered set stores the -1 sentinel and claims no ro
     try {
         const store = UnifiedStore.open(path.join(dir, "index.db"));
         const sid = "sess-4725-sentinel";
-        // The block covers a pre-fold id with no transcript row; the visible
-        // tail includes a message at seq 0 — exactly the row the old [0,0]
-        // placeholder falsely claimed.
-        store.ingestSession(planIngest(session(sid, [msg("v0", "user"), msg("v1", "assistant")], [block("b1", ["folded-away"])])));
+        // #9062: the block carries no rid interval (its covered raws never
+        // resolved to ledger rows), so it is unproven — the store keeps the
+        // -1/-1 no-claim sentinel. The visible tail includes a message at
+        // seq 0, exactly the row a false claim would suppress.
+        store.ingestSession(planIngest(session(sid, [msg("v0", "user"), msg("v1", "assistant")], [block("b1")])));
 
         const b = store.getBlocks(sid).find((x) => x.blockId === "b1")!;
         assert.equal(b.startSeq, -1, "start_seq sentinel is -1, not the [0,0] placeholder");
@@ -103,7 +109,10 @@ test("#4725 N1: a resolvable block that genuinely covers seq 0 keeps its REAL [0
         const store = UnifiedStore.open(path.join(dir, "index.db"));
         const sid = "sess-4725-real-zero";
         const tail = [msg("z_a", "user"), msg("z_b", "assistant"), msg("z_c", "user")];
-        store.ingestSession(planIngest(session(sid, tail, [block("b1", ["z_a", "z_b"])])));
+        // #9062: z_a/z_b are table rows 0-1 → kernel ledger interval [1, 2]
+        // (1-based). The block carries that interval; the store maps it back
+        // to table bounds [0, 1].
+        store.ingestSession(planIngest(session(sid, tail, [block("b1", 1, 2)])));
 
         const b = store.getBlocks(sid).find((x) => x.blockId === "b1")!;
         assert.equal(b.startSeq, 0, "genuine seq-0 coverage is a real claim, not the sentinel");
@@ -123,14 +132,16 @@ test("#4725 N1: the sentinel self-heals to real bounds once the covered raws res
     try {
         const store = UnifiedStore.open(path.join(dir, "index.db"));
         const sid = "sess-4725-heal";
-        // Save 1: covered id has no row (imported pre-fold) → sentinel.
-        store.ingestSession(planIngest(session(sid, [msg("h_x", "user")], [block("b1", ["h_old"])])));
+        // Save 1: the block carries no interval yet (covered raw imported
+        // pre-fold, no ledger row) → unproven → sentinel.
+        store.ingestSession(planIngest(session(sid, [msg("h_x", "user")], [block("b1")])));
         const before = store.getBlocks(sid).find((x) => x.blockId === "b1")!;
         assert.equal(before.startSeq, -1);
 
-        // Save 2: the raw arrived (host re-ingested the full log). The
-        // upsert's >= 0 branch overwrites the sentinel with real bounds.
-        store.ingestSession(planIngest(session(sid, [msg("h_x", "user"), msg("h_old", "assistant")], [block("b1", ["h_old"])])));
+        // Save 2: the raw arrived (host re-ingested the full log) and the
+        // kernel attests the interval — h_old is table row 1 → ledger [2, 2].
+        // The upsert's >= 0 branch overwrites the sentinel with real bounds.
+        store.ingestSession(planIngest(session(sid, [msg("h_x", "user"), msg("h_old", "assistant")], [block("b1", 2, 2)])));
         const after = store.getBlocks(sid).find((x) => x.blockId === "b1")!;
         assert.equal(after.startSeq, 1, "self-heal: real start bound once the raw resolves");
         assert.equal(after.endSeq, 1, "self-heal: real end bound once the raw resolves");
@@ -139,21 +150,22 @@ test("#4725 N1: the sentinel self-heals to real bounds once the covered raws res
     }
 });
 
-test("#4725 N3: covered-seq resolution survives the 500-id chunk boundary (point query batches)", () => {
+test("#4725 N3: a large kernel-attested interval persists across the whole span (#9062)", () => {
     const dir = tmpDir("bili-4725-chunk-");
     try {
         const store = UnifiedStore.open(path.join(dir, "index.db"));
         const sid = "sess-4725-chunk";
-        // 600 covered ids > the 500-id IN-batch — bounds must still resolve
-        // across BOTH batches (min from the first, max from the second).
+        // #9062: a 600-row span carried as one kernel-attested ledger interval
+        // [1, 600] (the old 500-id point-query batching is retired — coverage
+        // is the interval, not a resolved id list). The store maps it to table
+        // bounds [0, 599] in one shot.
         const tail: CoreMessage[] = [];
         for (let i = 0; i < 600; i++) tail.push(msg(`c_${i}`, i % 2 ? "assistant" : "user"));
-        const covered = tail.map((m) => m.id);
-        store.ingestSession(planIngest(session(sid, tail, [block("b1", covered)])));
+        store.ingestSession(planIngest(session(sid, tail, [block("b1", 1, 600)])));
 
         const b = store.getBlocks(sid).find((x) => x.blockId === "b1")!;
-        assert.equal(b.startSeq, 0, "min bound resolves from the first batch");
-        assert.equal(b.endSeq, 599, "max bound resolves across the batch boundary");
+        assert.equal(b.startSeq, 0, "interval maps to the first table row");
+        assert.equal(b.endSeq, 599, "interval maps to the last table row");
         assert.equal(store.uncoveredRows(sid, [[b.startSeq, b.endSeq]]).length, 0, "the whole span is claimed");
     } finally {
         cleanup(dir);

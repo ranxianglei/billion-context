@@ -2116,95 +2116,27 @@ export class UnifiedStore {
                 if (this.retiredCountMemo.get(s.sessionId) !== retiredCount) blocksUnchanged = false;
                 this.retiredCountMemo.set(s.sessionId, retiredCount);
             }
-            // The span map is read ONLY by boundsForCovered — the
-            // non-egress path. An egress-on session binds its bounds to the
-            // flow view instead, so resolving every covered id through
-            // point queries on the 100k-row transcript was dead work on
-            // every save (the single largest per-save cost, 400-600 ms).
-            const seqSpanById = new Map<string, [number, number]>();
-            if (!egressOn && !blocksUnchanged && !skipIncomingBlocks && input.blocks.length > 0) {
-                // point query over the covered ids only (PR #4725 N3): a
-                // full-session scan per save taxed every session with blocks.
-                const wanted = new Set<string>();
-                for (const b of input.blocks) {
-                    try {
-                        const cov = JSON.parse(b.payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                        for (const id of [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])]) wanted.add(id);
-                    } catch { /* malformed payload: no covered ids to resolve */ }
-                }
-                // LIVE rows only (#4801 review): block bounds describe what is
-                // CURRENTLY covered in the unified replay — getMessages filters
-                // retired rows, so a bound spanning a retired generation would
-                // claim coverage over rows the replay never serves (a pinned-id
-                // edit/rewind leaves the old generation tombstoned while its id
-                // is re-covered at a new seq). An id whose rows are all retired
-                // yields no span → boundsForCovered demotes it honestly; if that
-                // empties the whole claim the -1 sentinel preserves stored bounds (#4608).
-                const wantedIds = Array.from(wanted);
-                for (let i = 0; i < wantedIds.length; i += SEQ_SPAN_QUERY_BATCH) {
-                    const ids = wantedIds.slice(i, i + SEQ_SPAN_QUERY_BATCH);
-                    const rows = this.db
-                        .prepare(`SELECT msg_id, seq FROM messages WHERE session_id = ? AND msg_id IN (${ids.map(() => "?").join(", ")}) AND retired_at IS NULL`)
-                        .all(s.sessionId, ...ids) as Array<{ msg_id: string; seq: number }>;
-                    for (const r of rows) {
-                        const cur = seqSpanById.get(r.msg_id);
-                        if (!cur) seqSpanById.set(r.msg_id, [r.seq, r.seq]);
-                        else {
-                            if (r.seq < cur[0]) cur[0] = r.seq;
-                            if (r.seq > cur[1]) cur[1] = r.seq;
-                        }
-                    }
-                }
-            }
+            // #9062: block coverage is the rid interval [startSeq, endSeq]
+            // (1-based ledger, kernel-attested) — no covered-id point queries.
+            // The 0-based table bounds map from the interval (ledgerSeq =
+            // row.seq + 1); an unproven block keeps the -1/-1 no-claim sentinel.
             const boundsForCovered = (payloadJson: string): [number, number] => {
-                let lo = Number.POSITIVE_INFINITY;
-                let hi = -1;
                 try {
-                    const cov = JSON.parse(payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                    for (const id of [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])]) {
-                        const sp = seqSpanById.get(id);
-                        if (!sp) continue;
-                        if (sp[0] < lo) lo = sp[0];
-                        if (sp[1] > hi) hi = sp[1];
+                    const cov = JSON.parse(payloadJson) as { startSeq?: number; endSeq?: number };
+                    const ps = cov.startSeq;
+                    const pe = cov.endSeq;
+                    if (typeof ps === "number" && typeof pe === "number"
+                        && Number.isInteger(ps) && Number.isInteger(pe) && ps >= 1 && pe >= ps) {
+                        return [ps - 1, pe - 1];
                     }
                 } catch { /* malformed payload: keep the no-claim sentinel */ }
-                return hi < 0 ? [-1, -1] : [lo, hi];
+                return [-1, -1];
             };
-            // #7439-2: msgid coordinates — ONE-TIME alignment with the egress
-            // flow view, zero joins thereafter. Only sessions the flow has
-            // recorded have coordinates (every other session stays NULL). The
-            // view (bounded egress_state serving read) is read LAZILY and only
-            // when some block actually needs (re-)stamping — steady-state
-            // saves never pay it. A corrupt/absent flow degrades to NULL
-            // (summary_bytes carries the read); it must never fail the save.
-            let egressPos: Map<string, number> | null = null;
-            const msgidBoundsForCovered = (payloadJson: string): [string | null, string | null] => {
-                if (egressPos === null) {
-                    try {
-                        // #7574: coordinates come from the op log only while
-                        // the plane is ON (see snapPinLiveIds).
-                        egressPos = egressPlaneGateOn()
-                            ? new Map(this.snapEgressPinLiveIds(s.sessionId).map((id, i) => [id, i] as const))
-                            : new Map();
-                    } catch {
-                        egressPos = new Map();
-                    }
-                }
-                let lo = -1;
-                let hi = -1;
-                let loId: string | null = null;
-                let hiId: string | null = null;
-                try {
-                    const cov = JSON.parse(payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                    for (const id of [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])]) {
-                        const p = egressPos.get(id);
-                        if (p === undefined) continue;
-                        if (lo < 0 || p < lo) { lo = p; loId = id; }
-                        if (hi < 0 || p > hi) { hi = p; hiId = id; }
-                    }
-                } catch { /* malformed payload: keep the no-claim sentinel */ }
-                return hi < 0 ? [null, null] : [loId, hiId];
-            };
+            // #9062: the msgid block coordinates (start_msgid/end_msgid) are
+            // retired — coverage is the rid interval [startSeq, endSeq]. The
+            // columns stay in the schema (pre-GA, drop-rebuilt) but are no
+            // longer computed; the ingest writes NULL and the recorder reads
+            // only startSeq/endSeq.
             const blocksUpsert = this.db.prepare(
                 `INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier,
                    summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json,
@@ -2226,7 +2158,7 @@ export class UnifiedStore {
             // #7577: collect the transcript-resolved coordinates per block so
             // the egress block recorder (below) can build self-contained
             // snapshots without re-reading the egress flow view.
-            const blockCoords = new Map<string, { startSeq: number; endSeq: number; startMsgid: string | null; endMsgid: string | null }>();
+            const blockCoords = new Map<string, { startSeq: number; endSeq: number }>();
             for (const b of input.blocks) {
                 if (skipIncomingBlocks) continue;
                 const unchangedRow = blocksUnchanged ? storedBlocks.get(b.blockId) : undefined;
@@ -2236,8 +2168,6 @@ export class UnifiedStore {
                     blockCoords.set(b.blockId, {
                         startSeq: unchangedRow.start_seq,
                         endSeq: unchangedRow.end_seq,
-                        startMsgid: unchangedRow.start_msgid,
-                        endMsgid: unchangedRow.end_msgid,
                     });
                     continue;
                 }
@@ -2272,20 +2202,7 @@ export class UnifiedStore {
                 // per unchanged block. #4608 bound preservation makes "the
                 // incoming -1 keeps the stored value" part of the equality.
                 const ex = storedBlocks.get(b.blockId);
-                // #7439-2 self-contained columns: a row already stamped with
-                // UNCHANGED coverage carries its stored values forward (no
-                // view read, no rewrite); anything else is (re-)computed.
-                const selfContainedStale = ex !== undefined && ex.payload_json === b.payloadJson
-                    && ex.summary_bytes !== null && ex.start_msgid !== null && ex.end_msgid !== null;
-                let bStartMsgid: string | null;
-                let bEndMsgid: string | null;
-                if (selfContainedStale) {
-                    bStartMsgid = ex.start_msgid;
-                    bEndMsgid = ex.end_msgid;
-                } else {
-                    [bStartMsgid, bEndMsgid] = msgidBoundsForCovered(b.payloadJson);
-                }
-                blockCoords.set(b.blockId, { startSeq: bStartSeq, endSeq: bEndSeq, startMsgid: bStartMsgid, endMsgid: bEndMsgid });
+                blockCoords.set(b.blockId, { startSeq: bStartSeq, endSeq: bEndSeq });
                 // b.summary is a LAZY getter (LazyBlockContents) —
                 // materializing 118 MB of summaries just to compare them was
                 // the block loop's cost. Nothing below compares the text any
@@ -2308,9 +2225,7 @@ export class UnifiedStore {
                     // summary_hash is the content address of these bytes (putContent
                     // hashes them), so a matching hash already proves equality — decoding
                     // 118 MB of stored summary text per save was the block phase's cost.
-                    ex.summary_bytes !== null &&
-                    (ex.start_msgid ?? null) === bStartMsgid &&
-                    (ex.end_msgid ?? null) === bEndMsgid) {
+                    ex.summary_bytes !== null) {
                     continue;
                 }
                 const incomingSummaryBytes = b.summaryBytes ?? b.summary;
@@ -2351,8 +2266,8 @@ export class UnifiedStore {
                     b.coveredHash,
                     b.payloadJson,
                     incomingSummaryBytes,
-                    bStartMsgid,
-                    bEndMsgid,
+                    null,
+                    null,
                 );
                 if (ex) {
                     if (ex.summary_hash === summaryHash) this.releaseContent(summaryHash);
@@ -2392,7 +2307,7 @@ export class UnifiedStore {
                     for (const b of input.blocks) {
                         const carried = prevBlocks.get(b.blockId);
                         const coords = carried !== undefined && !carried.reaped
-                            ? { startMsgid: carried.startMsgid, startSeq: carried.startSeq, endMsgid: carried.endMsgid, endSeq: carried.endSeq }
+                            ? { startSeq: carried.startSeq, endSeq: carried.endSeq }
                             : blockCoords.get(b.blockId);
                         if (!coords) continue;
                         let kernelBlock: CompressionBlock | null = null;
@@ -2403,9 +2318,7 @@ export class UnifiedStore {
                         }
                         currentBlocks.set(b.blockId, {
                             tier: b.tier,
-                            startMsgid: coords.startMsgid,
                             startSeq: coords.startSeq,
-                            endMsgid: coords.endMsgid,
                             endSeq: coords.endSeq,
                             supersedesBlockId: b.supersedesBlockId,
                             active: b.active,
@@ -2414,8 +2327,6 @@ export class UnifiedStore {
                             full: b.summary,
                             summaryText: typeof kernelBlock?.summary === "string" ? kernelBlock.summary : null,
                             runId: typeof kernelBlock?.runId === "string" ? kernelBlock.runId : null,
-                            effectiveMessageIds: Array.isArray(kernelBlock?.effectiveMessageIds) ? [...kernelBlock.effectiveMessageIds] : null,
-                            directMessageIds: Array.isArray(kernelBlock?.directMessageIds) ? [...kernelBlock.directMessageIds] : null,
                             directBlockIds: Array.isArray(kernelBlock?.directBlockIds) ? [...kernelBlock.directBlockIds] : null,
                             compressedTokens: typeof kernelBlock?.compressedTokens === "number" ? kernelBlock.compressedTokens : null,
                             createdAt: typeof kernelBlock?.createdAt === "number" ? kernelBlock.createdAt : null,

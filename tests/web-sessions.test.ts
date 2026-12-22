@@ -247,8 +247,6 @@ withSessionsDir("buildSessionDetail returns blocks, ledger and rendered handoff"
         tier: 1,
         topic: "Topic",
         summary: "Sum <text>",
-        directMessageIds: [],
-        effectiveMessageIds: [],
         directBlockIds: [],
         compressedTokens: 1234,
         createdAt: Date.now(),
@@ -284,8 +282,6 @@ withSessionsDir("tokensSaved derives from active blocks when the stat is dead (#
         tier: 1,
         topic: "T",
         summary: "S",
-        directMessageIds: [],
-        effectiveMessageIds: [],
         directBlockIds: [],
         compressedTokens,
         createdAt: Date.now(),
@@ -416,8 +412,6 @@ withSessionsDir("buildSessionDetail flags externally-summarized blocks", async (
         tier: 1,
         topic: "Topic",
         summary: "Sum",
-        directMessageIds: [],
-        effectiveMessageIds: [],
         directBlockIds: [],
         compressedTokens: 900,
         createdAt: Date.now(),
@@ -600,7 +594,7 @@ test("/__bili/stats rows carry decompress usage counters (#3671 direction 4)", a
         s.stats.wholeBlockRestores = 26;
         s.stats.wholeBlockRestoresPreciseAvailable = 9;
         s.stats.rangeRestores = 3;
-        s.state.blocks.push({ blockId: "b1", runId: "r1", tier: 1, topic: "T", summary: "S", directMessageIds: [], effectiveMessageIds: [], directBlockIds: [], compressedTokens: 100, createdAt: Date.now(), survivedCount: 1, generation: "young", active: true });
+        s.state.blocks.push({ blockId: "b1", runId: "r1", tier: 1, topic: "T", summary: "S", directBlockIds: [], compressedTokens: 100, createdAt: Date.now(), survivedCount: 1, generation: "young", active: true });
         const res = await fetch(`http://127.0.0.1:${port}/__bili/stats`);
         assert.equal(res.status, 200);
         const body = (await res.json()) as { sessions: Array<{ id: string; wholeBlockRestores?: number; wholeBlockRestoresPreciseAvailable?: number; rangeRestores?: number; blocks?: number }> };
@@ -1425,8 +1419,6 @@ const mkBlock = (blockId: string, compressedTokens: number, active: boolean, top
     tier: 1,
     topic,
     summary: "S",
-    directMessageIds: [],
-    effectiveMessageIds: [],
     directBlockIds: [],
     compressedTokens,
     createdAt: Date.now(),

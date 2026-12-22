@@ -147,22 +147,35 @@ test("#8949 all four codecs mint NO id on the egress plane, h_ off-plane", () =>
     }
 });
 
-test("#8949 kernel refs: unstamped \"\" rows carry no ref; legacy placeholder ids no longer trip the wire", () => {
+test("#8949 kernel refs: unstamped \"\" rows carry no ref; legacy placeholder ids are ordinary ids again (the rid channel still needs a ledgerSeq — #9029)", () => {
     // The #8797 tripwire on the plane keeps ONLY the h_ arm. An unstamped ""
     // row (the codec's no-identity marker — reachable only when the stamp leg
     // could not run) simply carries no ref this turn instead of being a
     // violation; a legacy acp_flow id (pre-#8949 stored bytes) is an ordinary
-    // id now — the placeholder arm is retired, not re-armed.
+    // id now — the placeholder arm is retired, not re-armed. #9029 (the rid
+    // channel as the SOLE numbering authority) adds the other gate: a
+    // non-empty id with no usable ledgerSeq on the plane faults regardless of
+    // its id shape — the missing stamp, not the placeholder, is the violation.
     const msgs: CoreMessage[] = [
         { id: "", role: "user", contentType: "text", text: "no identity" },
-        { id: "acp_flow", role: "assistant", contentType: "text", text: "legacy placeholder" },
+        { id: "acp_flow", role: "assistant", contentType: "text", text: "legacy placeholder", ledgerSeq: 7 },
     ];
     assert.doesNotThrow(() => {
         const res = assignRefs(msgs, { existing: emptyRefMap(), nextIndex: 1, egressPlaneOn: true });
         // The "" row gets no ref (assignRefs skips id-less messages); the
-        // legacy row gets a positional ref — the old failure mode is gone.
+        // legacy row takes its ledger stamp as the ref — the id shape itself
+        // no longer trips anything.
         assert.equal(res.newlyAssigned, 1);
     });
+    // #9029: the same legacy id WITHOUT a usable ledgerSeq is a fault — on the
+    // plane the flow-table rid is the sole numbering authority.
+    assert.throws(
+        () => assignRefs(
+            [{ id: "acp_flow", role: "assistant", contentType: "text", text: "legacy placeholder" }] as CoreMessage[],
+            { existing: emptyRefMap(), nextIndex: 1, egressPlaneOn: true },
+        ),
+        /rid-channel identity violation.*without a usable ledgerSeq/,
+    );
 
     // The h_ arm stands: a content hash on the plane is still a hard violation.
     assert.throws(
@@ -212,8 +225,14 @@ test("#8949 fold-reconcile: a persisted \"\" anchor is never reused — changed 
         { id: "", role: "user", contentType: "text", text: birthText },
         ...ids.map((id, i): CoreMessage => ({ id, role: "user", contentType: "text", text: `covered payload ${i}` })),
     ];
+    // #9062: block coverage is the rid interval [startSeq, endSeq] resolved
+    // through the kernel ref map (byRaw: id -> "mNNNNN"), not a msgid list —
+    // the block covers every row of this conversation, "" included.
+    const allIds = ["", ...ids];
+    const byRaw: Record<string, string> = {};
+    allIds.forEach((id, i) => { byRaw[id] = `m${String(i + 1).padStart(5, "0")}`; });
     const session = {
-        state: { blocks: [{ active: true, effectiveMessageIds: ["", ...ids] }] },
+        state: { blocks: [{ active: true, startSeq: 1, endSeq: allIds.length }], messageRefs: { byRaw, byRef: {} } },
         metadata: {},
     } as unknown as Session;
     const opts = { mode: "repair" as const, sessionId: "s-8949-anchor", log: () => {} };

@@ -1,5 +1,6 @@
 import {
     BLOCKED_REF,
+    blockCoveredIds,
     countMessageTokens,
     defaultCountTokens,
     viableRanges,
@@ -334,12 +335,13 @@ type SummaryOutcome = { summary: string; external?: boolean } | { unusable: stri
 
 // Persistence can replace the session state while a summary request is in flight.
 function foldTargetKey(block: Session["state"]["blocks"][number], state: Session["state"]): string {
+    // #9062: coverage keys on the block's rid interval, not msgid lists.
     return JSON.stringify([
-        block.directMessageIds,
-        block.effectiveMessageIds,
+        block.startSeq ?? 0,
+        block.endSeq ?? 0,
         block.directBlockIds.map((id) => {
             const source = state.blocks.find((candidate) => candidate.blockId === id);
-            return source && [source.blockId, source.tier, source.topic, source.summary, source.directMessageIds, source.effectiveMessageIds, source.directBlockIds];
+            return source && [source.blockId, source.tier, source.topic, source.summary, source.startSeq ?? 0, source.endSeq ?? 0, source.directBlockIds];
         }),
     ]);
 }
@@ -1963,7 +1965,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
     // span that begins with an already-covered message — that span's pure
     // "already covered" preview verdict IS the #1372 diagnosable trace.
     const coveredRawIds = new Set<string>();
-    for (const b of deps.session.state.blocks) if (b.active) for (const id of b.effectiveMessageIds) coveredRawIds.add(id);
+    for (const b of deps.session.state.blocks) if (b.active) for (const id of blockCoveredIds(messages, b)) coveredRawIds.add(id);
     const coveredIdx = (idx: number): boolean => coveredRawIds.has(messages[idx]?.id ?? "");
     // The fit check runs on the real post-fold payload size, not on
     // stats.lastInputTokens: a session without a measured baseline
@@ -2213,7 +2215,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         };
         const spanContent = (lo: number, hi: number): string => {
             const cover = new Map<string, string>();
-            for (const b of deps.session.state.blocks) if (b.active) for (const id of b.effectiveMessageIds) cover.set(id, b.blockId);
+            for (const b of deps.session.state.blocks) if (b.active) for (const id of blockCoveredIds(messages, b)) cover.set(id, b.blockId);
             const parts: string[] = [];
             let i = lo;
             while (i <= hi) {
@@ -2252,7 +2254,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             let chosen: { sourceTier: number; first: (typeof active)[number]; last: (typeof active)[number]; lo: number; hi: number } | undefined;
             for (const pool of pools) {
                 const positioned = pool.blocks
-                    .map((b) => ({ b, ext: spanExtent(b.effectiveMessageIds) }))
+                    .map((b) => ({ b, ext: spanExtent([...blockCoveredIds(messages, b)]) }))
                     .filter((p) => p.ext[0] >= 0)
                     .sort((x, y) => x.ext[0] - y.ext[0]);
                 if (positioned.length < 2) {
@@ -2702,7 +2704,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // inline before #2678 hoisted it so the batch path below commits through
         // the same code (one apply path, no drifted copies). Returns false when
         // the kernel refused the fold (the caller records the skip and moves on).
-        const commitFold = (skipKey: string, startRef: string, endRef: string, summary: string, effectiveMessageIds: readonly string[], externalFold: boolean, targetKey: string): boolean => {
+        const commitFold = (skipKey: string, startRef: string, endRef: string, summary: string, coveredIds: readonly string[], externalFold: boolean, targetKey: string): boolean => {
             const state = deps.session.state;
             const preview = deps.core.applyCompression({ messages, state, config: activeConfig, ranges: [{ startRef, endRef, summary }] });
             const known = new Set(state.blocks.map((block) => block.blockId));
@@ -2750,7 +2752,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
             // baseline currentTokens is char-based, so net the folded span's
             // char count against it instead of the token-based credit.
             const compressed = deps.session.stats.compressCreditTokens - creditBefore;
-            const folded = baselineKnown ? compressed : coveredMessageChars(messages, effectiveMessageIds);
+            const folded = baselineKnown ? compressed : coveredMessageChars(messages, coveredIds);
             currentTokens = Math.max(0, currentTokens - folded + countText(summary));
             // The apply path (stream.ts applyRanges) already netted the gross
             // fold out of lastInputTokens and credited compressCreditTokens;
@@ -2786,7 +2788,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     content: string;
                     chunks: string[];
                     instructions: string;
-                    effectiveMessageIds: string[];
+                    coveredIds: string[];
                     targetKey: string;
                     spanUnits: number;
                     offset: number;
@@ -2865,7 +2867,16 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     const byRaw = deps.session.state?.messageRefs?.byRaw;
                     const parts: string[] = [];
                     const droppedParts: string[] = [];
-                    for (const id of planned.directMessageIds) {
+                    // #9062: coverage = the fold's rid interval; direct messages are
+                    // the interval's messages minus consumed child-block coverage.
+                    const plannedCovered = [...blockCoveredIds(messages, planned)];
+                    const childCovered = new Set<string>();
+                    for (const nid of planned.directBlockIds) {
+                        const nb0 = deps.session.state.blocks.find((b) => b.blockId === nid);
+                        if (nb0) for (const id of blockCoveredIds(messages, nb0)) childCovered.add(id);
+                    }
+                    const plannedDirect = plannedCovered.filter((id) => !childCovered.has(id));
+                    for (const id of plannedDirect) {
                         const i = idxById.get(id);
                         if (i === undefined) { droppedParts.push(`message ${id} not found in current messages`); continue; }
                         const m = messages[i];
@@ -2905,7 +2916,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     }
                     const spanUnits = baselineKnown
                         ? planned.compressedTokens
-                        : coveredMessageChars(messages, planned.effectiveMessageIds);
+                        : coveredMessageChars(messages, plannedCovered);
                     const chunks = splitSummaryContent(content, budget, countText);
                     // Track reservations locally: they count against the pass
                     // budget only once the batch actually fires (≥2 nominations).
@@ -2921,7 +2932,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         buildCompressSystemPrompt(deps.prompts, messageTimestampSections(deps.surface?.promptSections)) +
                         `\n\nTASK: The conversation segment below (messages ${startRef}–${endRef}) must be compressed because the session context exceeds the current model's window. Write a tier-1 compression summary of the segment following every rule above. Output ONLY the summary text — no preamble, no closing remarks, no tool calls.` +
                         summaryLengthBudgetClause(perChunkBudget, MIN_SUMMARY_CHARS);
-                    nominations.push({ skipKey, startRef, endRef, content, chunks, instructions, effectiveMessageIds: [...planned.effectiveMessageIds], targetKey: foldTargetKey(planned, deps.session.state), spanUnits, offset: workTotal });
+                    nominations.push({ skipKey, startRef, endRef, content, chunks, instructions, coveredIds: plannedCovered, targetKey: foldTargetKey(planned, deps.session.state), spanUnits, offset: workTotal });
                     workTotal += chunks.length;
                 }
                 if (nominations.length >= 2) {
@@ -2959,7 +2970,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         const candidate = assembled[ni];
                         if (candidate === undefined) continue;
                         const nom = nominations[ni];
-                        commitFold(nom.skipKey, nom.startRef, nom.endRef, candidate, nom.effectiveMessageIds, true, nom.targetKey);
+                        commitFold(nom.skipKey, nom.startRef, nom.endRef, candidate, nom.coveredIds, true, nom.targetKey);
                     }
                 }
             }
@@ -2976,7 +2987,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         endRef: string;
                         content: string;
                         chunks: string[];
-                        effectiveMessageIds: string[];
+                        coveredIds: string[];
                         targetKey: string;
                         spanUnits: number;
                         // The nominated (snapped) span's message-index bounds —
@@ -3087,7 +3098,16 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         const byRaw = deps.session.state?.messageRefs?.byRaw;
                         const parts: string[] = [];
                         const droppedParts: string[] = [];
-                        for (const id of planned.directMessageIds) {
+                        // #9062: coverage = the fold's rid interval; direct messages are
+                        // the interval's messages minus consumed child-block coverage.
+                        const plannedCovered = [...blockCoveredIds(messages, planned)];
+                        const childCovered = new Set<string>();
+                        for (const nid of planned.directBlockIds) {
+                            const nb0 = deps.session.state.blocks.find((b) => b.blockId === nid);
+                            if (nb0) for (const id of blockCoveredIds(messages, nb0)) childCovered.add(id);
+                        }
+                        const plannedDirect = plannedCovered.filter((id) => !childCovered.has(id));
+                        for (const id of plannedDirect) {
                             const i = idxById.get(id);
                             if (i === undefined) { droppedParts.push(`message ${id} not found in current messages`); continue; }
                             const m = messages[i];
@@ -3127,12 +3147,12 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         // Char regime only here (freshParallelFold ⇒ !baselineKnown):
                         // the net-shrink bound's units are the folded span's raw
                         // char mass, matching the post-fold accounting in commitFold.
-                        const spanUnits = coveredMessageChars(messages, planned.effectiveMessageIds);
+                        const spanUnits = coveredMessageChars(messages, plannedCovered);
                         // Reserve the calls before dispatching (same discipline as
                         // the external batch lane above):
                         if (summaryCalls + freshReservedCalls + chunks.length > summaryBudget) break;
                         freshReservedCalls += chunks.length;
-                        freshNoms.push({ skipKey, startRef, endRef, content, chunks, effectiveMessageIds: planned.effectiveMessageIds, targetKey, spanUnits, spanIdx: [bStart, bEnd], idxToRef: maps.idxToRef });
+                        freshNoms.push({ skipKey, startRef, endRef, content, chunks, coveredIds: plannedCovered, targetKey, spanUnits, spanIdx: [bStart, bEnd], idxToRef: maps.idxToRef });
                     }
                     if (freshNoms.length >= 2) {
                         const maxSummary = activeConfig.compress.maxSummaryLength;
@@ -3299,7 +3319,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                                 deps.log("warn", `[preflight] fresh-parallel range ${nom.skipKey} not folded this round (${out.reason}) — re-nominated next round, walk takes over only if this lane commits nothing`);
                                 continue;
                             }
-                            commitFold(nom.skipKey, nom.startRef, nom.endRef, out.candidate, nom.effectiveMessageIds, false, nom.targetKey);
+                            commitFold(nom.skipKey, nom.startRef, nom.endRef, out.candidate, nom.coveredIds, false, nom.targetKey);
                             committed += 1;
                         }
                         // A successful commit cleared any stale verdict via
@@ -3486,7 +3506,16 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 // #2383: parallel to `parts` — the digest's input, collected only
                 // in the emergency regime so the LLM path stays byte-identical.
                 const entries: DigestEntry[] = [];
-                for (const id of planned.directMessageIds) {
+                // #9062: coverage = the fold's rid interval; direct messages are
+                // the interval's messages minus consumed child-block coverage.
+                const plannedCovered = [...blockCoveredIds(messages, planned)];
+                const childCovered = new Set<string>();
+                for (const nid of planned.directBlockIds) {
+                    const nb0 = deps.session.state.blocks.find((b) => b.blockId === nid);
+                    if (nb0) for (const id of blockCoveredIds(messages, nb0)) childCovered.add(id);
+                }
+                const plannedDirect = plannedCovered.filter((id) => !childCovered.has(id));
+                for (const id of plannedDirect) {
                     const i = idxById.get(id);
                     if (i === undefined) { droppedParts.push(`message ${id} not found in current messages`); continue; }
                     const m = messages[i];
@@ -3537,7 +3566,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                 // summary exists; units match the post-fold accounting.
                 const spanUnits = baselineKnown
                     ? planned.compressedTokens
-                    : coveredMessageChars(messages, planned.effectiveMessageIds);
+                    : coveredMessageChars(messages, plannedCovered);
                 if (emergencyFold) {
                     // Zero-upstream-call fold. The digest fits maxSummaryLength AND
                     // the net-shrink bound by construction (fallback forms), so it
@@ -3716,7 +3745,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     skipSet.add(skipKey);
                     break;
                 }
-                commitFold(skipKey, startRef, endRef, summary, planned.effectiveMessageIds, outcome?.external || externalFold, targetKey);
+                commitFold(skipKey, startRef, endRef, summary, plannedCovered, outcome?.external || externalFold, targetKey);
                 break;
             }
             if (appliedThisRound >= maxFoldsPerRound) break;

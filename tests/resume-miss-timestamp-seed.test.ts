@@ -311,7 +311,9 @@ function weakFixtures() {
         tsStamps[m.id] = 1730000000 + i;
     });
     const blocks = [
-        { blockId: "b1", active: true, effectiveMessageIds: [msgs[0].id], directBlockIds: [], compressedTokens: 42 },
+        // #9062: coverage is the rid interval [startSeq, endSeq]; msgs[0] sits at ledger
+        // position 1 (byRaw[msgs[0].id] === "m00001"), so the block covers [1,1].
+        { blockId: "b1", active: true, startSeq: 1, endSeq: 1, directBlockIds: [], compressedTokens: 42 },
     ];
     const meta = { protocol: "anthropic", upstreamOrigin: "test" };
     const parent = {

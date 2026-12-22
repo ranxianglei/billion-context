@@ -1,4 +1,4 @@
-import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, summaryBlockIdOf, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import { blockCoveredRawIds, createInitialState, defaultConfig, highestUsedIndex, indexToRef, summaryBlockIdOf, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
 import type { EgressViewRow } from "./storage/egress-state.js";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
@@ -2074,7 +2074,7 @@ export function applyCompactionArchive(
     const droppedIds = new Set(Object.keys(byRaw).filter((id) => id !== REF_FLOOR_RAW_ID && !liveRawIds.has(id)));
     let coverageNote = "";
     if (droppedIds.size > 0) {
-        const affectedBlocks = session.state.blocks.filter((b) => (b.effectiveMessageIds ?? []).some((id) => droppedIds.has(id))).map((b) => b.blockId);
+        const affectedBlocks = session.state.blocks.filter((b) => [...blockCoveredRawIds(session.state, b)].some((id) => droppedIds.has(id))).map((b) => b.blockId);
         coverageNote = `; ${droppedIds.size} ref(s) dropped${affectedBlocks.length > 0 ? `, covering block(s) ${affectedBlocks.join(", ")}` : ""}`;
     }
     pruneRefsToLiveIds(session, liveRawIds, byRaw, byRef);
@@ -2277,11 +2277,11 @@ export { RESPONSES_TURN_SEPARATOR_ID_PREFIX, isResponsesTurnSeparatorId, scrubTu
  *  four [acp-drift] pre-turn snapshots, local-compaction gap detection,
  *  fold-reconcile's covered set, per-block ledger evidence): the unfiltered
  *  union would report separator-only gaps forever against an unchanged history. */
-export function coveredRealHistoryIds(blocks: ReadonlyArray<{ readonly active?: boolean; readonly effectiveMessageIds?: readonly string[] }>): Set<string> {
+export function coveredRealHistoryIds(state: CompressionState): Set<string> {
     const covered = new Set<string>();
-    for (const block of blocks) {
+    for (const block of state.blocks) {
         if (!block.active) continue;
-        for (const id of block.effectiveMessageIds ?? []) {
+        for (const id of blockCoveredRawIds(state, block)) {
             if (!isResponsesTurnSeparatorId(id)) covered.add(id);
         }
     }

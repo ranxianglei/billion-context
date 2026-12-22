@@ -310,8 +310,10 @@ test("a derived child whose ids do not overlap the parent inherits nothing (AC4)
         tier: 0,
         active: true,
         summary: "parent summary",
-        directMessageIds: ["rawA1"],
-        effectiveMessageIds: ["rawA1", "rawA2"],
+        // #9062: coverage is the rid interval [startSeq, endSeq] over ledger
+        // positions — rawA1/rawA2 hold refs m00001/m00002 (positions 1..2).
+        startSeq: 1,
+        endSeq: 2,
         directBlockIds: [],
         createdAt: 0,
         compressedTokens: 900,
@@ -437,8 +439,10 @@ test("#3351: weak-link gate CLOSES when the registered parent has fully-present 
         tier: 1,
         active: true,
         summary: "summary over the shared prefix",
-        directMessageIds: [ids[0]!],
-        effectiveMessageIds: [...ids],
+        // #9062: the block covers both shared messages — ledger positions 1..2
+        // (seedParentRefs maps ids[0]→m00001, ids[1]→m00002).
+        startSeq: 1,
+        endSeq: 2,
         directBlockIds: [],
         createdAt: 0,
         compressedTokens: 900,

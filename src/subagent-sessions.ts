@@ -22,8 +22,8 @@ const METADATA_KEY = "subagentSessions";
 const PLUGIN_AGENT = "opencode";
 const SUMMARY_ID_PREFIX = summaryMessageId("");
 
-type SubagentMessage = { id: string; contentType?: string; toolName?: string; text?: string };
-type SubagentBlock = { blockId: string; effectiveMessageIds: string[]; directBlockIds: string[] };
+type SubagentMessage = { id: string; contentType?: string; toolName?: string; text?: string; ledgerSeq?: number };
+type SubagentBlock = { blockId: string; directBlockIds: string[]; startSeq?: number; endSeq?: number };
 type SubagentSession = {
     metadata?: Record<string, unknown>;
     state: { blocks: { blockId: string; active?: boolean }[] };
@@ -93,7 +93,15 @@ export function syncSubagentSessions(session: SubagentSession, changed: Subagent
     if (!subagentEnabled(session)) return;
     const bag = subagentSessionsOf(session);
     for (const b of changed) {
-        const covered = new Set(b.effectiveMessageIds);
+        // #9062: coverage = the block's rid interval; resolve to view message ids.
+        const covered = new Set<string>();
+        const { startSeq, endSeq } = b;
+        if (typeof startSeq === "number" && typeof endSeq === "number" && startSeq <= endSeq) {
+            for (const m of messages) {
+                const seq = m.ledgerSeq;
+                if (typeof seq === "number" && seq >= startSeq && seq <= endSeq) covered.add(m.id);
+            }
+        }
         const captured = captureSubagentSessionIds(messages, covered);
         const inherited = (b.directBlockIds ?? []).flatMap((child) => bag[child] ?? []);
         const ids = [...new Set([...captured, ...inherited])].slice(0, MAX_IDS_PER_BLOCK);

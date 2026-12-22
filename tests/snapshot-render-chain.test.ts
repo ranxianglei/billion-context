@@ -41,13 +41,16 @@ function msg(id: string, text: string, role: BiliMessage["role"] = "user"): Bili
     return { id, role, contentType: "text", text } as BiliMessage;
 }
 
-type BlockLike = { blockId: string; active: boolean; effectiveMessageIds: string[] };
+// #9062: block coverage is a rid INTERVAL over the 1-based ledger space
+// (ledger position = table seq + 1). Omitting the interval = covers NOTHING.
+type BlockLike = { blockId: string; active: boolean; startSeq?: number; endSeq?: number };
 
 let nextSessionId = 0;
 
 /** Install a fabricated unified-store tail view and render `client` through it. */
 function render(blocks: BlockLike[], client: BiliMessage[], rows: BiliMessage[]): { session: Session; view: BiliMessage[] } {
-    const rawRows = rows.map((m, i) => ({ seq: i + 1, msgId: m.id, content: JSON.stringify(m) }));
+    // Real store rows are 0-based seq (#9062 ledger = seq + 1).
+    const rawRows = rows.map((m, i) => ({ seq: i, msgId: m.id, content: JSON.stringify(m) }));
     const inWindow = (seq: number, intervals: readonly [number, number][]) => intervals.some(([a, b]) => seq >= a && seq <= b);
     const fake = {
         unifiedTailSeqs: () => rawRows.map((r) => r.seq),
@@ -84,7 +87,7 @@ test("#4052: new message colliding with a COVERED row rides the tail — never v
     // role|contentType|text equals folded row r2 (different id).
     const rows = [msg("r1", ""), msg("r2", "D"), msg("r3", "")];
     const client = [msg("r1", ""), msg("r2", "D"), msg("f-new", "D")];
-    const { session, view } = render([{ blockId: "b1", active: true, effectiveMessageIds: ["r2"] }], client, rows);
+    const { session, view } = render([{ blockId: "b1", active: true, startSeq: 2, endSeq: 2 }], client, rows);
     assertRendered(session);
     // Pre-fix this was [r1, acp_summary_b1] — "D" (the latest message) gone.
     assert.deepEqual(view.map((m) => m.id), ["r1", "acp_summary_b1", "f-new"]);
@@ -97,7 +100,7 @@ test("#4052 gate: uncovered rows still accept signature binds (upgrade-twin path
     // covered twin A1 tolerated as the one gap.
     const rows = [msg("a", "P"), msg("c", "Q"), msg("b", "R")];
     const client = [msg("A1", "P"), msg("C1", "Q"), msg("B1", "R")];
-    const { session, view } = render([{ blockId: "b1", active: true, effectiveMessageIds: ["a"] }], client, rows);
+    const { session, view } = render([{ blockId: "b1", active: true, startSeq: 1, endSeq: 1 }], client, rows);
     assertRendered(session);
     assert.deepEqual(view.map((m) => m.id), ["acp_summary_b1", "c", "b"]);
     assert.deepEqual(view.map((m) => m.text), ["", "Q", "R"]);
@@ -110,7 +113,7 @@ test("#4052 gate: chain breaks at a mid-history covered region WITHOUT truncatin
     // still render behind their anchor instead of being rewound away.
     const rows = [msg("a", "P"), msg("b", "Q"), msg("c", "R"), msg("d", "S"), msg("e", "T"), msg("f", "U")];
     const client = [msg("A1", "P"), msg("B1", "Q"), msg("C1", "R"), msg("D1", "S"), msg("E1", "T"), msg("F1", "U")];
-    const { session, view } = render([{ blockId: "b1", active: true, effectiveMessageIds: ["c", "d"] }], client, rows);
+    const { session, view } = render([{ blockId: "b1", active: true, startSeq: 3, endSeq: 4 }], client, rows);
     assertRendered(session);
     assert.deepEqual(view.map((m) => m.id), ["a", "b", "acp_summary_b1", "e", "f"]);
     assert.deepEqual(view.map((m) => m.text), ["P", "Q", "", "T", "U"]);
@@ -121,7 +124,7 @@ test("#4052 gate: steady-state exact-id seam keeps binding covered rows via byId
     // the ordinary post-compression turn would degrade needlessly.
     const rows = [msg("a", "P"), msg("b", "Q")];
     const client = [msg("a", "P"), msg("b", "Q"), msg("n1", "X")];
-    const { session, view } = render([{ blockId: "b1", active: true, effectiveMessageIds: ["a"] }], client, rows);
+    const { session, view } = render([{ blockId: "b1", active: true, startSeq: 1, endSeq: 1 }], client, rows);
     assertRendered(session);
     assert.deepEqual(view.map((m) => m.id), ["acp_summary_b1", "b", "n1"]);
     assert.deepEqual(view.map((m) => m.text), ["", "Q", "X"]);
@@ -133,7 +136,7 @@ test("#4052 gate: a seam resting solely on covered-row sig hits degrades instead
     // legacy path rather than render an empty-ish view.
     const rows = [msg("a", "P")];
     const client = [msg("A1", "P")];
-    const { session, view } = render([{ blockId: "b1", active: true, effectiveMessageIds: ["a"] }], client, rows);
+    const { session, view } = render([{ blockId: "b1", active: true, startSeq: 1, endSeq: 1 }], client, rows);
     assertDegraded(session, "chain-not-started", view, client);
 });
 
@@ -144,6 +147,6 @@ test("#4052 gate: a lone uncovered match still degrades as seam-too-short (#3812
     // #4052 change.
     const rows = [msg("a", "P"), msg("b", "Q")];
     const client = [msg("A1", "P"), msg("B1", "Q")];
-    const { session, view } = render([{ blockId: "b1", active: true, effectiveMessageIds: ["a"] }], client, rows);
+    const { session, view } = render([{ blockId: "b1", active: true, startSeq: 1, endSeq: 1 }], client, rows);
     assertDegraded(session, "seam-too-short", view, client);
 });

@@ -45,10 +45,9 @@ function block(over: Partial<CompressionBlock> = {}): CompressionBlock {
         runId: "r1",
         tier: 1,
         summary: "a summary",
-        directMessageIds: ["r1", "r2", "r3"],
-        effectiveMessageIds: ["r1", "r2", "r3"],
-        // #9052: the kernel's proof of the covered range — the coords the
-        // build reads (recorded ONLY when the fold proved the claim exact).
+        // #9062: the kernel's proof of the covered range — the rid interval
+        // [startSeq, endSeq] IS the coverage record (recorded ONLY when the
+        // fold proved the claim exact).
         startSeq: 1,
         endSeq: 3,
         directBlockIds: [],
@@ -79,8 +78,6 @@ const birthSnap = BIRTH.get("b1")!;
 test("birth turn: coords are the kernel-proven range (r1..r3 → [1,3])", () => {
     assert.equal(birthSnap.startSeq, 1);
     assert.equal(birthSnap.endSeq, 3);
-    assert.equal(birthSnap.startMsgid, "r1");
-    assert.equal(birthSnap.endMsgid, "r3");
 });
 
 test("the fold shape: D-retired coverage still resolves — view membership no longer gates the coords (#9052)", () => {
@@ -99,15 +96,14 @@ test("the fold shape: D-retired coverage still resolves — view membership no l
 });
 
 test("a coverage change still carries the birth coords (owner ruling #8242)", () => {
-    // Distillation changed the block's coverage — coords are a birth fact:
-    // the stored ones win, the new coverage does not move them.
-    const changed = block({ effectiveMessageIds: ["r9", "r10"], directMessageIds: ["r9", "r10"] });
+    // Distillation changed the block's coverage (a new rid interval) —
+    // coords are a birth fact: the stored ones win, the new coverage does
+    // not move them.
+    const changed = block({ startSeq: 9, endSeq: 10 });
     const prev = new Map<string, EgressBlockSnapshot>([["b1", birthSnap]]);
     const current = buildEgressBlockSnapshots(ledgerWith(changed), prev).get("b1")!;
     assert.equal(current.startSeq, 1, "carried forward from birth — the new coverage does not move the coords");
     assert.equal(current.endSeq, 3);
-    assert.equal(current.startMsgid, "r1");
-    assert.equal(current.endMsgid, "r3");
 });
 
 test("a fresh block resolves by parse even when the table is not empty", () => {
@@ -151,38 +147,28 @@ test("a legitimate state change (full content) still diffs with carried coords",
     // …and the coords in that U stay at birth, not collapsed:
     assert.equal(u[0]!.snapshot.startSeq, 1);
     assert.equal(u[0]!.snapshot.endSeq, 3);
-    assert.equal(u[0]!.snapshot.startMsgid, "r1");
-    assert.equal(u[0]!.snapshot.endMsgid, "r3");
     assert.ok(currentBumped);
 });
 
 // ---------------------------------------------------------------------------
 // #9052: coords are the kernel's proof — a block the kernel did NOT prove
-// (no startSeq/endSeq) honestly keeps the 0/0 unknown-bounds shape (the
-// msgids remain the self-contained keys, ruling 7439-2). Coverage ids are
-// never parsed, so their shape (part ids, legacy host/h_ ids) is irrelevant.
+// (no startSeq/endSeq) honestly keeps the 0/0 unknown-bounds shape. Coverage
+// ids are never parsed, so their shape (part ids, legacy host/h_ ids) is
+// irrelevant. (#9062: the rid interval is the sole coverage record.)
 // ---------------------------------------------------------------------------
 
-test("an unproven block (no kernel coords) honestly keeps 0/0 — msgid bounds survive", () => {
+test("an unproven block (no kernel coords) honestly keeps 0/0", () => {
     // The kernel records startSeq/endSeq ONLY when the fold proved the claim
     // exact. An unattested fold leaves them absent — the honest 0/0 shape
     // (ingest's contract for unresolvable coverage).
-    const B = block({ blockId: "b-unproven", effectiveMessageIds: ["a", "b"], directMessageIds: [], startSeq: undefined, endSeq: undefined });
+    const B = block({ blockId: "b-unproven", startSeq: undefined, endSeq: undefined });
     const snap = buildEgressBlockSnapshots(ledgerWith(B)).get("b-unproven")!;
     assert.equal(snap.startSeq, 0);
     assert.equal(snap.endSeq, 0);
-    assert.equal(snap.startMsgid, "a", "the msgid bound remains the self-contained key");
-    assert.equal(snap.endMsgid, "b");
 });
 
-test("coverage id shape does not gate the coords — they are the kernel proof, not a parse", () => {
-    // Part ids / legacy ids in the coverage never move the coords: those come
-    // from the kernel-proven startSeq/endSeq. (Pre-#9052 the build parsed the
-    // ids; now a coverage id is just the self-contained msgid key.)
-    const B = block({ blockId: "b9", effectiveMessageIds: ["r2#p1", "r3"], directMessageIds: [], startSeq: 2, endSeq: 3 });
-    const snap = buildEgressBlockSnapshots(ledgerWith(B)).get("b9")!;
-    assert.equal(snap.startSeq, 2, "the kernel-proven range, regardless of the coverage id shape");
-    assert.equal(snap.endSeq, 3);
-    assert.equal(snap.startMsgid, "r2#p1");
-    assert.equal(snap.endMsgid, "r3");
-});
+// #9062 retired the coverage id list entirely: a block's coverage IS its
+// rid interval, so the pre-#9052 "coverage id shape does not gate the coords"
+// test class is structurally gone — there is no id parse left that any shape
+// could gate. The coords come from the kernel-proven startSeq/endSeq and
+// nothing else (the unproven-block test above pins the 0/0 shape).

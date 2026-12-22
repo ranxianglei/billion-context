@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createInitialState, type CoreMessage } from "acp-kernel";
+import { assignRefs, createInitialState, emptyRefMap, type CoreMessage } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 import {
     reconcileFoldCoverage,
@@ -117,17 +117,24 @@ function liteAnchor(m: FixtureMsg): FoldAnchor {
     return { r: m.role, c: m.contentType, t: m.toolCallId, b: (m.text ?? "").length };
 }
 
-function installBlock(session: Session, ids: string[]): void {
+function installBlock(session: Session, count: number): void {
     session.state.blocks = [{
-        blockId: "b0", runId: "r0", tier: 1, summary: "fold", directMessageIds: ids,
-        effectiveMessageIds: ids, directBlockIds: [], compressedTokens: 1000, createdAt: Date.now(),
+        blockId: "b0", runId: "r0", tier: 1, summary: "fold",
+        directBlockIds: [], compressedTokens: 1000, createdAt: Date.now(),
         survivedCount: 0, generation: "young", active: true,
+        // #9062: coverage is the rid interval — installLedger seeds the live
+        // ref map sequentially, so every covered core sits at position 1..count.
+        startSeq: 1, endSeq: count,
     }];
 }
 
 function installLedger(session: Session, base: FixtureMsg[], anchors: Record<string, FoldAnchor>): void {
     const ids = base.map((m) => m.id as string);
-    installBlock(session, ids);
+    // #9062: seed the live ref map the way host ingest does — every covered
+    // core gets a sequential ref (positions 1..N), and the block's rid
+    // interval resolves coverage through messageRefs.byRaw.
+    session.state.messageRefs = assignRefs(base, { existing: emptyRefMap(), nextIndex: 0 }).map;
+    installBlock(session, ids.length);
     session.metadata = {
         foldAnchors: anchors,
         foldAnchorOrder: [...ids],
@@ -241,7 +248,11 @@ test("#3752: incident trajectory — true pre-fix ledger converges to a complete
 
     // The proxy's preflight re-folds the unfolded content: coverage now
     // follows the CURRENT ids (applyRanges semantics — same bytes, new ids).
-    installBlock(session, resentIds);
+    // #9062: the same re-declaration in the new representation — the live ref
+    // map re-keys to the resent ids and the refolded block keeps covering
+    // positions 1..N (the interval is positional, churn-immune).
+    session.state.messageRefs = assignRefs(resent, { existing: emptyRefMap(), nextIndex: 0 }).map;
+    installBlock(session, resentIds.length);
 
     // Pass 2 — every covered id is on the wire: the seed loop mints a
     // COMPLETE ledger, full under the cap, lite for past-cap tool cores.

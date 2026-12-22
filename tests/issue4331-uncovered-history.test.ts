@@ -51,6 +51,11 @@ function makeCtx(messages: CoreMessage[], overrides?: Record<string, unknown>): 
 }
 
 function withRefs(ctx: Ctx): Ctx {
+    // #9062: coverage is keyed on the rid interval, and blockCoveredIds
+    // resolves a block's covered messages by their ledgerSeq. Production
+    // ingest stamps ledgerSeq (= store row.seq + 1); synthetic messages built
+    // here carry none, so stamp the 1-based position before refs are assigned.
+    ctx.messages = ctx.messages.map((m, i) => ({ ...m, ledgerSeq: m.ledgerSeq ?? i + 1 }));
     const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 });
     ctx.session.state.messageRefs = res.map;
     return ctx;
@@ -205,7 +210,7 @@ test("#4331 P4: tier-2 parents carry their children's coverage — the audit nev
     const parent = ctx.session.state.blocks.find((b) => b.tier === 2 && b.active);
     assert.ok(parent, "T2 parent expected after distillation");
     assert.equal(ctx.session.state.blocks.filter((b) => b.tier === 1 && b.active).length, 0, "children must be deactivated");
-    const covered = coveredMessageIds(ctx.session.state);
+    const covered = coveredMessageIds(ctx.session.state, ctx.messages);
     for (const i of [9, 89, 134]) {
         assert.ok(covered.has(ctx.messages[i].id), `message idx ${i} (inside the distilled span) must stay covered via the T2 parent`);
     }

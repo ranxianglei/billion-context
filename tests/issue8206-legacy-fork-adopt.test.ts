@@ -57,14 +57,13 @@ function makeCoreMessages(count: number, prefix: string): CoreMessage[] {
     }).msgs;
 }
 
-function makeBlock(blockId: string, coveredIds: string[], createdAt: number): CompressionBlock {
+function makeBlock(blockId: string, coverage: { startSeq: number; endSeq: number } | null, createdAt: number): CompressionBlock {
     return {
         blockId,
         runId: "r1",
         tier: 1,
         summary: `Summary for ${blockId}`,
-        directMessageIds: coveredIds,
-        effectiveMessageIds: coveredIds,
+        ...(coverage ? { startSeq: coverage.startSeq, endSeq: coverage.endSeq } : {}),
         directBlockIds: [],
         compressedTokens: 200,
         createdAt,
@@ -88,6 +87,7 @@ function makePersistedSession(opts: {
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
     for (let i = 0; i < opts.messages.length; i++) {
+        opts.messages[i]!.ledgerSeq = i + 1;
         const ref = `m${String(i + 1).padStart(5, "0")}`;
         byRaw[opts.messages[i]!.id] = ref;
         byRef[ref] = opts.messages[i]!.id;
@@ -96,8 +96,9 @@ function makePersistedSession(opts: {
     s.state.blocks = [];
     for (let b = 0; b < opts.blockCount; b++) {
         const bid = `b${b + 1}`;
-        const covered = opts.messages.slice(b, Math.min(b + 2, opts.messages.length)).map((m) => m.id);
-        s.state.blocks.push(makeBlock(bid, covered, opts.updatedAt - (opts.blockCount - b) * 1000));
+        const covered = opts.messages.slice(b, Math.min(b + 2, opts.messages.length));
+        const coverage = covered.length > 0 ? { startSeq: b + 1, endSeq: b + covered.length } : null;
+        s.state.blocks.push(makeBlock(bid, coverage, opts.updatedAt - (opts.blockCount - b) * 1000));
         s.blockContents.set(bid, {
             one: null,
             full: { text: `Summary for ${bid}`, count: covered.length },

@@ -106,8 +106,10 @@ test("#3573: a healthy cold load reports its counts without warning", async () =
             runId: "run-1",
             tier: 1,
             summary: "folded segment",
-            directMessageIds: ["raw0", "raw1", "raw2", "raw3"],
-            effectiveMessageIds: ["raw0", "raw1", "raw2", "raw3"],
+            // #9062: coverage is the rid interval — seedRefs maps raw0..raw3
+            // to m00001..m00004 (ledger positions 1..4).
+            startSeq: 1,
+            endSeq: 4,
             directBlockIds: [],
             compressedTokens: 16,
             createdAt: Date.now(),

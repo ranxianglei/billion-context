@@ -9,22 +9,22 @@ import type { CoreMessage, CompressionBlock } from "acp-kernel";
 
 // #4316 layer 3 (owner ruling 2026-10-22): block coverage becomes a canonical
 // [start_seq, end_seq] interval so a client byte-rewrite can't churn held
-// m-numbers. RED today — start_seq/end_seq are hard-wired to 0 at the single
-// write site (src/storage/ingest.ts); GREEN once the store-layer fill resolves
-// covered ids -> seq from the append-only transcript.
+// m-numbers. #9062: the interval is recorded on the block itself (1-based
+// startSeq/endSeq over ledger positions); the store layer just carries it into
+// the 0-based table columns, and a block WITHOUT an interval stores the -1/-1
+// sentinel (covers nothing).
 
 function msg(id: string, role: "user" | "assistant"): CoreMessage {
     return { id, role, contentType: "text", text: `body ${id}` };
 }
 
-function block(id: string, covered: string[]): CompressionBlock {
+function block(id: string, startSeq?: number, endSeq?: number): CompressionBlock {
     return {
         blockId: id,
         runId: `run-${id}`,
         tier: 1,
         summary: `summary ${id}`,
-        directMessageIds: [],
-        effectiveMessageIds: covered,
+        ...(startSeq !== undefined && endSeq !== undefined ? { startSeq, endSeq } : {}),
         directBlockIds: [],
         compressedTokens: 10,
         createdAt: 1_000,
@@ -68,8 +68,9 @@ test("#4316: a block whose covered messages are present carries their real seq b
         const store = UnifiedStore.open(path.join(dir, "index.db"));
         const sid = "sess-4316";
         const tail = [msg("h_a", "user"), msg("h_b", "assistant"), msg("h_c", "user"), msg("h_d", "assistant"), msg("h_e", "user")];
-        // One fold over the middle three — all still resolvable in the transcript.
-        store.ingestSession(planIngest(session(sid, tail, [block("b1", ["h_b", "h_c", "h_d"])])));
+        // One fold over the middle three — recorded as the 1-based ledger
+        // interval [2, 4] (h_b..h_d); all still resolvable in the transcript.
+        store.ingestSession(planIngest(session(sid, tail, [block("b1", 2, 4)])));
 
         const expStart = seqOf(store, sid, "h_b");
         const expEnd = seqOf(store, sid, "h_d");
@@ -86,23 +87,23 @@ test("#4316: a block whose covered messages are present carries their real seq b
     }
 });
 
-test("#4316/#4725: a block whose covered ids are absent from the transcript stores the -1 no-claim sentinel (never a [0,0] claim)", () => {
+test("#4316/#4725: a block without a recorded interval stores the -1 no-claim sentinel (never a [0,0] claim)", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-4316-gap-"));
     try {
         const store = UnifiedStore.open(path.join(dir, "index.db"));
         const sid = "sess-4316-gap";
-        // Visible tail holds only h_x/h_y; the block covers h_old, which was
-        // folded away / imported pre-fold and thus has no seq row to join.
+        // Visible tail holds only h_x/h_y; the block was imported pre-fold
+        // WITHOUT a recorded interval, so it claims nothing.
         // PR #4725 N1: [0,0] read back as a REAL claim over seq 0 and would
         // suppress the seq-0 message as already folded; the -1/-1 sentinel is
         // absence of a claim (and keeps the #4608 preserve-on-unknown CASE
         // honest on re-save).
-        store.ingestSession(planIngest(session(sid, [msg("h_x", "user"), msg("h_y", "assistant")], [block("b1", ["h_old"])])));
+        store.ingestSession(planIngest(session(sid, [msg("h_x", "user"), msg("h_y", "assistant")], [block("b1")])));
 
         assert.equal(seqOf(store, sid, "h_old"), undefined, "fixture sanity: h_old must NOT be a transcript row");
         const b = store.getBlocks(sid).find((x) => x.blockId === "b1")!;
-        assert.equal(b.startSeq, -1, "unresolvable coverage stores the -1 sentinel, never a fabricated bound");
-        assert.equal(b.endSeq, -1, "unresolvable coverage stores the -1 sentinel, never a fabricated bound");
+        assert.equal(b.startSeq, -1, "no interval stores the -1 sentinel, never a fabricated bound");
+        assert.equal(b.endSeq, -1, "no interval stores the -1 sentinel, never a fabricated bound");
         // The stored sentinel must not claim ANY row — seq 0 included (the
         // N1 data-loss shape: [0,0] excluded the seq-0 row from uncoveredRows).
         const uncovered = store.uncoveredRows(sid, [[b.startSeq, b.endSeq]]);

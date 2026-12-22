@@ -10,6 +10,7 @@
 // with NO resolvable row in the window skips its coverage (its rows stay
 // live-visible — the safe direction) instead of failing the whole render.
 import http from "node:http";
+import { blockCoveredIds } from "acp-kernel";
 import { coreToAnthropic, type BiliMessage } from "acp-kernel/wire";
 import { getStore } from "./persist.js";
 import { peekSession } from "./session.js";
@@ -100,7 +101,7 @@ export async function handlePluginRender(req: http.IncomingMessage, res: http.Se
     const anchors: { pos: number; msg: BiliMessage }[] = [];
     for (const block of activeBlocks) {
         let maxCover: number | undefined;
-        for (const id of block.effectiveMessageIds) {
+        for (const id of blockCoveredIds(prefix, block)) {
             const seq = idToSeq.get(id);
             if (seq !== undefined) {
                 coveredSeqs.add(seq);

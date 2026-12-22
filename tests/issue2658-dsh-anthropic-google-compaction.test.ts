@@ -24,7 +24,7 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
 
-import { defaultConfig } from "acp-kernel";
+import { blockCoveredRawIds, defaultConfig, type CompressionState } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -33,6 +33,18 @@ import { getSession, _resetSessionsForTest } from "../src/session.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { conflictEventsOf } from "../src/conflict-watch.ts";
 import { DSH_CHECKPOINT_OPEN_TAG, DSH_CHECKPOINT_PREAMBLE_PREFIX } from "../src/server/dsh-compaction-guard.ts";
+
+// #9062: block coverage is the rid interval [startSeq, endSeq]; the covered
+// raw ids resolve through the state's ref map (blockCoveredRawIds) - the same
+// caliber the host consumers use.
+function coveredRawIds(state: CompressionState): Set<string> {
+    const out = new Set<string>();
+    for (const b of state.blocks) {
+        if (!b.active) continue;
+        for (const id of blockCoveredRawIds(state, b)) out.add(id);
+    }
+    return out;
+}
 
 const MODEL_ANTHROPIC = "claude-test";
 const MODEL_GOOGLE = "gemini-test";
@@ -187,7 +199,7 @@ async function seedAndFold(rig: Rig, conv: string, body: Record<string, unknown>
     const j = (await r2.json()) as { ok: boolean; result?: string };
     assert.ok(j.ok, `fold accepted (${r2.status})`);
     assert.ok(!j.result?.includes("[Compression FAILED"), `fold succeeded: ${j.result?.slice(0, 200)}`);
-    const covered = new Set((s!.state.blocks ?? []).flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
+    const covered = coveredRawIds(s!.state);
     assert.ok(covered.size >= 8, `fold covers >=8 ids (got ${covered.size})`);
 }
 
@@ -216,7 +228,7 @@ test("e2e #2658: dsh replaying [checkpoint, retained tail] on /v1/messages rebas
             messages: Array.from({ length: 14 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: seedText(i) })),
         });
         const s0 = getSession(conv)!;
-        const coveredBefore = new Set(s0.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
+        const coveredBefore = coveredRawIds(s0.state);
         assert.ok(coveredBefore.size >= 8, "precondition: live fold covering >=8 ids");
 
         const replay = (): Record<string, unknown> => ({
@@ -308,7 +320,7 @@ test("e2e #2658: dsh replaying [checkpoint, retained tail] on generateContent re
             contents: Array.from({ length: 14 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "model", parts: [{ text: seedText(i) }] })),
         });
         const s0 = getSession(conv)!;
-        const coveredBefore = new Set(s0.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
+        const coveredBefore = coveredRawIds(s0.state);
         assert.ok(coveredBefore.size >= 8, "precondition: live fold covering >=8 ids");
 
         const replay = (): Record<string, unknown> => ({

@@ -127,23 +127,22 @@ function closeStore(store: SessionStoreType, dir: string, db: Db | null): void {
     }
 }
 
-/** A kernel-shaped compression block (only the fields the save/ingest seam reads). */
-const mkBlock = (blockId: string, startSeq: number, endSeq: number, eff: string[]): never =>
+/** A kernel-shaped compression block (only the fields the save/ingest seam reads).
+ *  #9062: coverage is the rid interval [startSeq, endSeq] (1-based ledger); the
+ *  retired msgid-list fields are gone. Omit the interval for an unattested block. */
+const mkBlock = (blockId: string, startSeq?: number, endSeq?: number): never =>
     ({
         blockId,
         runId: `run-${blockId}`,
         tier: 1,
         summary: `summary ${blockId}`,
-        directMessageIds: eff,
-        effectiveMessageIds: eff,
         directBlockIds: [],
         compressedTokens: 10,
         createdAt: 1_700_000_000,
         survivedCount: 0,
         generation: "young",
         active: true,
-        startSeq,
-        endSeq,
+        ...(startSeq !== undefined && endSeq !== undefined ? { startSeq, endSeq } : {}),
     }) as never;
 
 const bm = (id: string, extra: Record<string, unknown> = {}): BiliMessage =>
@@ -216,7 +215,7 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
     }
 });
 
-test("B: rollback re-ingest (plane OFF) - a kernel-attested block beats a vanished look-up; a pre-arm block keeps its frozen numbers (bridge retired)", async () => {
+test("B: rollback re-ingest (plane OFF) - a kernel-attested block beats a vanished look-up; a pre-arm interval rebinds in its native 1-based space (bridge retired)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "c6-seq-"));
     const store = openStore(dir);
     let db: Db | null = null;
@@ -229,14 +228,15 @@ test("B: rollback re-ingest (plane OFF) - a kernel-attested block beats a vanish
         const ctx = makeCtx(sid, cores as unknown as CoreMessage[]);
         const ustore = () => store.egressOpLogStore();
 
-        // pre-arm: a plain legacy session with a folded block covering
-        // b1..b2 — the table space is still the source (b1=seq 0, b2=seq 1).
+        // pre-arm: a plain legacy session with a folded block whose attested
+        // interval [1, 2] covers b1..b2 — the 1-based ledger positions of the
+        // 0-based table rows 0..1 (ledgerSeq = row.seq + 1).
         const rowPre = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: cores, systemText: "sys", nowMs: 1_000_000 });
-        ctx.session.state.blocks = [mkBlock("b-pre", 0, 1, ["c6-b1", "c6-b2"])];
+        ctx.session.state.blocks = [mkBlock("b-pre", 1, 2)];
         await store.writeNow(persistable(ctx, ctx.messages));
         let pre = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-pre") as { start_seq: number; end_seq: number } | undefined;
         if (!pre) throw new Error("b-pre not ingested");
-        assert.deepEqual([pre.start_seq, pre.end_seq], [0, 1], "pre-arm: the frozen-table space (b1=seq 0, b2=seq 1)");
+        assert.deepEqual([pre.start_seq, pre.end_seq], [0, 1], "pre-arm: the eg-off leg maps the attested interval [1,2] to the 0-based table bounds (b1=seq 0, b2=seq 1)");
 
         // the plane arms (marker saved) + one more live turn (flow grows:
         // system=1, b1..b5 = 2..6) → rollback re-ingest binds from the FLOW
@@ -246,13 +246,13 @@ test("B: rollback re-ingest (plane OFF) - a kernel-attested block beats a vanish
         recordEgressTurn({ store: ustore()!, sessionId: sid, prev: rowPre, conversation: ctx.messages, systemText: "sys", nowMs: 1_005_000 });
         await store.writeNow(persistable(ctx, ctx.messages));
         pre = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-pre") as { start_seq: number; end_seq: number };
-        assert.deepEqual([pre.start_seq, pre.end_seq], [0, 1], "arm marker present: the pre-arm block keeps its frozen-table numbers (b1=0, b2=1) - the flow-view bridge is retired (2026-12-21, owner ruling: egress-on does not support pre-arm/legacy sessions; off-to-on auto-migration is deferred)");
+        assert.deepEqual([pre.start_seq, pre.end_seq], [1, 2], "arm marker present: the eg-on re-ingest rebinds the attested interval verbatim in its native 1-based space (#7439 C6 dual space - the 0-based table mapping was the eg-off leg; the flow-view bridge stays retired, 2026-12-21 owner ruling: egress-on does not support pre-arm/legacy sessions; off-to-on auto-migration is deferred)");
 
-        // a kernel-attested block whose covered ids are GONE from the live
-        // view and from the projection: only the attestation knows.
+        // a kernel-attested block whose covered messages are GONE from the
+        // live view and from the projection: only the attested interval knows.
         const ctx2 = makeCtx(sid, [bm("c6-x1"), bm("c6-x2")] as unknown as CoreMessage[]);
         ctx2.session.metadata["egressAuthority"] = true;
-        ctx2.session.state.blocks = [mkBlock("b-folded", 11, 41, ["gone-1", "gone-2"])];
+        ctx2.session.state.blocks = [mkBlock("b-folded", 11, 41)];
         await store.writeNow(persistable(ctx2, ctx2.messages));
         const fRow = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-folded") as { start_seq: number; end_seq: number } | undefined;
         if (!fRow) throw new Error("b-folded not ingested");

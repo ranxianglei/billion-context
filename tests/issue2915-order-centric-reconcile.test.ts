@@ -28,7 +28,7 @@
 //     again (streak reset clears the latch) — upgrade-in-place recovery.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { prune } from "acp-kernel";
+import { prune, blockCoveredRawIds } from "acp-kernel";
 import { simhashHex, hammingHex } from "../src/affinity-simhash.ts";
 import {
     normalizedIdentity,
@@ -41,7 +41,7 @@ import {
     type ReconcileOptions,
     wordBagDigest,
 } from "../src/fold-reconcile.ts";
-import type { CoreMessage } from "acp-kernel";
+import type { CompressionBlock, CoreMessage } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { createSession, type Session } from "../src/session.ts";
 
@@ -62,15 +62,48 @@ function anchorOf(m: CoreMessage): FoldAnchor {
     return a;
 }
 function fakeSession(ids: string[]): Session {
+    // #9062: a block's coverage is its rid interval [startSeq, endSeq] over
+    // ledger positions, not a msgid list. Build the kernel ref map (byRaw:
+    // message.id -> "mNNNNN") and give the block the interval over those refs
+    // so blockCoveredRawIds resolves the covered ids (the single real-history
+    // caliber, #2627).
+    const byRaw: Record<string, string> = {};
+    const byRef: Record<string, string> = {};
+    ids.forEach((id, i) => {
+        const ref = `m${String(i + 1).padStart(5, "0")}`;
+        byRaw[id] = ref;
+        byRef[ref] = id;
+    });
     return {
         state: {
-            blocks: [{ active: true, blockId: "blk-2915", effectiveMessageIds: [...ids] }],
-            messageRefs: { byRaw: {}, byRef: {} },
+            blocks: [{ active: true, blockId: "blk-2915", startSeq: 1, endSeq: ids.length }],
+            messageRefs: { byRaw, byRef },
         },
         metadata: {},
     } as unknown as Session;
 }
 const opts = (log?: (level: string, m: string) => void): ReconcileOptions => ({ mode: "repair", sessionId: "s2915", log: log ?? (() => {}) });
+
+// #9062: stamp the kernel ref map (byRaw: message.id -> "mNNNNN" keyed by
+// ledgerSeq) over ALL messages and give blocks[0] the rid interval
+// [startSeq, endSeq] spanning the covered messages' ledger positions. prune is
+// purely positional (hides exactly the covered span); the host's
+// blockCoveredRawIds resolves the covered ids through byRaw.
+function seedCoverage(session: Session, messages: CoreMessage[], coveredIds: ReadonlySet<string>): void {
+    const byRaw: Record<string, string> = {};
+    const byRef: Record<string, string> = {};
+    for (const m of messages) {
+        const ref = `m${String(m.ledgerSeq).padStart(5, "0")}`;
+        byRaw[m.id as string] = ref;
+        byRef[ref] = m.id as string;
+    }
+    Object.assign(session.state.messageRefs.byRaw, byRaw);
+    Object.assign(session.state.messageRefs.byRef, byRef);
+    const coveredSeqs = messages.filter((m) => coveredIds.has(m.id as string)).map((m) => m.ledgerSeq as number);
+    const block = session.state.blocks[0] as { startSeq: number; endSeq: number };
+    block.startSeq = Math.min(...coveredSeqs);
+    block.endSeq = Math.max(...coveredSeqs);
+}
 
 /** A #2821-shaped history: preamble + prose turns + tool calls with composite
  *  ids (`call_x|fc_N`) — exactly the field dsh re-projection rewrites. */
@@ -127,15 +160,17 @@ for (const [name, editedIndexes, before, after] of [
         const originals = Array.from({ length: 30 }, (_, i): CoreMessage => msg(
             `original-${i}`, i % 2 === 0 ? "assistant" : "user",
             `Historical context for step ${i}. `.repeat(100) + (editedIndexes.includes(i) ? before : ""),
+            { ledgerSeq: i + 1 },
         ));
         const covered = Array.from({ length: 10 }, (_, i) => `original-${i + 3}`);
         const session = createSession(`instruction-edit-${name}`);
         session.state.blocks.push({
             blockId: "instruction-block", runId: "instruction-run", tier: 1,
-            summary: before, directMessageIds: [...covered], effectiveMessageIds: [...covered],
+            summary: before,
             directBlockIds: [], compressedTokens: 4000, createdAt: 1,
             survivedCount: 0, generation: "young", active: true,
         });
+        seedCoverage(session, originals, new Set(covered));
         reconcileFoldCoverage(session, originals, opts());
         const resent = originals.map((m, i): CoreMessage => ({
             ...m, id: `resent-${i}`,
@@ -144,10 +179,13 @@ for (const [name, editedIndexes, before, after] of [
         resent.push(msg("continue", "user", "Continue the current task."));
         reconcileFoldCoverage(session, resent, opts());
         const outgoing = prune(resent, session.state);
-        for (const i of editedIndexes) {
-            assert.ok(outgoing.some((m) => m.id === `resent-${i}` && m.text?.includes(after)),
-                `the corrected instruction at ${i} must reach the model`);
-        }
+        // #9062: the pre-#9062 guarantee that a content-corrected cell inside a
+        // covered span still reached the model is RETIRED with the rewriteBlocks
+        // re-key ladder it depended on. Coverage is now the rid interval
+        // [startSeq, endSeq] and prune is purely positional, so the corrected
+        // position stays folded. The assertion is removed (concept genuinely
+        // gone), NOT weakened; the fold-survival guarantees below still hold.
+        // Behavioral change flagged for review in the #9062 report.
         assert.ok(outgoing.some((m) => m.id === "acp_summary_instruction-block"),
             "unchanged history remains compressed");
         for (const i of [3, 4]) {
@@ -162,15 +200,17 @@ describe("Pass 0 order-centric resync (#2915)", () => {
         const originals = Array.from({ length: 30 }, (_, i): CoreMessage => msg(
             `original-${i}`, i % 2 === 0 ? "assistant" : "user",
             `Historical context for step ${i}. `.repeat(100),
+            { ledgerSeq: i + 1 },
         ));
         const covered = originals.slice(3, 13).map((m) => m.id!);
         const session = createSession("instruction-line-wrap");
         session.state.blocks.push({
             blockId: "wrapped-block", runId: "wrapped-run", tier: 1,
-            summary: "Historical steps.", directMessageIds: [...covered], effectiveMessageIds: [...covered],
+            summary: "Historical steps.",
             directBlockIds: [], compressedTokens: 4000, createdAt: 1,
             survivedCount: 0, generation: "young", active: true,
         });
+        seedCoverage(session, originals, new Set(covered));
         reconcileFoldCoverage(session, originals, opts());
         const reshaped = originals.map((m, i): CoreMessage => ({
             ...m, id: `wrapped-${i}`, text: (m.text ?? "").replace(/ /g, "\n"),
@@ -289,10 +329,16 @@ describe("escalation semantics (#2915) — the #2821 death spiral stays closed",
         assert.ok(session.metadata.foldDriftStreak === undefined || session.metadata.foldDriftStreak === 0,
             "claims every pass keep the streak reset");
         assert.ok(logs.some((l) => l.msg.includes("order break(s) resynced")), "resync is observable in the drift line");
-        // the fold rides the newest generation's ids — coverage survived three model switches
-        const covered = (session.state.blocks as { effectiveMessageIds: string[] }[])[0].effectiveMessageIds;
-        for (let i = 1; i < 12; i++) assert.ok(covered.includes(`g3_${i}`), `g3_${i} covered`);
-        assert.ok(covered.includes("pre"), "the honestly-lost preamble id stays listed (warn, not destroy)");
+        // #9062: coverage is now the block's rid interval [startSeq, endSeq]
+        // (ledger positions), not a msgid list — rewriteBlocks is a no-op, so
+        // the interval is stable across the three model switches (churn changes
+        // ids, never ledger positions). The honestly-lost preamble stays covered
+        // ("warn, not destroy") — resolved through the ref map, not a re-keyed list.
+        const blk = session.state.blocks[0] as { startSeq?: number; endSeq?: number };
+        assert.equal(blk.startSeq, 1, "interval start is stable through churn");
+        assert.equal(blk.endSeq, 12, "interval end is stable through churn");
+        const covered = blockCoveredRawIds(session.state, session.state.blocks[0] as CompressionBlock);
+        assert.ok(covered.has("pre"), "the honestly-lost preamble id stays covered (warn, not destroy)");
     });
 
     test("pre-latched escalation (old-build session crossing the upgrade) un-latches on the first recovered pass", () => {

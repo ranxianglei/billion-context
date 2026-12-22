@@ -1,4 +1,4 @@
-import { collectBlockContent } from "acp-kernel";
+import { blockCoveredIds, collectBlockContent } from "acp-kernel";
 import { blockContentSnapshot } from "./session.js";
 import { buildCompressSystemPrompt, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
@@ -96,7 +96,8 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
             return cached?.one?.text ?? cached?.full?.text ?? "";
         }).join("\n\n");
         if (!content.trim()) continue;
-        const covered = new Set(blocks.flatMap((block) => block.effectiveMessageIds));
+        const covered = new Set<string>();
+        for (const block of blocks) for (const id of blockCoveredIds(source, block)) covered.add(id);
         const directBlockIds = new Set(blocks.flatMap((block) => block.directBlockIds));
         const reference = JSON.stringify({
             submittedSummaryHint: range.summary,

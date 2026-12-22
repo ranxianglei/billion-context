@@ -54,7 +54,7 @@ function withBlock(s: Session): void {
     s.state.blocks.push({
         blockId: "b0", runId: "r0", tier: 1, topic: "old work",
         summary: "SUMMARY-MARKER: covered early messages about the old work.",
-        directMessageIds: ["m1", "m2"], effectiveMessageIds: ["m1", "m2"], directBlockIds: [],
+        startSeq: 1, endSeq: 2, directBlockIds: [],
         compressedTokens: 500, createdAt: Date.now(), survivedCount: 2, generation: "young", active: true,
     });
     cacheBlockContent(s, "b0", {
@@ -91,10 +91,10 @@ test("#401 persisted messages are a folded snapshot: covered originals dropped, 
             const s = makeSession("tail-folded");
             withBlock(s);
             s.lastMessages = [
-                { id: "m1", role: "user", contentType: "text", text: "OLD-ORIGINAL-one" },
-                { id: "m2", role: "assistant", contentType: "text", text: "OLD-ORIGINAL-two" },
-                { id: "m3", role: "user", contentType: "text", text: "TAIL-QUESTION still here" },
-                { id: "m4", role: "assistant", contentType: "text", text: "TAIL-ANSWER also here" },
+                { id: "m1", role: "user", contentType: "text", text: "OLD-ORIGINAL-one", ledgerSeq: 1 },
+                { id: "m2", role: "assistant", contentType: "text", text: "OLD-ORIGINAL-two", ledgerSeq: 2 },
+                { id: "m3", role: "user", contentType: "text", text: "TAIL-QUESTION still here", ledgerSeq: 3 },
+                { id: "m4", role: "assistant", contentType: "text", text: "TAIL-ANSWER also here", ledgerSeq: 4 },
             ];
             const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
             await store.writeNow(s);
@@ -150,7 +150,7 @@ test("#401 BILI_PERSIST_TAIL_TOKENS=0 disables message persistence entirely (v2-
         try {
             const s = makeSession("tail-off");
             withBlock(s);
-            s.lastMessages = [{ id: "m1", role: "user", contentType: "text", text: "hello" }];
+            s.lastMessages = [{ id: "m1", role: "user", contentType: "text", text: "hello", ledgerSeq: 1 }];
             const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
             await store.writeNow(s);
 
@@ -180,9 +180,9 @@ test("#401 restore + export: folded snapshot renders as-is (--full recovers orig
             const s = makeSession("tail-roundtrip");
             withBlock(s);
             s.lastMessages = [
-                { id: "m1", role: "user", contentType: "text", text: "OLD-ORIGINAL-one" },
-                { id: "m2", role: "assistant", contentType: "text", text: "OLD-ORIGINAL-two" },
-                { id: "m3", role: "user", contentType: "text", text: "TAIL-QUESTION" },
+                { id: "m1", role: "user", contentType: "text", text: "OLD-ORIGINAL-one", ledgerSeq: 1 },
+                { id: "m2", role: "assistant", contentType: "text", text: "OLD-ORIGINAL-two", ledgerSeq: 2 },
+                { id: "m3", role: "user", contentType: "text", text: "TAIL-QUESTION", ledgerSeq: 3 },
             ];
             const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
             await store.writeNow(s);
@@ -233,8 +233,8 @@ test("#2960 ⑤ full mode: the table holds the raw tail even when the envelope t
         await withTailEnv("10", async () => {
             const s = makeSession("r5-raw-tail");
             withBlock(s);
-            const mk = (id: string, text: string) => ({ id, role: "user", contentType: "text", text } as never);
-            s.lastMessages = [mk("m1", "OLD-ORIGINAL-one"), mk("m2", "OLD-ORIGINAL-two"), mk("m3", "TAIL-QUESTION"), mk("m4", "TAIL-ANSWER")];
+            const mk = (id: string, text: string, seq: number) => ({ id, role: "user", contentType: "text", text, ledgerSeq: seq } as never);
+            s.lastMessages = [mk("m1", "OLD-ORIGINAL-one", 1), mk("m2", "OLD-ORIGINAL-two", 2), mk("m3", "TAIL-QUESTION", 3), mk("m4", "TAIL-ANSWER", 4)];
             const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
             await store.writeNow(s);
             store.closeQuietly();

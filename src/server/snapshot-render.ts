@@ -1,4 +1,5 @@
 import type * as http from "node:http";
+import { refToIndex } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
@@ -229,9 +230,16 @@ function loadTranscriptBase(session: Session): TranscriptBase | { reason: string
     const coveredSeqUnion = new Set<number>();
     for (const block of activeBlocks) {
         const blockSeqs = new Set<number>();
-        const wanted = new Set(block.effectiveMessageIds);
-        for (let i = 0; i < rows.length; i++) {
-            if (wanted.has(rows[i].msgId)) blockSeqs.add(rows[i].seq);
+        const { startSeq, endSeq } = block;
+        // #9062: the block's rid interval is the sole coverage record. Store
+        // seq is 0-based; the ledger space is 1-based (#4346), so a row is
+        // covered when row.seq + 1 falls inside [startSeq, endSeq].
+        if (typeof startSeq === "number" && Number.isInteger(startSeq)
+            && typeof endSeq === "number" && Number.isInteger(endSeq) && startSeq <= endSeq) {
+            for (let i = 0; i < rows.length; i++) {
+                const ls = rows[i].seq + 1;
+                if (ls >= startSeq && ls <= endSeq) blockSeqs.add(rows[i].seq);
+            }
         }
         // #3812: no fold-time id resolves against the view — the block cannot
         // be positioned (and its covered region cannot be bounded). Anchoring
@@ -637,9 +645,18 @@ function noteShadow(session: Session, deps: SnapshotRenderDeps, result: ViewResu
         return;
     }
     const covered = new Set<string>();
+    // #9062: rid interval is the sole coverage record — covered when the
+    // message's ledger position (ref number) lies inside an active block interval.
+    const entries = Object.entries(session.state.messageRefs.byRaw);
     for (const b of session.state.blocks) {
         if (!b.active) continue;
-        for (const id of b.effectiveMessageIds) covered.add(id);
+        const { startSeq, endSeq } = b;
+        if (typeof startSeq !== "number" || !Number.isInteger(startSeq)
+            || typeof endSeq !== "number" || !Number.isInteger(endSeq) || startSeq > endSeq) continue;
+        for (const [rawId, ref] of entries) {
+            const num = refToIndex(ref);
+            if (num !== null && num >= startSeq && num <= endSeq) covered.add(rawId);
+        }
     }
     const c = classifyShadowForTest({
         view: result.view,

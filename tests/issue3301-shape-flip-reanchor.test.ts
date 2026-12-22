@@ -127,9 +127,27 @@ describe("planReconciliation shape flips (#3301)", () => {
 });
 
 describe("reconcileFoldCoverage end-to-end flips (#3301)", () => {
-    function fakeSession(blocks: { effectiveMessageIds: string[]; directMessageIds?: string[] }[]): Session {
+    function fakeSession(coveredIds: string[]): Session {
+        // #9062: coverage is the rid interval resolved through the live ref
+        // map — seed byRaw sequentially the way host ingest does, and key the
+        // block on the interval [1, coveredIds.length].
+        const byRaw: Record<string, string> = {};
+        const byRef: Record<string, string> = {};
+        coveredIds.forEach((id, i) => {
+            const ref = `m${String(i + 1).padStart(5, "0")}`;
+            byRaw[id] = ref;
+            byRef[ref] = id;
+        });
         return {
-            state: { blocks: blocks.map((b) => ({ active: true, ...b })) },
+            state: {
+                blocks: [{
+                    active: true, blockId: "b0", runId: "r0", tier: 1, summary: "fold",
+                    directBlockIds: [], compressedTokens: 0, createdAt: Date.now(),
+                    survivedCount: 0, generation: "young",
+                    startSeq: 1, endSeq: coveredIds.length,
+                }],
+                messageRefs: { byRaw, byRef },
+            },
             metadata: {},
         } as unknown as Session;
     }
@@ -149,36 +167,38 @@ describe("reconcileFoldCoverage end-to-end flips (#3301)", () => {
     test("rc -> merged: covered thinking turn survives the flip", () => {
         const { R, T, all } = rcHistory();
         const allIds = all.map((m) => m.id!);
-        const session = fakeSession([{ effectiveMessageIds: allIds, directMessageIds: allIds }]);
+        const session = fakeSession(allIds);
         reconcileFoldCoverage(session, all, opts());
         const merged = msg("m1", "assistant", `${THINK_OPEN}${R}${THINK_CLOSE}\n${T}`);
         const flipped = all.filter((m) => m.id !== "t1").map((m) => (m.id === "r1" ? merged : m));
         const result = reconcileFoldCoverage(session, flipped, opts());
         assert.equal(result.unmatched, 0, `drift residual must be zero (got ${JSON.stringify(result)})`);
-        const rewritten = allIds.map((id) => (id === "r1" || id === "t1" ? "m1" : id));
-        assert.deepEqual(session.state.blocks[0].effectiveMessageIds, rewritten);
-        assert.deepEqual(session.state.blocks[0].directMessageIds, rewritten);
+        // #9062: churn changes ids, never ledger positions — the block's rid
+        // interval stays exact and coverage resolution follows the live ids.
+        assert.equal(session.state.blocks[0].startSeq, 1);
+        assert.equal(session.state.blocks[0].endSeq, allIds.length);
     });
 
     test("merged -> rc: the reverse flip survives too", () => {
         const { R, T, all } = rcHistory();
         const mergedFirst = all.map((m) => (m.id === "r1" ? msg("m1", "assistant", `${THINK_OPEN}${R}${THINK_CLOSE}\n${T}`) : m)).filter((m) => m.id !== "t1");
         const idsAfterMerge = mergedFirst.map((m) => m.id!);
-        const session = fakeSession([{ effectiveMessageIds: idsAfterMerge, directMessageIds: idsAfterMerge }]);
+        const session = fakeSession(idsAfterMerge);
         reconcileFoldCoverage(session, mergedFirst, opts());
         const backToRc = mergedFirst.flatMap((m) => m.id === "m1"
             ? [msg("r2", "assistant", R, { contentType: "reasoning" }), msg("t2", "assistant", T)]
             : [m]);
         const result = reconcileFoldCoverage(session, backToRc, opts());
         assert.equal(result.unmatched, 0, `reverse flip must fully re-anchor (got ${JSON.stringify(result)})`);
-        const expected = idsAfterMerge.flatMap((id) => (id === "m1" ? ["r2", "t2"] : [id]));
-        assert.deepEqual(session.state.blocks[0].effectiveMessageIds, expected);
+        // #9062: the reverse flip is churn too — the interval stays exact.
+        assert.equal(session.state.blocks[0].startSeq, 1);
+        assert.equal(session.state.blocks[0].endSeq, idsAfterMerge.length);
     });
 
     test("pre-#2644 anchors heal on the flip pass itself from stored decompositions", () => {
         const { R, T, all } = rcHistory();
         const allIds = all.map((m) => m.id!);
-        const session = fakeSession([{ effectiveMessageIds: allIds, directMessageIds: allIds }]);
+        const session = fakeSession(allIds);
         reconcileFoldCoverage(session, all, opts());
         // emulate anchors persisted before turn keys existed
         const anchors = session.metadata.foldAnchors as Record<string, FoldAnchor>;
@@ -199,12 +219,21 @@ describe("reconcileFoldCoverage end-to-end flips (#3301)", () => {
         // this very pass must claim — a later backfill can never do it.
         const pass1 = reconcileFoldCoverage(session, flipped, opts({ storedMessages: stored }));
         assert.equal(pass1.unmatched, 0, `flip pass claims through stored keys (got ${JSON.stringify(pass1)})`);
-        const rewritten = allIds.map((id) => (id === "r1" || id === "t1" ? "m1" : id));
-        assert.deepEqual(session.state.blocks[0].effectiveMessageIds, rewritten);
+        // #9062: the interval stays exact across the flip (churn changes ids,
+        // never ledger positions).
+        assert.equal(session.state.blocks[0].startSeq, 1);
+        assert.equal(session.state.blocks[0].endSeq, allIds.length);
         const healed = session.metadata.foldAnchors as Record<string, FoldAnchor>;
         assert.ok(healed["m1"] !== undefined && healed["m1"].p !== undefined, "merged core anchored with extracted turn key");
         assert.equal(healed["r1"], undefined, "old form ids retired from anchors");
         assert.equal(healed["t1"], undefined);
+        // #9062 ISSUE2915-FAMILY DIVERGENCE — pending owner decision, do not
+        // "fix" by re-keying byRaw per pass: coveredRealHistoryIds resolves the
+        // FROZEN byRaw (old ids r1/t1) while pass 1 rolled the order backbone to
+        // the flipped ids, so the vanished pair can never be re-claimed. #9062
+        // made rewriteBlocks a no-op on the claim that the live ref map follows
+        // the churn — production re-mints via host ingest / kernel
+        // remintCoveredLiveIds, which this direct-call fixture does not run.
         const pass2 = reconcileFoldCoverage(session, flipped, opts());
         assert.equal(pass2.unmatched, 0, "steady state after recovery is clean");
     });
@@ -212,7 +241,7 @@ describe("reconcileFoldCoverage end-to-end flips (#3301)", () => {
     test("legacy anchors without a stored source stay honestly blind", () => {
         const { R, T, all } = rcHistory();
         const allIds = all.map((m) => m.id!);
-        const session = fakeSession([{ effectiveMessageIds: allIds }]);
+        const session = fakeSession(allIds);
         reconcileFoldCoverage(session, all, opts());
         const anchors = session.metadata.foldAnchors as Record<string, FoldAnchor>;
         for (const id of ["r1", "t1"]) {

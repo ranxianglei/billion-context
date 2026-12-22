@@ -40,6 +40,11 @@ function makeCtx(messages: CoreMessage[], overrides?: Record<string, unknown>): 
 }
 
 function withRefs(ctx: Ctx): Ctx {
+    // #9062: stamp the 1-based ledger position before the kernel sees the rows.
+    // The real egress lane stamps ledgerSeq upstream; assignRefs then mints
+    // ref = indexToRef(ledgerSeq) (same numbering as the counter path) and the
+    // fold can prove its coverage interval [startSeq, endSeq].
+    ctx.messages = ctx.messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
     const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 });
     ctx.session.state.messageRefs = res.map;
     return ctx;
@@ -130,7 +135,7 @@ test("sync is gated on opencode and prunes dead blocks; empty re-capture keeps t
         metadata: { pluginAgent: "pi" },
         state: { blocks: [{ blockId: "b1", active: true }] },
     };
-    syncSubagentSessions(gate, [{ blockId: "b1", effectiveMessageIds: [], directBlockIds: [] }], []);
+    syncSubagentSessions(gate, [{ blockId: "b1", directBlockIds: [] }], []);
     assert.equal((gate.metadata?.subagentSessions as unknown), undefined);
 
     const session = {
@@ -138,11 +143,11 @@ test("sync is gated on opencode and prunes dead blocks; empty re-capture keeps t
         state: { blocks: [{ blockId: "b1", active: true }, { blockId: "b2", active: true }] },
     };
     // refold of b1 with an empty view: keeps the prior entry; bDead is pruned.
-    syncSubagentSessions(session, [{ blockId: "b1", effectiveMessageIds: [], directBlockIds: [] }], []);
+    syncSubagentSessions(session, [{ blockId: "b1", directBlockIds: [] }], []);
     assert.deepEqual(subagentSessionsOf(session), { b1: ["ses_old"] });
 
     // new T2 block b2 over b1: inherits the child entry even with no raw originals.
-    syncSubagentSessions(session, [{ blockId: "b2", effectiveMessageIds: [], directBlockIds: ["b1"] }], []);
+    syncSubagentSessions(session, [{ blockId: "b2", directBlockIds: ["b1"] }], []);
     assert.deepEqual(subagentSessionsOf(session), { b1: ["ses_old"], b2: ["ses_old"] });
     assert.equal(subagentSessionNote("b2", ["ses_old"]), "[acp-subagent-sessions b2: ses_old]");
 });
@@ -156,7 +161,10 @@ test("large dispatch histories preserve first-seen ID order across carriers and 
     const covered = new Set(messages.map(message => message.id));
     assert.deepEqual(captureSubagentSessionIds(messages, covered), expected);
     const session = { metadata: { pluginAgent: "opencode" }, state: { blocks: [{ blockId: "b1", active: true }] } };
-    syncSubagentSessions(session, [{ blockId: "b1", effectiveMessageIds: [...covered], directBlockIds: [] }], messages);
+    // #9062: coverage is the block's rid interval; stamp ledgerSeq so the
+    // interval [1..N] resolves to every dispatch message (covered set unchanged).
+    const stamped = messages.map((m, i) => ({ ...m, ledgerSeq: i + 1 }));
+    syncSubagentSessions(session, [{ blockId: "b1", startSeq: 1, endSeq: stamped.length, directBlockIds: [] }], stamped);
     assert.deepEqual(subagentSessionsOf(session), { b1: expected.slice(0, 100) });
     assert.deepEqual(captureSubagentSessionIds(messages, new Set(["again-4999", "result-1"])), ["ses_bulk1", "ses_bulk4999"]);
 });

@@ -20,7 +20,7 @@ function makeSession(): Session {
     };
 }
 
-/** Build a visible context where a block's effectiveMessageIds are absent. */
+/** Build a session with a folded block; tests probe hits via the block's covered rid interval. */
 function sessionWithOrphanBlock(): { session: Session; orphanBlockId: string } {
     const session = makeSession();
     const core = createCore();
@@ -33,6 +33,8 @@ function sessionWithOrphanBlock(): { session: Session; orphanBlockId: string } {
             role: i % 2 === 0 ? "user" : "assistant",
             contentType: "text",
             text: `message ${i} ${"x".repeat(2000)}`,
+            // #9062: 1-based ledger position so the fold records a provable interval.
+            ledgerSeq: i + 1,
         });
     }
     const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
@@ -55,7 +57,7 @@ test("reapOrphanBlocks: active block with hits is never reaped", () => {
     // messages). Simplest: reuse a fresh context where those ids appear.
     const visible: CoreMessage[] = [];
     for (let i = 0; i < 12; i++) {
-        visible.push({ id: `h_distinct${i}`, role: "user", contentType: "text", text: `x${i}` });
+        visible.push({ id: `h_distinct${i}`, role: "user", contentType: "text", text: `x${i}`, ledgerSeq: i + 1 });
     }
     for (let i = 0; i < 10; i++) {
         reapOrphanBlocks(session, visible, deactivateBlock);
@@ -91,8 +93,11 @@ test("reapOrphanBlocks: orphan streak resets when a hit returns", () => {
     const hitVisible: CoreMessage[] = [];
     // Include at least one effective id.
     const block = session.state.blocks.find((b) => b.blockId === orphanBlockId)!;
-    const anEffectiveId = block.effectiveMessageIds[0];
-    hitVisible.push({ id: anEffectiveId, role: "user", contentType: "text", text: "hit" });
+    // #9062: coverage is the rid interval [startSeq, endSeq]; a "hit" is a visible
+    // message whose ledgerSeq falls inside it. The first covered ledger position is the
+    // block's startSeq (the first folded message h_distinct0 at ledgerSeq 1).
+    const firstCoveredSeq = (block as { startSeq?: number }).startSeq!;
+    hitVisible.push({ id: `h_distinct${firstCoveredSeq - 1}`, role: "user", contentType: "text", text: "hit", ledgerSeq: firstCoveredSeq });
 
     // Two orphan turns (streak 2).
     reapOrphanBlocks(session, orphanVisible, deactivateBlock);

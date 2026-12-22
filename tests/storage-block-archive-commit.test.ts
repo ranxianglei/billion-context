@@ -15,7 +15,6 @@ process.env.BILI_STORAGE_UNIFIED = "full";
 function block(blockId: string, summary: string): CompressionBlock {
     return {
         blockId, runId: "r1", tier: 1, summary, active: true, createdAt: 1_000,
-        directMessageIds: ["foreign-message"], effectiveMessageIds: ["foreign-message"],
         directBlockIds: [], compressedTokens: 1_000, survivedCount: 0, generation: "young",
     };
 }

@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CompressionState, CoreMessage } from "acp-kernel";
-import { assignRefs, createCore, createInitialState, defaultConfig, emptyRefMap } from "acp-kernel";
+import { assignRefs, blockCoveredRawIds, createCore, createInitialState, defaultConfig, emptyRefMap } from "acp-kernel";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
@@ -53,7 +53,7 @@ function tail(n: number): Array<[string, string]> {
 
 function seedTurn(ctx: Ctx, head: Array<[string, string]>, tailN = 5): void {
     const turns = [...head, ...tail(tailN)];
-    const msgs: CoreMessage[] = turns.map(([role, text], i) => ({ id: `raw${i}`, role: role as "user" | "assistant", contentType: "text", text }));
+    const msgs: CoreMessage[] = turns.map(([role, text], i) => ({ id: `raw${i}`, role: role as "user" | "assistant", contentType: "text", text, ledgerSeq: i + 1 }));
     ctx.messages = msgs;
     ctx.session.state.messageRefs = assignRefs(msgs, { existing: emptyRefMap(), nextIndex: 0 }).map;
     // Disable the kernel's soft protected zone (last-N msgs / last-N tokens /
@@ -71,12 +71,15 @@ function storedSummary(state: CompressionState, blockId: string): string {
     return block.summary;
 }
 
-/** m-ref span of a block from its recorded coverage (null when unresolvable). */
+/** m-ref span of a block from its recorded coverage (null when unresolvable).
+ *  #9062: coverage is the block's rid interval — the covered raw ids come from
+ *  the kernel helper (ref number == ledger position inside [startSeq, endSeq]),
+ *  then the span is their min/max ref exactly as before. */
 function spanOf(state: CompressionState, blockId: string): [string, string] | null {
     const block = state.blocks.find((b) => b.blockId === blockId);
     if (!block) return null;
     const nums: number[] = [];
-    for (const raw of block.effectiveMessageIds) {
+    for (const raw of blockCoveredRawIds(state, block)) {
         const m = /^m(\d+)$/.exec(state.messageRefs.byRaw[raw] ?? "");
         if (m) nums.push(Number(m[1]));
     }
@@ -193,11 +196,12 @@ test("#1294 P2: spans that are not derivable degrade to the generic hint (no ref
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const applied = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "Short stored summary for the degraded-hint path." }] }), ctx).text;
     assert.ok(applied.includes("tokens saved"), applied);
-    // Strip the kernel's recorded span (multi-segment / older-generation
-    // blocks carry no start/end refs) so resolveBlockSpan falls through to the
-    // byRaw lookup — which we also wipe — forcing the undecidable-span path.
+    // Strip the kernel's recorded span (#9062: a block's coverage is its rid
+    // interval) — remove BOTH the start/end refs AND the startSeq/endSeq
+    // interval so resolveBlockSpan has nothing to derive a span from, forcing
+    // the undecidable-span path.
     for (const b of ctx.session.state.blocks) {
-        if (b.blockId === "b1") { delete b.startRef; delete b.endRef; }
+        if (b.blockId === "b1") { delete b.startRef; delete b.endRef; delete b.startSeq; delete b.endSeq; }
     }
     ctx.session.state.messageRefs.byRaw = {};
     const out = resolveDecompress({ blockId: "b1" }, ctx).text;

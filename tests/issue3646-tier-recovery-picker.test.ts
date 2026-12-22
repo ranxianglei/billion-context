@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
 process.env.NODE_ENV = "test";
-import { createCore, createInitialState, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
+import { createCore, createInitialState, defaultConfig, defaultPrompts, blockCoveredRawIds, type CoreMessage } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 import { preflightCompress, type PreflightDeps } from "../src/preflight.ts";
 import { ConfiguredSummaryPlan } from "../src/external-summary-runtime.js";
@@ -49,6 +49,10 @@ function buildSession(o: BuildOpts) {
         messages.push({ id: `a${i}`, role: "assistant", contentType: "text", text: filler(120, `HISTA${i}`) });
     }
     messages.push({ id: "tail", role: "user", contentType: "text", text: filler(o.tailChars, "TAIL") });
+    // #9062: block coverage is the rid interval over ledger positions — the
+    // kernel only records an interval when every direct message carries an
+    // integer ledgerSeq stamp (1-based wire position, stable across this fixture).
+    messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const turn = core.processTurn({ messages, state: createInitialState(), config: { ...config, modelContextLimit: o.limit * 1000 }, tokenCount: o.limit * 1000, renderTags: "text-only" });
     const foldCfg = { ...config, preserveRecentMessages: 0, preserveRecentTokens: 0 };
     let state = turn.state;
@@ -62,7 +66,7 @@ function buildSession(o: BuildOpts) {
     const seeded = state.blocks.filter((b) => b.active);
     assert.equal(seeded.length, o.blocks.length, `fixture must seed ${o.blocks.length} tier-1 blocks (got ${seeded.length})`);
     for (let i = 0; i < o.blocks.length; i++) {
-        assert.ok(seeded.some((b) => b.tier === 1 && b.effectiveMessageIds.includes(`u${i}`)), `block for u${i} missing`);
+        assert.ok(seeded.some((b) => b.tier === 1 && blockCoveredRawIds(state, b).has(`u${i}`)), `block for u${i} missing`);
     }
     const session: Session = {
         id: "issue3646-preflight", meta: {}, metadata: {}, state,
@@ -141,7 +145,7 @@ test("#3646: a blocked T1 pool must fall through to a viable T2 pool", async () 
     const { core, config, messages, session } = buildSession({ limit: 10000, blocks: [40000, 40000, 2000, 2000, 2000, 2000], tailChars: 200 });
     const foldCfg = { ...config, preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const idOf = (msgId: string): string => {
-        const b = session.state.blocks.find((x) => x.active && x.effectiveMessageIds.includes(msgId));
+        const b = session.state.blocks.find((x) => x.active && blockCoveredRawIds(session.state, x).has(msgId));
         assert.ok(b, `fixture must have an active block covering ${msgId}`);
         return b!.blockId;
     };
@@ -201,7 +205,7 @@ test("#3646: blocks whose covered messages left the resent wire spend no recover
         assert.equal(result.fitsWindow, false, "a 50k-char block plus tail cannot fit a 10k window");
         // The mechanism that keeps this scenario benign: reconciliation deactivated
         // the orphaned blocks, leaving one active tier-1 block (below the 2-block gate).
-        assert.ok(session.state.blocks.every((b) => !b.active || [...b.effectiveMessageIds].every((id) => resent.some((m) => m.id === id))), "every active block must still be anchored in the resent wire");
+        assert.ok(session.state.blocks.every((b) => !b.active || [...blockCoveredRawIds(session.state, b)].every((id) => resent.some((m) => m.id === id))), "every active block must still be anchored in the resent wire");
     } finally {
         server.close();
     }
@@ -236,7 +240,7 @@ test("#3646 review: with BOTH pools feasible the T1 pair must be distilled befor
     const { core, config, messages, session } = buildSession({ limit: 10000, blocks: [25000, 25000, 25000, 25000, 3000, 3000, 3000, 3000], tailChars: 200 });
     const foldCfg = { ...config, preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const idOf = (msgId: string): string => {
-        const b = session.state.blocks.find((x) => x.active && x.effectiveMessageIds.includes(msgId));
+        const b = session.state.blocks.find((x) => x.active && blockCoveredRawIds(session.state, x).has(msgId));
         assert.ok(b, `fixture must have an active block covering ${msgId}`);
         return b!.blockId;
     };
@@ -254,7 +258,7 @@ test("#3646 review: with BOTH pools feasible the T1 pair must be distilled befor
         assert.ok(calls.length >= 1, "recovery must run at least one distillation");
         assert.ok(calls[0]!.includes("BLK0") && calls[0]!.includes("BLK1"), "the FIRST distillation must carry the front T1 pair");
         assert.ok(!calls[0]!.includes("T2A") && !calls[0]!.includes("T2B"), "the T2 pool must not preempt the T1 choice");
-        assert.ok(session.state.blocks.some((b) => b.active && b.tier === 2 && b.effectiveMessageIds.includes("u0")), "the first merge must be T1->T2 over u0..u1");
+        assert.ok(session.state.blocks.some((b) => b.active && b.tier === 2 && blockCoveredRawIds(session.state, b).has("u0")), "the first merge must be T1->T2 over u0..u1");
     } finally {
         server.close();
     }

@@ -121,6 +121,7 @@ function foldReadTurn(neverList: string[] | undefined, preserveList?: string[]):
         ...(preserveList !== undefined ? { preserveRecentTools: preserveList } : {}),
     };
     const { msgs } = anthropicToCore(buildBody());
+    msgs.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const turn = core.processTurn({ messages: msgs, state, config, tokenCount: 9999, renderTags: "text-only" });
     const readCall = msgs.find((m) => m.contentType === "tool-call" && m.toolCallId === "read-1")!;
     const readResult = msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "read-1")!;
@@ -134,7 +135,7 @@ function foldReadTurn(neverList: string[] | undefined, preserveList?: string[]):
         config,
         messages: turn.messages,
     });
-    const covered = coveredMessageIds(res.state);
+    const covered = coveredMessageIds(res.state, turn.messages);
     return {
         errors: res.result.errors,
         // #4521: an all-protected range is now an idempotent no-op success

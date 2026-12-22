@@ -131,7 +131,7 @@
 //   "warn"   — compute + log only, no rewrite.
 //   "repair" — rewrite block ids (default).
 import { createHash } from "node:crypto";
-import { defaultCountTokens, type CoreMessage } from "acp-kernel";
+import { blockCoveredRawIds, defaultCountTokens, type CompressionBlock, type CompressionState, type CoreMessage } from "acp-kernel";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 // Deep kernel import (same convention as src/storage/ingest.ts): the thinking
 // forms live in ONE place — kernel/src/wire/demoted-thinking.ts FORMS.
@@ -935,8 +935,6 @@ function liteToolAnchorFrom(message: CoreMessage): FoldAnchor {
 interface BlockLike {
     blockId?: string;
     active?: boolean;
-    effectiveMessageIds?: string[];
-    directMessageIds?: string[];
     /** Host-decompressed block — the kernel keeps it inactive by design. */
     expanded?: boolean;
 }
@@ -950,8 +948,8 @@ interface BlockLike {
  *  implemented exactly once. reconcileFoldCoverage additionally feeds the
  *  retained view-deactivated lineage back in via recoveryCandidateIds
  *  (#4050) — different question, same file; this caliber stays active-only. */
-function coveredIdsOf(blocks: BlockLike[]): Set<string> {
-    return coveredRealHistoryIds(blocks);
+function coveredIdsOf(state: CompressionState): Set<string> {
+    return coveredRealHistoryIds(state);
 }
 
 /** #4050: coverage of RETAINED folds that are inactive only because the last
@@ -974,11 +972,11 @@ function coveredIdsOf(blocks: BlockLike[]): Set<string> {
  *  re-serializes. Consumed (merged-away) blocks need no exclusion: their ids
  *  duplicate the surviving parent's ids, which the Set dedupes, and they stay
  *  inactive regardless via the consumed guard in kernel/src/sync.ts. */
-function recoveryCandidateIds(blocks: ReadonlyArray<BlockLike>): Set<string> {
+function recoveryCandidateIds(state: CompressionState): Set<string> {
     const ids = new Set<string>();
-    for (const block of blocks) {
+    for (const block of state.blocks) {
         if (block.active || block.expanded === true) continue;
-        for (const id of block.effectiveMessageIds ?? []) {
+        for (const id of blockCoveredRawIds(state, block)) {
             if (!isResponsesTurnSeparatorId(id)) ids.add(id);
         }
     }
@@ -1766,47 +1764,15 @@ export function planReconciliation(
 }
 
 function rewriteBlocks(blocks: BlockLike[], claims: Map<string, string[]>): boolean {
-    if (claims.size === 0) return false;
-    let touched = false;
-    for (const block of blocks) {
-        const lists = [block.effectiveMessageIds, block.directMessageIds] as (string[] | undefined)[];
-        for (const list of lists) {
-            if (list === undefined || !list.some((id) => (claims.get(id)?.length ?? 0) > 0)) continue;
-            // Counts include unread originals and already emitted replacements.
-            const present = new Map<string, number>();
-            for (const id of list) present.set(id, (present.get(id) ?? 0) + 1);
-            const rewritten: string[] = [];
-            for (const id of list) {
-                const replacement = claims.get(id);
-                if (replacement === undefined || replacement.length === 0) {
-                    rewritten.push(id);
-                    continue;
-                }
-                // Claims map 1→N (a merged core stands in for a reasoning+text
-                // pair) and N→1 (both pair members claim one merged witness).
-                // Write the targets in order and drop any already present — a
-                // block must never list the same message id twice. When the
-                // replacement is already in the list (the second member of an
-                // N→1 collapse), the old id is removed, not kept: two covered
-                // ids collapsing onto one live id is exactly the model-switch
-                // pair→merged shape (#2636).
-                // A target that is itself a claimed id (#6916: displaced
-                // duplicates hand ids along) leaves its own slot this pass.
-                const keep = replacement.filter((target) => !present.has(target) || claims.has(target));
-                const remaining = present.get(id)! - 1;
-                if (remaining === 0) present.delete(id);
-                else present.set(id, remaining);
-                for (const target of keep) {
-                    rewritten.push(target);
-                    present.set(target, (present.get(target) ?? 0) + 1);
-                }
-            }
-            list.length = rewritten.length;
-            for (let i = 0; i < rewritten.length; i++) list[i] = rewritten[i];
-            touched = true;
-        }
-    }
-    return touched;
+    // #9062: no-op. A block's coverage is its rid interval [startSeq,endSeq], not a
+    // msgid list — churn changes message ids but never ledger positions, so the
+    // interval stays exact and blockCoveredRawIds resolves the current raw ids via
+    // messageRefs. There is no per-block msgid list left to re-key on churn, so the
+    // old re-key ladder has nothing to do. The repair-mode lastPassIds merge at the
+    // call site still runs on its own.
+    void blocks;
+    void claims;
+    return false;
 }
 
 export interface ReconcileOptions {
@@ -1855,9 +1821,10 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
     // see recoveryCandidateIds for what is excluded and why. activeCovered keeps
     // the active-only caliber intact (a separate object, never mutated) so the
     // #5715 surviving-majority test below can run on live substrate alone.
-    const activeCovered = coveredIdsOf(blocks);
+    const reconcileState = session.state;
+    const activeCovered = reconcileState ? coveredIdsOf(reconcileState) : new Set<string>();
     const covered = new Set(activeCovered);
-    for (const id of recoveryCandidateIds(blocks)) covered.add(id);
+    if (reconcileState) for (const id of recoveryCandidateIds(reconcileState)) covered.add(id);
     if (covered.size === 0) {
         resetFoldDriftState(session);
         return { kind: "noop", missing: 0, claims: 0, byPos: 0, byTool: 0, byTwin: 0, bySim: 0, byOrder: 0, byNorm: 0, byTurn: 0, byImage: 0, byShape: 0, reaped: 0, unmatched: 0, expectedRetired: 0 };
@@ -2481,7 +2448,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
         // retired them permanently) — counting them in `t` would hold the
         // zombie streak and the ledger accrual hostage to absence that will
         // never resolve.
-        const ids = (block.effectiveMessageIds ?? []).filter((id) => !isResponsesTurnSeparatorId(id) && expected[id] === undefined);
+        const ids = [...blockCoveredRawIds(session.state, block as CompressionBlock)].filter((id) => !isResponsesTurnSeparatorId(id) && expected[id] === undefined);
         if (ids.length === 0) continue;
         let p = 0, r = 0;
         for (const id of ids) {
@@ -2556,8 +2523,7 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
                 for (const block of blocks) {
                     if (block.blockId === undefined || !ripe.has(block.blockId)) continue;
                     delete nextCov[block.blockId];
-                    for (const id of block.effectiveMessageIds ?? []) deadIds.add(id);
-                    for (const id of block.directMessageIds ?? []) deadIds.add(id);
+                    for (const id of blockCoveredRawIds(session.state, block as CompressionBlock)) deadIds.add(id);
                 }
                 for (const id of deadIds) delete nextAnchors[id];
                 const storedPositions = session.metadata[METADATA_POSITIONS] as { ids?: string[]; canon?: string[] } | undefined;
@@ -2618,6 +2584,31 @@ export function reconcileFoldCoverage(session: Session, msgs: CoreMessage[], opt
 
     if (plan.claims.size > 0 && mode === "repair") {
         rewriteBlocks(blocks, plan.claims);
+        // #9062 (churn re-anchor): a block's coverage is its rid interval
+        // [startSeq,endSeq] — ledger POSITIONS, not a msgid list. Whitespace
+        // churn gives a covered message a fresh content-hash id; left alone,
+        // assignRefs mints it a NEW ref past the fold's interval and the
+        // churned original re-enters the wire (#1921 regression under #9062's
+        // interval coverage). Transfer the old id's ref onto the churned id so
+        // the interval still covers it (the ref IS the ledger number, #9029,
+        // so the churned row keeps its ledger position). Real edits are never
+        // claimed here (reconciliation matches churned-but-same messages only),
+        // so the #1908 edit-loses-fold behavior is untouched.
+        const refs = session.state?.messageRefs;
+        if (refs) {
+            for (const [oldId, targets] of plan.claims) {
+                const oldRef = refs.byRaw[oldId];
+                if (typeof oldRef !== "string" || refs.byRef[oldRef] !== oldId) continue;
+                for (const newId of targets) {
+                    if (!(newId in refs.byRaw)) {
+                        refs.byRaw[newId] = oldRef;
+                        refs.byRef[oldRef] = newId;
+                        delete refs.byRaw[oldId];
+                        break;
+                    }
+                }
+            }
+        }
         // The kernel pipeline runs reconcileLiveIdsNode (remintCoveredLiveIds)
         // BEFORE syncBlocks/prune: a live message whose id exactly matches a
         // covered id but was absent from the previous pass gets its id

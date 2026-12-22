@@ -19,7 +19,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { afterEach, test } from "node:test";
-import { createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
+import { blockCoveredRawIds, createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
 import { preflightCompress, type PreflightDeps } from "../src/preflight.ts";
 import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../src/fetch-util.ts";
 import { getSession, type Session } from "../src/session.ts";
@@ -106,6 +106,9 @@ test("#2682 preflight dispatches the largest range first, not the oldest", async
     }
     messages.push({ id: "tail", role: "user", contentType: "text", text: "Go." });
 
+    // #9062: stamp ledger positions so the folded range lands a resolvable
+    // coverage interval (the host lanes stamp ledgerSeq the same way).
+    messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const bodies: Record<string, unknown>[] = [];
     const { session, result } = await runPreflight(60_000, messages, bodies);
 
@@ -120,7 +123,7 @@ test("#2682 preflight dispatches the largest range first, not the oldest", async
         assert.ok(t.includes("HUGE_"), "every call in this pass targets the largest range");
         assert.ok(!t.includes("HEAD_") && !t.includes("MID_"), "smaller ranges stay untouched while the payload converges");
     }
-    const block = session.state.blocks.find((b) => b.active && b.effectiveMessageIds.includes("huge0"));
+    const block = session.state.blocks.find((b) => b.active && blockCoveredRawIds(session.state, b).has("huge0"));
     assert.ok(block, "an active block covers the folded huge range");
 });
 
@@ -138,6 +141,7 @@ test("#2682 equal-mass ranges keep the legacy oldest-first tie-break", async () 
     }
     messages.push({ id: "tail", role: "user", contentType: "text", text: "Go." });
 
+    messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const bodies: Record<string, unknown>[] = [];
     const { session, result } = await runPreflight(40_000, messages, bodies);
 
@@ -151,7 +155,7 @@ test("#2682 equal-mass ranges keep the legacy oldest-first tie-break", async () 
     assert.ok(textOf(bodies[0]).includes("TIE_A_"), "oldest range wins the tie");
     assert.ok(!textOf(bodies[0]).includes("TIE_B_"), "newer tied range is not dispatched first");
     assert.equal(result.fitsWindow, true, "the pass converges within the window");
-    const block = session.state.blocks.find((b) => b.active && b.effectiveMessageIds.includes("tieA0"));
+    const block = session.state.blocks.find((b) => b.active && blockCoveredRawIds(session.state, b).has("tieA0"));
     assert.ok(block, "an active block covers the folded older tied range");
 });
 
@@ -168,6 +172,7 @@ test("#2682 after a #330/#1841 relax, zone content stays last-resort", async () 
         { id: "tailB", role: "assistant", contentType: "text", text: padTo("TAIL_B_", 200_000) },
         { id: "tailU", role: "user", contentType: "text", text: "Go." },
     ];
+    messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const bodies: Record<string, unknown>[] = [];
     const { result, logs } = await runPreflight(60_000, messages, bodies, {
         preserveRecentMessages: 3,

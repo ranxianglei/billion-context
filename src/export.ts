@@ -44,25 +44,12 @@ function blockRefRange(b: CompressionBlock): string {
 function blockLedgerLine(s: Session, b: CompressionBlock): string {
     let range = blockRefRange(b);
     if (range === "n/a") {
-        const nums = b.effectiveMessageIds
-            .map((id) => refForRaw(s.state.messageRefs, id))
-            .filter((r): r is string => r !== null)
-            .map((r) => Number(r.slice(1)))
-            .filter((n) => Number.isInteger(n) && n >= 1);
-        if (nums.length > 0) {
-            if (nums.length === 1) {
-                range = indexToRef(nums[0]);
-            } else {
-                // Loop instead of Math.min(...nums): tier-3 blocks of long
-                // sessions can carry more ids than V8's argument-spread limit.
-                let lo = Infinity;
-                let hi = -Infinity;
-                for (const n of nums) {
-                    if (n < lo) lo = n;
-                    if (n > hi) hi = n;
-                }
-                range = `${indexToRef(lo)}–${indexToRef(hi)}`;
-            }
+        // #9062: the rid interval is the sole coverage record — render it
+        // directly instead of walking a retired msgid id-list.
+        const { startSeq, endSeq } = b;
+        if (typeof startSeq === "number" && typeof endSeq === "number"
+            && Number.isInteger(startSeq) && Number.isInteger(endSeq) && startSeq <= endSeq) {
+            range = startSeq === endSeq ? indexToRef(startSeq) : `${indexToRef(startSeq)}–${indexToRef(endSeq)}`;
         }
     }
     const orig = blockContentSnapshot(s.blockContents, b)?.full.text.length;

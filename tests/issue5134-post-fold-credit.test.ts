@@ -152,11 +152,14 @@ test("E2E real fold -> next sizing -> processTurn: no false pressure T2; the old
         contentType: "text" as const,
         text: `tail message ${i + 1} carries enough body to stay visible across turns. `.repeat(2),
     }));
+    // #9062: coverage resolves through ledger positions — stamp every raw
+    // message with its 1-based ledgerSeq (covered=1, a=2, b=3, tail 4..11) so
+    // the planted block's interval and the a..b fold interval both prove exact.
     const raw: CoreMessage[] = [
-        { id: "covered", role: "user", contentType: "text", text: "x".repeat(10_000_000) },
-        { id: "a", role: "user", contentType: "text", text: "y".repeat(20_000) },
-        { id: "b", role: "assistant", contentType: "text", text: "z".repeat(20_000) },
-        ...tail,
+        { id: "covered", role: "user", contentType: "text", text: "x".repeat(10_000_000), ledgerSeq: 1 },
+        { id: "a", role: "user", contentType: "text", text: "y".repeat(20_000), ledgerSeq: 2 },
+        { id: "b", role: "assistant", contentType: "text", text: "z".repeat(20_000), ledgerSeq: 3 },
+        ...tail.map((m, i) => ({ ...m, ledgerSeq: i + 4 })),
     ];
     const s = incidentSession({
         lastInputTokens: 269_449,
@@ -179,8 +182,10 @@ test("E2E real fold -> next sizing -> processTurn: no false pressure T2; the old
         summary: "Archived decision. ".repeat(1_400),
         compressedTokens: 2_500_000,
         createdAt: 0,
-        directMessageIds: ["covered"],
-        effectiveMessageIds: ["covered"],
+        // #9062: coverage is the ledger rid interval — "covered" sits at
+        // ledger position 1 (the only message the block covers).
+        startSeq: 1,
+        endSeq: 1,
         directBlockIds: [],
     });
     s.state.nextBlockId = 2;

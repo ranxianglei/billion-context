@@ -1,4 +1,4 @@
-import { defaultCountTokens, orderedRefPair, type CompressionBlock } from "acp-kernel";
+import { blockCoveredRawIds, defaultCountTokens, orderedRefPair, type CompressionBlock, type CompressionState } from "acp-kernel";
 import { blockContentSnapshot, listSessions, displayContextBest, type ContextBest, type Session, type BlockContent } from "../session.js";
 import { conflictClientOf, conflictEventsOf } from "../conflict-watch.js";
 import { isDisplayOnlyConflictDetail, isSiblingConflictDetail } from "../thirdparty-scan.js";
@@ -1420,6 +1420,23 @@ export async function buildSessionTree(id: string): Promise<{ blocks: WebSession
     return { blocks };
 }
 
+// #9062: a block's coverage is its rid interval [startSeq, endSeq] (the
+// ledger-seq space; egress ref numbers ARE ledger seqs). "Direct" messages are
+// the interval's messages minus the messages covered by the block's child
+// blocks (children render via their own summaries, so the parent must not
+// re-list them as its own leaves). Coverage comes from the accumulated ref map
+// (byRaw), so folded ancestors stay resolvable.
+function directCoveredIds(state: CompressionState, b: CompressionBlock): string[] {
+    const covered = blockCoveredRawIds(state, b);
+    if (covered.size === 0) return [];
+    const childCovered = new Set<string>();
+    for (const nid of b.directBlockIds || []) {
+        const nb = state.blocks.find((x) => x.blockId === nid);
+        if (nb) for (const id of blockCoveredRawIds(state, nb)) childCovered.add(id);
+    }
+    return [...covered].filter((id) => !childCovered.has(id));
+}
+
 function renderDetail(session: Session, live: boolean): WebSessionDetail {
     // renderHandoff reads lastMessages (a bounded snapshot) — safe for disk
     // sessions; the v2 fallback path renders header + block summaries.
@@ -1492,7 +1509,7 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
     try {
         const pending: string[] = [];
         for (const b of session.state.blocks) {
-            for (const raw of b.directMessageIds || []) {
+            for (const raw of directCoveredIds(session.state, b)) {
                 if (!messageById.has(raw)) {
                     const r = byRaw[raw];
                     const num = typeof r === "string" ? /^m(\d+)$/.exec(r) : undefined;
@@ -1651,10 +1668,10 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
                 ...(isExternalSummaryBlock(b) ? { external: true } : {}),
                 ...(parentBlockIdOf.get(b.blockId) !== undefined ? { parentBlockId: parentBlockIdOf.get(b.blockId) } : {}),
                 directBlockIds: (b.directBlockIds || []).slice(),
-                effectiveMessageCount: (b.effectiveMessageIds || []).length,
-                directMessageCount: (b.directMessageIds || []).length,
-                directMessageRefs: refsOf(b.directMessageIds || []),
-                directMessages: messageLeaves(b.directMessageIds || [], b),
+                effectiveMessageCount: blockCoveredRawIds(session.state, b).size,
+                directMessageCount: directCoveredIds(session.state, b).length,
+                directMessageRefs: refsOf(directCoveredIds(session.state, b)),
+                directMessages: messageLeaves(directCoveredIds(session.state, b), b),
                 summaryTokens: defaultCountTokens(b.summary),
                 summaryBytes: utf8Bytes(b.summary),
             };
@@ -1774,8 +1791,8 @@ function parseBlockContentMessages(text: string): BlockSnapItem[] {
  *  its ref count — unbalanced segments stay missing. Never serve shifted
  *  bytes under a ref. */
 function snapshotRefIndexFor(session: Session, block: CompressionBlock): Map<string, BlockSnapItem> | null {
-    const direct = block.directMessageIds || [];
-    const effective = block.effectiveMessageIds || [];
+    const direct = directCoveredIds(session.state, block);
+    const effective = [...blockCoveredRawIds(session.state, block)];
     if (direct.length === 0) return null;
     let content: BlockContent | undefined;
     try {
@@ -2015,7 +2032,7 @@ export async function buildMessageContent(id: string, ref: string): Promise<Mess
         // never wrong bytes.
         if (typeof raw === "string") {
             for (const b of session.state.blocks) {
-                const direct = b.directMessageIds || [];
+                const direct = directCoveredIds(session.state, b);
                 if (direct.indexOf(raw) === -1) continue;
                 const item = snapshotRefIndexFor(session, b)?.get(ref);
                 if (!item) continue;

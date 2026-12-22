@@ -33,7 +33,7 @@ function addBlock(s: Session, blockId: string, active: boolean): void {
     s.state.blocks.push({
         blockId, runId: "r0", tier: 1, topic: "auth bug hunt",
         summary: SUMMARY,
-        directMessageIds: ["m1", "m2"], effectiveMessageIds: ["m1", "m2"], directBlockIds: [],
+        directBlockIds: [],
         compressedTokens: 4200, createdAt: Date.now() - 5000, survivedCount: 2, generation: "young", active,
     });
     s.blockContents.set(blockId, {

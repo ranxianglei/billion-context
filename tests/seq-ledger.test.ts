@@ -28,7 +28,7 @@ process.env.BILI_STORAGE_UNIFIED = "shadow";
 process.env.BILI_CONFIG_FILE = path.join(mkdtempSync(path.join(tmpdir(), "bili-seq-ledger-")), "no-config.json");
 process.env.BILI_ROLLOUT_SNAPSHOT_RENDER = "100";
 
-import { defaultConfig, createInitialState } from "acp-kernel";
+import { defaultConfig, createInitialState, type CompressionBlock } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
@@ -60,8 +60,10 @@ test("S1: block coverage carries its ledger interval (start_seq/end_seq)", () =>
                     runId: "r1",
                     tier: 1 as const,
                     summary: SUMMARY,
-                    directMessageIds: ["m3", "m4", "m5"],
-                    effectiveMessageIds: ["m2", "m3", "m4", "m5", "m6"],
+                    // #9062: coverage is the rid interval, not a msgid list.
+                    // m2..m6 sit at ledger positions 2..6 (ledgerSeq = row.seq + 1).
+                    startSeq: 2,
+                    endSeq: 6,
                     directBlockIds: [],
                     compressedTokens: 500,
                     createdAt: 3,
@@ -76,8 +78,9 @@ test("S1: block coverage carries its ledger interval (start_seq/end_seq)", () =>
         lastMessagesFolded: false,
     };
     const plan = planIngest(session);
-    // Coverage m2..m6 must resolve to the ledger positions of those exact
-    // messages — the plan's own seq assignment is the ground truth.
+    // #9062: the block's attested interval [2,6] maps to 0-based table bounds
+    // [1,5] (ledgerSeq = row.seq + 1). The plan's own seq assignment is the
+    // ground truth: the bounds must equal m2's and m6's ledger positions.
     const seqOf: Record<string, number> = {};
     for (const row of plan.messages) seqOf[row.msgId] = row.seq;
     assert.notEqual(seqOf["m2"], undefined, "m2 has a log row");
@@ -87,13 +90,18 @@ test("S1: block coverage carries its ledger interval (start_seq/end_seq)", () =>
     assert.ok(b1, "block row present");
     assert.equal(b1.startSeq, seqOf["m2"], "start_seq = min covered ledger seq");
     assert.equal(b1.endSeq, seqOf["m6"], "end_seq = max covered ledger seq");
-    // Ghost-only coverage (no rows) keeps the unknown-bounds shape.
+    // Ghost-only coverage (no rows) keeps the unknown-bounds shape. Under
+    // #9062 an unattested block simply carries NO interval — there is no msgid
+    // list to fail resolving; absent startSeq/endSeq IS the no-coverage shape.
+    const ghostBlock = { ...(session.state.blocks[0] ?? ({} as never)), blockId: "bG" } as CompressionBlock;
+    delete ghostBlock.startSeq;
+    delete ghostBlock.endSeq;
     const ghost: LegacySessionLike = {
         ...session,
         id: "seq-bounds-ghost",
         state: {
             ...session.state,
-            blocks: [{ ...(session.state.blocks[0] ?? ({} as never)), blockId: "bG", effectiveMessageIds: ["ghost-1"], directMessageIds: ["ghost-1"] }],
+            blocks: [ghostBlock],
         },
     };
     const planG = planIngest(ghost);

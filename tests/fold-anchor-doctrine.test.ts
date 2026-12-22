@@ -27,6 +27,7 @@ import {
     type FoldAnchor,
 } from "../src/fold-reconcile.ts";
 import { epochConfirmPending, METADATA_DRIFT_ESCALATED } from "../src/fold-reconcile.ts";
+import { blockCoveredRawIds } from "acp-kernel";
 import type { CoreMessage } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 
@@ -47,6 +48,17 @@ function anchorOf(m: CoreMessage): FoldAnchor {
 function fakeSession(ids: string[], msgs: CoreMessage[], agent?: string): Session {
     const anchors: Record<string, FoldAnchor> = {};
     for (const m of msgs) if (ids.includes(m.id as string)) anchors[m.id as string] = anchorOf(m);
+    // #9062: a block's coverage is its rid interval [startSeq, endSeq], not a
+    // msgid list. Build the kernel ref map (byRaw: id -> "mNNNNN") and give the
+    // block the interval over those refs so blockCoveredRawIds resolves the
+    // covered set the way it does for real kernel state.
+    const byRaw: Record<string, string> = {};
+    const byRef: Record<string, string> = {};
+    ids.forEach((id, i) => {
+        const ref = `m${String(i + 1).padStart(5, "0")}`;
+        byRaw[id] = ref;
+        byRef[ref] = id;
+    });
     const s = {
         id: "s-doctrine",
         // order array mirrors production semantics: the FULL last-pass wire
@@ -55,8 +67,8 @@ function fakeSession(ids: string[], msgs: CoreMessage[], agent?: string): Sessio
         // plan.newOrder there every pass).
         metadata: { foldAnchors: anchors, foldAnchorOrder: msgs.map((m) => m.id as string) },
         state: {
-            blocks: [{ active: true, blockId: "blk-1", effectiveMessageIds: [...ids], directMessageIds: [...ids] }],
-            messageRefs: { byRaw: {}, byRef: {} },
+            blocks: [{ active: true, blockId: "blk-1", startSeq: 1, endSeq: ids.length }],
+            messageRefs: { byRaw, byRef },
         },
     } as unknown as Session;
     if (agent !== undefined) s.metadata.pluginAgent = agent;
@@ -102,8 +114,14 @@ describe("#3640 wholesale shape churn re-anchors by wordbag evidence", () => {
         for (let pass = 1; pass < 4; pass++) reconcileFoldCoverage(session, reshaped, repair((l, m) => logs.push(`${l}: ${m}`)));
         assert.notEqual(session.metadata[METADATA_DRIFT_ESCALATED], true,
             "word-preserving wholesale churn must not diagnose substrate destruction");
-        const block = (session.state as { blocks: Array<{ effectiveMessageIds: string[] }> }).blocks[0]!;
-        assert.ok(block.effectiveMessageIds.some((id) => id.startsWith("g1_")), "coverage re-keyed onto the reshaped ids");
+        // #9062: coverage is the block's rid interval — churn changes message
+        // ids, never ledger positions, so the interval holds and coverage still
+        // resolves onto the covered slots (no msgid list to re-key anymore).
+        const block = session.state.blocks[0]!;
+        assert.equal(block.startSeq, 1);
+        assert.equal(block.endSeq, 9);
+        assert.ok(blockCoveredRawIds(session.state, block).size > 0,
+            "coverage still resolves onto the covered slots after wholesale churn");
         // and the very next stable pass is silent (no drift noise left)
         const before = logs.length;
         reconcileFoldCoverage(session, reshaped, repair((l, m) => logs.push(`${l}: ${m}`)));
@@ -132,9 +150,14 @@ describe("#3588 image-offload family (empty-text anchors) re-anchors", () => {
         ];
         for (let pass = 0; pass < 4; pass++) reconcileFoldCoverage(session, offloaded, repair());
         assert.notEqual(session.metadata[METADATA_DRIFT_ESCALATED], true, "offload is a transform, not destruction");
-        const block = (session.state as { blocks: Array<{ effectiveMessageIds: string[] }> }).blocks[0]!;
-        assert.ok(block.effectiveMessageIds.some((id) => id.startsWith("off_")),
-            "the image family coverage re-keyed onto placeholder ids (the block still covers the slots)");
+        // #9062: coverage is the rid interval — the placeholder rewrite churns
+        // ids at the covered positions; the interval holds and coverage still
+        // resolves (the block still covers the slots).
+        const block = session.state.blocks[0]!;
+        assert.equal(block.startSeq, 1);
+        assert.equal(block.endSeq, 13);
+        assert.ok(blockCoveredRawIds(session.state, block).size > 0,
+            "the block still covers the slots after the image-family rewrite");
     });
 });
 
@@ -408,15 +431,27 @@ describe("#5715 partial interior loss with a surviving direct-ID majority is NOT
         const order = [...active.slice(0, 10).map((m) => m.id as string),
             ...rewound.map((m) => m.id as string),
             ...active.slice(10).map((m) => m.id as string)];
+        // #9062: coverage is each block's rid interval. Ledger geometry: the
+        // live span sits contiguously at ledger positions 1..20 (blk-live's
+        // interval), the deactivated rewound span at 21..50 (blk-rewound's);
+        // a single interval cannot span a hole, and the backbone interleaving
+        // (what this test is about) is preserved in foldAnchorOrder regardless.
+        const byRaw: Record<string, string> = {};
+        const byRef: Record<string, string> = {};
+        [...active.map((m) => m.id as string), ...rewound.map((m) => m.id as string)].forEach((id, i) => {
+            const ref = `m${String(i + 1).padStart(5, "0")}`;
+            byRaw[id] = ref;
+            byRef[ref] = id;
+        });
         const session = {
             id: "s-doctrine",
             metadata: { foldAnchors: anchors, foldAnchorOrder: order, pluginAgent: "dsh" },
             state: {
                 blocks: [
-                    { active: true, blockId: "blk-live", effectiveMessageIds: active.map((m) => m.id as string), directMessageIds: active.map((m) => m.id as string) },
-                    { active: false, blockId: "blk-rewound", effectiveMessageIds: rewound.map((m) => m.id as string), directMessageIds: rewound.map((m) => m.id as string) },
+                    { active: true, blockId: "blk-live", startSeq: 1, endSeq: active.length },
+                    { active: false, blockId: "blk-rewound", startSeq: active.length + 1, endSeq: active.length + rewound.length },
                 ],
-                messageRefs: { byRaw: {}, byRef: {} },
+                messageRefs: { byRaw, byRef },
             },
         } as unknown as Session;
         for (let pass = 0; pass < 4; pass++) reconcileFoldCoverage(session, wire, repair());
@@ -446,12 +481,20 @@ describe("#5715 partial interior loss with a surviving direct-ID majority is NOT
         for (const m of [...text, ...reasoning]) anchors[m.id as string] = anchorOf(m);
         const droppedText = new Set([1, 3, 5, 7, 9, 11, 13, 15, 17, 19]); // ten INTERIOR hard turns lost
         const wire = [...text.filter((_, i) => !droppedText.has(i)), ...reasoning];
+        // #9062: coverage is the block's rid interval over the kernel ref map.
+        const byRaw: Record<string, string> = {};
+        const byRef: Record<string, string> = {};
+        [...text, ...reasoning].forEach((m, i) => {
+            const ref = `m${String(i + 1).padStart(5, "0")}`;
+            byRaw[m.id as string] = ref;
+            byRef[ref] = m.id as string;
+        });
         const session = {
             id: "s-doctrine",
             metadata: { foldAnchors: anchors, foldAnchorOrder: [...text, ...reasoning].map((m) => m.id as string), pluginAgent: "dsh" },
             state: {
-                blocks: [{ active: true, blockId: "blk-1", effectiveMessageIds: [...text, ...reasoning].map((m) => m.id as string), directMessageIds: [...text, ...reasoning].map((m) => m.id as string) }],
-                messageRefs: { byRaw: {}, byRef: {} },
+                blocks: [{ active: true, blockId: "blk-1", startSeq: 1, endSeq: text.length + reasoning.length }],
+                messageRefs: { byRaw, byRef },
             },
         } as unknown as Session;
         for (let pass = 0; pass < 4; pass++) reconcileFoldCoverage(session, wire, repair());
