@@ -29,7 +29,7 @@
 //   openai -> "messages"   anthropic -> "messages"
 //   google -> "contents"   responses -> "input"
 
-import { refToIndex, type CoreMessage } from "acp-kernel";
+import { type CoreMessage } from "acp-kernel";
 import { scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
 import {
     anthropicToCore,
@@ -119,19 +119,6 @@ function isDegradedPluginLane(lane: InternalFallbackLane): boolean {
  */
 function isCompressionProxyLane(lane: InternalFallbackLane): boolean {
     return lane.compressionProxy;
-}
-
-const ACP_OPEN = "<acp";
-const ACP_CLOSE = "</acp>";
-/** dir attribute inside a raw (JSON-escaped) tag: matches dir="res" and the
- *  wire-escaped dir=\"res\". */
-export const RES_DIR_ATTR_RE = /\bdir=\\?"res\\?"/;
-
-/** A value-start `dir="res"` ACP tag located in the raw body. */
-export interface ResTag {
-    readonly rid: number;
-    /** byte/char offset of the `<acp` start in the body source. */
-    readonly pos: number;
 }
 
 /**
@@ -247,50 +234,13 @@ export interface IncrGate {
     readonly responsesCompact: boolean;
 }
 
-/** Is the quote at `qpos` a real (unescaped) JSON string delimiter? Counts the
- *  run of backslashes immediately before it: even => the quote is unescaped. */
-function isUnescapedQuote(s: string, qpos: number): boolean {
-    let n = 0;
-    for (let j = qpos - 1; j >= 0 && s.charCodeAt(j) === 92; j++) n++;
-    return n % 2 === 0;
-}
-
-/** Scan the raw body for EVERY value-start `dir="res"` ACP tag. A tag is a
- *  value start when the character before `<acp` is an unescaped `"` (the
- *  string-value opening quote) — a model echoing a tag mid-text is preceded by
- *  text, not by the opening quote, and is skipped. Returns each tag's rid and
- *  byte position in wire order. The caller needs ALL of them, not just the
- *  last: an anchor rid that appears more than once is ambiguous (a quote
- *  carries a copy) and is rejected. */
-export function scanResTags(bodyText: string): ResTag[] {
-    const tags: Array<{ rid: number; pos: number }> = [];
-    let idx = bodyText.indexOf(ACP_OPEN);
-    while (idx !== -1) {
-        if (idx > 0 && bodyText.charCodeAt(idx - 1) === 34 && isUnescapedQuote(bodyText, idx - 1)) {
-            const close = bodyText.indexOf(">", idx);
-            if (close !== -1) {
-                const attrs = bodyText.slice(idx, close);
-                if (RES_DIR_ATTR_RE.test(attrs)) {
-                    const refEnd = bodyText.indexOf(ACP_CLOSE, close);
-                    if (refEnd !== -1 && refEnd - close - 1 <= 32) {
-                        const rid = refToIndex(bodyText.slice(close + 1, refEnd));
-                        if (rid !== null && rid >= 1) tags.push({ rid, pos: idx });
-                    }
-                }
-            }
-        }
-        idx = bodyText.indexOf(ACP_OPEN, idx + 1);
-    }
-    return tags;
-}
-
-/** The anchor element must BE the server reply itself. res tags are minted only
- *  on server replies (assistant on openai/anthropic/responses, model on
- *  google). A later element carrying a value-start copy of the same res tag —
- *  a user quoting the bot's latest response, a tool_result whose content opens
- *  with the echoed tag — would otherwise steal the anchor and silently drop
- *  every message between the real reply and the quote (reviewer A#F2 / B#2).
- *  Require the anchored element's role to be the protocol's server-reply role. */
+/** The anchor element must BE the server reply itself. Wire anchors are minted
+ *  only on server replies (assistant on openai/anthropic/responses, model on
+ *  google). A later element carrying a copy of the same anchor - a user quoting
+ *  the bot's latest response, a tool_result whose content opens with the echoed
+ *  tag - would otherwise steal the fork point and silently drop every message
+ *  between the real reply and the quote (reviewer A#F2 / B#2). Require the
+ *  anchored element's role to be the protocol's server-reply role. */
 function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
     try {
         const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };

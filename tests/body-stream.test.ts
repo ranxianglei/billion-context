@@ -182,9 +182,8 @@ test("StreamSpanScanner matches on unicode bodies (span-length equivalence)", ()
 // ---------------------------------------------------------------------------
 
 import { bodyHasImagesProbe } from "../src/image-tokens.ts";
-import { scanResTags } from "../src/server/egress-incremental.ts";
 import { artifactSeedHit } from "../src/server/chain-artifacts.ts";
-import { StreamTagScanner, StreamImageProbe, StreamArtifactSeed, resolveResTags } from "../src/server/body-stream.ts";
+import { StreamTagScanner, StreamImageProbe, StreamArtifactSeed, resolveLastAnchor } from "../src/server/body-stream.ts";
 
 function feedAll<T extends { feed(chunk: Buffer, baseAbs?: number): void }>(scanner: T, text: string, chunkSize: number): void {
     const bytes = Buffer.from(text, "utf8");
@@ -231,62 +230,35 @@ test("StreamImageProbe === bodyHasImagesProbe for all four protocols (fuzz)", ()
     }
 });
 
-test("StreamTagScanner+resolveResTags === scanResTags (fuzz)", () => {
-    // ASCII-only so byte offsets == UTF-16 offsets (the probe compares pos).
+test("StreamTagScanner + resolveLastAnchor resolve the LAST wire anchor", () => {
+    // ASCII-only so byte offsets == UTF-16 offsets.
     const Q = String.fromCharCode(34);
-    const B = String.fromCharCode(92);
-    const frags = [
-        "<acp", "</acp>", "dir=" + Q + "res" + Q, "dir=" + B + Q + "res" + B + Q, ">",
-        "<acp dir=" + Q + "res" + Q + ">", "m1", "m42", "m9999999", "m0", "x9",
-        Q, B, B + B, B + Q, B + B + Q, " ", "a",
-        "<acp tokens=" + Q + "12K" + Q + " type=" + Q + "x" + Q + ">m7</acp>",
-        Q + "><acp", "<ACP", "<ac",
-    ];
-    const rand = rng(0xbeef);
-    const pick = (arr: readonly string[]) => arr[Math.floor(rand() * arr.length)];
-    for (let seed = 0; seed < 20000; seed++) {
-        let text = "";
-        const n = 1 + Math.floor(rand() * 10);
-        for (let i = 0; i < n; i++) text += pick(frags);
-        // keep it ASCII
-        text = text.replace(/[^\x20-\x7e]/g, "a");
-        const want = scanResTags(text).map((t) => ({ rid: t.rid, pos: t.pos }));
-        const ts = new StreamTagScanner();
-        feedAll(ts, text, 1 + (seed % 5));
-        const bytes = Buffer.from(text, "utf8");
-        const resolved = resolveResTags(ts.candidates, bytes.length, (off, len) => bytes.subarray(off, Math.min(off + len, bytes.length)));
-        // Short fuzz bodies (< 8 KiB) are never window-limited, so the resolver must
-        // not hit its fail-closed (null) path here — parity with legacy scanResTags.
-        if (resolved === null) assert.fail("seed " + seed + ": short body must never be window-limited");
-        const got = resolved.map((t) => ({ rid: t.rid, pos: t.pos }));
-        assert.deepEqual(got, want, "seed " + seed + " text " + JSON.stringify(text));
-    }
+    const anchor = (rid: number): string => "<bili-anchor rid=" + Q + rid + Q + "></bili-anchor>";
+    // Two anchors in one body; resolveLastAnchor inspects only the LAST candidate.
+    const text = "SYS" + anchor(3) + " user " + anchor(7) + " tail";
+    const ts = new StreamTagScanner();
+    feedAll(ts, text, 3);
+    const bytes = Buffer.from(text, "utf8");
+    const resolved = resolveLastAnchor(ts.anchorCandidates, bytes.length, (off, len) => bytes.subarray(off, Math.min(off + len, bytes.length)));
+    assert.notEqual(resolved, null, "short body never window-limited");
+    assert.deepEqual(resolved, [{ rid: 7, pos: text.indexOf(anchor(7)) }], "last anchor wins");
 });
 
-test("resolveResTags fails closed on window-limited candidates (Reviewer B #1)", () => {
+test("resolveLastAnchor fails closed on window-limited anchor candidates", () => {
     const Q = String.fromCharCode(34);
     const readWin = (buf: Buffer) => (off: number, len: number): Buffer => buf.subarray(off, Math.min(off + len, buf.length));
-    // In-window value-start res tag (offset 1 = the '<' of <acp, right after the
-    // opening quote) resolves exactly as legacy scanResTags does.
-    const normal = Buffer.from(Q + "<acp dir=" + Q + "res" + Q + ">m42</acp>", "utf8");
-    assert.deepEqual(resolveResTags([1], normal.length, readWin(normal)), [{ rid: 42, pos: 1 }],
-        "in-window res tag resolves");
+    // In-window rendered anchor resolves exactly as the legacy resolver did.
+    const normal = Buffer.from(Q + "<bili-anchor rid=" + Q + "42" + Q + "></bili-anchor>", "utf8");
+    assert.deepEqual(resolveLastAnchor([1], normal.length, readWin(normal)), [{ rid: 42, pos: 1 }],
+        "in-window anchor resolves");
     // Window-limited: the candidate's '>' lies beyond the 8 KiB resolve window (the
-    // body continues past it). We cannot prove it is not a res tag, so the resolver
-    // FAILS CLOSED (null) instead of silently skipping it — the caller nulls the
-    // probe view and the legacy path handles the body. This closes the fail-open gap
-    // where a later res tag beyond the window was skipped, letting a stale or
-    // ambiguity-duplicate anchor arm where legacy rejects.
-    const filler = "x".repeat(9000); // >> 8 KiB of attrs before the '>'
-    const limited = Buffer.from(Q + "<acp dir=" + Q + "res" + Q + filler + ">m42</acp>", "utf8");
-    assert.equal(resolveResTags([1], limited.length, readWin(limited)), null,
-        "window-limited res candidate fails closed (null)");
-    // Window-limited candidate with no dir="res" visible in the window ALSO fails
-    // closed: the attrs region extends past the window, so a dir="res" could sit
-    // beyond the window edge and we cannot prove the candidate is not a res tag.
-    const limitedNoRes = Buffer.from(Q + "<acp tokens=" + Q + "12K" + Q + filler + ">m7</acp>", "utf8");
-    assert.equal(resolveResTags([1], limitedNoRes.length, readWin(limitedNoRes)), null,
-        "window-limited non-res-looking candidate also fails closed");
+    // body continues past it). We cannot prove it is not an anchor, so the resolver
+    // FAILS CLOSED (null) instead of silently skipping it - the caller nulls the
+    // probe view and the legacy path handles the body.
+    const filler = "x".repeat(9000); // >> 8 KiB before the '>'
+    const limited = Buffer.from(Q + "<bili-anchor rid=" + Q + "42" + Q + filler + "></bili-anchor>", "utf8");
+    assert.equal(resolveLastAnchor([1], limited.length, readWin(limited)), null,
+        "window-limited anchor candidate fails closed (null)");
 });
 
 test("StreamArtifactSeed === artifactSeedHit (fuzz)", () => {
