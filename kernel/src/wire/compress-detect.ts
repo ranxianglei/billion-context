@@ -18,6 +18,7 @@
 
 import { createHash } from "node:crypto";
 import type { CoreMessage } from "../types.js";
+import { coverageIntervalsOf } from "../state.js";
 import type { BiliMessage } from "./bili-message.js";
 
 /** A compress call carried by a stream tool-call, normalized to validated
@@ -201,12 +202,17 @@ export function spanFingerprintCoreIdx(
     .slice(0, 8);
 }
 
-/** Structural subset the boundary resolvers need from a compression block
- *  (kernel CompressionBlock satisfies this; keeps the guard usable from
- *  downstreams that carry lighter block records). */
+/** Structural subset the boundary resolvers need from a compression block.
+ *  #9062: a block's coverage is its rid intervals (the retired msgid
+ *  coverage list is gone), so the wire guard resolves a block ref by
+ *  `intervals` (or the single `startSeq`/`endSeq` bounding for a legacy /
+ *  single-interval block), exactly as the kernel's coverageIntervalsOf does.
+ *  Keeps the guard usable from downstreams that carry lighter block records. */
 export interface BlockLike {
   blockId: string;
-  effectiveMessageIds: string[];
+  startSeq?: number;
+  endSeq?: number;
+  intervals?: Array<{ start: number; end: number }>;
 }
 
 /** Resolve a range boundary to the exact id of the piece it names, in
@@ -226,12 +232,21 @@ export function boundaryRawCore(
   if (!m) return "";
   const block = blocks.find((b) => b.blockId.toLowerCase() === `b${m[1]}`);
   if (!block) return "";
-  const idx = (id: string): number =>
-    coreMessages.findIndex((cm) => cm.id === (byRef[id] ?? id));
+  // #9062: a block ref resolves to the first (min) / last (max) covered piece
+  // by STREAM ORDER, where the covered set is the block's rid intervals
+  // (coverageIntervalsOf) — the retired effectiveMessageIds list is gone. A
+  // holed block's disjoint intervals are all included; a message with no
+  // ledgerSeq stamp is outside every interval and skipped (never guessed).
+  const covered = new Set<number>();
+  for (const iv of coverageIntervalsOf(block)) {
+    for (const cm of coreMessages) {
+      if (cm.ledgerSeq !== undefined && cm.ledgerSeq >= iv.start && cm.ledgerSeq <= iv.end) {
+        covered.add(coreMessages.indexOf(cm));
+      }
+    }
+  }
   let best = -1;
-  for (const id of block.effectiveMessageIds) {
-    const i = idx(id);
-    if (i < 0) continue;
+  for (const i of covered) {
     if (best < 0 || (pick === "min" ? i < best : i > best)) best = i;
   }
   return best < 0 ? "" : (coreMessages[best]?.id ?? "");

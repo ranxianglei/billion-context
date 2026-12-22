@@ -10,7 +10,7 @@ import { hashId } from "./util.js";
  * summarizing away old turns, multi-agent setups, etc.) the index drifts:
  * downstream ids shift, so
  *   - assignRefs reuses stale `byRaw` entries, hiding new messages, and
- *   - compression `effectiveMessageIds` start pointing at the *wrong* messages,
+ *   - a block's coverage record start pointing at the *wrong* messages,
  *     silently swallowing live content under an unrelated summary.
  *
  * FIX: derive the id from a SHA-256 of the message identity:

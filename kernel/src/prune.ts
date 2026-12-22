@@ -304,12 +304,12 @@ function collectSummaryAnchors(
     }
     // #2733: anchor on the block's DIRECT range — the ids this fold itself
     // covered — not the merged effective set. Consumption folds the consumed
-    // block's effectiveMessageIds into the new block, so the merged set reaches
-    // back to the earliest id any ancestor ever covered; anchoring on it
-    // re-anchors the new summary at that far-earlier position, rewriting bytes
-    // the provider already cached there (observed in production as the
-    // post-fold prefix match collapsing to the ~11K immutable head on every
-    // re-fold). Anchoring on the direct ids confines the churn to the region
+    // block's coverage into the new block, so the merged set reaches back to
+    // the earliest id any ancestor ever covered; anchoring on it re-anchors the
+    // new summary at that far-earlier position, rewriting bytes the provider
+    // already cached there (observed in production as the post-fold prefix
+    // match collapsing to the ~11K immutable head on every re-fold). Anchoring
+    // on the direct ids confines the churn to the region
     // the fold actually rewrote. Legacy persisted blocks predate the field —
     // fall back to the effective set for them.
     // #9062-fix: anchor on the block's rid coverage intervals. Scan the RAW

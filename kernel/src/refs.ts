@@ -234,8 +234,9 @@ export function assignRefs(
     // rid-interval coverage stays provable off-plane exactly as the flow table
     // makes it on the plane. System rows are the sentinel rid 0 — never
     // addressable, never ledger members — so they are skipped: stamping one
-    // would punch a hole the interval math honestly refuses to bridge, and a
-    // never-fold sidecar must survive the fold (issue4457). The counter path is
+    // would punch a hole the interval math honestly refuses to guess across
+    // (it splits at the hole rather than bridging it), and a never-fold sidecar
+    // must survive the fold (issue4457). The counter path is
     // reachable off-plane (the egressPlaneOn === true case threw above), but the
     // stamp fires solely on the explicit false (plane off): on undefined
     // (kernel-standalone / test harness) it stays dormant, because stamping

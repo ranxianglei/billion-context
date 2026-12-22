@@ -164,7 +164,7 @@ export function resolveBoundaries(
     const message = input.messages[index];
     // Synthetic summary and retrieval-injection messages are transient view
     // representations, not compressible content: exclude them so they never
-    // leak into a new block's effectiveMessageIds/directMessageIds.
+    // enter a new block's coverage (the rid interval would swallow them).
     if (
       message &&
       !isRenderedSummaryMessage(message) &&
@@ -180,11 +180,12 @@ export function resolveBoundaries(
   const nestedSeen = new Set<string>();
   // #9062: a fold nests (consumes) any active block whose rid interval falls
   // within the requested ledger range. BASE consumed predecessors through its
-  // cumulative effectiveMessageIds; the rid-interval model records coverage as
-  // [startSeq,endSeq], so consecutive folds over adjacent ledger ranges must
-  // coalesce by interval or they stack as independent active blocks (each
-  // rendering its own summary) instead of one incremental view. Message refs
-  // carry the ledger seq directly (numericId == ledgerSeq == ref index).
+  // cumulative msgid coverage list (now retired); the rid-interval model
+  // records coverage as intervals, so consecutive folds over adjacent ledger
+  // ranges must coalesce by interval or they stack as independent active
+  // blocks (each rendering its own summary) instead of one incremental view.
+  // Message refs carry the ledger seq directly (numericId == ledgerSeq == ref
+  // index).
   const foldStartSeq =
     start.kind === "message" && end.kind === "message"
       ? Math.min(start.numericId, end.numericId)

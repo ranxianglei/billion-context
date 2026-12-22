@@ -27,11 +27,11 @@ function msg(
 }
 
 const stream: BiliMessage[] = [
-  msg({ id: "h1", role: "user", text: "hello world alpha" }),
-  msg({ id: "h2", role: "assistant", text: "thinking about it" }),
-  msg({ id: "h3", role: "assistant", text: "the answer is 42" }),
-  msg({ id: "h4", role: "user", text: "another question" }),
-  msg({ id: "h5", role: "assistant", text: "final answer" }),
+  msg({ id: "h1", role: "user", text: "hello world alpha", ledgerSeq: 1 }),
+  msg({ id: "h2", role: "assistant", text: "thinking about it", ledgerSeq: 2 }),
+  msg({ id: "h3", role: "assistant", text: "the answer is 42", ledgerSeq: 3 }),
+  msg({ id: "h4", role: "user", text: "another question", ledgerSeq: 4 }),
+  msg({ id: "h5", role: "assistant", text: "final answer", ledgerSeq: 5 }),
 ];
 
 const byRef: Record<string, string> = {
@@ -172,7 +172,7 @@ test("span fingerprints hash first/last piece content keys (index and id forms a
   );
 });
 
-const blocks = [{ blockId: "b1", effectiveMessageIds: ["h1", "h2", "h3"] }];
+const blocks = [{ blockId: "b1", intervals: [{ start: 1, end: 3 }] }];
 
 test("boundaryRawCore resolves refs, and blocks by stream-order min/max", () => {
   assert.equal(boundaryRawCore("m00002", byRef, blocks, stream, "min"), "h2");

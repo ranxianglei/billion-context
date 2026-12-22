@@ -281,8 +281,8 @@ function danglingMessageRefs(
 
 // Active block(s) whose coverage includes any boundary ref of the spec.
 // Unlike danglingMessageRefs (which only tests message refs), block-ref
-// boundaries are expanded through their effectiveMessageIds so a stale bN
-// ref resolves to the higher-tier block that now owns its content.
+// boundaries are expanded through the block's rid interval coverage so a
+// stale bN ref resolves to the higher-tier block that now owns its content.
 function coveringBlockIds(
   state: CompressionState,
   spec: { startRef: string; endRef: string },
@@ -1959,7 +1959,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   // content is already owned by active block(s) — its raw ids are all covered
   // or dropped as protected tool pairs — resolves with zero NEW direct
   // messages. Creating a block here would be an empty same-tier rewrite
-  // (directMessageIds: []) that still reports blocksCreated>0: fake success.
+  // (zero new coverage) that still reports blocksCreated>0: fake success.
   // The caller's view does not change, so a model driven by that report
   // repeats the identical call forever. Promote/merge must go through
   // explicit block-boundary refs (bN..bM) instead.

@@ -130,10 +130,14 @@ export interface CompressionBlock {
    *  contiguous run of folded messages, so coverage is EXACT — no over-cover
    *  (the [startSeq,endSeq] bounding would swallow holes) and no under-cover
    *  (the old single-interval model recorded NOTHING for a holed fold, which
-   *  then deactivated the block — a silent no-op fold). startSeq/endSeq stay
-   *  the BOUNDING interval (min start, max end) for indexing/display and for
-   *  legacy blocks; coverage checks read `intervals` when present and fall
-   *  back to the single bounding interval otherwise (see coverageIntervalsOf). */
+   *  then deactivated the block — a silent no-op fold). `intervals` and
+   *  `startSeq`/`endSeq` are MUTUALLY EXCLUSIVE on a fresh block: a single
+   *  contiguous run records only `startSeq`/`endSeq` (the bounding), a
+   *  holed fold records only `intervals` (no bounding — a min-max span would
+   *  swallow the holes), and an unprovable fold records neither. Legacy
+   *  blocks carry only `startSeq`/`endSeq`. Coverage checks read `intervals`
+   *  when present and fall back to the single bounding interval otherwise
+   *  (see coverageIntervalsOf). */
   intervals?: Array<{ start: number; end: number }>;
   /** #9004: the egress-plane rid (message number) this block's summary
    *  carrier binds to. The host writes it back when the fold books the
@@ -598,9 +602,9 @@ export interface Config {
   /** Host-declared message-level hard protection (billion-context#2419):
    *  when set, ANY message for which the predicate returns true is excluded
    *  from compression exactly like a protectedTools hit — BLOCKED ref in
-   *  assignRefs (never advertised, never foldable-by-ref) AND dropped from
-   *  effectiveMessageIds in applyCompression (stays fully visible; the
-   *  summary reflects only what was actually folded). Applies to every
+   *  assignRefs (never advertised, never foldable-by-ref) AND excluded from
+   *  the block's coverage intervals in applyCompression (stays fully visible;
+   *  the summary reflects only what was actually folded). Applies to every
    *  content type; the tool-exchange checks below run additionally, not
    *  instead. Use for host-injected DURABLE STATE carried as ordinary
    *  conversation messages — e.g. dsh's skill catalog, which DSH
