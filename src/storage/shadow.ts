@@ -1001,7 +1001,9 @@ export class UnifiedShadow {
                     // (block ledger replay at its own high-water + the live
                     // message-flow view). ANY replay corruption keeps the
                     // stored state verbatim (no fuzzy guessing — same
-                    // discipline as the message-log degrade ladder); lastPassIds
+                    // discipline as the message-log degrade ladder) — EXCEPT
+                    // the #9130 full-table-load assertion, which propagates
+                    // (owner ruling: no escape hatches); lastPassIds
                     // self-heals on the first pass (deliberately not rebuilt).
                     // KDD #25 (owner ruling 2026-11-26): folded into egressPlane —
                     // ONE switch; the former egressKstateRebuild gate was removed.
