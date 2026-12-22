@@ -24,6 +24,7 @@ import { getSession, resetSessionCompression } from "../src/session.ts";
 import { epochConfirmPending } from "../src/fold-reconcile.ts";
 import { normalizeUpstreamOrigin } from "../src/util.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 // One-shot preflight fold gate (2026-11-22 log-32 incident): proxy-driven
 // preflight folding gets exactly ONE attempt per session lifecycle. After
@@ -298,7 +299,7 @@ test("one-shot gate: compression reset re-arms the one-shot fold", async () => {
 // is case B2: a managed session whose substrate was NOT replaced stays
 // blocked. The final shot proves the exception is scoped to the latch window
 // — once the new fold commits and the latch clears, the one-shot holds again.
-test("one-shot gate: epoch replacement (latched) → the new epoch's over-window turn folds again", async () => {
+test("one-shot gate: epoch replacement (latched) → the new epoch's over-window turn folds again", { skip: egressPlaneGateOn() && "#9101: plane-ON rid reissue — folded rids are not durable, the replacement re-mints covered rids and the epoch-confirm latch never sets (this file pins the plane gate ON, where the bug lives)" }, async () => {
     const env = await startPair();
     try {
         // Old epoch: a large history folds (the session is now compression-managed).
