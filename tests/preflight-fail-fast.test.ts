@@ -7,6 +7,12 @@ process.env.NODE_ENV = "test";
 // Fail fast on the very first 429 instead of the default 3 attempts with
 // exponential backoff — these tests are about the post-retry behavior.
 process.env.BILI_REPLAY_RETRY_MAX = "1";
+// #9103: in egress mode the preflight fold gate is skipped (the server flow
+// table is the sole content authority; fold decisions are recorded by the
+// lane's record step, not by preflight's blind-view walk). This suite
+// exercises the LEGACY preflight fold / forward-warn behavior, so it pins the
+// plane OFF — the same convention as tests/fix-identity-fast-path-preflight.test.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import { createCore, defaultConfig, type Config } from "acp-kernel";
 import { startServer } from "../src/server.ts";
