@@ -1203,9 +1203,12 @@ export function recordEgressTurn(args: {
     // everywhere coverage is stored or compared"); their ids are per-turn
     // position numbers that reset to _1 every round, so recording them booked
     // the same id under a fresh rid every turn — rid inflation, #9029
-    // collisions, ts drift. This seam is the one gate EVERY lane's write
-    // funnels through: a separator row reaching here is a caller bug — throw
-    // loudly (rule 0, no silent booking), never write.
+    // collisions, ts drift. This seam is the one gate every REQUEST-
+    // conversation write funnels through (the generation-side direct appends
+    // — orphan bytes, res-tag mints, handoff batches — carry only
+    // server-produced output, which never contains separators): a separator
+    // row reaching here is a caller bug — throw loudly (rule 0, no silent
+    // booking), never write.
     for (const row of next) {
         if (isResponsesTurnSeparatorId(row.msgid)) {
             throw new EgressInvariantFaultError(

@@ -1222,27 +1222,27 @@ export async function prepareOpenai(
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
+                // #8949: never record UNSTAMPED codec output. On the egress
+                // plane its ids are the "" birth handle; if the kernel
+                // transform failed (processedMessages empty) and the primary
+                // never set egressRecordSource, the old fallback would
+                // persist "" bytes.id into the ledger — a row with no server
+                // identity to bind back by. Stamp them to the server-issued
+                // r<rid> with the SAME prospective diff the primary uses, so
+                // the ledger only ever sees r<rid>. (isServerIdMigrationU
+                // accepting ""/placeholder/h_ oldId is the backstop.) No-op
+                // when the plane is off.
+                // #9121: turn separators are OUTBOUND-ONLY (see the primary record above).
+                const tailConversation = withoutTurnSeparators([...(egressRecordSource ??
+                    (processedMessages.length > 0
+                        ? processedMessages
+                        : stampEgressRids(st, sessionId, originalMessages, openaiOutboundSystem ?? openaiSystemText, { incrementalResend: incrView !== undefined })))]);
                 const tailRecorded = recordEgressTurn({
                     store: st,
                     sessionId,
                     prev: egressBaseRows ?? undefined,
                     baseSeq: egressBaseSeq,
-                    // #8949: never record UNSTAMPED codec output. On the egress
-                    // plane its ids are the "" birth handle; if the kernel
-                    // transform failed (processedMessages empty) and the primary
-                    // never set egressRecordSource, the old fallback would
-                    // persist "" bytes.id into the ledger — a row with no server
-                    // identity to bind back by. Stamp them to the server-issued
-                    // r<rid> with the SAME prospective diff the primary uses, so
-                    // the ledger only ever sees r<rid>. (isServerIdMigrationU
-                    // accepting ""/placeholder/h_ oldId is the backstop.) No-op
-                    // when the plane is off.
-                    // #9121: turn separators are OUTBOUND-ONLY (see the primary record above).
-                    conversation: withoutTurnSeparators(
-                        [...(egressRecordSource ??
-                        (processedMessages.length > 0
-                            ? processedMessages
-                            : stampEgressRids(st, sessionId, originalMessages, openaiOutboundSystem ?? openaiSystemText, { incrementalResend: incrView !== undefined })))]),
+                    conversation: tailConversation,
                     systemText: openaiOutboundSystem ?? openaiSystemText,
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
