@@ -60,6 +60,7 @@ import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
+import { EgressFullTableLoadError } from "../storage/egress-state.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER, rebuildAppendPrefix, restampTailCores } from "./envelope.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
@@ -361,6 +362,8 @@ export async function prepareResponses(
                     // #8966: the incremental path is engaged, so a wire-rebuild
                     // failure is a hard error — throw, NOT a silent full-parse
                     // fallback (AGENTS.md rule 0: no fallback / no retreat).
+                    // #9130 ruling: the full-table-load assertion keeps its identity — no conversion into a retryable resend error.
+                    if (err instanceof EgressFullTableLoadError) throw err;
                     throw new IncrementalResendError(`incremental resend: responses wire rebuild failed — ${err instanceof Error ? err.message : String(err)}`);
                 }
             }
@@ -1366,6 +1369,8 @@ export function prepareResponsesCompact(
         session.state = prevState;
         session.contentStore = prevStore;
         session.contentStoreDirty = prevStoreDirty;
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         log("warn", `[${session.id}] codex compact forge failed (${String(err)}); passing through to upstream`);
         return base;
     }

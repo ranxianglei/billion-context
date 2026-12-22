@@ -35,6 +35,7 @@ import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, Legacy
 import type { CcrLedgerRow } from "./slim.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
+import { EgressFullTableLoadError } from "./egress-state.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
@@ -1000,7 +1001,9 @@ export class UnifiedShadow {
                     // (block ledger replay at its own high-water + the live
                     // message-flow view). ANY replay corruption keeps the
                     // stored state verbatim (no fuzzy guessing — same
-                    // discipline as the message-log degrade ladder); lastPassIds
+                    // discipline as the message-log degrade ladder) — EXCEPT
+                    // the #9130 full-table-load assertion, which propagates
+                    // (owner ruling: no escape hatches); lastPassIds
                     // self-heals on the first pass (deliberately not rebuilt).
                     // KDD #25 (owner ruling 2026-11-26): folded into egressPlane —
                     // ONE switch; the former egressKstateRebuild gate was removed.
@@ -1011,6 +1014,8 @@ export class UnifiedShadow {
                             : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
                         Object.assign(view.state, rebuildEgressKstateOverlay(replay, store.egressStateView(id)));
                     } catch (err) {
+                        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+                        if (err instanceof EgressFullTableLoadError) throw err;
                         loggerLog("warn", `[storage] egress kstate rebuild failed for ${id} (${String(err)}) — stored kstate kept`);
                     }
                     if (view.state.tsStamps === undefined) {
@@ -1047,6 +1052,9 @@ export class UnifiedShadow {
             warnTailGaps(id, unified as unknown as { tailGaps?: number });
             return unified;
         } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate,
+            // never degrade to the legacy file (frozen state served as the current view).
+            if (err instanceof EgressFullTableLoadError) throw err;
             loggerLog("warn", `[storage] unified load failed for ${id} (${String(err)}) — falling back to the legacy file`);
             return null;
         }

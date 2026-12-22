@@ -219,6 +219,19 @@ export class EgressChainAnchorError extends Error {
     }
 }
 
+/** 2026-12-23 (owner ruling — forcing function): the egress_flow / egress_state
+ * tables can reach tens of thousands of rows and hundreds of MB–GBs, so loading a
+ * whole table into memory is forbidden. Every full-table-load path throws THIS until
+ * it is rewritten to stream or page — an intentional, loud failure (the egress suite
+ * and prod go red on purpose) so nothing silently keeps loading the table. Do not
+ * "fix" the red by reverting; the fix is the streaming rewrite. */
+export class EgressFullTableLoadError extends Error {
+    constructor(readonly sessionId: string, readonly operation: string) {
+        super(`egress full-table load forbidden (session=${sessionId}): ${operation} loaded an entire egress table into memory — stream or page it instead`);
+        this.name = "EgressFullTableLoadError";
+    }
+}
+
 /** One row of the current view. The rid IS the message number (2026-11-28
  * owner ruling — see module header): the model-visible tag is "m" + rid,
  * derived at render time and never stored. `bytes` is the message's FINAL
@@ -1084,8 +1097,28 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
  * every row, INSERT the view at pos 0..n-1. A view row with no I row in
  * the flow is a stray (the same condition the serving read's twin check
  * rejects) and throws. Runs inside the caller's transaction. Returns the
- * number of rows removed. */
+ * number of rows removed.
+ *
+ * 2026-12-23 owner ruling (#9130 — forcing function): ALWAYS throws
+ * EgressFullTableLoadError until the streaming rewrite lands — the two
+ * full egress_flow scans are forbidden. Original implementation preserved
+ * below as egressMaterializeStateLegacy (unused). */
 export function egressMaterializeState(db: SqliteDatabase, sessionId: string, view: EgressViewRow[], nowMs: number): number {
+    // 2026-12-23 owner ruling (#9130 — forcing function): this materialization
+    // needs TWO full scans of egress_flow (the I/U op_seq pass and the
+    // I-payload pass — payload is the heavy column), loading the session's
+    // whole flow into memory. Forbidden until the incremental/streaming
+    // materialization rewrite lands — stream or page instead. The original
+    // implementation is preserved below (unused) per #9127's "the old machinery
+    // stays until it is replaced or deleted then". Do not "fix" the red by
+    // reverting; the fix is the streaming rewrite.
+    throw new EgressFullTableLoadError(sessionId, "egressMaterializeState (full egress_flow scan: I/U op_seq pass + I payload pass)");
+}
+
+/** Original implementation — unused pending the streaming rewrite (#9130).
+ *  Never call this from the egress-on path; the public entry above is the
+ *  only sanctioned one and it hard-fails. */
+function egressMaterializeStateLegacy(db: SqliteDatabase, sessionId: string, view: EgressViewRow[], nowMs: number): number {
     const iRids = new Set<number>();
     // #8949: the BIRTH (I) payload per rid — the state snapshot copies it
     // verbatim into egress_state.payload (the flow's op metadata, unfiltered).
@@ -1139,9 +1172,10 @@ export function egressMaterializeState(db: SqliteDatabase, sessionId: string, vi
 
 /** The session's materialized state rows (the live view in pos order). */
 function readStateRows(db: SqliteDatabase, sessionId: string): StateRow[] {
-    return db
-        .prepare(SELECT_STATE_ROWS)
-        .all(sessionId) as unknown as StateRow[];
+    // 2026-12-23 owner ruling (forcing function): the full egress_state scan is
+    // forbidden — stream/paginate instead. (Original SELECT_STATE_ROWS query now
+    // unused; preserved in git history for the streaming rewrite.)
+    throw new EgressFullTableLoadError(sessionId, "readStateRows (full egress_state scan)");
 }
 
 /** Direct read of the materialized live view (the serving fast path — no
@@ -1385,14 +1419,13 @@ export function egressAppendTurnBody(
 
 /** Replay the FLOW table up to (and including) op_seq x — the rollback /
  * reconstruction point read (7773: any flow prefix, full history from 0 —
- * there is no base row to start from). Throws like egressStateView. */
+ * there is no base row to start from).
+ *
+ * 2026-12-23 owner ruling (forcing function): the full egress_flow replay is
+ * forbidden — stream/paginate instead. Original implementation removed (git
+ * history); applyOps below is now unused pending the streaming rewrite. */
 export function egressStateAt(db: SqliteDatabase, sessionId: string, x: number): EgressViewRow[] {
-    const rows = db
-        .prepare(
-            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, direction FROM egress_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC",
-        )
-        .all(sessionId, x) as unknown as FlowRow[];
-    return applyOps(sessionId, rows);
+    throw new EgressFullTableLoadError(sessionId, `egressStateAt (full egress_flow replay up to op_seq ${x})`);
 }
 
 /** Fork (ruling 7439 裁定 B, 7773 shape): copy the parent's ENTIRE flow —
@@ -1544,29 +1577,8 @@ function applyOps(sessionId: string, rows: FlowRow[]): EgressViewRow[] {
  * never walks back from). Non-corruption errors are rethrown (this
  * ladder's consumer DELETES rows — it must never run on a guess). */
 export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq: number; view: EgressViewRow[] } | null {
-    const rows = db
-        .prepare(
-            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, direction FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC",
-        )
-        .all(sessionId) as unknown as FlowRow[];
-    let view: EgressViewRow[] = [];
-    let prevSeq: number | null = null;
-    for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        try {
-            if (typeof row.op_seq !== "number" || (prevSeq !== null && row.op_seq !== prevSeq + 1)) {
-                throw new EgressStateCorruptError(sessionId, `op_seq jumps from ${String(prevSeq)} to ${String(row.op_seq)}`);
-            }
-            prevSeq = row.op_seq;
-            view = applyRow(sessionId, view, row);
-        } catch (err) {
-            if (!(err instanceof EgressStateCorruptError)) throw err;
-            // Row i does not apply: the newest healthy prefix ends at i-1.
-            if (i > 0 && view.length > 0) {
-                return { seq: rows[i - 1].op_seq, view };
-            }
-            return null;
-        }
-    }
-    return view.length > 0 ? { seq: rows[rows.length - 1].op_seq, view } : null;
+    // 2026-12-23 owner ruling (forcing function): the full egress_flow walk-back is
+    // forbidden — stream/paginate instead. Original walk removed (git history);
+    // applyRow below is now unused pending the streaming rewrite.
+    throw new EgressFullTableLoadError(sessionId, "egressFlowWalkBack (full egress_flow walk)");
 }
