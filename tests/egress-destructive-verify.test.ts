@@ -275,7 +275,7 @@ test("#8312-D2: wipe the materialized view → egressStateRead rebuilds from the
     }
 });
 
-test("#8312-D3: corrupt the BLOCK state → the message plane keeps recording; the next diff re-I's the block (self-heal)", () => {
+test("#8312-D3 (inverted per rule 0, 2026-12-22): corrupt the BLOCK state → the turn fails loudly; after the operator drops the damaged copy the next diff re-I's the block", () => {
     const H = open();
     try {
         const S = "s-destructive-block";
@@ -303,17 +303,22 @@ test("#8312-D3: corrupt the BLOCK state → the message plane keeps recording; t
         // the view cache misses → the parse throws). ──
         H.db.prepare(`UPDATE egress_block_state SET payload = '{"corrupt":', op_seq = op_seq + 1000 WHERE session_id = ?`).run(S);
         assert.throws(() => egressBlockView(H.db, S), (err: unknown) => err instanceof EgressBlockCorruptError);
-        // Turn 3: the message plane keeps recording — block-plane damage
-        // never bricks the message plane (the degrade ladder).
-        const v3 = recordEgressTurn({
-            store: H.store, sessionId: S,
-            prev: undefined,
-            conversation: [...coreOf(), M("u3", "delta")],
-            systemText: "", nowMs: 3_000, blockLedger: ledger, armed: false,
-        });
-        assert.equal(v3.length, 4, "the message plane recorded through the block-plane damage");
-        // Self-heal: an operator drops the damaged copy; the next diff
-        // re-I's the block from the kernel's ledger.
+        // Turn 3: rule 0 (2026-12-22) — block-plane damage is a bug, not a
+        // silent degrade. The fold read propagates: the turn FAILS LOUDLY
+        // instead of the message plane recording behind the damage. The old
+        // "message plane keeps recording (the degrade ladder)" contract is
+        // retired.
+        assert.throws(
+            () => recordEgressTurn({
+                store: H.store, sessionId: S,
+                prev: undefined,
+                conversation: [...coreOf(), M("u3", "delta")],
+                systemText: "", nowMs: 3_000, blockLedger: ledger, armed: false,
+            }),
+            (err: unknown) => err instanceof EgressBlockCorruptError,
+        );
+        // Repair (NOT silent self-heal): an operator drops the damaged copy;
+        // the next diff re-I's the block from the kernel's ledger.
         H.db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(S);
         recordEgressTurn({
             store: H.store, sessionId: S,
@@ -321,7 +326,7 @@ test("#8312-D3: corrupt the BLOCK state → the message plane keeps recording; t
             conversation: [...coreOf()],
             systemText: "", nowMs: 4_000, blockLedger: ledger, armed: false,
         });
-        assert.equal(blockStateCount(H.db, S), 1, "the block self-healed via the next diff");
+        assert.equal(blockStateCount(H.db, S), 1, "the block re-landed via the next diff after repair");
         assert.ok(egressBlockView(H.db, S).has("blk1"));
     } finally {
         close(H);

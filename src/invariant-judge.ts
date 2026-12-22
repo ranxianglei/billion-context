@@ -58,10 +58,15 @@ import { normalizeEchoArtifacts } from "./loop/tag-echo-filter.js";
 import { collectSeparatorManifest, SeparatorManifest, separatorProvenanceSet, type SeparatorSlot } from "./server/responses-ordering.js";
 import { isSeparatorCoreShaped, separatorCoreProvenance } from "./server/responses-separator.js";
 
-// `<acp tokens="N" type="T">ref</acp>`; angle brackets hex-escaped per KDD#2.
-// An optional leading newline is consumed too — the renderer injects the tag on
-// its own line, so leaving it behind would false-positive every re-tagged turn.
-const RENDER_TAG_RE = /\n?\x3cacp\s[^>]*\x3e[\s\S]*?\x3c\/acp\x3e/g;
+// The sanctioned-clip proof and its two regexes live in a dependency-free leaf.
+// The judge's I1 legal-diff reuses isTruncatedTwinText here; keeping the proof
+// in a leaf (it imports nothing) means any consumer can reuse it without
+// importing the judge — whose transitive closure loops back into storage/
+// (judge → loop/tag-echo-filter → codex-compact → session → persist →
+// storage/store), so a consumer→judge edge could close a runtime ESM cycle.
+// (Note: #8921's armed U-gate is now SOURCE-based — it keys on the kernel's
+// truncation latch, not on this byte-shape proof — see storage/egress-record.ts.)
+import { RENDER_TAG_RE, TRUNCATION_LINE_RE, isTruncatedTwinText } from "./truncation-twin.js";
 const CHAIN_TAG_PREFIX = "\x3cbili-chain ";
 const SUMMARY_MARKER = "[Compressed conversation section]";
 // #4401: plugin-lane folds (KDD#7/#1567) ride their summary in the client's own
@@ -218,31 +223,16 @@ function isCcrStoredResult(m: CoreMessage): boolean {
   return m.contentType === "tool-result" && parseStoredPlaceholder(m.text ?? "") !== null;
 }
 
-// #4186 G3: emergency truncation (kernel truncateLargeToolOutputs) clips an old
-// message to prefix + marker line + suffix. Marker line shape mirrors
-// kernel/src/truncate-tools.ts:109 — the token blurb after the marker may drift,
-// the "...[truncated for context space]..." line does not. Non-global on purpose:
-// at most one marker per message (the kernel skips already-truncated text).
-const TRUNCATION_LINE_RE = /\n\.\.\.\[truncated for context space\][^\n]*\n/;
-
 function isTruncationExit(m: CoreMessage): boolean {
   return TRUNCATION_LINE_RE.test(m.text ?? "");
 }
 
-// Directional structural proof that b is the sanctioned clip of a: b must be
-// prefix(a) + marker + suffix(a), strictly shorter. A fabricated or rewritten
-// body containing the marker fails the containment check and stays flagged.
+// #4186 G3: the CoreMessage wrapper around the shared leaf proof
+// (truncation-twin.ts isTruncatedTwinText). The judge's I1 legal-diff list
+// sanctions this clip as a legal attribution diff. (#8921's armed U-gate is now
+// SOURCE-based — it keys on the kernel's truncation latch, not on this proof.)
 function isTruncatedTwin(a: CoreMessage, b: CoreMessage): boolean {
-  const bt = b.text ?? "";
-  const m = TRUNCATION_LINE_RE.exec(bt);
-  if (!m) return false;
-  const at = a.text ?? "";
-  if (!at || at.length <= bt.length) return false;
-  const strip = (s: string): string => s.replace(RENDER_TAG_RE, "").trim();
-  const pre = strip(bt.slice(0, m.index));
-  const post = strip(bt.slice(m.index + m[0].length));
-  const na = strip(at);
-  return pre.length > 0 && post.length > 0 && na.startsWith(pre) && na.endsWith(post);
+  return isTruncatedTwinText(a.text ?? "", b.text ?? "");
 }
 
 function fp(m: CoreMessage): string {

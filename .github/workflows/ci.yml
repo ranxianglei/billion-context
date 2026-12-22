@@ -449,25 +449,6 @@ jobs:
           node-version: 22
       - run: node scripts/gate/ledger/selftest-rid-reconcile.mjs
 
-  # #8117 / audit B-3: envelope reject-surface probe (gate-off 400 drift,
-  # malformed 400, wrong-lane 400, well-formed 200+ack). Runs the real bili
-  # build against an in-process stub upstream, so it needs a packed tarball.
-  gate-envelope-selftest:
-    needs: [plan]
-    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm install --ignore-scripts --no-fund --no-audit
-      - run: npm run build
-      - run: npm pack --silent
-      - run: node scripts/gate/ledger/selftest-envelope-gate.mjs
-
   gate-dsh-extensions-selftest:
     needs: [plan]
     if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}

@@ -18,11 +18,14 @@
  *      kernel fold ATTESTS its interval [10,40] in flow number space; the
  *      stamped cores are per-turn views only — the bytes recorded into the
  *      flow carry no ledgerSeq (the identity hash already stripped it).
- *   B. rollback re-ingest (plane OFF, arm marker still saved): unified
- *      ingest runs again and the store binds block coordinates from the
- *      flow (live ids → their flow numbers) or from the block's own
- *      kernel attestation (covered ids already gone from the live view —
- *      only the attestation knows the interval; pre-fix: [-1,-1]).
+ *   B. rollback re-ingest (plane OFF, arm marker still saved): a
+ *      kernel-attested block binds from its own attestation (covered ids
+ *      already gone from the live view - only the attestation knows the
+ *      interval; pre-fix: [-1,-1]). A pre-arm block with no attestation
+ *      keeps its frozen-table numbers: the flow-view bridge is retired
+ *      (2026-12-21, owner ruling - egress-on does not support pre-arm or
+ *      legacy sessions; off-to-on auto-migration is a separate future
+ *      feature, not this bridge).
  *   C. buildEgressViewRows strips ledgerSeq (unit).
  *   D. the incremental tail pin maps at WIRE-ELEMENT granularity again:
  *      a split element (several cores, #pN siblings) counts as ONE
@@ -52,21 +55,24 @@ import type { BiliMessage } from "acp-kernel/wire";
 import { recordEgressTurn, buildEgressViewRows } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";
-import { stampEgressSeqs } from "../src/server/egress-lane-io.ts";
+import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
+import { stampFlowNumbers } from "../src/server/egress-lane-io.ts";
 import { tryIncrementalPin } from "../src/snapshot/stage0.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
 type SessionStoreType = InstanceType<typeof SessionStore>;
 
+// #9052: the conversation carries the flow's own ids — r<rid> (the record
+// leg demotes the msgid to "" and binds the row by its declared rid, so
+// r1..r80 enter the flow at rid 1..80; the system row is sentinel 0).
 const MESSAGES = Array.from({ length: 80 }, (_, i) => ({
-    id: `raw${i}`,
+    id: `r${i + 1}`,
     role: (i % 2 ? "assistant" : "user") as "assistant" | "user",
     text: "lorem ipsum dolor sit amet conseq ".repeat(8) + i,
 })) as unknown as CoreMessage[];
 
-// fold m00010..m00040 (refs) = raw9..raw39 → rids 11..41 (the rid
-// citation space: system row = 1, raw0 = 2).
+// fold m00010..m00040 (refs) = r10..r40 → flow rids 10..40.
 const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] });
 
 function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
@@ -158,13 +164,22 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(row1.length, 81, "system + 80");
         await store.writeNow(persistable(ctx, ctx.messages));
 
-        // --- (1) the stamp: ledgerSeq = flow rid (the system row is sentinel 0)
-        const stamped = stampEgressSeqs(ustore()!, sid, ctx.messages) as BiliMessage[];
-        assert.equal(stamped[0]!.ledgerSeq, 1, "raw0 is flow rid 1 (the system row is sentinel 0)");
-        assert.equal(stamped[9]!.ledgerSeq, 10, "raw9 (ref m00009) is flow rid 10");
+        // --- (1) the stamp: ledgerSeq = the row's STRUCTURED rid (#9052),
+        // baked at source exactly as egressOpLogSource does it: view → filter
+        // (drop the system row + rows the kernel doesn't know by r<rid>) →
+        // rebuild → stampFlowNumbers. The rid is read from the ROW, never
+        // parsed out of an id string.
+        const view0 = ustore()!.egressStateView(sid);
+        const byRaw = ctx.session.state.messageRefs.byRaw;
+        const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
+        const rebuilt = rebuildCoreFromLog(conversation);
+        assert.ok(rebuilt, "the recorded view rebuilds byte-exactly");
+        const stamped = stampFlowNumbers(rebuilt, conversation) as BiliMessage[];
+        assert.equal(stamped[0]!.ledgerSeq, 1, "the r1 row carries structured rid 1 (the system row is sentinel 0)");
+        assert.equal(stamped[9]!.ledgerSeq, 10, "the row for ref m00010 carries flow rid 10");
         assert.equal(stamped[39]!.ledgerSeq, 40);
         assert.equal(ctx.messages[0]!.ledgerSeq, undefined, "source cores are never stamped in place");
-        const twice = stampEgressSeqs(ustore()!, sid, stamped) as BiliMessage[];
+        const twice = stampFlowNumbers(stamped, conversation) as BiliMessage[];
         assert.equal(twice, stamped, "a no-op re-stamp returns the same array (reference contract)");
 
         // --- (2) the REAL fold attests its interval in FLOW number space
@@ -181,8 +196,8 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.equal(folded.length, 50, "80 - 31 + 1 summary");
         const blk = (ctx.session.state.blocks as { active?: boolean; startSeq?: number; endSeq?: number }[]).filter((b) => b.active)[0];
         assert.ok(blk, "an active block exists after the fold");
-        assert.equal(blk.startSeq, 10, "block startSeq = flow rid of raw9 (m00009)");
-        assert.equal(blk.endSeq, 40, "block endSeq = flow rid of raw39 (m00039)");
+        assert.equal(blk.startSeq, 10, "block startSeq = flow rid of r10 (m00010)");
+        assert.equal(blk.endSeq, 40, "block endSeq = flow rid of r40 (m00040)");
 
         // --- (3) the flow bytes never carry a stamp
         // #8908: recording the FOLDED view is the compress-fold booking — the
@@ -192,15 +207,16 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
         assert.equal(row2.length, 51, "system + 50 folded");
         const view = egressStateView(vd(), sid);
-        const firstRow = view.find((r) => r.msgid === "raw0");
-        assert.ok(firstRow, "raw0 row exists in the flow view");
+        const firstRow = view.find((r) => r.rid === 1);
+        assert.ok(firstRow, "the r1 row exists in the flow view (msgid demoted to \"\" — the rid is the address)");
+        assert.ok(((firstRow as { bytes?: string }).bytes ?? "").includes("\"r1\""), "the row's recorded bytes carry the r<rid> id");
         assert.doesNotMatch((firstRow as { bytes?: string }).bytes ?? "", /ledgerSeq/, "recorded row bytes contain no ledgerSeq");
     } finally {
         closeStore(store, dir, db);
     }
 });
 
-test("B: rollback re-ingest (plane OFF) — block coordinates bind to the flow, and a kernel-attested block beats a vanished look-up", async () => {
+test("B: rollback re-ingest (plane OFF) - a kernel-attested block beats a vanished look-up; a pre-arm block keeps its frozen numbers (bridge retired)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "c6-seq-"));
     const store = openStore(dir);
     let db: Db | null = null;
@@ -230,7 +246,7 @@ test("B: rollback re-ingest (plane OFF) — block coordinates bind to the flow, 
         recordEgressTurn({ store: ustore()!, sessionId: sid, prev: rowPre, conversation: ctx.messages, systemText: "sys", nowMs: 1_005_000 });
         await store.writeNow(persistable(ctx, ctx.messages));
         pre = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-pre") as { start_seq: number; end_seq: number };
-        assert.deepEqual([pre.start_seq, pre.end_seq], [1, 2], "arm marker present: coordinates rebind to the FLOW numbers b1=1, b2=2 (pre-fix: frozen-table 0..1)");
+        assert.deepEqual([pre.start_seq, pre.end_seq], [0, 1], "arm marker present: the pre-arm block keeps its frozen-table numbers (b1=0, b2=1) - the flow-view bridge is retired (2026-12-21, owner ruling: egress-on does not support pre-arm/legacy sessions; off-to-on auto-migration is deferred)");
 
         // a kernel-attested block whose covered ids are GONE from the live
         // view and from the projection: only the attestation knows.

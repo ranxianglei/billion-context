@@ -141,7 +141,7 @@ test("#8920-2: reply.save() captures the record-time tag; citation() surfaces it
     const sid = "s-8920-citation";
     const session = createSession(sid);
     session.stats.requests = 1;
-    turn(st, sid, [M(H(5), "q")]);
+    turn(st, sid, [M("r1", "q")]);
     const reply = createHandoffReply(session);
     assert.equal(reply.citation(), null, "citation() is null before save()");
     reply.append("0", "text", "the answer");
@@ -161,7 +161,7 @@ test("#8932: identical replies get separate citations; saving one reply twice do
     const st = openStore();
     const session = createSession("s-8932-identical-replies");
     session.stats.requests = 1;
-    turn(st, session.id, [M(H(5), "q")]);
+    turn(st, session.id, [M("r1", "q")]);
     const first = createHandoffReply(session);
     first.append("0", "text", "same answer");
     const firstRid = first.save();
@@ -186,7 +186,7 @@ test("#8936: revising a saved capture preserves the published RID and existing t
         const st = openStore();
         const session = createSession(`s-8936-save-again-${stream}`);
         session.stats.requests = 1;
-        turn(st, session.id, [M(H(5), "q")]);
+        turn(st, session.id, [M("r1", "q")]);
         const reply = createHandoffReply(session);
         reply.append("stream_text", "text", "before");
         reply.tool("1", "example", "call_1", '{}');
@@ -223,8 +223,8 @@ test("#8936: retrying a failed revision of a saved JSON reply does not allocate 
     const st = openStore();
     const session = createSession("s-8936-save-revision-fault");
     session.stats.requests = 1;
-    session.lastMessages = [{ id: H(5), role: "user", contentType: "text", text: "q" }];
-    turn(st, session.id, [M(H(5), "q")]);
+    session.lastMessages = [{ id: "r1", role: "user", contentType: "text", text: "q" }];
+    turn(st, session.id, [M("r1", "q")]);
     const reply = createHandoffReply(session);
     reply.append("text", "text", "before");
     const rid = reply.save();
@@ -261,7 +261,7 @@ test("#8920-10: early mint + save folds the full reply into the early row in pla
     const sid = "s-8920-early-mint";
     const session = createSession(sid);
     session.stats.requests = 1;
-    turn(st, sid, [M(H(5), "q")]);
+    turn(st, sid, [M("r1", "q")]);
     const reply = createHandoffReply(session);
     // The first text chunk arrives: mint the rid NOW (partial content) so the wire
     // can prepend the tag in real time instead of buffering the whole turn.
@@ -308,7 +308,7 @@ test("#8920-12: interrupted turn — foldEarly folds the FULL streamed text into
     const sid = "s-8920-foldearly";
     const session = createSession(sid);
     session.stats.requests = 1;
-    turn(st, sid, [M(H(5), "q")]);
+    turn(st, sid, [M("r1", "q")]);
     const reply = createHandoffReply(session);
     // The first text chunk arrives: mintEarly records the PARTIAL row and hands the
     // tag to the wire (this is what reaches the client in real time, mid-stream).
@@ -357,7 +357,7 @@ test("#8920-13: cap-discard after mint folds the reply up to the cap into the ea
     const sid = "s-8920-cap-discard";
     const session = createSession(sid);
     session.stats.requests = 1;
-    turn(st, sid, [M(H(5), "q")]);
+    turn(st, sid, [M("r1", "q")]);
     const reply = createHandoffReply(session);
     // First text chunk: mint the rid (partial row) — the wire tag goes out NOW.
     reply.append("0", "text", "Hel");
@@ -397,7 +397,7 @@ test("#8920-14: interleaved request mid-stream — foldEarly STILL folds the ear
     const sid = "s-8920-interleaved";
     const session = createSession(sid);
     session.stats.requests = 1;
-    turn(st, sid, [M(H(5), "q")]);
+    turn(st, sid, [M("r1", "q")]);
     const reply = createHandoffReply(session);
     // First text chunk: mint the rid (partial row) — the wire tag goes out NOW.
     reply.append("0", "text", "Hel");
@@ -443,7 +443,7 @@ test("#8920-15: transient db fault during save()'s fold — early row survives u
     const sid = "s-8920-db-fault";
     const session = createSession(sid);
     session.stats.requests = 1;
-    turn(st, sid, [M(H(5), "q")]);
+    turn(st, sid, [M("r1", "q")]);
     const reply = createHandoffReply(session);
     // First text chunk: mint the rid (partial row) — the wire tag goes out NOW.
     reply.append("0", "text", "Hel");
@@ -592,7 +592,7 @@ async function drainStream(ctx: ReturnType<typeof makeCtx>, text: string): Promi
 }
 
 test("#8920-5: streaming — the record-time tag is flushed ahead of the first text chunk", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainStream(makeCtx("s-8920-stream", reply), "Hello");
     // The tag rides as a JSON string value, so its quotes are escaped in the frame.
     const tagFrame = JSON.stringify(CITATION);
@@ -604,7 +604,7 @@ test("#8920-5: streaming — the record-time tag is flushed ahead of the first t
 });
 
 test("#8920-6: streaming — no tag is prepended when citation() is null (wire unchanged)", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => null, mintEarly: () => null, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => null, mintEarly: () => null, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainStream(makeCtx("s-8920-stream-null", reply), "Hello");
     assert.ok(!out.includes(JSON.stringify(CITATION)), "no record-time tag when citation() is null");
     assert.ok(out.includes(JSON.stringify("Hello")), "the text content still streams");
@@ -622,7 +622,7 @@ test("#8920-7: streaming — a tag the model echoes from history is stripped; ex
     // A tag with a DIFFERENT rid than CITATION (m00006 vs m00007) so a surviving echo
     // is unambiguously detectable.
     const echoTag = '\x3cacp dir="req" tokens="41" type="text"\x3em00006\x3c/acp\x3e';
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     // The model emits the echoed tag (from history) followed by real content.
     const out = await drainStream(makeCtx("s-8920-stream-echo", reply), echoTag + "World");
     const tagFrame = JSON.stringify(CITATION);
@@ -694,7 +694,7 @@ function parseSseFrames(wire: string): Array<Record<string, unknown>> {
 }
 
 test("#8920-8: anthropic streaming — the tag is spliced into the first text block; it renders at the head, not as a trailing block", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainWith(makeCtx("s-8920-anthropic", reply), anthropicSse("Hello"), createAnthropicAdapter({ model: "claude" }), { model: "claude", messages: [], stream: true, max_tokens: 10 });
     const blocks = new Map<number, string>();
     for (const obj of parseSseFrames(out)) {
@@ -711,7 +711,7 @@ test("#8920-8: anthropic streaming — the tag is spliced into the first text bl
 });
 
 test("#8920-9: responses streaming — the tag is spliced into the first output_text item; it renders at the head, not as a trailing item", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainWith(makeCtx("s-8920-responses", reply), responsesSse("Hello"), createResponsesAdapter(), { model: "gpt", messages: [], stream: true });
     const items = new Map<number, string>();
     for (const obj of parseSseFrames(out)) {
@@ -745,7 +745,7 @@ test("#8920-11: streaming — the first text frame reaches the consumer BEFORE t
     const enc = new TextEncoder();
     let ctrl!: ReadableStreamDefaultController<Uint8Array>;
     const stream = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const ctx = makeCtx("s-8920-realtime", reply);
     const it = runCompressLoop(stream, ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())[Symbol.asyncIterator]();
     const chunkFrame = (delta: Record<string, unknown>, finish: string | null, usage?: Record<string, unknown>) =>

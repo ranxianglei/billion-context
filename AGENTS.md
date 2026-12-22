@@ -127,6 +127,8 @@ egress 平面文档收口（#7581 块生命周期/双时钟 + #7617 身份收拢
 
 egress 平面的**对账锚**（增量 append「下一轮从哪个元素接着发」）从宿主 msgid 改为**服务端派发 rid**——rid 自此是 egress 一等公民身份。rid = egress 消息号（`egress_state` PK `(session_id, rid)`；SYSTEM 哨兵 rid 0、消息号从 1 起；模型线 tag `"m"+rid` 渲染期派生；**派发一次永不重发，故 survive 一切 fold**）。**机制链**：服务端每轮成功响应盖 `x-bili-ack: <base_rid>,<count>`——`base_rid` = 视图序**最后一个非 system 元素**的 rid（**非 max rid**：fold 摘要 carrier 是新 I 行、持 max rid 却落在被退役段头部，锚它会截断 prefix，#8718）；客户端把 `base_rid` 原样回显为下轮 append 的 `anchorRid`，尾部 = 按客户端**自身分支长** `sentLen` 切出的新元素（**fold-immune**——服务端 `count` 是可能 fold 缩水的视图计数、只校格式，客户端切尾永不信它，#8718）。（**订正 2026-12-16，#8753④**：ack 的 count 字段已删——它本是服务端视图观察值、只校格式从不消费（该性质不变）；ack 现为裸 `<base_rid>`，客户端校验 `/^\d+$/`，畸形 ack 保留旧边界、不消费 sent；#8756 的正文 rid 标签渲染取代元素计数观察。）**为什么 rid 而非 msgid**：msgid 是元素身份（跨 part 稳定）但**工具结果等元素 msgid=""**（opencode V2 工具结果从无 id）、无 msgid 客户端根本携带不了；rid 服务端必然派发 ⇒ **append 对一切客户端通用**（无 msgid 客户端 / 工具结果 / 增量 / 全量 / 代理模式皆适用——owner 2026-12 硬要求「增量全量都适用、代理模式和没有 x-bili-env 的插件也需要适用」）。锚解析 `resolveAnchorIndexByRid`（src/server/envelope.ts）：live 行直接持 rid；fold 退役后 append-only flow log 仍存 rid→msgid I 行（`egressFlowMsgidByRid`）找回，绝不 reject。**边界不变**：stage-0 pin 通道仍 msgid（`anchorId` 随 append 行携带仅供 pin 交接、无则 ""，`tryEgressPin` 不动）；代理/legacy 路径（无 `x-bili-env` 头）零接触；**ack 门控**（#8718）——op-log record 被吞（并发写 / 日志损坏，`recordEgressTurnSafely` 返 null）时**不盖 ack**，客户端无 ack ⇒ 保留已 ack 边界、原样重 append 同一段尾，绝不越过未入账元素（**订正 2026-12-15，#8733**：create 已在非空 ledger 上封死 `envelope_create_not_first`，旧「无 ack → 下轮 create 全量重发自愈」作废；200-无-ack 不消费边界，重 append 从上一好边界切尾，未入账元素仍在 tail 内，不变量不变）。本条是「服务端派发身份」工作（#8513/#8514，见 #24 后 2026-12-09 订正）的收口：无 id 客户端裂缝由 rid 派发弥合，对账锚随之 rid 化。改 ack 格式 / 锚解析 / pin 交接任何一处前先读 docs/envelope-client-spec.md（#8719 已对齐本契约）与 KDD #11/#21/#23。Full text: design-decisions.md #27。
 
+28. **退役 egress 平面传输占位符 acp_flow：codec 不发 id、空标记由入 flow 盖 r<rid>（#8949，owner 指令 2026-12-20）(Tier B)** — egress 平面上四个 wire codec 不再为无 id 行铸造 `acp_flow`：行以 `""`（暂无身份）出生，宿主入 flow `withServerRowId` 盖成 `r<rid>` 后才进内核；内核 tripwire 占位符分支删除（`""` 行被 `assignRefs` skip，`h_` 内容哈希分支保留，#8797）。存储不可用/降级轮的失败模式从「tripwire 打死整轮」变「行无身份按新行处理」。占位符作为数据形态保留识别（`FLOW_PLACEHOLDER_RE` + host 各 legacy 臂：msgid 降级/stamp backstop/迁移豁免 `""`→`r<rid>`/fold-reconcile 锚跳过）；记录腿把无身份行当**出生**（#8953 point-3 硬故障删除）；off-plane 路径字节级不变。改 codec 派生 / 入 flow 盖戳 / 记录腿出生语义任何一处前先读 docs/egress-plane.md 与 KDD #27/#28。Full text: design-decisions.md #28。
+
 ### Install-Lane & Update-Ownership Contract (#1196)
 
 Every bili presence on a machine follows ONE contract — decide changes against it, not ad hoc:
@@ -205,6 +207,18 @@ Exact env vars, phases, and the CI trigger file-list: [reference/testing.md](ref
 ### Gate Test Discipline — Negative Assertions (#3617)
 
 Every gate (suppression / degradation / fallback / exemption) ships with **both directions** asserted: "triggers when it should" AND "does NOT trigger when it should not." A gate that lands with only the positive case is incomplete by definition — #3401 shipped that way and over-suppressed the dsh compress surface for two releases; #3600's shape had no row at all in the decision matrix, so the gate closed the whole surface silently while CI stayed green. Row-driven truth tables (`tests/lane-decisions-matrix.test.ts`) take each new tool-shape/profile as a positive+negative row pair; the decision functions in `src/server/lane-decisions.ts` carry doc comments pointing at their matrix file.
+
+### No-Fallback Discipline — make errors loud (owner ruling 2026-12-22)
+
+**兜底 (fallback) patterns are BANNED.** billion-context is **not in production yet** — the whole point is to surface problems as early as possible during development, not to paper over them at runtime. On the request path (egress-plane ON in particular), any failure MUST surface loudly through the server error funnel (4xx/5xx), never a `try/catch` that swallows it, warns, and continues degraded ("self-heals next turn", "best-effort", "forward unchanged").
+
+Why (owner rule 0): a fallback masks the bug during development, produces a rare hard-to-locate fault in production, and breeds more fallbacks to paper over it — a vicious cycle. Most bugs come from fallback behavior that silently absorbs an error a test or smoke run should have caught.
+
+Hard rules:
+1. **No `catch` → warn/continue on the request path.** A failure that should fail the request is rethrown to the error funnel (`src/server.ts`: `FoundationRejectError`/`EnvelopeRejectError` → 400, `EgressAuthorityRejectError`/`EgressInvariantFaultError` → 500). Do not add new `try/catch` arms that swallow-and-degrade.
+2. **Typed hard faults are the contract and stay loud:** `EgressIdentityFaultError`/`EgressChainAnchorError` → 400, `EgressInvariantFaultError`/`EgressStateCorruptError` → loud 5xx.
+3. **A degrade / legacy READ path is data-compat, not error-swallowing.** Reading old stored bytes (legacy-format arms) is legitimate; swallowing a fresh runtime error and continuing is not. When in doubt, make it loud.
+4. **A genuine fallback need** (e.g. a derived cache whose source of truth lives elsewhere) must be **explicitly declared with an owner ruling + loud logging**, never inherited silently.
 
 ### Configuration Surface Discipline (owner-gated)
 

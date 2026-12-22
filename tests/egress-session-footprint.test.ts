@@ -17,8 +17,8 @@ function footprint(db: SqliteDatabase) {
     const payloads = {
         sessions: ["meta_json", "stats_json", "metadata_json", "kstate_json", "tail_json", "ccr_json", "orphans_json"],
         session_ext: ["value_json"],
-        egress_state: ["bytes", "sys_in"], egress_flow: ["payload", "bytes"],
-        egress_block_state: ["payload"], egress_block_flow: ["payload", "kstate_json"],
+        egress_state: ["bytes", "sys_in", "payload"], egress_flow: ["payload", "bytes"],
+        egress_block_state: ["payload", "kstate_json"], egress_block_flow: ["payload", "kstate_json"],
         egress_usage: ["payload"], egress_debug: ["inc_headers"],
     };
     let rows = 0;

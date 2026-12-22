@@ -176,6 +176,29 @@ test("#2583: provider anthropic on a non-anthropic-messages api → stamped", ()
     })));
 });
 
+test("#9114: stampPromptCacheKey stamps responses (input) and google (contents) bodies too", () => {
+    // #9114: the old messages-only guard (plus the explicit input rejection)
+    // left responses/google bodies without a pck, so omp's fetch-layer envelope
+    // lane had no session identity for those wires. The gate is now
+    // detectWireFormat: any body with a recognisable conversation is stamped.
+    withIntercept(true, () => withEnv(PROXY_ORIGIN, () => withProxyEnv(NO_PROXY_ENV, () => {
+        const resp = stampPromptCacheKey(
+            { type: "before_provider_request", payload: { model: "gpt-5", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] } },
+            makeCtx("http://10.0.0.8:8199/v1"), "omp");
+        assert.equal(resp?.prompt_cache_key, "sess-1579", "responses (input) body stamped");
+
+        const gog = stampPromptCacheKey(
+            { type: "before_provider_request", payload: { contents: [{ role: "user", parts: [{ text: "hi" }] }] } },
+            makeCtx("http://10.0.0.8:8199/v1"), "omp");
+        assert.equal(gog?.prompt_cache_key, "sess-1579", "google (contents) body stamped");
+
+        const none = stampPromptCacheKey(
+            { type: "before_provider_request", payload: { foo: 1 } },
+            makeCtx("http://10.0.0.8:8199/v1"), "omp");
+        assert.equal(none, undefined, "undetectable wire still bails");
+    })));
+});
+
 test("#2583: missing provider/api fields keep the optimistic stamp (fail-safe toward #1579 for older hosts)", () => {
     withIntercept(true, () => withEnv(PROXY_ORIGIN, () => withProxyEnv(NO_PROXY_ENV, () => {
         const out = stampPromptCacheKey(makeEvent({}), makeCtx("https://api.anthropic.com/v1"), "omp");

@@ -641,6 +641,158 @@ export function isOpencodeTitleRequest(protocol: string | null, parsed: unknown)
     return OPENCODE_TITLE_FRAME_PREFIXES.some((prefix) => t.startsWith(prefix));
 }
 
+// #8974: zcode's side-request recognizer. Unlike the shape-driven sidecars
+// above, zcode stamps its OWN request-purpose attribution on EVERY model
+// request — the x-zcode-query-source header (adapters/src/model/runner-
+// attribution.ts: createModelRequestAttributionHeaders emits it from
+// statusContext.querySource, gated by /^[A-Za-z0-9_.:-]{1,128}$/u). So the
+// caller needs NO separate client gate: the header is zcode's own wire
+// signal, the same trust tier as codebuddyCompactionSidecar's x-compaction
+// and grokAuxSidecar's x-grok-session-id (#6884: "the same trust tier as
+// the roster itself").
+//
+// Value set: an explicit ALLOWLIST of the three side values the #8974
+// evidence pins — NOT a blocklist of main values. A blocklist would demote
+// every FUTURE zcode query-source value to the verbatim side lane the moment
+// zcode mints one (the a4b44451 vocabulary already carries a dozen values,
+// and querySourceForTask mints main-turn labels from task types), silently
+// stripping compression from real turns. The allowlist only grows with
+// traffic/code evidence (KDD #9 evidence-permitlist discipline).
+//  - "session_title": the title sidecar (core/src/runtime/methods/title-
+//    generation-sidecar.ts:52 SESSION_TITLE_QUERY_SOURCE, used at
+//    session-title.ts:230,240). It shares the MAIN session's x-session-id
+//    (title-generation-sidecar.ts:130-137: createRuntimeModel(this, ...)
+//    inherits statusContext.sessionId) with maxOutputTokens=min(5000, model
+//    max) (auxiliary-model-options.ts) — far above SIDE_REQUEST_MAX_TOKENS,
+//    so the budget rung never sees it. This is the #8974 pollution.
+//  - "compact": the compaction summarizer (compact-active.ts:298,392,444,482
+//    querySource "compact"; the summary request at :402-427) — same shared
+//    session id, window-proportional output budget (well above 200).
+//  - "web_search_tool": the WebSearch tool's model sub-call
+//    (tool/handlers/websearch.ts:123 metadata.querySource; request at
+//    :90-107) — same shared session id, auxiliaryModelOptions budget.
+// Deliberately NOT gated (known vocabulary at a4b44451, held pending wire
+// evidence): goal_summary_title — source-wise it is session_title under a
+// different label (goal-summary-title.ts:269 calls the SAME
+// generateTitleCandidate sidecar: same createRuntimeModel session inheritance,
+// tools:[], host-sized budget), so it would pollute main identically; it stays
+// out only until a capture confirms it rides the proxy. Also ungated:
+// web_fetch_processing (webfetch-processing.ts:57), project_memory_recall,
+// input_prediction, git_commit_message, workspace_generate_text,
+// provider_settings_connectivity. "main_turn"/"subagent"/"workflow_child"
+// are real agent turns (turn-model-step-usage.ts:55-60 querySourceForTask —
+// subagent/workflow turns mint FRESH x-session-ids and ride their own
+// sessions); "project_memory_extract" belongs to zcodeMemoryConversation
+// (src/session-id.ts:126), which keys it onto its own |aux:zcode-memory:
+// lane — complementary, and must stay out of the side lane.
+//
+// NO #546 no-tools veto here, unlike the shape-driven sidecars above: the
+// veto discriminates BODY shapes, and the evidence pins tools on two of the
+// three allowlisted values — compact resends the main loop's tool catalog on
+// purpose for prefix-cache alignment (compact-active.ts:286-289 comment,
+// :422 tools: prepared.request.tools), and the web-search sub-call carries
+// its single provider-native search contract (websearch.ts:100
+// tools:[createProviderNativeWebSearchContract(input)]; :180-200
+// executionMode "providerNative" — the provider executes it, never the
+// client). A blanket veto would miss every legitimate compact/web-search
+// request. The header value IS the identification, and the main-turn paths
+// can never emit an allowlisted value.
+const ZCODE_AUX_QUERY_SOURCES: ReadonlySet<string> = new Set([
+    "session_title",
+    "compact",
+    "web_search_tool",
+]);
+
+export function isZcodeAuxRequest(headers: Record<string, string | string[] | undefined>): boolean {
+    const source = headers["x-zcode-query-source"];
+    if (typeof source !== "string") return false;
+    return ZCODE_AUX_QUERY_SOURCES.has(source);
+}
+
+// #8982: CodeBuddy auxiliary (sidecar) identification via the client's OWN
+// categorical declaration — the x-agent-purpose header. CodeBuddy stamps EVERY
+// model call with a purpose (resolveAgentPurposeHeader); the values below are
+// exactly its AUXILIARY_PURPOSES + compaction-purpose sets (the client's own
+// "this is not the main conversation" classification, dist enum W e7/te). The
+// main-conversation purposes (conversation / conversation:compact / automation,
+// plus the custom_agent:/mod: prefixes) are deliberately NOT listed — they stay
+// on the main lane. Same trust tier as zcode's x-zcode-query-source: the header
+// value IS the identification, the main-turn paths can never emit an allowlisted
+// value.
+//
+// Why this closes a gap (vs the existing x-compaction clause): CodeBuddy keys
+// every request of a session with the SAME X-Conversation-ID (session.id), and
+// bili keys its session by that header (identity-codebuddy.ts). The compaction
+// request was already caught via x-compaction; the OTHER auxiliary purposes —
+// title (conversation_topic), handoff_summary, side_question, view_image,
+// memory_*, insights, prompt_hook, suggestion, the classifier/reviewer calls —
+// reuse the main conversation id too, so without this clause they land on the
+// main session and overwrite its usage/model/snapshot. Per-value evidence:
+// verify-closed source analysis of @tencent-ai/codebuddy-code 2.191.3
+// (dist/codebuddy-lite-wb.mjs enum W). Subagents are already separated by their
+// own X-Conversation-ID + X-Parent-Conversation-ID, so they are not this clause's
+// concern.
+const CODEBUDDY_AUX_PURPOSES: ReadonlySet<string> = new Set([
+    "summary",
+    "handoff_summary",
+    "webfetch",
+    "conversation_topic",
+    "memory_selection",
+    "insights",
+    "prompt_hook",
+    "agent_instructions",
+    "prompt_suggestion",
+    "memory_extraction",
+    "auto_mode_classifier",
+    "security_reviewer",
+    "content_security_reviewer",
+    "context_summary_pre_message",
+    "side_question",
+    "view_image",
+    "context_compact",
+    "context_summary_max_token",
+]);
+
+export function isCodebuddyAuxPurpose(headers: Record<string, string | string[] | undefined>): boolean {
+    const purpose = headers["x-agent-purpose"];
+    if (typeof purpose !== "string") return false;
+    return CODEBUDDY_AUX_PURPOSES.has(purpose);
+}
+
+// #9000: header-only auxiliary (sidecar) identification — the client's OWN wire
+// headers, the same trust tier as the roster, no body shape. The streaming gate
+// (body-stream.ts evaluateStreamCandidate) uses it to keep side traffic out of the
+// incremental/discard path BEFORE the body is parsed: the discard fires mid-stream,
+// and body-shape sidecar identification is only available after parse — by which
+// point the prefix bytes are already gone. Mirrors the header clauses in handle.ts
+// (grokAuxSidecar / codebuddyCompactionSidecar / zcodeAuxSidecar); x-bili-plugin
+// announcements are excluded separately by the gate. Lane-only headers (claude
+// persona-order, x-mavis-session-id, agent-session-id, opencode user-agent) are NOT
+// sidecar-specific — they also appear on main turns — so they are deliberately not
+// consulted here.
+export function isAuxiliarySidecarByHeaders(headers: Record<string, string | string[] | undefined>): boolean {
+    const nonEmpty = (name: string): boolean => {
+        const v = headers[name];
+        if (typeof v === "string") return v.length > 0;
+        if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.length > 0);
+        return false;
+    };
+    // zcode: title / compact / web-search (the client's own categorical declaration).
+    if (isZcodeAuxRequest(headers)) return true;
+    // grok: every auxiliary path stamps x-grok-session-id WITHOUT x-grok-turn-idx
+    // (main turns ALWAYS stamp the turn index — grok's own README:32 contract).
+    if (nonEmpty("x-grok-session-id") && !nonEmpty("x-grok-turn-idx")) return true;
+    // CodeBuddy: the compaction request itself carries x-compaction (deliberately
+    // NOT x-context-compacted, which marks an ordinary post-compaction MAIN turn).
+    if (nonEmpty("x-compaction")) return true;
+    // CodeBuddy: the client's own auxiliary-purpose declaration (title,
+    // summary, side_question, view_image, memory_*, the classifier/reviewer
+    // calls). Main-conversation purposes never emit these values, so this is
+    // sidecar-specific. (#8982)
+    if (isCodebuddyAuxPurpose(headers)) return true;
+    return false;
+}
+
 // #2170 measure 1: the two lane gates extracted from src/server.ts so they have
 // ONE home and an exhaustive truth-table test. They are PURE — the two effects
 // that guard demotion (detectAcpArtifacts' full-history re-encode and the

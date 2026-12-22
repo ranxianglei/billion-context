@@ -82,3 +82,55 @@ export function prependAcpTagToWire(json: Record<string, unknown>, protocol: str
     } else return false;
     return true;
 }
+
+/**
+ * #9036: append the wire anchor to a non-streaming response's text content —
+ * the append-side twin of prependAcpTagToWire. The anchor marks the reply's
+ * LAST booked ledger row (ANY content type), so the client's echoed body gives
+ * the incremental probe a fork point that tracks the ledger even when the
+ * reply ends on a tool-call / reasoning part. Same defensive contract: a text
+ * field this codec does not recognise is a no-op (the anchor simply does not
+ * ride rather than corrupting the frame). The streaming path does not use
+ * this — it emits the anchor as its own text frame (core.ts round-end).
+ */
+export function appendAnchorToWire(json: Record<string, unknown>, protocol: string | undefined, anchor: string): boolean {
+    const asArray = (v: unknown): Array<Record<string, unknown>> | undefined =>
+        Array.isArray(v) ? (v as Array<Record<string, unknown>>) : undefined;
+    if (protocol === "openai") {
+        const message = (json.choices as Array<Record<string, unknown>> | undefined)?.[0]?.message as Record<string, unknown> | undefined;
+        if (!message) return false;
+        if (typeof message.content === "string") {
+            message.content = message.content + anchor;
+        } else if (message.content === null || message.content === undefined) {
+            // A tool-call-only reply carries content:null — the anchor must
+            // still ride: it marks the tool-call row the ledger just booked,
+            // and without it the next turn's probe has no fork point for this
+            // reply and 500s on the stale-anchor guard (the exact #9036
+            // failure). content:null -> string is valid on the OpenAI wire.
+            message.content = anchor;
+        } else {
+            const parts = asArray(message.content);
+            if (!parts) return false;
+            parts.push({ type: "text", text: anchor });
+        }
+    } else if (protocol === "anthropic") {
+        const content = asArray(json.content);
+        if (!content) return false;
+        content.push({ type: "text", text: anchor });
+    } else if (protocol === "responses") {
+        const output = asArray(json.output);
+        if (!output) return false;
+        output.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: anchor }] });
+    } else if (protocol === "google") {
+        const chunks: Record<string, unknown>[] = Array.isArray(json) ? json : [json];
+        let parts: Array<Record<string, unknown>> | undefined;
+        for (const chunk of chunks) {
+            const content = asArray(chunk?.candidates)?.[0]?.content as Record<string, unknown> | undefined;
+            const p = asArray(content?.parts);
+            if (p) parts = p;
+        }
+        if (!parts) return false;
+        parts.push({ text: anchor });
+    } else return false;
+    return true;
+}

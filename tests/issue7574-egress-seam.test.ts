@@ -10,7 +10,8 @@
 //     a pin) is served normally when the log is unreadable — before, it was
 //     failed with 500 on three of the four wires;
 //   - a turn that lost the race against another request on the same session
-//     is served, not recorded, not failed;
+//     throws loudly (rule 0, 2026-12-22: the warn-and-skip "served, not
+//     recorded, not failed" contract is retired);
 //   - one arming rule for all four lanes.
 
 import { test } from "node:test";
@@ -152,41 +153,48 @@ test("a healthy log + a session that is not on it: the turn is recorded, the out
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
 });
 
-test("another request on the same session recorded first: this turn is served, not recorded, not failed", () => {
+test("another request on the same session recorded first: this turn throws loudly instead of being silently skipped (rule 0, 2026-12-22)", () => {
     const st = new MemStore();
     const session = { metadata: {} } as Session;
     const quiet = () => undefined;
     recordOutcome(st, "s", resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true }), quiet);
-    const lines: string[] = [];
-    const log = (_lvl: string, m: string) => { lines.push(m); };
     // turn 2 started from turn 1's view, but another request wrote in between
     st.race = true;
     const next = [...CORE, M("d", "4")];
-    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: next, log, armed: true });
+    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: next, log: quiet, armed: true });
     assert.deepEqual(out.swappedCore?.map((m) => m.id), ["a", "b", "c", "d"], "the three known rows come from the log, the new one from the client");
     assert.equal(out.swappedCore?.[3], next[3], "the new message is the client's object, untouched");
-    recordOutcome(st, "s", out, log);
-    assert.ok(lines.some((l) => l.includes("recorded first")), `the race is named in the log (log: ${lines.slice(-3).join(" | ")})`);
+    // rule 0 (2026-12-22): losing the record race is now a LOUD failure —
+    // recordEgressTurnSafely rethrows EgressConcurrentWriteError instead of
+    // warn-and-skip (return null). The old "served, not recorded, not failed"
+    // contract is retired.
+    assert.throws(
+        () => recordOutcome(st, "s", out, quiet),
+        (err: unknown) => err instanceof EgressConcurrentWriteError,
+    );
     assert.equal(st.rows.length, 4, "nothing was written on top of the other request's turn");
 });
 
-test("one arming rule for the single egress channel: plane on, not a side request, plugin identity", () => {
-    // Single egress channel (the idless/proxy channels are removed): a turn
-    // arms ONLY when the plane is on, it is not a side request, AND the session
-    // carries a plugin identity. Anonymous proxy/idless turns are UNARMED
-    // record-only — the kernel eats the client's raw bytes, the server does NOT
-    // convert full→delta for them, and they never touch the authority seam.
-    // Internal fallback lanes that carry a plugin identity but are NOT the
-    // session's echoed conversation (pi subagent #2268, degraded zombie #2155,
-    // compression proxy #4855, memory workers) also stay unarmed record-only.
-    const armed = (input: { sideRequest: boolean; pluginMode: boolean }) => egressAuthorityArmed(input);
-    assert.equal(armed({ sideRequest: false, pluginMode: true }), true, "a plugin session arms — full→delta happens server-side");
-    assert.equal(armed({ sideRequest: true, pluginMode: true }), false, "a title request (or any side request) never touches the log");
-    assert.equal(armed({ sideRequest: false, pluginMode: false }), false, "an anonymous proxy/idless turn is record-only — the proxy channel is gone");
+test("one arming rule for all four lanes: plane on, not a side request, not an internal fallback", () => {
+    // #8964: one egress authority seam for the plugin AND proxy conversation
+    // lanes alike — a turn arms when the plane is on, it is not a side request,
+    // and it is NOT an internal fallback lane. Full→delta (server-side record +
+    // swap) now happens for plugin AND proxy; the #8880 "idless/proxy retire to
+    // record-only" split is reversed. Internal fallback lanes (degraded zombie
+    // #2155, compression proxy #4855, memory workers) stay unarmed: they do not
+    // carry the session's echoed conversation, so position-pairing would feed
+    // the model wrong bytes. The pi-subagent channel (#2268) is NOT one of them
+    // since #9006: a child's payload IS its own session's echoed conversation
+    // (own conversation key, session, ledger), so it arms like every other
+    // conversation lane.
+    const armed = (input: { sideRequest: boolean; internalFallback: boolean }) => egressAuthorityArmed(input);
+    assert.equal(armed({ sideRequest: false, internalFallback: false }), true, "a plugin OR proxy conversation turn arms — full→delta happens server-side for both");
+    assert.equal(armed({ sideRequest: true, internalFallback: false }), false, "a title request (or any side request) never touches the log");
+    assert.equal(armed({ sideRequest: false, internalFallback: true }), false, "an internal fallback lane never arms — position-pairing would feed wrong bytes");
     // "plane off" must be forced, not "unset": unset resolves against the
     // code default (0) AND any local config file — env "0" wins over both.
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
-    assert.equal(armed({ sideRequest: false, pluginMode: true }), false, "plane off: nothing arms");
+    assert.equal(armed({ sideRequest: false, internalFallback: false }), false, "plane off: nothing arms");
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 });
 
