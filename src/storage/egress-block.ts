@@ -103,19 +103,28 @@ export function serializeKstateResidual(state: CompressionState): string {
  *  fields. Used by the block recorder (store.ts ingest) which only has the
  *  SessionRow, not the in-memory CompressionState. */
 export function serializeKstateResidualFromKstateJson(kstateJson: string): string {
-    let kstate: Record<string, unknown>;
     // #9072-A7: an EMPTY column is a legitimate "no kstate" (residual "{}"); a
     // non-empty UNPARSEABLE column is corruption — silently writing "{}" drops
     // the kstate residual and the next cold rebuild synthesizes it from the
     // flow (wrong token accounting). Fail loud on corruption only.
     if (kstateJson.trim().length === 0) return "{}";
+    let parsed: unknown;
     try {
-        kstate = JSON.parse(kstateJson) as Record<string, unknown>;
+        parsed = JSON.parse(kstateJson);
     } catch (err) {
         throw new Error(
             `[egress-block] corrupt kstate_json: ${err instanceof Error ? err.message : String(err)} (#9072-A7: refusing to silently residualize to {})`,
         );
     }
+    // #9072-A7: a non-object JSON (null / array / number / string) parses but
+    // is not a residual map — reading fields off it would be a TypeError or
+    // silently yield {}. Require a real object.
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new Error(
+            `[egress-block] corrupt kstate_json: not a JSON object (#9072-A7: refusing to silently residualize to {})`,
+        );
+    }
+    const kstate = parsed as Record<string, unknown>;
     const residual: Record<string, unknown> = {};
     for (const field of KSTATE_RESIDUAL_FIELDS) {
         if (field === "deadRefs") continue; // not in kstateJson (dedicated table)
@@ -271,14 +280,22 @@ export function rebuildEgressKstateOverlay(
         // silently keeping the stored (possibly stale) kstate lets a restart
         // serve the wrong token accounting. Fail loud.
         if (blockReplay.kstate.trim().length > 0) {
-            let sidecar: Record<string, unknown>;
+            let parsed: unknown;
             try {
-                sidecar = JSON.parse(blockReplay.kstate) as Record<string, unknown>;
+                parsed = JSON.parse(blockReplay.kstate);
             } catch (err) {
                 throw new Error(
                     `[egress-block] corrupt kstate sidecar: ${err instanceof Error ? err.message : String(err)} (#9072-A8: refusing to keep a stale kstate on corruption)`,
                 );
             }
+            // #9072-A8: a non-object JSON sidecar (null / array / number /
+            // string) parses but is not a residual map — require a real object.
+            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+                throw new Error(
+                    `[egress-block] corrupt kstate sidecar: not a JSON object (#9072-A8: refusing to keep a stale kstate on corruption)`,
+                );
+            }
+            const sidecar = parsed as Record<string, unknown>;
             for (const field of KSTATE_RESIDUAL_FIELDS) {
                 if (sidecar[field] !== undefined) out[field] = sidecar[field];
             }
@@ -345,9 +362,11 @@ export function rebuildEgressKstateOverlay(
                 parsed = JSON.parse(row.bytes);
             } catch (err) {
                 // #9072-A9: ""-row bytes are ALWAYS core JSON (egress-record.ts
-                // writes `bytes: JSON.stringify(record)`); the system row carries
-                // raw text but is already filtered by the EGRESS_SYSTEM_MSGID
-                // check below. Non-JSON bytes here are corruption, not a keyable
+                // writes `bytes: JSON.stringify(record)`). The system row carries
+                // raw text but never reaches here — its msgid is the non-empty
+                // EGRESS_SYSTEM_MSGID sentinel, so the `idKey === ""` branch
+                // condition excludes it (the EGRESS_SYSTEM_MSGID check below is a
+                // second layer). Non-JSON bytes here are corruption, not a keyable
                 // identity — silently dropping the row loses its identity handle
                 // (tag-drift on the next restart). Fail loud.
                 throw new Error(

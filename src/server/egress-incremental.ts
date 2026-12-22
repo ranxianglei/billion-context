@@ -420,13 +420,17 @@ export function probeFromScan(opts: {
         }
         if (pck.trim() === "") return null;
     }
-    // #9072-H1: the identity nulls above stay NULL, not throws. A client that
-    // truncates at an anchor ALWAYS sends the conversation header (the SDK
-    // attach() bails without a sid, and the header rides with the truncation),
-    // so an anchored body can only reach here from a NON-truncating client
-    // (raw/third-party resending the whole conversation) — where the full
-    // parse is the correct serving path and nothing is lost. The throws below
-    // are the rule-0 path for bodies a truncating client could have sent.
+    // #9072-H1: the identity nulls above stay NULL, not throws. A truncating
+    // client stamps the conversation header at the same point it truncates
+    // (the SDK attach() bails without a sid, and the header rides with the
+    // truncation) — so for omp/dsh/opencode-v2 an anchored body reaching a
+    // !hasIdentity gate is a NON-truncating client resending the whole
+    // conversation, where the full parse is correct and nothing is lost.
+    // KNOWN HOLE (pre-existing, NOT introduced here): pi wire-mode gates
+    // header stamping on toolsReady but NOT truncation (pi.ts attachEnvelope),
+    // so a toolsReady-failed pi request can truncate without the header and
+    // hit this gate — tracked as a follow-up. The throws below are the rule-0
+    // path for anchored bodies a truncating client could have sent.
 
     const synth = synthFromScan(body, view, arrayKey);
     if (synth === null) return null;
