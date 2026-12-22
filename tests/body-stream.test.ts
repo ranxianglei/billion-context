@@ -261,6 +261,29 @@ test("resolveLastAnchor fails closed on window-limited anchor candidates", () =>
         "window-limited anchor candidate fails closed (null)");
 });
 
+test("resolveLastAnchor rejects an anchor whose close tag is absent (truncated)", () => {
+    const Q = String.fromCharCode(34);
+    const readWin = (buf: Buffer) => (off: number, len: number): Buffer => buf.subarray(off, Math.min(off + len, buf.length));
+    // Opening tag present, close tag never arrived (body ends at '>'):
+    // closeAt + ANCHOR_CLOSE_LEN runs past the window, so the candidate is NOT a
+    // rendered anchor ([]). This is the resolveLastAnchor twin of the
+    // verdictForAnchor close-tag-truncation branch (body-stream.ts) - the slide
+    // side rejects the same way instead of treating it as an anchor.
+    const truncated = Buffer.from("<bili-anchor rid=" + Q + "42" + Q + ">", "utf8");
+    assert.deepEqual(resolveLastAnchor([0], truncated.length, readWin(truncated)), [],
+        "anchor with an absent close tag is rejected");
+});
+
+test("resolveLastAnchor rejects rid < 1 (rid=0)", () => {
+    const Q = String.fromCharCode(34);
+    const readWin = (buf: Buffer) => (off: number, len: number): Buffer => buf.subarray(off, Math.min(off + len, buf.length));
+    // rid=0 passes the attr regex (\d{1,15}) but Number("0") < 1, so the guard
+    // rejects it. Mirrors verdictForAnchor's rid<1 / non-safe-integer check.
+    const zero = Buffer.from("<bili-anchor rid=" + Q + "0" + Q + "></bili-anchor>", "utf8");
+    assert.deepEqual(resolveLastAnchor([0], zero.length, readWin(zero)), [],
+        "rid=0 is rejected");
+});
+
 test("StreamArtifactSeed === artifactSeedHit (fuzz)", () => {
     const Q = String.fromCharCode(34);
     const frags = [
