@@ -202,9 +202,9 @@ export const DSH_CHECKPOINT_OPEN_TAG = "\x3ccompacted-summary\x3e";
 export const DSH_CHECKPOINT_PREAMBLE_PREFIX =
     "This is an automatically generated checkpoint condensing an earlier span of the conversation";
 
-// #2432: floor on decimated fold coverage for local-compaction detection — the
-// same bar as codex's CODEX_LOCAL_COMPACTION_MIN_MISSING (#2373): below it,
-// missing ids are ordinary drift (edit/truncate), not a region replacement.
+// #2432: floor on decimated fold coverage for local-compaction detection —
+// below it, missing ids are ordinary drift (edit/truncate), not a region
+// replacement.
 export const DSH_LOCAL_COMPACTION_MIN_MISSING = 8;
 
 /** True when a freshly-LANDED dsh checkpoint is present in the resent history.
