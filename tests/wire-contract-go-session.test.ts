@@ -106,9 +106,9 @@ function goContext(sessionId: string): RewriteCtx {
     config.compress.minCompressRange = 100;
     const session = createSession(sessionId);
     const messages: CoreMessage[] = [
-        { id: "h1", role: "assistant", contentType: "text", text: "A".repeat(2000) },
-        { id: "h2", role: "assistant", contentType: "text", text: "B".repeat(2000) },
-        { id: "current-task", role: "user", contentType: "text", text: "Current task: finish tests." },
+        { id: "h1", role: "assistant", contentType: "text", text: "A".repeat(2000), ledgerSeq: 1 },
+        { id: "h2", role: "assistant", contentType: "text", text: "B".repeat(2000), ledgerSeq: 2 },
+        { id: "current-task", role: "user", contentType: "text", text: "Current task: finish tests.", ledgerSeq: 3 },
     ];
     session.state = core.processTurn({ messages, state: session.state, config, tokenCount: 10_000, renderTags: "text-only" }).state;
     return { core, config, session, messages, log: () => {} } as RewriteCtx;

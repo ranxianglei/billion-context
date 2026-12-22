@@ -27,10 +27,12 @@ function fixture(url: string, signal?: AbortSignal) {
     const logs: string[] = [];
     const session = getSession(`transport-${randomUUID()}`);
     session.metadata.preflightStreamSummary = true;
+    // #9062: block coverage keys on the rid interval (CoreMessage.ledgerSeq);
+    // production feeds preflight stamped messages, so the fixture stamps too.
     const messages: CoreMessage[] = [
-        { id: "first", role: "user", contentType: "text", text: "Keep the task goal and acceptance criteria." },
-        { id: "large", role: "assistant", contentType: "text", text: "FILLER_".repeat(4000) },
-        { id: "last", role: "user", contentType: "text", text: "Continue the task." },
+        { id: "first", role: "user", contentType: "text", text: "Keep the task goal and acceptance criteria.", ledgerSeq: 1 },
+        { id: "large", role: "assistant", contentType: "text", text: "FILLER_".repeat(4000), ledgerSeq: 2 },
+        { id: "last", role: "user", contentType: "text", text: "Continue the task.", ledgerSeq: 3 },
     ];
     const deps: PreflightDeps = {
         core: createCore(), session,

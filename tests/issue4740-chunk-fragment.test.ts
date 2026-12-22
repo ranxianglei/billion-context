@@ -41,12 +41,14 @@ function pairFixture(): { core: ReturnType<typeof createCore>; config: ReturnTyp
         preserveRecentTokens: 2000,
         compress: { minCompressRange: 5000, maxSummaryLength: 20000, minSummaryLength: 50 },
     });
+    // #9062: block coverage keys on the rid interval (CoreMessage.ledgerSeq);
+    // production feeds preflight stamped messages, so the fixture stamps too.
     const messages: CoreMessage[] = [
-        { id: "u1", role: "user", contentType: "text", text: "U1 ".repeat(5000) },
-        { id: "u2", role: "user", contentType: "text", text: "U2 ".repeat(5000) },
-        { id: "call", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "c1", text: CALL_TEXT },
-        { id: "result", role: "tool", contentType: "tool-result", toolName: "bash", toolCallId: "c1", text: RESULT_TEXT },
-        { id: "tail", role: "user", contentType: "text", text: "go on" },
+        { id: "u1", role: "user", contentType: "text", text: "U1 ".repeat(5000), ledgerSeq: 1 },
+        { id: "u2", role: "user", contentType: "text", text: "U2 ".repeat(5000), ledgerSeq: 2 },
+        { id: "call", role: "assistant", contentType: "tool-call", toolName: "bash", toolCallId: "c1", text: CALL_TEXT, ledgerSeq: 3 },
+        { id: "result", role: "tool", contentType: "tool-result", toolName: "bash", toolCallId: "c1", text: RESULT_TEXT, ledgerSeq: 4 },
+        { id: "tail", role: "user", contentType: "text", text: "go on", ledgerSeq: 5 },
     ];
     const turn = core.processTurn({ messages, state: createInitialState(), config: { ...config, modelContextLimit: WINDOW * 1000 }, tokenCount: 23_000, renderTags: "text-only" });
     const session: Session = {

@@ -52,10 +52,12 @@ function startSummaryServer(replyText: string): Promise<Attempted> {
 }
 
 function overflowMessages(): CoreMessage[] {
+    // #9062: block coverage keys on the rid interval (CoreMessage.ledgerSeq);
+    // production feeds preflight stamped messages, so the fixture stamps too.
     return [
-        { id: "first", role: "user", contentType: "text", text: "Keep the task goal and acceptance criteria." },
-        { id: "large", role: "assistant", contentType: "text", text: "FILLER_".repeat(70000) },
-        { id: "last", role: "user", contentType: "text", text: "Continue the task." },
+        { id: "first", role: "user", contentType: "text", text: "Keep the task goal and acceptance criteria.", ledgerSeq: 1 },
+        { id: "large", role: "assistant", contentType: "text", text: "FILLER_".repeat(70000), ledgerSeq: 2 },
+        { id: "last", role: "user", contentType: "text", text: "Continue the task.", ledgerSeq: 3 },
     ];
 }
 

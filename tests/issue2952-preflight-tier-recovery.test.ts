@@ -45,6 +45,9 @@ function buildFixture(o: FixtureOpts) {
         messages.push({ id: `a${i}`, role: "assistant", contentType: "text", text: filler(120, `HISTA${i}`) });
     }
     messages.push({ id: "tail", role: "user", contentType: "text", text: filler(o.tailChars, "TAIL") });
+    // #9062: block coverage keys on the rid interval (CoreMessage.ledgerSeq);
+    // the fixture stamps its messages so coverage resolves.
+    messages.forEach((m, i) => { m.ledgerSeq = i + 1; });
     const turn = core.processTurn({ messages, state: createInitialState(), config: { ...config, modelContextLimit: o.limit * 1000 }, tokenCount: o.limit * 1000, renderTags: "text-only" });
     const foldCfg = { ...config, preserveRecentMessages: 0, preserveRecentTokens: 0 };
     let state = turn.state;
