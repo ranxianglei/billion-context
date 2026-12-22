@@ -495,9 +495,10 @@ test("#1382: compaction cancel requires evidence the proxy carries this conversa
     }
 
     // (E) Local stamp fast path: x-bili-plugin-conversation stamped for this
-    // sid (tools registered + request routed through the proxy) is evidence
-    // on its own — no status round-trip needed, so it holds even when the
-    // proxy reports the conversation unknown.
+    // sid (the build reached toolsReady — proof a request routed through the
+    // proxy — so the conversation is genuinely carried) is evidence on its own
+    // — no status round-trip needed, so it holds even when the proxy reports
+    // the conversation unknown.
     const stampedProxy = await startFakeProxy({ statusOk: false });
     try {
         await withEnv({ BILLION_CONTEXT_PROXY: stampedProxy.origin }, async () => {
@@ -1243,6 +1244,100 @@ test("#1217: a failed manifest prime falls back to the event-time fetch and retr
             assert.equal(stamped["x-bili-plugin-conversation"], "sess-42");
             assert.equal(pi.tools.length, 2);
             assert.equal(manifestRequests, 3, "recovery is a single fetch, not a storm");
+        });
+    } finally {
+        server.close();
+    }
+});
+
+test("#9078 (F1): a registration-failed pi session STILL truncates to [anchor+delta]", async () => {
+    // The headline F1 promise: identity + purpose ride wire mode even when tool
+    // registration failed, so a session that already has a server-issued anchor
+    // truncates to [anchor+delta] instead of silently full-resending. This pins
+    // the truncation gate itself (the toolsReady term was REMOVED from it) — if
+    // someone re-adds a toolsReady gate to the cut, this test fails.
+    const server = http.createServer((req, res) => {
+        // Always 404 the manifest → registerTools never succeeds → toolsReady stays false.
+        res.writeHead(404);
+        res.end("{}");
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+        const branch = [
+            { type: "message", id: "m1", message: { role: "user", content: "first" } },
+            { type: "message", id: "m2", message: { role: "assistant", content: "booked" } },
+            { type: "message", id: "m3", message: { role: "user", content: "second" } },
+            { type: "message", id: "m4", message: { role: "user", content: "third" } },
+        ];
+        const ctx = { sessionManager: { getSessionId: () => "sess-trunc", getBranch: () => branch }, model: { contextWindow: 1000000, baseUrl: `${origin}/bili/https://api.example.com/v1` } };
+        await withEnv({ BILLION_CONTEXT_PROXY: origin, BILI_ROLLOUT_EGRESS_PLANE: "1" }, async () => {
+            const pi = makeFakePi();
+            createBiliPlugin("pi", { retryIntervalMs: 500 })(pi as never);
+            await pi.events.get("session_start")!({}, ctx);
+            await flush();
+            assert.equal(pi.tools.length, 0, "manifest 404 → no tools → toolsReady stays false");
+            // The conversation already carries a server-issued anchor (a prior
+            // booked reply). Build a 4-element openai body with the anchor on the
+            // 2nd (assistant) element.
+            const anchor = "\x3cbili-anchor rid=\"7\"\x3e\x3c/bili-anchor\x3e";
+            const body = {
+                model: "gpt-test",
+                messages: [
+                    { role: "user", content: "first" },
+                    { role: "assistant", content: `booked ${anchor}` },
+                    { role: "user", content: "second" },
+                    { role: "user", content: "third" },
+                ],
+            };
+            // Identity must hit the wire first (truncateOk), then the request is cut.
+            const headers: Record<string, string> = {};
+            await pi.events.get("before_provider_headers")!({ headers }, ctx);
+            assert.equal(headers["x-bili-plugin-conversation"], "sess-trunc", "identity rides wire mode despite registration failure");
+            assert.equal(headers["x-bili-plugin"], undefined, "ownership marker stays gated on toolsReady");
+            const out = await pi.events.get("before_provider_request")!({ payload: body }, ctx);
+            assert.notEqual(out, null, "the turn is shaped");
+            const messages = (out as { messages: unknown[] }).messages;
+            // The anchor sits on element index 1; the cut keeps [anchor..end] =
+            // elements 1,2,3 (assistant + 2 users), dropping the leading user.
+            assert.equal(messages.length, 3, "registration-failed pi STILL truncates to [anchor+delta] — the cut is NOT gated on toolsReady (#9078 F1)");
+            assert.equal((messages[0] as { role: string }).role, "assistant", "the cut starts at the anchor element");
+            assert.ok(JSON.stringify(messages[0]).includes("bili-anchor"), "the kept head carries the anchor");
+        });
+    } finally {
+        server.close();
+    }
+});
+
+test("#9078 (review): a registration-failed pi does NOT cancel native compaction", async () => {
+    // ownsCompaction's local-evidence fast path (carriedSids) is gated on
+    // toolsReady — reaching it proves a request actually routed through the
+    // proxy. A registration-failed pi has no such evidence, so it must fall
+    // through to the status probe; with the proxy unable to confirm carriage
+    // the safe side wins (native compaction proceeds, returns undefined) —
+    // never a wrong cancel that would overflow the session (#395).
+    const server = http.createServer((req, res) => {
+        res.writeHead(404);
+        res.end("{}");
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+        const ctx = { sessionManager: { getSessionId: () => "sess-compact" }, model: { contextWindow: 1000000, baseUrl: `${origin}/bili/https://api.example.com/v1` } };
+        await withEnv({ BILLION_CONTEXT_PROXY: origin }, async () => {
+            const pi = makeFakePi();
+            createBiliPlugin("pi", { retryIntervalMs: 500 })(pi as never);
+            await pi.events.get("session_start")!({}, ctx);
+            await flush();
+            assert.equal(pi.tools.length, 0, "manifest 404 → no tools → toolsReady stays false");
+            const headers: Record<string, string> = {};
+            await pi.events.get("before_provider_headers")!({ headers }, ctx);
+            assert.equal(headers["x-bili-plugin-conversation"], "sess-compact", "identity stamped (sid exists)");
+            const handler = pi.events.get("session_before_compact")!;
+            const result = await handler({ reason: "threshold" }, ctx);
+            assert.equal(result, undefined, "registration-failed pi has no carriage evidence → native compaction proceeds (safe side, not a wrong cancel)");
         });
     } finally {
         server.close();

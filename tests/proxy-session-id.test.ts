@@ -117,8 +117,13 @@ test("clientConversationHeader: #9078 (F1) trusts the conversation identity on t
         clientConversationHeader({ "x-bili-plugin": "pi", "x-bili-plugin-conversation": "P" }),
         "P",
     );
-    // Neither marker nor purpose → the plugin conversation header is skipped
-    // (anti-spoofing: a LAN client must not forge a bili conversation id).
+    // Neither marker nor purpose → the plugin conversation header is skipped.
+    // This prevents ACCIDENTAL cross-session bleed (a stray
+    // x-bili-plugin-conversation with no bili backing signal is ignored), NOT
+    // active forgery: the whole identity ladder is unauthenticated by design —
+    // the marker check is "any string is trusted" (session-id.ts), so a LAN
+    // client could already assert an identity before #9078. The purpose sentinel
+    // adds no new forge surface; clients own their own session ids.
     assert.equal(
         clientConversationHeader({ "x-bili-plugin-conversation": "P", "x-opencode-session-id": "N" }),
         "N",
