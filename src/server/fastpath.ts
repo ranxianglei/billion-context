@@ -509,6 +509,13 @@ function headCoreContentDiffers(a: CoreMessage, b: CoreMessage): boolean {
     const strip = (c: CoreMessage): Record<string, unknown> => {
         const rest: Record<string, unknown> = { ...c };
         delete rest.id;
+        // #9062: ledgerSeq is a ledger-position marker (host ledger namespace),
+        // not content. The watermark stash cores and the freshly re-seeded
+        // request cores can carry different ledgerSeq for the same message
+        // (structurally different namespaces, same as id), so comparing it
+        // produced a permanent head-prefix-drift miss. Content drift is still
+        // caught by role/content/shape.
+        delete rest.ledgerSeq;
         return rest;
     };
     return JSON.stringify(strip(a)) !== JSON.stringify(strip(b));
