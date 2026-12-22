@@ -32,11 +32,11 @@ import {
     diffEgressView,
     upsertEgressRows,
     egressAppendTurn,
-    egressStateAt,
+    egressStateAtPaged,
     egressStateRead,
-    egressMaterializeState,
+    egressMaterializeStatePaged,
     egressStateView,
-    egressFlowWalkBack,
+    egressFlowWalkBackPaged,
     EGRESS_SYSTEM_MSGID,
     type EgressOp,
     type EgressViewRow,
@@ -139,7 +139,7 @@ test("#9013 U round-trip: the flow U row writes NULL msgid; a full replay applie
         assert.equal(uRow.rid, 1);
         assert.equal(uRow.msgid, null, "the U flow row writes NULL msgid — the rid is the sole address (#9013)");
         const maxSeq = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
-        const replayed = egressStateAt(H.db, S, maxSeq);
+        const replayed = egressStateAtPaged(H.db, S, maxSeq);
         assert.equal(replayed.length, 1);
         assert.equal(replayed[0].msgid, "u1", "the U updates bytes only — the birth msgid survives");
         assert.equal(replayed[0].bytes, "hello-updated");
@@ -164,7 +164,7 @@ test("#9013 system U (sentinel rid 0) replays through the flow — no msgid need
         ], 1_000);
         seedAppend(H.db, S, [{ type: "U", rid: 0, bytes: "sys-b" }], 2_000);
         const maxSeq = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
-        const replayed = egressStateAt(H.db, S, maxSeq);
+        const replayed = egressStateAtPaged(H.db, S, maxSeq);
         assert.equal(replayed.length, 2, "the system U (rid 0) applies on flow replay — the latent rid<1 rejection can't return");
         assert.equal(replayed[0].rid, 0);
         assert.equal(replayed[0].msgid, EGRESS_SYSTEM_MSGID, "the system row keeps its sentinel msgid (birth metadata)");
@@ -187,15 +187,15 @@ function openStore(): { db: Harness["db"]; store: EgressOpLogStore; dir: string 
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
+        egressStateViewAt: (sid, seq) => egressStateAtPaged(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => (db.prepare("SELECT COALESCE(MAX(rid), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
         egressStateTruncateAfter: (sid, seq) => {
             const removed = db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?").run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
+            egressMaterializeStatePaged(db, sid, egressStateAtPaged(db, sid, seq), Date.now());
             return Number(removed.changes);
         },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
+        egressFlowWalkBack: (sid) => egressFlowWalkBackPaged(db, sid),
     };
     return { db, store, dir };
 }

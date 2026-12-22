@@ -39,10 +39,10 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import {
     egressAppendTurn,
     egressStateRead,
-    egressStateAt,
+    egressStateAtPaged,
     egressRowHighWater,
-    egressMaterializeState,
-    egressFlowWalkBack,
+    egressMaterializeStatePaged,
+    egressFlowWalkBackPaged,
 } from "../src/storage/egress-state.ts";
 import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import {
@@ -79,15 +79,15 @@ function open(): Harness {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
+        egressStateViewAt: (sid, seq) => egressStateAtPaged(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => egressRowHighWater(db, sid),
         egressStateTruncateAfter: (sid, seq) => {
             const b = db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
+            egressMaterializeStatePaged(db, sid, egressStateAtPaged(db, sid, seq), Date.now());
             return Number(b.changes);
         },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
+        egressFlowWalkBack: (sid) => egressFlowWalkBackPaged(db, sid),
         egressBlockView: (sid) => egressBlockView(db, sid),
         egressBlockAppendOps: (sid, ops, kstateJson, nowMs) => egressBlockAppend(db, sid, ops, kstateJson, nowMs),
         egressAppendFold: (sid, ops, baseSeq, nowMs, block) => egressAppendFoldTurn(db, sid, ops, nowMs, { baseSeq }, block),

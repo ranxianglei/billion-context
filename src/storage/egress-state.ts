@@ -357,6 +357,14 @@ const INSERT_FLOW = `INSERT INTO egress_flow (session_id, op_seq, row_type, rid,
 const INSERT_STATE_ROW = `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 const SELECT_STATE_ROWS = `SELECT rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes FROM egress_state WHERE session_id = ? ORDER BY pos ASC`;
 
+// #9127 (streaming rewrite): keyset page sizes for the paged readers — every
+// full-table SELECT is gone: state is walked in pos order (the
+// idx_egress_state_pos index), flow in op_seq order (the PK). The forcing
+// assertions (EgressFullTableLoadError) stay red until a regression rewires
+// a caller into a full-table load.
+const EGRESS_STATE_PAGE = 512;
+const EGRESS_FLOW_PAGE = 512;
+
 /** The canonical message frontier: the highest message number ever ISSUED
  * (retired messages included — I rows only advance it, D/U never do).
  * Since 2026-11-28 the rid IS the message number, so this is the flow's
@@ -1170,6 +1178,53 @@ function egressMaterializeStateLegacy(db: SqliteDatabase, sessionId: string, vie
     return Number(removed.changes);
 }
 
+/** #9127 (streaming rewrite): the bounded replacement for
+ * egressMaterializeState — NO full egress_flow scan. For each LIVE view row
+ * the two facts the materialization needs are POINT queries on the (session_id,
+ * rid) index of the flow: the BIRTH (I) row payload and the latest I/U op_seq
+ * of the rid. The heavy payload column is read one live row at a time and
+ * only the payloads of live rows are ever held. Validation is per live row
+ * with the same errors as the old materialization (the twin check only ever
+ * inspected live rows too). */
+export function egressMaterializeStatePaged(db: SqliteDatabase, sessionId: string, view: EgressViewRow[], nowMs: number): number {
+    const selBirth = db.prepare("SELECT rid, payload FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I'");
+    const selLastOp = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS o FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type IN ('I', 'U')");
+    const removed = db
+        .prepare("DELETE FROM egress_state WHERE session_id = ?")
+        .run(sessionId) as { changes: number };
+    for (let i = 0; i < view.length; i++) {
+        const r = view[i];
+        // #9013 (rid authority): rid 0 IS the system sentinel — every row
+        // needs a non-negative integer rid (rid 0 is the system row sentinel;
+        // a non-system entry must carry a real number).
+        if (typeof r.rid !== "number" || !Number.isInteger(r.rid) || r.rid < 0 || (r.msgid !== EGRESS_SYSTEM_MSGID && r.rid < 1)) {
+            throw new EgressStateCorruptError(sessionId, `materialized entry ${r.msgid} has no row id`);
+        }
+        const births = selBirth.all(sessionId, r.rid) as { rid: number; payload: string }[];
+        if (births.length === 0) {
+            throw new EgressStateCorruptError(sessionId, `materialized entry ${r.msgid} has no I twin in the flow (rid ${r.rid})`);
+        }
+        if (births.length > 1) {
+            throw new EgressStateCorruptError(sessionId, `duplicate I row for rid ${r.rid}`);
+        }
+        // #8949: the birth payload is guaranteed present (the I-twin check
+        // above just passed, and the payload column of the flow is NOT NULL).
+        const birthPayload = births[0].payload;
+        if (birthPayload === undefined || birthPayload === null) {
+            throw new EgressStateCorruptError(sessionId, `state row rid ${r.rid} has no I payload in the flow`);
+        }
+        // 2026-11-29: the op_seq of the LAST op that produced the current
+        // content of the row (its I, or the latest U applied to it).
+        const last = selLastOp.get(sessionId, r.rid) as { o: number };
+        db.prepare(INSERT_STATE_ROW).run(
+            sessionId, r.rid, r.msgid, r.partNum ?? null, i, Number(last?.o) || 0, r.tokens, r.type,
+            r.direction === "res" ? "res" : "req",
+            r.role ?? null, r.ts ?? null, null, birthPayload, r.bytes, nowMs,
+        );
+    }
+    return Number(removed.changes);
+}
+
 /** The session's materialized state rows (the live view in pos order). */
 function readStateRows(db: SqliteDatabase, sessionId: string): StateRow[] {
     // 2026-12-23 owner ruling (forcing function): the full egress_state scan is
@@ -1178,21 +1233,57 @@ function readStateRows(db: SqliteDatabase, sessionId: string): StateRow[] {
     throw new EgressFullTableLoadError(sessionId, "readStateRows (full egress_state scan)");
 }
 
+/** The view projection of egress_state — the row shape of the paged
+ * serving read (sys_in/payload excluded: the view mapping never reads
+ * them, so a page never carries the heavy columns). */
+interface StateViewCols {
+    rid: number;
+    msgid: string;
+    part_num: number | null;
+    pos: number;
+    op_seq: number;
+    tokens: number;
+    type: string;
+    direction: string;
+    role: string | null;
+    ts: number | null;
+    bytes: string;
+}
+
 /** Direct read of the materialized live view (the serving fast path — no
  * replay). Throws EgressStateCorruptError on shape violations (a gap or
- * negative in the pos sequence). */
+ * negative in the pos sequence).
+ *
+ * #9127 (streaming rewrite): keyset-paged in pos order (idx_egress_state_pos)
+ * — the working set is walked a page at a time instead of one full-table
+ * SELECT; the projection carries the view columns only. The density check is
+ * unchanged: pos must be dense from 0. */
 export function egressStateView(db: SqliteDatabase, sessionId: string): EgressViewRow[] {
-    const rows = readStateRows(db, sessionId);
     const view: EgressViewRow[] = [];
-    for (const r of rows) {
-        if (r.pos !== view.length) {
-            throw new EgressStateCorruptError(sessionId, `state pos jumps from ${view.length} to ${r.pos} (msgid ${r.msgid})`);
+    let cursor = -1;
+    for (;;) {
+        const rows = db
+            .prepare(
+                `SELECT rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, bytes
+                   FROM egress_state
+                  WHERE session_id = ? AND pos > ?
+                  ORDER BY pos ASC
+                  LIMIT ?`,
+            )
+            .all(sessionId, cursor, EGRESS_STATE_PAGE) as unknown as StateViewCols[];
+        if (rows.length === 0) break;
+        for (const r of rows) {
+            if (r.pos !== view.length) {
+                throw new EgressStateCorruptError(sessionId, `state pos jumps from ${view.length} to ${r.pos} (msgid ${r.msgid})`);
+            }
+            const row: EgressViewRow = { rid: r.rid, msgid: r.msgid, tokens: r.tokens, type: r.type, bytes: r.bytes, direction: r.direction === "res" ? "res" : "req", opSeq: r.op_seq };
+            if (r.part_num !== null) row.partNum = r.part_num;
+            if (r.role !== null) row.role = r.role;
+            if (r.ts !== null) row.ts = r.ts;
+            view.push(row);
         }
-        const row: EgressViewRow = { rid: r.rid, msgid: r.msgid, tokens: r.tokens, type: r.type, bytes: r.bytes, direction: r.direction === "res" ? "res" : "req", opSeq: r.op_seq };
-        if (r.part_num !== null) row.partNum = r.part_num;
-        if (r.role !== null) row.role = r.role;
-        if (r.ts !== null) row.ts = r.ts;
-        view.push(row);
+        cursor = rows[rows.length - 1].pos;
+        if (rows.length < EGRESS_STATE_PAGE) break;
     }
     return view;
 }
@@ -1258,8 +1349,10 @@ function assertStateTwinOfFlow(db: SqliteDatabase, sessionId: string): void {
  * damaged COPY, it cannot repair the record). Returns the view. */
 export function egressRebuildState(db: SqliteDatabase, sessionId: string): EgressViewRow[] {
     return db.transaction(() => {
-        const view = egressStateAt(db, sessionId, Number.MAX_SAFE_INTEGER);
-        egressMaterializeState(db, sessionId, view, Date.now());
+        // #9127 (streaming rewrite): the paged replay + the per-live-row
+        // point-query materialization — no full egress_flow scan anywhere.
+        const view = egressStateAtPaged(db, sessionId, Number.MAX_SAFE_INTEGER);
+        egressMaterializeStatePaged(db, sessionId, view, Date.now());
         return view;
     });
 }
@@ -1289,13 +1382,6 @@ export function egressStateRead(db: SqliteDatabase, sessionId: string): EgressVi
     return rebuilt;
 }
 
-/** rid → pos over the session's materialized rows (the batch apply's
- * working index; a direct read replaces it after every transaction). */
-function posIndex(rows: StateRow[]): Map<number, number> {
-    const posOf = new Map<number, number>();
-    for (const r of rows) posOf.set(r.rid, r.pos);
-    return posOf;
-}
 
 /** Apply a VALIDATED op batch to the materialized state (7773: the state
  * takes the same ops the flow just took, in place — I inserts at the
@@ -1306,7 +1392,22 @@ function posIndex(rows: StateRow[]): Map<number, number> {
  * resolves; a failure here is a programming error and throws. Runs inside
  * the caller's write transaction. */
 function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[], stamped: EgressViewRow[], firstOpSeq: number, nowMs: number): void {
-    const posOf = posIndex(readStateRows(db, sessionId));
+    // #9127 (streaming rewrite): rid → pos by PK point lookup, fetched lazily
+    // per op — NO full egress_state scan to build the batch index (the old
+    // posIndex(readStateRows(...)) loaded the whole live view per append).
+    // The map caches only the rows this batch touches; every shift loop below
+    // keeps it consistent after each op (a row first fetched AFTER a shift
+    // reads its post-shift pos straight from the table).
+    const posOf = new Map<number, number>();
+    const posOfRid = (rid: number): number | undefined => {
+        if (!posOf.has(rid)) {
+            const row = db
+                .prepare("SELECT pos FROM egress_state WHERE session_id = ? AND rid = ?")
+                .get(sessionId, rid) as { pos: number } | undefined;
+            if (row !== undefined) posOf.set(rid, Number(row.pos));
+        }
+        return posOf.get(rid);
+    };
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
         // 2026-11-29: state rows carry the op_seq that produced their
@@ -1314,8 +1415,8 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
         // firstOpSeq, dense.
         const opSeq = firstOpSeq + i;
         if (op.type === "I") {
-            if (posOf.has(op.rid)) throw new EgressStateCorruptError(sessionId, `state apply: insert rid ${op.rid} already present`);
-            const at = op.after === null ? -1 : posOf.get(op.after);
+            if (posOfRid(op.rid) !== undefined) throw new EgressStateCorruptError(sessionId, `state apply: insert rid ${op.rid} already present`);
+            const at = op.after === null ? -1 : posOfRid(op.after);
             if (at === undefined && op.after !== null) throw new EgressStateCorruptError(sessionId, `state apply: insert anchor rid ${op.after} missing`);
             const pos = (at ?? -1) + 1;
             db.prepare("UPDATE egress_state SET pos = pos + 1 WHERE session_id = ? AND pos >= ?").run(sessionId, pos);
@@ -1327,8 +1428,8 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             for (const [k, p] of posOf) if (p >= pos) posOf.set(k, p + 1);
             posOf.set(op.rid, pos);
         } else if (op.type === "D") {
-            const s = posOf.get(op.start);
-            const e = posOf.get(op.end);
+            const s = posOfRid(op.start);
+            const e = posOfRid(op.end);
             if (s === undefined) throw new EgressStateCorruptError(sessionId, `state apply: delete start rid ${op.start} missing`);
             if (e === undefined) throw new EgressStateCorruptError(sessionId, `state apply: delete end rid ${op.end} missing`);
             if (s > e) throw new EgressStateCorruptError(sessionId, "state apply: delete range inverted");
@@ -1340,7 +1441,7 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
                 else if (p > e) posOf.set(k, p - span);
             }
         } else {
-            const pos = posOf.get(op.rid);
+            const pos = posOfRid(op.rid);
             if (pos === undefined) throw new EgressStateCorruptError(sessionId, `state apply: update target rid ${op.rid} missing`);
             const sets = ["bytes = ?", "created_at = ?", "op_seq = ?"];
             const params: unknown[] = [op.bytes, nowMs, opSeq];
@@ -1426,6 +1527,37 @@ export function egressAppendTurnBody(
  * history); applyOps below is now unused pending the streaming rewrite. */
 export function egressStateAt(db: SqliteDatabase, sessionId: string, x: number): EgressViewRow[] {
     throw new EgressFullTableLoadError(sessionId, `egressStateAt (full egress_flow replay up to op_seq ${x})`);
+}
+
+/** #9127 (streaming rewrite): the paged replacement for egressStateAt —
+ * the flow is walked with an op_seq keyset cursor (the PK) a page at a time,
+ * through the SAME applyRow the bulk replay used, with the SAME density
+ * invariant (#7574: op_seq dense from 1 — a jump throws). Memory is the
+ * replayed VIEW (the working set), not the table. Returns the view at op_seq
+ * x (x = MAX_SAFE_INTEGER: the whole flow). Throws EgressStateCorruptError
+ * exactly like the old replay. */
+export function egressStateAtPaged(db: SqliteDatabase, sessionId: string, x: number): EgressViewRow[] {
+    let view: EgressViewRow[] = [];
+    let prevSeq: number | null = null;
+    let cursor = 0;
+    for (;;) {
+        const rows = db
+            .prepare(
+                "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, direction FROM egress_flow WHERE session_id = ? AND op_seq > ? AND op_seq <= ? ORDER BY op_seq ASC LIMIT ?",
+            )
+            .all(sessionId, cursor, x, EGRESS_FLOW_PAGE) as unknown as FlowRow[];
+        if (rows.length === 0) break;
+        for (const row of rows) {
+            if (typeof row.op_seq !== "number" || (prevSeq !== null && row.op_seq !== prevSeq + 1)) {
+                throw new EgressStateCorruptError(sessionId, `op_seq jumps from ${String(prevSeq)} to ${String(row.op_seq)}`);
+            }
+            prevSeq = row.op_seq;
+            view = applyRow(sessionId, view, row);
+        }
+        cursor = rows[rows.length - 1].op_seq;
+        if (rows.length < EGRESS_FLOW_PAGE) break;
+    }
+    return view;
 }
 
 /** Fork (ruling 7439 裁定 B, 7773 shape): copy the parent's ENTIRE flow —
@@ -1581,4 +1713,49 @@ export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq
     // forbidden — stream/paginate instead. Original walk removed (git history);
     // applyRow below is now unused pending the streaming rewrite.
     throw new EgressFullTableLoadError(sessionId, "egressFlowWalkBack (full egress_flow walk)");
+}
+
+/** #9127 (streaming rewrite): the paged walk-back — same single pass, same
+ * answer, but the flow is read with an op_seq keyset cursor a page at a time
+ * instead of one full-table SELECT. The FIRST row that does not apply ends
+ * the healthy prefix (the row before it): applyRow validates before it
+ * mutates, so the view at the catch is exactly the view of the healthy
+ * prefix. Returns the newest healthy NON-EMPTY prefix (seq + view), or null
+ * when no non-empty healthy prefix exists. Non-corruption errors are
+ * rethrown (the consumer of this ladder DELETES rows — it must never run on
+ * a guess). */
+export function egressFlowWalkBackPaged(db: SqliteDatabase, sessionId: string): { seq: number; view: EgressViewRow[] } | null {
+    let view: EgressViewRow[] = [];
+    let prevSeq: number | null = null;
+    let lastGoodSeq = 0;
+    let cursor = 0;
+    for (;;) {
+        const rows = db
+            .prepare(
+                "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, direction FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC LIMIT ?",
+            )
+            .all(sessionId, cursor, EGRESS_FLOW_PAGE) as unknown as FlowRow[];
+        if (rows.length === 0) break;
+        for (const row of rows) {
+            try {
+                if (typeof row.op_seq !== "number" || (prevSeq !== null && row.op_seq !== prevSeq + 1)) {
+                    throw new EgressStateCorruptError(sessionId, `op_seq jumps from ${String(prevSeq)} to ${String(row.op_seq)}`);
+                }
+                prevSeq = row.op_seq;
+                view = applyRow(sessionId, view, row);
+                lastGoodSeq = row.op_seq;
+            } catch (err) {
+                if (!(err instanceof EgressStateCorruptError)) throw err;
+                // The row does not apply: the newest healthy prefix ends at
+                // the row before it (lastGoodSeq = 0 → nothing applied yet).
+                if (lastGoodSeq > 0 && view.length > 0) {
+                    return { seq: lastGoodSeq, view };
+                }
+                return null;
+            }
+        }
+        cursor = rows[rows.length - 1].op_seq;
+        if (rows.length < EGRESS_FLOW_PAGE) break;
+    }
+    return view.length > 0 ? { seq: lastGoodSeq, view } : null;
 }

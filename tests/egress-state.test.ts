@@ -33,10 +33,10 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import {
     egressAppendTurn,
     egressStateView,
-    egressStateAt,
+    egressStateAtPaged,
     egressFork,
-    egressMaterializeState,
-    egressFlowWalkBack,
+    egressMaterializeStatePaged,
+    egressFlowWalkBackPaged,
     egressStateRead,
     EgressStateCorruptError,
     EGRESS_SYSTEM_MSGID,
@@ -274,7 +274,7 @@ test("hard errors: missing anchor / missing or inverted endpoints / update targe
             seed(S);
             plant(H, S, op, 3, 2_000);
             assert.deepEqual(egressStateView(H.db, S).map((r) => r.msgid), ["a", "b"], `${S}: the intact view still serves`);
-            assert.throws(() => egressStateAt(H.db, S, Number.MAX_SAFE_INTEGER), (e: unknown) => corrupt(e, re), `${S}: the full replay reports the planted bad row`);
+            assert.throws(() => egressStateAtPaged(H.db, S, Number.MAX_SAFE_INTEGER), (e: unknown) => corrupt(e, re), `${S}: the full replay reports the planted bad row`);
         };
         planted("planted-anchor", { type: "I", direction: "req", rid: 3, msgid: "x", after: 99, tokens: 1, typeTag: "text", bytes: "h_x" }, /anchor rid 99 missing/);
         planted("planted-end", { type: "D", start: 1, end: 99 }, /delete end rid 99 missing/);
@@ -286,7 +286,7 @@ test("hard errors: missing anchor / missing or inverted endpoints / update targe
         // a GOOD op after a BAD op must not be masked: drop the bad row, replay OK
         H.db.prepare("DELETE FROM egress_flow WHERE session_id = 'planted-anchor' AND op_seq = 3").run();
         assert.deepEqual(egressStateView(H.db, "planted-anchor").map((r) => r.msgid), ["a", "b"]);
-        assert.deepEqual(egressStateAt(H.db, "planted-anchor", Number.MAX_SAFE_INTEGER).map((r) => r.msgid), ["a", "b"], "the full replay is healthy again once the bad row is gone");
+        assert.deepEqual(egressStateAtPaged(H.db, "planted-anchor", Number.MAX_SAFE_INTEGER).map((r) => r.msgid), ["a", "b"], "the full replay is healthy again once the bad row is gone");
     } finally {
         close(H);
     }
@@ -358,18 +358,18 @@ test("rollback: every point — from 0 up — stays reconstructible from egress_
         assert.equal(snapshots.get(6)![1].rid, 2, "the +U did not change m2's number");
         // the materialized view serves the current point byte-identically to
         // the full replay (state == replay(flow) after every write)
-        assert.deepEqual(egressStateView(H.db, S), egressStateAt(H.db, S, 6));
+        assert.deepEqual(egressStateView(H.db, S), egressStateAtPaged(H.db, S, 6));
         seedAppend(H.db, S, [
             { type: "I", direction: "req", rid: 6, msgid: "m6", after: 5, tokens: 6, typeTag: "text", bytes: "h_m6" },
         ], 11_000);
         const later = egressStateView(H.db, S);
-        assert.deepEqual(egressStateAt(H.db, S, 7), later, "a point after the last write");
+        assert.deepEqual(egressStateAtPaged(H.db, S, 7), later, "a point after the last write");
         // seq 0 = empty view
-        assert.deepEqual(egressStateAt(H.db, S, 0), []);
+        assert.deepEqual(egressStateAtPaged(H.db, S, 0), []);
         // the flow is append-only and holds the WHOLE history: every earlier
         // point reconstructs byte-for-byte from it (no base floor to stop at)
         for (const seq of [1, 2, 3, 4, 5, 6, 7]) {
-            assert.deepEqual(egressStateAt(H.db, S, seq), snapshots.has(seq) ? snapshots.get(seq) : later, `seq ${seq} reconstructs`);
+            assert.deepEqual(egressStateAtPaged(H.db, S, seq), snapshots.has(seq) ? snapshots.get(seq) : later, `seq ${seq} reconstructs`);
         }
     } finally {
         close(H);
@@ -612,7 +612,7 @@ test("append: a retired rid is never re-issued — an I reusing it is refused an
         ], 4_000);
         assert.equal(egressStateView(H.db, S).find((r) => r.msgid === "d")!.rid, 4, "+U does not change the number");
         // full replay stays in lock-step with the materialized view
-        assert.deepEqual(egressStateAt(H.db, S, Number.MAX_SAFE_INTEGER), egressStateView(H.db, S));
+        assert.deepEqual(egressStateAtPaged(H.db, S, Number.MAX_SAFE_INTEGER), egressStateView(H.db, S));
     } finally {
         close(H);
     }
@@ -803,7 +803,7 @@ test("#8949: the rebuild path (egressMaterializeState) carries the birth-I paylo
         ], 1_000);
         // rebuild from the flow (delete + re-materialize), exactly as recovery does
         const maxOp = (H.db.prepare("SELECT MAX(op_seq) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
-        egressMaterializeState(H.db, S, egressStateAt(H.db, S, maxOp), 2_000);
+        egressMaterializeStatePaged(H.db, S, egressStateAtPaged(H.db, S, maxOp), 2_000);
         const nulls = (H.db.prepare("SELECT COUNT(*) AS n FROM egress_state WHERE session_id = ? AND payload IS NULL").get(S) as { n: number }).n;
         assert.equal(nulls, 0, "the rebuild never writes a NULL payload");
         const a = JSON.parse((H.db.prepare("SELECT payload FROM egress_state WHERE session_id = ? AND rid = 1").get(S) as { payload: string }).payload);

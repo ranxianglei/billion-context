@@ -572,6 +572,7 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     PRIMARY KEY (session_id, op_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_egress_state_msgid ON egress_state (session_id, msgid);
+CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_type ON egress_flow (session_id, type);
@@ -850,6 +851,15 @@ export function migrateSchema(db: {
             db.exec("DROP INDEX IF EXISTS idx_egress_state_msgid");
             db.exec(EGRESS_STATE_DDL);
         });
+    }
+    // #9127 (streaming rewrite): the paged serving read walks egress_state in
+    // pos order (keyset: WHERE session_id = ? AND pos > ? ORDER BY pos LIMIT
+    // ?) — the pos index turns each page into an index range scan. PROBE-
+    // FIRST (the ccr discipline): a db that already carries the new-shape
+    // tables never re-runs EGRESS_STATE_DDL, so the index needs its own
+    // idempotent step here; a fresh db gets it from the DDL above.
+    if (egressCols.length > 0) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos)");
     }
     // #7577: the block lifecycle log — own probe (same discipline, no bump).
     // Usage event stream (owner ruling 2026-11-27): third table of the

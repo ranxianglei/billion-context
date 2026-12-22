@@ -66,7 +66,7 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, EgressFullTableLoadError, type EgressViewRow } from "./egress-state.js";
+import { egressMaterializeStatePaged, egressStateAtPaged, EGRESS_SYSTEM_MSGID, EgressFullTableLoadError, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
@@ -533,6 +533,9 @@ const UPDATE_BLOCK_STATE = `UPDATE egress_block_state SET op_seq = ?, flow_op_se
 const DELETE_BLOCK_STATE = `DELETE FROM egress_block_state WHERE session_id = ? AND block_id = ?`;
 const INSERT_BLOCK_FLOW = `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 
+// #9127 (streaming rewrite): keyset page size for the paged block replay.
+const EGRESS_BLOCK_PAGE = 512;
+
 /** The block table's OWN next op_seq: dense within egress_block_flow
  *  (dual-clock ruling — the flow number pool is NOT consulted). Must be read
  *  INSIDE the write transaction (#7574 discipline). */
@@ -888,6 +891,59 @@ function egressBlockReplayLegacy(
     return { blocks, kstate };
 }
 
+/** #9127 (streaming rewrite): the paged replacement for egressBlockReplay —
+ * the block flow is walked with an op_seq keyset cursor (the PK) a page at a
+ * time; the SAME density invariant and the SAME row handling as the legacy
+ * replay. Returns the LIVE block set AND the kstate sidecar from the last
+ * row (I/U/D) with op_seq <= x. */
+export function egressBlockReplayPaged(
+    db: SqliteDatabase,
+    sessionId: string,
+    x: number,
+): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
+    const blocks = new Map<string, EgressBlockSnapshot>();
+    let kstate: string | null = null;
+    let prevSeq = 0;
+    let cursor = 0;
+    for (;;) {
+        const rows = db
+            .prepare(
+                "SELECT op_seq, flow_op_seq, row_type, block_id, payload, kstate_json FROM egress_block_flow WHERE session_id = ? AND op_seq > ? AND op_seq <= ? ORDER BY op_seq ASC LIMIT ?",
+            )
+            .all(sessionId, cursor, x, EGRESS_BLOCK_PAGE) as unknown as EgressBlockRow[];
+        if (rows.length === 0) break;
+        for (const row of rows) {
+            // Dual clocks: the block table numbers itself — its own op_seq
+            // must be dense (1,2,3,…). A gap means a missing row
+            // (corruption); the block flow is append-only with no row
+            // deletion, so the prefix is always complete.
+            if (row.op_seq !== prevSeq + 1) {
+                throw new EgressBlockCorruptError(sessionId, `op_seq jumps from ${prevSeq} to ${row.op_seq}`);
+            }
+            prevSeq = row.op_seq;
+            if (row.kstate_json !== null) kstate = row.kstate_json;
+            if (row.row_type === "I") {
+                if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no block_id`);
+                if (blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `duplicate block ${row.block_id} at op_seq=${row.op_seq}`);
+                blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
+            } else if (row.row_type === "U") {
+                if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `update at op_seq=${row.op_seq} has no block_id`);
+                if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `update target ${row.block_id} missing at op_seq=${row.op_seq}`);
+                blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
+            } else if (row.row_type === "D") {
+                if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `delete at op_seq=${row.op_seq} has no block_id`);
+                if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `delete target ${row.block_id} missing at op_seq=${row.op_seq}`);
+                blocks.delete(row.block_id);
+            } else {
+                throw new EgressBlockCorruptError(sessionId, `unknown row_type ${String(row.row_type)} at op_seq=${row.op_seq}`);
+            }
+        }
+        cursor = rows[rows.length - 1].op_seq;
+        if (rows.length < EGRESS_BLOCK_PAGE) break;
+    }
+    return { blocks, kstate };
+}
+
 /** Point fork (#7577 D5, dual-clock ruling): wm is a FLOW watermark
  *  (egress_flow's op_seq space). Copy the parent's egress op logs with
  *  op_seq <= wm and the block op logs with flow_op_seq <= wm (the pointer
@@ -973,9 +1029,11 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         // wm — e.g. a message a later D removed, or a block whose terminal
         // row is past wm).
         const nowMs = Date.now();
-        egressMaterializeState(db, toSessionId, egressStateAt(db, toSessionId, wm), nowMs);
+        // #9127 (streaming rewrite): the paged replay + per-live-row
+        // materialization — no full-table load on the true point-fork path.
+        egressMaterializeStatePaged(db, toSessionId, egressStateAtPaged(db, toSessionId, wm), nowMs);
         const blockX = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_block_flow WHERE session_id = ? AND flow_op_seq <= ?").get(toSessionId, wm) as { m: number }).m;
-        const blockReplay = egressBlockReplay(db, toSessionId, blockX);
+        const blockReplay = egressBlockReplayPaged(db, toSessionId, blockX);
         let pos = 0;
         for (const [blockId, snapshot] of blockReplay.blocks) {
             const last = db.prepare("SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ? AND block_id = ? AND flow_op_seq <= ? ORDER BY op_seq DESC LIMIT 1").get(toSessionId, blockId, wm) as { op_seq: number; flow_op_seq: number } | undefined;

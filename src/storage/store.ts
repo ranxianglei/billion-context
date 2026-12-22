@@ -29,13 +29,13 @@ import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { hydrateSlimCcrStore } from "./slim.js";
 import {
     egressAppendTurn,
-    egressStateAt,
-    egressFlowWalkBack,
+    egressStateAtPaged,
+    egressFlowWalkBackPaged,
     egressStateRead,
     egressStateView,
     egressRowHighWater,
     egressFork,
-    egressMaterializeState,
+    egressMaterializeStatePaged,
     egressMessageHighWater,
     EgressStateCorruptError,
     EgressFullTableLoadError,
@@ -49,7 +49,7 @@ import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import {
     diffBlockSet,
     egressBlockAppend,
-    egressBlockReplay,
+    egressBlockReplayPaged,
     egressBlockView,
     egressPointFork,
     serializeKstateResidual,
@@ -3067,7 +3067,7 @@ export class UnifiedStore {
     /** Rollback reconstruction at any op_seq (full history from 0 — there
      *  is no base row). */
     egressStateViewAt(sessionId: string, logSeq: number): EgressViewRow[] {
-        return egressStateAt(this.db, sessionId, logSeq);
+        return egressStateAtPaged(this.db, sessionId, logSeq);
     }
 
     // ── egress_debug (wire evidence table, 2026-11-29 owner ruling; renamed
@@ -3112,7 +3112,7 @@ export class UnifiedStore {
      *  the newest healthy NON-EMPTY prefix (seq + view), or null when no
      *  non-empty healthy prefix exists. */
     egressFlowWalkBack(sessionId: string): { seq: number; view: EgressViewRow[] } | null {
-        return egressFlowWalkBack(this.db, sessionId);
+        return egressFlowWalkBackPaged(this.db, sessionId);
     }
 
     /** Renumber (2026-11-25, egress-plane.md §10): the client's raw system
@@ -3248,7 +3248,7 @@ export class UnifiedStore {
     egressStateTruncateAfter(sessionId: string, opSeq: number): number {
         return this.db.transaction(() => {
             const b = this.db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sessionId, opSeq);
-            egressMaterializeState(this.db, sessionId, egressStateAt(this.db, sessionId, opSeq), Date.now());
+            egressMaterializeStatePaged(this.db, sessionId, egressStateAtPaged(this.db, sessionId, opSeq), Date.now());
             return Number(b.changes);
         });
     }
@@ -3323,7 +3323,7 @@ export class UnifiedStore {
      *  flow watermark), plus the kstate sidecar from the last row at/before
      *  x. */
     egressBlockReplay(sessionId: string, x: number): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
-        return egressBlockReplay(this.db, sessionId, x);
+        return egressBlockReplayPaged(this.db, sessionId, x);
     }
 
     /** The block table's own op_seq high-water (dual clocks — diagnostic
