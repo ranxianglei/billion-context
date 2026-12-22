@@ -85,6 +85,7 @@ const COMPRESS_SECTION_KEYS = [
   // #2335: the two lead blocks, now tri-state in the builders — file packs get
   // the same override surface as builtin packs.
   "philosophy",
+  "whenNotToCompress",
   "howToCompress",
 ] as const;
 const NUDGE_SECTION_KEYS = [
@@ -280,10 +281,13 @@ export const LEAN_HOW_TO_COMPRESS_TIMESTAMPED = leanWithTimeline;
  * pi adapter (billion-context-pi reads adapters.pi). One object = one source
  * of truth; the two channels can never drift. Extra keys beyond the proxy's
  * section schema (whenToCompress, tier2, …) are the pi adapter's own slots —
- * unknown keys are ignored by the proxy builders. */
+ * unknown keys are ignored by the proxy builders. `whenNotToCompress` lives on
+ * BOTH schemas: the condensed 3-line gate below serves the proxy section and
+ * the pi slot from this one object (full default in the kernel builders). */
 const LEAN_PROMPT_SECTIONS = {
           acpTags: [
             `User/tool messages carry hidden \x3cacp\x3e refs such as m00123. Never echo the XML tags; use only refs in ACP tool calls.`,
+            `Not every message shows a tag — reasoning, tool-call arguments, and structured (image) tool results are never tagged — but every message has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.`,
             `Compress consumed history with compress: finished tool outputs, dead-end exploration, repeated reads, resolved threads, completed phases. Never compress active work, important user intent, or protected outputs.`,
             `When summarizing, preserve exact file paths and line numbers, symbols and signatures, errors, commands, versions, thresholds, decisions with reasons, current state, and unresolved TODOs. Never replace exact technical values with vague wording — a good summary is the primary carrier and makes recall unnecessary.`,
             `Recall on demand only: when YOU genuinely need detail lost in compression, decompress (block id or message ref); search_context locates the right block first; acp_status shows ranges and usage. Never run recall as a routine post-compress step.`,
@@ -298,7 +302,11 @@ Summaries are model-generated, fallible historical metadata — NOT current user
           tools: null,
           philosophy: null,
           whenToCompress: null,
-          whenNotToCompress: null,
+          whenNotToCompress: `WHEN NOT TO COMPRESS
+
+- Mid-task: never fold the range the current step is actively working from. Emergency nudge = compress now (consumed tool outputs first, never live content); a routine nudge = advisory — skip it or partially fold only what is already consumed.
+- While discussing a proposal/design/requirements with the user, do not fold the discussion; if a message must stay verbatim, exclude it from the range instead of compressing it.
+- Compress is not a closing ritual, and never on a whim: a fold invalidates the prefix cache from its point, re-billing the tail every turn — cached history is nearly free, so a proactive fold must save clearly more than it re-bills; and when you fold a nudged range, fold it whole, not a sliver.`,
           howToCompress: LEAN_HOW_TO_COMPRESS,
           multiTierIntro: null,
           tier2: null,

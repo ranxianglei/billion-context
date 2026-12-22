@@ -52,12 +52,13 @@ import {
     readProxyInstanceFile,
     readStartingMarker,
     removeStartingMarker,
+    sessionsDirsDiffer,
     SPAWN_FINGERPRINT_ENV,
     writeZonePort,
     type ProxyInstanceFile,
     type ProxyStartingMarker,
 } from "./instance.js";
-import { stateDir } from "./paths.js";
+import { dataDirName, sessionsDir, stateDir } from "./paths.js";
 import { TWIN_ADOPT_EXIT_CODE } from "./listen-policy.js";
 import { tcpConnectable } from "./liveness.js";
 import { selfPackageRoot, isBiliPiEntry, ompPluginLoadedFrom, dshNativeInstalled, claudeNativeInstalled, piPackageStrings } from "./plugin-install.js";
@@ -479,12 +480,12 @@ export interface DiscoveredRoutes {
 
 export function resolveCaCertPath(env: NodeJS.ProcessEnv): string {
     const base = env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share");
-    return path.join(base, "billion-context", "ca", "root-ca.pem");
+    return path.join(base, dataDirName(), "ca", "root-ca.pem");
 }
 
 export function resolveCombinedCaPath(env: NodeJS.ProcessEnv): string {
     const base = env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share");
-    return path.join(base, "billion-context", "ca", "combined-ca.pem");
+    return path.join(base, dataDirName(), "ca", "combined-ca.pem");
 }
 
 export function extractDomains(upstreams: string[]): string[] {
@@ -4206,6 +4207,12 @@ function instanceShapeMismatch(inst: ProxyInstanceFile, opts: LaunchOptions, for
     // #2905: a foreign DECLARED lane is attachable only when the operator
     // listed it in native.attachLanePriority — isolation by default (#1225/#1232).
     if (opts.lane !== undefined && inst.lane !== undefined && inst.lane !== opts.lane && !foreignLanes.includes(inst.lane)) return "lane-mismatch";
+    // #7861: store identity is shape. Per-config `sessions.dir` (#7804) lets
+    // two same-shape peers serve DIFFERENT stores — riding one would write
+    // this client's sessions (and its subagents') into the other's directory.
+    // Pre-#5046 markers record no dir → "not proven apart" → attach stays
+    // allowed (same conservative rule as the #394/#5046 warning in instance.ts).
+    if (inst.sessionsDir !== undefined && sessionsDirsDiffer(sessionsDir(), inst.sessionsDir)) return "sessions-dir-mismatch";
     if (inst.host !== opts.host || inst.passthrough !== resolveRecordedPassthrough(opts.passthrough)) return "host-or-passthrough-mismatch";
     // #3436: each cell wants what a spawned child will RECORD, not the raw
     // caller input — the child records loadOptions' gated mitm tier and the
@@ -5944,6 +5951,28 @@ export async function ensureProxyRunning(
         sleepImpl,
     );
 
+    // #8002: the last gate before the spawn ladder — hosts without real child
+    // processes (e.g. the iOS dsh runtime's child_process simulation layer)
+    // make a spawn FATAL TO THE HOST: the shim's simulated stdin pipe throws
+    // ENXIO asynchronously inside its own stream internals, an
+    // uncaughtException no try/catch around spawn() can reach, which kills
+    // the engine and trips the host's safe mode. A spawn is never the right
+    // answer on such a host: when the user declared "my proxies are
+    // external" (attachExternal), every attach alternative above is
+    // exhausted — refuse the spawn with an actionable error instead. Every
+    // native lane's bootstrap catch degrades to passthrough + warn + a
+    // periodic recovery retry, which re-probes and attaches the moment an
+    // external proxy appears. Default (unset) behavior is untouched: the
+    // gate only fires behind the explicit opt-in.
+    if (attachExternal) {
+        throw new Error(
+            `bili: native.attachExternal=true (or BILI_NATIVE_ATTACH_EXTERNAL=1) but no attachable bili proxy instance exists — ` +
+                `attach-only mode refuses to spawn a session-owned proxy (on hosts without real child processes a spawn can crash the host itself). ` +
+                `Start an external proxy (e.g. bili start) and this lane will attach to it on its next retry; until then model traffic goes direct (uncompressed). ` +
+                `Remove the setting to allow a session-owned spawn again.`,
+        );
+    }
+
     // #407: no probe-release-rebind. The child binds the preferred port
     // itself and retries on EADDRINUSE, reporting the real origin through
     // the instance file via this launchToken.
@@ -7390,7 +7419,7 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
         const usesProxyEnv = routes.httpsDomains.length > 0 || routes.httpEnvRoutes.length > 0;
         env = usesProxyEnv ? stripInheritedProxy(process.env) : stripInternalLauncherChannels(process.env);
         env.BILLION_CONTEXT_PROXY = origin;
-        env.DEEPSEEK_BASE_URL = wrapUpstream(origin, "https://api.deepseek.com");
+        env.DEEPSEEK_BASE_URL = wrapUpstream(origin, "https://api.deepseek.com/anthropic");
         if (usesProxyEnv) {
             const caBundle = resolveCombinedCaPath(process.env);
             env.HTTPS_PROXY = origin;

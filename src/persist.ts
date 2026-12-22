@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 const { join } = path;
 import { StateStore, flatFileNameFor, type PersistedEnvelope, type StateStoreCodec } from "acp-kernel/persist";
 import type { BiliMessage } from "acp-kernel/wire";
-import { sessionsDir } from "./paths.js";
+import { sessionsDir, sessionsDirRelocated } from "./paths.js";
 import {
     persistEnabled as knobPersistEnabled,
     persistZstdEnabled as knobPersistZstdEnabled,
@@ -25,6 +26,7 @@ import {
     fileStorageWalJournalSizeLimit,
     fileStorageBackend,
     fileStorageMysqlDsn,
+    egressPlaneGateOn,
 } from "./knobs.js";
 import { log as loggerLog } from "./logger.js";
 import { recordRequestedMode } from "./storage/runtime-status.js";
@@ -39,14 +41,13 @@ import { restampRefsToLedger, restampContentStore } from "acp-kernel";
 import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
-import { featureEnabled } from "./rollout.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
 import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
 import { contentStoreOf } from "./store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
-import { currentContextObservation, canonicalJson, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW } from "./cache-ledger.js";
+import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
 
 /**
  * On-disk persistence for proxy sessions.
@@ -1426,11 +1427,11 @@ export class SessionStore {
                 // instead of a rollback through viewFor.
                 if (!importedNewer && dbAt !== null && payload.savedAt > dbAt) {
                     this.log("warn", `[persist] newer envelope for ${id} (savedAt ${payload.savedAt}) could not be imported — serving the envelope view, unified row kept at ${dbAt}`);
-                    return buildSession(payload);
+                    return this.withEgressUsageReplay(buildSession(payload));
                 }
-                return buildSession(viewToRecord(view));
+                return this.withEgressUsageReplay(buildSession(viewToRecord(view)));
             }
-            return buildSession(payload);
+            return this.withEgressUsageReplay(buildSession(payload));
         }
         return buildSession(payload);
     }
@@ -2029,6 +2030,41 @@ export class SessionStore {
         // no collision), exactly like pre-alignment master. Envelope-only
         // loads (no rows) skip honestly via the guard inside.
         this.logColdLoad(id, "unified store", session, record.savedAt);
+        return this.withEgressUsageReplay(session);
+    }
+
+    /** Egress usage plane (8th egress table): a cold-loaded egress-on
+     *  session whose in-memory cache ledger is EMPTY (fresh process; a
+     *  7+1-table instance has no envelope ledger) is rebuilt from the
+     *  egress_usage event stream — the ledger's own recordCacheSample /
+     *  pushFold re-run, so the output is byte-identical to the live run
+     *  (modulo the documented seam-observation boundary). A restored
+     *  non-empty envelope ledger (legacy 19-table mode) wins over the
+     *  stream. Best-effort: a damaged stream starts an empty ledger with a
+     *  warn — the load never fails on analytics. */
+    private withEgressUsageReplay(session: Session): Session {
+        if (session.metadata?.["egressAuthority"] !== true) return session;
+        if (!cacheLedgerIsEmpty(session)) return session;
+        const st = this.egressOpLogStore();
+        if (!st) return session;
+        try {
+            const rows = st.egressUsageRows(session.id);
+            if (rows.length === 0) return session;
+            const events: Array<{ type: "M" | "S" | "F"; at: number; payload?: unknown }> = [];
+            for (const r of rows) {
+                let payload: unknown;
+                try {
+                    payload = r.rowType === "M" ? undefined : JSON.parse(r.payloadText);
+                } catch {
+                    continue;
+                }
+                events.push({ type: r.rowType, at: r.at, payload });
+            }
+            const n = rebuildCacheLedgerFromUsageEvents(session, events);
+            this.log("info", `[persist] rebuilt the cache ledger for ${session.id} from the egress_usage stream (${n.lines} line(s), ${n.folds} fold(s))`);
+        } catch (err) {
+            this.log("warn", `[persist] egress usage replay failed for ${session.id} (${err instanceof Error ? err.message : String(err)}) — serving an empty ledger; new samples book fresh from this load`);
+        }
         return session;
     }
 
@@ -2445,6 +2481,96 @@ export class SessionStore {
             return this.shadow.listSessionIds();
         } catch {
             return null; // sidecar degraded mid-call: treat as unavailable
+        }
+    }
+
+    async listSubLanesAfterAsync(rawId: string, afterUpdatedAt: number): Promise<{ sessionId: string; updatedAt: number; blocks: number }[]> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return [];
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.listSubLanesAfterAsync(rawId, afterUpdatedAt);
+        } catch {
+            return [];
+        }
+    }
+
+    async tailMessageIdentitiesAsync(sessionId: string, limit: number): Promise<{ msgId: string; identity: string }[]> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return [];
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.tailMessageIdentitiesAsync(sessionId, limit);
+        } catch {
+            return [];
+        }
+    }
+
+    async sessionUpdatedAtAsync(sessionId: string): Promise<number | null> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.sessionUpdatedAtAsync(sessionId);
+        } catch {
+            return null;
+        }
+    }
+
+    /** #8212 lane-ownership probe for the legacy-fork-adopt gate: true when
+     *  the session has an "inc:"-prefixed session_ext key (the incremental
+     *  lane consumes its messages table positionally). */
+    async isIncrementalLaneOwnedAsync(sessionId: string): Promise<boolean> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return false;
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.isIncrementalLaneOwnedAsync(sessionId);
+        } catch {
+            return false;
+        }
+    }
+
+    /** #8206: read-only full Session load for orphaned legacy-lane adoption.
+     *  Never schedules a save, never mutates the legacy lane's files/rows,
+     *  and never triggers cold-load heartbeat bookkeeping on the source id. */
+    async loadReadOnlyAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Promise<Session | null> {
+        if (!this.enabled) return null;
+        if (this.shadow?.readsUnified) {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            const view = this.shadow.isAsyncBackend
+                ? await this.shadow.viewForAsync(id)
+                : this.loadUnified(id);
+            if (view) {
+                const session = buildSession(viewToRecord(view));
+                if (!session.contentStore) {
+                    const ccr = this.contentStoreById(id, session.meta);
+                    if (ccr) session.contentStore = ccr;
+                }
+                return session;
+            }
+        }
+        const prevSource = this.sourceFiles.get(id);
+        const envelope = this.loadEnvelope(id, meta);
+        if (prevSource === undefined) this.sourceFiles.delete(id);
+        else this.sourceFiles.set(id, prevSource);
+        if (!envelope) return null;
+        const session = buildSession(envelope.payload);
+        if (!session.contentStore) {
+            const ccr = this.contentStoreById(id, session.meta);
+            if (ccr) session.contentStore = ccr;
+        }
+        return session;
+    }
+
+    /** #8206: reset per-id persistence caches before saving an adopted legacy
+     *  lane under its raw key so the next save performs a clean full ingest. */
+    prepareForLegacyLaneAdoption(rawId: string): void {
+        this.ownCommit.delete(rawId);
+        this.durabilityArms.delete(rawId);
+        this.durableRevision.delete(rawId);
+        if (this.shadow && !this.shadow.stats.disabled) {
+            try {
+                this.shadow.clearIngestWatermark(rawId);
+            } catch {
+                // best-effort: full ingest fallback still handles watermark misses
+            }
         }
     }
 
@@ -3412,7 +3538,7 @@ export class SessionStore {
      *  rollback resumes normal ingest at once. The JSON envelope (where
      *  active) keeps flowing — only the unified legs are skipped. */
     private egressProjectionFrozen(session: Session): boolean {
-        return session.metadata?.["egressAuthority"] === true && featureEnabled("egressPlane");
+        return session.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
     }
 
     /** #3397 (PR #6326): durability-before-render — make a session's unified-index
@@ -4580,6 +4706,7 @@ function buildSession(parsed: PersistedSession): Session {
         // freshness, and eviction ordering). Consumers that need "has this
         // session been used since boot" read the restored flag.
         lastSeen: parsed.savedAt ?? Date.now(),
+        persistedSavedAt: parsed.savedAt,
         restored: true,
         // #1343: arm the reload reconcile for the first request of THIS
         // process — getSession() clears `restored` before prepare runs, so
@@ -4683,8 +4810,56 @@ export function storageStatusLabel(): string {
         : "storage: full (unified-first reads, dual-write)";
 }
 
+/** #8167: the 2026-12-02 incident was a targeted `node --test` run (no
+ *  tests/preload-test-env.mjs hermetic layer) whose in-process proxies opened
+ *  the host's LIVE production index.db next to the running proxy — the
+ *  inherited XDG environment made sessionsDir() point at production. This
+ *  replaces only the bare ambient-XDG fallback, and only inside a node --test
+ *  child process whose entry IS a test file (the runner sets NODE_TEST_CONTEXT
+ *  and argv[1] is the test file itself; spawned bili children have argv[1] =
+ *  dist/index.js and are untouched). An explicit channel (BILI_SESSIONS_DIR /
+ *  config sessions.dir / opts.dir) still wins — same layering as
+ *  tests/preload-test-env.mjs (#5107). One throwaway root per test process:
+ *  node --test gives every file its own process, so files never collide; OS
+ *  tmp cleanup discards the root. XDG_DATA_HOME pointing INSIDE the OS temp
+ *  dir also stands the guard down: tests that point XDG at their own mkdtemp
+ *  home (the standard self-isolation pattern, e.g. the #4804/#2180
+ *  web-sessions families) place the store DELIBERATELY, and those placements
+ *  must resolve as-is — the guard exists only for the AMBIENT inherited
+ *  root (a profile data dir under $HOME / %LOCALAPPDATA%), which is the
+ *  incident's vector. */
+let testRunnerStoreDir: string | undefined;
+function inTestRunnerTestFile(): boolean {
+    if (process.env.NODE_TEST_CONTEXT === undefined) return false;
+    const entry = process.argv[1];
+    if (entry === undefined) return false;
+    const base = path.basename(entry);
+    return base.endsWith(".test.ts") || base.endsWith(".test.mjs") || base.endsWith(".test.js") || base.endsWith(".test.cjs");
+}
+/** #8167: true when the ambient XDG data root is itself a throwaway temp
+ *  placement (see the guard note above) — the default sessions dir then
+ *  resolves as-is instead of being diverted. */
+function ambientXdgUnderTemp(): boolean {
+    const xdg = process.env.XDG_DATA_HOME;
+    if (xdg === undefined || xdg === "") return false;
+    const base = os.tmpdir();
+    return xdg === base || xdg.startsWith(base + path.sep);
+}
+function ensureTestRunnerStoreDir(): string {
+    if (testRunnerStoreDir === undefined) {
+        const root = mkdtempSync(path.join(os.tmpdir(), "bili-test-store-"));
+        testRunnerStoreDir = path.join(root, "sessions");
+        mkdirSync(testRunnerStoreDir, { recursive: true });
+    }
+    return testRunnerStoreDir;
+}
 function defaultDir(): string {
+    if (inTestRunnerTestFile() && !sessionsDirRelocated() && !ambientXdgUnderTemp()) return ensureTestRunnerStoreDir();
     return sessionsDir();
+}
+/** #8167 test seam: the guard's decision, for the unit truth table. */
+export function _defaultDirForTest(): { guard: boolean; dir: string } {
+    return { guard: inTestRunnerTestFile() && !sessionsDirRelocated() && !ambientXdgUnderTemp(), dir: defaultDir() };
 }
 
 function defaultDebounce(): number {

@@ -26,6 +26,8 @@ import {
 } from "./turn-integrity.js";
 import type { IntegrityPre } from "./turn-integrity.js";
 import { adjustBoundariesForReasoningPairs } from "./reasoning-pairs.js";
+import { classifyTurnMessages } from "./turn-anchors.js";
+import { defaultCountTokens } from "./tokenize.js";
 import {
   adjustBoundariesForToolPairs,
   buildToolPairExtremes,
@@ -80,8 +82,10 @@ export interface UnitProjectionInput {
   warnings?: string[];
   /** #5337 option A: per-pass O(n) derivations shared by every unit screened
    *  against the SAME (messages, state, config) triple — build once with
-   *  {@link buildProjectionShared}. Omitted callers (the single-shot
-   *  apply/report paths) compute inline exactly as before. */
+   *  {@link buildProjectionShared}. #8434: screen, report AND apply all pass
+   *  it now, so the turn-aligned classification cannot drift between the
+   *  advertise and execute sides; the inline fallbacks below remain for
+   *  standalone projections only. */
   shared?: ProjectionShared;
   /** #5789 recovery ladder (internal): nested block ids kept ACTIVE even
    *  though they sit inside the span — the merge proceeds without consuming
@@ -111,6 +115,9 @@ export interface UnitProjection {
   skippedCarrierIds: string[];
   nestedBlockIds: string[];
   consumedBlockIds: string[];
+  /** #7770: nested active blocks at a HIGHER tier than the fold target that
+   *  the auto-split kept active and uncovered (see the strip above). */
+  boundaryKeptBlockIds: string[];
   effectiveMessageIds: Set<string>;
   directMessageIds: string[];
   filteredIds: string[];
@@ -269,6 +276,42 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       for (const id of consumed.effectiveMessageIds)
         effectiveMessageIds.add(id);
     }
+  }
+
+  // #7770: mixed-tier ranges auto-split at tier boundaries. Nested blocks
+  // HIGHER than targetTier are not consumed (distillation needs same-tier
+  // siblings) and must not be RE-COVERED either: their raw span is still in
+  // the host's message array (full-log hosts re-send it), so the raw range
+  // union above re-registered every one of their ids into the new block.
+  // Result on master: two active blocks owning the same ids, two adjacent
+  // summaries for one stretch of history, the no-overlapping-active-siblings
+  // invariant broken with no self-heal. Strip their coverage instead — the
+  // kept block stays active and its summary stays resident (its ids are in
+  // preExistingCoverage, so nothing is lost), and the new block covers only
+  // the target-tier portion of the range. The soft-withdrawal style (warn,
+  // never error) matches the integrity gate's "Withdrew ..." receipts; hard
+  // refusals stay reserved for protected-zone splits.
+  const boundaryKeptBlockIds = resolved.nestedBlockIds.filter((id) => {
+    if (input.excludeNestedBlockIds?.has(id)) return false;
+    const block = blockById(input.state, id);
+    return block?.active === true && block.tier > targetTier;
+  });
+  if (boundaryKeptBlockIds.length > 0) {
+    for (const keptId of boundaryKeptBlockIds) {
+      const kept = blockById(input.state, keptId);
+      if (!kept) continue;
+      for (const id of kept.effectiveMessageIds)
+        effectiveMessageIds.delete(id);
+    }
+    const keptDesc = boundaryKeptBlockIds
+      .map(
+        (id) => `${id} (tier ${blockById(input.state, id)?.tier ?? "?"})`,
+      )
+      .join(", ");
+    const singular = boundaryKeptBlockIds.length === 1;
+    warnings.push(
+      `Auto-split at tier boundary: ${keptDesc} ${singular ? "sits" : "sit"} inside ${input.startRef}..${input.endRef} at a higher tier than the fold target (tier ${targetTier}) — ${singular ? "it stays" : "they stay"} active and ${singular ? "is" : "are"} NOT re-covered; the new block covers only the range's tier-${targetTier} content. To distill ${singular ? "it" : "them"} further, merge ${singular ? "it" : "each"} with same-tier block(s).`,
+    );
   }
 
   const directMessageIds = [...effectiveMessageIds].filter(
@@ -830,6 +873,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       skippedCarrierIds,
       nestedBlockIds: [...resolved.nestedBlockIds],
       consumedBlockIds,
+      boundaryKeptBlockIds,
       effectiveMessageIds,
       directMessageIds,
       filteredIds,
@@ -881,6 +925,10 @@ export interface ProjectionShared {
   toolPairExtremes: Map<string, [number, number]>;
   /** Last visible user anchor (drives the #3953 truncation warning note). */
   anchorMessage: CoreMessage | undefined;
+  /** #8432 turn-aligned: raw ids of mid-turn user appends ("steers") —
+   *  carved from fold ranges like protected exchanges. Undefined when
+   *  turnAligned is off (zero cost on the default path). Immutable. */
+  turnSteers?: ReadonlySet<string>;
   /** Per-message inputs of computeIntegrityWithdrawals (#684 gate). */
   integrityPre: IntegrityPre;
   /** Index spans [start..end] of every active block's effectiveMessageIds
@@ -896,6 +944,7 @@ export function buildProjectionShared(
   messages: CoreMessage[],
   state: CompressionState,
   config: Config,
+  countTokens: (text: string) => number = defaultCountTokens,
 ): ProjectionShared {
   const liveCarrierIds = new Set<string>();
   for (const message of messages) {
@@ -917,6 +966,7 @@ export function buildProjectionShared(
     }
   }
   const byId = buildIndexByMessageId(messages);
+  const covered = coveredMessageIds(state);
   return {
     byId,
     liveCarrierIds,
@@ -926,9 +976,17 @@ export function buildProjectionShared(
     baseProtectedCallIds,
     pairByCallId: buildPairMap(messages),
     toolPairExtremes: buildToolPairExtremes(messages),
-    anchorMessage: lastUserAnchor(messages, coveredMessageIds(state), config),
+    anchorMessage: lastUserAnchor(messages, covered, config),
     integrityPre: buildIntegrityPre(messages),
     blockSpans: buildBlockIndexSpans(state, byId),
+    // #8432: one classification per projection pass. Screen, report AND
+    // apply all build it here from the same real covered set + production
+    // estimator (#8434 Findings A/B); the ?? fallback in
+    // filterProtectedToolMessages is a defensive last resort only.
+    turnSteers:
+      config.turnAligned === true
+        ? classifyTurnMessages(messages, covered, config, countTokens).steers
+        : undefined,
   };
 }
 
@@ -1264,6 +1322,24 @@ function filterProtectedToolMessages(
       protectedCallIds.has(msg.toolCallId)
     ) {
       removedIds.add(id);
+    }
+  }
+
+  // #8432 turn-aligned: mid-turn appends ("steers") carve exactly like
+  // protected exchanges — span-safe, stay visible, never folded. Turn
+  // ANCHORS are NOT carved here: they are soft-zone members and the range-
+  // level #3953 truncation (protectedMessageIds) keeps them out of ranges
+  // before this gate runs. All projection passes (screen, report, apply)
+  // classify from the SAME real covered set via buildProjectionShared
+  // (#8434 Finding B — an empty covered set can disagree across a fold);
+  // the inline empty-covered fallback below is a defensive last resort for
+  // callers that bypass shared entirely.
+  if (config.turnAligned === true) {
+    const steers =
+      shared?.turnSteers ??
+      classifyTurnMessages(messages, new Set<string>(), config).steers;
+    for (const id of directMessageIds) {
+      if (steers.has(id)) removedIds.add(id);
     }
   }
 

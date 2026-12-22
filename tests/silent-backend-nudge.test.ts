@@ -82,10 +82,18 @@ function msgsOf(raw: string): Array<{ role?: string; content?: unknown }> {
     }
 }
 
-// Same shape as fork-nudge-trigger.test.ts: 7 OLD code-heavy messages (~5.5k
-// chars each) + 5 tiny recent ones. Char-count upper bound ≈ 54k/60k ≈ 90% of
-// the window (over-limit for decideNudge), optimistic chars/4 estimate well
-// under it (preflight stays silent).
+// Same shape as fork-nudge-trigger.test.ts: 6 OLD code-heavy messages (~7.6k
+// chars each) + 6 tiny recent ones. The recorded estimate drives tokenCount
+// for silent backends (#728), so the payload must sit BETWEEN the kernel's
+// two bands with real margin on both sides: the turn-1 estimate (char-count
+// upper bound + system/tools tokens ≈ 49k/60k ≈ 82% of the window) must stay
+// UNDER the 95% truncate gate (kernel truncate.threshold) — a payload sitting
+// on the gate lets any prompt growth (e.g. #8326's +191-token summary rule)
+// tip an early turn into emergency truncation, whose post-truncation estimate
+// then falls under the 75% pressure band and silences the nudge; the turn-3
+// estimate (≈ 57k) must stay OVER the 75% pressure band (45k) so the nudge
+// still injects. The optimistic chars/4 estimate stays well under it
+// (preflight stays silent).
 const LINE = (i: number) =>
     `const handler_${i} = (req: Request, res: Response) => { res.status(200).json({ status: "ok", id: ${i}, ts: Date.now() }); };`;
 const HEAVY = (i: number) => `CODE_${i}_` + LINE(i).repeat(62);
@@ -93,7 +101,7 @@ const HEAVY = (i: number) => `CODE_${i}_` + LINE(i).repeat(62);
 function baseConversation(): Array<{ role: string; content: string }> {
     const msgs: Array<{ role: string; content: string }> = [];
     for (let i = 0; i < 12; i++) {
-        msgs.push({ role: i % 2 === 0 ? "user" : "assistant", content: i < 7 ? HEAVY(i) : `CODE_${i}_tiny note ${i}` });
+        msgs.push({ role: i % 2 === 0 ? "user" : "assistant", content: i < 6 ? HEAVY(i) : `CODE_${i}_tiny note ${i}` });
     }
     return msgs;
 }

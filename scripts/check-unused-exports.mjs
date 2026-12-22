@@ -73,6 +73,27 @@ const DECL_RE = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|l
 // file references them today. This list is the ONLY hole in the gate — every
 // entry must carry its reason here and stay reviewable.
 const WAIVERS = new Map([
+    // discussions/7978: EnvEntry is the PUBLIC SDK contract for integrators
+    // typing their branch extraction (docs/envelope-client-spec.md §2);
+    // consumers reference it structurally, no nominal import in src/.
+    // (EnvPayload was the retired x_bili_env payload type — removed with the
+    // #8994 wire retirement, so it is no longer waived.)
+    ["src/agent/envelope-client.ts", new Set(["EnvEntry"])],
+    // 4-lane envelope (2026-12-04): EnvelopeLane is the union naming the four
+    // host wires and appears in the EXPORTED signatures (parseEnvelopeForLane,
+    // stripEnvelopeField callers type-check against it); dropping the export
+    // would break declaration emit for the public functions. The lanes bind
+    // their lane by literal string, so no nominal import exists in src/.
+    ["src/server/envelope.ts", new Set(["EnvelopeLane"])],
+    // 4-lane envelope (2026-12-04): EnvelopeAttach is the SDK instance shape —
+    // pi.ts and dsh-native.ts consume it structurally through
+    // createEnvelopeAttach()'s return type (attach/shape/lastBail/lastError),
+    // same structural-contract pattern as EnvEntry/EnvPayload above.
+    ["src/agent/envelope-attach.ts", new Set(["EnvelopeAttach"])],
+    // #7806: PinSource is the machine-level pin's git provenance shape;
+    // consumers read it off PinRecord.source structurally (update-actions.ts
+    // status payload, web badge) — no nominal import needed.
+    ["src/update-pin.ts", new Set(["PinSource"])],
     // #2170 lane-guard: ANY hunk in src/server/side-request.ts forces a paired
     // update of the pinned side-lane suites. These type demotions are
     // behavior-neutral, so we keep the exports rather than churn suites that
@@ -103,6 +124,12 @@ const WAIVERS = new Map([
     // consume them through applyEgressTransforms' parameter types); keep the
     // exports so the user-plugin contract stays named at its definition site.
     ["src/egress-transforms.ts", new Set(["EgressTransformMatch", "EgressTransformCtx", "EgressTransformResult", "EgressTransformModule"])],
+    // #8732 review lane: IdRun is the element-run id shape returned by the
+    // EXPORTED runsOfIds(); stage0.ts and tests/opencode2-run-seam.test.ts
+    // consume it structurally off the return value (no nominal import of IdRun
+    // itself), so the export stays for declaration emit. Remove when IdRun
+    // gains a nominal cross-file import.
+    ["src/msgid-pin.ts", new Set(["IdRun"])],
 ]);
 
 const findings = [];

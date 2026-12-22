@@ -1,6 +1,9 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
+import { parse as jsoncParse, type ParseError } from "jsonc-parser";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { log as loggerLog } from "./logger.js";
 
 /** XDG base-directory paths for billion-context.
  *
@@ -12,8 +15,13 @@ import path from "node:path";
  *      default: ~/.config/billion-context/billion-context.json
  *
  *    data (persisted session state, grows over time):
- *      $XDG_DATA_HOME/billion-context/sessions/
- *      default: ~/.local/share/billion-context/sessions/
+ *      $XDG_DATA_HOME/<data dir>/sessions/
+ *      <data dir> = billion-context for "main"-channel builds (published
+ *      releases / npm @master / @pr artifacts) and billion-context-<channel>
+ *      for every other build — the channel is stamped into
+ *      dist/build-info.json at build time (scripts/write-build-info.mjs), so
+ *      a local `npm run build` writes its own dev root and never touches the
+ *      production index.db. Default: ~/.local/share/<data dir>/sessions/
  *
  *  Env overrides (highest priority) are kept so test runners and container
  *  setups can relocate everything without touching the config file. */
@@ -74,16 +82,129 @@ export function configFile(): string {
     return path.join(configDir(), "billion-context.json");
 }
 
-/** Root data dir: persistent session state lives here. */
-export function dataDir(): string {
-    return path.join(xdg("XDG_DATA_HOME", ".local/share"), "billion-context");
+/** Data channel: which persistent data root THIS BUILD writes to. The stamp
+ *  lives in dist/build-info.json (scripts/write-build-info.mjs): published
+ *  releases and the npm @master / @pr dist-tags build with BILI_DATA_CHANNEL=main
+ *  (the historical root, shared with every release and with pre-channel
+ *  installs); every other build — local `npm run build`, CI test lanes,
+ *  ad-hoc packaging — stays on the default "dev" channel. The channel is a
+ *  BUILD property, not a per-process switch: one artifact, one root. */
+const CHANNEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+let cachedChannel: string | undefined;
+
+export function dataChannel(): string {
+    if (cachedChannel !== undefined) return cachedChannel;
+    let ch = "dev";
+    // Only dist artifacts carry the stamp — src/ runs (tsx) are "dev".
+    // Same two-level resolution as version.ts: flat dist/*.js entries are one
+    // level up, dist/agent/*.js subdirectory bundles two.
+    if (path.basename(path.dirname(fileURLToPath(import.meta.url))) !== "src") {
+        const here = path.dirname(fileURLToPath(import.meta.url));
+        for (const dir of [here, path.dirname(here)]) {
+            try {
+                const raw = JSON.parse(readFileSync(path.join(dir, "build-info.json"), "utf8")) as { channel?: unknown };
+                if (typeof raw.channel === "string" && CHANNEL_RE.test(raw.channel) && raw.channel !== "main") {
+                    ch = raw.channel;
+                    break;
+                }
+                // "main" is a valid stamp value — map it to the main channel
+                // below; an absent/invalid stamp keeps the dev default. A
+                // corrupt stamp must NEVER route into the production root.
+                if (raw.channel === "main") {
+                    ch = "main";
+                    break;
+                }
+            } catch {
+                // no stamp here — try the next level, then the default
+            }
+        }
+    }
+    cachedChannel = ch;
+    return ch;
 }
 
-/** Sessions dir: one JSON file per session. */
+/** The data directory name under $XDG_DATA_HOME (~/.local/share): "main"
+ *  keeps the historical "billion-context"; every other channel gets a
+ *  suffixed name so it can never collide with the production root. */
+export function dataDirName(): string {
+    const ch = dataChannel();
+    return ch === "main" ? "billion-context" : `billion-context-${ch}`;
+}
+
+/** Root data dir: persistent session state lives here. */
+export function dataDir(): string {
+    return path.join(xdg("XDG_DATA_HOME", ".local/share"), dataDirName());
+}
+
+/** Sessions dir: one JSON file per session. Resolution order: BILI_SESSIONS_DIR
+ *  env (override tier, #2030 precedence) > the `sessions.dir` config-file key
+ *  (relocates index.db + session JSON + CCR stores off a capacity-constrained
+ *  drive — e.g. a Windows C: — without touching the shell environment) > the
+ *  XDG data dir default. The file tier is resolved here (not in config.ts /
+ *  knobs.ts) because paths.ts is the leaf every consumer already imports and
+ *  config.ts imports paths.ts (a back-import would cycle); the parse is
+ *  JSONC-tolerant exactly like parseBiliConfig. */
 export function sessionsDir(): string {
     const env = process.env.BILI_SESSIONS_DIR;
     if (env && env.length > 0) return path.resolve(env);
+    const fromFile = sessionsDirFromConfigFile();
+    if (fromFile !== undefined) return fromFile;
     return path.join(dataDir(), "sessions");
+}
+
+/** True when the sessions dir is off its XDG default (env OR file key set) —
+ *  the "default layout" tests in the web layer must see both relocation
+ *  channels, not just the env one. */
+export function sessionsDirRelocated(): boolean {
+    if (process.env.BILI_SESSIONS_DIR) return true;
+    return sessionsDirFromConfigFile() !== undefined;
+}
+
+let sessionsDirFileCache: { raw: string | undefined; dir: string | undefined } | undefined;
+
+function sessionsDirFromConfigFile(): string | undefined {
+    const file = configFile();
+    let raw: string | undefined;
+    try {
+        raw = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+    } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+            // A present-but-unreadable config must not crash a boot that would
+            // otherwise run on defaults — same posture as loadConfigFile.
+            loggerLog("warn", `[paths] sessions.dir lookup: could not read config ${file}: ${String(e)}`);
+        }
+        sessionsDirFileCache = { raw: undefined, dir: undefined };
+        return undefined;
+    }
+    const cached = sessionsDirFileCache;
+    if (cached && cached.raw === raw) return cached.dir;
+    let dir: string | undefined;
+    let value: unknown;
+    try {
+        value = JSON.parse(raw);
+    } catch {
+        // Same JSONC fallback as parseBiliConfig (config.ts:2728) — comments
+        // and trailing commas are legal in this file.
+        const errors: ParseError[] = [];
+        value = jsoncParse(raw, errors, { allowTrailingComma: true });
+        if (errors.length > 0) value = undefined;
+    }
+    const entry = (value as { sessions?: { dir?: unknown } } | null)?.sessions?.dir;
+    if (typeof entry === "string" && entry.trim().length > 0) {
+        const resolved = path.resolve(entry.trim());
+        if (existsSync(resolved) && !statSync(resolved).isDirectory()) {
+            // Refuse LOUDLY instead of falling back to the XDG default: the
+            // whole point of this key is moving storage off a full drive — a
+            // silent fallback would recreate the exact disk-capacity failure
+            // the user configured around.
+            throw new Error(`bili: sessions.dir points at a FILE, not a directory: ${resolved} — point it at a directory (or remove the key)`);
+        }
+        dir = resolved;
+    } else if (entry !== undefined && entry !== null) {
+        loggerLog("warn", `[paths] ignoring sessions.dir: expected a non-empty directory path string, got ${JSON.stringify(entry)}`);
+    }
+    sessionsDirFileCache = { raw, dir };
+    return dir;
 }
 
 /** Root cache dir: transient/ephemeral data (update-check throttle, etc.). */

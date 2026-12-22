@@ -32,6 +32,10 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
 
 const MODEL = "gpt-test";
+// KDD #25: this suite mixes an egress-on session and a LEGACY control session
+// in one database (unpinned control leg) — it simulates a pre-gate DB, so
+// force the full table set even where egressPlane=1 is set below.
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 
 function listen(server: http.Server): Promise<void> {
     if (server.listening) return Promise.resolve();
@@ -91,12 +95,20 @@ test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5
             sessionId: string,
             messages: unknown[],
             ids?: string[],
+            opts?: { anonymous?: boolean },
         ): Promise<{ status: number; headers: Map<string, string>; body: string }> => {
             const body: Record<string, unknown> = { model: MODEL, stream: false, messages };
             if (ids) body.biliMsgIds = ids;
+            // anonymous: omit x-bili-plugin → the request is NOT pluginMode → no
+            // msgid capability declared → an idless turn records under the
+            // server-issued "" identity (#8514). A pluginMode request (x-bili-plugin)
+            // that sends no ids is a LOST-ID bug and is rejected (the identity
+            // floor) — see egress-identity-floor.test.ts.
+            const headers: Record<string, string> = { "content-type": "application/json", "x-acp-session": sessionId };
+            if (!opts?.anonymous) headers["x-bili-plugin"] = "opencode";
             const resp = await fetch(`${base}/v1/chat/completions`, {
                 method: "POST",
-                headers: { "content-type": "application/json", "x-bili-plugin": "opencode", "x-acp-session": sessionId },
+                headers,
                 body: JSON.stringify(body),
                 signal: AbortSignal.timeout(30_000),
             });
@@ -180,20 +192,47 @@ test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5
         );
         assert.ok(store!.snapPinLiveIds("conv-armed").length > flowLedgerAfterT2.length, "the flow ledger kept growing while the projection froze");
 
-        // 3. Unpinned control: the seam never logs egress-authority.
-        const r3 = await post("conv-plain", [msg("user", 0)], undefined);
-        assert.equal(r3.status, 200);
-        const r3b = await post("conv-plain", [msg("user", 0), msg("assistant", 1)], undefined);
-        assert.equal(r3b.status, 200);
+        // 3. Idless control (#8964): the authority seam is NO LONGER pinned-lane
+        //    only — a plain ANONYMOUS no-id session is ARMED too (full→delta for
+        //    proxy/idle, same as the plugin lane). The turn records under the
+        //    server-issued "" identity (the 2026-12-10 amendment: no host id is
+        //    invented), AND now logs egress-authority because the seam serves it.
+        //    ANONYMOUS (no x-bili-plugin) is required: a pluginMode request
+        //    (x-bili-plugin) that sends no ids is a lost-id bug the identity
+        //    floor rejects (egress-identity-floor.test.ts case 1), so this
+        //    control declares no capability.
+        const r3 = await post("conv-plain", [msg("user", 0)], undefined, { anonymous: true });
+        assert.equal(r3.status, 200, `a plain no-id client under the egress plane must record under the server-issued identity (got ${r3.status}: ${r3.body.slice(0, 200)})`);
+        assert.ok(r3.headers.get("x-bili-env-fault") !== "egress_identity", `no egress identity fault — the idless turn records now (got ${r3.headers.get("x-bili-env-fault")})`);
         assert.ok(
-            !logs.some((l) => l.includes("conv-plain") && l.includes("egress-authority")),
-            "the authority seam is pinned-lane only — no egress-authority log for an unpinned session",
+            logs.some((l) => l.includes("conv-plain") && l.includes("egress-authority")),
+            "#8964: an anonymous (idless) session is ARMED too — the authority seam logs egress-authority for it (full→delta for proxy/idle as well)",
         );
-        assert.ok(
-            logs.some((l) => l.includes("conv-plain") && l.includes("egress-serve: served")),
-            "egress-serve still runs for the unpinned session",
-        );
+        assert.ok(flowRows("conv-plain") > 0, `the idless turn recorded — a plain client is no longer dropped (got ${flowRows("conv-plain")} rows)`);
 
+
+        // 3b. Anonymous STEADY turn (#8964): scenario 3 only proves the idless
+        //     BOOTSTRAP. A full→delta conversion is only meaningful on turn 2+,
+        //     so pin it: an anonymous session's second (full-resend) turn must
+        //     serve its prefix from the op-log (the swap) and ride the NEW client
+        //     message on the tail — the kernel never eats the raw resend.
+        await settle("conv-plain");
+        const flowAfterAnonBootstrap = flowRows("conv-plain");
+        logs.length = 0;
+        const anonSeed2 = [msg("user", 0), msg("assistant", 1), msg("user", 2)];
+        const r3b = await post("conv-plain", anonSeed2, undefined, { anonymous: true });
+        assert.equal(r3b.status, 200, `the anonymous steady turn must succeed (got ${r3b.status}: ${r3b.body.slice(0, 200)})`);
+        assert.ok(
+            logs.some((l) => l.includes("conv-plain") && l.includes("existing row(s) served from the op-log")),
+            `the anonymous steady turn must serve its prefix from the op-log (log: ${logs.filter((l) => l.includes("conv-plain")).slice(0, 3).join(" | ")})`,
+        );
+        const lastUpstream3b = JSON.parse(seenBodies[seenBodies.length - 1]) as { messages: Array<{ content: unknown }> };
+        assert.ok(
+            lastUpstream3b.messages.some((m) => JSON.stringify(m).includes("user-message-2")),
+            "the anonymous steady turn's served outbound must contain the NEW client message (record-first serve)",
+        );
+        await settle("conv-plain");
+        assert.ok(flowRows("conv-plain") > flowAfterAnonBootstrap, `the anonymous flow keeps appending on the steady turn (got ${flowRows("conv-plain")}, was ${flowAfterAnonBootstrap})`);
         // 4. Hard-fail: corrupt EVERY egress row (state + flow) while the
         //    server is live. The store holds no persistent read snapshot, so
         //    the writer can always land — retry through transient WAL
@@ -204,7 +243,10 @@ test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5
                 const db = new DatabaseSync(dbPath);
                 try {
                     db.exec("PRAGMA busy_timeout = 15000");
-                    const st = db.prepare("UPDATE egress_state SET payload = ? WHERE session_id = ?").run('{"x":1}', sid);
+                    // 7773: the state plane carries no payload — damage it
+                    // structurally (the serving read notices) and make the
+                    // flow unreplayable (the rebuild and the walk-back hit it)
+                    const st = db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(sid);
                     const fl = db.prepare("UPDATE egress_flow SET payload = ? WHERE session_id = ?").run('{"x":1}', sid);
                     if (st.changes > 0 && fl.changes > 0) {
                         assert.ok(fl.changes >= flowAfterBootstrap, `corruption covered the flow rows (changed ${fl.changes}, expected >= ${flowAfterBootstrap})`);

@@ -5,7 +5,7 @@ import { Pool, ProxyAgent } from "undici";
 import type { ProviderRoutes } from "./config.js";
 import { log as loggerLog } from "./logger.js";
 import { maskHostInText, maskHostPortForDisplay, maskUrlForLog, maskIpsInText, maskUrlsInText, redactSecretsInText } from "./log-mask.js";
-import { upstreamTimeoutMs } from "./fetch-util.js";
+import { autoSelectFamilyAttemptTimeoutMs, upstreamTimeoutMs } from "./fetch-util.js";
 import { classifyUpstreamFailure, hintWithSkippedProxy, isTlsTrustCode, redactProxyUrl, tlsTrustRemediation, type SkippedProxyInfo, type UpstreamFailureDetail } from "./upstream-fail.js";
 import { upstreamCaIdentity, upstreamExtraCa } from "./upstream-ca.js";
 import { proxyKeepAliveMaxMs as knobProxyKeepAliveMaxMs } from "./knobs.js";
@@ -429,9 +429,13 @@ export function proxyDispatcher(proxyUrl: string | undefined, timeoutMs?: number
         };
         // ProxyAgent builds separate connectors for the proxy and the tunneled
         // target; its internal connector replaces a top-level connect option.
-        // Apply the configured merged trust to both TLS legs (#3776).
+        // Apply the configured merged trust to both TLS legs (#3776). The proxy
+        // leg is the only address-selecting connect in the proxied path (the
+        // tunneled target leg rides the established socket), so the Happy
+        // Eyeballs per-attempt budget goes on proxyTls (#8065).
         const ca = upstreamExtraCa();
-        const withTls = ca ? { ...base, requestTls: { ca }, proxyTls: { ca } } : base;
+        const proxyTls = { autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs(), ...(ca ? { ca } : {}) };
+        const withTls = { ...base, proxyTls, ...(ca ? { requestTls: { ca } } : {}) };
         agent = ka > 0
             ? new ProxyAgent({ ...withTls, keepAliveTimeout: ka, keepAliveMaxTimeout: ka })
             : new ProxyAgent(withTls);
@@ -454,12 +458,26 @@ export function resetProxyCache(): void {
 }
 
 function openProxySocket(proxy: ParsedHttpProxy): net.Socket {
+    // #8065: the blind-tunnel egress is a raw connect that, like the undici
+    // dispatchers, inherits Node's 250ms Happy Eyeballs per-attempt default —
+    // raise it to the same floor so a slow/saturated uplink does not abandon
+    // each candidate address mid-handshake.
+    const attemptTimeout = autoSelectFamilyAttemptTimeoutMs();
     if (proxy.protocol === "https:") {
         const ca = upstreamExtraCa();
-        return tls.connect({ host: proxy.host, port: proxy.port, servername: net.isIP(proxy.host) ? undefined : proxy.host,
-            ...(ca ? { ca } : {}) });
+        // tls.connect passes autoSelectFamilyAttemptTimeout through to the
+        // underlying net connect, but @types/node's ConnectionOptions does not
+        // declare it — type the bag as the net-level option where the field lives.
+        const opts: tls.ConnectionOptions & net.NetConnectOpts = {
+            host: proxy.host,
+            port: proxy.port,
+            servername: net.isIP(proxy.host) ? undefined : proxy.host,
+            autoSelectFamilyAttemptTimeout: attemptTimeout,
+            ...(ca ? { ca } : {}),
+        };
+        return tls.connect(opts);
     }
-    return net.connect(proxy.port, proxy.host);
+    return net.connect({ port: proxy.port, host: proxy.host, autoSelectFamilyAttemptTimeout: attemptTimeout });
 }
 
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -468,10 +486,14 @@ const CONNECT_TIMEOUT_MS = 10_000;
 // so the direct-path timeout can be asserted in milliseconds instead of
 // simulating a black-holed port (ESM namespaces are immutable — the repo's
 // established _...ForTest pattern instead of module mocking).
-let connectFactory: (port: number, host: string) => net.Socket = (port, host) => net.connect(port, host);
+// #8065: the default factory is the production blind-tunnel connect — raise its
+// Happy Eyeballs per-attempt budget to the same floor as the undici dispatchers.
+let connectFactory: (port: number, host: string) => net.Socket = (port, host) =>
+    net.connect({ port, host, autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs() });
 
 export function _setConnectFactoryForTest(factory: ((port: number, host: string) => net.Socket) | undefined): void {
-    connectFactory = factory ?? ((port, host) => net.connect(port, host));
+    connectFactory = factory ?? ((port, host) =>
+        net.connect({ port, host, autoSelectFamilyAttemptTimeout: autoSelectFamilyAttemptTimeoutMs() }));
 }
 
 /** Plain (non-proxied) outbound TCP connect with a bounded handshake:

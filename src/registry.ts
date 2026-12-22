@@ -1,12 +1,12 @@
 import type { PriceProfile } from "acp-kernel";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { cacheDir } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { fetchWithTimeout } from "./fetch-util.js";
-import bundledSnapshot from "./registry-snapshot.json" with { type: "json" };
 
 // catalog.json (not models.json): models.json carries no pricing fields at
 // all; the per-model $/Mtok cost rows live nested under
@@ -56,8 +56,11 @@ let regLowerIdx: { reg: RegistryShape; idx: LowerKeyIndex<ModelEntry> } | null =
 let costLowerIdx: Map<CostsShape, LowerKeyIndex<CostRow>> | null = null;
 
 /** Full models.dev snapshot committed at src/registry-snapshot.json
- *  (refresh with `npm run registry:snapshot`) and inlined into dist at build
- *  time — the ENTIRE registry (all fields models.dev ships: name,
+ *  (refresh with `npm run registry:snapshot`) and SHIPPED AS A FILE —
+ *  dist/registry-snapshot.json, copied into dist at build time (scripts/
+ *  write-build-info.mjs) — instead of being JSON-imported: inlining the
+ *  ~1 MB literal into every bundled entry added ~6 MB across the 15 entries.
+ *  The snapshot is the ENTIRE registry (all fields models.dev ships: name,
  *  description, reasoning, tool_call, modalities, limits, benchmarks, …),
  *  not a projection. Today only limit.context is consumed; the rest rides
  *  along so future features get the offline floor for free. Covers the
@@ -69,9 +72,40 @@ type SnapshotShape = { fetchedAt?: unknown; models?: Record<string, ModelEntry>;
 let snapshotReg: RegistryShape | null = null;
 let snapshotCosts: CostsShape | null = null;
 let snapshotMs = 0;
+// Read once, cache forever (even the null outcome). Under the split build
+// the registry module lands in a shared chunk (dist/chunks/), under tsx it
+// is src/registry.ts — try the snapshot next to the file AND one level up,
+// which covers both depths (dist/chunks/ -> dist/registry-snapshot.json);
+// BILI_REGISTRY_SNAPSHOT overrides both (tests). Missing file degrades to "no bundled snapshot"
+// (live fetch + disk cache only), the same shape of degradation the lazy
+// external deps use (zod, jimp).
+let rawSnapshot: SnapshotShape | null | undefined;
+function loadBundledSnapshot(): SnapshotShape | null {
+    if (rawSnapshot !== undefined) return rawSnapshot;
+    const override = process.env.BILI_REGISTRY_SNAPSHOT?.trim();
+    const here = fileURLToPath(import.meta.url);
+    const candidates = [
+        override,
+        path.resolve(path.dirname(here), "registry-snapshot.json"),
+        path.resolve(path.dirname(here), "..", "registry-snapshot.json"),
+    ].filter((p): p is string => typeof p === "string" && p.length > 0);
+    for (const p of candidates) {
+        try {
+            const snap = JSON.parse(readFileSync(p, "utf8")) as SnapshotShape;
+            if (snap && typeof snap === "object") {
+                rawSnapshot = snap;
+                return rawSnapshot;
+            }
+        } catch {
+            // missing/unreadable candidate: try the next one
+        }
+    }
+    rawSnapshot = null;
+    return null;
+}
 function bundledSnapshotRegistry(): RegistryShape | null {
     if (snapshotReg) return snapshotReg;
-    const snap = bundledSnapshot as SnapshotShape;
+    const snap = loadBundledSnapshot();
     if (!snap || typeof snap !== "object" || !snap.models || typeof snap.models !== "object") return null;
     // Full entries are structurally valid ModelEntry (extra fields beyond
     // the declared shape ride along harmlessly — registryLookup only reads

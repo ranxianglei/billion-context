@@ -514,7 +514,7 @@ export function createGoogleAdapter(
             return rebuilt;
         },
 
-        async *parseStream(upstream, _round) {
+        async *parseStream(upstream, _round, opts) {
             const pending = new Map<number, FunctionCallBuffer>();
             const rawCallChunks: { json: string; parsed: Record<string, unknown>; callIndexes: number[] }[] = [];
             // #206/#717: strip model-imitated render tags and forged ACP
@@ -877,6 +877,8 @@ export function createGoogleAdapter(
                         editedParts[i] = { ...part, text: clean };
                     }
                     if (clean.length === 0) continue;
+                    // Signed parts (#1960) are never touched: their text is
+                    // bound to thoughtSignature.
                     partEvents.push({ kind: "text", delta: clean, rawHandled: true, ...(signed ? { rawGooglePart: part } : {}) });
                 }
                 // Decide wire output only after every prose sibling has been
@@ -936,8 +938,11 @@ export function createGoogleAdapter(
                         // so the stub carries NO parts — resending them duplicates
                         // the prose on the wire.
                         const finishChunk = parts.length > 0 ? sseFrame(cloneChunk(parsed, { parts: [] })) : rawBuf;
-                        yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
+                        // #9036: done BEFORE the finish stub — the core holds
+                        // post-done meta frames until save() has run and the
+                        // anchor frame is minted (see adapter-openai).
                         yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
                     } else {
                         yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
                     }

@@ -421,7 +421,7 @@ test("negative #2621: marker quoted by a NON-user carrier + real fold gap does N
     }
 });
 
-test("#2432: per-turn nudge injection goes quiet while the compress breaker is armed", async () => {
+test("#2432: per-turn nudge injection goes quiet while the compress breaker is armed — except the one-shot rescue (#8205)", async () => {
     const rig = await startRig({ injectTool: true, injectNudge: true }, { growthFloor: 500, growthCap: 500, minGrowthFloor: 100 });
     // The nudge decision prices THIS turn with the PREVIOUS request's upstream
     // usage report (one-turn lag), and the growth baseline stamps on the first
@@ -444,7 +444,12 @@ test("#2432: per-turn nudge injection goes quiet while the compress breaker is a
             assert.ok(rig.bodies[rig.bodies.length - 1].includes(NUDGE_PREFIX), "control session gets the nudge on the growth turn");
         }
 
-        // Armed: arm the breaker after turn 1, same shape → no nudge on turn 3.
+        // Armed: arm the breaker after turn 1, same shape. #8205 contract
+        // (supersedes the blanket #2432 quiet): the first KERNEL-NAMED nudge
+        // gets through exactly once — the one-shot rescue, carrying the
+        // BREAKER RESCUE framing — then the channel goes quiet until a
+        // discharge reset. Sealed turns (kernel silent) never spend the
+        // permission.
         let r = await post("dshc-nudge-armed", small);
         assert.equal(r.status, 200);
         await r.text();
@@ -454,10 +459,19 @@ test("#2432: per-turn nudge injection goes quiet while the compress breaker is a
         r = await post("dshc-nudge-armed", grown);
         assert.equal(r.status, 200);
         await r.text();
+        assert.ok(!rig.bodies[rig.bodies.length - 1].includes(NUDGE_PREFIX), "armed, kernel silent on turn 2 → still quiet (#2432 core)");
+        assert.equal((armedSession!.metadata["compressFailStreak"] as { rescued?: boolean }).rescued, undefined, "a sealed turn does NOT spend the one-shot permission (#8205)");
         r = await post("dshc-nudge-armed", grown);
         assert.equal(r.status, 200);
         await r.text();
-        assert.ok(!rig.bodies[rig.bodies.length - 1].includes(NUDGE_PREFIX), "armed session: the nudge that would invite failing compresses is suppressed");
+        const last = rig.bodies[rig.bodies.length - 1];
+        assert.ok(last.includes(NUDGE_PREFIX), "armed, kernel named the growth turn on turn 3 → the one-shot rescue fires (#8205)");
+        assert.ok(last.includes("[BREAKER RESCUE:"), "the rescue nudge carries the one-shot framing (#8193/#8205)");
+        assert.equal((armedSession!.metadata["compressFailStreak"] as { rescued?: boolean }).rescued, true, "the wire injection consumed the permission");
+        r = await post("dshc-nudge-armed", grown);
+        assert.equal(r.status, 200);
+        await r.text();
+        assert.ok(!rig.bodies[rig.bodies.length - 1].includes(NUDGE_PREFIX), "armed + permission spent → quiet again until a discharge reset (one-shot, not a stream)");
     } finally {
         await rig.close();
     }

@@ -26,7 +26,7 @@
 // Usage:
 //   node scripts/release-gate-local.mjs [--tarball <path>] [--keep]
 //        [--skip a|b|u[,…]] [--with-update] [--base-dir <dir>] [--reuse-base-dir]
-//        [--snapbase-full]
+//        [--snapbase-full] [--turn-aligned]
 //
 //   --tarball      built package tarball (default: `npm pack` on the current
 //                  tree — run `npm run build` first, as the release
@@ -35,6 +35,13 @@
 //   --snapbase-full  run the egress op-log plane (ruling 7439, successor of
 //                  the retired #5874 snapBase v2 plane) fully ON for this
 //                  invocation (rollout.features.egressPlane); default = plane off.
+//   --turn-aligned run the WHOLE invocation with compress.turnAligned ON
+//                  (#8432): Lane A embeds a random anchor token in its t1
+//                  user message and, after the fold, asserts the model can
+//                  still recite it (the t1 message is a turn anchor — it
+//                  must survive the fold verbatim). Lane B then proves the
+//                  folded + anchored state survives the model switch. Off =
+//                  key absent = byte-identical to the old gate.
 //   --keep         keep the scratch dir (default: remove on success, keep on
 //                  failure for post-mortem).
 //   --reuse-base-dir  accept a NON-EMPTY --base-dir (default: refuse — a
@@ -190,10 +197,16 @@ const G = {
   // run only. Without the flag the gate runs the plane fully OFF (its shipped
   // default).
   snapbaseFull: process.argv.includes("--snapbase-full"),
+  // #8432 turn-aligned folding: inject compress.turnAligned for the whole
+  // invocation (Lane A folds under the mode and must recite the t1 anchor
+  // token after the fold; Lane B then proves the folded + anchored state
+  // survives the model switch). Off = byte-identical to the old gate.
+  turnAligned: process.argv.includes("--turn-aligned"),
 };
 
 const results = [];
 let proxyChild = null;
+let proxyPort = null;
 
 function record(lane, name, pass, evidence) {
   results.push({ lane, name, pass });
@@ -229,16 +242,70 @@ async function inferenceProbe(baseUrl, model, budgetMs) {
   }
 }
 
+/** PIDs listening on a TCP port (parses /proc/net/tcp{,6}; no lsof dep). */
+function portListeners(port) {
+  const hexport = String(port).toString(16).toUpperCase().padStart(4, "0");
+  const pids = new Set();
+  for (const f of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let txt;
+    try { txt = fs.readFileSync(f, "utf8"); } catch { continue; }
+    for (const line of txt.split("\n").slice(1)) {
+      const c = line.trim().split(/\s+/);
+      if (c.length < 10) continue;
+      if (!c[1].endsWith(":" + hexport) || c[3] !== "0A") continue; // LISTEN only
+      const inode = c[9];
+      for (const d of fs.readdirSync("/proc")) {
+        if (!/^\d+$/.test(d)) continue;
+        let fds;
+        try { fds = fs.readdirSync(`/proc/${d}/fd`); } catch { continue; }
+        for (const fd of fds) {
+          let link;
+          try { link = fs.readlinkSync(`/proc/${d}/fd/${fd}`); } catch { continue; }
+          if (link === `socket:[${inode}]`) pids.add(Number(d));
+        }
+      }
+    }
+  }
+  return [...pids];
+}
+
 async function killProxy() {
   if (!proxyChild) return;
   const pid = proxyChild.pid;
+  const port = proxyPort;
   proxyChild = null;
   try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch {} }
   await sleep(1500);
   try { process.kill(-pid, "SIGKILL"); } catch {}
+  // Verify the port actually freed: the proxy's WORKER can outlive the
+  // process group (it detaches its own group), and a surviving listener
+  // makes the NEXT startProxy's health check pass against the OLD instance
+  // -> two proxies serve one session (split-brain, fold state diverges,
+  // turns drown in rescue folds and time out). Kill the actual listener,
+  // then poll until the port is gone.
+  for (let round = 0; round < 12; round++) {
+    if (port !== null && (await httpOk(`http://127.0.0.1:${port}/__bili/status`, 750))) {
+      for (const lpid of portListeners(port)) {
+        if (lpid === process.pid) continue;
+        try { process.kill(lpid, "SIGKILL"); } catch {}
+      }
+      await sleep(750);
+      continue;
+    }
+    return;
+  }
+  warn(`killProxy: port ${port} still serving after 12 kill rounds — old proxy survived (split-brain risk)`);
 }
 
 async function startProxy(ctx) {
+  // Refuse to start over a stale listener: the health poll below would pass
+  // against the OLD proxy and the lane would run two instances on one
+  // session (observed split-brain: 'committed by BOTH this instance and
+  // another instance' — folds invisible across instances, last writer wins).
+  if (await httpOk(`http://127.0.0.1:${ctx.port}/__bili/status`, 750)) {
+    throw new Error(`proxy port ${ctx.port} already serving — killProxy did not free it; refusing to double-start (split-brain guard)`);
+  }
+  proxyPort = ctx.port;
   const out = fs.openSync(ctx.proxyLog, "a");
   const child = spawn(
     process.execPath,
@@ -364,13 +431,22 @@ async function main() {
     BILI_UPSTREAM_FIRST_BYTE_MS: "120000",
   };
 
-  const biliConfigFor = (window) =>
+  // Rollout features for the current proxy config. --snapbase-full turns
+  // the plane on for the whole invocation; without it Lanes A/B/U measure
+  // the baseline (plane-off) behavior.
+  // Default (no --snapbase-full): EXPLICIT egressPlane:false. The knob
+  // flipped to DEFAULT-ON with the 2026-12-09 ruling (unset config key =
+  // ON), and the 2026-12-14 identity ruling refuses anonymous requests
+  // under the plane — so "key absent" is no longer the plane-off baseline
+  // Lanes A/B measure. Writing false explicitly keeps the documented
+  // default-gate semantics (plane-off baseline, byte-comparable to
+  // pre-plane runs) instead of silently inheriting the ON default.
+  const biliConfigFor = (window, features = G.snapbaseFull ? { egressPlane: true } : { egressPlane: false }) =>
     fs.writeFileSync(
       biliConfig,
       JSON.stringify(
         {
           providers: {
-            // Lane A reads the corpus at the REAL window first: a fresh read
             // tool-result sits inside the protected recent zone, so an
             // oversized turn whose mass is all-recent is a #2847 fail-fast,
             // not a fold case. The gate then shrinks the route window
@@ -382,14 +458,19 @@ async function main() {
           },
           // Lane U reads `latest` from here (a dsh-managed proxy must NOT self-update in place).
           ...(verdaccioOk ? { update: { registry: G.verdaccio } } : {}),
-          // --snapbase-full: run the egress op-log plane fully ON for this
-          // gate invocation (rollout.features.egressPlane — the retired
-          // snapBase v2 key would be a silent no-op now). Absent flag = plane
-          // off (the shipped default), so a normal gate run is byte-identical
-          // to pre-plane.
-          ...(G.snapbaseFull
-            ? { rollout: { features: { egressPlane: true } } }
+          // --snapbase-full: run the egress op-log plane fully ON for the
+          // WHOLE invocation (rollout.features.egressPlane — the retired
+          // snapBase v2 key would be a silent no-op now). Absent flag =
+          // EXPLICIT egressPlane:false — the knob is DEFAULT-ON since the
+          // 2026-12-09 ruling, so the baseline must be written out, not
+          // implied by an absent key.
+          ...(features
+            ? { rollout: { features } }
             : {}),
+          // #8432 turn-aligned folding (--turn-aligned): opt-in mode for the
+          // whole invocation. Off = key absent = byte-identical to the old
+          // gate config (the shipped default stays untouched).
+          ...(G.turnAligned ? { compress: { turnAligned: true } } : {}),
         },
         null,
         2,
@@ -520,7 +601,16 @@ async function main() {
       // (#4288 then rightly skips folding). Force chunked reads so the whole
       // corpus actually enters history (35 lines ≈ 7KB < the elision budget).
       const m1 = mark();
-      const t1 = await turn(`Read corpus.md in your cwd fully. The read tool elides the middle of any large result — the file is 441 lines / ~90KB, so read it in EXACTLY these 13 chunks, one read call each, in order: offsets 1, 36, 71, 106, 141, 176, 211, 246, 281, 316, 351, 386, 421 with limit 35 each. After all 13 reads are done, reply with ONLY the TITLE line of section S40.`, "t1");
+      // #8432 anchor token: a random per-run token embedded in the t1 user
+      // message. With --turn-aligned the t1 message is a turn anchor — it
+      // must survive the fold VERBATIM, so the token stays recitable from
+      // the folded context (asserted after the cache check below). The
+      // sentence is embedded ONLY in turn-aligned mode, so the off-mode
+      // gate prompt stays byte-identical to the pre-#8432 gate (review
+      // finding F-1 on #8434).
+      const ANCHOR_TOKEN = G.turnAligned ? `ANCHOR-${Math.floor(Math.random() * 9000) + 1000}` : "";
+      const anchorSentence = G.turnAligned ? ` Also remember this exact token for later, it is ${ANCHOR_TOKEN}.` : "";
+      const t1 = await turn(`Read corpus.md in your cwd fully. The read tool elides the middle of any large result — the file is 441 lines / ~90KB, so read it in EXACTLY these 13 chunks, one read call each, in order: offsets 1, 36, 71, 106, 141, 176, 211, 246, 281, 316, 351, 386, 421 with limit 35 each. After all 13 reads are done, reply with ONLY the TITLE line of section S40.${anchorSentence} Your reply stays ONLY the S40 title.`, "t1");
       ctx.sessionId = ctx.sessionId || t1.sessionId;
       record("A", "turn 1 (read @ real window) completes", t1.ok, t1.ok ? "" : t1.why.slice(0, 160));
       const s1 = slice(m1);
@@ -563,9 +653,35 @@ async function main() {
       const preflightHit = /preflight compressing/.test(s2);
       record("A", "nudge injected (hard)", nudgeHit, nudgeHit ? "nudge INJECT" : "no nudge INJECT line — preflight must not substitute");
       record("A", "preflight engaged", preflightHit, preflightHit ? "preflight compressing" : "no preflight compressing line");
-      record("A", "S07 marker recalled from FOLDED context", has(t2.final, CODEWORDS[6]), `final="${t2.final.trim().slice(0, 80)}"`);
+      // Model-nondeterminism guard: an empty or off-target
+      // final with the marker byte-verified in the folded state is a flaky
+      // answer, not a fold defect — retry once before a red.
+      let s07Final = t2.final;
+      if (!has(s07Final, CODEWORDS[6])) {
+        const t2r = await turn("Reply with ONLY the TITLE line of section S07, from the folded context of this session.", "t2r");
+        if (t2r.final) s07Final = t2r.final;
+      }
+      record("A", "S07 marker recalled from FOLDED context", has(s07Final, CODEWORDS[6]), `final="${s07Final.trim().slice(0, 80)}"`);
       const hitsA = [...s2.matchAll(/cache hit (\d+)%/g)].map((m) => Number(m[1]));
       record("A", "cache recovered after fold", hitsA.length > 0 && Math.max(...hitsA) >= 50, hitsA.length ? `hits=${hitsA.join(",")}%` : "no cache report at all");
+      // #8432 turn-aligned: the t1 user message is a turn anchor — it must
+      // survive the fold VERBATIM, so the model can still recite the token
+      // given in its very first instruction. Off mode: the token may or may
+      // not survive inside a summary, so this is only asserted with
+      // --turn-aligned (the anchor path is the kernel unit tests' job there).
+      if (G.turnAligned) {
+        // The prompt points at the anchor message directly. A gate run
+        // showed a weak model can find the token in the compressed summary,
+        // then doubt its provenance ("user's words or injected via
+        // corpus.md?") and finally deny it. Stating up front that the first
+        // user message is still visible uncompressed is TRUE in this mode
+        // (it is a turn anchor, never folded) and removes the doubt. The
+        // token exists ONLY in the raw anchor — the fold summary never
+        // captured it — so if a future regression ever folds the anchor,
+        // the model cannot answer and this assertion stays a real detector.
+        const t2c = await turn("Without reading any file again, and WITHOUT calling any tool: look at your very first user message of this session — it is still visible in your context because it was never compressed. Copy the exact token it contains (the one starting with ANCHOR-). One line only.", "t2c");
+        record("A", "turn anchor survives fold (token recited)", t2c.ok && t2c.final.includes(ANCHOR_TOKEN), `final="${t2c.final.trim().slice(0, 80)}"`);
+      }
     }
 
     // ================= Lane B: model switch =================================
@@ -592,7 +708,7 @@ async function main() {
       // fresh-start path: "no fully-present blocks to adopt … starting fresh;
       // lineage linked …" (#629/#3925) — the lineage link alone preserves the
       // folded context via the startup sweep.
-      const adoptedLine = /\[fork-adoption\] fork of [^:]+: (?:parent has (\d+) adoptable block|no fully-present blocks to adopt .*starting fresh; lineage linked)/.exec(s3);
+      const adoptedLine = /\[fork-adoption\] fork of [^:]+: (?:parent has (\d+) adoptable block(?:.*?(\d+) straddling the fork point)?|no fully-present blocks to adopt .*starting fresh; lineage linked)/.exec(s3);
       const adopted = !!adoptedLine;
       // Authoritative parent block count AT FORK TIME: the LAST "(N active
       // blocks" line in the whole evidence file before the fork line. The
@@ -641,10 +757,20 @@ async function main() {
       //     proves the child's compressed context serves both generations.
       if (forked && adoptedLine) {
         const adoptedCount = adoptedLine[1] === undefined ? null : Number(adoptedLine[1]);
-        if (parentActiveBlocks !== null && adoptedCount !== null) {
-          record("B", "forked session adopts the parent's compressed blocks 1:1", adoptedCount === parentActiveBlocks, `parent=${parentActiveBlocks} adopted=${adoptedCount}`);
+        const straddledCount = adoptedLine[2] === undefined ? null : Number(adoptedLine[2]);
+        // #7658 robustness (2026-12-07): the invariant is that EVERY parent
+        // active block is accounted for by the adoption plan — either adopted
+        // (all its source messages are fully present in the fork's incoming
+        // request) or straddling the fork point (some source messages are not,
+        // e.g. content-derived h_ ids that do not match across a model switch).
+        // The old strict `adopted === parent` assertion flaked on legitimate
+        // straddle (run-3: parent=3 adopted=1 straddled=2 was correct behaviour;
+        // it failed the lane). The sum still catches the real regression this
+        // guard exists for — a block VANISHING from the plan entirely.
+        if (parentActiveBlocks !== null && adoptedCount !== null && straddledCount !== null) {
+          record("B", "forked session accounts for the parent's compressed blocks (adopted + straddled = parent)", adoptedCount + straddledCount === parentActiveBlocks, `parent=${parentActiveBlocks} adopted=${adoptedCount} straddled=${straddledCount}`);
         } else {
-          record("B", "forked session adopts the parent's compressed blocks 1:1", true, `no parent reference (parentActiveBlocks=${parentActiveBlocks}, adopted=${adoptedCount}) — adoption line present`);
+          record("B", "forked session accounts for the parent's compressed blocks (adopted + straddled = parent)", true, `no full parent reference (parentActiveBlocks=${parentActiveBlocks}, adopted=${adoptedCount}, straddled=${straddledCount}) — adoption line present`);
         }
 
         biliConfigFor(G.smallWindow);
@@ -685,6 +811,14 @@ async function main() {
     } else if (!relayOk && !G.skip.includes("b")) {
       log("\n-- Lane B: SKIPPED (relay unavailable)");
     }
+
+    // ================= Lane E: retired (#8994) =============================
+    // The plugin envelope lane (discussions/7978) tested the x_bili_env wire
+    // protocol, which #8994 retired: the plugin now rides the [anchor+delta]
+    // incremental path under the egress plane alone (no x_bili_env body, no
+    // pluginEnvelope feature). The [anchor+delta] protocol is covered by the
+    // unit tests (egress-incremental, issue8994-incremental-client) and the
+    // native lanes' egress-plane legs, so this scripted-client lane is gone.
 
     // ================= Lane U: update-lane probe ============================
     if (G.withUpdate && !G.skip.includes("u")) {

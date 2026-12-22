@@ -443,7 +443,6 @@
     "tests/issue3581-attribution-health.test.ts": 3500,
     "tests/issue3662-dsh-gate-fallback.test.ts": 341,
     "tests/issue3661-malformed-proxy-args-replay.test.ts": 394,
-    "tests/issue3701-ws-byte-budget.test.ts": 5124,
     "tests/issue3477-responses-compaction-archive.test.ts": 15752,
     "tests/issue3645-calibrated-futility.test.ts": 12676,
     "tests/issue3686-pi-codex-ua-host-policy.test.ts": 9666,

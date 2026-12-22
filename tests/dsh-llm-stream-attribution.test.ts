@@ -495,3 +495,93 @@ test("#6770: compaction overlay coverage is logged once on the first routed requ
         }
     });
 });
+
+// =====================================================================
+// #6880 × envelope (egressplane gate finding 2026-12-05): declared-purpose
+// (auxiliary) dispatches ride the server's SIDE LANE — passthrough + tag
+// strip only, no envelope splice. The client must not attach the envelope
+// there: the minimal body carries no vendor conversation, so the side
+// relay would leak the bili-only fields upstream and 400 the call. Positive
+// and negative in one file: the main turn attaches, the side turn does not.
+// =====================================================================
+function withEnvelopeGates(fn: () => Promise<void>): Promise<void> {
+    const xdgKeys = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] as const;
+    const saved: Record<string, string | undefined> = {};
+    for (const k of xdgKeys) saved[k] = process.env[k];
+    const tmp = mkdtempSync(join(tmpdir(), "dsh-env-gates-"));
+    for (const k of xdgKeys) process.env[k] = join(tmp, k);
+    const savedGates: Record<string, string | undefined> = {
+        BILI_ROLLOUT_EGRESS_PLANE: process.env.BILI_ROLLOUT_EGRESS_PLANE,
+        BILI_ROLLOUT_PLUGIN_ENVELOPE: process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE,
+    };
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    process.env.BILI_ROLLOUT_PLUGIN_ENVELOPE = "1";
+    return fn().finally(() => {
+        for (const k of xdgKeys) {
+            if (saved[k] === undefined) delete process.env[k];
+            else process.env[k] = saved[k];
+        }
+        for (const [k, v] of Object.entries(savedGates)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+        rmSync(tmp, { recursive: true, force: true });
+    });
+}
+
+test("side dispatches (declared purpose) ride verbatim; the main turn rides the incremental lane (#6880 × #8994)", async () => {
+    await withSetup(async (handle, proxy) => {
+        await withEnvelopeGates(async () => {
+            const beforeSend = _stateBeforeSendForTest();
+            assert.ok(beforeSend, "beforeSend hook is installed after apply()");
+            // #8994 retired the x_bili_env envelope: the main turn now rides
+            // the incremental lane — an ORDINARY body whose conversation is cut
+            // to [anchor + delta] (anchor = the last dir="res" element, re-derived
+            // from the conversation). The conversation below carries a res-tagged
+            // anchor mid-branch so the cut is observable (pre-anchor prefix drops).
+            const resTagged = { role: "assistant", content: `\x3cacp dir="res" tokens="2" type="text"\x3em00002\x3c/acp\x3eold answer` };
+            const hostMsgs = [
+                { id: "u1", role: "user", content: "old question", timestamp: 1 },
+                { id: "a1", role: "assistant", content: "old answer", timestamp: 2 },
+                { id: "u2", role: "user", content: "new question", timestamp: 3 },
+            ];
+            const wire = { model: "deepseek-chat", messages: [
+                { role: "user", content: "old question" },
+                resTagged,
+                { role: "user", content: "new question" },
+            ] };
+
+            // 1. MAIN turn (no declared purpose) → rides the incremental lane:
+            //    the conversation is cut to [anchor + delta] — the res-tagged
+            //    element and everything after it; the pre-anchor prefix stays in
+            //    the server ledger. No x_bili_env (envelope retired), no
+            //    minimal-body swap — an ordinary vendor body.
+            let init: { headers?: Record<string, string>; body?: string } = {
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(wire),
+            };
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "env-main-1", messages: hostMsgs }, async function* () {
+                await beforeSend(`${proxy.origin}/v1/chat/completions`, init);
+                yield 1;
+            })) { /* drain */ }
+            const mainBody = JSON.parse(init.body as string) as Record<string, unknown>;
+            assert.equal(mainBody["x_bili_env"], undefined, "main turn: envelope retired (#8994) — ordinary body");
+            assert.deepEqual(mainBody["messages"], [resTagged, { role: "user", content: "new question" }],
+                `main turn: conversation cut to [anchor + delta] — got ${JSON.stringify(mainBody["messages"])}`);
+
+            // 2. SIDE turn (declared purpose) → the fix: no envelope, no
+            //    legacy id stamp — the full vendor body rides the side lane
+            //    verbatim (byte-identical to a passthrough request).
+            const sideOriginal = JSON.stringify({ model: "deepseek-chat", messages: [{ role: "user", content: "title me" }] });
+            init = { headers: { "content-type": "application/json" }, body: sideOriginal };
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "env-side-1", messages: hostMsgs, purpose: "session-title" }, async function* () {
+                await beforeSend(`${proxy.origin}/v1/chat/completions`, init);
+                yield 1;
+            })) { /* drain */ }
+            const sideBody = JSON.parse(init.body as string) as Record<string, unknown>;
+            assert.equal(sideBody["x_bili_env"], undefined, "side turn: envelope NOT attached (the side lane would 400 it)");
+            assert.equal(sideBody["biliMsgIds"], undefined, "side turn: no legacy id stamp either (nothing on that lane reads it)");
+            assert.deepEqual(sideBody["messages"], [{ role: "user", content: "title me" }], "side turn: full vendor body rides verbatim");
+        });
+    });
+});

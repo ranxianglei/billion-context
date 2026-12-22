@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { isRenderedSummaryMessage } from "acp-kernel";
 import { coreToOpenai, type BiliMessage } from "acp-kernel/wire";
 import { hardenOpenaiAssistantContent, systemToUser } from "../src/util.ts";
-import { egressAppendTurn, egressStateAt, egressStateView } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressFlowWalkBack, egressStateAt, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../src/storage/egress-serve.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -39,15 +39,15 @@ function open(): Harness {
     migrateSchema(db);
     const store = {
         egressAppendTurn: (sid: string, ops: Parameters<typeof egressAppendTurn>[2], baseSeq: number, nowMs: number) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
-        egressStateView: (sid: string) => egressStateView(db, sid),
+        egressStateView: (sid: string) => egressStateRead(db, sid),
  
         egressStateViewAt: (sid: string, seq: number) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid: string) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
         egressStateTruncateAfter: (sid: string, seq: number) => {
-            const a = db.prepare(`DELETE FROM egress_state WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
             const b = db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
-            return Number(a.changes) + Number(b.changes);
+            return Number(b.changes);
         },
+        egressFlowWalkBack: (sid: string) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 }
@@ -64,6 +64,30 @@ function legacyChain(msgs: BiliMessage[]): unknown {
     return hardenOpenaiAssistantContent(coreToOpenai(systemToUser(msgs, (m) => isRenderedSummaryMessage(m))));
 }
 
+// #8856: recorded bytes now carry the record-time citation tag (every
+// addressable, non-tool-call row), so the rebuilt elements show
+// `<tag>\n<text>` where the legacy chain shows `<text>`. This file's claim is
+// the REBUILD pipeline's identity (re-voicing, hardening, ordering) — the tag
+// layer itself is pinned in tests/egress-acp-tag-8856.test.ts and the B-P1-1
+// proxy-surgery test. Strip the leading tag run off the rebuilt side; the
+// legacy fixtures carry no tags, so the comparison stays honest.
+function stripLeadingTags(x: unknown): unknown {
+    const TAG = /^\x3cacp\b[^>]*>[^\x3c]*\x3c\/acp>\n?/;
+    if (typeof x === "string") {
+        let s = x;
+        for (;;) {
+            const m = TAG.exec(s);
+            if (m === null) return s;
+            s = s.slice(m[0].length);
+        }
+    }
+    if (Array.isArray(x)) return x.map(stripLeadingTags);
+    if (x !== null && typeof x === "object") {
+        return Object.fromEntries(Object.entries(x as Record<string, unknown>).map(([k, v]) => [k, stripLeadingTags(v)]));
+    }
+    return x;
+}
+
 test("byte identity: plain text conversation rebuilds EXACTLY the legacy elements", () => {
     const H = open();
     try {
@@ -72,13 +96,22 @@ test("byte identity: plain text conversation rebuilds EXACTLY the legacy element
         let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: "SYS", nowMs: 1000 });
         const reb = rebuildOutboundFromLog(view);
         assert.ok(reb !== null);
-        assert.equal(JSON.stringify(reb!.elements), JSON.stringify(legacyChain(msgs)), "rebuilt elements are byte-identical to the legacy chain");
-        // steady turn: tail append keeps identity on the replayed (table) view
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [...msgs, M("d", "fourth", "assistant")], systemText: "SYS", nowMs: 2000 });
+        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(msgs)), "rebuilt elements are byte-identical to the legacy chain (modulo the record-time tag layer, #8856)");
+        // steady turn: tail append keeps identity on the replayed (table) view.
+        // #8908: the record leg's conversation is the requestCore REBUILT from the
+        // log (rebuildCoreFromLog) plus the new reply — exactly what the production
+        // reply-record path feeds (egress-lane-io.ts recordEgressReply). Those rows
+        // carry the record-time rid tag, so the re-sent rows bind by rid. Bare
+        // client-id rows carry no rid signal and would re-enter fresh under rid-only
+        // binding (the idless case #8908 defers), so this test rebuilds from the log
+        // instead of re-sending the original client-id messages.
+        const requestCore = rebuildCoreFromLog(view);
+        assert.ok(requestCore !== null);
+        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [...requestCore, M("d", "fourth", "assistant")], systemText: "SYS", nowMs: 2000 });
         const fromTable = egressStateView(H.db, S);
         const reb2 = rebuildOutboundFromLog(fromTable);
         assert.ok(reb2 !== null);
-        assert.equal(JSON.stringify(reb2!.elements), JSON.stringify(legacyChain([...msgs, M("d", "fourth", "assistant")])), "table-replayed view stays byte-identical");
+        assert.equal(JSON.stringify(stripLeadingTags(reb2!.elements)), JSON.stringify(legacyChain([...msgs, M("d", "fourth", "assistant")])), "table-replayed view stays byte-identical");
     } finally {
         close(H);
     }
@@ -92,7 +125,7 @@ test("byte identity: acp_summary rows re-voice to user exactly like the legacy c
         const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
         const reb = rebuildOutboundFromLog(view);
         assert.ok(reb !== null);
-        assert.equal(JSON.stringify(reb!.elements), JSON.stringify(legacyChain(msgs)), "summary re-voicing is byte-identical");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(msgs)), "summary re-voicing is byte-identical");
     } finally {
         close(H);
     }
@@ -137,7 +170,7 @@ test("byte identity: tool rows rebuild (the CAS body carries the sidecars)", () 
         const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
         const reb = rebuildOutboundFromLog(view);
         assert.ok(reb !== null, "tool rows rebuild — the recorded CAS bytes are the full core message (toolCallId/toolName included)");
-        assert.equal(JSON.stringify(reb!.elements), JSON.stringify(legacyChain(msgs)), "tool-heavy conversation is byte-identical to the legacy chain");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(msgs)), "tool-heavy conversation is byte-identical to the legacy chain");
     } finally {
         close(H);
     }
@@ -150,12 +183,12 @@ test("byte identity survives compaction: fold shape → base row → still ident
         const five: BiliMessage[] = [M("a", "1"), M("b", "2", "assistant"), M("c", "3"), M("d", "4", "assistant"), M("e", "5")];
         let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: five, systemText: undefined, nowMs: 1000 });
         const folded: BiliMessage[] = [M("a", "1"), { id: "acp_summary_9", role: "system", contentType: "text", text: "<summary>2..4</summary>" } as BiliMessage, M("e", "5")];
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: folded, systemText: undefined, nowMs: 2000 });
+        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: folded, systemText: undefined, nowMs: 2000, fold: true });
         const fromTable = egressStateView(H.db, S);
         assert.equal(fromTable.length, 3, "view is the folded shape (a + summary + e)");
         const reb = rebuildOutboundFromLog(fromTable);
         assert.ok(reb !== null);
-        assert.equal(JSON.stringify(reb!.elements), JSON.stringify(legacyChain(folded)), "post-compaction rebuild is byte-identical");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(folded)), "post-compaction rebuild is byte-identical");
     } finally {
         close(H);
     }

@@ -1,6 +1,12 @@
 // #920 legacy lane: requests marked x-bili-plugin-bypass are forwarded
 // VERBATIM — no wire tool injection, no nudge, no session binding — because
 // the absorbed opencode-acp owns compression for those sessions.
+// Owner ruling 2026-12-14: with the egress plane ON (the DEFAULT since the
+// 2026-12-09 ruling), anonymous requests are refused (400) instead of being
+// served on the #309 prefix-affinity lane. This suite exercises the legacy
+// lane, so it pins the plane OFF (the plane-ON refusal surface is pinned by
+// tests/egress-identity-required.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";

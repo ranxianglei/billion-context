@@ -81,13 +81,15 @@ import { loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { clearIncrementalProbe, createPrepareDirectSend, incrementalCacheRetouchEnabled, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalAck, noteIncrementalRejection, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import * as pfChannel from "./pf-channel.js";
 import { createOpencodeV2Setup, type V2HttpRequestEvent, type V2State } from "./opencode-v2.js";
-import { alignedMsgIdsForWire, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { alignedMsgIdsForWire, alignedMsgIdsForWireAuto, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { asciiHeaderValue, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, waitForProxyVersion, type ForwardedToolResult } from "./shared.js";
 import { callLegacyAcpConfig, isLegacyAcpSession, loadLegacyAcp, type LegacyAcpModule } from "./opencode-legacy.js";
 import { logHostEvent } from "./host-log.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { loadConfigFile } from "../config.js";
-import { getInlineEngine, INLINE_ORIGIN } from "../inline-engine.js";
+import { getInlineEngine } from "./inline-engine-ref.js";
+import { INLINE_ORIGIN } from "./inline-origin.js";
 // installInlineTransport is defined in pi-inline.ts but host-agnostic: any
 // request whose origin is INLINE_ORIGIN dispatches to the in-process engine.
 import { installInlineTransport } from "./pi-inline.js";
@@ -293,8 +295,9 @@ export function _resetOpencodeDeclaredWindowForTest(): void {
 // ACTUAL wire (alignedMsgIdsForWire), never a verbatim copy of the stored
 // list: two concurrent same-session LLM requests can interleave
 // (A-transform, B-transform, A-fetch), and only the fetch-time re-proof
-// converts that race from a mis-pin into a degrade. Anthropic-wire only
-// (opencode's LLM egress); a turn pins only when every message lowers 1:1 to
+// converts that race from a mis-pin into a degrade. Covers the anthropic and
+// openai-compatible wires (opencode's LLM egress); a turn pins only when every
+// message lowers 1:1 to
 // one core (pure-text user/assistant) — tool/reasoning parts or any
 // count/role/text drift drop the whole list to content-derived, exactly like
 // the incremental lane. The server re-proves count parity + canonical shape
@@ -302,6 +305,20 @@ export function _resetOpencodeDeclaredWindowForTest(): void {
 const V1_ENVELOPE_MSG_IDS_HEADER = "x-bili-msg-ids"; // == the server's header channel (handle.ts)
 const V1_ENVELOPE_MAX_IDS = 4096;      // == server parser budget (msgid-pin.ts)
 const V1_ENVELOPE_MAX_BYTES = 16 * 1024; // == stampedMsgIdsHeaderFromMessages budget
+
+// #8187 follow-up (owner 2026-12-05): the incremental turn client (#8994 —
+// the x_bili_env envelope is retired) for the V1 lane — the wire-level id
+// protocol for egress-plane sessions (same SDK instance-per-lane as
+// pi/dsh/opencode-V2). #8464: it started out anthropic-wire-only
+// (alignedMsgIdsForWire was the only prover this lane had);
+// alignedMsgIdsForWireAuto now also lowers the openai-compatible wire, so V1
+// covers both natively instead of leaning on a V2 twin. IC/IR/GA V1 turns keep
+// the legacy header lane (their V2 twins ride the incremental client — every
+// wire is covered per mode).
+const v1Envelope = createEnvelopeAttach();
+const v1EnvelopeStampedSids = new Set<string>();
+const v1EnvelopeBailLogged = new Set<string>();
+const v1EnvelopeFaultLogged = new Set<string>();
 export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestInit | undefined): Promise<void> {
     try {
         if (init === undefined || typeof init.body !== "string" || init.body.length === 0) return;
@@ -315,28 +332,72 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
         if (parsed === null || typeof parsed !== "object") return;
         const b = parsed as { model?: unknown; messages?: unknown };
         if (typeof b.model !== "string" || !Array.isArray(b.messages)) return;
-        if (!wireMessagesLookAnthropic(b.messages)) return; // anthropic-wire only
+        // #8187 was anthropic-wire-only because alignedMsgIdsForWire was the
+        // only prover this lane had; the openai lowering (alignedMsgIdsForOpenAiWire,
+        // reached via alignedMsgIdsForWireAuto) now exists too, so V1 covers the
+        // openai-compatible wire on its own instead of relying on a V2 twin.
+        // google (`contents`) / responses (`input`) bodies never reach here —
+        // the messages-array guard above already excludes them.
         const sid = headers.get("x-bili-plugin-conversation");
         if (typeof sid !== "string" || sid.trim().length === 0) return;
-        const ids = alignedMsgIdsForWire(sid.trim(), b.messages);
+        const ids = alignedMsgIdsForWireAuto(sid.trim(), b);
         // #5403/#5418: feed the shared watermark channel with the SAME proven
         // list — undefined (any misalignment) CLEARS the slot; the chokepoint
         // emitter degrades to count-only rather than riding a stale anchor.
         // (This replaces the dead host-shaped pfCaptureIds call that sat in
         // harvestMsgIdsTransform and could only ever clear the slot.)
         pfChannel.pfCaptureIds(sid.trim(), ids);
-        // #7064 §8 phase 2 (owner 2026-11-18): steady-state turns ride the
-        // TAIL form on this same header (anchor + new cores from the
-        // previous full list) — the server's two-form rule accepts it and
-        // pins the prefix from the ledger (anthropic lane); the mode
-        // signal on the response flips this switch on. Full form stays the
-        // bootstrap / reanchor / degraded shape.
-        const sendIds = pfChannel.pfIdTailForm(sid.trim(), ids) ?? ids;
-        if (sendIds === undefined || sendIds.length === 0 || sendIds.length > V1_ENVELOPE_MAX_IDS) return;
-        const joined = sendIds.join(",");
-        if (Buffer.byteLength(joined, "utf8") > V1_ENVELOPE_MAX_BYTES) return;
-        headers.set(V1_ENVELOPE_MSG_IDS_HEADER, joined);
-        init.headers = headers;
+        // #8187 follow-up (owner 2026-12-05): incremental turn (#8994 — the
+        // x_bili_env envelope is retired). On success the shared SDK has
+        // truncated the conversation to [anchor + delta]; that ordinary body
+        // replaces the vendor body and the legacy x-bili-msg-ids stamp below is
+        // skipped for this turn (dsh precedent: "legacy msg-id stamp disabled").
+        // A bail (gate ON, no usable shape) proceeds with the original body and
+        // NO id channel — the server decides identity (AGENTS.md principle 0:
+        // no fallback); gate OFF stamps the legacy x-bili-msg-ids header as the
+        // id channel. #3304 safety: the swap is restored-or-refused, not shipped
+        // half-mutated — the original body is stashed under a turn id stamped
+        // ATOMICALLY with it. The turn id is pure host↔bili bookkeeping
+        // (stripped at egress, server/headers.ts); opencodeIncrementalOnResponse
+        // ignores unknown turn ids, so the incremental collector is unaffected.
+        const env = v1Envelope.attach(b as Record<string, unknown>, sid.trim(), () => envelopeWireEntries(b as Record<string, unknown>, ids));
+        if (env !== undefined) {
+            const turnId = newIncrementalTurnId();
+            rememberOriginalBody(turnId, init.body);
+            headers.set(INCREMENTAL_TURN_ID_HEADER, turnId);
+            init.headers = headers;
+            init.body = JSON.stringify(env);
+            if (!v1EnvelopeStampedSids.has(sid)) {
+                v1EnvelopeStampedSids.add(sid);
+                logHostEvent("info", "[native-client]", `[bili-opencode] incremental: forwarding [anchor+delta] (anthropic/openai wire) — legacy x-bili-msg-ids stamp disabled for this conversation`);
+            }
+            return;
+        }
+        if (v1Envelope.lastBail.length > 0) {
+            // Envelope gate is ON but the envelope did not attach (no usable
+            // ids this turn). Per AGENTS.md principle 0 (never fall back)
+            // there is NO legacy-header fallback: the turn proceeds with the
+            // original body and no id channel — the server decides identity.
+            const key = `${sid}\u0000${v1Envelope.lastBail}`;
+            if (!v1EnvelopeBailLogged.has(key)) {
+                if (v1EnvelopeBailLogged.size > 64) v1EnvelopeBailLogged.clear();
+                v1EnvelopeBailLogged.add(key);
+                logHostEvent("warn", "[native-client]", `[bili-opencode] envelope bail — sid=${sid} — ${v1Envelope.lastBail} — turn proceeds WITHOUT client ids; the server assigns identity (no fallback lane)`);
+            }
+        } else {
+            // Envelope gate is OFF — the legacy x-bili-msg-ids header IS the
+            // id channel here (not a fallback), so stamp it from the same
+            // positional ids the envelope would have used. #7064 §8 phase 2:
+            // steady-state turns ride the TAIL form (anchor + new cores); the
+            // server's two-form rule accepts it. Full form is the bootstrap /
+            // reanchor / degraded shape.
+            const sendIds = pfChannel.pfIdTailForm(sid.trim(), ids) ?? ids;
+            if (sendIds === undefined || sendIds.length === 0 || sendIds.length > V1_ENVELOPE_MAX_IDS) return;
+            const joined = sendIds.join(",");
+            if (Buffer.byteLength(joined, "utf8") > V1_ENVELOPE_MAX_BYTES) return;
+            headers.set(V1_ENVELOPE_MSG_IDS_HEADER, joined);
+            init.headers = headers;
+        }
     } catch {
         // never break the host's request on adapter failure
     }
@@ -580,10 +641,12 @@ interface V1ToolContext {
     messageID?: string;
     agent?: string;
     abort?: AbortSignal;
-    // #7505: Tool.Context.id — the host's tool-call id (opencode schema/tool.ts
-    // CallID), the same id that rides the model wire and is resent verbatim.
-    // Forward it so the server can key the fold block on it and drop the
-    // redundant inline anchor (see dsh-native.ts ToolExec for the twin).
+    // opencode 1.x hands the plugin the model's tool-call id as `callID`
+    // (Tool.Context, session/prompt.ts + session/tools.ts) — the id that rides
+    // the model wire and is resent verbatim; no 1.x build sets `id`. Forward it
+    // so the server can key the fold block on it and drop the redundant inline
+    // anchor (see dsh-native.ts ToolExec for the twin).
+    callID?: string;
     id?: string;
 }
 
@@ -969,7 +1032,7 @@ export function createV1ServerHooks(getOrigin: () => string | undefined, ctx: V1
                         }
                         const base = getOrigin();
                         if (base === undefined) return "bili: no live proxy yet — compression temporarily unavailable";
-                        const out = await forward(base, v1ctx.sessionID, name, args, true, v1ctx.id);
+                        const out = await forward(base, v1ctx.sessionID, name, args, true, v1ctx.callID ?? v1ctx.id);
                         // #2204: V1 tool results are plain strings — a business
                         // failure throws so the host renders an error, not text.
                         if (out.failed) throw new Error(out.text);
@@ -989,7 +1052,7 @@ export function createV1ServerHooks(getOrigin: () => string | undefined, ctx: V1
                         execute: async (args, v1ctx) => {
                             const base = getOrigin();
                             if (base === undefined) return "bili: no live proxy yet — compression temporarily unavailable";
-                            const out = await forward(base, v1ctx.sessionID, fn.name, args, true, v1ctx.id);
+                            const out = await forward(base, v1ctx.sessionID, fn.name, args, true, v1ctx.callID ?? v1ctx.id);
                             // #2204: same as the legacy-lane slot above — plain-string
                             // results have no error flag, so failures throw.
                             if (out.failed) throw new Error(out.text);
@@ -1216,7 +1279,41 @@ export function opencodeIncrementalOnResponse(_url: string, response: Response, 
     }
 }
 
-state.onResponse = opencodeIncrementalOnResponse;
+state.onResponse = (url, response, headers) => {
+    // #8187 follow-up (owner 2026-12-05): Envelope ack bookkeeping (dsh
+    // precedent, dsh-native.ts onResponse) — the proxy stamps x-bili-ack on
+    // every envelope turn's 200; the conversation id rides in the request
+    // headers (chat.headers hook). ANY non-200 must reach the SDK too: its
+    // noteResponse records the fault through `lastError` (logged below), so a
+    // stuck session stays visible instead of failing silently. The old
+    // self-heal (drop the ack on any failure → the next turn re-creates) was
+    // REMOVED (#8738) — the ack is kept now, so a hard fault no longer
+    // triggers a silent create-resend, and cannot: with create FENCED on a
+    // non-empty ledger (2026-12-15) a forgotten ack would make the next create
+    // reject and spend the session. The conversation header is stamped by the
+    // client on every envelope turn and the SDK's `sent` set filters to
+    // envelope dispatches, so it alone is the gate (pi precedent). The
+    // incremental collector below keeps its own turn-id attribution; the two
+    // never read each other's state.
+    const conversationId = headers?.["x-bili-plugin-conversation"];
+    if (conversationId !== undefined) {
+        try {
+            v1Envelope.noteResponse(conversationId, response.status, response.headers);
+            const err = v1Envelope.client.lastError;
+            if (err.length > 0) {
+                const key = `${conversationId}\u0000${err}`;
+                if (!v1EnvelopeFaultLogged.has(key)) {
+                    if (v1EnvelopeFaultLogged.size > 64) v1EnvelopeFaultLogged.clear();
+                    v1EnvelopeFaultLogged.add(key);
+                    logHostEvent("error", "[native-client]", `[bili-opencode] envelope FAULT for ${conversationId} — ${err} — the envelope anchor is kept (the create-resend self-heal was removed); the fault is surfaced here, no silent recovery`);
+                }
+            }
+        } catch {
+            // observability only
+        }
+    }
+    opencodeIncrementalOnResponse(url, response, headers);
+};
 
 /** V2 http.response adapter: forwards the SENT request's headers (the turn id
  *  stamped by maybeIncrementalOpencode rides there) and the upstream response

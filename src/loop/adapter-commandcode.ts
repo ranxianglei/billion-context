@@ -14,6 +14,7 @@ import type {
     CompressLoopAdapter,
     EmitCompletionOpts,
     ParsedStreamEvent,
+    ParseStreamOpts,
     ToolCallEmit,
 } from "./core.js";
 
@@ -79,7 +80,7 @@ export function createCommandcodeAdapter(
     return {
         ...base,
 
-        async *parseStream(upstream: ReadableStream<Uint8Array>, round: number): AsyncGenerator<ParsedStreamEvent> {
+        async *parseStream(upstream: ReadableStream<Uint8Array>, round: number, opts?: ParseStreamOpts): AsyncGenerator<ParsedStreamEvent> {
             void round;
             const tagFilter = composeStreamFilters(createTagEchoFilter((snippet, duringDrain) => {
                 const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag (commandcode proxy mode)";
@@ -207,12 +208,15 @@ export function createCommandcodeAdapter(
                     finalFinishReason = typeof ev.finishReason === "string" ? ev.finishReason : undefined;
                     sawTerminal = true;
                     maybeWarnDegenerate(finalFinishReason);
+                    // #9036: done BEFORE the provider's finish frame — the core
+                    // holds post-done meta frames until save() has run and the
+                    // anchor frame is minted (see adapter-openai).
+                    yield { kind: "done", finishReason: finalFinishReason ?? "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                     if (sawRealToolCall) {
                         // The provider-measured finish frame rides through
                         // verbatim — same as openai's raw finish chunk.
                         yield { kind: "meta", chunk: lineBuf(line) } as ParsedStreamEvent;
                     }
-                    yield { kind: "done", finishReason: finalFinishReason ?? "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                     return;
                 } else if (type === "error") {
                     const message = typeof ev.message === "string" ? ev.message

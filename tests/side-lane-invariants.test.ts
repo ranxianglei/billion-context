@@ -344,12 +344,22 @@ test("(F2) output-budget plumbing re-export identity (#6752 / #1440 P2 cut 2)", 
 // isAudioOutputCall — same category once more: a pure toolless audio-output
 // shape predicate (no threshold, no session state) consulted to set sideIntent
 // and to keep the call out of the restoreOutputBudget high-water path,
-// exactly like the #5073 structured-output predicate.
+// exactly like the #5073 structured-output predicate. #8974 adds
+// isZcodeAuxRequest — same category once more: a pure zcode attribution-header
+// predicate (the x-zcode-query-source value, no body shape, no threshold, no
+// session state) consulted to set sideIntent for zcode's title/compact/web-search
+// sidecars, which share the parent session id and carry budgets far above the
+// 200-token heuristic. #8982 adds isCodebuddyAuxPurpose — same category once
+// more: a pure CodeBuddy attribution-header predicate (the x-agent-purpose
+// value, no body shape, no threshold, no session state) consulted to set
+// sideIntent for CodeBuddy's auxiliary purposes (title/summary/side_question/
+// view_image/memory_*/classifier/reviewer/non-compaction context-summary),
+// which reuse the main X-Conversation-ID.
 test("(G) extracted pipeline module keeps the side-lane boundary (#1440 P2 cut 3)", () => {
     const text = readFileSync(fileURLToPath(new URL("../src/server/handle.ts", import.meta.url)), "utf8");
     const laneInternals = /\bSIDE_REQUEST_MAX_TOKENS\b|\bSIDE_REQUEST_AGENTS\b|\bDemoteGateSignals\b|\bSideLaneSignals\b|\bSideLaneDecision\b|\bBILI_TOOL_NAMES\b|\bOutputBudgetField\b|\boutputBudgetField\b|\breadOutputBudget\b|\bwriteOutputBudget\b|\b_resetNoOutputCeilingWarningsForTest\b/;
     assert.doesNotMatch(text, laneInternals, "handle.ts must stay decoupled from the side-lane engine internals");
-    const allowlist = new Set(["hasLeakedBiliToolsOnly", "hasSingleShotBudget", "isAudioOutputCall", "isClaudeCodeTitleRequest", "isDshAutoReviewRequest", "isDshSingleShotSidecar", "isDshTitleRequest", "isMcodeOneShotAuxRequest", "isMcodeTitleRequest", "isOpencodeTitleRequest", "isResponsesServerToolSingleShot", "isServerToolUtilityCall", "isSideRequest", "isStructuredOutputCall", "resolveSideLane", "demoteGate", "stripLeakedBiliTools", "restoreOutputBudget", "sideRequestGuard"]);
+    const allowlist = new Set(["hasLeakedBiliToolsOnly", "hasSingleShotBudget", "isAudioOutputCall", "isClaudeCodeTitleRequest", "isCodebuddyAuxPurpose", "isDshAutoReviewRequest", "isDshSingleShotSidecar", "isDshTitleRequest", "isMcodeOneShotAuxRequest", "isMcodeTitleRequest", "isOpencodeTitleRequest", "isResponsesServerToolSingleShot", "isServerToolUtilityCall", "isSideRequest", "isStructuredOutputCall", "isZcodeAuxRequest", "resolveSideLane", "demoteGate", "stripLeakedBiliTools", "restoreOutputBudget", "sideRequestGuard"]);
     let sawImport = false;
     for (const m of text.matchAll(/\{([^}]*)\}\s*from\s*["'][^"']*side-request\.js["']/g)) {
         sawImport = true;
@@ -714,6 +724,73 @@ test("(O) #7009: the preflight egress-fuse probe block is structurally unreachab
         assert.equal(session.stats.lastInputTokens, 7_300_000, "the meter is untouched by the side rejection");
         assert.equal(session.metadata.localRefusals, undefined, "no refusal record may be written");
     } finally {
+        await h.close();
+    }
+});
+
+// #2170 duty (lane-guard): the egress identity gate (owner ruling
+// 2026-12-14, handle.ts `!clientProvided` branch) refuses anonymous traffic
+// while the plane is ON — but its exemption set is exactly the
+// zero-conversation-state requests the egress seam itself skips, and the
+// side lane is the largest member: an aux sidecar is dispatched from the
+// main session's context and carries no conversation identity of its own.
+// If the gate ever stops skipping side traffic, every dsh title-gen /
+// review / one-shot sidecar 400s the moment the plane is ON. Pin the
+// exemption from the side-lane side: anonymous (NO identity header at all)
+// + declared auxiliary purpose + plane ON → forwarded verbatim, never
+// refused. The control keeps it non-vacuous: the same anonymous request
+// WITHOUT the purpose declaration must still be refused, proving the plane
+// is ON and the gate is live.
+test("(Q) egress identity gate exempts the side lane: anonymous side traffic rides while the plane is ON (#2170)", async () => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    const h = await harness();
+    try {
+        const hits0 = h.forwarded.length;
+        // Anonymous side dispatch: plugin marker + declared purpose, but NO
+        // conversation identity of any kind — no x-acp-session, and no
+        // x-bili-plugin-conversation either (that header IS an identity when
+        // the plugin marker is present — conversationHeaderSource honors it,
+        // which would take the request off the anonymous branch entirely).
+        const sideHeaders: Record<string, string> = {
+            "content-type": "application/json",
+            "x-bili-plugin": "dsh",
+            "x-bili-plugin-purpose": "session-title", // declared auxiliary -> side lane (#6880)
+        };
+        const r1 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: sideHeaders,
+            body: JSON.stringify({
+                model: "claude-test", max_tokens: 1024, stream: false,
+                system: "You generate short titles.",
+                messages: [mainMsg(0), { role: "user", content: "Generate a title." }],
+            }),
+        });
+        assert.equal(r1.status, 200, `anonymous side traffic must not be refused while the plane is ON, got ${r1.status}: ${await r1.text()}`);
+        assert.equal(h.forwarded.length, hits0 + 1, "the exempt side request reaches upstream exactly once");
+        const rode = h.forwarded.at(-1)! as { messages?: unknown[] };
+        assert.ok(rode.messages?.some((m) => JSON.stringify(m).includes("Generate a title.")), "the side body rides verbatim");
+
+        // Control — same anonymous state (plugin marker, no identity), the
+        // purpose declaration removed: the MAIN-shaped anonymous request must
+        // be refused by the gate, or this test would pass vacuously with the
+        // plane off. max_tokens stays above the side budget so the budget
+        // heuristic cannot re-classify the control as side.
+        const r2 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "dsh" },
+            body: JSON.stringify({
+                model: "claude-test", max_tokens: 1024, stream: false,
+                system: "MAIN OPERATING SYSTEM",
+                messages: [mainMsg(0), { role: "user", content: "hello" }],
+            }),
+        });
+        const refused = (await r2.json()) as { error?: { message?: string } };
+        assert.equal(r2.status, 400, "the anonymous MAIN shape must still be refused while the plane is ON");
+        assert.match(refused.error?.message ?? "", /Missing stable conversation identity/);
+        assert.match(refused.error?.message ?? "", /egress plane/i);
+        assert.equal(h.forwarded.length, hits0 + 1, "refused traffic never reaches upstream");
+    } finally {
+        delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         await h.close();
     }
 });

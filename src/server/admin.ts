@@ -20,7 +20,7 @@ import { handlePluginAttribution, handlePluginCompact, handlePluginFork, handleP
 import { parseAgentProviderReport, recordAgentProviders, agentProviderRecipes, sanitizeAgentProviderField } from "../agent-providers.js";
 import { configDir, defaultLogFile } from "../paths.js";
 import { getUpdateVisibility, updateBannerPayload } from "../update-notes.js";
-import { installVersionAction, triggerManualCheck, updateActionsAvailable, updateStateSnapshot } from "./update-actions.js";
+import { clearPinAction, installVersionAction, pinCurrentAction, triggerManualCheck, updateActionsAvailable, updateStateSnapshot } from "./update-actions.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
 import { r3FaultTracker } from "../snapshot/plane.js";
@@ -68,6 +68,11 @@ interface AdminCtx {
     /** #3544: triggers the server's graceful shutdown (stale-proxy rotation);
      *  optional — absent on contexts built before #3544. */
     requestShutdown?: (reason: string) => void;
+    /** #18: true once graceful shutdown (SIGTERM/rotation) has begun — the
+     *  watcher heartbeat route uses this to refuse + close keep-alive conns so
+     *  a live watcher cannot pin server.close()'s drain. Optional — absent on
+     *  contexts built before #18. */
+    isShuttingDown?: () => boolean;
     /** #2941: false until startup registration (pointer + registry entry) has
      *  completed — the bind precedes it, so health must not claim readiness
      *  before discovery can find this instance. */
@@ -201,7 +206,7 @@ function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: strin
 }
 
 export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
-    const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen } = ctx;
+    const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen, isShuttingDown } = ctx;
     // SECURITY: the /__bili/ management endpoints (config read/write, reload,
     // session stats) are privileged — a remote caller who can reach them can
     // rewrite upstream routing to exfiltrate API keys (MITM). Restrict them
@@ -411,6 +416,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     }
     if (req.method === "POST" && req.url === "/__bili/update/check") return handleUpdateCheck(res);
     if (req.method === "POST" && req.url === "/__bili/update/install") return handleUpdateInstall(req, res, log);
+    if (req.method === "POST" && req.url === "/__bili/update/pin") return handleUpdatePin(req, res, log);
+    if (req.method === "POST" && req.url === "/__bili/update/pin/clear") return handleUpdatePinClear(res, log);
     if (req.method === "PUT" && req.url === "/__bili/config") {
         return handleConfigPut(req, res, () => {
             const fresh = loadOptions();
@@ -562,6 +569,15 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // proxy outlives the first spawner's exit. Only proxies started in
         // parent-watch mode (BILI_PARENT_PID) take watchers — daemons stay
         // daemons, and a rejected registration leaves behavior unchanged.
+        // #18: once graceful shutdown has begun the proxy is leaving — a
+        // keep-alive watcher heartbeat would otherwise pin server.close()'s
+        // drain forever (the host re-pings every 5s). Refuse and close the
+        // connection so the drain completes and sessions flush.
+        if (isShuttingDown?.()) {
+            res.writeHead(503, { "content-type": "application/json", connection: "close" });
+            res.end(JSON.stringify({ ok: false, error: "proxy is shutting down" }));
+            return;
+        }
         try {
             const body = await readBody(req);
             // #3544: hb:true opts the registration into heartbeat liveness —
@@ -950,7 +966,19 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         try {
             const body = await readBody(req);
             const webOrigin = `http://${opts.host === "0.0.0.0" ? "localhost" : opts.host}:${req.socket?.localPort ?? opts.port}`;
-            return await handlePluginTool(body.toString("utf8"), res, { core, config, log, webOrigin, inlineLane: opts.inlineLane === true });
+            // #8146: the CALLER's cancellation must reach the tool execution.
+            // A host-side tool timeout (the OpenCode host gives up on a slow
+            // tool call) closes the request without a reply; without a signal
+            // the proxy keeps summarizing for a caller that is gone — the
+            // tokens are spent, the shared summary queue slot stays held, and
+            // the failure the caller never saw cannot count toward the
+            // consecutive-failure protection. The controller fires only on a
+            // PREMATURE close (a normal reply sets writableEnded first).
+            const caller = new AbortController();
+            res.on("close", () => {
+                if (!res.writableEnded) caller.abort();
+            });
+            return await handlePluginTool(body.toString("utf8"), res, { core, config, log, webOrigin, inlineLane: opts.inlineLane === true, signal: caller.signal });
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: false, error: String(err) }));
@@ -1172,6 +1200,47 @@ async function handleUpdateInstall(req: http.IncomingMessage, res: http.ServerRe
     log("info", `[update] web panel requested install ${version}`);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(await installVersionAction(version), null, 2));
+}
+
+/** POST /__bili/update/pin {"duration":"1h"} — hold the INSTALLED version
+ *  (#6804): the auto-updater keeps checking + reporting but never installs.
+ *  `duration` uses the `bili pin` vocabulary ("1h"/"12h"/"1d"/"7d"/"forever");
+ *  omitted/empty body = indefinite. Always HTTP 200 {ok, error?}. */
+async function handleUpdatePin(req: http.IncomingMessage, res: http.ServerResponse, log: (level: string, msg: string) => void): Promise<void> {
+    let duration: string | undefined;
+    try {
+        const raw = (await readBody(req)).toString("utf8");
+        if (raw.trim().length > 0) {
+            const doc: unknown = JSON.parse(raw);
+            if (doc === null || typeof doc !== "object" || Array.isArray(doc)) throw new Error("pin body must be a JSON object");
+            const d: unknown = (doc as { duration?: unknown })["duration"];
+            if (d !== undefined && typeof d !== "string") throw new Error("pin duration must be a string");
+            if (typeof d === "string") duration = d;
+        }
+    } catch {
+        // malformed body: pin is input-optional, but a GARBAGE duration (or a
+        // non-object body / non-string duration) must not become "indefinite"
+        // — reject it like the other POSTs.
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: 'expected JSON body {"duration": "1h" | "12h" | "1d" | "7d" | "forever"} (or no body for indefinite)' }, null, 2));
+        return;
+    }
+    if (duration !== undefined && !/^(?:[0-9]+(?:h|d|m|s))+$|^forever$/i.test(duration.trim())) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "duration must look like 1h / 12h / 1d / 7d / forever (see `bili pin --help`)" }, null, 2));
+        return;
+    }
+    log("info", `[update] web panel requested a pin of the installed version ${duration ? `for ${duration}` : "indefinitely"}`);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(await pinCurrentAction(VERSION, duration), null, 2));
+}
+
+/** POST /__bili/update/pin/clear — release the local version pin (#6804).
+ *  Always HTTP 200 {ok, error?}. */
+async function handleUpdatePinClear(res: http.ServerResponse, log: (level: string, msg: string) => void): Promise<void> {
+    log("info", `[update] web panel requested to release the version pin`);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(await clearPinAction(), null, 2));
 }
 
 // #2861: server-side dismissal of a host-plugin notice (body {"id": string}).

@@ -166,3 +166,35 @@ test("#4305: mid-session turns (stats.requests > 1) never newly latch a generati
     assert.equal(detectGenerationBoundary(s, midSessionMessages), false, "must not flip mid-session and mutate the standing system prompt");
     assert.equal(readGenerationBoundary(s), undefined);
 });
+
+test("#8372: egress-on takes the database as authority and never scans document refs", () => {
+    const s = sessionWithFrontier(83);
+    s.metadata!.egressAuthority = true;
+    s.stats.requests = 0;
+    const logs: string[] = [];
+    const messages: CoreMessage[] = [{
+        id: "tool-docs",
+        role: "tool",
+        contentType: "tool-result",
+        text: "read /home/dog/system/ework-vmops.md:142 (m00134) and /home/dog/system/billion-context.md:91 (m01840)",
+    }];
+
+    assert.equal(detectGenerationBoundary(s, messages, (_l, m) => logs.push(m)), false);
+    assert.equal(readGenerationBoundary(s), undefined, "egress-on must not record a text-derived generation verdict");
+    assert.deepEqual(logs, [], "egress-on must not run the text scanner");
+    assert.equal(s.metadata?.nativeCompactionBoundary, undefined, "egress-on must not arm a native-compaction rebase");
+});
+
+test("#8372: egress-off keeps the existing text-based detection behavior", () => {
+    const s = sessionWithFrontier(83);
+    s.stats.requests = 0;
+    const messages: CoreMessage[] = [{
+        id: "tool-docs",
+        role: "tool",
+        contentType: "tool-result",
+        text: "read /home/dog/system/ework-vmops.md:142 (m00134) and /home/dog/system/billion-context.md:91 (m01840)",
+    }];
+
+    assert.equal(detectGenerationBoundary(s, messages), true);
+    assert.ok(readGenerationBoundary(s), "egress-off retains the previous-generation detector");
+});

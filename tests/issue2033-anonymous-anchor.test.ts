@@ -7,6 +7,12 @@ import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+// Owner ruling 2026-12-14: with the egress plane ON (the DEFAULT since the
+// 2026-12-09 ruling), anonymous requests are refused (400) instead of being
+// served on the #309 prefix-affinity lane. This suite exercises the legacy
+// lane, so it pins the plane OFF (the plane-ON refusal surface is pinned by
+// tests/egress-identity-required.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // Hermetic state dirs (#2806 review): A1/A2 drive genuine ANONYMOUS clients —
 // prefix affinity mints pfa-* sessions and persists them to
@@ -55,7 +61,7 @@ const ANCHOR_INPUT = 5000;
 // regressed).
 const LINE = (i: number) =>
     `const handler_${i} = (req: Request, res: Response) => { res.status(200).json({ status: "ok", id: ${i}, ts: Date.now() }); };`;
-const HEAVY = (i: number) => `CODE_${i}_` + LINE(i).repeat(62);
+const HEAVY = (i: number) => `CODE_${i}_` + LINE(i).repeat(50);
 
 type Msg = { role: string; content: unknown };
 

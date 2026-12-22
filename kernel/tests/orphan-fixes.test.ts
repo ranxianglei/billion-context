@@ -73,7 +73,7 @@ function makeMessages(n: number): CoreMessage[] {
 
 // ─── Bug 1: hideConsumedCompressCalls orphan ──────────────────────────────────
 
-test("hideConsumedCompressCalls: hides BOTH tool-call AND tool-result for consumed compress blocks", () => {
+test("hideConsumedCompressCalls: RETAINS the tool-call AND tool-result as the summary carrier for an inactive (presence-lost) compress block (#8312)", () => {
   const messages: CoreMessage[] = [
     { id: "u1", role: "user", contentType: "text", text: "hi" },
     {
@@ -108,13 +108,20 @@ test("hideConsumedCompressCalls: hides BOTH tool-call AND tool-result for consum
 
   const result = hideConsumedCompressCalls(state, messages);
 
-  assert.equal(result.hidden, 2, "should hide both tool-call and tool-result");
-  assert.equal(result.messages.length, 2, "only user text messages remain");
+  // #8312: the compress call IS the summary carrier (its args carry the fold's
+  // summary text; prune.ts #4311 skips the redundant block render while the
+  // call is visible). Hiding a call whose block still exists is a one-way
+  // ratchet — the next syncBlocks sees no visible compress call, drops its
+  // freshFold exemption, and the block can never recover, stranding the
+  // summary in a non-active block decompress refuses to read (#8319). Only
+  // TRUE orphans (no block at all) are swept, so this pair stays.
+  assert.equal(result.hidden, 0, "an inactive block's call is its carrier — not hidden");
+  assert.equal(result.messages.length, 4, "call + result + both user messages remain");
   const ids = result.messages.map((m) => m.id);
   assert.ok(ids.includes("u1"), "first user message kept");
   assert.ok(ids.includes("u2"), "second user message kept");
-  assert.ok(!ids.includes("a1"), "compress tool-call hidden");
-  assert.ok(!ids.includes("a1r"), "compress tool-result hidden");
+  assert.ok(ids.includes("a1"), "compress tool-call retained as summary carrier");
+  assert.ok(ids.includes("a1r"), "compress tool-result retained");
 });
 
 test("hideConsumedCompressCalls: keeps tool-call AND tool-result for active compress blocks", () => {

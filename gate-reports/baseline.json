@@ -1,0 +1,793 @@
+{
+  "version": 1,
+  "created": "2026-12-01",
+  "provenance": "初值。B1/B2/B4 沿用现有 gate 车道断言（A 车道 cache recovered ≥50%、R 车道 ≥50%）；B5 沿用 B 车道 ≥75%；margin 1.2 沿用 tests/e2e/bench/egress-bench.baseline.json。A7/A9/B6/B7/H3 为初值，待 2-3 轮 L2 实测校准（discussion 8043 待定问题 1/2）。稳态定义（2026-12-01 第一轮真跑后定）：非 fold turn 的调用，去冷启动；fold turn 内调用归 A 层（实测 fold 后首调即恢复 98-99%，无 60s warmup 概念）。B2 growthExemptPct：prompt 比上次稳态调用涨超 25% 的低命中算正常内容增长，不判红。status: collect = 只记录不判红，enforced = 判红。",
+  "thresholds": {
+    "B1": {
+      "minHitPct": 50,
+      "desc": "稳态段（非 fold turn，去冷启动）总体命中率"
+    },
+    "B2": {
+      "minHitPct": 50,
+      "growthExemptPct": 25,
+      "desc": "稳态段逐调用命中率；prompt 增长超 growthExemptPct% 的调用豁免"
+    },
+    "B3": {
+      "N": 5,
+      "minHitPct": 50,
+      "desc": "单次 fold 后连续 N 次低命中 = 压缩一次 miss 多次"
+    },
+    "B4": {
+      "minHitPct": 50
+    },
+    "B5": {
+      "minHitPct": 75
+    },
+    "B6": {
+      "minHitPct": 50,
+      "desc": "初值待校准"
+    },
+    "B7": {
+      "recoveryCalls": 5,
+      "minHitPct": 50,
+      "desc": "回退后 recoveryCalls 轮内恢复；功能缺失整格红"
+    },
+    "B8": {
+      "maxColdCachedPct": 5,
+      "desc": "新会话首调 cached_tokens/prompt_tokens ≤ 5%"
+    },
+    "A7": {
+      "shrinkPctMin": 30,
+      "shrinkPctMax": 90,
+      "desc": "每 fold shrink% 初值区间，对齐 kernel 推荐值待校准"
+    },
+    "A9": {
+      "maxFoldsPerTurn": 2,
+      "desc": "单 turn 内 fold 次数 >2 判碎压缩（初值，collect）"
+    },
+    "G1": {
+      "margin": 1.2,
+      "desc": "无 baseline 时 collect；有 baseline 时 p50 ≤ baseline*margin"
+    },
+    "G2": {
+      "buckets": [
+        "<=8k",
+        "8-16k",
+        "16-32k",
+        "32-64k",
+        ">64k"
+      ],
+      "margin": 1.2
+    },
+    "H3": {
+      "maxFieldBytesWarn": 1048576,
+      "maxFieldBytesFail": 4194304,
+      "desc": "单 JSON 字段 >1MB warn、>4MB fail（初值）"
+    },
+    "H4": {}
+  },
+  "cells": {},
+  "perf": {
+    "dsh-IR-IR-S3-CA": {
+      "p50_ms": 5137,
+      "p95_ms": 51545,
+      "max_ms": 82579,
+      "n_calls": 31,
+      "buckets": {
+        "<=8k": 13162,
+        "8-16k": 3398,
+        "16-32k": 2045
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-IC-IC-S0-CA": {
+      "p50_ms": 9757,
+      "p95_ms": 46646,
+      "max_ms": 46646,
+      "n_calls": 15,
+      "buckets": {
+        "<=8k": 3991,
+        "8-16k": 5730,
+        "16-32k": 6743,
+        "32-64k": 16879
+      },
+      "runs": 2,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-AM-AM-S0-CB": {
+      "p50_ms": 10609,
+      "p95_ms": 30019,
+      "max_ms": 30019,
+      "n_calls": 20,
+      "buckets": {
+        "<=8k": 14188,
+        "8-16k": 9718,
+        "32-64k": 12556,
+        "16-32k": 2528
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-IC-IC-S4-CA": {
+      "p50_ms": 5168,
+      "p95_ms": 30319,
+      "max_ms": 30319,
+      "n_calls": 12,
+      "buckets": {
+        "<=8k": 17592,
+        "8-16k": 3041,
+        "32-64k": 19525
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-IC-IC-S4-CB": {
+      "p50_ms": 17654,
+      "p95_ms": 71382,
+      "max_ms": 75460,
+      "n_calls": 39,
+      "buckets": {
+        "<=8k": 18236,
+        "8-16k": 5156,
+        "32-64k": 13138,
+        "16-32k": 1519
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-IR-IR-S4-CA": {
+      "p50_ms": 21453,
+      "p95_ms": 86241,
+      "max_ms": 86241,
+      "n_calls": 13,
+      "buckets": {
+        "<=8k": 4134,
+        "16-32k": 21453,
+        "8-16k": 31125
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-IR-IR-S4-CB": {
+      "p50_ms": 9216,
+      "p95_ms": 41788,
+      "max_ms": 41788,
+      "n_calls": 15,
+      "buckets": {
+        "<=8k": 5050,
+        "16-32k": 25502,
+        "8-16k": 22898,
+        "32-64k": 15962
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-AM-AM-S4-CA": {
+      "p50_ms": 4916,
+      "p95_ms": 44506,
+      "max_ms": 44506,
+      "n_calls": 12,
+      "buckets": {
+        "<=8k": 17335,
+        "8-16k": 2635,
+        "32-64k": 11282
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-AM-AM-S4-CB": {
+      "p50_ms": 15474,
+      "p95_ms": 29442,
+      "max_ms": 64894,
+      "n_calls": 39,
+      "buckets": {
+        "<=8k": 16684,
+        "8-16k": 3293,
+        "32-64k": 9291,
+        "16-32k": 846
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-IC-IC-S5-CA": {
+      "p50_ms": 2500,
+      "p95_ms": 30161,
+      "max_ms": 71858,
+      "n_calls": 27,
+      "buckets": {
+        "<=8k": 3764,
+        "8-16k": 1859
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-IR-IR-S5-CA": {
+      "p50_ms": 2071,
+      "p95_ms": 28331,
+      "max_ms": 28408,
+      "n_calls": 30,
+      "buckets": {
+        "<=8k": 1892,
+        "8-16k": 25414
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-AM-AM-S0-CA": {
+      "p50_ms": 7082,
+      "p95_ms": 22070,
+      "max_ms": 48410,
+      "n_calls": 25,
+      "buckets": {
+        "<=8k": 7836,
+        "8-16k": 6878,
+        "16-32k": 8771,
+        "32-64k": 4885
+      },
+      "runs": 1,
+      "measured_at": "2026-12-01",
+      "source_runs": [
+        "bili-cell-1796067632352",
+        "bili-cell-1796069670163",
+        "bili-cell-1796071136336",
+        "bili-cell-1796087403955",
+        "bili-cell-1796087567539",
+        "bili-cell-1796088311107",
+        "bili-cell-1796091619593",
+        "bili-cell-1796091838060",
+        "bili-cell-1796092000682",
+        "bili-cell-1796095381479",
+        "bili-cell-1796095800401",
+        "baseline-2026-11-30T18-59-10-838Z-dsh-IC-IC-S0-CA",
+        "baseline-2026-11-30T18-59-10-881Z-dsh-AM-AM-S0-CA"
+      ]
+    },
+    "dsh-AM-IC-S6-CB": {
+      "p50_ms": 14876,
+      "p95_ms": 128754,
+      "max_ms": 143200,
+      "n_calls": 35,
+      "buckets": {
+        "<=8k": 15210,
+        "8-16k": 7999,
+        "32-64k": 9238,
+        "16-32k": 24983
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "dsh-IC-IC-S2-CA": {
+      "p50_ms": 11671,
+      "p95_ms": 59818,
+      "max_ms": 69079,
+      "n_calls": 43,
+      "buckets": {
+        "<=8k": 22277,
+        "8-16k": 7613,
+        "16-32k": 2172,
+        "32-64k": 2713
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "dsh-IC-IC-S2-CB": {
+      "p50_ms": 13176,
+      "p95_ms": 161452,
+      "max_ms": 336400,
+      "n_calls": 47,
+      "buckets": {
+        "<=8k": 21064,
+        "8-16k": 3888,
+        "16-32k": 2943,
+        "32-64k": 2573
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "dsh-IC-IC-S5-CB": {
+      "p50_ms": 2162,
+      "p95_ms": 50439,
+      "max_ms": 50972,
+      "n_calls": 34,
+      "buckets": {
+        "<=8k": 3901,
+        "8-16k": 1994
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "dsh-IR-IR-S5-CB": {
+      "p50_ms": 1407,
+      "p95_ms": 31633,
+      "max_ms": 78112,
+      "n_calls": 33,
+      "buckets": {
+        "<=8k": 1334,
+        "8-16k": 53926
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "pi-IC-IC-S0-CA": {
+      "p50_ms": 5843,
+      "p95_ms": 9782,
+      "max_ms": 9782,
+      "n_calls": 9,
+      "buckets": {
+        "8-16k": 6123,
+        "32-64k": 1994
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "pi-IR-IR-S0-CA": {
+      "p50_ms": 7823,
+      "p95_ms": 42549,
+      "max_ms": 42549,
+      "n_calls": 7,
+      "buckets": {
+        "<=8k": 16201,
+        "16-32k": 4280,
+        "32-64k": 6572
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "pi-IR-IR-S0-CB": {
+      "p50_ms": 4891,
+      "p95_ms": 37588,
+      "max_ms": 37588,
+      "n_calls": 20,
+      "buckets": {
+        "<=8k": 37588,
+        "8-16k": 9238,
+        "16-32k": 3915,
+        "32-64k": 4891
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "pi-AM-AM-S0-CA": {
+      "p50_ms": 9348,
+      "p95_ms": 74308,
+      "max_ms": 74308,
+      "n_calls": 17,
+      "buckets": {
+        "8-16k": 8560,
+        "16-32k": 9583
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "pi-AM-AM-S0-CB": {
+      "p50_ms": 11467,
+      "p95_ms": 58526,
+      "max_ms": 58526,
+      "n_calls": 10,
+      "buckets": {
+        "8-16k": 17559,
+        "16-32k": 21793,
+        "32-64k": 5162
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "omp-IC-IC-S0-CA": {
+      "p50_ms": 22847,
+      "p95_ms": 45843,
+      "max_ms": 45843,
+      "n_calls": 12,
+      "buckets": {
+        "16-32k": 12267,
+        "32-64k": 37798,
+        "8-16k": 40000
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "omp-IC-IC-S0-CB": {
+      "p50_ms": 14978,
+      "p95_ms": 35298,
+      "max_ms": 66109,
+      "n_calls": 24,
+      "buckets": {
+        "16-32k": 4208,
+        "32-64k": 17882,
+        "<=8k": 16867
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "pi-IC-IC-S0-CB": {
+      "p50_ms": 2170,
+      "p95_ms": 12225,
+      "max_ms": 24222,
+      "n_calls": 23,
+      "buckets": {
+        "8-16k": 24222,
+        "16-32k": 9658,
+        "32-64k": 2134
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796100070853",
+        "bili-cell-1796101106054",
+        "bili-cell-1796101806600",
+        "bili-cell-1796102910528",
+        "bili-cell-1796103194921",
+        "bili-cell-1796127842065",
+        "bili-cell-1796136922528",
+        "bili-cell-1796137300690",
+        "bili-cell-1796137462251",
+        "bili-cell-1796137721656",
+        "bili-cell-1796141282214",
+        "bili-cell-1796141588654",
+        "bili-cell-1796142062796"
+      ]
+    },
+    "codex-IR-IR-S0-CB": {
+      "p50_ms": 14398,
+      "p95_ms": 20367,
+      "max_ms": 20709,
+      "n_calls": 26,
+      "buckets": {
+        "8-16k": 14382,
+        "32-64k": 9468,
+        "<=8k": 16802,
+        "16-32k": 17690
+      },
+      "runs": 1,
+      "measured_at": "2026-12-02",
+      "source_runs": [
+        "bili-cell-1796176206356"
+      ]
+    }
+  }
+}

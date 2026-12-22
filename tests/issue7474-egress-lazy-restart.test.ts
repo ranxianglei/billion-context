@@ -46,10 +46,16 @@ function history(n: number): unknown[] {
 }
 
 async function turn(base: string, n: number): Promise<unknown[]> {
+    // #8452: an egress-on session must declare host msgids or the universal gate
+    // 400s the flow write. The ids are deterministic per message POSITION and
+    // stable across turns AND the restart below — history is append-only, so
+    // position i is the same message every turn, and the flow matches rows by
+    // msgid to serve the canonical prefix byte-identically after a flow-only boot.
+    const messages = history(n);
     const res = await fetch(`${base}/v1/chat/completions`, {
         method: "POST",
-        headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": SID },
-        body: JSON.stringify({ model: MODEL, stream: false, messages: history(n) }),
+        headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": SID, "x-bili-plugin": "dsh" },
+        body: JSON.stringify({ model: MODEL, stream: false, messages, biliMsgIds: messages.map((_, i) => `${SID}-id-${i}`) }),
     });
     const body = await res.text();
     assert.equal(res.status, 200, `turn ${n} failed: ${res.status} ${body.slice(0, 200)}`);
@@ -168,13 +174,25 @@ test("egress-on lazy projection: envelope frozen, restart serves the canonical p
 
         assert.ok(logs.filter((l) => l.includes("egress-serve: served") && l.includes(SID)).length >= 2,
             "the restarted process must serve from the op-log too");
-        const pre = JSON.parse(seenBodies[2]) as { messages: unknown[] };
-        const post = JSON.parse(seenBodies[3]) as { messages: unknown[] };
-        assert.equal(post.messages.length, pre.messages.length + 1,
-            "post-restart turn = same served prefix + the one new client message");
-        for (let i = 0; i < pre.messages.length; i++) {
+        const pre = JSON.parse(seenBodies[2]) as { messages: { role?: string; content?: string }[] };
+        const post = JSON.parse(seenBodies[3]) as { messages: { role?: string; content?: string }[] };
+        // #8908 (append-only flow, no per-turn structural diff): a captured
+        // reply the client never echoes back PERSISTS in the flow and is served
+        // after the canonical client prefix — and the OpenAI wire codec merges
+        // it into the next assistant message (consecutive assistant cores fold
+        // into one wire message). So the served body is no longer a clean
+        // "same prefix + exactly one new message" growth (the pre-#8908 per-turn
+        // diff used to retire the un-echoed reply each turn). The restart
+        // invariant that still holds — and is what this suite is really about —
+        // is that the CANONICAL CLIENT PREFIX (the system block + the
+        // pre-restart turn's history(5) messages) is byte-identical across the
+        // restart: the flow-only boot reproduces it exactly.
+        const canonicalPrefixLen = 1 + 5; // system block + history(5) client messages
+        assert.ok(post.messages.length >= canonicalPrefixLen,
+            `post-restart serve must carry at least the canonical prefix (got ${post.messages.length}, want >= ${canonicalPrefixLen})`);
+        for (let i = 0; i < canonicalPrefixLen; i++) {
             assert.deepEqual(post.messages[i], pre.messages[i],
-                `served prefix element ${i} must be byte-identical across the restart (flow-only boot)`);
+                `canonical prefix element ${i} must be byte-identical across the restart (flow-only boot)`);
         }
     } finally {
         srv?.closeAllConnections?.();
