@@ -1097,7 +1097,12 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
  * every row, INSERT the view at pos 0..n-1. A view row with no I row in
  * the flow is a stray (the same condition the serving read's twin check
  * rejects) and throws. Runs inside the caller's transaction. Returns the
- * number of rows removed. */
+ * number of rows removed.
+ *
+ * 2026-12-23 owner ruling (#9130 — forcing function): ALWAYS throws
+ * EgressFullTableLoadError until the streaming rewrite lands — the two
+ * full egress_flow scans are forbidden. Original implementation preserved
+ * below as egressMaterializeStateLegacy (unused). */
 export function egressMaterializeState(db: SqliteDatabase, sessionId: string, view: EgressViewRow[], nowMs: number): number {
     // 2026-12-23 owner ruling (#9130 — forcing function): this materialization
     // needs TWO full scans of egress_flow (the I/U op_seq pass and the

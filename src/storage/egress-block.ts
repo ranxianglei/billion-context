@@ -803,7 +803,12 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
  *  is the terminal snapshot, kept in the flow for the record). Returns the
  *  LIVE block set AND the kstate sidecar from the last row (I/U/D) with
  *  op_seq <= x (null = no sidecar yet — the caller uses a fresh default).
- *  Throws like egressBlockView. */
+ *  Throws like egressBlockView.
+ *
+ * 2026-12-23 owner ruling (#9130 — forcing function): ALWAYS throws
+ * EgressFullTableLoadError until the streaming/paged rewrite lands — the
+ * full egress_block_flow replay is forbidden. Original implementation
+ * preserved below as egressBlockReplayLegacy (unused). */
 export function egressBlockReplay(
     db: SqliteDatabase,
     sessionId: string,
