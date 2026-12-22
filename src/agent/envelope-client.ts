@@ -98,8 +98,29 @@ function extractAllText(msg: Record<string, unknown>): string[] {
         const parts = msg.parts;
         if (Array.isArray(parts)) {
             for (const block of parts) {
-                if (block !== null && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") {
-                    out.push((block as { text: string }).text);
+                if (block === null || typeof block !== "object") continue;
+                const b = block as Record<string, unknown>;
+                // google bare text part
+                if (typeof b.text === "string") {
+                    out.push(b.text as string);
+                    continue;
+                }
+                // #9076: google functionResponse part - the compress receipt
+                // anchor rides the tool-result text. jsonValue() wraps a plain
+                // (non-JSON) result as {output: text} and the kernel unwraps the
+                // single-key {output} form (wire/google.ts), so the anchor sits
+                // in response.output; a string response is the raw form.
+                const fr = b.functionResponse;
+                if (fr !== null && typeof fr === "object") {
+                    const resp = (fr as { response?: unknown }).response;
+                    if (typeof resp === "string") {
+                        out.push(resp);
+                    } else if (resp !== null && typeof resp === "object" && !Array.isArray(resp)) {
+                        const keys = Object.keys(resp);
+                        if (keys.length === 1 && typeof (resp as { output?: unknown }).output === "string") {
+                            out.push((resp as { output: string }).output);
+                        }
+                    }
                 }
             }
         }
@@ -107,6 +128,15 @@ function extractAllText(msg: Record<string, unknown>): string[] {
     // #9076: openai tool message - the entire content is the tool result
     if (msg.role === "tool" && typeof msg.content === "string") {
         out.push(msg.content as string);
+    }
+    // #9076: responses function_call_output / custom_tool_call_output - the
+    // compress receipt anchor rides `output` (wire/responses.ts projects a tool
+    // message's text straight into output; the item has no content/parts/role).
+    if (
+        (msg.type === "function_call_output" || msg.type === "custom_tool_call_output") &&
+        typeof msg.output === "string"
+    ) {
+        out.push(msg.output as string);
     }
     return out;
 }
@@ -149,7 +179,16 @@ export function findLastAnchorIndex(conv: readonly unknown[], wire: WireFormat):
         const isToolResult = msg.role === "tool" || 
             (Array.isArray(msg.content) && msg.content.some((block: unknown) => 
                 block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
-            ));
+            )) ||
+            // #9076: google functionResponse part - a tool-result carrier on the
+            // user side (role "user", parts not content), so the role/content
+            // gate above misses it; the receipt anchor rides response.output.
+            (Array.isArray(msg.parts) && msg.parts.some((p: unknown) =>
+                p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+            )) ||
+            // #9076: responses function_call_output / custom_tool_call_output -
+            // a typed item with no role; the receipt anchor rides `output`.
+            (msg.type === "function_call_output" || msg.type === "custom_tool_call_output");
         if (!isServerReply && !isToolResult) continue;
         for (const text of extractAllText(msg)) {
             if (ANCHOR_FORM_RE.test(text)) return i;

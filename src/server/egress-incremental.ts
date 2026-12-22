@@ -246,7 +246,7 @@ export interface IncrGate {
  *  element's role to be the protocol's server-reply role OR a tool_result. */
 function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
     try {
-        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown };
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
         if (el === null || typeof el !== "object") return false;
         // Server reply: assistant (openai/anthropic/responses) or model (google)
         if (el.role === (protocol === "google" ? "model" : "assistant")) return true;
@@ -258,6 +258,17 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
                 block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
             );
         }
+        // #9076: google functionResponse part - a tool-result carrier on the
+        // user side (role "user", parts not content); the receipt anchor rides
+        // response.output, so this element must qualify as a server reply.
+        if (Array.isArray(el.parts)) {
+            return el.parts.some((p: unknown) =>
+                p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+            );
+        }
+        // #9076: responses function_call_output / custom_tool_call_output - a
+        // typed item with no role; the receipt anchor rides `output`.
+        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
         return false;
     } catch {
         return false;
