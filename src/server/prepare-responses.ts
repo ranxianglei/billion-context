@@ -531,13 +531,18 @@ export async function prepareResponses(
         // view, leaving prepared.originalMessages id-less: preflight folds
         // against it, the kernel's ref allocator skips id-less rows
         // (refs.ts assignRefs), so an over-window session had NO refs to
-        // nominate a fold range over and the fold was silently skipped. Stamp
-        // here — AFTER the authority swap (existing rows already carry their
-        // flow rid; the by-rid bind makes this rebind idempotent and never
-        // re-mints; stamping BEFORE the swap would make the swap see server
-        // rids on brand-new client rows), BEFORE the snapshot render — so
-        // originalMessages / renderMsgs / preflight share ONE number space.
-        // Off-plane (or store unavailable) this returns the same reference.
+        // nominate a fold range over and the fold was silently skipped.
+        // Stamp here — AFTER the authority swap, BEFORE the snapshot render —
+        // so originalMessages / renderMsgs / preflight share ONE number
+        // space, and the by-rid bind rebinds the swapped-in flow rows
+        // idempotently (never re-minting) while numbering only the fresh
+        // tail. Placement after the swap (not at ingress) is deliberate:
+        // the authority probe (egressAuthorityProbe) matches ids strictly in
+        // occurrence order, so stamping at ingress would put server rids on
+        // the client's echo rows and tighten the probe from a quiet "" pass
+        // into a rid-strict check that hard-rejects (EgressAuthorityReject-
+        // Error) on any reorder. Off-plane (or store unavailable) this
+        // returns the same reference.
         msgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined, { incrementalResend: egressIncrActive });
         originalMessages = msgs;
         const wsAnchored = !pluginMode ? wsAnchoredPayload(req) : undefined;

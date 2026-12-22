@@ -9,9 +9,12 @@ import path from "node:path";
 process.env.NODE_ENV = "test";
 // #9093: the egress plane's rid authority is the oplog store (the unified
 // sidecar); plane-ON requests need it live or every stamp is a no-op and the
-// kernel skips id-less rows. Explicit hermetic pin — same pattern as
-// tests/server-issued-identity.test.ts.
+// kernel skips id-less rows. Pin BOTH the storage backend AND the plane gate
+// — the gate also reads the config file, so without the env pin this test is
+// a false green on any plane-OFF install. Same pattern as
+// tests/server-issued-identity.test.ts, which pins both.
 process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
