@@ -60,8 +60,9 @@
  * op_seq <= wm (else the caller uses a fresh default).
  *
  * Any duplicate I, U with a missing target, or D with a missing target is a
- * HARD ERROR (EgressBlockCorruptError) — the caller degrades per the degrade
- * ladder (no fuzzy guessing, same discipline as the message log).
+ * HARD ERROR (EgressBlockCorruptError) — the caller propagates it loudly
+ * (rule 0, 2026-12-22: no message-plane-only degrade; no fuzzy guessing,
+ * same discipline as the message log).
  */
 
 import type { SqliteDatabase } from "./driver.js";

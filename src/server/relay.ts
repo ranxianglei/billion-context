@@ -1,6 +1,6 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
 import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
-import { EgressInvariantFaultError } from "../storage/egress-record.js";
+import { EgressInvariantFaultError, isEgressRecordingFault } from "../storage/egress-record.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
@@ -38,7 +38,7 @@ import { applyEgressTransforms, type EgressTransformBase } from "../egress-trans
 import { currentFetchTransport } from "../fetch-transport.js";
 import { countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
 import { log as loggerLog } from "../logger.js";
-import { dumpReqAllowed as knobDumpReqAllowed, limitsMaxMessages, rawDumpDir as knobRawDumpDir } from "../knobs.js";
+import { dumpReqAllowed as knobDumpReqAllowed, egressPlaneGateOn, limitsMaxMessages, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { gcDumpDirIfConfigured } from "../state-gc.js";
 import { applyLaneCredential, laneCredential } from "../lane-credentials.js";
 import { getStore } from "../persist.js";
@@ -2895,6 +2895,15 @@ async function forwardCapturedInner(
             }
             res.end();
         } catch (e) {
+            // #9061 batch-3 (rule 0 — 兜底移除): an egress invariant fault or a
+            // marked eg-mode reply-recording fault (fed here by core.ts:1777
+            // ctx.reply?.save()) is a hard fault — never degrade it to an in-band
+            // "stream error" frame, which attributes it to upstream/transport and
+            // returns HTTP 200. Rethrow so the dispatch funnel answers 5xx with
+            // egress attribution; headers are already sent, so the funnel just
+            // ends the response + logs (emitStreamError is skipped).
+            if (e instanceof EgressInvariantFaultError) throw e;
+            if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
             emitStreamError(res, prepared.commandcode ? "commandcode" : prepared.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${prepared.session.id}] ${m}`), opts.streamErrorShape);
         } finally {
             clearUpstreamTimer();
@@ -3044,14 +3053,21 @@ async function forwardCapturedInner(
                 // downgrading to the raw upstream dump below. Every other error keeps
                 // the pre-#8856 best-effort behavior.
                 if (err instanceof EgressInvariantFaultError) throw err;
+                // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is
+                // failure", #9061 batch-3): an eg-mode egress recording fault is a
+                // hard fault — rethrow so the dispatch funnel answers it loudly
+                // (5xx), never the silent raw upstream dump below. Marked at the
+                // throw site (save()) so only egress faults land here, not genuine
+                // upstream/codec errors (which keep the pre-batch best-effort dump).
+                if (egressPlaneGateOn() && isEgressRecordingFault(err)) throw err;
                 // #9072-H2: the raw dump below used to be SILENT — any error in the
                 // usage-settle / ledger-save / wire-anchor / citation chain dropped
                 // this turn from the ledger while the client still got a clean 200,
                 // with zero log. Rule 0 forbids a silent fallback: log the degraded
                 // turn loudly (naming what was skipped) so a ledger miss is visible
-                // to operators, THEN serve the raw upstream. The invariant rethrow
-                // above stays the only hard fault; everything else is best-effort +
-                // log, not best-effort + silence.
+                // to operators, THEN serve the raw upstream. Beyond the two hard
+                // faults above (invariant rethrow, eg recording-fault rethrow),
+                // everything else is best-effort + log, not best-effort + silence.
                 loggerLog("error", `[${prepared.session.id}] [relay-json] response finalize failed — serving RAW upstream; this turn is NOT booked in the ledger (usage settle / ledger save / wire anchor / citation tag skipped): ${err instanceof Error ? err.message : String(err)}`);
                 res.end(text);
             }
