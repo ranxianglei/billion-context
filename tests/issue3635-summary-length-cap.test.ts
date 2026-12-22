@@ -87,7 +87,7 @@ test("mergeCompress carries the summary-length caps across levels (#3635)", () =
 });
 
 test("applyCompressSettings maps the caps onto the resolved kernel config (#3635)", () => {
-    const base = defaultConfig(100_000);
+    const base = defaultConfig(100_000, { egressPlaneOn: false });
     assert.equal(base.compress.maxSummaryLength, 20000);
     assert.equal(base.compress.minSummaryLength, 50);
     const applied = applyCompressSettings(base, 100_000, { maxSummaryLength: 32000, minSummaryLength: 80 });
@@ -103,7 +103,7 @@ const WIRE_RAW = "Historical source src/example.ts:27 E_TEST; do not deploy; sti
 
 function wireContext(settings: unknown, cap?: number): RewriteCtx {
     const core = createCore();
-    const config = defaultConfig(400_000) as Config & { externalSummary?: unknown };
+    const config = defaultConfig(400_000, { egressPlaneOn: false }) as Config & { externalSummary?: unknown };
     config.externalSummary = settings;
     config.preserveRecentMessages = 0;
     config.preserveRecentTokens = 0;

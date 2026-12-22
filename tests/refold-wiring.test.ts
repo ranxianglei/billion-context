@@ -19,7 +19,7 @@ import { getSession } from "../src/session.ts";
 
 function makeCtx() {
     const core = createCore();
-    const config = defaultConfig(200000) as Config;
+    const config = defaultConfig(200000, { egressPlaneOn: false }) as Config;
     const session = getSession(`refold-wiring-${Math.random().toString(36).slice(2)}`);
     return { core, config, session };
 }

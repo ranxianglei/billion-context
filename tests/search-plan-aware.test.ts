@@ -55,7 +55,7 @@ type Folded = { core: ReturnType<typeof createCore>; config: Config; session: Re
 
 function foldBlocks(ccr: boolean): Folded {
     const core = createCore();
-    const config = applyCompressSettings(defaultConfig(200_000), 200_000, { absorb: { enabled: true, minToolTokens: 50 }, ccr: { enabled: ccr, minToolTokens: 50 } }) as Config;
+    const config = applyCompressSettings(defaultConfig(200_000, { egressPlaneOn: false }), 200_000, { absorb: { enabled: true, minToolTokens: 50 }, ccr: { enabled: ccr, minToolTokens: 50 } }) as Config;
     const session = getSession(`sp-${Math.random().toString(36).slice(2)}`);
     if (ccr) storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
     const turn = core.processTurn({ messages: makeMsgs(40), state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
@@ -205,7 +205,7 @@ test("foreign-session search stays read-only lexical (no plan state, no steering
     storeEffectiveSearchPlanAware(a.session, true);
     const foreign = getSession(`sp-foreign-${Math.random().toString(36).slice(2)}`);
     const fcore = createCore();
-    const fconfig = applyCompressSettings(defaultConfig(200_000), 200_000, {}) as Config;
+    const fconfig = applyCompressSettings(defaultConfig(200_000, { egressPlaneOn: false }), 200_000, {}) as Config;
     const fturn = fcore.processTurn({ messages: makeMsgs(40), state: foreign.state, config: fconfig, tokenCount: 9999, renderTags: "text-only" });
     foreign.state = fturn.state;
     applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00007", summary: "Foreign early history about tokens.", topic: "token foreign history" }] }), { core: fcore, config: fconfig, messages: fturn.messages, session: foreign, log: () => {} });
@@ -302,7 +302,7 @@ async function startPlanProxy(captured: string[], planAware: boolean): Promise<{
             [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-test": { context: 400_000 } } },
         },
         modelContextLimit: 400_000,
-        kernelConfig: defaultConfig(400_000),
+        kernelConfig: defaultConfig(400_000, { egressPlaneOn: false }),
         compress: { injectTool: true, injectNudge: false, minCompressRangeChars: 1000, ccr: { enabled: true }, search: planAware ? { planAware: true } : undefined },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",

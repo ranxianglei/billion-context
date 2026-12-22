@@ -18,7 +18,7 @@ for (const shape of ["one-interior-survivor", "all-missing", "small-zombie"] as 
         const dir = mkdtempSync(join(tmpdir(), "bili-epoch-confirm-"));
         try {
             const core = createCore();
-            const config = defaultConfig(200_000);
+            const config = defaultConfig(200_000, { egressPlaneOn: false });
             const session = createSession(`epoch-confirm-${shape}`);
             const messages: CoreMessage[] = Array.from({ length: 40 }, (_, i) => ({
                 id: `h_original_${i}`, role: i % 2 ? "assistant" : "user", contentType: "text",

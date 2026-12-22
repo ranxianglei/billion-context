@@ -22,7 +22,7 @@ const SUMMARY = "The preceding work is summarized here with all decisions and re
 // messages" rejection loop (#2638).
 async function buildDeadSpanFixture() {
     const core = createCore();
-    const config = defaultConfig(1_000_000);
+    const config = defaultConfig(1_000_000, { egressPlaneOn: false });
     config.preserveRecentMessages = 0;
     config.preserveRecentTokens = 0;
     config.compress.minCompressRange = 1000; // chars — merge batch gate: carrier cluster must clear it alone to be advertised

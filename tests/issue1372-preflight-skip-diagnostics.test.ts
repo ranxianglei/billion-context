@@ -16,7 +16,7 @@ const SUMMARY = "The preceding work is summarized here with all decisions and re
 
 function makeOverflowFixture() {
     const core = createCore();
-    const config = defaultConfig(272000);
+    const config = defaultConfig(272000, { egressPlaneOn: false });
     config.preserveRecentMessages = 5;
     config.preserveRecentTokens = 5000;
     config.compress.minCompressRange = 5000;

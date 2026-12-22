@@ -149,7 +149,7 @@ test("truncation lineage: ambiguous multi-parent mid-chain run records all paren
 // loses: blocks whose messages remain live keep working in their own session.
 test("kernel reconcile: truncated replay deactivates blocks, full replay revives them (no throw)", () => {
     const core = createCore();
-    const config = defaultConfig(200000);
+    const config = defaultConfig(200000, { egressPlaneOn: false });
     const state = createInitialState();
     const body: AnthropicRequestBody = { model: "claude-test", messages: [] };
     for (let i = 0; i < 40; i++) body.messages.push({ role: i % 2 === 0 ? "user" : "assistant", content: `message ${i} ${"y".repeat(500)}` });

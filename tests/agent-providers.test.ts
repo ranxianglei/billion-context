@@ -255,7 +255,9 @@ const RAW = "Historical source for the inline-key dial test. ".repeat(120);
 
 function context(externalSummary: unknown): RewriteCtx {
     const core = createCore();
-    const config = defaultConfig(400_000) as Config & { externalSummary?: unknown };
+    // #9062: block coverage keys on the rid interval; egressPlaneOn:false makes
+    // processTurn's assignRefs stamp ledgerSeq (off-plane lane), as production does.
+    const config = defaultConfig(400_000, { egressPlaneOn: false }) as Config & { externalSummary?: unknown };
     config.externalSummary = externalSummary;
     config.preserveRecentMessages = 0;
     config.preserveRecentTokens = 0;

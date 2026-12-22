@@ -30,7 +30,7 @@ const noLog = (_level: string, _msg: string): void => {};
 function sessionWithActiveBlock(): { session: Session; blockId: string; tail: CoreMessage[] } {
     const session = makeSession();
     const core = createCore();
-    const config = defaultConfig(200000);
+    const config = defaultConfig(200000, { egressPlaneOn: false });
     const msgs: CoreMessage[] = [];
     for (let i = 0; i < 12; i++) {
         msgs.push({ id: `h_distinct${i}`, role: i % 2 === 0 ? "user" : "assistant", contentType: "text", text: `message ${i} ${"x".repeat(2000)}` });
@@ -56,7 +56,7 @@ function sessionWithActiveBlock(): { session: Session; blockId: string; tail: Co
 // turn (syncBlocks deactivates) → applyCompactionArchive.
 function runShortenedTurn(session: Session, tail: CoreMessage[], boundary: boolean, log: (level: string, msg: string) => void = noLog): string {
     const core = createCore();
-    const config = defaultConfig(200000);
+    const config = defaultConfig(200000, { egressPlaneOn: false });
     const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
     if (boundary) markCompactionBoundary(session);
     const turn = core.processTurn({ messages: tail, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
@@ -108,7 +108,7 @@ test("compaction archive: the boundary log reports the surviving raw-id count (#
     const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
     markCompactionBoundary(session);
     const core = createCore();
-    const config = defaultConfig(200000);
+    const config = defaultConfig(200000, { egressPlaneOn: false });
     const turn = core.processTurn({ messages: tail, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
     session.state = turn.state;
     applyCompactionArchive(session, activeBefore, new Set(tail.map((m) => m.id)), (_level, msg) => lines.push(msg));
@@ -124,7 +124,7 @@ test("compaction archive: the boundary log reports the surviving raw-id count (#
 test("compaction archive: decompress on an archived block gives an explicit reason, not silent/wrong content", () => {
     const { session, blockId, tail } = sessionWithActiveBlock();
     runShortenedTurn(session, tail, true);
-    const ctx = { core: createCore(), config: defaultConfig(200000), messages: tail, session, log: (_msg: string) => {} };
+    const ctx = { core: createCore(), config: defaultConfig(200000, { egressPlaneOn: false }), messages: tail, session, log: (_msg: string) => {} };
     const out = resolveDecompress({ blockId }, ctx).text;
     assert.match(out, /decompress FAILED/);
     assert.match(out, /pre-compaction archive/);
@@ -134,7 +134,7 @@ test("compaction archive: decompress on an archived block gives an explicit reas
 test("compaction archive: acp_status surfaces the archive aggregated by default, per-block on demand (#3105)", () => {
     const { session, blockId, tail } = sessionWithActiveBlock();
     runShortenedTurn(session, tail, true);
-    const ctx: LoopCtx = { core: createCore(), config: defaultConfig(200000), messages: tail, session, log: (_msg: string) => {} };
+    const ctx: LoopCtx = { core: createCore(), config: defaultConfig(200000, { egressPlaneOn: false }), messages: tail, session, log: (_msg: string) => {} };
     const out = executeProxyTool("acp_status", {}, ctx).text;
     assert.match(out, /PRE-COMPACTION ARCHIVE — 1 block\(s\)/);
     assert.match(out, /decompress is unavailable/);
@@ -155,7 +155,7 @@ function sessionWithArchive(entries: Record<string, { at: number; reason: string
 }
 
 function archiveCtx(session: Session): LoopCtx {
-    return { core: createCore(), config: defaultConfig(200000), messages: [], session, log: (_msg: string) => {} };
+    return { core: createCore(), config: defaultConfig(200000, { egressPlaneOn: false }), messages: [], session, log: (_msg: string) => {} };
 }
 
 test("compaction archive: hundreds of same-reason blocks aggregate to a constant-size section (#3105)", () => {
@@ -214,7 +214,7 @@ test("zombie reap (#2695): decompress on a reaped block names the reap reason, n
     cov(filler("h3"));
     assert.equal(session.state.blocks.length, 0, "three consecutive total-loss passes reaped the block (#2695)");
     assert.ok(session.blockContents.has("bReap"), "blockContents retained (#395 semantics)");
-    const ctx = { core: createCore(), config: defaultConfig(200000), messages: [], session, log: (_msg: string) => {} };
+    const ctx = { core: createCore(), config: defaultConfig(200000, { egressPlaneOn: false }), messages: [], session, log: (_msg: string) => {} };
     const out = resolveDecompress({ blockId: "bReap" }, ctx).text;
     assert.match(out, /decompress FAILED: block bReap is an archived block/);
     assert.match(out, /unannounced client history rewrite \(#2695\)/);

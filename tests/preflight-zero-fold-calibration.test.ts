@@ -54,7 +54,7 @@ async function run(s: Scenario) {
     const url = `${origin}/responses`;
     const session = getSession(`zero-fold-calibration-${randomUUID()}`);
     const core = createCore();
-    const config = defaultConfig(10_000, { preserveRecentMessages: 0, preserveRecentTokens: 0 });
+    const config = defaultConfig(10_000, { egressPlaneOn: false, preserveRecentMessages: 0, preserveRecentTokens: 0 });
     const messages: CoreMessage[] = [
         { id: "first", role: "user", contentType: "text", text: "Keep the goal and acceptance criteria." },
         { id: "output", role: "assistant", contentType: "text", text: "FILLER_".repeat(4000) },

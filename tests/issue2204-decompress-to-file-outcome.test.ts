@@ -43,7 +43,7 @@ const pad = (n: number): string => String(n).padStart(5, "0");
 function foldBlock(tag: string, endRef: number, msgChars: number = 2000, log?: (msg: string) => void) {
     const count = endRef + 8;
     const core = createCore();
-    const config = defaultConfig(200_000) as Config;
+    const config = defaultConfig(200_000, { egressPlaneOn: false }) as Config;
     const session = getSession(`tf2204-${tag}-${Math.random().toString(36).slice(2)}`);
     const msgs: CoreMessage[] = [];
     for (let i = 0; i < count; i++) {
@@ -66,7 +66,7 @@ function foldBlock(tag: string, endRef: number, msgChars: number = 2000, log?: (
 function foldCcr() {
     const core = createCore();
     const config = applyCompressSettings(
-        defaultConfig(200_000),
+        defaultConfig(200_000, { egressPlaneOn: false }),
         200_000,
         { absorb: { enabled: true, minToolTokens: 50 }, ccr: { enabled: true, minToolTokens: 50 } },
     ) as Config;
@@ -254,7 +254,7 @@ test("#2204 range toFile write failure → outcome:failure, no injection, block 
 test("#2204 endpoint: a failed export answers ok:true + outcome:failure (and success stays outcome:success)", async () => {
     _resetPluginStateForTest();
     const core = createCore();
-    const config = defaultConfig(200_000) as Config;
+    const config = defaultConfig(200_000, { egressPlaneOn: false }) as Config;
     const session = getSession(`t2204-ep-${Math.random().toString(36).slice(2)}`);
     const msgs: CoreMessage[] = [];
     // The kernel's recent-zone trims the span tail and its min-compress
@@ -274,7 +274,7 @@ test("#2204 endpoint: a failed export answers ok:true + outcome:failure (and suc
     applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00006", summary: "Endpoint span: initial setup and baseline notes for messages 0-5." }] }), ctx);
     const blockId = [...session.state.blocks].slice(-1)[0]?.blockId!;
 
-    const deps: PluginToolDeps = { core, config: defaultConfig(400_000), log: () => {} };
+    const deps: PluginToolDeps = { core, config: defaultConfig(400_000, { egressPlaneOn: false }), log: () => {} };
     function call(args: Record<string, unknown>): Promise<{ status: number; json: Record<string, unknown> }> {
         let body = "";
         let status = 0;

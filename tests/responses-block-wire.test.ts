@@ -53,7 +53,7 @@ test("a real block replaces its originals on resends and preserves genuinely new
     ];
     const projection = project({ input });
     const core = createCore();
-    const config = { ...defaultConfig(100_000), preserveRecentMessages: 0, preserveRecentTokens: 0 };
+    const config = { ...defaultConfig(100_000, { egressPlaneOn: false }), preserveRecentMessages: 0, preserveRecentTokens: 0 };
     const initial = core.processTurn({ messages: projection.msgs, state: createInitialState(), config, tokenCount: 3000, renderTags: "none" });
     const summary = "A facts established the archived screenshot's constraints; retain those decisions while continuing from screenshot B.";
     const folded = core.applyCompression({ messages: projection.msgs, state: initial.state, config, ranges: [{

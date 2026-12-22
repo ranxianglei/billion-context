@@ -41,7 +41,7 @@ function makeSession(): Session {
 function sessionWithBlockAndRefs(): { session: Session; blockId: string; all: CoreMessage[] } {
     const session = makeSession();
     const core = createCore();
-    const config = defaultConfig(200000);
+    const config = defaultConfig(200000, { egressPlaneOn: false });
     const msgs: CoreMessage[] = [];
     for (let i = 0; i < 24; i++) {
         msgs.push({ id: `h_distinct${i}`, role: i % 2 === 0 ? "user" : "assistant", contentType: "text", text: `message ${i} ${"x".repeat(2000)}` });

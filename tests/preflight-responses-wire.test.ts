@@ -139,7 +139,7 @@ test("wire projection savings remain foldable while epoch confirmation is pendin
         text: `Evidence ${index}. ` + "Retain the accepted findings and concrete constraints. ".repeat(20),
     }));
     const originalIds = new Set(messages.map(message => message.id));
-    const config = defaultConfig(100_000, {
+    const config = defaultConfig(100_000, { egressPlaneOn: false,
         preserveRecentMessages: 0, preserveRecentTokens: 0,
         compress: { minCompressRange: 100, minSummaryLength: 50, maxSummaryLength: 20000 },
     });
