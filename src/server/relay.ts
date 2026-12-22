@@ -3058,6 +3058,9 @@ async function forwardCapturedInner(
                 // downgrading to the raw upstream dump below. Every other error keeps
                 // the pre-#8856 best-effort behavior.
                 if (err instanceof EgressInvariantFaultError) throw err;
+                // #9130 ruling: the full-table-load assertion is a hard fault — propagate,
+                // never the raw-upstream 200 dump below (mirrors the streaming twin above).
+                if (err instanceof EgressFullTableLoadError) throw err;
                 // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is
                 // failure", #9061 batch-3): an eg-mode egress recording fault is a
                 // hard fault — rethrow so the dispatch funnel answers it loudly

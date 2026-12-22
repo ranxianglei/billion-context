@@ -957,6 +957,20 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 }
                 return;
             }
+            // #9130 (owner ruling "不要留活口"): a full-table load of egress_flow /
+            // egress_block_flow is forbidden — the assertion is a hard fault, answered
+            // loudly with egress attribution instead of the generic 502 below that would
+            // misattribute it to upstream/transport. Mirrors the sibling branches.
+            if (err instanceof EgressFullTableLoadError) {
+                loggerLog("error", "[egress] full-table-load assertion: " + err.message);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "full-table-load" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_full_table_load" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
             const msg = String(err);
             const e = err as { name?: string; message?: string };
             // #411: a client cancel aborts the upstream fetch via

@@ -149,6 +149,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     // Never throws: a recording fault must not break the response path; a
     // citation-tag assertion fault is logged loudly, not rethrown (this runs in a
     // finally / mid-stream, where throwing would mask the turn's real exit).
+    // EXCEPTION (#9130 ruling "不要留活口"): the full-table-load assertion
+    // (EgressFullTableLoadError) IS rethrown below — a hard fault, never degraded.
     const foldEarlyIntoRow = (): void => {
         // #8970: a deferred turn's speculative row does not exist (nothing is
         // booked until save()) -- there is nothing to fold into.
