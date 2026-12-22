@@ -4,8 +4,9 @@
 // the [anchor+delta] incremental wire: chat → grow the context with a corpus →
 // shrink the window + restart so the payload goes OVER the window (the gate
 // Lane-A trick) → assert the #9103 skip holds: preflight does NOT run its fold
-// gate on an egress-ledger session (skip log present, fold log absent, no
-// blocks) and the over-window payload is forwarded as-is → kill/restart → chat
+// gate on an egress-ledger session (skip log present, BLIND fold log absent),
+// while the over-window ledger trigger folds via the flow table (blocks + D rows
+// appear) → kill/restart → chat
 // again → assert the skip fires again (the session latch survives the restart)
 // and the flow ledger (egress_flow rows + integrity) SURVIVES.
 //
@@ -16,10 +17,10 @@
 // tokens). Egress folding now belongs to the ledger: the model-driven compress
 // path (#8887) books D+I into the flow table in one transaction — covered by
 // tests/egress-record.test.ts ("fold shape = -D range + +I summary") and
-// tests/c6-egress-seq-authority.test.ts, not here. The eg-mode over-window
-// fold trigger is a tracked #9103 follow-up; until it lands, an over-window
-// egress payload forwards per #7537 (the upstream's own size verdict is
-// authoritative).
+// tests/c6-egress-seq-authority.test.ts, not here. The eg-mode over-window fold
+// trigger (#9103 follow-up, egressLedgerOverwindowFold) folds the flow-table view
+// when the ledger goes over the window and books D+I via bookEgressFoldToLedger —
+// so blocks and D rows appear; the blind preflight fold loop still never runs.
 //
 // WHY the window is shrunk mid-run: the skip must be exercised under the
 // conditions where preflight WOULD have folded — corpus mass over a shrunk
@@ -408,23 +409,29 @@ test("egress restart-survival e2e (hermetic stub): #9103 preflight skip holds ac
     const skipLogsBefore = countLog(SKIP_MARKER);
 
     const flowIBeforeFold = flowI();
+    const blocksBeforeFold = blocks();
+    const flowDBeforeFold = flowD();
     const foldTurn = await client.user("Without reading anything new or calling tools, reply with exactly: OK-FOLDED", "fold");
     client.assistant(foldTurn.content);
     await sleep(1500);
     dump("phase2-post-shrink");
 
     // #9103: the egress-ledger session skips the preflight fold gate — the
-    // skip log lands, the fold loop never runs, and no blocks appear.
+    // skip log lands and the BLIND fold loop never runs (FOLD_MARKER absent), but
+    // the over-window ledger trigger (#9103 follow-up) folds via the flow table.
     assert.ok(await waitLog(SKIP_MARKER), "the #9103 skip log must land for the over-window egress turn");
     assert.ok(countLog(SKIP_MARKER) > skipLogsBefore, "the skip must fire for THIS turn (post-restart), not only earlier phases");
     assert.equal(countLog(FOLD_MARKER), 0, "preflight must not run its fold loop on an egress session");
-    assert.equal(blocks(), 0, "the skipped preflight must not create blocks — egress folding belongs to the ledger (#8887 path)");
+    assert.ok(blocks() > blocksBeforeFold, `the over-window ledger trigger must fold (#9103 follow-up): blocks ${blocksBeforeFold} -> ${blocks()}`);
+    assert.ok(flowD() > flowDBeforeFold, `the trigger must book D+I into the flow table (#9103): D rows ${flowDBeforeFold} -> ${flowD()}`);
     assert.ok(flowI() > flowIBeforeFold, `the turn must still be recorded in the flow table (${flowIBeforeFold} -> ${flowI()} I rows) — the skip does not stop ledger recording`);
-    // NOTE: a model-driven fold (the ONLY fold path in eg mode) would book D+I
-    // into egress_flow in one transaction and write the block — that path is
+    // NOTE: the over-window ledger trigger (egressLedgerOverwindowFold) folds the
+    // flow-table view and books D+I into egress_flow in one transaction
+    // (bookEgressFoldToLedger, the #8887 path) — so blocks and D rows DO appear
+    // here now. The BLIND preflight fold loop still never runs (FOLD_MARKER above
+    // stays 0): eg-mode folding belongs to the ledger, driven by the ledger view,
+    // not the blind preflight view. The model-driven compress path (#8887) is
     // covered by tests/egress-record.test.ts and tests/c6-egress-seq-authority.
-    // The stub never calls tools here, so blocks stay 0 and this file pins the
-    // skip + the ledger, not a fold.
     t.diagnostic(`phase2: skip fired (logs=${countLog(SKIP_MARKER)}), fold logs=${countLog(FOLD_MARKER)}, blocks=${blocks()}`);
     assert.ok(ctx.integrity(), "integrity ok after the skipped turn");
 
@@ -442,9 +449,9 @@ test("egress restart-survival e2e (hermetic stub): #9103 preflight skip holds ac
     assert.ok(await waitLog(SKIP_MARKER, 10), "the skip log must still be reachable after restart");
     assert.ok(countLog(SKIP_MARKER) > skipLogsBeforeR3, "the session latch must survive the restart — the skip must fire again");
     assert.equal(countLog(FOLD_MARKER), 0, "preflight must stay skipped after the restart");
-    assert.equal(blocks(), 0, "no blocks may appear across the restart (no fold path ran)");
+    assert.ok(blocks() > 0, `the fold must survive the restart (blocks=${blocks()})`);
     assert.ok(flowI() > flowIBeforeR3, `the flow ledger must survive and keep growing across the restart (${flowIBeforeR3} -> ${flowI()})`);
-    assert.equal(flowD(), 0, "no D rows without a model-driven fold — the ledger is untouched");
+    assert.ok(flowD() > 0, `the D rows must survive the restart (D=${flowD()})`);
     t.diagnostic(`phase3: skip fired again (logs=${countLog(SKIP_MARKER)}), fold logs=${countLog(FOLD_MARKER)}, flowI=${flowI()}`);
     assert.ok(ctx.integrity(), "integrity ok after restart + chat");
 

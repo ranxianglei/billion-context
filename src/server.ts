@@ -127,7 +127,7 @@ import { prefixAffinity, type AnonymousAffinity } from "./prefix-affinity.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, reconcileDerivedLineage } from "./fork-adoption.js";
 import { flushPrefixAffinity, hydratePrefixAffinity, scheduleAffinityPersist } from "./affinity-persist.js";
 import { setSimhashAdoptionEnabled } from "./prefix-affinity.js";
-import { consumePluginRegisterFor, flushConversations, handlePluginCompact, handlePluginManifest, handlePluginFork, handlePluginSnapshot, handlePluginRegister, handlePluginRuntimeInfo, handlePluginStatus, handlePluginTool, isPluginFoldCallId, loadConversations, hydratePluginConversationsUnified, pluginAgentHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginReportedContextWindow, pluginReportedMaxOutput, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "./plugin.js";
+import { bookEgressFoldToLedger, consumePluginRegisterFor, egressOpLogSource, flushConversations, handlePluginCompact, handlePluginManifest, handlePluginFork, handlePluginSnapshot, handlePluginRegister, handlePluginRuntimeInfo, handlePluginStatus, handlePluginTool, isPluginFoldCallId, loadConversations, hydratePluginConversationsUnified, pluginAgentHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginReportedContextWindow, pluginReportedMaxOutput, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "./plugin.js";
 import { setupMitm, readMitmUpstream, getBlindTunnelStats, liveBlindTunnels, MITM_RAW_SOCKET_KEY } from "./mitm.js";
 import { evaluateChain, extractChainCarriers, stripEmbeddedChainCarriers } from "./chain-checkpoint.js";
 import type { BiliMessage } from "acp-kernel/wire";
@@ -4179,6 +4179,121 @@ function responsesPreflightMeter(prepared: Prepared, limit: number) {
 // phase in tests/egress-restart-e2e.test.ts.
 const egressPreflightSkippedLogged = new Set<string>();
 
+/** #9103: egress-mode over-window fold trigger. An egress session's content
+ *  authority is the flow table (ledger), not the client's blind re-send — so
+ *  both the over-window judgment and the fold run against the LEDGER view
+ *  (egressOpLogSource: the flow-table rows the kernel state knows, with r<rid>
+ *  ids and ledgerSeq stamped), never the gate's processedMessages estimate (the
+ *  blind view that diverged ~3.7× — the #5974 gap — and is exactly why #9103
+ *  skips the blind-view preflight). When the ledger view is over the window,
+ *  fold it with the proven preflight engine and book the fold into the flow
+ *  table exactly like the #8887 model-driven compress path (bookEgressFoldToLedger:
+ *  D-run + summary carrier + block snapshot + kstate in ONE transaction), then
+ *  re-prepare so the outbound is rebuilt from the folded ledger. When the ledger
+ *  fits — or there is no ledger to act on — forward as-is (the #9103 behavior).
+ *  Never fail-fasts: a fold that cannot shrink the payload forwards as-is, same
+ *  as an untriggered preflight. */
+async function egressLedgerOverwindowFold(params: {
+    prepared: Prepared;
+    runPrepare: (isReprepare?: boolean) => Promise<Prepared>;
+    req: http.IncomingMessage;
+    res: http.ServerResponse;
+    opts: ProxyOptions;
+    core: CompressionCore;
+    config: Config;
+    model: string | undefined;
+    route: ReturnType<typeof resolveUpstream>;
+    affinity: string | undefined;
+    anonymous: boolean;
+    log: (level: string, msg: string) => void;
+    instanceId: string;
+    v1Meta?: Record<string, unknown>;
+}): Promise<Prepared> {
+    const { prepared, runPrepare, req, res, opts, core, config, model, route, affinity, anonymous, log, instanceId, v1Meta } = params;
+    const session = prepared.session;
+
+    // The ledger IS the content authority: read the dense conversation from the
+    // flow table (rows the kernel state knows, r<rid> + ledgerSeq stamped), not
+    // the client's re-send. egressOpLogSource returns null when the session is
+    // not egress-on, there is no op-log store, or the ledger is unreadable —
+    // every one of those means "nothing to fold", so forward as-is.
+    const ledgerSrc = egressOpLogSource(session);
+    const foldStore = getStore()?.egressOpLogStore();
+    if (!ledgerSrc || ledgerSrc.length === 0 || !foldStore) return prepared;
+
+    // Size the LEDGER view against the window. The gate's tokenCount is computed
+    // from processedMessages (the blind-view scale); here we measure the ledger
+    // itself so the over-window judgment matches what the outbound actually
+    // carries. overhead/image come from the request's wire breakdown (the system
+    // prompt + tool definitions ride along either way).
+    const { overheadEstimate, imageTokens } = outboundPayloadBreakdown(prepared, opts, route, req.url ?? "");
+    const ledgerTokens = estimateCoreMessages(ledgerSrc) + overheadEstimate + imageTokens;
+    const window = config.modelContextLimit;
+    if (window <= 0 || ledgerTokens < window) return prepared; // fits — or unknown window: forward as-is (#9103)
+
+    log("warn", `[${session.id}] [preflight] egress ledger over window (~${Math.round(ledgerTokens)} >= ${window} tokens) — folding the flow-table view and booking the fold into the ledger (#9103)`);
+
+    const { upstreamUrl, headers, proxyUrl } = buildForwardTarget(req, opts, route, affinity, instanceId);
+    const clientAbort = new AbortController();
+    registerRequestAbort(res, clientAbort);
+    const forceStreamSummary = resolveCompress(opts.routes, route?.rewrittenUrl, model, opts.compress).streamSummary === true;
+    const streamSummaryOff = resolveCompress(opts.routes, route?.rewrittenUrl, model, opts.compress).streamSummary === false;
+    const preflightResignCtx = inboundResignCredential(req.headers, opts, upstreamUrl);
+    const responsesProjection = prepared.responsesProjection;
+    const unknownBaseline = anonymous && session.stats.lastInputTokens <= 0;
+    const currentOrigin = normalizeUpstreamOrigin(route?.upstream);
+    const measuredWire = responsesPreflightMeter(prepared, window);
+    const wireMeter = measuredWire && measuredWire.tokens > measuredWire.fuseWindow ? measuredWire : undefined;
+
+    const preflightDeps: PreflightDeps = {
+        core,
+        session,
+        config,
+        compressionTarget: window,
+        compressReason: "overflow",
+        prompts: prepared.prompts ?? defaultPrompts,
+        surface: prepared.surface,
+        protocol: prepared.protocol,
+        billingBlock: prepared.anthropicBillingBlock,
+        v1Meta,
+        url: upstreamUrl,
+        headers,
+        resign: preflightResignCtx !== undefined ? (hdrs: Record<string, string>, bodyStr: string) => {
+            try {
+                resignApig(hdrs, preflightResignCtx, "POST", upstreamUrl, bodyStr, findRoute(opts.routes, upstreamUrl));
+            } catch (err) {
+                log("warn", `[${session.id}] [preflight] re-sign failed; sending the previous signature: ${String(err)}`);
+            }
+        } : undefined,
+        model: model ?? "",
+        proxyUrl,
+        signal: clientAbort.signal,
+        log,
+        imageReserve: imageTokens,
+        measureImageReserve: prepared.protocol === "responses" && responsesProjection
+            ? (view) => imageReserveFor(session, "responses", { input: patchResponsesInput(responsesProjection, view) }, opts, upstreamUrl)
+            : undefined,
+        wireOverhead: overheadEstimate,
+        measureWireTokens: wireMeter?.measure,
+        unknownBaseline,
+        upstreamOrigin: currentOrigin,
+        forceStreamSummary,
+        streamSummaryOff,
+    };
+
+    const result = await preflightCompress(preflightDeps, ledgerSrc);
+    if (result.compressedRanges > 0) {
+        // Book the fold into the flow table + block ledger (the #8887 recipe —
+        // D-run + summary carrier + block snapshot + kstate in one transaction),
+        // then re-prepare so the outbound is rebuilt from the folded ledger.
+        bookEgressFoldToLedger(session, core, config);
+        return await runPrepare(true);
+    }
+    // Nothing folded (futility, or the ledger already fits after calibration) —
+    // forward as-is. Booking is only reached on a committed fold.
+    return prepared;
+}
+
 export async function preflightCompressIfNeeded(
     prepared: Prepared,
     // `runPrepare` re-runs the prepare pipeline (it may re-derive state after
@@ -4225,7 +4340,11 @@ export async function preflightCompressIfNeeded(
             egressPreflightSkippedLogged.add(session.id);
             log("info", `[${session.id}] [preflight] skipped — the egress flow table is this session's content authority; blind-view fold decisions would diverge from the ledger (#9103)`);
         }
-        return prepared;
+        // #9103: the over-window fold trigger runs against the ledger (not the
+        // blind view): it folds the flow-table view when over the window and
+        // books the fold into the ledger like the #8887 compress path; when the
+        // ledger fits (or there is no ledger) it forwards as-is — the #9103 skip.
+        return egressLedgerOverwindowFold({ prepared, runPrepare, req, res, opts, core, config, model, route, affinity, anonymous, log, instanceId, v1Meta });
     }
     // #3450: when an upstream-stated overflow proved this provider bills the
     // COMPLETION against the same wall ("N in the messages, N in the

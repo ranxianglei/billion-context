@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
+import type { EgressViewRow } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
@@ -1589,7 +1590,7 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
  *  from. Last resort after the raw snapshot and the raw-tail
  *  reconstruction, so sessions where those still work keep today's
  *  behavior. */
-function egressOpLogSource(session: Session): CoreMessage[] | null {
+export function egressOpLogSource(session: Session): CoreMessage[] | null {
     if (session.metadata.egressAuthority !== true) return null;
     const st = getStore().egressOpLogStore();
     if (!st) return null;
@@ -1637,6 +1638,73 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     // conversation at source — the record leg binds rows BY RID and the
     // fold's attestation reads message.ledgerSeq. See stampFlowNumbers.
     return stampFlowNumbers(rebuilt, conversation);
+}
+
+/** #9103: book a compress fold — already committed to session.state by the
+ *  kernel — into the egress flow table + eg block ledger in ONE transaction.
+ *  Extracted verbatim from the #8887 compress-tool booking so the eg-mode
+ *  over-window fold trigger (server.ts egressLedgerOverwindowFold) books a
+ *  ledger-driven fold the exact same way the model-driven compress path does.
+ *  Returns the booked flow view rows, or null when there is no ledger to book
+ *  into (egress gate off / op-log store unavailable / no dense source yet —
+ *  the fold then lives only in session.state, same as a non-egress fold).
+ *
+ *  No try/catch (owner ruling 2026-12-19, AGENTS.md rule 0): the fold is
+ *  already committed in session.state, so a booking failure (including a
+ *  genuine D-gate fault) must be loud, not swallowed — it propagates to the
+ *  caller. armed: the booking is guarded by the D-gate, not record-only (an
+ *  unguarded write path defeats the gate's whole purpose — owner ruling
+ *  2026-12-19: a write path that skips the invariant check is no write path). */
+export function bookEgressFoldToLedger(
+    session: Session,
+    core: CompressionCore,
+    config: Config,
+): EgressViewRow[] | null {
+    const foldStore = getStore()?.egressOpLogStore();
+    const foldSrc = egressOpLogSource(session);
+    if (!foldStore || !foldSrc || foldSrc.length === 0) return null;
+    // #9052: foldSrc comes from egressOpLogSource, which bakes the flow's
+    // STRUCTURED rid at source (stampFlowNumbers) — the kernel attests the fold
+    // block from those stamps, no table and no id parsing.
+    const foldMessages = foldSrc;
+    const turn = core.processTurn({
+        messages: foldMessages,
+        state: session.state,
+        config: ccrLoopConfig(session, effectiveConfig(session, config)),
+        tokenCount: statusInputBaseline(session),
+        renderTags: "none",
+        contentStore: contentStoreOf(session),
+    });
+    session.state = turn.state;
+    const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
+    // armed: the booking's op shape passes the D-gate's PER-OP exemptions that
+    // fire BEFORE any msgid matching: a middle D-run with the carrier I inserted
+    // exactly where the run retired is exempt (b) flanked-by-carrier, and a tail
+    // fold is exempt (a) suffix-run. End-to-end proof: the fork e2e suite (T12 +
+    // the passing T's) runs armed and stays green. No try/catch here: a booking
+    // failure propagates to the caller (see the doc comment above).
+    const foldView = recordEgressTurn({
+        store: foldStore,
+        sessionId: session.id,
+        prev: undefined,
+        conversation: turn.messages as unknown as EgressSourceMsg[],
+        systemText,
+        nowMs: Date.now(),
+        armed: true,
+        fold: true,
+        blockLedger: egressBlockLedgerFor(session),
+        // #8921: the fold booking re-renders the conversation through the kernel,
+        // whose emergency-truncation latch clips old large tool outputs — a
+        // clipped row's U is server-side rendering, exempt by provenance (the
+        // latch's rids), never by bytes. Without this the armed U-gate 500s on
+        // the issue's own reproduction path.
+        truncatedRids: egressTruncationRids(session.state),
+    });
+    // #9004: persist the booked carrier rid onto the block so the kernel stamps
+    // it as ledgerSeq on every re-render — the record leg then binds the carrier
+    // by rid, retiring its msgid lookup.
+    syncCarrierRidsFromLedger(session, foldView);
+    return foldView;
 }
 
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
@@ -2869,61 +2937,7 @@ export async function handlePluginTool(
             if (session.metadata.egressAuthority === true
                 && (toolResult.outcome === "applied" || toolResult.outcome === "partial")
                 && (toolResult.blocksCreated ?? 0) > 0) {
-                const foldStore = getStore()?.egressOpLogStore();
-                const foldSrc = egressOpLogSource(session);
-                if (foldStore && foldSrc && foldSrc.length > 0) {
-                    // #9052: foldSrc comes from egressOpLogSource, which bakes the
-                    // flow's STRUCTURED rid at source (stampFlowNumbers) — the
-                    // kernel attests the fold block from those stamps, no table
-                    // and no id parsing.
-                    const foldMessages = foldSrc;
-                    const turn = deps.core.processTurn({
-                        messages: foldMessages,
-                        state: session.state,
-                        config: ccrLoopConfig(session, effectiveConfig(session, deps.config)),
-                        tokenCount: statusInputBaseline(session),
-                        renderTags: "none",
-                        contentStore: contentStoreOf(session),
-                    });
-                    session.state = turn.state;
-                    const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
-                    // armed: the booking is guarded by the D-gate, not record-only — an unguarded
-                    // write path defeats the gate's whole purpose (owner ruling 2026-12-19: a write
-                    // path that skips the invariant check is no write path). The booking's op shape
-                    // passes the D-gate's PER-OP exemptions that fire BEFORE any msgid matching: a
-                    // middle D-run with the carrier I inserted exactly where the run retired is
-                    // exempt (b) flanked-by-carrier, and a tail fold is exempt (a) suffix-run. The
-                    // #8804 msgid="" demoted-row concern (h_-root demotion blanks the msgid, and the
-                    // coverage exemption matches by msgid) never reaches those rows here — (a)/(b)
-                    // continue the op before the per-row msgid loop. End-to-end proof: the fork e2e
-                    // suite (T12 + the passing T's) runs armed and stays green.
-                    // No try/catch here: a booking failure (including a genuine D-gate fault) propagates
-                    // to the handler's outer catch and surfaces as a 500. Degrading to the old deferred
-                    // booking would hide a broken receipt behind a warn — the fold is already committed
-                    // in session.state, so the error must be loud, not swallowed (owner ruling
-                    // 2026-12-19, AGENTS.md rule 0).
-                    const foldView = recordEgressTurn({
-                        store: foldStore,
-                        sessionId: session.id,
-                        prev: undefined,
-                        conversation: turn.messages as unknown as EgressSourceMsg[],
-                        systemText,
-                        nowMs: Date.now(),
-                        armed: true,
-                        fold: true,
-                        blockLedger: egressBlockLedgerFor(session),
-                        // #8921: the fold booking re-renders the conversation through the
-                        // kernel, whose emergency-truncation latch clips old large tool
-                        // outputs — a clipped row's U is server-side rendering, exempt by
-                        // provenance (the latch's rids), never by bytes. Without this the
-                        // armed U-gate 500s on the issue's own reproduction path.
-                        truncatedRids: egressTruncationRids(session.state),
-                    });
-                    // #9004: persist the booked carrier rid onto the block so the
-                    // kernel stamps it as ledgerSeq on every re-render — the record
-                    // leg then binds the carrier by rid, retiring its msgid lookup.
-                    syncCarrierRidsFromLedger(session, foldView);
-                }
+                bookEgressFoldToLedger(session, deps.core, deps.config);
             }
             return toolResult;
         });
