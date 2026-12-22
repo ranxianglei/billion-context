@@ -66,7 +66,7 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
+import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, EgressFullTableLoadError, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
 import type { CompressionState, CompressionBlock } from "acp-kernel";
@@ -805,6 +805,24 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
  *  op_seq <= x (null = no sidecar yet — the caller uses a fresh default).
  *  Throws like egressBlockView. */
 export function egressBlockReplay(
+    db: SqliteDatabase,
+    sessionId: string,
+    x: number,
+): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
+    // 2026-12-23 owner ruling (#9130 — forcing function): this replay loads the
+    // session's ENTIRE egress_block_flow history (payload column included) into
+    // one in-memory Map. Forbidden until the streaming/paged rewrite lands —
+    // stream or page instead. The original implementation is preserved below
+    // (unused) per #9127's "the old machinery stays until it is replaced or
+    // deleted then". Do not "fix" the red by reverting; the fix is the
+    // streaming rewrite.
+    throw new EgressFullTableLoadError(sessionId, `egressBlockReplay (full egress_block_flow replay up to op_seq ${x})`);
+}
+
+/** Original implementation — unused pending the streaming rewrite (#9130).
+ *  Never call this from the egress-on path; the public entry above is the
+ *  only sanctioned one and it hard-fails. */
+function egressBlockReplayLegacy(
     db: SqliteDatabase,
     sessionId: string,
     x: number,
