@@ -4287,7 +4287,11 @@ async function egressLedgerOverwindowFold(params: {
         // D-run + summary carrier + block snapshot + kstate in one transaction),
         // then re-prepare so the outbound is rebuilt from the folded ledger.
         bookEgressFoldToLedger(session, core, config);
-        return await runPrepare(true);
+        const rebuilt = await runPrepare(true);
+        // runPrepare re-incremented stats.requests; the rebuild is internal to
+        // this single client request (parity with the blind preflight path).
+        session.stats.requests -= 1;
+        return rebuilt;
     }
     // Nothing folded (futility, or the ledger already fits after calibration) —
     // forward as-is. Booking is only reached on a committed fold.
