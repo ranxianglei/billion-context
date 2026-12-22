@@ -2895,6 +2895,15 @@ async function forwardCapturedInner(
             }
             res.end();
         } catch (e) {
+            // #9061 batch-3 (rule 0 — 兜底移除): an egress invariant fault or a
+            // marked eg-mode reply-recording fault (fed here by core.ts:1777
+            // ctx.reply?.save()) is a hard fault — never degrade it to an in-band
+            // "stream error" frame, which attributes it to upstream/transport and
+            // returns HTTP 200. Rethrow so the dispatch funnel answers 5xx with
+            // egress attribution; headers are already sent, so the funnel just
+            // ends the response + logs (emitStreamError is skipped).
+            if (e instanceof EgressInvariantFaultError) throw e;
+            if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
             emitStreamError(res, prepared.commandcode ? "commandcode" : prepared.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${prepared.session.id}] ${m}`), opts.streamErrorShape);
         } finally {
             clearUpstreamTimer();

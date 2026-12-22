@@ -1,0 +1,156 @@
+/**
+ * #9061 batch-3 (rule 0 — owner ruling "eg mode: failure is failure") — an
+ * egress RECORDING failure in eg mode must surface loudly, never degrade to a
+ * warn that lets the turn "succeed" with a missing reply row.
+ *
+ * What this file pins (the handoff-response capture catch, rule 0 batch-3):
+ *  - the fault marker round-trips (markEgressRecordingFault /
+ *    isEgressRecordingFault) — the convention every landing site keys on;
+ *  - a GENERIC (non-EIF, non-CAS, non-corrupt) recording failure raised by the
+ *    deferred flush is MARKED and RETHROWN out of save() in eg mode, so the
+ *    landing sites (relay JSON → 5xx, plugin pipes → loud) attribute it to
+ *    egress recording. A regression deleting the mark/rethrow at the capture
+ *    catch (handoff-response.ts eg block) fails here: save() would instead
+ *    warn-and-continue and NOT throw.
+ *
+ * The benign EgressConcurrentWriteError exception is NOT re-pinned here — it is
+ * pinned end-to-end by egress-deferred-booking-8970.test.ts ("CAS loser books
+ * neither req nor res"): if the exception were deleted, replyB.save() there
+ * would throw and that suite fails.
+ *
+ * The streaming-pipe / JSON-landing rethrows themselves are integration-level
+ * and pinned by egress-recording-fault-landing.test.ts.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import {
+    recordEgressTurn,
+    markEgressRecordingFault,
+    isEgressRecordingFault,
+    type EgressOpLogStore,
+    type EgressSourceMsg,
+} from "../src/storage/egress-record.ts";
+import { createHandoffReply } from "../src/server/handoff-response.ts";
+import {
+    registerEgressPending,
+    type EgressPendingTurn,
+} from "../src/server/egress-pending.ts";
+import type { Session } from "../src/session.ts";
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-fault-loud-"));
+process.env.BILI_CONFIG_FILE = path.join(dir, "no-config.json");
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+process.env.BILI_PERSIST_ZSTD = "0";
+
+const M = (id: string, text: string, role = "user"): EgressSourceMsg =>
+    ({ id, role, contentType: "text", text }) as EgressSourceMsg;
+
+function makeSession(sid: string): Session {
+    return {
+        id: sid,
+        stats: { requests: 1 },
+        metadata: {},
+        blockContents: new Map(),
+    } as unknown as Session;
+}
+
+/** One prepare-phase turn: recordEgressTurn with deferTo — the batch is
+ *  buffered, NOTHING lands in the flow, the projected view is returned. */
+function prepareTurn(
+    st: EgressOpLogStore,
+    sid: string,
+    conversation: EgressSourceMsg[],
+    tailKey: string,
+    nowMs: number,
+): { handle: EgressPendingTurn; projected: ReturnType<typeof recordEgressTurn> } {
+    let handle: EgressPendingTurn | undefined;
+    const projected = recordEgressTurn({
+        store: st,
+        sessionId: sid,
+        prev: undefined,
+        conversation,
+        systemText: "SYS",
+        nowMs,
+        deferTo: (batch) => {
+            handle = registerEgressPending(sid, batch, tailKey);
+        },
+    });
+    assert.ok(handle !== undefined, "deferTo fired — the batch is buffered as pending");
+    return { handle: handle!, projected };
+}
+
+test("marker round-trips: mark makes isEgressRecordingFault true; distinct/non-object stay false", () => {
+    const e = new Error("x");
+    assert.equal(isEgressRecordingFault(e), false, "a fresh Error is not marked");
+    markEgressRecordingFault(e);
+    assert.equal(isEgressRecordingFault(e), true, "markEgressRecordingFault makes it a recording fault");
+    assert.equal(isEgressRecordingFault(new Error("x")), false, "a distinct object is not the same fault");
+    assert.equal(isEgressRecordingFault("string"), false, "non-object is never a fault");
+    assert.equal(isEgressRecordingFault(null), false, "null is never a fault");
+    assert.equal(isEgressRecordingFault(undefined), false, "undefined is never a fault");
+});
+
+test("eg mode: a generic recording failure from the deferred flush is MARKED and RETHROWN out of save() (not warn-and-continue)", { timeout: 60_000 }, () => {
+    const store = new SessionStore({ dir: path.join(dir, "s-generic"), enabled: true, debounceMs: 15 });
+    _setStoreForTest(store);
+    const realSt = store.egressOpLogStore();
+    assert.ok(realSt, "unified egress op-log store present");
+    const sid = "sess-fault-loud-generic";
+    const session = makeSession(sid);
+
+    // ===== prepare against the REAL store (the batch computes cleanly) =====
+    const { handle } = prepareTurn(realSt, sid, [M("m1", "alpha"), M("m2", "beta")], "tail-generic", 1000);
+    const reply = createHandoffReply(session, () => true, "openai", handle);
+    reply.append("0", "text", "alpha plus beta");
+    assert.ok(reply.mintEarly("0") !== null, "the res wire tag mints against the real store");
+
+    // ===== swap the op-log store for one whose append throws a GENERIC fault =====
+    // (not EgressStateCorruptError, not EgressConcurrentWriteError — a plain
+    // write failure, the exact class the old code warn-and-continued on). save()
+    // re-reads the store via getStore()?.egressOpLogStore?.(), so overriding the
+    // instance method makes the deferred flush hit the throwing append.
+    const throwingStub = {
+        egressAppendTurn: (): never => {
+            throw new Error("injected recording fault (test)");
+        },
+        egressStateView: () => [],
+        egressStateViewAt: () => [],
+        egressStateMaxSeq: () => 0,
+        egressFlowWalkBack: () => null,
+        egressStateTruncateAfter: () => 0,
+    } as unknown as NonNullable<ReturnType<SessionStore["egressOpLogStore"]>>;
+    store.egressOpLogStore = (() => throwingStub) as typeof store.egressOpLogStore;
+
+    // ===== save() must THROW the marked fault, not swallow it =====
+    let threw: unknown = undefined;
+    let ret: unknown;
+    try {
+        ret = reply.save();
+    } catch (e) {
+        threw = e;
+    }
+    assert.ok(threw !== undefined, "save() must rethrow the eg-mode recording fault (it did NOT warn-and-continue)");
+    assert.ok(
+        isEgressRecordingFault(threw),
+        "the rethrown fault must be MARKED so landing sites attribute it to egress recording, not upstream/transport",
+    );
+    assert.match((threw as Error).message, /injected recording fault/);
+    assert.equal(ret, undefined, "save() returns nothing when it throws");
+
+    store.closeQuietly();
+});
+
+// NOTE: the plane-OFF branch (best-effort warn-and-continue, a recording failure
+// never breaks the reply path outside eg mode) is the PRE-EXISTING behavior,
+// unchanged by batch-3, and is not re-pinned here: the eg-gate is the
+// install-global BILI_ROLLOUT_EGRESS_PLANE latch (not flippable mid-process), and
+// the plane-on side above is what batch-3 reversed. The benign
+// EgressConcurrentWriteError exception is pinned end-to-end by
+// egress-deferred-booking-8970.test.ts ("CAS loser books neither req nor res").

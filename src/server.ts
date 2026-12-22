@@ -174,7 +174,7 @@ import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRollo
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
-import { EgressAuthorityRejectError, EgressInvariantFaultError } from "./storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egress-record.js";
 import { DiscardedBodyError, IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
 
@@ -931,6 +931,22 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", "x-bili-egress": "discarded" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_discarded_body" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #9061 batch-3 (rule 0 — 兜底移除): an eg-mode reply-recording fault
+            // (marked at its throw site via markEgressRecordingFault) is a hard
+            // fault — a loud 500 with egress attribution, never the generic 502
+            // "acp-proxy failure" below that misattributes it to upstream/transport.
+            // The marker is only ever set inside eg-mode catches, so this branch is
+            // eg-gated by construction. Mirrors the EgressInvariantFaultError branch.
+            if (isEgressRecordingFault(err)) {
+                loggerLog("error", `[egress] reply recording fault: ${err instanceof Error ? err.message : String(err)}${err instanceof Error && err.stack ? `\n${err.stack}` : ""}`);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "recording" });
+                    res.end(JSON.stringify({ error: { message: err instanceof Error ? err.message : String(err), type: "egress_recording_fault" } }));
                 } else {
                     res.end();
                 }

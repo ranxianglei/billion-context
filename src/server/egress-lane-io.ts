@@ -48,9 +48,9 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
@@ -1033,12 +1033,25 @@ export function recordEgressReply(
             log?.("error", `[egress] reply record FAILED the citation-tag assertion (session=${sessionId}): ${err.message}`);
             throw err;
         }
-        // #9021 (rule 0) + #8920: a corrupt ledger point on the reply shadow
-        // lane is observable but best-effort. #8920 makes the reply path never
-        // break the response, and the only caller swallows everything but
-        // EgressInvariantFaultError — so a rethrow here would be dead code over
-        // a zero-log silent drop (worse than master). Log loudly instead: the
-        // drop is never silent, and the response is never broken.
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is
+        // failure", #9061 batch-3 review MAJOR-1): in eg mode a reply-record
+        // failure is a hard fault — mark + rethrow so the caller's eg block
+        // (handoff-response.ts, the "reply record fallback FAILED" catch) surfaces
+        // it loudly, instead of the best-effort swallow below letting the turn
+        // "succeed" with a missing reply row. The caller logs the surfacing
+        // decision, so this throws without a duplicate log line. EXCEPTION:
+        // EgressConcurrentWriteError is the #8970 benign CAS guard (a concurrent
+        // writer won the flush; nothing was written; the dangling wire tag
+        // self-heals via the client's echo re-record) — it falls through to the
+        // best-effort path in BOTH modes, consistent with handoff-response.ts:706.
+        // Non-eg keeps the best-effort ladder below (shadow lane, out of scope).
+        if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) {
+            markEgressRecordingFault(err);
+            throw err;
+        }
+        // #9021 (rule 0) + #8920 (non-eg best-effort): a corrupt ledger point on
+        // the reply shadow lane is observable but best-effort — the reply path
+        // never breaks the response. (In eg mode the gate above rethrows first.)
         if (err instanceof EgressStateCorruptError) {
             log?.("error", `[egress] reply record: corrupt ledger point (session=${sessionId}) — reply row dropped (best-effort, #8920): ${err.message}`);
             return false;

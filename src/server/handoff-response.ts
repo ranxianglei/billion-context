@@ -482,8 +482,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // r<rid>; next turn's reconcileEchoedOrphans binds the echoed rows BY
             // RID (#8953 — no content guessing), so the response never faults on
             // the identity guard and never duplicates a row. No-op when the egress
-            // plane is off (no egress store); a recording failure never breaks the
-            // reply path.
+            // plane is off (no egress store). In eg mode (rule 0 — 兜底移除, owner
+            // ruling "failure is failure") a recording failure DOES break the reply
+            // path: save()'s outer catch marks + rethrows it loudly (batch-3) instead
+            // of the old warn-and-continue; non-eg keeps best-effort warn-and-continue.
             // 2026-12-16 (#8751): this capture-time pass now runs for EVERY mode —
             // host (plugin/envelope) AND idless (proxy/MCP/no-msgid). The reply is
             // minted into the flow with the server-issued "" msgid and an issued
@@ -535,8 +537,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 // req-row loss. Restore the #8970 suppression flag FIRST (a res row
                                 // never books without its req batch) so the res-recording fallback
                                 // below can't book a dangling res, THEN throw so the failure is loud.
-                                // NOTE: save()'s outer catch still warn-and-continues on non-EIF throws
-                                // (the separate reply-capture policy — an owner decision); EIF propagates.
+                                // NOTE: save()'s outer catch warn-and-continues on non-EIF throws
+                                // ONLY in non-eg mode; in eg mode (rule 0, batch-3) it marks +
+                                // rethrows the flush failure loudly (the reply-capture policy —
+                                // owner ruling). EIF propagates in both modes.
                                 // (this block is already eg-gated by egressPlaneGateOn()).
                                 deferredSuppressed = true;
                                 throw flushErr;

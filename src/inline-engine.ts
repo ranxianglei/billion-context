@@ -21,6 +21,7 @@ import { withFetchTransport } from "./fetch-transport.js";
 import type { FetchOptions } from "./fetch-util.js";
 import { log as loggerLog, muteStderrLeg } from "./logger.js";
 import { buildProxyFailureResponse, isExpectedFailFast } from "./upstream-fail.js";
+import { isEgressRecordingFault } from "./storage/egress-record.js";
 
 /** Pseudo-origin of the inline lane. Never DNS-resolved: any request reaching
  *  this host is served in-process by installInlineTransport before egress.
@@ -322,6 +323,21 @@ function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
                 // carries the abort reason — writing there would throw on the
                 // dead controller; leave it alone.
                 if (res.destroyed) return;
+                // #9061 batch-3 (rule 0 — 兜底移除): a marked eg-mode reply-recording
+                // fault is a hard fault — a loud 500 with egress attribution, never
+                // the generic 502 below that misattributes it to upstream/transport.
+                // The marker is only ever set inside eg-mode catches (self-gating).
+                // Mirrors the startServer funnel's recording branch.
+                if (isEgressRecordingFault(err)) {
+                    ctx.log("error", `[egress] reply recording fault: ${err instanceof Error ? err.message : msg}`);
+                    if (!res.headersSent) {
+                        res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "recording" });
+                        res.end(JSON.stringify({ error: { message: err instanceof Error ? err.message : msg, type: "egress_recording_fault" } }));
+                    } else {
+                        res.end();
+                    }
+                    return;
+                }
                 if (!res.headersSent) {
                     // #4254: shared egress builder — renders identically to startServer
                     // (this lane now also emits the structured upstreamFailure diag).
