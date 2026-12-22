@@ -325,6 +325,56 @@ test("probe: all four protocols resolve their conversation array key", () => {
     assert.equal(a.hit.anchorRid, 2);
 });
 
+test("probe: google accepts a compress receipt anchor on a functionResponse part (#9076)", () => {
+    // The compress receipt is a tool result; on google it rides a user-side
+    // functionResponse part. The probe must accept it as an anchor carrier,
+    // else a fold that retired the anchored row wedges the re-send.
+    const body = googleBody([
+        { role: "user", parts: [{ text: "hello" }] },
+        { role: "user", parts: [{ functionResponse: { name: "compress", response: { output: "folded " + renderAnchorTag(2) } } }] },
+    ]);
+    const g = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: body, gateOn: true });
+    assert.ok(g !== null, "the probe must accept a receipt anchor on a functionResponse part");
+    assert.equal(g.hit.anchorRid, 2);
+});
+
+test("probe: responses accepts a compress receipt anchor on a function_call_output item (#9076)", () => {
+    // The compress receipt is a tool result; on responses it rides a
+    // function_call_output item (no role/content; the anchor is in `output`).
+    const body = responsesBody([
+        { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
+        { type: "function_call_output", call_id: "c1", output: "folded " + renderAnchorTag(2) },
+    ]);
+    const r = probeIncrResend({ gate: baseGate({ protocol: "responses" }), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "the probe must accept a receipt anchor on a function_call_output item");
+    assert.equal(r.hit.anchorRid, 2);
+});
+
+test("probe: anthropic accepts a compress receipt anchor on a tool_result block (#9076)", () => {
+    // The compress receipt is a tool result; on anthropic it rides a
+    // tool_result content block in a user element. The probe must accept it
+    // as an anchor carrier, else a fold that retired the anchored row wedges.
+    const body = anthropicBody([
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "tu1", content: "folded " + renderAnchorTag(2) }] },
+    ]);
+    const a = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: body, gateOn: true });
+    assert.ok(a !== null, "the probe must accept a receipt anchor on a tool_result block");
+    assert.equal(a.hit.anchorRid, 2);
+});
+
+test("probe: openai accepts a compress receipt anchor on a tool message (#9076)", () => {
+    // The compress receipt is a tool result; on openai it rides a role:"tool"
+    // message (string content). The probe must accept it as an anchor carrier.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "tool", tool_call_id: "call_1", content: "folded " + renderAnchorTag(2) },
+    ]);
+    const o = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: body, gateOn: true });
+    assert.ok(o !== null, "the probe must accept a receipt anchor on a tool message");
+    assert.equal(o.hit.anchorRid, 2);
+});
+
 // --- assembleIncrementalView: ledger seed + decoded tail ---------------------
 
 interface MockRow {

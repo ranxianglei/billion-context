@@ -236,18 +236,40 @@ export interface IncrGate {
     readonly responsesCompact: boolean;
 }
 
-/** The anchor element must BE the server reply itself. Wire anchors are minted
+/** The anchor element must BE the server reply itself OR a tool_result element
+ *  carrying the compress receipt anchor (#9076). Wire anchors are minted
  *  only on server replies (assistant on openai/anthropic/responses, model on
- *  google). A later element carrying a copy of the same anchor - a user quoting
- *  the bot's latest response, a tool_result whose content opens with the echoed
- *  tag - would otherwise steal the fork point and silently drop every message
- *  between the real reply and the quote (reviewer A#F2 / B#2). Require the
- *  anchored element's role to be the protocol's server-reply role. */
+ *  google) and now also on compress tool receipts. A later element carrying a
+ *  copy of the same anchor - a user quoting the bot's latest response - would
+ *  otherwise steal the fork point and silently drop every message between the
+ *  real reply and the quote (reviewer A#F2 / B#2). Require the anchored
+ *  element's role to be the protocol's server-reply role OR a tool_result. */
 function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
     try {
-        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
         if (el === null || typeof el !== "object") return false;
-        return el.role === (protocol === "google" ? "model" : "assistant");
+        // Server reply: assistant (openai/anthropic/responses) or model (google)
+        if (el.role === (protocol === "google" ? "model" : "assistant")) return true;
+        // #9076: tool_result element (anthropic) or tool message (openai)
+        if (el.role === "tool") return true;
+        // #9076: anthropic tool_result block in content array
+        if (Array.isArray(el.content)) {
+            return el.content.some((block: unknown) =>
+                block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+            );
+        }
+        // #9076: google functionResponse part - a tool-result carrier on the
+        // user side (role "user", parts not content); the receipt anchor rides
+        // response.output, so this element must qualify as a server reply.
+        if (Array.isArray(el.parts)) {
+            return el.parts.some((p: unknown) =>
+                p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+            );
+        }
+        // #9076: responses function_call_output / custom_tool_call_output - a
+        // typed item with no role; the receipt anchor rides `output`.
+        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
+        return false;
     } catch {
         return false;
     }
@@ -735,28 +757,36 @@ export function assembleIncrementalView(opts: {
         throw new IncrementalResendError(`incremental resend: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    // Locate the anchor res row + the ledger's last res rid (view is op_seq ASC).
+    // Locate the anchor row + the ledger's last res rid (view is op_seq ASC).
     // The systemText is NOT read from the ledger's system row here: that row is
     // the previous turn's post-injection outbound, and serving it would freeze a
     // stale system prompt and double-inject (A#F1 / B#3). The probe decoded the
     // CURRENT body system into hit.bodySystemText; that is what we serve.
+    //
+    // #9076 review: the anchor row is matched on ANY direction, not just "res".
+    // The compress fold mints its receipt anchor on the LAST LIVE ledger row
+    // (plugin.ts), which is the REQ (user) row that triggered compress when the
+    // fold retires every res row above it — a res-only match would reject that
+    // anchor ("is not a res row") and re-create the #9076 wedge. lastResRid is
+    // still tracked from res rows ONLY: it is the staleness fallback for pre-fix
+    // sessions and must keep naming a server reply, never a req row.
     let anchorRowIdx = -1;
     let lastResRid = -1;
     for (let i = 0; i < view.length; i++) {
         const r = view[i];
-        if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) {
-            lastResRid = r.rid;
+        if (typeof r.rid === "number" && r.rid >= 1) {
+            if (r.direction === "res") lastResRid = r.rid;
             if (r.rid === hit.anchorRid) anchorRowIdx = i;
         }
     }
     if (anchorRowIdx < 0) {
-        log("error", `[incr] anchor rid ${hit.anchorRid} not a res row in ledger — hard fail`);
-        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a res row in the egress ledger`);
+        log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
+        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
     }
     // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to
     // the scanned last res rid for pre-fix sessions. The anchorRowIdx>=0 check
-    // above still requires the anchor to be a LIVE res row (tail replay needs it),
-    // so a fold that retired the anchored row still fails loud here.
+    // above still requires the anchor to be a LIVE row, so a fold that retired the
+    // anchored row still fails loud here.
     const lastAnchoredRid = lastAnchorRid ?? lastResRid;
     if (hit.anchorRid !== lastAnchoredRid) {
         // #9076 review: name the comparison source + show BOTH numbers. Pre-fix the

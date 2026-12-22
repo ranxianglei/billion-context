@@ -60,7 +60,11 @@ const ANCHOR_FORM_RE = /\x3cbili-anchor rid="\d{1,15}"\x3e\x3c\/bili-anchor\x3e/
 /** All text segments of a wire message across the four protocols: the anchor
  *  can ride ANY text segment of the element (openai/anthropic `{type:"text"}`
  *  blocks, responses `{type:"output_text"}`/`{type:"input_text"}` blocks,
- *  google bare `{text}` parts), and a string content is one segment. */
+ *  google bare `{text}` parts), and a string content is one segment.
+ *  
+ *  #9076: Also extracts tool_result content blocks (anthropic) and tool
+ *  messages (openai) so compress receipt anchors embedded in tool results
+ *  are visible to the cut-point finder. */
 function extractAllText(msg: Record<string, unknown>): string[] {
     const out: string[] = [];
     const content = msg.content;
@@ -69,20 +73,66 @@ function extractAllText(msg: Record<string, unknown>): string[] {
     } else if (Array.isArray(content)) {
         for (const block of content) {
             if (typeof block === "string") { out.push(block); continue; }
-            if (block !== null && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") {
-                const b = block as { type?: unknown; text: string };
-                if (b.type === undefined || b.type === "text" || b.type === "output_text" || b.type === "input_text") out.push(b.text);
+            if (block === null || typeof block !== "object") continue;
+            const b = block as Record<string, unknown>;
+            // Standard text blocks
+            if (typeof b.text === "string") {
+                const t = b.type;
+                if (t === undefined || t === "text" || t === "output_text" || t === "input_text") out.push(b.text as string);
+            }
+            // #9076: tool_result content (anthropic) - extract text from content array
+            else if (b.type === "tool_result" && Array.isArray(b.content)) {
+                for (const sub of b.content) {
+                    if (typeof sub === "string") { out.push(sub); continue; }
+                    if (sub !== null && typeof sub === "object" && typeof (sub as { text?: unknown }).text === "string") {
+                        out.push((sub as { text: string }).text);
+                    }
+                }
+            }
+            // #9076: tool_result content as string (anthropic simplified form)
+            else if (b.type === "tool_result" && typeof b.content === "string") {
+                out.push(b.content as string);
             }
         }
     } else {
         const parts = msg.parts;
         if (Array.isArray(parts)) {
             for (const block of parts) {
-                if (block !== null && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") {
-                    out.push((block as { text: string }).text);
+                if (block === null || typeof block !== "object") continue;
+                const b = block as Record<string, unknown>;
+                // google bare text part
+                if (typeof b.text === "string") {
+                    out.push(b.text as string);
+                    continue;
+                }
+                // #9076: google functionResponse part - the compress receipt
+                // anchor rides the tool-result text. jsonValue() wraps a plain
+                // (non-JSON) result as {output: text} and the kernel unwraps the
+                // single-key {output} form (kernel/src/wire/google.ts), so the anchor sits
+                // in response.output; a string response is the raw form.
+                const fr = b.functionResponse;
+                if (fr !== null && typeof fr === "object") {
+                    const resp = (fr as { response?: unknown }).response;
+                    if (typeof resp === "string") {
+                        out.push(resp);
+                    } else if (resp !== null && typeof resp === "object" && !Array.isArray(resp)) {
+                        const keys = Object.keys(resp);
+                        if (keys.length === 1 && typeof (resp as { output?: unknown }).output === "string") {
+                            out.push((resp as { output: string }).output);
+                        }
+                    }
                 }
             }
         }
+    }
+    // #9076: responses function_call_output / custom_tool_call_output - the
+    // compress receipt anchor rides `output` (wire/responses.ts projects a tool
+    // message's text straight into output; the item has no content/parts/role).
+    if (
+        (msg.type === "function_call_output" || msg.type === "custom_tool_call_output") &&
+        typeof msg.output === "string"
+    ) {
+        out.push(msg.output as string);
     }
     return out;
 }
@@ -94,13 +144,14 @@ function extractAllText(msg: Record<string, unknown>): string[] {
  * (src/server/egress-incremental.ts probeFromScan):
  *
  *  - role gate: the anchor must ride on a SERVER-REPLY element (`role ===
- *    "assistant"`; google `role === "model"`) — a copy quoted into a user
- *    message or a tool result is plain text, never an anchor (mirrors
- *    anchorElementIsServerReply).
+ *    "assistant"`; google `role === "model"`) OR a tool_result element that
+ *    carries the compress receipt anchor (#9076). A copy quoted into a user
+ *    message is plain text, never an anchor.
  *  - strict rendered form only: partial / foreign-attr / look-alike
  *    fragments are plain text and never a cut point.
  *  - last wins: the newest anchor element IS the ledger's real last booked
- *    row (the anchor is minted from what save() just booked).
+ *    row (the anchor is minted from what save() just booked, or from the
+ *    compress tool receipt after a fold).
  *
  * Uniqueness is deliberately NOT re-checked here: the server re-validates
  * whatever body arrives (probeFromScan). #9072-H1: a rejected cut is now a
@@ -116,7 +167,25 @@ export function findLastAnchorIndex(conv: readonly unknown[], wire: WireFormat):
         const el = conv[i];
         if (el === null || typeof el !== "object") continue;
         const msg = el as Record<string, unknown>;
-        if (msg.role !== serverRole) continue;
+        // #9076: accept both server replies (assistant/model) AND tool_result
+        // elements carrying the compress receipt anchor. Tool results are
+        // identified by role="tool" (openai) or content blocks with
+        // type="tool_result" (anthropic).
+        const isServerReply = msg.role === serverRole;
+        const isToolResult = msg.role === "tool" || 
+            (Array.isArray(msg.content) && msg.content.some((block: unknown) => 
+                block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+            )) ||
+            // #9076: google functionResponse part - a tool-result carrier on the
+            // user side (role "user", parts not content), so the role/content
+            // gate above misses it; the receipt anchor rides response.output.
+            (Array.isArray(msg.parts) && msg.parts.some((p: unknown) =>
+                p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+            )) ||
+            // #9076: responses function_call_output / custom_tool_call_output -
+            // a typed item with no role; the receipt anchor rides `output`.
+            (msg.type === "function_call_output" || msg.type === "custom_tool_call_output");
+        if (!isServerReply && !isToolResult) continue;
         for (const text of extractAllText(msg)) {
             if (ANCHOR_FORM_RE.test(text)) return i;
         }
