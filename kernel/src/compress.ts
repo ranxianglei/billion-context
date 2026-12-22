@@ -1895,10 +1895,38 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     // re-failure. Merge split fatals never carry `degradable` and still throw.
     if (projection.fatal.kind === "split" && projection.fatal.degradable) {
       const highest = highestUsedIndex(input.state.messageRefs);
+      // Cause-aware remedy: a turn/pair split is cured by keeping the turn out
+      // of the fold (or waiting for it to age out of the protected zone), but a
+      // pure assistant-run merge is not — aging does not help; the two turns
+      // simply must not share a fold without a visible separator between them.
+      const turnOrPair = projection.splitTurnCount > 0 || projection.splitPairCount > 0;
+      // splitRunCount is only bumped when a separator is *picked* to keep two
+      // runs apart, not when the whole fold is withdrawn. A degradable no-op
+      // always implies >=1 withdrawal, and the only withdrawal that bumps no
+      // counter is the INV3 full withdrawal (needsFullWithdrawal) - which is
+      // by definition an assistant-run merge. So a run-merge cause shows up
+      // here as splitRunCount>0 (separator picked) OR no turn/pair cause at
+      // all (full withdrawal).
+      const runMerge = projection.splitRunCount > 0 || !turnOrPair;
+      const gate = [
+        turnOrPair ? "keeps every visible tool call's reasoning run and its results together" : null,
+        runMerge ? "keeps the two assistant turns separated" : null,
+      ]
+        .filter((s): s is string => s !== null)
+        .join(", and ");
+      const wouldBreak = [
+        turnOrPair ? "split that turn at the protected-zone boundary" : null,
+        runMerge ? "merge two assistant runs" : null,
+      ]
+        .filter((s): s is string => s !== null)
+        .join(" or ");
+      const remedy = turnOrPair
+        ? "it cannot fold until the whole turn ages out of the protected zone"
+        : "the two assistant turns cannot share a fold — fold a range that keeps them apart";
       return {
         tokens: 0,
         warnings: [
-          `Range ${input.spec.startRef}..${input.spec.endRef} folded nothing — the integrity gate keeps every visible tool call's reasoning run and its results together, and folding this range would split that turn at the protected-zone boundary, so the range was withdrawn in full instead of split. Nothing failed; do not resend this range as-is — it cannot fold until the whole turn ages out of the protected zone. Session highest allocated ref is ${highest > 0 ? indexToRef(highest) : "none"} — target older ranges only.`,
+          `Range ${input.spec.startRef}..${input.spec.endRef} folded nothing — the integrity gate ${gate}, and folding this range would ${wouldBreak}, so the range was withdrawn in full instead of split. Nothing failed; do not resend this range as-is — ${remedy}. Session highest allocated ref is ${highest > 0 ? indexToRef(highest) : "none"} — target older ranges only.`,
         ],
         noop: true,
       };
