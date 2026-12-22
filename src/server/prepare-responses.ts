@@ -10,6 +10,7 @@ import { currentCalibrationFactor, strippedResponseIdWarning } from "../util.js"
 import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot } from "./responses-ordering.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
@@ -788,7 +789,14 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     // (stampEgressCitations) is retired with the issue's three
                     // defects (res untagged / idless exemption dead / stamped
                     // rid ≠ recorded rid).
-                    conversation: laneCore,
+                    // #9121: the ledger stores ONLY real history. The ordering
+                    // repair's turn separators (acp_turn_sep_*) are OUTBOUND-ONLY
+                    // markers (src/turn-separator.ts contract); recording them booked
+                    // a position-scoped id into egress_flow every turn (the same
+                    // acp_turn_sep_1 re-minted per turn → rid inflation, #9029
+                    // collisions, ts drift). The serve-from-log swap below
+                    // re-repairs the rebuilt view so the wire keeps its separators.
+                    conversation: withoutTurnSeparators(laneCore),
                     systemText: projection.systemParts.join("\n\n"),
                     log,
                     blockLedger: egressBlockLedgerFor(session),
@@ -824,7 +832,20 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
-                    if (rebuilt !== null) laneCore = rebuilt;
+                    if (rebuilt !== null) {
+                        // #9121: the record above stripped the ordering separators,
+                        // so the rebuilt view has none. Re-run the ordering repair
+                        // on it: the separators land back on the SERVE view (the
+                        // wire keeps its legal shape) and separatorSlots is
+                        // re-minted in the same pass — collectSeparatorManifest
+                        // below matches carriers by object identity against the
+                        // final wire array, so the slots MUST come from this repair,
+                        // not the pre-record one. withoutTurnSeparators also heals
+                        // legacy ledgers that still carry acp_turn_sep_* rows.
+                        const reRepaired = repairResponsesAssistantOrdering(withoutTurnSeparators(rebuilt), originalMessages);
+                        laneCore = reRepaired.messages;
+                        separatorSlots = reRepaired.slots;
+                    }
                 }
             }
         }

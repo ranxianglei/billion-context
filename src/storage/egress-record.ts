@@ -59,6 +59,7 @@ import { defaultCountTokens, thinkingTokenValue } from "../../kernel/src/tokeniz
 import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
+import { isResponsesTurnSeparatorId } from "../turn-separator.js";
 
 // #8908: fork children copy the parent's WHOLE flow (ruling 7439), so the
 // parent tail past the fork point sits in the child's egress state. The normal
@@ -1196,6 +1197,24 @@ export function recordEgressTurn(args: {
     // (client msgid pinned onto rows vs server rid). Row identity is the rid
     // alone now; buildEgressViewRows demotes hash ids to the "" sentinel.
     const next = buildEgressViewRows(conversation, systemText);
+    // #9121 (owner directive 2026-12-22): the flow table stores REAL HISTORY
+    // ONLY. The Responses ordering repair's turn separators (acp_turn_sep_*)
+    // are OUTBOUND-ONLY markers (src/turn-separator.ts: "exclude them
+    // everywhere coverage is stored or compared"); their ids are per-turn
+    // position numbers that reset to _1 every round, so recording them booked
+    // the same id under a fresh rid every turn — rid inflation, #9029
+    // collisions, ts drift. This seam is the one gate EVERY lane's write
+    // funnels through: a separator row reaching here is a caller bug — throw
+    // loudly (rule 0, no silent booking), never write.
+    for (const row of next) {
+        if (isResponsesTurnSeparatorId(row.msgid)) {
+            throw new EgressInvariantFaultError(
+                `egress record refused: turn separator row ${row.msgid} reached the flow writer — ` +
+                `ordering separators are OUTBOUND-ONLY (src/turn-separator.ts); the caller must ` +
+                `strip them (withoutTurnSeparators) before recordEgressTurn (#9121)`,
+            );
+        }
+    }
     // #8953 identity-only reconcile: absorb a resend onto its ledger row by rid
     // ONLY (leading rid tag or r<rid> bytes.id, content as confirmation). An h_
     // id or an identity-less row is a hard fault — no content-guessing fallback.

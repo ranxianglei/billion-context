@@ -14,6 +14,7 @@ import { renderAnchorTag } from "./server/egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
+import { withoutTurnSeparators } from "./turn-separator.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
@@ -2878,7 +2879,12 @@ export async function handlePluginTool(
                     // flow's STRUCTURED rid at source (stampFlowNumbers) — the
                     // kernel attests the fold block from those stamps, no table
                     // and no id parsing.
-                    const foldMessages = foldSrc;
+                    // #9121: legacy ledgers may still carry acp_turn_sep_* rows;
+                    // the flow writer now refuses separator rows outright. Heal
+                    // the replayed source at read time — the fold's full diff
+                    // force-retires those rows on this very booking. New
+                    // sessions have none: no-op.
+                    const foldMessages = withoutTurnSeparators(foldSrc);
                     const turn = deps.core.processTurn({
                         messages: foldMessages,
                         state: session.state,
