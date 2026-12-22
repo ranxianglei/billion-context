@@ -146,10 +146,11 @@ export type EgressBlockLedgerInput = {
 /** #7664 (PR-A): build the block set for the ledger from the IN-MEMORY
  *  kernel state — the unified-leg recorder's twin (store.ts ingest builds
  *  the same snapshots from its incoming rows). Coordinates are the
- *  kernel's OWN proof of a fold's coverage — CompressionBlock.startSeq /
- *  endSeq, recorded ONLY when the fold could prove the claim exact (every
- *  direct folded message carried a ledgerSeq; kernel compress.ts). #9052
- *  reads those structured fields directly: no id parsing, no view index.
+ *  kernel's OWN proof of a fold's coverage — its rid interval: startSeq /
+ *  endSeq for a single contiguous fold, disjoint `intervals` (no bounding)
+ *  for a holed fold, recorded ONLY when the fold could prove the claim exact
+ *  (kernel compress.ts). #9052 reads those structured fields directly: no id
+ *  parsing, no view index.
  *  The old msgid-keyed index (msgid + bytes-id fallback + pre-turn
  *  retired-view union — #8098/#8242/audit-F8 history) is gone with it. A
  *  block the kernel did NOT prove (startSeq/endSeq absent — an unattested
@@ -203,10 +204,13 @@ export function buildEgressBlockSnapshots(
             startSeq = carried.startSeq;
             endSeq = carried.endSeq;
         } else {
-            // #9062: the rid interval (CompressionBlock.startSeq/endSeq) is the
-            // kernel's OWN proof of the fold's coverage — the sole coverage
-            // record (the msgid coordinate list is retired). A block the kernel
-            // did not prove keeps the 0/0 unknown-bounds shape (no coverage).
+            // #9062: the kernel's OWN proof of a fold's coverage is its rid
+            // interval — for a single contiguous fold that is startSeq/endSeq;
+            // a holed fold records disjoint `intervals` and NO bounding (S11).
+            // The structured start_seq/end_seq columns store the single-interval
+            // bounding; a holed block (or one the kernel did not prove) keeps the
+            // 0/0 unknown-bounds shape here, and its precise intervals ride in
+            // the verbatim `block` field below (the load-rebuild identity).
             startSeq = typeof b.startSeq === "number" ? b.startSeq : 0;
             endSeq = typeof b.endSeq === "number" ? b.endSeq : 0;
         }
@@ -433,9 +437,10 @@ export class EgressBlockCorruptError extends Error {
 
 /** One block's full snapshot — the self-contained payload of an I/U row, a
  *  state-replica row, and a B-row entry. `one` is the one-line summary (JSON
- *  or null), `full` is the full block content (JSON). The rid interval
- *  (startSeq..endSeq) is the sole coverage record (#9062: the msgid
- *  coordinate list is retired); the content is self-contained (D2: zero
+ *  or null), `full` is the full block content (JSON). The coverage record is
+ *  the kernel's rid interval (#9062: the msgid coordinate list is retired) —
+ *  startSeq..endSeq for a single contiguous fold, disjoint `intervals` (no
+ *  bounding) for a holed fold; the content is self-contained (D2: zero
  *  content-CAS refs — replay/fork need nothing but this log). */
 export interface EgressBlockSnapshot {
     tier: number;
