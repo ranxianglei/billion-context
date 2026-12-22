@@ -564,11 +564,14 @@ export interface IncrAssembledView {
 }
 
 /**
- * Build the incremental view from a probe hit + the live ledger. Returns null
- * (caller keeps the legacy full parse) unless EVERY checkpoint holds:
+ * Build the incremental view from a probe hit + the live ledger. Once the
+ * incremental path is ENGAGED (a probe hit), EVERY checkpoint must hold or this
+ * THROWS IncrementalResendError — there is NO silent full-parse fallback (#8966
+ * / rule 0); the caller never gets a null to fall back on:
  *   - the anchor rid is a res row in the ledger, and
- *   - it is the ledger's LAST res row (the client echoed the newest reply —
- *     a stale/forged/older anchor is rejected), and
+ *   - it is the last anchor the server ISSUED (egress:lastAnchorRid; pre-fix
+ *     sessions fall back to the ledger's last res row) — a stale, forged, or
+ *     older anchor is rejected, and
  *   - the ledger prefix rebuilds to a non-empty core, and
  *   - the tail decodes, is non-empty, and carries no system content.
  *
@@ -680,7 +683,7 @@ export function assembleIncrementalView(opts: {
         // different number and be misled (the exact confusion that made #9076 hard).
         const src = lastAnchorRid !== undefined
             ? `egress:lastAnchorRid=${lastAnchorRid}`
-            : `ledger last res rid=${lastResRid} (no persisted anchor — pre-fix session)`;
+            : `no persisted anchor — pre-fix session, falling back to the ledger`;
         log("error", `[incr] anchor rid ${hit.anchorRid} ≠ last anchor issued (${src}; ledger last res rid=${lastResRid}) — stale anchor, hard fail`);
         throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the last anchor the server issued (${src}; ledger last res rid=${lastResRid}) — stale anchor`);
     }
