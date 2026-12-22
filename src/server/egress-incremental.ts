@@ -354,9 +354,21 @@ function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: stri
  * streaming path (body-stream.ts) feeds it a StreamSpanScanner result + an
  * off-heap BufferBodySource (the decompressed bytes never enter the V8 heap,
  * #8966 dir 1/4).
- * Returns the hit + the synthetic top-level body (conversation array = null)
- * on success, or null when any gate fails. On null the caller does the legacy
- * full JSON.parse — byte-identical.
+ * Two outcomes, two futures (#9072-H1):
+ *  - GATE MISS (lane off, foreign lane, empty conversation, no identity and no
+ *    prompt_cache_key, un-synthesizable top-level fields, NO ANCHOR at all):
+ *    returns null. The body carries no cut point — it IS the full conversation
+ *    — so the caller's legacy full JSON.parse is the correct serving path,
+ *    byte-identical to the pre-#8966 behavior.
+ *  - ANCHORED REJECTION (the body carries an anchor, but the fork point is
+ *    ambiguous or unusable: duplicate rid, anchor not on a conversation
+ *    element, anchor not on a server-reply element, oversized tail,
+ *    undecodable system): THROWS IncrementalResendError. A body that carries
+ *    an anchor may be a client-truncated [anchor + delta] whose conversation
+ *    prefix lives ONLY in the server ledger — falling back to the full parse
+ *    would silently serve the delta alone and drop the prefix (AGENTS.md
+ *    rule 0). The dispatch funnel maps the throw to a loud 500
+ *    (x-bili-egress: incremental).
  */
 export function probeFromScan(opts: {
     readonly gate: IncrGate;
@@ -364,10 +376,12 @@ export function probeFromScan(opts: {
     readonly view: ProbeScanView;
     /**
      * #9036: the resolved anchor(s) in the body — 0 or 1 entries from the
-     * streaming path (resolveLastAnchor hands over the single LAST candidate;
-     * the legacy path hands over every scanned anchor and the probe still only
-     * ever looks at the last). Empty when the body carries none (a first turn,
-     * or a reply that booked no rows).
+     * streaming path (resolveLastAnchor scans candidates BACKWARD, skipping
+     * the ones that are provably not anchors, and hands over the body's last
+     * REAL anchor; the legacy path hands over every scanned anchor and the
+     * probe still only ever looks at the last). Empty when the body carries
+     * no rendered anchor at all (a first turn, or a reply that booked no
+     * rows) — the only shape that may fall through to the full parse.
      */
     readonly anchors: readonly AnchorTag[];
     readonly body: IncrBodySource;
@@ -406,9 +420,21 @@ export function probeFromScan(opts: {
         }
         if (pck.trim() === "") return null;
     }
+    // #9072-H1: the identity nulls above stay NULL, not throws. A client that
+    // truncates at an anchor ALWAYS sends the conversation header (the SDK
+    // attach() bails without a sid, and the header rides with the truncation),
+    // so an anchored body can only reach here from a NON-truncating client
+    // (raw/third-party resending the whole conversation) — where the full
+    // parse is the correct serving path and nothing is lost. The throws below
+    // are the rule-0 path for bodies a truncating client could have sent.
 
     const synth = synthFromScan(body, view, arrayKey);
     if (synth === null) return null;
+    // #9072-H1: synth failure also stays null. A truncated body is JSON
+    // .stringify output and scans cleanly; a field span that will not parse
+    // means the document itself is malformed — the full parse fails on it
+    // identically (parsed=null), and throwing here would turn a scanner-edge
+    // whole-conversation resend into a 500.
 
     // Anchor choice (#9051 server mirror): the LAST server-minted
     // `<bili-anchor>` ONLY. The res-tag split fallback is RETIRED: the client
@@ -418,33 +444,74 @@ export function probeFromScan(opts: {
     // ledger's real last res row (ANY content type), so a reply ending on a
     // tool-call / reasoning part no longer leaves the fork point stuck on the
     // last TEXT row (the #9036 stale-anchor 500). Same gates: unambiguous (its
-    // rid appears exactly once WITHIN THE ANCHOR SET — a quoted copy is
-    // rejected) and on the server-reply element itself (A#F2 / B#2).
+    // rid appears exactly once WITHIN THE ANCHOR SET — a quoted copy is a HARD
+    // rejection, #9072-H1) and on the server-reply element itself (A#F2 / B#2).
+    // Every gate below this line throws when the body carries an anchor: the
+    // fork point is ambiguous or unusable, and the full parse would silently
+    // drop a truncated conversation's ledger prefix (rule 0).
     const lastAnchor = anchors.length > 0 ? anchors[anchors.length - 1] : null;
     if (lastAnchor === null) return null;
     const anchorRid = lastAnchor.rid;
     const anchorPos = lastAnchor.pos;
     let sameRid = 0;
     for (const t of anchors) if (t.rid === anchorRid) sameRid++;
-    if (sameRid !== 1) return null;
+    // #9072-H1: an ambiguous anchor is a hard rejection, NOT a silent full
+    // parse. The body carries an anchor — it may be a client-truncated
+    // [anchor+delta] whose prefix lives only in the ledger; the full parse
+    // would drop it (rule 0). A duplicate rid means a quoted/echoed copy of
+    // the anchor rode into the body: the cut point is ambiguous, fail loudly.
+    if (sameRid !== 1) {
+        throw new IncrementalResendError(
+            `incremental resend: probe rejected anchored body — anchor rid ${anchorRid} appears ${sameRid}x (quoted copy or forge); ambiguous cut point, refusing silent full parse (#9072-H1)`,
+        );
+    }
 
     const anchorIndex = findElementIndex(view.messageSpans, anchorPos);
-    if (anchorIndex < 0) return null;
-    if (!anchorElementIsServerReply(body, view.messageSpans[anchorIndex], gate.protocol)) return null;
+    // #9072-H1: the anchor's byte position maps to no conversation element —
+    // scan corruption, or an anchor that rides outside the messages array
+    // (e.g. quoted into a top-level field). Not forkable: fail loudly.
+    if (anchorIndex < 0) {
+        throw new IncrementalResendError(
+            `incremental resend: probe rejected anchored body — anchor rid ${anchorRid} maps to no conversation element; refusing silent full parse (#9072-H1)`,
+        );
+    }
+    // #9072-H1: the anchor does not ride on a server-reply element — a copy
+    // quoted into user/tool content is plain text, never a cut point. The body
+    // may be truncated behind this position; fail loudly instead of dropping
+    // the prefix (rule 0).
+    if (!anchorElementIsServerReply(body, view.messageSpans[anchorIndex], gate.protocol)) {
+        throw new IncrementalResendError(
+            `incremental resend: probe rejected anchored body — anchor rid ${anchorRid} sits on a non-server-reply element (quoted into user/tool content); refusing silent full parse (#9072-H1)`,
+        );
+    }
 
     const tailCount = view.total - (anchorIndex + 1);
     // #8994: tailCount===0 (the anchor IS the last body element — an empty delta,
     // e.g. a continue/re-ask where the conversation ends on the last server reply)
     // is NOT a rejection. Rejecting it sent the truncated [anchor] body to the full
     // parse, silently dropping the whole prefix (rule 0). An empty tail is served by
-    // assemble as the ledger seed alone. Only an oversized tail bails.
-    if (tailCount > INCR_MAX_TAIL_ELEMENTS) return null;
+    // assemble as the ledger seed alone. An oversized tail is a hard rejection
+    // (#9072-H1): the delta after the anchor exceeds the cap means either the
+    // booking leg stalled (every reply since failed to book) or the body is
+    // corrupt/forged — in both cases the ledger seed would be stale and the
+    // full parse would silently drop a truncated prefix. Fail loudly.
+    if (tailCount > INCR_MAX_TAIL_ELEMENTS) {
+        throw new IncrementalResendError(
+            `incremental resend: probe rejected anchored body — tail after anchor rid ${anchorRid} has ${tailCount} elements (cap ${INCR_MAX_TAIL_ELEMENTS}): booking stalled or body corrupt; refusing silent full parse (#9072-H1)`,
+        );
+    }
 
     // A#F1 / B#3: serve the CURRENT body system (the client's), not the ledger's
     // system row (the previous turn's post-injection outbound, which would freeze
-    // stale and double-inject). null = uncertain, reject to the legacy full parse.
+    // stale and double-inject). The body carries an anchor and may be truncated —
+    // an undecodable system is a hard rejection, not a legacy fallthrough
+    // (#9072-H1, rule 0).
     const bodySystemText = extractBodySystemText(gate.protocol, body, view.messageSpans, synth);
-    if (bodySystemText === null) return null;
+    if (bodySystemText === null) {
+        throw new IncrementalResendError(
+            `incremental resend: probe rejected anchored body — body system text not extractable for protocol ${gate.protocol} (anchor rid ${anchorRid}); refusing silent full parse (#9072-H1)`,
+        );
+    }
 
     return {
         hit: {
@@ -580,6 +647,11 @@ export interface IncrAssembledView {
  * failure to assemble is a hard error, NOT a silent fallback to the full parse
  * (AGENTS.md rule 0: no fallback / no retreat). Throwing surfaces the broken
  * request loudly instead of serving a degraded full parse.
+ * #9072-H1: the probe itself throws this too — an anchored body whose fork
+ * point is ambiguous or unusable (duplicate rid, anchor off-element, anchor
+ * off-role, oversized tail, undecodable system) is rejected loudly instead of
+ * degrading to the full parse, which would silently drop a truncated
+ * conversation's ledger prefix.
  */
 export class IncrementalResendError extends Error {
     constructor(message: string) {

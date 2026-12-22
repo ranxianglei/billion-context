@@ -103,9 +103,12 @@ function extractAllText(msg: Record<string, unknown>): string[] {
  *    row (the anchor is minted from what save() just booked).
  *
  * Uniqueness is deliberately NOT re-checked here: the server re-validates
- * whatever body arrives (probeFromScan), and a rejected cut degrades to the
- * existing legacy path exactly like today's res-tag rejections — the client
- * decides WHERE to cut, never whether the server accepts.
+ * whatever body arrives (probeFromScan). #9072-H1: a rejected cut is now a
+ * LOUD 500 (IncrementalResendError), NOT a silent degrade to the legacy path —
+ * the server must not full-parse a body that carries an anchor, because such a
+ * body may be a client-truncated [anchor+delta] whose prefix lives only in the
+ * server ledger. The client decides WHERE to cut, never whether the server
+ * accepts.
  */
 export function findLastAnchorIndex(conv: readonly unknown[], wire: WireFormat): number {
     const serverRole = wire === "google" ? "model" : "assistant";

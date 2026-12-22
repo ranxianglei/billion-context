@@ -472,7 +472,7 @@ test("google + header: DISCARDS and arms (google lane under discard; incrArrayKe
     streamed.dispose();
 });
 
-test("role-gate (class 4): anchor ONLY in a user element -> no slide, full retention, legacy 200 path intact", async () => {
+test("role-gate (class 4): anchor ONLY in a user element -> no slide, full retention, LOUD reject on the anchored body (#9072-H1)", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
         { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
@@ -483,9 +483,16 @@ test("role-gate (class 4): anchor ONLY in a user element -> no slide, full reten
     assert.equal(streamed.body.discardedBody, undefined, "role-gate: no discard when the only tag is in a user element");
     assert.equal(streamed.residentBytes, streamed.decompressedBytes, "role-gate: full retention");
     const scan = scanStreamed(streamed);
-    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({  }));
-    assert.equal(probe, null, "probe rejects: anchor element is a user role (anchorElementIsServerReply false)");
-    assert.equal(await streamed.body.fullText(), bodyStr, "full retention -> legacy parse intact (master 200 path)");
+    // #9072-H1: the body carries an anchor on a non-server-reply element — the
+    // fork point is unusable, so the probe LOUDLY rejects (throw -> 500) rather
+    // than silently full-parsing a body that may carry a ledger-only prefix.
+    assert.throws(
+        () => probeStreamedBody(scan, streamed, "openai", baseGate({  })),
+        /non-server-reply element/,
+        "probe rejects loudly: anchor element is a user role (#9072-H1)");
+    // The slide role-gate still holds: no discard, the body stayed fully
+    // resident (fullText intact) — it is the PROBE that rejects, not the body.
+    assert.equal(await streamed.body.fullText(), bodyStr, "full retention -> body bytes intact (the reject is the probe's, #9072-H1)");
     streamed.dispose();
 });
 
