@@ -2936,11 +2936,19 @@ export async function handlePluginTool(
                     // row in the egress ledger"). The anchor rides the receipt text
                     // (render-invisible HTML, "echoed never booked"); the client scans
                     // tool-result elements for it (envelope-client findLastAnchorIndex).
-                    const liveResRows = foldView.filter(
-                        (row) => row.direction === "res" && typeof row.rid === "number" && row.rid >= 1,
-                    );
-                    if (liveResRows.length > 0) {
-                        const anchorRid = liveResRows[liveResRows.length - 1]!.rid as number;
+                    //
+                    // #9076 review: anchor on the LAST LIVE ledger row (any direction),
+                    // NOT the last RES row. The message that triggered compress is a REQ
+                    // (user) row booked AFTER the last res row; anchoring on the last res
+                    // row cuts the seed below it and the model silently loses the user's
+                    // message. The last live row is always at or after the triggering
+                    // message (that message is live), so it is the safe cut. Re-read the
+                    // view (op_seq ASC) so the anchor is chosen from exactly the rows
+                    // assembleIncrementalView will scan — never from a stale in-memory list.
+                    const postFoldView = foldStore.egressStateView(session.id);
+                    const liveRows = postFoldView.filter((row) => typeof row.rid === "number" && row.rid >= 1);
+                    if (liveRows.length > 0) {
+                        const anchorRid = liveRows[liveRows.length - 1]!.rid as number;
                         try {
                             getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, anchorRid);
                             toolResult.text = `${toolResult.text}\n${renderAnchorTag(anchorRid)}`;
@@ -2952,6 +2960,11 @@ export async function handlePluginTool(
                             // (AGENTS.md rule 0); the next fold/save re-mints.
                             deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: ext write failed (${String(anchorErr)})`);
                         }
+                    } else {
+                        // Degenerate fold retired every numbered row — nothing live to
+                        // anchor. Loud, never silent (rule 0): the client keeps its
+                        // previous anchor; the next fold/save re-mints.
+                        deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: fold left no live ledger row to anchor`);
                     }
                 }
             }

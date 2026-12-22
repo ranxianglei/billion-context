@@ -148,7 +148,7 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         } catch (e) { caught = e; }
         console.log("[assemble] caught:", caught instanceof Error ? `${caught.name}: ${caught.message}` : String(caught));
         assert.ok(caught instanceof IncrementalResendError, "must throw IncrementalResendError (-> HTTP 500)");
-        assert.match((caught as Error).message, /is not a res row in the egress ledger/);
+        assert.match((caught as Error).message, /is not a live ledger row in the egress ledger/);
         console.log("");
         console.log("=== REPRO SUCCESS ===");
         console.log("fold retired the anchored res row (rid " + anchorRid + "); next incremental request hard-fails:");
@@ -174,8 +174,9 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         } catch (e) { caught2 = e; }
         console.log("[contrast] save() would name fresh anchor =", freshAnchor, "(a LIVE res row after the fold)");
         console.log("[contrast] assemble with fresh anchor ->", caught2 instanceof Error ? `${caught2.name}: ${caught2.message}` : "NO THROW (incremental resend succeeds)");
-        assert.ok(!(caught2 instanceof IncrementalResendError) || !/is not a res row/.test((caught2 as Error).message),
-            "a fresh anchor to a live res row must not 500 with 'not a res row'");
+        // #9076 review: strict — the fresh anchor to a LIVE row must not throw AT ALL
+        // (the old assertion tolerated any other IncrementalResendError, e.g. stale-anchor).
+        assert.equal(caught2, null, "a fresh anchor to a live ledger row must assemble without error");
     } finally {
         closeStore(store, dir, db);
         rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
