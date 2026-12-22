@@ -47,7 +47,7 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
@@ -1370,7 +1370,19 @@ export function recordEgressTurn(args: {
         args.deferTo({ ops, baseSeq, nowMs, prev, ledger: args.blockLedger, projected });
         return projected;
     }
-    return appendEgressTurnBatch({ store, sessionId, ops, baseSeq, nowMs, prev, ledger: args.blockLedger });
+    // rule 0 / #9061 (re-review nit-3): the NON-deferred booking path. A recording
+    // write failure here (e.g. EgressBlockCorruptError from a corrupt carry-forward
+    // batch via computeFoldBlockPlan) must be marked so the dispatch funnel answers
+    // it with egress attribution — never a generic, misattributed 502. The deferred
+    // path (save()'s flush) marks at its own catch in handoff-response.ts. CAS
+    // (EgressConcurrentWriteError) is the benign deferred-booking signal, not a
+    // recording fault — exempt (matches the save() catch's exemption).
+    try {
+        return appendEgressTurnBatch({ store, sessionId, ops, baseSeq, nowMs, prev, ledger: args.blockLedger });
+    } catch (err) {
+        if (!(err instanceof EgressConcurrentWriteError)) markEgressRecordingFault(err);
+        throw err;
+    }
 }
 
 /**

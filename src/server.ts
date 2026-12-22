@@ -871,8 +871,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // #6785 ruling 7439-5: a pinned session whose op-log has no
             // healthy point fails the turn — a 500 with the unreadable
             // marker, never the generic forward-on-client-bytes degrade.
-            // The session latches metadata.egressFlowUnreadable, so retries
-            // hit the same error until session-level recovery.
+            // The no-healthy-flow-point throw site latches
+            // metadata.egressFlowUnreadable (retries hit the same error until
+            // session-level recovery); the A3 probe-fail throw site
+            // (egress-lane-io.ts) deliberately does NOT latch — its reordered-
+            // echo divergence is per-turn and self-heals on a conforming turn —
+            // so retries there are not guaranteed to hit the same error.
             if (err instanceof EgressAuthorityRejectError) {
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "unreadable" });

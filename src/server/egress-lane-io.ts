@@ -45,8 +45,10 @@
 // the lane's OUTBOUND system text (post-injection), so system drift is
 // visible as a +U op on that row.
 //
-// Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
-// are owned by the caller.
+// Rollout gate (egressPlane — knobs.ts egressPlaneGateOn(), DEFAULT-ON per the
+// 2026-12-09 owner ruling; env BILI_ROLLOUT_EGRESS_PLANE=0/false or config
+// egressPlane:false to disable) and each lane's arming condition are owned by
+// the caller.
 
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";

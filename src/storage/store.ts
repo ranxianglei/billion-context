@@ -3372,8 +3372,9 @@ export class UnifiedStore {
 
     /** #7577: EGRESS BLOCK LIFECYCLE LOG — the store surface over
      *  src/storage/egress-block.ts (dual table: materialized live block view +
-     *  append-only flow, 7773). Corruption throws EgressBlockCorruptError —
-     *  callers degrade per the degrade ladder. */
+     *  append-only flow, 7773). Corruption throws EgressBlockCorruptError — in
+     *  eg mode it propagates loudly (rule 0, no degrade ladder); non-eg callers
+     *  may still degrade per the legacy ladder. */
     egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[] {
         return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs);
     }
