@@ -301,14 +301,14 @@ entries:
     desc_zh: "派生通道：插件宿主工具的 MCP 代理目标。"
     desc_ja: "生成チャネル：プラグインホスト型ツールのMCPプロキシターゲット。"
   - key: BILI_PARENT_PID
-    type: number
+    type: string
     default: "unset"
     kind: env-only
     audience: internal
     group: envonly
-    desc_en: "Spawn channel: parent process id for lifecycle supervision."
-    desc_zh: "派生通道：父进程 id，用于生命周期监管。"
-    desc_ja: "生成チャネル：ライフサイクル監視用の親プロセスID。"
+    desc_en: "Spawn channel: owner process id(s) for lifecycle supervision, comma-separated."
+    desc_zh: "派生通道：所有者进程 id（可多个，逗号分隔），用于生命周期监管。"
+    desc_ja: "生成チャネル：ライフサイクル監視用の所有者プロセスID（カンマ区切りで複数可）。"
   - key: BILI_STRICT_PORT
     type: number
     default: "unset"
@@ -327,6 +327,15 @@ entries:
     desc_en: "Spawn channel: marks a self-restart replacement — it must own exactly the freed port or exit without hopping (#3044)."
     desc_zh: "派生通道：标记自重启替换进程——必须独占被释放的精确端口，否则直接退出而非跳端口（#3044）。"
     desc_ja: "生成チャネル：自己再起動による置換をマークする — 解放されたポートを正確に所有するか、ホッピングせずに終了しなければならない（#3044）。"
+  - key: BILI_RESTART_PREDECESSOR
+    type: string
+    default: "unset"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Spawn channel: origin of the proxy a `bili restart` replacement takes over from."
+    desc_zh: "派生通道：`bili restart` 的替换进程所接管的旧代理 origin。"
+    desc_ja: "生成チャネル：`bili restart` の置換プロセスが引き継ぐ旧プロキシの origin。"
   - key: BILI_OPENCODE_ACP_SPEC
     type: string
     default: "unset"

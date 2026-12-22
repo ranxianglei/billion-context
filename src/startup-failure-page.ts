@@ -10,6 +10,7 @@
 // leave this placeholder squatting the port into the next port-ladder round.
 
 import http from "node:http";
+import { isPidAlive, ownerPidsFromEnv } from "./instance.js";
 
 const PERMISSION_DENIED_SIGNATURE =
     /\b(?:EPERM|EACCES|EROFS|EBUSY)\b|operation not permitted|permission denied|read-only file system|readonly database/i;
@@ -139,16 +140,12 @@ export function serveStartupFailurePage(opts: { host: string; port: number }, er
                 server.close();
                 process.exit(code);
             };
-            const parentPid = Number(process.env.BILI_PARENT_PID ?? 0);
+            const ownerPids = ownerPidsFromEnv();
             const timers: NodeJS.Timeout[] = [];
-            if (parentPid > 0) {
+            if (ownerPids.length > 0) {
                 timers.push(
                     setInterval(() => {
-                        try {
-                            process.kill(parentPid, 0);
-                        } catch {
-                            exit(1);
-                        }
+                        if (!ownerPids.some(isPidAlive)) exit(1);
                     }, PARENT_WATCH_INTERVAL_MS),
                 );
             }

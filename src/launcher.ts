@@ -4056,6 +4056,8 @@ interface HealthInfo {
      *  gate compares it against OUR version — absent on pre-#3544 builds, in
      *  which case the generation is unverifiable and no rotation happens. */
     version?: string;
+    /** Build commit: tells two builds of one version apart. */
+    commit?: string;
     /** Responder's OS pid from /__bili/health. #1753: the spawn-wait
      *  fallback uses this to verify the healthy responder on the preferred
      *  port is the child WE spawned (and not a foreign proxy squatting it). */
@@ -4076,7 +4078,7 @@ interface HealthInfo {
     watchdog?: { armed: boolean; watchers?: number[] };
 }
 
-async function fetchHealthInfoDefault(origin: string, opts?: { noKeepAlive?: boolean }): Promise<HealthInfo | undefined> {
+export async function fetchHealthInfoDefault(origin: string, opts?: { noKeepAlive?: boolean }): Promise<HealthInfo | undefined> {
     try {
         // #5167: noKeepAlive sends Connection: close so the probe rides a FRESH
         // connection — used by the rotation wait, where a pooled socket would
@@ -4087,9 +4089,10 @@ async function fetchHealthInfoDefault(origin: string, opts?: { noKeepAlive?: boo
             ...(opts?.noKeepAlive ? { headers: { connection: "close" } } : {}),
         });
         if (!res.ok) return undefined;
-        const data = (await res.json()) as { ok?: boolean; instanceId?: string; version?: unknown; pid?: unknown; auxProxy?: unknown; auxProxySource?: unknown; watchdog?: unknown };
+        const data = (await res.json()) as { ok?: boolean; instanceId?: string; version?: unknown; commit?: unknown; pid?: unknown; auxProxy?: unknown; auxProxySource?: unknown; watchdog?: unknown };
         const info: HealthInfo = { ok: Boolean(data.ok), instanceId: typeof data.instanceId === "string" ? data.instanceId : undefined };
         if (typeof data.version === "string") info.version = data.version;
+        if (typeof data.commit === "string") info.commit = data.commit;
         if (typeof data.pid === "number") info.pid = data.pid;
         if (typeof data.auxProxy === "string" && data.auxProxy.length > 0) info.auxProxy = data.auxProxy;
         if (typeof data.auxProxySource === "string" && data.auxProxySource.length > 0) info.auxProxySource = data.auxProxySource;
@@ -4173,7 +4176,7 @@ export async function registerWatcherDefault(origin: string, pid: number): Promi
 
 /** #707: the marker's owner must still be plausibly mid-bring-up — alive AND
  *  young. A crashed starter leaves a dead-owner marker; a hung one ages out. */
-function isStartingMarkerActive(marker: ProxyStartingMarker, nowMs: number): boolean {
+export function isStartingMarkerActive(marker: ProxyStartingMarker, nowMs: number): boolean {
     return isPidAlive(marker.pid) && nowMs - marker.startedAt < STARTING_MARKER_TTL_MS;
 }
 
@@ -4664,11 +4667,43 @@ export function captureInheritedProxyEnv(env: NodeJS.ProcessEnv): NodeJS.Process
     return captured;
 }
 
-function proxyStartArgs(opts: LaunchOptions): string[] {
+export function proxyStartArgs(opts: LaunchOptions): string[] {
     const args = ["start", "--host", opts.host, "--port", String(opts.port)];
     if (opts.passthrough) args.push("--passthrough");
     if (opts.debug) args.push("--debug");
     return args;
+}
+
+/** The environment of a spawned proxy child. `ownerPids` seeds its parent-gone
+ *  watchdog. */
+export function proxyChildEnv(opts: LaunchOptions, launchToken: string, ownerPids: readonly number[], codeFingerprint: string | undefined): NodeJS.ProcessEnv {
+    return {
+        ...stripInheritedLauncherChannels(stripInheritedProxy(process.env)),
+        ...captureInheritedProxyEnv(process.env),
+        // #1429: inside an Electron host the resolved runtime may be this
+        // same binary run as Node — force it so the child runs Node instead
+        // of relaunching the desktop app. Harmless to a real node (ignored).
+        ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+        BILI_LAUNCH_TOKEN: launchToken,
+        BILI_PARENT_PID: ownerPids.join(","),
+        ...(opts.lane ? { BILI_LAUNCHER_LANE: opts.lane } : {}),
+        ...(opts.mitmDomains && opts.mitmDomains.length
+            ? { BILI_MITM_DOMAINS: opts.mitmDomains.join(",") }
+            : {}),
+        ...(opts.modelWindows && Object.keys(opts.modelWindows).length > 0
+            ? { BILI_LAUNCHER_MODEL_WINDOWS: JSON.stringify(opts.modelWindows) }
+            : {}),
+        ...(opts.modelMaxOutputs && Object.keys(opts.modelMaxOutputs).length > 0
+            ? { BILI_LAUNCHER_MODEL_MAX_OUTPUTS: JSON.stringify(opts.modelMaxOutputs) }
+            : {}),
+        ...(opts.strictPort ? { BILI_STRICT_PORT: "1" } : {}),
+        // #4125: hand the child the digest of the very script we exec'd,
+        // so it records the identity WE saw — an auto-update swapping
+        // dist between our hash and the child's own re-hash would fork
+        // one bring-up into two identities (spawner gates keyed on X,
+        // child registry saying Y).
+        ...(codeFingerprint !== undefined ? { [SPAWN_FINGERPRINT_ENV]: codeFingerprint } : {}),
+    };
 }
 
 /** #1887: ask a candidate Windows `node.exe` which real Node executable it runs.
@@ -6050,33 +6085,7 @@ export async function ensureProxyRunning(
                     detached: true,
                     windowsHide: true,
                     stdio: ["ignore", logFd, logFd],
-                    env: {
-                        ...stripInheritedLauncherChannels(stripInheritedProxy(process.env)),
-                        ...captureInheritedProxyEnv(process.env),
-                        // #1429: inside an Electron host the resolved runtime may be this
-                        // same binary run as Node — force it so the child runs Node instead
-                        // of relaunching the desktop app. Harmless to a real node (ignored).
-                        ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-                        BILI_LAUNCH_TOKEN: launchToken,
-                        BILI_PARENT_PID: String(opts.parentPid ?? process.pid),
-                        ...(opts.lane ? { BILI_LAUNCHER_LANE: opts.lane } : {}),
-                        ...(opts.mitmDomains && opts.mitmDomains.length
-                            ? { BILI_MITM_DOMAINS: opts.mitmDomains.join(",") }
-                            : {}),
-                        ...(opts.modelWindows && Object.keys(opts.modelWindows).length > 0
-                            ? { BILI_LAUNCHER_MODEL_WINDOWS: JSON.stringify(opts.modelWindows) }
-                            : {}),
-                        ...(opts.modelMaxOutputs && Object.keys(opts.modelMaxOutputs).length > 0
-                            ? { BILI_LAUNCHER_MODEL_MAX_OUTPUTS: JSON.stringify(opts.modelMaxOutputs) }
-                            : {}),
-                        ...(opts.strictPort ? { BILI_STRICT_PORT: "1" } : {}),
-                        // #4125: hand the child the digest of the very script we exec'd,
-                        // so it records the identity WE saw — an auto-update swapping
-                        // dist between our hash and the child's own re-hash would fork
-                        // one bring-up into two identities (spawner gates keyed on X,
-                        // child registry saying Y).
-                        ...(codeFingerprint !== undefined ? { [SPAWN_FINGERPRINT_ENV]: codeFingerprint } : {}),
-                    },
+                    env: proxyChildEnv(opts, launchToken, [opts.parentPid ?? process.pid], codeFingerprint),
                 },
             );
         } finally {

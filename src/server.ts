@@ -105,7 +105,7 @@ import { log as loggerLog, configureLogger, getLogPath, closeLogger, isStreamWri
 import { kernelWarnSink } from "./kernel-warn-channel.js";
 import { configureLogRetention } from "./log-retention.js";
 import { configFile, defaultLogFile, sessionsDir, stateDir } from "./paths.js";
-import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type RegistryEntry, type SameLanePeer } from "./instance.js";
+import { atomicWriteInstanceFile, clearProxyInstanceFile, classifySameLanePeer, entryShape, findPresentUnverifiedSameLaneTwin, findSameLanePredecessor, findVerifiedSameLaneTwin, isPidAlive, listInstances, markPortReleased, ownerPidsFromEnv, probePid, readProxyInstanceFile, registerInstanceAndWarn, resolveOwnFingerprint, sameInstanceShape, SPAWN_FINGERPRINT_ENV, unregisterInstance, warnOnNewPeers, writeSpawnPortLog, type InstanceShape, type PidProbe, type ProxyInstanceFile, type RegistryEntry, type SameLanePeer } from "./instance.js";
 import { createServedMarkerWriter, peerStillContests, processStartMs, reapStaleWriterMarkers, writerMarkerDir, type ServedMarkerWriter } from "./served-markers.js";
 import { recordSplitBrainContest, registerSplitBrainEvidenceCheck } from "./storage/runtime-status.js";
 import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInfo, resolvePortClaim, verifyEntryOwnsPort } from "./port-owner.js";
@@ -580,10 +580,9 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // the first spawner does. Per-server like instanceId above; armed here
     // (before listen) so a racing first registration can never observe an
     // unarmed watchdog.
-    const parentWatchPid = Number.parseInt(process.env.BILI_PARENT_PID ?? "", 10);
-    const initialWatcherPid = Number.isInteger(parentWatchPid) && parentWatchPid > 0 && parentWatchPid !== process.pid ? parentWatchPid : null;
-    const proxyWatchers = new Set<number>();
-    if (initialWatcherPid !== null) proxyWatchers.add(initialWatcherPid);
+    const ownerPids = ownerPidsFromEnv();
+    const initialWatcherPid = ownerPids[0] ?? null;
+    const proxyWatchers = new Set<number>(ownerPids);
     // #3544: last-heartbeat timestamps for watchers that opted in (hb:true on
     // POST /__bili/watcher). kill(pid,0) is an EXISTENCE check — identity-
     // blind under Windows pid reuse, where a dead owner's pid reads alive
@@ -701,7 +700,9 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     };
 }
 
-export async function startServer(opts: ProxyOptions): Promise<http.Server> {
+/** `heldListener` is a socket already listening on opts.port that this server
+ *  adopts instead of binding (`bili restart`, src/hot-restart.ts). */
+export async function startServer(opts: ProxyOptions, heldListener?: net.Server): Promise<http.Server> {
     // Same acyclic startup boundary as createEngineContext: startServer opens the
     // file leg for the watchdog and the twin exits BEFORE the engine exists, so
     // the retention policy must already be resolved here (idempotent).
@@ -814,7 +815,12 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         const connRec = connRecords.get(req.socket);
         if (connRec) {
             connRec.requests++;
-            res.on("finish", () => { connRec.lastResponseEndAt = Date.now(); });
+            res.on("finish", () => {
+                connRec.lastResponseEndAt = Date.now();
+                // Same close as `Connection: close` (#1982): a pooled client would
+                // send its next request here and keep the drain going.
+                if (engine.lifecycleHooks.isShuttingDown?.()) req.socket.destroySoon();
+            });
         }
         try {
             await handle(req, res, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx);
@@ -1741,7 +1747,8 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         // double registration, MaxListenersExceededWarning on long waits).
         server.removeAllListeners("listening");
         server.on("listening", installProcessHandlers);
-        server.listen(port, opts.host, claimOrAnnounce);
+        if (heldListener !== undefined) server.listen(heldListener, claimOrAnnounce);
+        else server.listen(port, opts.host, claimOrAnnounce);
     };
     attemptListen(opts.port);
     // Listen errors (EADDRINUSE port taken, EACCES privileged port, EAFNOSUPPORT
@@ -1957,9 +1964,13 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         // server.close(cb) waits for all keep-alive connections to drain
         // before invoking cb, so in-flight SSE streams get a chance to finish
         // rather than being yanked mid-chunk.
-        server.close(() => {
-            finishDrain();
-        });
+        // net.Server does not count the connections it adopted from
+        // heldListener, so the ledger decides when the last one is gone.
+        const finishWhenDrained = (): void => {
+            if (connRecords.size > 0) setTimeout(finishWhenDrained, 100);
+            else finishDrain();
+        };
+        server.close(finishWhenDrained);
         // #4982: the listener just stopped accepting — withdraw the port
         // ownership claim NOW instead of at process exit. The drain can outlive
         // the release by minutes (keep-alive pins), and a stale claim let a

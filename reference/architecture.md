@@ -202,6 +202,7 @@ billion-context/
 │   ├── host-plugin-notice.ts     # Known host-side metering plugin notice + dismiss state (#2861)
 │   ├── update-notes.ts           # Tiered release-notes visibility (#1870/#1977)
 │   ├── restart.ts                # Opt-in self-restart once newer code is on disk (#811)
+│   ├── hot-restart.ts            # `bili restart`: replacement holds the port while the old proxy drains
 │   ├── upstream-alerts.ts        # Upstream connection alert table (#1682)
 │   ├── upstream-fail.ts          # Upstream transport failure taxonomy (#1263)
 │   ├── error-dump.ts             # Rejected-body dump (diagnostics.dump4xx / BILI_DUMP_4XX)

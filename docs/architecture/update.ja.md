@@ -23,7 +23,7 @@
 
 **台帳の収束。** デスクトップの dsh プロファイルは、bili が完全に所有する唯一のコピーである; その自己修復は `node_modules/billion-context` を直接切り替えるため、`convergeDshLedger` (`src/dsh-ledger.ts`) は、プロファイルマニフェストの宣言された spec と、ロックファイルに記録された解決結果を同じ操作で移動する (#3496) — コピーのみを移動するライターは、#3224 が検出するドリフトを生み出す。既存のドリフトは明示的な要求時のみ収束する: `bili doctor --fix`。`plugin-install.ts` はホスト自身のチャネル (`dsh plugin add`) のみ駆動し、その隣に第二のコピーをインストールすることは決してしない (#966)。
 
-**助言と再起動。** `advisory.ts` は重大な欠陥を監視し、助言を提出する (#1481 — 人間が行動し、マシンは決して自動的にロールバックしない); `update-notes.ts` は階層化されたリリースノートを持つ（デフォルトでは重大なもののみ、#1870）; `restart.ts` は新しいコードがディスク上に存在した時点で、オプトインの自己再起動を提供する (#811)。
+**助言と再起動。** `advisory.ts` は重大な欠陥を監視し、助言を提出する (#1481 — 人間が行動し、マシンは決して自動的にロールバックしない); `update-notes.ts` は階層化されたリリースノートを持つ（デフォルトでは重大なもののみ、#1870）; `restart.ts` は新しいコードがディスク上に存在した時点で、オプトインの自己再起動を提供する (#811); `hot-restart.ts` は `bili restart` である: 旧リスナーが閉じた瞬間に置換プロセスがポートを引き継ぎ、旧プロセスがドレイン（最長でシャットダウン上限の約 110 秒、#3890）して終了するまで新しい接続を保留し、その後で応答する — クライアントは拒否されずに待つだけで、ストアの書き込み側が二つになることもない (#7156)。
 
 ## 厳格なルール
 
@@ -31,7 +31,7 @@
 
 ## 主要エントリ
 
-`src/update.ts` (アップデータ — 重要) · `src/update-pin.ts` · `src/advisory.ts` · `src/restart.ts` · `src/plugin-install.ts` · `src/dsh-ledger.ts` · `src/dsh-channel.ts` · `src/pi-channel.ts` · `src/launcher.ts`
+`src/update.ts` (アップデータ — 重要) · `src/update-pin.ts` · `src/advisory.ts` · `src/restart.ts` · `src/hot-restart.ts` · `src/plugin-install.ts` · `src/dsh-ledger.ts` · `src/dsh-channel.ts` · `src/pi-channel.ts` · `src/launcher.ts`
 
 ## 関連
 

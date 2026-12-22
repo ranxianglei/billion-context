@@ -73,7 +73,7 @@
 | 变量 | 一句话用途 |
 |------|-----------|
 | `BILI_LAUNCH_TOKEN` | launch 令牌（spawn 时注入；日志中脱敏） |
-| `BILI_PARENT_PID` | owner-pid 看门狗（会话生命周期归属） |
+| `BILI_PARENT_PID` | owner-pid 看门狗（会话生命周期归属；可为逗号分隔的多个 pid） |
 | `BILI_STRICT_PORT` | `=1` claude SessionStart hook 退出端口重试（#964） |
 | `BILI_OPENCODE_ACP_SPEC` | 剥离版 ACP spec 临时配置**文件路径**提示 |
 | `BILI_LAUNCHER_LANE` | lane 身份戳（attach 时比对归属） |
@@ -83,6 +83,7 @@
 | `BILI_NON_HTTP_PROVIDERS` | #1392 非 http(s) baseUrl provider 白名单传递 |
 | `BILI_PROVIDER_REWRITES` | #535 provider 改写 manifest JSON（存在即关 zcode native） |
 | `BILI_UPGRADE_REPLACEMENT` | #3044 self-restart 替换进程交接标记（UPGRADE_REPLACEMENT_ENV） |
+| `BILI_RESTART_PREDECESSOR` | `bili restart` 替换进程所接管的旧代理 origin（RESTART_PREDECESSOR_ENV，src/hot-restart.ts） |
 | `BILI_SPAWN_FINGERPRINT` | #4125 spawner 侧入口脚本 sha256 指纹（SPAWN_FINGERPRINT_ENV，src/instance.ts:343），spawn 时注入供子进程记录自身指纹，避免 auto-update 窗口内 re-hash 漂移 |
 
 ### 2.3 网络调优（#2030 迁移家族：env > 文件 network.* > 默认）
