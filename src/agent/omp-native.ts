@@ -173,11 +173,17 @@ export async function ompIncrementalBeforeSend(_url: string, init: RequestInit |
             turnMsgIds = ompTurnMsgIds(sid, b.messages as IncrementalWireMessage[]);
             pfChannel.pfCaptureIds(sid, turnMsgIds);
         }
-        if (!anthropicWire) { return; }
         // #9078 (F2): the shared envelope SDK truncates the conversation to
-        // [anchor+delta] — the unified fetch-layer mechanism (owner). A bail
-        // leaves the body byte-identical; per AGENTS.md principle 0 there is
-        // NO fallback lane — the turn proceeds with the original body and the
+        // [anchor+delta] — the unified fetch-layer mechanism (owner). The cut
+        // is WIRE-AGNOSTIC: the SDK is idless (_entriesOf is never read) and
+        // locates the cut by the in-conversation wire anchor, so every wire
+        // whose body carries a conversation id is truncated here. That is
+        // anthropic + openai (both ride the `messages` array + prompt_cache_key;
+        // google `contents` / responses `input` never get a pck — a structural
+        // limit shared with opencode-native). The anthropicWire gate above
+        // shields ONLY the watermark channel (#5403/#5418), NOT the envelope.
+        // A bail leaves the body byte-identical; per AGENTS.md principle 0 there
+        // is NO fallback lane — the turn proceeds with the original body and the
         // server decides identity (logged once per sid+bail).
         const env = ompEnvelope.attach(b as Record<string, unknown>, sid, () => envelopeWireEntries(b as Record<string, unknown>, turnMsgIds));
         if (env !== undefined) {

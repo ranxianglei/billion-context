@@ -1,4 +1,3 @@
-// @ts-nocheck
 // #9078(F2): omp incremental turns ride the SHARED envelope-attach SDK at the
 // fetch layer — the same anchor+delta path opencode-native and dsh-native
 // use — instead of the retired #3248 plugin-turn lane. omp never emits header
@@ -19,6 +18,7 @@ import {
     _ompEnvelopeFaultForTests,
 } from "../src/agent/omp-native.js";
 import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.js";
+import { hostProfileFor } from "../src/host-profiles.js";
 
 const MODEL_URL = "https://api.openai-anthropic.example/v1/messages";
 const anchor = (rid: number) => `\x3cbili-anchor rid="${rid}"\x3e\x3c/bili-anchor\x3e`;
@@ -79,7 +79,7 @@ describe("omp fetch-layer envelope (#9078 F2)", () => {
         const messages = [wire("user", "hello"), wire("assistant", "hi there")];
         const body = anthropicBody(messages);
         const { init, out } = await send(body);
-        assert.notEqual(out, null, "the turn is shaped");
+        if (out === null) { assert.fail("the turn is shaped"); }
         assert.equal(JSON.stringify(out.messages), JSON.stringify(messages), "no anchor ⇒ the whole conversation rides (rule 0)");
         assert.equal(out.prompt_cache_key, "sess-omp", "the conversation id survives the idless cut");
         const headers = new Headers(init.headers);
@@ -97,7 +97,7 @@ describe("omp fetch-layer envelope (#9078 F2)", () => {
         ];
         const body = anthropicBody(messages, "sess-cut");
         const { init, out } = await send(body);
-        assert.notEqual(out, null, "the turn is shaped");
+        if (out === null) { assert.fail("the turn is shaped"); }
         const cut = out.messages as Array<Record<string, unknown>>;
         assert.equal(cut.length, 2, "prefix dropped ⇒ only the anchored element + the delta ride");
         assert.equal(cut[0].role, "assistant", "the cut keeps the anchor element");
@@ -147,22 +147,43 @@ describe("omp fetch-layer envelope (#9078 F2)", () => {
         assert.equal(_ompEnvelopeFaultForTests(), "", "the next successful turn clears the fault");
     });
 
-    it("non-anthropic (openai) wire: not captured at the fetch layer", async () => {
-        // tool_calls / role:"tool" ⇒ wireMessagesLookAnthropic is false ⇒ the
-        // fetch layer leaves the body to the shared before_provider_request
-        // resolver (#2583); no envelope shaping, no marker.
+    it("openai wire: the envelope cut is wire-agnostic — an anchored openai turn is truncated too (#9078)", async () => {
+        // tool_calls ⇒ wireMessagesLookAnthropic is false, yet the SDK is idless
+        // and cuts by the in-conversation wire anchor — so a non-anthropic body
+        // carrying a conversation id is truncated the same way. The anthropicWire
+        // gate shields ONLY the watermark channel (#5403/#5418), not the envelope.
+        // (google `contents` / responses `input` never get a pck — a structural
+        // limit shared with opencode-native.)
         const body = {
             model: "gpt-test",
+            max_tokens: 256,
             messages: [
                 { role: "user", content: "what time is it" },
-                { role: "assistant", content: "", tool_calls: [{ id: "call_1", type: "function", function: { name: "clock", arguments: "{}" } }] },
+                { role: "assistant", content: "let me check " + anchor(4), tool_calls: [{ id: "call_1", type: "function", function: { name: "clock", arguments: "{}" } }] },
+                { role: "user", content: "and the date" },
             ],
-            prompt_cache_key: "sess-oai",
+            prompt_cache_key: "sess-oai-cut",
         };
-        const before = JSON.stringify(body);
-        const { init } = await send(body);
-        assert.equal(init.body, before, "openai shape is not converted at the fetch layer");
+        const { init, out } = await send(body);
+        if (out === null) { assert.fail("the openai turn is shaped"); }
+        const cut = out.messages as Array<Record<string, unknown>>;
+        assert.equal(cut.length, 2, "prefix dropped ⇒ only the anchored element + the delta ride");
+        assert.equal(cut[0].role, "assistant", "the cut keeps the anchor element");
+        assert.match(String(cut[0].content), /bili-anchor rid="4"/, "the anchor rides first");
+        assert.equal(out.prompt_cache_key, "sess-oai-cut", "pck survives");
         const headers = new Headers(init.headers);
-        assert.equal(headers.has("x-bili-plugin-turn"), false, "no marker for the openai shape");
+        assert.equal(headers.get("x-bili-plugin-conversation"), "sess-oai-cut", "sid stamped for the response path");
+        assert.ok(headers.has("x-bili-plugin-turn"), "marker stamped");
+    });
+
+    // #9078 (F2): the registry flag that routes omp's envelope cut to the fetch
+    // layer. The plugin-layer gate (pi.ts before_provider_request) skips any
+    // host with envelopeAtFetchLayer=true, so omp is truncated EXACTLY once —
+    // here, at the fetch chokepoint — instead of double-cutting.
+    it("registry: omp is the fetch-layer envelope host, every other host is not (#9078 F2)", () => {
+        assert.equal(hostProfileFor("omp").envelopeAtFetchLayer, true, "omp truncates at the fetch layer");
+        for (const host of ["dsh", "zcode", "pi", "opencode", "anonymous", ""]) {
+            assert.equal(hostProfileFor(host).envelopeAtFetchLayer, false, `${host || "anonymous"} truncates at the plugin layer (or not at all)`);
+        }
     });
 });
