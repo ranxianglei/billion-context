@@ -156,8 +156,13 @@ export function assignRefs(
         // ref IS the ledger number (#9029), so back-fill ledgerSeq from it.
         // System rows (sentinel rid 0) and BLOCKED refs are skipped — a
         // never-fold sidecar must survive the fold (issue4457). Off-plane only:
-        // the egressPlaneOn === true case threw above.
+        // the host always sets egressPlaneOn (egressPlaneGateOn returns a
+        // boolean), so this fires solely on the explicit false (plane off). On
+        // undefined (kernel-standalone / test harness) it stays dormant —
+        // stamping there would mutate source cores in place, breaking the
+        // never-stamp-source contract (the flow table is the sole stamper).
         if (
+          options.egressPlaneOn === false &&
           message.role !== "system" &&
           prev !== BLOCKED_REF &&
           typeof message.ledgerSeq !== "number"
@@ -230,10 +235,16 @@ export function assignRefs(
     // makes it on the plane. System rows are the sentinel rid 0 — never
     // addressable, never ledger members — so they are skipped: stamping one
     // would punch a hole the interval math honestly refuses to bridge, and a
-    // never-fold sidecar must survive the fold (issue4457). This counter path
-    // is only reachable off-plane (the egressPlaneOn === true case threw above),
-    // so the stamp is off-plane-only by construction.
-    if (message.role !== "system" && typeof message.ledgerSeq !== "number") {
+    // never-fold sidecar must survive the fold (issue4457). The counter path is
+    // reachable off-plane (the egressPlaneOn === true case threw above), but the
+    // stamp fires solely on the explicit false (plane off): on undefined
+    // (kernel-standalone / test harness) it stays dormant, because stamping
+    // there would mutate source cores in place (never-stamp-source contract).
+    if (
+      options.egressPlaneOn === false &&
+      message.role !== "system" &&
+      typeof message.ledgerSeq !== "number"
+    ) {
       message.ledgerSeq = ref.index;
     }
   }
