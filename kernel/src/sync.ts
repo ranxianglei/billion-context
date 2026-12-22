@@ -1,4 +1,5 @@
 import { summaryMessageId } from "./prune.js";
+import { coverageIntervalsOf } from "./state.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
 /** #4316 layer 3: true when any visible message's ledgerSeq stamp falls
@@ -8,24 +9,21 @@ import type { CompressionState, CoreMessage } from "./types.js";
  * sentinel (PR #4725 N1) also answers false: it is absence of evidence, not
  * a positional claim (a [0,0] row IS a real claim over seq 0). */
 function blockSeqPresent(
-  block: { startSeq?: number; endSeq?: number },
+  block: {
+    startSeq?: number;
+    endSeq?: number;
+    intervals?: Array<{ start: number; end: number }>;
+  },
   messages: CoreMessage[],
 ): boolean {
-  if (
-    typeof block.startSeq !== "number" ||
-    typeof block.endSeq !== "number" ||
-    block.startSeq < 0 ||
-    block.endSeq < block.startSeq
-  ) {
-    return false;
-  }
+  const intervals = coverageIntervalsOf(block);
+  if (intervals.length === 0) return false;
   for (const message of messages) {
     const seq = message.ledgerSeq;
     if (
       typeof seq === "number" &&
       Number.isInteger(seq) &&
-      seq >= block.startSeq &&
-      seq <= block.endSeq
+      intervals.some((iv) => seq >= iv.start && seq <= iv.end)
     ) {
       return true;
     }

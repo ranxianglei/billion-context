@@ -2,7 +2,7 @@ import { assignRefs, BLOCKED_REF, highestUsedIndex, indexToRef, refForRaw, refTo
 import { remintCoveredLiveIds } from "./instance-reid.js";
 import { prune } from "./prune.js";
 import { syncBlocks } from "./sync.js";
-import { advanceSurvival, activeBlocks, blockById } from "./state.js";
+import { advanceSurvival, activeBlocks, blockById, coverageIntervalsOf } from "./state.js";
 import { allocateBlockId, allocateRunId, createInitialState } from "./state.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
 import { validateConfig } from "./config.js";
@@ -244,10 +244,7 @@ function activeBlockCoversSeq(state: CompressionState, seq: number): boolean {
   return state.blocks.some(
     (b) =>
       b.active &&
-      typeof b.startSeq === "number" &&
-      typeof b.endSeq === "number" &&
-      seq >= b.startSeq &&
-      seq <= b.endSeq,
+      coverageIntervalsOf(b).some((iv) => seq >= iv.start && seq <= iv.end),
   );
 }
 
@@ -304,23 +301,18 @@ function coveringBlockIds(
       hi = parsed.numericId;
     } else {
       const b = blockById(state, `b${parsed.numericId}`);
-      if (
-        b &&
-        typeof b.startSeq === "number" &&
-        typeof b.endSeq === "number"
-      ) {
-        lo = b.startSeq;
-        hi = b.endSeq;
+      if (b) {
+        const bIntervals = coverageIntervalsOf(b);
+        if (bIntervals.length > 0) {
+          lo = Math.min(...bIntervals.map((iv) => iv.start));
+          hi = Math.max(...bIntervals.map((iv) => iv.end));
+        }
       }
     }
     if (lo === undefined || hi === undefined) continue;
     for (const candidate of activeBlocks(state)) {
-      if (
-        typeof candidate.startSeq === "number" &&
-        typeof candidate.endSeq === "number" &&
-        lo <= candidate.endSeq &&
-        candidate.startSeq <= hi
-      ) {
+      const cIntervals = coverageIntervalsOf(candidate);
+      if (cIntervals.some((iv) => lo <= iv.end && iv.start <= hi)) {
         found.add(candidate.blockId);
       }
     }
@@ -2076,10 +2068,9 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   // #4316 layer 3: resolve the fold's ledger interval before constructing the
   // block. The claim is recorded only when it is EXACT — see
   // resolveCoverageInterval.
-  const interval = resolveCoverageInterval(
+  const intervals = resolveCoverageIntervals(
     filteredIds.map((id) => input.messages.find((entry) => entry.id === id)),
     consumedBlockIds.map((id) => blockById(input.state, id)),
-    input.messages,
   );
   // #8015: an auto-split stripped the kept higher-tier block's ids from the
   // coverage but the requested refs still span them — persisting them would
@@ -2114,9 +2105,19 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     compressCallId: input.spec.compressCallId,
     startRef: ledgerStartRef,
     endRef: ledgerEndRef,
-    ...(interval
-      ? { startSeq: interval.start, endSeq: interval.end }
-      : {}),
+    // #9062-fix (C1): intervals and the startSeq/endSeq bounding are MUTUALLY
+    // EXCLUSIVE. A contiguous fold keeps the single bounding interval
+    // (startSeq/endSeq, the #9062 field). A folded range WITH a hole records the
+    // exact multi-interval coverage and NO bounding — a [min,max] claim there
+    // would cover the uncovered hole messages (the S10/S11 contract). One source
+    // of truth per block: coverageIntervalsOf reads startSeq/endSeq when present,
+    // else intervals. A single-interval base block carries no `intervals`, so a
+    // fixture that spreads it and overrides startSeq/endSeq stays correct.
+    ...(intervals.length === 1
+      ? { startSeq: intervals[0]!.start, endSeq: intervals[0]!.end }
+      : intervals.length > 1
+        ? { intervals }
+        : {}),
   };
   input.state.blocks.push(block);
 
@@ -2129,22 +2130,20 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
 }
 
 /**
- * #4316 layer 3: compute a fold's unified-ledger interval claim from its
- * direct (folded) messages and consumed blocks. Returns [start, end] ONLY
- * when the claim is exact:
- *   - every direct message carries an integer ledgerSeq stamp;
- *   - every consumed block carries its own startSeq/endSeq bounds;
- *   - merging the resulting segments (direct seq points + consumed
- *     intervals, overlaps/adjacency merged) yields exactly ONE contiguous
- *     segment — a hole between them means [min, max] would swallow messages
- *     the fold does not actually cover, so no bounds are recorded and the
- *     id path stays authoritative for this block. Never guessed.
+ * #4316 layer 3 / #9062-fix: compute a fold's unified-ledger coverage
+ * intervals from its direct (folded) messages and consumed blocks. Returns
+ * one interval per contiguous run of covered messages; holes (protected
+ * messages, live carriers, excluded sidecars, deleted seqs) fall BETWEEN
+ * intervals and are never swallowed. The old single-interval model rejected
+ * a holed fold outright (recording nothing), which then deactivated the
+ * block — a silent no-op fold (#9062-review C1). Returns [] ONLY when
+ * coverage cannot be proven at all (unstamped direct traffic, or a consumed
+ * block with no recorded interval). Never guessed.
  */
-function resolveCoverageInterval(
+function resolveCoverageIntervals(
   directMessages: Array<CoreMessage | undefined>,
   consumedBlocks: Array<CompressionBlock | undefined>,
-  allMessages: Array<CoreMessage>,
-): { start: number; end: number } | undefined {
+): Array<{ start: number; end: number }> {
   const segments: Array<{ start: number; end: number }> = [];
   for (const message of directMessages) {
     if (
@@ -2152,59 +2151,35 @@ function resolveCoverageInterval(
       typeof message.ledgerSeq !== "number" ||
       !Number.isInteger(message.ledgerSeq)
     ) {
-      return undefined; // unstamped direct traffic — never guess
+      return []; // unstamped direct traffic — never guess
     }
     segments.push({ start: message.ledgerSeq, end: message.ledgerSeq });
   }
   for (const consumed of consumedBlocks) {
-    if (
-      !consumed ||
-      typeof consumed.startSeq !== "number" ||
-      typeof consumed.endSeq !== "number" ||
-      consumed.endSeq < consumed.startSeq ||
-      consumed.startSeq < 0 ||
-      consumed.endSeq < 0
-    ) {
-      return undefined; // unbounded consumed block (or legacy) — never guess
+    if (!consumed) return []; // vanished consumed block — never guess
+    const consumedIntervals = coverageIntervalsOf(consumed);
+    if (consumedIntervals.length === 0) {
+      return []; // unbounded consumed block (or legacy) — never guess
     }
-    segments.push({ start: consumed.startSeq, end: consumed.endSeq });
+    segments.push(...consumedIntervals);
   }
-  if (segments.length === 0) return undefined;
+  if (segments.length === 0) return [];
   segments.sort((a, b) => a.start - b.start || a.end - b.end);
-  let merged = { ...segments[0]! };
+  const merged: Array<{ start: number; end: number }> = [];
+  let cur = { ...segments[0]! };
   for (const segment of segments.slice(1)) {
-    if (segment.start <= merged.end + 1) {
-      // Adjacent or overlapping — merge (overlap can only shrink the union,
-      // keeping the [min,max] claim exact).
-      if (segment.end > merged.end) merged.end = segment.end;
+    if (segment.start <= cur.end + 1) {
+      // Adjacent or overlapping — merge into the current run.
+      if (segment.end > cur.end) cur.end = segment.end;
     } else {
-      // #9062: a gap between adjacent segments. Bridge it ONLY when every
-      // seq in the gap EXISTS in the view as a never-folded (system) message —
-      // those stay visible forever and need no coverage, so a [min,max] claim
-      // spanning them is exact, not over-covering. A gap whose seqs are ABSENT
-      // from the view was deleted by the host (#4316 mid-history truncation
-      // world): a genuine hole where [min,max] would swallow seqs nothing
-      // covers, so refuse (S11). A foldable message in the gap is likewise a
-      // genuine hole — refuse.
-      let gapHasExisting = false;
-      let gapHasFoldable = false;
-      for (const m of allMessages) {
-        const s =
-          m && typeof m.ledgerSeq === "number" && Number.isInteger(m.ledgerSeq)
-            ? m.ledgerSeq
-            : undefined;
-        if (s !== undefined && s > merged.end && s < segment.start) {
-          gapHasExisting = true;
-          if (m!.role !== "system") {
-            gapHasFoldable = true;
-            break;
-          }
-        }
-      }
-      if (gapHasFoldable || !gapHasExisting) return undefined; // real hole (deleted seqs or foldable in gap)
-      if (segment.end > merged.end) merged.end = segment.end; // system-only gap — bridge
+      // A real hole between runs (protected / carrier / sidecar / deleted
+      // seqs): close the current interval and start a new one. The hole stays
+      // uncovered — it was never folded, it remains visible on the wire.
+      merged.push(cur);
+      cur = { ...segment };
     }
   }
+  merged.push(cur);
   return merged;
 }
 

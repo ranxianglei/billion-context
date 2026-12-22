@@ -1,4 +1,4 @@
-import { activeBlocks, coveredMessageIds } from "./state.js";
+import { activeBlocks, coveredMessageIds, coverageIntervalsOf } from "./state.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
 export const SUMMARY_HEADER = "[Compressed conversation section]";
@@ -76,14 +76,7 @@ export function coveredSeqIntervals(
   const intervals: Array<{ start: number; end: number }> = [];
   for (const block of state.blocks) {
     if (!block.active) continue;
-    if (
-      typeof block.startSeq === "number" &&
-      typeof block.endSeq === "number" &&
-      block.startSeq >= 0 &&
-      block.endSeq >= block.startSeq
-    ) {
-      intervals.push({ start: block.startSeq, end: block.endSeq });
-    }
+    intervals.push(...coverageIntervalsOf(block));
   }
   return intervals;
 }
@@ -319,21 +312,16 @@ function collectSummaryAnchors(
     // re-fold). Anchoring on the direct ids confines the churn to the region
     // the fold actually rewrote. Legacy persisted blocks predate the field —
     // fall back to the effective set for them.
-    // #9062: anchor on the block's rid coverage interval. Scan the RAW
-    // messages (summary carriers excluded) whose ledgerSeq falls inside
-    // [startSeq, endSeq] and take the earliest position. Folded ancestors
-    // are no longer raw in the view — their slots hold summary carriers — so
-    // the merged interval naturally lands on the fold's own content and the
-    // #2733 churn (re-anchoring at an ancestor's position) does not recur.
+    // #9062-fix: anchor on the block's rid coverage intervals. Scan the RAW
+    // messages (summary carriers excluded) whose ledgerSeq falls inside one of
+    // the intervals and take the earliest position. A holed fold's intervals
+    // skip the holes, so the anchor lands on the fold's own content. Folded
+    // ancestors are no longer raw in the view — their slots hold summary
+    // carriers — so the merged interval naturally lands on the fold's content
+    // and the #2733 churn (re-anchoring at an ancestor's position) does not recur.
     let earliest: number | null = null;
-    const { startSeq, endSeq } = block;
-    if (
-      typeof startSeq === "number" &&
-      typeof endSeq === "number" &&
-      Number.isInteger(startSeq) &&
-      Number.isInteger(endSeq) &&
-      startSeq <= endSeq
-    ) {
+    const blockIntervals = coverageIntervalsOf(block);
+    if (blockIntervals.length > 0) {
       for (let i = 0; i < messages.length; i++) {
         const message = messages[i]!;
         if (isSummaryMessageId(message.id)) continue;
@@ -341,8 +329,7 @@ function collectSummaryAnchors(
         if (
           typeof seq === "number" &&
           Number.isInteger(seq) &&
-          seq >= startSeq &&
-          seq <= endSeq &&
+          blockIntervals.some((iv) => seq >= iv.start && seq <= iv.end) &&
           (earliest === null || i < earliest)
         ) {
           earliest = i;
@@ -569,7 +556,10 @@ function rebuildMessages(
     // active block's exact ledger interval is covered even when its id was
     // re-minted (the id check above just missed it by construction). Runs
     // after the pin and the id path so unstamped behavior is untouched.
-    if (isCoveredBySeq(messages[index]!.ledgerSeq, seqIntervals)) continue;
+    // System messages are control plane (e.g. #4457 tool-delta sidecars): a
+    // gap bridge may claim their seq to keep an interval contiguous, but they
+    // stay visible forever and are never coverage-pruned (#9062 review M1).
+    if (messages[index]!.role !== "system" && isCoveredBySeq(messages[index]!.ledgerSeq, seqIntervals)) continue;
     // A stale copy of a block's summary from a previously-pruned view:
     // the freshly rendered one above replaces it. Active blocks re-render
     // at their anchor; consumed blocks (chain re-fold) are covered by their

@@ -3,6 +3,7 @@ import {
   blockById,
   blockCoveredIds,
   blockCoveredRawIds,
+  coverageIntervalsOf,
 } from "./state.js";
 import { isRenderedSummaryMessage, summaryMessageId } from "./prune.js";
 import { isRetrievedMessage } from "./ccr.js";
@@ -193,13 +194,17 @@ export function resolveBoundaries(
       ? Math.max(start.numericId, end.numericId)
       : null;
   for (const block of activeBlocks(input.state)) {
+    // #9062-fix: a block nests when ALL of its coverage intervals fall within
+    // the requested ledger range. Multi-interval (holed) blocks carry no single
+    // startSeq/endSeq bounding — coverageIntervalsOf reads their `intervals`.
+    const blockIntervals = coverageIntervalsOf(block);
     const intervalNested =
       foldStartSeq !== null &&
       foldEndSeq !== null &&
-      typeof block.startSeq === "number" &&
-      typeof block.endSeq === "number" &&
-      block.startSeq >= foldStartSeq &&
-      block.endSeq <= foldEndSeq;
+      blockIntervals.length > 0 &&
+      blockIntervals.every(
+        (iv) => iv.start >= foldStartSeq && iv.end <= foldEndSeq,
+      );
     if (
       intervalNested ||
       blockVisibleInRange(

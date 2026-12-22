@@ -124,6 +124,17 @@ export interface CompressionBlock {
    *  proved interval is the norm. */
   startSeq?: number;
   endSeq?: number;
+  /** #9062-fix: precise coverage as contiguous rid intervals. Each {start,end}
+   *  is an inclusive 1-based ledger interval. A fold with holes (protected
+   *  messages, live carriers, excluded sidecars) records one interval per
+   *  contiguous run of folded messages, so coverage is EXACT — no over-cover
+   *  (the [startSeq,endSeq] bounding would swallow holes) and no under-cover
+   *  (the old single-interval model recorded NOTHING for a holed fold, which
+   *  then deactivated the block — a silent no-op fold). startSeq/endSeq stay
+   *  the BOUNDING interval (min start, max end) for indexing/display and for
+   *  legacy blocks; coverage checks read `intervals` when present and fall
+   *  back to the single bounding interval otherwise (see coverageIntervalsOf). */
+  intervals?: Array<{ start: number; end: number }>;
   /** #9004: the egress-plane rid (message number) this block's summary
    *  carrier binds to. The host writes it back when the fold books the
    *  carrier (diffEgressView allocates the rid); the kernel then stamps it

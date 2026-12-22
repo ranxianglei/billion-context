@@ -284,14 +284,15 @@ describe("#5789 tier-2 merge recovery ladder", () => {
     // distill — refusing here is what killed every merge in long sessions.
     assert.equal(res.result.errors.length, 0, JSON.stringify(res.result));
     assert.equal(res.result.blocksCreated, 1);
-    // #9062: b2 SURVIVES mid-span, so the merged span [1,2]+[5,6] has a
-    // hole — the merge records NO interval and claims NO coverage (the
-    // msgid-list fallback is retired; coverage is never guessed). The clean
-    // blocks' messages are the honest casualty this contract accepts; b2
-    // keeps its own provable interval (asserted below).
+    // #9062 (multi-interval): b2 SURVIVES mid-span, so the merged span
+    // [1,2]+[5,6] has a hole. The merge now records the hole as DISJOINT
+    // INTERVALS ([1,2] and [5,6]) instead of refusing the whole claim or
+    // guessing a [min,max] span across the surviving b2. The clean blocks'
+    // coverage is preserved exactly (u0,a0,u1,a1 stay covered); the hole
+    // [3,4] (b2) stays uncovered by the merge. b2 keeps its own interval.
     assert.deepEqual(
       new Set(lostCoverage(before, res.state, messages)),
-      new Set(["u0", "a0", "u1", "a1"]),
+      new Set(),
     );
     const byId = new Map(res.state.blocks.map((b) => [b.blockId, b]));
     assert.equal(byId.get("b2")?.active, true, "surviving poison block untouched");
@@ -302,11 +303,22 @@ describe("#5789 tier-2 merge recovery ladder", () => {
     const merged = res.state.blocks.find((b) => b.active && b.blockId !== "b2");
     assert.ok(merged, "a merged block must exist");
     assert.equal(merged.tier, 2);
-    // #9062: the hole-punched merge records NO interval — it covers nothing
-    // rather than guessing a [min,max] span across the surviving b2.
+    // #9062 (multi-interval): the hole-punched merge records its two
+    // disjoint intervals [1,2] and [5,6] — NOT a [min,max] bounding span
+    // (no startSeq/endSeq) and NOT nothing. The hole [3,4] stays uncovered;
+    // the clean blocks' coverage is preserved.
     assert.equal(merged.startSeq, undefined);
     assert.equal(merged.endSeq, undefined);
-    assert.equal(blockCoveredIds(messages, merged).size, 0);
+    assert.deepEqual(
+      merged.intervals,
+      [{ start: 1, end: 2 }, { start: 5, end: 6 }],
+      "hole-punched merge must record both disjoint intervals, no bounding span",
+    );
+    assert.deepEqual(
+      new Set(blockCoveredIds(messages, merged)),
+      new Set(["u0", "a0", "u1", "a1"]),
+      "merge covers exactly the clean blocks' messages; the hole stays uncovered",
+    );
     assert.deepEqual([...merged.directBlockIds].sort(), ["b1", "b3"]);
     assert.ok(
       res.result.warnings.some(
