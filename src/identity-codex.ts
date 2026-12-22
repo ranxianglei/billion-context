@@ -34,6 +34,10 @@
 import type { BiliMessage } from "acp-kernel/wire";
 import { wirePinGroups, validateWireMsgIds } from "./msgid-pin.js";
 
+// Preserves proxy-minted item ids stripped before upstream forwarding so
+// responses wire-native identity can still lift a stable host id per item.
+export const strippedBiliMessageIds = new WeakMap<object, string>();
+
 const ZERO_CORE_OPAQUE_TYPES = new Set([
     "compaction",
     "compaction_summary",
@@ -82,10 +86,13 @@ export function extractResponsesWireIds(
     const ids: string[] = [];
     for (const w of indices) {
         const item: unknown = input[w];
-        const id =
-            item !== null && typeof item === "object"
-                ? (item as { id?: unknown }).id
-                : undefined;
+        let id: unknown;
+        if (item !== null && typeof item === "object") {
+            const rawId = (item as { id?: unknown }).id;
+            id = typeof rawId === "string" && rawId.length > 0
+                ? rawId
+                : strippedBiliMessageIds.get(item);
+        }
         if (typeof id !== "string" || id.length === 0) return undefined; // all-or-nothing
         ids.push(id);
     }

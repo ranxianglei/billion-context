@@ -22,7 +22,7 @@ import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
-import { extractResponsesWireIds } from "../identity-codex.js";
+import { extractResponsesWireIds, strippedBiliMessageIds } from "../identity-codex.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
@@ -178,7 +178,19 @@ export async function prepareResponses(
     if (typedItems > 0) {
         log("info", `[${sessionId}] stamped type:"message" on ${typedItems} type-less input item(s) before projection (omp wire form)`);
     }
+    const preSanitizeIds: [object, string][] = [];
+    if (Array.isArray(parsed.input)) {
+        for (const item of parsed.input) {
+            if (item !== null && typeof item === "object") {
+                const rawId = (item as { id?: unknown }).id;
+                if (typeof rawId === "string" && rawId.length > 0) preSanitizeIds.push([item, rawId]);
+            }
+        }
+    }
     sanitizeResponsesInputIds(parsed.input);
+    for (const [item, origId] of preSanitizeIds) {
+        if ((item as { id?: unknown }).id === undefined) strippedBiliMessageIds.set(item, origId);
+    }
 
     const preDropLen = Array.isArray(parsed.input) ? parsed.input.length : -1;
     const droppedEmptyIdx = dropWhitespaceResponsesMessageIndices(parsed.input);
