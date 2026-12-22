@@ -18,8 +18,14 @@
  * neither req nor res"): if the exception were deleted, replyB.save() there
  * would throw and that suite fails.
  *
- * The streaming-pipe / JSON-landing rethrows themselves are integration-level
- * and pinned by egress-recording-fault-landing.test.ts.
+ * The streaming-pipe / JSON-landing rethrows (relay.ts compress-loop lane,
+ * plugin.ts pipes, server.ts/inline-engine.ts funnel branches) key on this same
+ * marker but are NOT pinned by a dedicated integration test: driving a marked
+ * fault to a landing site with headers still unsent proved fragile in the
+ * hermetic stub path (the response commits before the funnel sees the throw),
+ * so an end-to-end landing test was dropped rather than ship a flaky one. They
+ * are verified by code-trace only; deleting any of those rethrows would NOT
+ * fail this suite — a known, accepted coverage gap (re-review N-1).
  */
 
 import { test } from "node:test";
