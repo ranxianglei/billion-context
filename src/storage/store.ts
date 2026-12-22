@@ -513,20 +513,6 @@ function likeEscape(prefix: string): string {
     return prefix.replace(/[\\%_]/g, (ch) => "\\" + ch);
 }
 
-/** #5874 A/B oracle: effectiveMessageIds from a blocks row's payload_json
- *  (the verbatim CompressionBlock the ingest stored). '' on any parse
- *  failure — a malformed payload just misses the base-set, it never kills
- *  the oracle (the throw path latches dead like any A/B failure). */
-function effectiveIdsOfPayload(payload: string | null): string[] {
-    if (!payload) return [];
-    try {
-        const p = JSON.parse(payload) as { effectiveMessageIds?: unknown };
-        return Array.isArray(p.effectiveMessageIds) ? (p.effectiveMessageIds as string[]) : [];
-    } catch {
-        return [];
-    }
-}
-
 /** #7836-PartA stores egress op-log rows keyed by the WIRE-ELEMENT msgid
  *  (split cores share the element id), but the pin ledger is CORE-granular
  *  (#7439-Part2: stage0 dedupes by wire element over per-core `#pN` ids).
@@ -3145,18 +3131,6 @@ export class UnifiedStore {
      *  the allocator for a session's next row ids. */
     egressStateMaxRid(sessionId: string): number {
         return egressRowHighWater(this.db, sessionId);
-    }
-
-    /** #8716: the msgid a message number (rid) was issued for. rid is one-shot
-     *  and the flow is append-only (never physically deleted), so the mapping
-     *  survives a fold retiring the row from the live view. Uses the
-     *  (session_id, rid) index. I rows only — U rows carry their target's rid,
-     *  D rows carry NULL, so the I row is the birth identity. */
-    egressFlowMsgidByRid(sessionId: string, rid: number): string | null {
-        const row = this.db
-            .prepare(`SELECT msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
-            .get(sessionId, rid) as { msgid: string | null } | undefined;
-        return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
     /** #8796: the RECORDED ROWS of the client's branch UP TO (and including)
