@@ -1184,8 +1184,11 @@ function egressMaterializeStateLegacy(db: SqliteDatabase, sessionId: string, vie
  * rid) index of the flow: the BIRTH (I) row payload and the latest I/U op_seq
  * of the rid. The heavy payload column is read one live row at a time and
  * only the payloads of live rows are ever held. Validation is per live row
- * with the same errors as the old materialization (the twin check only ever
- * inspected live rows too). */
+ * with the same errors as the old materialization for every live rid (the
+ * twin check only ever inspected live rows too). The old global I-scan also
+ * flagged a duplicate I row on a DEAD rid; a bounded per-row check cannot see
+ * those, but they are corrupt-data-only (rids are one-shot) and never reach
+ * the materialized view. */
 export function egressMaterializeStatePaged(db: SqliteDatabase, sessionId: string, view: EgressViewRow[], nowMs: number): number {
     const selBirth = db.prepare("SELECT rid, payload FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I'");
     const selLastOp = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS o FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type IN ('I', 'U')");
