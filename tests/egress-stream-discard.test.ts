@@ -466,7 +466,7 @@ test("zstd (non-streamable coding): never discards, full off-heap as today", { s
     streamed.dispose();
 });
 
-test("google + prompt_cache_key only: NEVER discards (probe refuses pck-alone; B3#F1)", async () => {
+test("google + prompt_cache_key only: DISCARDS and arms (#9114: pck promotes google identity; probe accepts pck-alone)", async () => {
     const contents = [
         { role: "user", parts: [{ text: "x".repeat(INCR_MIN_BODY_BYTES) }] },
         { role: "model", parts: [{ text: resContent(7, "world") }] },
@@ -474,11 +474,12 @@ test("google + prompt_cache_key only: NEVER discards (probe refuses pck-alone; B
     ];
     const bodyStr = JSON.stringify({ model: "test-model", prompt_cache_key: "sess-google", contents });
     const streamed = await streamOnceReq(chunkedReq(bodyStr, {}), "google");
-    assert.equal(streamed.body.discardedBody, undefined, "google+pck never activates the discard (MAJOR-2)");
-    assert.equal(streamed.residentBytes, streamed.decompressedBytes, "google+pck: full retention");
+    assert.equal(streamed.body.discardedBody, true, "google+pck activates the discard (#9114: identity via pck)");
+    assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "google+pck: resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
     const scan = scanStreamed(streamed);
     const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google", hasIdentity: false }));
-    assert.equal(probe, null, "google+pck-alone probe refusal (unchanged)");
+    assert.ok(probe !== null, "google pck-alone probe arms (#9114: B3#F1 refusal retired)");
+    assert.equal(probe!.hit.anchorRid, 7);
     streamed.dispose();
 });
 

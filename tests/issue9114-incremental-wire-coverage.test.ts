@@ -177,7 +177,10 @@ test("#9114 V2 google wire: anchored conversation ships [anchor + delta] content
         const fake = makeFakeCtx();
         const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
         try {
-            const baseURL = `${proxy.origin}/bili/http://upstream.example/v1beta`;
+            // The route gate (native-intercept isModelApiUrl) only admits
+            // model-API-shaped URLs — a real Gemini door carries the
+            // models/<id>:generateContent suffix, not a bare /v1beta.
+            const baseURL = `${proxy.origin}/bili/http://upstream.example/v1beta/models/gemini-2.5-pro:generateContent`;
             const contents = [googleMsg("user", "hi"), googleMsg("model", `hello ${anchorTag(2)}`), googleMsg("user", "follow-up")];
             // Gemini native bodies carry NO model field (the model rides the
             // URL) — the guard must not require one.
