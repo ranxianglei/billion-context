@@ -315,7 +315,11 @@ function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
                 else if (err instanceof Error && (err as Error & { biliTransportFailure?: boolean }).biliTransportFailure === true) ctx.log("error", msg);
                 // #4254: a deliberate circuit-breaker fail-fast logs nothing here — the
                 // throttled [warn] at the throw site is the canonical record.
-                else if (!isExpectedFailFast(err)) {
+                // #9061 re-review NIT-2: a marked eg-mode recording fault is logged
+                // once, by the attributed egress branch below (mirrors server.ts where
+                // the recording branch precedes the generic chain) — skip the generic
+                // error+stack log here so the two funnels agree on single-log-per-fault.
+                else if (!isExpectedFailFast(err) && !isEgressRecordingFault(err)) {
                     if (err instanceof Error && err.stack) ctx.log("error", `${msg}\n${err.stack.split("\n").slice(1, 8).join("\n")}`);
                     else ctx.log("error", msg);
                 }

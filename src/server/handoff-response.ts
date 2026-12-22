@@ -357,7 +357,13 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // in eg mode a failed deferred flush is a real req-row loss — surface
                 // it loudly (relay.ts:398 catches + logs at error level). Non-eg keeps
                 // the legacy suppress-and-re-record-on-next-echo behavior (out of scope).
-                if (egressPlaneGateOn()) throw err;
+                // EXCEPTION (#9061 re-review MINOR-4, both reviewers): a stale deferred
+                // turn (EgressConcurrentWriteError = the CAS guard refused a concurrent-
+                // turn race) is the SAME benign signal save() suppresses — booking nothing
+                // is the designed outcome and the dangling wire tag self-heals via the
+                // next turn's echo. Exempt it here too so finalizeStream and save() treat
+                // a benign CAS race identically (suppress-and-warn), not loudly.
+                if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) throw err;
                 deferredSuppressed = true;
                 loggerLog("warn", `[egress] deferred finalize flush failed (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
             }
