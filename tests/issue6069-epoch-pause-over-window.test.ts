@@ -77,7 +77,7 @@ test("#6069: epoch-confirm pending and the verbatim payload fits the window: fol
     try {
         const result = await preflightCompress(
             {
-                core: createCore(), session, config: defaultConfig(WINDOW, { preserveRecentMessages: 0, preserveRecentTokens: 0 }),
+                core: createCore(), session, config: defaultConfig(WINDOW, { preserveRecentMessages: 0, preserveRecentTokens: 0, egressPlaneOn: false }),
                 prompts: defaultPrompts, protocol: "openai", url: upstream.url, headers: {}, model: "test-model",
                 log: () => { /* quiet */ },
             },
@@ -99,7 +99,7 @@ test("#6069: epoch-confirm pending and the verbatim payload exceeds the window: 
     try {
         const result = await preflightCompress(
             {
-                core: createCore(), session, config: defaultConfig(WINDOW, { preserveRecentMessages: 0, preserveRecentTokens: 0 }),
+                core: createCore(), session, config: defaultConfig(WINDOW, { preserveRecentMessages: 0, preserveRecentTokens: 0, egressPlaneOn: false }),
                 prompts: defaultPrompts, protocol: "openai", url: upstream.url, headers: {}, model: "test-model",
                 log: (level, msg) => logs.push(`${level}: ${msg}`),
             },
