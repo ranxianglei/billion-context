@@ -704,6 +704,13 @@ export async function prepareGoogle(
         // rethrow the outer catch below would swallow it into "forwarding
         // unchanged" (serving the CLIENT's bytes on a server-side regression).
         if (err instanceof EgressInvariantFaultError) throw err;
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling): in egress mode a kernel-transform
+        // failure IS the failure — surface it loudly through the server funnel (5xx).
+        // NEVER fall through to "forward the CLIENT's raw bytes unrecorded": that
+        // degrade is precisely the fallback that masks dev-phase bugs (owner: eg 模式
+        // 失败就是失败，不要兜底). The typed hard faults above already rethrow; this
+        // catches everything else. (Non-eg / legacy keeps the forward below.)
+        if (egressPlaneGateOn()) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         // #8966 F-C: an ENGAGED incremental turn never decoded the client body
         // (parsed.contents is the null-marker), so rebuiltContents stays the

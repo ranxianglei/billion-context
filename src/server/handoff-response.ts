@@ -351,11 +351,13 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             } catch (err) {
                 // #9021 (rule 0): a corrupt ledger point at finalize time is
                 // critical req-row history — propagate it (mirrors the save()
-                // flush above), not suppress into a silent loss. CAS-moved
-                // (concurrent write) still self-heals: the turn's rows re-record
-                // via the next echo. A speculative res wire tag minted earlier is
-                // left dangling — same class as a save() flush failure.
+                // flush above), not suppress into a silent loss.
                 if (err instanceof EgressStateCorruptError) throw err;
+                // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode failure=failure):
+                // in eg mode a failed deferred flush is a real req-row loss — surface
+                // it loudly (relay.ts:398 catches + logs at error level). Non-eg keeps
+                // the legacy suppress-and-re-record-on-next-echo behavior (out of scope).
+                if (egressPlaneGateOn()) throw err;
                 deferredSuppressed = true;
                 loggerLog("warn", `[egress] deferred finalize flush failed (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
             }
@@ -528,15 +530,16 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     ledger: pending.ledger,
                                 });
                             } catch (flushErr) {
-                                if (flushErr instanceof EgressInvariantFaultError) throw flushErr;
-                                // #9021 (rule 0): the deferred REQ batch is critical
-                                // history — a corrupt ledger point at flush time must
-                                // propagate, not be suppressed into a silent req-row
-                                // loss (the #9021 symptom itself).
-                                if (flushErr instanceof EgressStateCorruptError) throw flushErr;
+                                // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode
+                                // failure=failure): a failed deferred REQ flush is a real
+                                // req-row loss. Restore the #8970 suppression flag FIRST (a res row
+                                // never books without its req batch) so the res-recording fallback
+                                // below can't book a dangling res, THEN throw so the failure is loud.
+                                // NOTE: save()'s outer catch still warn-and-continues on non-EIF throws
+                                // (the separate reply-capture policy — an owner decision); EIF propagates.
+                                // (this block is already eg-gated by egressPlaneGateOn()).
                                 deferredSuppressed = true;
-                                view = [];
-                                loggerLog("warn", `[egress] deferred req flush failed (session=${session.id}): ${flushErr instanceof Error ? flushErr.message : String(flushErr)} -- res not booked alone`);
+                                throw flushErr;
                             }
                         } else if (deferred && !deferredSettled) {
                             // The pending was evicted (8+ in-flight turns) or
@@ -820,10 +823,15 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                     }
                     if (derived.length > 0) recordEgressReply(session.id, derived, loggerLog);
                 } catch (err) {
-                    /* best-effort: reply recording must never break the response */
-                    // #8856 (review P1-1/P2-2): EXCEPT the owner's citation-tag
-                    // assertion — same rethrow rule as the capture path above.
+                    // #8856 (review P1-1/P2-2): the owner's citation-tag assertion
+                    // is a hard fault in ALL modes — same rethrow rule as the
+                    // capture path above.
                     if (err instanceof EgressInvariantFaultError) throw err;
+                    // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode failure=failure):
+                    // in eg mode a reply-recording failure is loud (no best-effort
+                    // swallow). Non-eg keeps the legacy best-effort path — logged,
+                    // not silent (#9072-L8).
+                    if (egressPlaneGateOn()) throw err;
                     // #9072-L8: best-effort, but NOT silent — this return-time
                     // fallback only runs when the capture pass recorded nothing,
                     // so a failure here loses this reply from the ledger on the

@@ -1543,11 +1543,11 @@ export function mintEgressResTag(message: EgressSourceMsg, rid: number): string 
     const row = built[0];
     if (row === undefined) return null;
     let rec: Record<string, unknown>;
-    try {
-        rec = JSON.parse(row.bytes) as Record<string, unknown>;
-    } catch {
-        return null;
-    }
+    // 2026-12-22 (rule 0 — 兜底移除, owner ruling): row.bytes was JUST built by
+    // buildEgressViewRows above — it MUST be valid JSON. A parse failure is a
+    // server-side bug; propagate it loudly instead of returning null (which
+    // silently drops the res tag and masks the corruption).
+    rec = JSON.parse(row.bytes) as Record<string, unknown>;
     const text = typeof rec.text === "string" ? rec.text : "";
     const tokens = defaultCountTokens(text) + thinkingTokenValue(typeof rec.thinkingTokens === "number" ? rec.thinkingTokens : undefined);
     return acpTag(indexToRef(rid), tokens, classifyType(rec as unknown as CoreMessage), undefined, "res");

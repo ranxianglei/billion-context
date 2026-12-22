@@ -3078,7 +3078,12 @@ export class UnifiedStore {
         let raws = new Set<string>([input.sessionId]);
         try {
             raws.add(this.snapSessRawOf(input.sessionId));
-        } catch { /* no conversations table in a fresh eg db */ }
+        } catch (err) {
+            // 2026-12-22 (rule 0 — 兜底移除): narrow the swallow to the ONLY
+            // expected case — a fresh eg-mode DB has no conversations table.
+            // Any other failure (SQLITE_BUSY, corruption, …) is a real fault.
+            if (!/no such table/i.test(String((err as Error)?.message ?? err))) throw err;
+        }
         this.db.transaction(() => {
             this.db.prepare(`
                 INSERT INTO sessions (
@@ -3108,8 +3113,11 @@ export class UnifiedStore {
                     WHERE ledger_id = ? AND sess_raw IN (${[...raws].map(() => "?").join(", ")})
                       AND armed_at IS NULL AND r3_latched_at IS NULL AND witness_probe <> ''
                 `).run(input.sessionId, ...raws);
-            } catch {
-                // eg-mode fresh DB: l1_world was never created — nothing to clean.
+            } catch (err) {
+                // 2026-12-22 (rule 0 — 兜底移除): only "l1_world never created"
+                // (fresh eg-mode DB) is expected; rethrow everything else (this is
+                // inside db.transaction — a real fault rolls the whole booking back).
+                if (!/no such table/i.test(String((err as Error)?.message ?? err))) throw err;
             }
         });
     }
