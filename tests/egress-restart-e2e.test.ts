@@ -1,25 +1,37 @@
-// tests/egress-restart-e2e.test.ts — #8312 restart-survival e2e (hermetic stub).
+// tests/egress-restart-e2e.test.ts — #9103 egress-skip + restart-survival e2e (hermetic stub).
 //
 // Reproduces the user's flow (m02087) against a hermetic upstream stub through
-// the [anchor+delta] incremental wire: chat → grow the context with a corpus → shrink the window + restart so
-// a FOLD fires (the corpus is now old enough to fold, the gate Lane-A trick) →
-// assert the fold landed in the egress tables (summary blocks covering the
-// aged originals) → kill/restart → chat again → assert the fold artifacts
-// SURVIVE the restart (the #8319 ratchet / B2 verbatim-restart the hide-consumed
-// broad fix and the verbatim-block carry-forward address).
+// the [anchor+delta] incremental wire: chat → grow the context with a corpus →
+// shrink the window + restart so the payload goes OVER the window (the gate
+// Lane-A trick) → assert the #9103 skip holds: preflight does NOT run its fold
+// gate on an egress-ledger session (skip log present, fold log absent, no
+// blocks) and the over-window payload is forwarded as-is → kill/restart → chat
+// again → assert the skip fires again (the session latch survives the restart)
+// and the flow ledger (egress_flow rows + integrity) SURVIVES.
 //
-// WHY the window is shrunk mid-run: pushing a corpus does NOT fold on its own —
-// the corpus mass sits in the protected recent zone (#2847 fail-fast). The fold
-// only fires once the window shrinks under an already-aged corpus and the next
-// turn's input exceeds the new (smaller) window. That is exactly what the gate
-// Lane A does (scripts/release-gate-local.mjs ~:599-663).
+// WHY this test used to assert a fold landing: before #9103 the egress session
+// still ran preflight, whose blind-view fold "landed" blocks the flow table
+// never knew about — the exact divergence #9103 removes (preflight never reads
+// the op log; the outbound of an armed turn is the TABLE view, ~3.7× apart in
+// tokens). Egress folding now belongs to the ledger: the model-driven compress
+// path (#8887) books D+I into the flow table in one transaction — covered by
+// tests/egress-record.test.ts ("fold shape = -D range + +I summary") and
+// tests/c6-egress-seq-authority.test.ts, not here. The eg-mode over-window
+// fold trigger is a tracked #9103 follow-up; until it lands, an over-window
+// egress payload forwards per #7537 (the upstream's own size verdict is
+// authoritative).
+//
+// WHY the window is shrunk mid-run: the skip must be exercised under the
+// conditions where preflight WOULD have folded — corpus mass over a shrunk
+// window. Pushing a corpus does NOT fold on its own (recent-zone protection,
+// #2847); the shrink is what makes the payload over-window, which is exactly
+// what the gate Lane A does (scripts/release-gate-local.mjs ~:599-663).
 //
 // Drives a deterministic in-process upstream stub against a TEMPORARY database
 // (the #9044 fork-e2e pattern). Hermetic = no live model, so it never skips and
-// is CI-safe. The fold-survival logic under test is driven by the corpus mass +
-// window-shrink, NOT by reply content; a real model's nondeterministic replies
-// (empty / rambling / 1..136-token swings) made this e2e flaky, so the stub
-// replaces it. Run manually:
+// is CI-safe. The skip logic under test is corpus-mass + window-shrink driven,
+// NOT reply-content driven; a real model's nondeterministic replies made this
+// e2e flaky, so the stub replaces it. Run manually:
 //
 //   node --import tsx --test tests/egress-restart-e2e.test.ts
 //
@@ -27,7 +39,7 @@
 //   EGRESS_E2E_MODEL_ID     default stub-model (label only — the stub ignores it)
 //   EGRESS_E2E_PROXY_PORT   default 19942 (avoid the gate's 19932)
 //   EGRESS_E2E_WINDOW_BIG   default 65536 (initial window — corpus does not fold)
-//   EGRESS_E2E_WINDOW_SMALL default 8192  (shrunk window — fold fires against it)
+//   EGRESS_E2E_WINDOW_SMALL default 8192  (shrunk window — payload goes over it)
 //   EGRESS_E2E_SECTIONS     default 150   (corpus size; ~100 tok/section)
 //   EGRESS_E2E_KEEP=1       keep the scratch dir for post-mortem
 
@@ -56,20 +68,23 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // a deterministic, UNIQUE chat-completion per call. Uniqueness matters — egress
 // capture rows dedup on content hash, so byte-identical replies would make the
 // echoed reply reconcile against a DIFFERENT capture than the turn produced.
-// The fold-survival logic under test is corpus-mass + window-shrink driven, not
-// reply-content driven, so a stub is fully sufficient (and stable).
+// The skip logic under test is corpus-mass + window-shrink driven, not
+// reply-content driven, so a stub is fully sufficient (and stable). It also
+// records the largest inbound body it sees: the forwarded outbound of an armed
+// turn is the flow-table view (full history), NOT the client's delta cut — the
+// size proves the table view was served and forwarded as-is.
 async function startStubUpstream() {
   let replyN = 0;
-  // The fold's summarization call lands on this same stub, and preflight rejects
-  // any summary under MIN_SUMMARY_CHARS (50, src/preflight.ts:61) as "empty
-  // content" — an 8-char "answer-N" made the fold fail-fast (preflight_compress_failed).
-  // So every reply carries a corpus-describing body well over the gate. Uniqueness
-  // (the answer-N prefix) keeps capture rows from colliding on content hash.
+  let maxBodyBytes = 0;
   const SUMMARY_BODY =
     "the corpus documents the egress plane: every inbound message is recorded as an immutable row in the flow table, the live view is materialized in the state table, and covered ranges fold into summary blocks that keep the compressed text reachable for the model and for decompress.";
   const upstream = http.createServer((req, res) => {
-    req.on("data", () => {});
+    let bytes = 0;
+    req.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+    });
     req.on("end", () => {
+      maxBodyBytes = Math.max(maxBodyBytes, bytes);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         id: "chat_test",
@@ -89,6 +104,7 @@ async function startStubUpstream() {
   const upstreamUrl = `http://127.0.0.1:${addr.port}`;
   return {
     upstreamUrl,
+    maxBodyBytes: () => maxBodyBytes,
     close: async () => {
       upstream.close();
       upstream.closeIdleConnections?.();
@@ -97,8 +113,8 @@ async function startStubUpstream() {
   };
 }
 
-// A structured corpus with unique per-section markers (S01…) so a fold's covered
-// range can be traced back to the content it retired.
+// A structured corpus with unique per-section markers (S01…) so the forwarded
+// table view can be traced back to the content it carries.
 function makeCorpus(sections: number): string {
   const out: string[] = [];
   for (let i = 1; i <= sections; i++) {
@@ -268,11 +284,10 @@ async function waitHealth(secs = 90): Promise<boolean> {
 }
 
 // Lane-E-style scripted client on the [anchor+delta] incremental wire
-// (#8994/#9041), against the hermetic stub upstream. The x_bili_env envelope is
-// retired: the client sends an ORDINARY openai-wire body and truncates the
-// conversation to the [anchor+delta] window the server's incremental probe
-// expects. The cut is the production pickCutIndex — the later of the last
-// #9041 wire anchor (the
+// (#8994/#9041), against the hermetic stub upstream. The client sends an
+// ORDINARY openai-wire body and truncates the conversation to the [anchor+delta]
+// window the server's incremental probe expects. The cut is the production
+// pickCutIndex — the later of the last #9041 wire anchor (the
 // `<bili-anchor rid="N">` the server appends to every booked reply) and the
 // last dir="res" reply tag — the exact choice the server's fork point makes
 // (probeFromScan), so the client's cut and the server's fork never disagree.
@@ -280,11 +295,11 @@ async function waitHealth(secs = 90): Promise<boolean> {
 // the server full-parses. The same client instance spans the proxy restarts:
 // the cut re-derives from the conversation the client already holds each turn
 // (idless — no ack, no on-disk boundary), so it survives kill/restart between
-// the test phases untouched. What this file actually asserts is that the fold
-// ARTIFACTS (blocks + summary + active state) survive the restart; whether the
-// server still accepts the re-derived cut after a cold rebuild is pinned at the
-// unit level by tests/incremental-lane.test.ts (cold-rebuild / divergent-resync),
-// which this e2e complements rather than re-proves.
+// the test phases untouched. What this file actually asserts is that the #9103
+// skip holds across the restarts and the flow LEDGER survives the kill/restart;
+// whether the server still accepts the re-derived cut after a cold rebuild is
+// pinned at the unit level by tests/incremental-lane.test.ts (cold-rebuild /
+// divergent-resync), which this e2e complements rather than re-proves.
 function envClient(sid: string, upstreamUrl: string) {
   const conv: Array<{ role: string; content: string }> = [];
   const post = async (label: string) => {
@@ -313,7 +328,7 @@ function envClient(sid: string, upstreamUrl: string) {
   };
 }
 
-test("egress restart-survival e2e (hermetic stub): fold lands after window-shrink, survives kill/restart", async (t) => {
+test("egress restart-survival e2e (hermetic stub): #9103 preflight skip holds across window-shrink and kill/restart; flow ledger survives", async (t) => {
   const stub = await startStubUpstream();
   const SUFFIX = Date.now().toString(36);
   const SESSION = `e2e-survival-${SUFFIX}`;
@@ -324,21 +339,28 @@ test("egress restart-survival e2e (hermetic stub): fold lands after window-shrin
   const flowI = () => ctx.count("egress_flow", `session_id='${SESSION}' AND row_type='I'`);
   const flowD = () => ctx.count("egress_flow", `session_id='${SESSION}' AND row_type='D'`);
   const blocks = () => ctx.count("egress_block_state", `session_id='${SESSION}'`);
-  // The block payload always carries the summaryText KEY (even when null), so a
-  // LIKE on the key name would match every block and prove nothing. Match the
-  // VALUE instead: the fold summary is the stub reply, which carries the unique
-  // "answer-N:" prefix.
-  const summaryBlocks = () =>
-    ctx.count("egress_block_state", `session_id='${SESSION}' AND payload LIKE '%summaryText":"answer-%'`);
-  const compressCall = () => ctx.count("egress_flow", `session_id='${SESSION}' AND bytes LIKE '%"toolName":"compress"%'`);
-  // A block is ACTIVE when its payload carries "active":true. An active block is
-  // the reachable summary — the #8319 bug deactivated it (orphaned compress
-  // carrier → fold exempt lost → summary stranded). Asserting one stays active
-  // across the restart is the direct regression guard for that.
-  const activeBlocks = () => ctx.count("egress_block_state", `session_id='${SESSION}' AND payload LIKE '%"active":true%'`);
+  // The #9103 skip marker and the preflight fold-loop marker, both written to
+  // the same bili.log (appended across restarts — the scratch is shared).
+  const SKIP_MARKER = "[preflight] skipped";
+  const FOLD_MARKER = "preflight compressing before forward";
+  const readLog = () => {
+    try {
+      return fs.existsSync(ctx.biliLog) ? fs.readFileSync(ctx.biliLog, "utf8") : "";
+    } catch {
+      return "";
+    }
+  };
+  const countLog = (marker: string) => readLog().split(marker).length - 1;
+  const waitLog = async (marker: string, secs = 10) => {
+    for (let i = 0; i < secs * 4; i++) {
+      if (countLog(marker) > 0) return true;
+      await sleep(250);
+    }
+    return false;
+  };
   const dump = (tag: string) => {
     try {
-      t.diagnostic(`[${tag}] flowI=${flowI()} flowD=${flowD()} blocks=${blocks()} active=${activeBlocks()} blockFlow=${ctx.count("egress_block_flow", `session_id='${SESSION}'`)} compressCall=${compressCall()} summary=${summaryBlocks()}`);
+      t.diagnostic(`[${tag}] flowI=${flowI()} flowD=${flowD()} blocks=${blocks()} skipLogs=${countLog(SKIP_MARKER)} foldLogs=${countLog(FOLD_MARKER)} maxBody=${stub.maxBodyBytes()}`);
     } catch (e) {
       t.diagnostic(`[${tag}] dump failed: ${String(e).slice(0, 120)}`);
     }
@@ -356,7 +378,6 @@ test("egress restart-survival e2e (hermetic stub): fold lands after window-shrin
     client.assistant(r2.content);
     await sleep(500);
     dump("phase0-chat");
-    t.diagnostic(`DIAG phase0 flowD=${flowD()} (capture-churn probe)`);
     assert.ok(flowI() >= 4, `phase 0 should have I rows, got ${flowI()}`);
     assert.equal(blocks(), 0, "phase 0 (pre-fold) must have NO blocks yet");
     assert.ok(ctx.integrity(), "integrity ok after phase 0");
@@ -366,7 +387,7 @@ test("egress restart-survival e2e (hermetic stub): fold lands after window-shrin
     client.assistant(c1.content);
     const c2 = await client.user(`Read and remember this corpus (do not summarize yet), part 2:\n\n${corpus.slice(half)}`, "c2");
     client.assistant(c2.content);
-    // Age the corpus off the recent zone so the later shrink can fold it.
+    // Age the corpus off the recent zone so the later shrink sees real mass.
     for (let i = 1; i <= 2; i++) {
       const a = await client.user(`Acknowledge briefly (one word), age turn ${i}.`, `age${i}`);
       client.assistant(a.content);
@@ -375,56 +396,62 @@ test("egress restart-survival e2e (hermetic stub): fold lands after window-shrin
     dump("phase1-corpus-bigwindow");
     assert.equal(blocks(), 0, `corpus under the BIG window must NOT fold yet (recent zone), got ${blocks()} blocks`);
     assert.ok(flowI() >= 8, `phase 1 should have accumulated I rows, got ${flowI()}`);
+    // The forwarded outbound is the flow-table view (full history), not the
+    // client's delta cut — the corpus mass must show up in the stub's inbound.
+    assert.ok(stub.maxBodyBytes() > 32768, `the table view must be forwarded whole, saw max ${stub.maxBodyBytes()} body bytes (corpus ${corpus.length} chars)`);
 
-    // ---- Phase 2: shrink the window + restart → the aged corpus now folds ----
+    // ---- Phase 2: shrink the window + restart → the payload goes OVER it ----
     ctx.writeConfig(WINDOW_SMALL);
     await ctx.stopProxy();
     ctx.startProxy("proxy2.log");
     assert.ok(await waitHealth(), "proxy (small window) never became healthy");
+    const skipLogsBefore = countLog(SKIP_MARKER);
 
+    const flowIBeforeFold = flowI();
     const foldTurn = await client.user("Without reading anything new or calling tools, reply with exactly: OK-FOLDED", "fold");
     client.assistant(foldTurn.content);
     await sleep(1500);
-    dump("phase2-post-fold");
+    dump("phase2-post-shrink");
 
-    const blocksAfterFold = blocks();
-    assert.ok(blocksAfterFold > 0, `fold must create blocks after the window-shrink, got ${blocksAfterFold} (corpus too small for WINDOW_SMALL=${WINDOW_SMALL}? raise EGRESS_E2E_SECTIONS or lower WINDOW_SMALL)`);
-    assert.ok(summaryBlocks() > 0, "fold summary must be present in the block payload");
-    // NOTE: a preflight fold emits NO compress tool call (freshFold=false) — it
-    // covers the aged originals with a summary block, so the covered originals
-    // stay as I rows in egress_flow (no D rows) and the block's summary is the
-    // reachable artifact. The egress_flow D rows come from the fold:true diff
-    // path (model-driven compress, the actual #8319 carrier) — that path is
-    // covered by tests/egress-record.test.ts ("fold shape = -D range + +I
-    // summary") and tests/c6-egress-seq-authority.test.ts, not by this
-    // preflight-fold e2e. The ACTIVE guard lives in phase 3 because this file's
-    // point is that the active summary block survives the kill/restart.
-    t.diagnostic(`phase2 active blocks: ${activeBlocks()} of ${blocksAfterFold}`);
-    assert.ok(ctx.integrity(), "integrity ok after fold");
+    // #9103: the egress-ledger session skips the preflight fold gate — the
+    // skip log lands, the fold loop never runs, and no blocks appear.
+    assert.ok(await waitLog(SKIP_MARKER), "the #9103 skip log must land for the over-window egress turn");
+    assert.ok(countLog(SKIP_MARKER) > skipLogsBefore, "the skip must fire for THIS turn (post-restart), not only earlier phases");
+    assert.equal(countLog(FOLD_MARKER), 0, "preflight must not run its fold loop on an egress session");
+    assert.equal(blocks(), 0, "the skipped preflight must not create blocks — egress folding belongs to the ledger (#8887 path)");
+    assert.ok(flowI() > flowIBeforeFold, `the turn must still be recorded in the flow table (${flowIBeforeFold} -> ${flowI()} I rows) — the skip does not stop ledger recording`);
+    // NOTE: a model-driven fold (the ONLY fold path in eg mode) would book D+I
+    // into egress_flow in one transaction and write the block — that path is
+    // covered by tests/egress-record.test.ts and tests/c6-egress-seq-authority.
+    // The stub never calls tools here, so blocks stay 0 and this file pins the
+    // skip + the ledger, not a fold.
+    t.diagnostic(`phase2: skip fired (logs=${countLog(SKIP_MARKER)}), fold logs=${countLog(FOLD_MARKER)}, blocks=${blocks()}`);
+    assert.ok(ctx.integrity(), "integrity ok after the skipped turn");
 
-    // ---- Phase 3: kill/restart, then chat — fold artifacts must SURVIVE -----
+    // ---- Phase 3: kill/restart, then chat — skip + ledger must SURVIVE -----
     await ctx.stopProxy();
     ctx.startProxy("proxy3.log");
     assert.ok(await waitHealth(), "proxy (post-restart) never became healthy");
+    const skipLogsBeforeR3 = countLog(SKIP_MARKER);
+    const flowIBeforeR3 = flowI();
     const r3 = await client.user("Reply with exactly: OK3", "r3");
     client.assistant(r3.content);
     await sleep(1500);
     dump("phase3-post-restart");
 
-    assert.ok(blocks() >= blocksAfterFold, `blocks must survive the restart (was ${blocksAfterFold}, now ${blocks()})`);
-    assert.ok(summaryBlocks() > 0, "fold summary must survive the restart");
-    assert.ok(activeBlocks() > 0, `the active summary block must survive the restart (the #8319 guard), got ${activeBlocks()} active of ${blocks()}`);
-    t.diagnostic(`compress-tool carrier rows in flow after fold: ${compressCall()} (preflight folds emit no compress-TOOL row; they emit type='acp_summary' carrier rows instead — the model-driven compress path is covered by tests/egress-record.test.ts, not here)`);
+    assert.ok(await waitLog(SKIP_MARKER, 10), "the skip log must still be reachable after restart");
+    assert.ok(countLog(SKIP_MARKER) > skipLogsBeforeR3, "the session latch must survive the restart — the skip must fire again");
+    assert.equal(countLog(FOLD_MARKER), 0, "preflight must stay skipped after the restart");
+    assert.equal(blocks(), 0, "no blocks may appear across the restart (no fold path ran)");
+    assert.ok(flowI() > flowIBeforeR3, `the flow ledger must survive and keep growing across the restart (${flowIBeforeR3} -> ${flowI()})`);
+    assert.equal(flowD(), 0, "no D rows without a model-driven fold — the ledger is untouched");
+    t.diagnostic(`phase3: skip fired again (logs=${countLog(SKIP_MARKER)}), fold logs=${countLog(FOLD_MARKER)}, flowI=${flowI()}`);
     assert.ok(ctx.integrity(), "integrity ok after restart + chat");
 
     // ---- Diagnostic dump (always, for post-mortem) -------------------------
     try {
-      t.diagnostic(`D ops:\n${ctx.sqlRO(`SELECT op_seq, row_type, substr(payload,1,60) FROM egress_flow WHERE session_id='${SESSION}' AND row_type='D' ORDER BY op_seq;`)}`);
-      t.diagnostic(`blocks:\n${ctx.sqlRO(`SELECT block_id, pos, op_seq, flow_op_seq, payload LIKE '%"active":true%' AS active, length(payload) FROM egress_block_state WHERE session_id='${SESSION}' ORDER BY pos;`)}`);
-      const logTail = fs.existsSync(ctx.biliLog)
-        ? fs.readFileSync(ctx.biliLog, "utf8").split("\n").filter((l) => l.includes("acp-compress-obs") || l.includes("preflight") || l.includes("nudge")).slice(-10).join("\n")
-        : "(no log)";
-      t.diagnostic(`fold log:\n${logTail}`);
+      const logTail = readLog().split("\n").filter((l) => l.includes("acp-compress-obs") || l.includes("preflight") || l.includes("nudge") || l.includes("egress-authority")).slice(-12).join("\n");
+      t.diagnostic(`log tail:\n${logTail}`);
     } catch {}
   } finally {
     await ctx.stopProxy();

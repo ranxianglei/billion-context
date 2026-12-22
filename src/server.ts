@@ -4197,6 +4197,24 @@ export async function preflightCompressIfNeeded(
     v1Meta?: Record<string, unknown>,
 ): Promise<Prepared | PreflightFailFast> {
     const session = prepared.session;
+    // #9103: an egress-ledger session skips the preflight fold gate entirely.
+    // The op log (flow table) is the sole content authority of an egress-on
+    // session — the latch is what makes a session egress-on, not the arm
+    // verdict of the current turn (resolveEgressAuthority, egress-lane-io).
+    // Preflight explores its own blind view (session state replayed raw) and
+    // never reads the flow table, so its fold decisions diverge from the
+    // server ledger: the outbound of an armed turn is the TABLE view, not the
+    // blind view (empirically ~3.7× apart in tokens — the #5974 divergence),
+    // and a preflight fold mutates session.state without writing the ledger.
+    // Folding in eg mode belongs to the ledger: the model-driven compress
+    // path (#8887) books D+I into the flow table in one transaction; the
+    // eg-mode over-window fold trigger is a tracked follow-up of #9103.
+    // Non-egress sessions (gate off, or session never latched — internal
+    // fallback lanes, legacy installs) keep preflight unchanged.
+    if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
+        log("info", `[${session.id}] [preflight] skipped — the egress flow table is this session's content authority; blind-view fold decisions would diverge from the ledger (#9103)`);
+        return prepared;
+    }
     // #3450: when an upstream-stated overflow proved this provider bills the
     // COMPLETION against the same wall ("N in the messages, N in the
     // completion"), the foldable quantity is MESSAGES — every payload-vs-wall
