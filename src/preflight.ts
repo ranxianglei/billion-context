@@ -1,6 +1,7 @@
 import {
     BLOCKED_REF,
     blockCoveredIds,
+    coverageIntervalsOf,
     countMessageTokens,
     defaultCountTokens,
     viableRanges,
@@ -335,13 +336,16 @@ type SummaryOutcome = { summary: string; external?: boolean } | { unusable: stri
 
 // Persistence can replace the session state while a summary request is in flight.
 function foldTargetKey(block: Session["state"]["blocks"][number], state: Session["state"]): string {
-    // #9062: coverage keys on the block's rid interval, not msgid lists.
+    // #9062: coverage keys on the block's rid interval(s), not msgid lists.
+    // coverageIntervalsOf normalizes a single [startSeq, endSeq] fold and a
+    // holed fold's disjoint intervals alike — a holed block has no bounding,
+    // so keying on startSeq ?? 0 / endSeq ?? 0 would collapse every holed
+    // block onto the same 0/0 key.
     return JSON.stringify([
-        block.startSeq ?? 0,
-        block.endSeq ?? 0,
+        coverageIntervalsOf(block),
         block.directBlockIds.map((id) => {
             const source = state.blocks.find((candidate) => candidate.blockId === id);
-            return source && [source.blockId, source.tier, source.topic, source.summary, source.startSeq ?? 0, source.endSeq ?? 0, source.directBlockIds];
+            return source && [source.blockId, source.tier, source.topic, source.summary, coverageIntervalsOf(source), source.directBlockIds];
         }),
     ]);
 }
