@@ -1218,10 +1218,16 @@ test("#1217: a failed manifest prime falls back to the event-time fetch and retr
             await flush();
             assert.equal(pi.tools.length, 0, "two failed fetches → no tools yet");
             // Round 1 while throttled: the awaited claim finds retryAt armed →
-            // NO third request, NO stamp — graceful wire-mode degradation.
+            // NO third request. #9078 (F1): the identity + purpose sentinel ride
+            // even while throttled so the server can still identify an [anchor+delta]
+            // turn (a registration-failed pi session must not silently full-resend),
+            // but the OWNERSHIP marker stays gated on tool registration — so the
+            // proxy still injects wire tools and this round still rides wire mode.
             const round1: Record<string, string> = {};
             await pi.events.get("before_provider_headers")!({ headers: round1 }, ctx);
-            assert.deepEqual(round1, {}, "throttled round 1 rides wire mode");
+            assert.equal(round1["x-bili-plugin-conversation"], "sess-42", "identity rides wire mode (#9078 F1)");
+            assert.equal(round1["x-bili-plugin-purpose"], "conversation", "purpose sentinel rides wire mode (#9078 F1)");
+            assert.equal(round1["x-bili-plugin"], undefined, "ownership marker stays gated on tool registration — no wire-injection skip while throttled");
             assert.equal(manifestRequests, 2, "throttle window makes no extra fetches");
             // Recovery: once the throttle expires, the next awaited event does
             // exactly one recovery fetch and stamps in the same call.

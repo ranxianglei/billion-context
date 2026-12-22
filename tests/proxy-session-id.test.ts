@@ -102,6 +102,36 @@ test("clientConversationHeader: reads known session header names in priority ord
     assert.equal(clientConversationHeader({ "x-bili-plugin": "opencode", "x-bili-plugin-conversation": "P", "x-opencode-session-id": "N" }), "P");
 });
 
+test("clientConversationHeader: #9078 (F1) trusts the conversation identity on the purpose sentinel alone (no ownership marker)", () => {
+    // A registration-failed pi session carries the purpose sentinel but NOT the
+    // ownership marker (x-bili-plugin, gated on tool registration). Its
+    // x-bili-plugin-conversation must still be trusted so its [anchor+delta]
+    // turn is not full-parsed (the silent prefix-loss the #9072-H1 fix targets).
+    assert.equal(
+        clientConversationHeader({ "x-bili-plugin-purpose": "conversation", "x-bili-plugin-conversation": "P" }),
+        "P",
+        "purpose sentinel alone trusts the conversation identity",
+    );
+    // With the ownership marker present (the normal case) it is still trusted.
+    assert.equal(
+        clientConversationHeader({ "x-bili-plugin": "pi", "x-bili-plugin-conversation": "P" }),
+        "P",
+    );
+    // Neither marker nor purpose → the plugin conversation header is skipped
+    // (anti-spoofing: a LAN client must not forge a bili conversation id).
+    assert.equal(
+        clientConversationHeader({ "x-bili-plugin-conversation": "P", "x-opencode-session-id": "N" }),
+        "N",
+        "without marker or purpose the plugin conversation header is not trusted; falls to the next signal",
+    );
+    // A non-conversation purpose value does not grant trust.
+    assert.equal(
+        clientConversationHeader({ "x-bili-plugin-purpose": "aux", "x-bili-plugin-conversation": "P", "x-opencode-session-id": "N" }),
+        "N",
+        "only purpose=conversation is an identity-trust signal",
+    );
+});
+
 test("affinityToken: client-provided identity passes through verbatim (credentials never in scope)", () => {
     // affinityToken receives only the resolved identity object
     // ({ value, source, clientProvided }) — never raw headers or the
