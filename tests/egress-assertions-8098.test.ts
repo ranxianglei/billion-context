@@ -43,12 +43,13 @@
  *  5. the system row is the ONE designed exception: a system-text change
  *     records as a +U (the cache-anchor refresh — owner-confirmed).
  *  6. buildEgressBlockSnapshots gives every block a real join to the flow
- *     clock (startSeq/endSeq, never 0/0 for a proven fold). The mechanism
- *     moved twice: #8098 resolved #pN part ids by INT part number, #9052
- *     first parsed the rid out of the coverage id, and now (owner ruling:
- *     "禁止正则解析") reads the kernel's OWN proven range — CompressionBlock
- *     .startSeq/endSeq, recorded only when the fold proved the claim exact.
- *     An unproven fold honestly keeps 0/0.
+ *     clock (coveredRanges, the kernel's multi-interval rid proof — never
+ *     empty for a proven fold). The mechanism moved three times: #8098
+ *     resolved #pN part ids by INT part number, #9052 first parsed the rid
+ *     out of the coverage id, and #9120 (owner ruling: "禁止正则解析") reads
+ *     the kernel's OWN proven coverage — CompressionBlock.coveredRanges,
+ *     recorded only when the fold proved the claim exact. An unproven fold
+ *     honestly keeps the empty-ranges shape ([] = no claim).
  *
  * Faults are atomic: they throw BEFORE egressAppendTurn, so a refused turn
  * records NOTHING (the flow never advances past a fault).

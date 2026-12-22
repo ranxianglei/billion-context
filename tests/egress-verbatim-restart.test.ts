@@ -319,3 +319,45 @@ test("#9120-R1: a pre-#9120 row (startSeq/endSeq span, no coveredRanges) reads v
         close(H);
     }
 });
+
+test("#9120-R2: an unproven legacy row (startSeq/endSeq 0/0, no coveredRanges) reads as [] — no phantom claim", () => {
+    const H = open();
+    try {
+        const S = "s-restart-unproven";
+        // The honest "unproven fold" shape stored before #9120: no coveredRanges
+        // and the 0/0 sentinel span. The shim must NOT lift 0/0 into a
+        // [{start:0,end:0}] phantom claim — the docs (deprecations,
+        // egress-block-flow) promise "a 0/0 row reads as []".
+        const unproven = {
+            type: "I",
+            blockId: "unproven-span",
+            snapshot: {
+                tier: 1,
+                startMsgid: null,
+                startSeq: 0,
+                endMsgid: null,
+                endSeq: 0,
+                supersedesBlockId: null,
+                active: true,
+                reaped: false,
+                one: null,
+                full: JSON.stringify({ text: "unproven full", count: 1 }),
+                summaryText: "unproven summary",
+                runId: "run-unproven",
+                effectiveMessageIds: [],
+                directMessageIds: [],
+                directBlockIds: [],
+                compressedTokens: 10,
+                createdAt: 500,
+                survivedCount: 0,
+                generation: null,
+            },
+        } as unknown as EgressBlockOp;
+        egressBlockAppend(H.db, S, [unproven], JSON.stringify({ blocks: [] }), now);
+        const { blocks } = restart(H, S);
+        assert.equal(blocks.length, 1, "the unproven row rebuilds");
+        assert.deepEqual(blocks[0].coveredRanges, [], "0/0 reads as [] — no phantom coverage claim");
+    } finally {
+        close(H);
+    }
+});

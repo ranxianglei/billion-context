@@ -316,8 +316,9 @@ export function rebuildEgressKstateOverlay(
                 topic: undefined,
                 // #9120: pre-#8312 rows rebuild their coverage from the
                 // payload's ranges (the parseSnapshot shim lifts the retired
-                // single startSeq/endSeq interval when present).
-                ...(s.coveredRanges.length > 0 ? { coveredRanges: s.coveredRanges } : {}),
+                // single startSeq/endSeq interval when present; 0/0 or absent
+                // reads as [] — the field is ALWAYS present, [] = unproven).
+                coveredRanges: s.coveredRanges,
                 summary: s.summaryText ?? "",
                 directMessageIds: s.directMessageIds ?? [],
                 effectiveMessageIds: s.effectiveMessageIds ?? [],
