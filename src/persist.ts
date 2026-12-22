@@ -1402,7 +1402,9 @@ export class SessionStore {
      *  In full mode this imports the just-parsed envelope into the unified
      *  index and serves the view from there when possible (organic import at
      *  boot); otherwise it is the plain legacy build. Never throws — an
-     *  import/view failure falls back to the legacy build. */
+     *  import/view failure falls back to the legacy build. EXCEPT the #9130
+     *  full-table-load assertion (EgressFullTableLoadError), which propagates
+     *  (owner ruling: no escape hatches) rather than serving frozen legacy state. */
     private buildForLoadAll(id: string, payload: PersistedSession): Session {
         if (this.shadow?.readsUnified) {
             // Staleness guard: the unified row is refreshed by EVERY runtime

@@ -1052,6 +1052,9 @@ export class UnifiedShadow {
             warnTailGaps(id, unified as unknown as { tailGaps?: number });
             return unified;
         } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate,
+            // never degrade to the legacy file (frozen state served as the current view).
+            if (err instanceof EgressFullTableLoadError) throw err;
             loggerLog("warn", `[storage] unified load failed for ${id} (${String(err)}) — falling back to the legacy file`);
             return null;
         }

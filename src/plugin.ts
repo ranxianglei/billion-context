@@ -4672,6 +4672,10 @@ export async function pipePluginChatWithStrip(
         // as "upstream read failed" and would send an in-band truncation signal).
         // The top-level handler answers the fault loudly instead.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // #9130 ruling: the full-table-load assertion is a hard fault — rethrow it
+        // before the misattribution branches below, which would read it as "upstream
+        // read failed" and emit an in-band truncation signal over HTTP 200.
+        if (e instanceof EgressFullTableLoadError) throw e;
         // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
         // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
         // rethrow it (same rule as the citation-tag assertion above) so the top-level
@@ -6025,6 +6029,9 @@ export async function pipePluginResponsesWithStrip(
         // #8856 (review P1-1): same rule as the chat pipe — the owner's
         // citation-tag assertion is a hard fault, never an upstream-read failure.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // #9130 ruling: the full-table-load assertion is a hard fault — same rule as
+        // the chat lane, never an in-band "stream error" frame over HTTP 200.
+        if (e instanceof EgressFullTableLoadError) throw e;
         // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
         // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
         // rethrow it (same rule as the citation-tag assertion above) so the top-level

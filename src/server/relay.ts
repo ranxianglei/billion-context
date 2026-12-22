@@ -1,6 +1,7 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
 import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
 import { EgressInvariantFaultError, isEgressRecordingFault } from "../storage/egress-record.js";
+import { EgressFullTableLoadError } from "../storage/egress-state.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
@@ -2903,6 +2904,10 @@ async function forwardCapturedInner(
             // egress attribution; headers are already sent, so the funnel just
             // ends the response + logs (emitStreamError is skipped).
             if (e instanceof EgressInvariantFaultError) throw e;
+            // #9130 ruling: the full-table-load assertion is a hard fault — rethrow it
+            // so the dispatch funnel answers 5xx with egress attribution, instead of
+            // emitStreamError below degrading it to an in-band frame over HTTP 200.
+            if (e instanceof EgressFullTableLoadError) throw e;
             if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
             emitStreamError(res, prepared.commandcode ? "commandcode" : prepared.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${prepared.session.id}] ${m}`), opts.streamErrorShape);
         } finally {
