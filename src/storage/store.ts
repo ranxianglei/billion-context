@@ -37,6 +37,7 @@ import {
     egressMaterializeState,
     egressMessageHighWater,
     EgressStateCorruptError,
+    EgressFullTableLoadError,
     type EgressOp,
     type EgressViewRow,
 } from "./egress-state.js";
@@ -3421,7 +3422,9 @@ export class UnifiedStore {
                 if (row.ts !== undefined) out[row.msgid] = row.ts;
             }
             return Object.keys(out).length > 0 ? out : null;
-        } catch {
+        } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+            if (err instanceof EgressFullTableLoadError) throw err;
             return null;
         }
     }

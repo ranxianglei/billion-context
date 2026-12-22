@@ -1097,8 +1097,28 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
  * every row, INSERT the view at pos 0..n-1. A view row with no I row in
  * the flow is a stray (the same condition the serving read's twin check
  * rejects) and throws. Runs inside the caller's transaction. Returns the
- * number of rows removed. */
+ * number of rows removed.
+ *
+ * 2026-12-23 owner ruling (#9130 — forcing function): ALWAYS throws
+ * EgressFullTableLoadError until the streaming rewrite lands — the two
+ * full egress_flow scans are forbidden. Original implementation preserved
+ * below as egressMaterializeStateLegacy (unused). */
 export function egressMaterializeState(db: SqliteDatabase, sessionId: string, view: EgressViewRow[], nowMs: number): number {
+    // 2026-12-23 owner ruling (#9130 — forcing function): this materialization
+    // needs TWO full scans of egress_flow (the I/U op_seq pass and the
+    // I-payload pass — payload is the heavy column), loading the session's
+    // whole flow into memory. Forbidden until the incremental/streaming
+    // materialization rewrite lands — stream or page instead. The original
+    // implementation is preserved below (unused) per #9127's "the old machinery
+    // stays until it is replaced or deleted then". Do not "fix" the red by
+    // reverting; the fix is the streaming rewrite.
+    throw new EgressFullTableLoadError(sessionId, "egressMaterializeState (full egress_flow scan: I/U op_seq pass + I payload pass)");
+}
+
+/** Original implementation — unused pending the streaming rewrite (#9130).
+ *  Never call this from the egress-on path; the public entry above is the
+ *  only sanctioned one and it hard-fails. */
+function egressMaterializeStateLegacy(db: SqliteDatabase, sessionId: string, view: EgressViewRow[], nowMs: number): number {
     const iRids = new Set<number>();
     // #8949: the BIRTH (I) payload per rid — the state snapshot copies it
     // verbatim into egress_state.payload (the flow's op metadata, unfiltered).
