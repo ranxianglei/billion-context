@@ -33,6 +33,7 @@ import {
     stampEgressOpCitations,
     assertEgressCitationInvariant,
     EgressInvariantFaultError,
+    isEgressRecordingFault,
     LEADING_ACP_TAG_RE,
     type EgressOpLogStore,
     type EgressSourceMsg,
@@ -390,22 +391,32 @@ test("#8856-15: an invariant fault from the reply-record path PROPAGATES (rethro
     );
 });
 
-test("#8856-16: a NON-assertion append failure still degrades to warn + false (best-effort contract kept; only the owner's assertion is hard)", () => {
+test("#8856-16: a NON-assertion append failure in eg mode is MARKED and RETHROWN — the old best-effort warn+false is now non-eg only (rule 0 — 兜底移除, owner ruling 'eg mode: failure is failure', #9061 batch-3)", () => {
     const st = openStore();
     const sid = "s-8856-degrade";
     turn(st, sid, [M("r1", "question")]);
     const spy = Object.create(st) as EgressOpLogStore;
     spy.egressAppendTurn = () => {
-        throw new Error("simulated: concurrent write");
+        // a GENERIC (non-assertion, non-CAS) append failure — e.g. disk busy /
+        // transient I/O. NOT an EgressInvariantFaultError (the owner's hard
+        // assertion, #8856-15) and NOT an EgressConcurrentWriteError (the #8970
+        // benign CAS guard, exempted in both modes).
+        throw new Error("simulated: transient append failure");
     };
     const lines: Array<[string, string]> = [];
     const log = (level: string, msg: string) => { lines.push([level, msg]); };
     const reply = [{ id: "r2", role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
-    const ok = recordEgressReply(sid, reply, log, spy);
-    assert.equal(ok, false, "best-effort: a non-assertion failure returns false, the response is never blocked by bookkeeping");
+    let threw: unknown;
+    try {
+        recordEgressReply(sid, reply, log, spy);
+    } catch (e) {
+        threw = e;
+    }
+    assert.ok(threw !== undefined, "eg mode: a non-assertion append failure must rethrow (failure=failure) — the turn must not 'succeed' with a silently missing reply row; the old best-effort warn+false contract is non-eg only now");
+    assert.ok(isEgressRecordingFault(threw), "the rethrown fault is MARKED so every landing site attributes it to egress recording, never to upstream/transport");
     assert.ok(
-        lines.some(([level, msg]) => level === "warn" && msg.includes("reply record skipped")),
-        `a warn line explains the skip: ${JSON.stringify(lines)}`,
+        !lines.some(([level]) => level === "warn"),
+        "no degraded warn on the eg fault path — recordEgressReply throws for the caller (handoff-response.ts) to log the surfacing: " + JSON.stringify(lines),
     );
 });
 
