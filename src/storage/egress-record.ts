@@ -59,6 +59,7 @@ import { defaultCountTokens, thinkingTokenValue } from "../../kernel/src/tokeniz
 import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
+import { isResponsesTurnSeparatorId } from "../turn-separator.js";
 
 // #8908: fork children copy the parent's WHOLE flow (ruling 7439), so the
 // parent tail past the fork point sits in the child's egress state. The normal
@@ -372,6 +373,22 @@ function assertEgressOpsInvariants(
     // stays: accepted bytes are frozen except the system row (rid 0).
     // (Removed: fold-coverage / summary-carrier / compress-exchange / part-trim
     // / hidden-compress-residue exemptions + the EgressInvariantFaultError throw.)
+}
+
+// 2026-12-22 (owner ruling): full-duplicate-write assertion. Egress is
+// incremental by default, so ANY non-system row re-writing an already-accepted
+// rid is a full-mode fault. The armed U-gate above only inspects ops, so an
+// identical-bytes re-write (no U) slips past it; this closes that hole. Only the
+// system row is exempt — no other fallbacks (owner: 先红后修).
+function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[]): void {
+    const rids = new Set<number>();
+    for (const row of prev) if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid >= 1) rids.add(row.rid);
+    for (const row of next) {
+        if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
+        const hit = row.declaredRid !== undefined && rids.has(row.declaredRid) ? row.declaredRid
+            : row.rid !== undefined && rids.has(row.rid) ? row.rid : undefined;
+        if (hit !== undefined) throw new EgressInvariantFaultError(`full-duplicate write to existing ledger row rid ${hit} — egress is incremental by default; re-writing an accepted (frozen) rid is a full-mode fault`);
+    }
 }
 
 /** Constant msgid of the system block row (no hash — identity is the
@@ -1196,6 +1213,27 @@ export function recordEgressTurn(args: {
     // (client msgid pinned onto rows vs server rid). Row identity is the rid
     // alone now; buildEgressViewRows demotes hash ids to the "" sentinel.
     const next = buildEgressViewRows(conversation, systemText);
+    // #9121 (owner directive 2026-12-22): the flow table stores REAL HISTORY
+    // ONLY. The Responses ordering repair's turn separators (acp_turn_sep_*)
+    // are OUTBOUND-ONLY markers (src/turn-separator.ts: "exclude them
+    // everywhere coverage is stored or compared"); their ids are per-turn
+    // position numbers that reset to _1 every round, so recording them booked
+    // the same id under a fresh rid every turn — rid inflation, #9029
+    // collisions, ts drift. This seam is the one gate every REQUEST-
+    // conversation write funnels through (the generation-side direct appends
+    // — orphan bytes, res-tag mints, handoff batches — carry only
+    // server-produced output, which never contains separators): a separator
+    // row reaching here is a caller bug — throw loudly (rule 0, no silent
+    // booking), never write.
+    for (const row of next) {
+        if (isResponsesTurnSeparatorId(row.msgid)) {
+            throw new EgressInvariantFaultError(
+                `egress record refused: turn separator row ${row.msgid} reached the flow writer — ` +
+                `ordering separators are OUTBOUND-ONLY (src/turn-separator.ts); the caller must ` +
+                `strip them (withoutTurnSeparators) before recordEgressTurn (#9121)`,
+            );
+        }
+    }
     // #8953 identity-only reconcile: absorb a resend onto its ledger row by rid
     // ONLY (leading rid tag or r<rid> bytes.id, content as confirmation). An h_
     // id or an identity-less row is a hard fault — no content-guessing fallback.
@@ -1344,6 +1382,8 @@ export function recordEgressTurn(args: {
         // in the gate body), and the gate's system-U exemption now keys on
         // the sentinel rid 0 instead of the msgid constant.
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids);
+        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
+        assertNoFullDuplicateWrites(prev, next);
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
@@ -1436,8 +1476,8 @@ export function appendEgressTurnBatch(args: {
         return stamped;
     }
     // The block batch is computed BEFORE the write so plan and write ride
-    // the same fold transaction. #9052: the snapshots read the kernel's
-    // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+    // the same fold transaction. #9120: the snapshots read the kernel's
+    // proven coverage intervals (block.coveredRanges) — no id parsing.
     const foldPlan = computeFoldBlockPlan(store, sessionId, ledger);
     if (ops.length === 0 && foldPlan === null) return prev;
     if (foldPlan === undefined) {
@@ -1670,9 +1710,9 @@ function computeFoldBlockPlan(
     // self-heals next turn" degrade. A block ledger that cannot be read/diffed is
     // a bug — propagate loudly instead of silently dropping the block plane.
     // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
-    // an existing block CARRIES its stored startSeq/endSeq forward; only
-    // a fresh block (I) resolves. #9052: resolution reads the kernel's
-    // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+    // an existing block CARRIES its stored coveredRanges forward; only
+    // a fresh block (I) resolves. #9120: resolution reads the kernel's
+    // proven coverage intervals (block.coveredRanges) — no id parsing.
     const prev = store.egressBlockView(sessionId);
     const current = buildEgressBlockSnapshots(ledger, prev);
     const ops = diffBlockSet(prev, current);
@@ -1700,9 +1740,9 @@ function ledgerEgressBlocks(
     if (typeof store.egressBlockView !== "function" || typeof store.egressBlockAppendOps !== "function") return;
     try {
         // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
-        // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves. #9052: resolution reads the kernel's
-        // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+        // an existing block CARRIES its stored coveredRanges forward; only
+        // a fresh block (I) resolves. #9120: resolution reads the kernel's
+        // proven coverage intervals (block.coveredRanges) — no id parsing.
         const prev = store.egressBlockView(sessionId);
         const current = buildEgressBlockSnapshots(ledger, prev);
         const ops = diffBlockSet(prev, current);

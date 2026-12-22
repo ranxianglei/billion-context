@@ -15,6 +15,7 @@ import { renderAnchorTag } from "./server/egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
+import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
@@ -1592,7 +1593,7 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
  *  from. Last resort after the raw snapshot and the raw-tail
  *  reconstruction, so sessions where those still work keep today's
  *  behavior. */
-function egressOpLogSource(session: Session): CoreMessage[] | null {
+export function egressOpLogSource(session: Session): CoreMessage[] | null {
     if (session.metadata.egressAuthority !== true) return null;
     const st = getStore().egressOpLogStore();
     if (!st) return null;
@@ -1634,7 +1635,11 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     // (kernel ccr: "no ref is ever assigned"), so it has NO r<rid> entry in byRaw. Keep it
     // beside the ref-backed rows, else a folded parent loses its summary on the fork
     // identity path (the carrier row would be filtered out and the fold invisible to fork).
-    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
+    // #9121: legacy ledgers may carry acp_turn_sep_* rows (booked before the
+    // flow writer refused them). They are OUTBOUND-ONLY artifacts — drop them
+    // at the source so every consumer (fold/fork/compress) replays a clean
+    // conversation and the fold's full diff force-retires the stale rows.
+    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
     if (conversation.length === 0) return null;
     const rebuilt = rebuildCoreFromLog(conversation);
     if (!rebuilt) return null;
@@ -2881,9 +2886,10 @@ export async function handlePluginTool(
                     // flow's STRUCTURED rid at source (stampFlowNumbers) — the
                     // kernel attests the fold block from those stamps, no table
                     // and no id parsing.
-                    const foldMessages = foldSrc;
+                    // #9121: egressOpLogSource already drops legacy acp_turn_sep_*
+                    // rows at the source, so foldSrc is a clean replay.
                     const turn = deps.core.processTurn({
-                        messages: foldMessages,
+                        messages: foldSrc,
                         state: session.state,
                         config: ccrLoopConfig(session, effectiveConfig(session, deps.config)),
                         tokenCount: statusInputBaseline(session),

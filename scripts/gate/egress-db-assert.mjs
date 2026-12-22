@@ -124,29 +124,39 @@ record(
   );
 }
 
-// ---- block payload: coords must join the flow -----------------------------
+// ---- block payload: coveredRanges must be well-formed and join the flow ----
 {
+  // #9120: coverage is the kernel's multi-interval rid proof — the payload
+  // carries `coveredRanges` (an array of {start,end} rid intervals), not
+  // the retired startSeq/endSeq span + startMsgid/endMsgid bounds. An
+  // unproven fold legitimately carries [] — well-formed, nothing to join.
+  const ridSet = new Set(flowRows.map((x) => x.rid).filter((x) => x !== null));
   let bad = 0, badIds = [];
   for (const r of blockFlow) {
     if (r.row_type !== "I" || r.block_id === "b0") continue;
     let p;
     try { p = JSON.parse(r.payload); } catch { bad++; badIds.push(`${r.block_id}:payload-not-json`); continue; }
-    if (typeof p.startSeq !== "number" || typeof p.endSeq !== "number" || p.startSeq <= 0 || p.endSeq < p.startSeq) {
-      bad++; badIds.push(`${r.block_id}:startSeq=${p.startSeq}/endSeq=${p.endSeq}`);
+    if (!Array.isArray(p.coveredRanges)) {
+      bad++; badIds.push(`${r.block_id}:coveredRanges-missing`);
       continue;
     }
-    // every coord in [startSeq..endSeq] must resolve to a real flow rid,
-    // and the endpoint msgids must be flow rows of that element.
-    const ridSet = new Set(flowRows.map((x) => x.rid).filter((x) => x !== null));
-    const flowMsgs = new Set(flowRows.map((x) => x.msgid));
-    for (let rid = p.startSeq; rid <= p.endSeq; rid++) {
-      if (!ridSet.has(rid)) { bad++; badIds.push(`${r.block_id}:rid ${rid} not in flow`); break; }
+    let blockBad = false;
+    for (const iv of p.coveredRanges) {
+      if (typeof iv?.start !== "number" || typeof iv?.end !== "number"
+          || iv.start <= 0 || iv.end < iv.start) {
+        bad++; blockBad = true;
+        badIds.push(`${r.block_id}:range ${iv?.start}/${iv?.end}`);
+        break;
+      }
+      // every rid of every interval must resolve to a real flow row
+      for (let rid = iv.start; rid <= iv.end; rid++) {
+        if (!ridSet.has(rid)) { bad++; blockBad = true; badIds.push(`${r.block_id}:rid ${rid} not in flow`); break; }
+      }
+      if (blockBad) break;
     }
-    if (p.startMsgid && !flowMsgs.has(p.startMsgid.split("#")[0])) { bad++; badIds.push(`${r.block_id}:startMsgid ${p.startMsgid} unknown`); }
-    if (p.endMsgid && !flowMsgs.has(p.endMsgid.split("#")[0])) { bad++; badIds.push(`${r.block_id}:endMsgid ${p.endMsgid} unknown`); }
   }
   record(
-    "block I rows: startSeq/endSeq > 0 and join real flow rids/msgids (#8098 shape)",
+    "block I rows: coveredRanges well-formed and join real flow rids (#9120 shape)",
     bad === 0,
     bad === 0 ? `checked ${bornBlocks.length} I rows` : badIds.slice(0, 4).join(" ; "),
   );

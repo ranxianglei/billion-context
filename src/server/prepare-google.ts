@@ -51,6 +51,7 @@ import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type In
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { EgressFullTableLoadError } from "../storage/egress-state.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
@@ -570,7 +571,9 @@ export async function prepareGoogle(
                     baseSeq: egressAuth?.baseSeq ?? 0,
                     // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
                     incrementalResend: incrView !== undefined,
-                    conversation: laneCoreForRecord,
+                    // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
+                    // through this lane must not re-book them (the record seam would fault).
+                    conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: googleOutboundSystem ?? googleClientSystem,
                     log,
                     blockLedger: egressBlockLedgerFor(session),

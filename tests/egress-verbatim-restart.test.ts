@@ -245,10 +245,7 @@ test("#8312-R3: a pre-#8312 row (no `block` field) still reads without throwing 
             blockId: "legacy1",
             snapshot: {
                 tier: 1,
-                startMsgid: "m1",
-                startSeq: 1,
-                endMsgid: "m2",
-                endSeq: 2,
+                coveredRanges: [{ start: 1, end: 2 }],
                 supersedesBlockId: null,
                 active: true,
                 reaped: false,
@@ -276,6 +273,90 @@ test("#8312-R3: a pre-#8312 row (no `block` field) still reads without throwing 
         // The legacy path's known artifacts (documented, not fixed for old rows):
         assert.equal(blocks[0].topic, undefined, "legacy rows keep topic:undefined (pre-GA, drop-rebuilt)");
         assert.equal(blocks[0].generation, 1, "legacy rows fabricate generation:1 (pre-GA, drop-rebuilt)");
+    } finally {
+        close(H);
+    }
+});
+
+test("#9120-R1: a pre-#9120 row (startSeq/endSeq span, no coveredRanges) reads via the compat shim", () => {
+    const H = open();
+    try {
+        const S = "s-restart-legacy-span";
+        // An OLD-shape snapshot as stored before #9120 — a single span plus
+        // msgid coords, no coveredRanges. parseSnapshot's shim lifts
+        // startSeq/endSeq into the one-interval form; the msgid coords are
+        // ignored (retired, not migrated).
+        const legacy = {
+            type: "I",
+            blockId: "legacy-span",
+            snapshot: {
+                tier: 1,
+                startMsgid: "m1",
+                startSeq: 1,
+                endMsgid: "m2",
+                endSeq: 2,
+                supersedesBlockId: null,
+                active: true,
+                reaped: false,
+                one: null,
+                full: JSON.stringify({ text: "legacy span full", count: 1 }),
+                summaryText: "legacy span summary",
+                runId: "run-old-span",
+                effectiveMessageIds: ["m1", "m2"],
+                directMessageIds: ["m1", "m2"],
+                directBlockIds: [],
+                compressedTokens: 10,
+                createdAt: 500,
+                survivedCount: 0,
+                generation: null,
+            },
+        } as unknown as EgressBlockOp;
+        egressBlockAppend(H.db, S, [legacy], JSON.stringify({ blocks: [] }), now);
+        const { blocks } = restart(H, S);
+        assert.equal(blocks.length, 1, "the legacy-span row rebuilds");
+        assert.deepEqual(blocks[0].coveredRanges, [{ start: 1, end: 2 }], "the old single span lifts into the multi-interval form");
+    } finally {
+        close(H);
+    }
+});
+
+test("#9120-R2: an unproven legacy row (startSeq/endSeq 0/0, no coveredRanges) reads as [] — no phantom claim", () => {
+    const H = open();
+    try {
+        const S = "s-restart-unproven";
+        // The honest "unproven fold" shape stored before #9120: no coveredRanges
+        // and the 0/0 sentinel span. The shim must NOT lift 0/0 into a
+        // [{start:0,end:0}] phantom claim — the docs (deprecations,
+        // egress-block-flow) promise "a 0/0 row reads as []".
+        const unproven = {
+            type: "I",
+            blockId: "unproven-span",
+            snapshot: {
+                tier: 1,
+                startMsgid: null,
+                startSeq: 0,
+                endMsgid: null,
+                endSeq: 0,
+                supersedesBlockId: null,
+                active: true,
+                reaped: false,
+                one: null,
+                full: JSON.stringify({ text: "unproven full", count: 1 }),
+                summaryText: "unproven summary",
+                runId: "run-unproven",
+                effectiveMessageIds: [],
+                directMessageIds: [],
+                directBlockIds: [],
+                compressedTokens: 10,
+                createdAt: 500,
+                survivedCount: 0,
+                generation: null,
+            },
+        } as unknown as EgressBlockOp;
+        egressBlockAppend(H.db, S, [unproven], JSON.stringify({ blocks: [] }), now);
+        const { blocks } = restart(H, S);
+        assert.equal(blocks.length, 1, "the unproven row rebuilds");
+        assert.deepEqual(blocks[0].coveredRanges, [], "0/0 reads as [] — no phantom coverage claim");
     } finally {
         close(H);
     }

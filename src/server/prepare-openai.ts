@@ -55,6 +55,7 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { featureEnabled } from "../rollout.js";
 import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 // Structural mirror of egress-record.ts's EgressSourceMsg (kept private
 // there by the unused-export gate): the recording seam only reads this shape.
 interface EgressRecordSourceMsg {
@@ -870,7 +871,9 @@ export async function prepareOpenai(
                         sessionId,
                         prev: egressBaseRows ?? undefined,
                         baseSeq: egressBaseSeq,
-                        conversation: egressMessages,
+                        // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
+                        // through this lane must not re-book them (the record seam would fault).
+                        conversation: withoutTurnSeparators(egressMessages),
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),
@@ -1219,26 +1222,28 @@ export async function prepareOpenai(
         try {
             const st = getStore().egressOpLogStore();
             if (st) {
+                // #8949: never record UNSTAMPED codec output. On the egress
+                // plane its ids are the "" birth handle; if the kernel
+                // transform failed (processedMessages empty) and the primary
+                // never set egressRecordSource, the old fallback would
+                // persist "" bytes.id into the ledger — a row with no server
+                // identity to bind back by. Stamp them to the server-issued
+                // r<rid> with the SAME prospective diff the primary uses, so
+                // the ledger only ever sees r<rid>. (isServerIdMigrationU
+                // accepting ""/placeholder/h_ oldId is the backstop.) No-op
+                // when the plane is off.
+                // #9121: turn separators are OUTBOUND-ONLY (see the primary record above).
+                const tailConversation = withoutTurnSeparators([...(egressRecordSource ??
+                    (processedMessages.length > 0
+                        ? processedMessages
+                        : stampEgressRids(st, sessionId, originalMessages, openaiOutboundSystem ?? openaiSystemText, { incrementalResend: incrView !== undefined })))]);
                 const tailRecorded = recordEgressTurn({
                     store: st,
                     sessionId,
                     prev: egressBaseRows ?? undefined,
                     baseSeq: egressBaseSeq,
-                    // #8949: never record UNSTAMPED codec output. On the egress
-                    // plane its ids are the "" birth handle; if the kernel
-                    // transform failed (processedMessages empty) and the primary
-                    // never set egressRecordSource, the old fallback would
-                    // persist "" bytes.id into the ledger — a row with no server
-                    // identity to bind back by. Stamp them to the server-issued
-                    // r<rid> with the SAME prospective diff the primary uses, so
-                    // the ledger only ever sees r<rid>. (isServerIdMigrationU
-                    // accepting ""/placeholder/h_ oldId is the backstop.) No-op
-                    // when the plane is off.
-                    conversation:
-                        egressRecordSource ??
-                        (processedMessages.length > 0
-                            ? processedMessages
-                            : stampEgressRids(st, sessionId, originalMessages, openaiOutboundSystem ?? openaiSystemText, { incrementalResend: incrView !== undefined })),                    systemText: openaiOutboundSystem ?? openaiSystemText,
+                    conversation: tailConversation,
+                    systemText: openaiOutboundSystem ?? openaiSystemText,
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,

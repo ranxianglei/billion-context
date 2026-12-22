@@ -128,7 +128,7 @@ function closeStore(store: SessionStoreType, dir: string, db: Db | null): void {
 }
 
 /** A kernel-shaped compression block (only the fields the save/ingest seam reads). */
-const mkBlock = (blockId: string, startSeq: number, endSeq: number, eff: string[]): never =>
+const mkBlock = (blockId: string, start: number, end: number, eff: string[]): never =>
     ({
         blockId,
         runId: `run-${blockId}`,
@@ -142,8 +142,7 @@ const mkBlock = (blockId: string, startSeq: number, endSeq: number, eff: string[
         survivedCount: 0,
         generation: "young",
         active: true,
-        startSeq,
-        endSeq,
+        coveredRanges: [{ start, end }],
     }) as never;
 
 const bm = (id: string, extra: Record<string, unknown> = {}): BiliMessage =>
@@ -194,10 +193,9 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
             tokenCountSource: "usage",
         }).messages;
         assert.equal(folded.length, 50, "80 - 31 + 1 summary");
-        const blk = (ctx.session.state.blocks as { active?: boolean; startSeq?: number; endSeq?: number }[]).filter((b) => b.active)[0];
+        const blk = (ctx.session.state.blocks as { active?: boolean; coveredRanges?: Array<{ start: number; end: number }> }[]).filter((b) => b.active)[0];
         assert.ok(blk, "an active block exists after the fold");
-        assert.equal(blk.startSeq, 10, "block startSeq = flow rid of r10 (m00010)");
-        assert.equal(blk.endSeq, 40, "block endSeq = flow rid of r40 (m00040)");
+        assert.deepEqual(blk.coveredRanges, [{ start: 10, end: 40 }], "the block's covered ranges = flow rids r10..r40 (m00010..m00040)");
 
         // --- (3) the flow bytes never carry a stamp
         // #8908: recording the FOLDED view is the compress-fold booking — the

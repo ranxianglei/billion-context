@@ -60,10 +60,7 @@ function close(h: Harness): void {
 
 const snap = (over: Partial<EgressBlockSnapshot> = {}): EgressBlockSnapshot => ({
     tier: 1,
-    startMsgid: "m00001",
-    startSeq: 1,
-    endMsgid: "m00005",
-    endSeq: 5,
+    coveredRanges: [{ start: 1, end: 5 }],
     supersedesBlockId: null,
     active: true,
     reaped: false,
@@ -78,7 +75,7 @@ test("replay determinism: I/U op sequence → same block set", () => {
         const S = "sess-1";
         egressBlockAppend(H.db, S, [
             { type: "I", blockId: "b1", snapshot: snap() },
-            { type: "I", blockId: "b2", snapshot: snap({ tier: 2, startMsgid: "m00006", startSeq: 6, endMsgid: "m00010", endSeq: 10 }) },
+            { type: "I", blockId: "b2", snapshot: snap({ tier: 2, coveredRanges: [{ start: 6, end: 10 }] }) },
         ], null, 1_000);
         egressBlockAppend(H.db, S, [
             { type: "U", blockId: "b1", snapshot: snap({ active: false, supersedesBlockId: "b2" }) },
