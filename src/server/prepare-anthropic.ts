@@ -448,6 +448,21 @@ export async function prepareAnthropic(
                 }
             }
         }
+        // #9093: STAMP THE CLIENT VIEW before its kernel-side consumers. On
+        // the egress plane the codec mints "" ids (identity deferred to the
+        // server stamp, #8949) — but the stamp only ever reached the RENDER
+        // view, leaving prepared.originalMessages id-less: preflight folds
+        // against it, the kernel's ref allocator skips id-less rows
+        // (refs.ts assignRefs), so an over-window session had NO refs to
+        // nominate a fold range over and the fold was silently skipped. Stamp
+        // here — AFTER the authority swap (existing rows already carry their
+        // flow rid; the by-rid bind makes this rebind idempotent and never
+        // re-mints; stamping BEFORE the swap would make the swap see server
+        // rids on brand-new client rows), BEFORE the snapshot render — so
+        // originalMessages / renderMsgs / preflight share ONE number space.
+        // Off-plane (or store unavailable) this returns the same reference.
+        msgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined, { incrementalResend: incrView !== undefined });
+        originalMessages = msgs;
         // #3756 snapshot render: outbound prefix from the unified transcript
         // (fold-time ids, immune to identity re-mints); live tail keeps the
         // client's bytes. No-op when the lane is inactive/degraded; the

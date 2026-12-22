@@ -2,8 +2,16 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 process.env.NODE_ENV = "test";
+// #9093: the egress plane's rid authority is the oplog store (the unified
+// sidecar); plane-ON requests need it live or every stamp is a no-op and the
+// kernel skips id-less rows. Explicit hermetic pin — same pattern as
+// tests/server-issued-identity.test.ts.
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
@@ -84,7 +92,11 @@ function seedEvidence(sessionId: string, upstreamPort: number): void {
 }
 
 function startProxy(upstreamPort: number, models: Record<string, { context: number }>): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    // #9093: enabled:false leaves the sidecar (and egressOpLogStore()) NULL —
+    // an unsupported plane-ON posture no stamp can serve. Throwaway-dir real
+    // store, the established egress-test pattern.
+    const storeRoot = mkdtempSync(path.join(tmpdir(), "bili-9093-store-"));
+    _setStoreForTest(new SessionStore({ dir: path.join(storeRoot, "sessions"), enabled: true, debounceMs: 15 }));
     setRegistryForTest({});
     return startServer({
         port: 0,
