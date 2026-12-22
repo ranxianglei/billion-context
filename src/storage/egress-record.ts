@@ -112,6 +112,25 @@ export class EgressInvariantFaultError extends Error {
     }
 }
 
+// 2026-12-22 (rule 0 — no-fallback discipline, owner ruling "eg mode: failure is
+// failure", #9061 batch-3): eg-mode egress RECORDING faults are rethrown loudly by
+// the save() capture path (handoff-response.ts) and every downstream hop rethrows
+// (plugin streaming pipe, relay headerless catch, server funnel). Landing sites
+// must attribute such a fault correctly ("egress recording failed") instead of
+// misreading it as an upstream/transport error. The throw site marks the error with
+// a WeakSet tag (no property pollution, identity survives rethrows); landing sites
+// check the tag. Only eg-mode faults are marked, so non-eg behavior is untouched.
+const egressRecordingFaults = new WeakSet<object>();
+export function markEgressRecordingFault(err: unknown): void {
+    if (err !== null && (typeof err === "object" || typeof err === "function")) {
+        egressRecordingFaults.add(err as object);
+    }
+}
+export function isEgressRecordingFault(err: unknown): boolean {
+    return err !== null && (typeof err === "object" || typeof err === "function")
+        && egressRecordingFaults.has(err as object);
+}
+
 // One warn per (session, element) for the D-gate's part-trim exemption
 // (T1 review finding 9).
 const EGRESS_PARTTRIM_LOGGED = new Set<string>();

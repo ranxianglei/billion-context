@@ -8,7 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
+import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
@@ -4626,6 +4626,14 @@ export async function pipePluginChatWithStrip(
         // as "upstream read failed" and would send an in-band truncation signal).
         // The top-level handler answers the fault loudly instead.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
+        // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
+        // rethrow it (same rule as the citation-tag assertion above) so the top-level
+        // handler answers it loudly, instead of falling into the "upstream read
+        // failed" branch below which would misattribute a recording failure as a
+        // transport error and emit a truncation signal. Marked at the save() throw
+        // site, so only egress faults land here.
+        if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: the partial output of an aborted turn never reports usage — record the pre-abort anchor so the first nudge decision after resume can absorb that debt.
@@ -5971,6 +5979,13 @@ export async function pipePluginResponsesWithStrip(
         // #8856 (review P1-1): same rule as the chat pipe — the owner's
         // citation-tag assertion is a hard fault, never an upstream-read failure.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
+        // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
+        // rethrow it (same rule as the citation-tag assertion above) so the top-level
+        // handler answers it loudly, instead of the "upstream read failed" branch
+        // below misattributing it as a transport error. Marked at the save() throw
+        // site, so only egress faults land here.
+        if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
         if (res.destroyed || res.writableEnded) {
             log?.("client aborted mid-stream");
             // #5293: same as the chat lane — record the pre-abort anchor for the post-resume re-anchor.

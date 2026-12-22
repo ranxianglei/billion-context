@@ -7,8 +7,8 @@ import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/inge
 import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, EgressStateCorruptError, appendEgressTurnBatch, mintEgressResTag } from "../storage/egress-record.js";
-import type { EgressViewRow } from "../storage/egress-state.js";
+import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, EgressStateCorruptError, appendEgressTurnBatch, mintEgressResTag, markEgressRecordingFault } from "../storage/egress-record.js";
+import { EgressConcurrentWriteError, type EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { renderAnchorTag } from "./egress-anchor.js";
@@ -668,8 +668,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 }
                 dirty = false;
             } catch (err) {
-                // egress recording is best-effort (shadow lane, zero impact):
-                // a store or write failure must never break the reply path.
+                // egress recording is best-effort in non-eg mode (shadow lane,
+                // zero impact): a store or write failure must never break the
+                // reply path. In eg mode that is REVERSED — a recording failure is
+                // a hard fault (owner ruling "failure is failure", #9061 batch-3),
+                // see the eg-mode block below.
                 // #8856 (review P1): EXCEPT the owner's citation-tag assertion —
                 // a contract violation is a loud fault, never a silent skip
                 // (same rule as recordEgressReply / recordEgressTurnSafely).
@@ -682,6 +685,27 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // (review A P1-1: observability must not regress on a loud fault).
                 if (err instanceof EgressInvariantFaultError) {
                     loggerLog("error", `[egress] reply capture FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
+                    throw err;
+                }
+                // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is
+                // failure", #9061 batch-3): in eg mode a reply-recording failure is
+                // a hard fault — mark + rethrow so the top-level funnel answers 5xx
+                // (JSON path) or the streaming pipe surfaces it (streaming path),
+                // instead of degrading to a warn and letting the turn "succeed" with
+                // a missing reply row. Marked so downstream landing sites attribute
+                // it to egress recording, never to an upstream/transport error.
+                // Non-eg keeps the best-effort warn below (shadow lane, out of scope).
+                //
+                // EXCEPTION — EgressConcurrentWriteError is NOT a recording failure:
+                // it is the #8970 deferred-booking CAS guard refusing a stale turn
+                // (a concurrent writer won the flush). The loser books nothing by
+                // design and its dangling wire tag self-heals via the client's echo
+                // re-record (egress-deferred-booking-8970.test.ts:204). Throwing it
+                // would fail an already-answered turn and break that contract, so it
+                // falls through to the suppress-and-warn path in BOTH modes.
+                if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) {
+                    markEgressRecordingFault(err);
+                    loggerLog("error", `[egress] reply capture FAILED (session=${session.id}) — surfacing, NOT degrading: ${err instanceof Error ? err.message : String(err)}`);
                     throw err;
                 }
                 // #8920 (review MEDIUM-1): non-invariant failures (transient DB
@@ -831,7 +855,16 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                     // in eg mode a reply-recording failure is loud (no best-effort
                     // swallow). Non-eg keeps the legacy best-effort path — logged,
                     // not silent (#9072-L8).
-                    if (egressPlaneGateOn()) throw err;
+                    // Marked so the landing sites (relay/plugin) attribute it to
+                    // egress recording, never to an upstream error (#9061 batch-3).
+                    // Log BEFORE rethrowing: once the reply stream is flushed the
+                    // funnel just ends the response, so without this line the fault
+                    // would be silent end to end (same rule as the capture path).
+                    if (egressPlaneGateOn()) {
+                        markEgressRecordingFault(err);
+                        loggerLog("error", `[egress] reply record fallback FAILED (session=${session.id}) — surfacing, NOT degrading: ${err instanceof Error ? err.message : String(err)}`);
+                        throw err;
+                    }
                     // #9072-L8: best-effort, but NOT silent — this return-time
                     // fallback only runs when the capture pass recorded nothing,
                     // so a failure here loses this reply from the ledger on the
