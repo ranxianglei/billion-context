@@ -59,7 +59,7 @@ function seedTurn(ctx: Ctx, head: Array<[string, string]>, tailN = 5): void {
     const turns = [...head, ...Array.from({ length: tailN }, (_, i): [string, string] => [i % 2 === 0 ? "user" : "assistant", `recent ${i}`])];
     const msgs: CoreMessage[] = turns.map(([role, text], i) => ({ id: `raw${i}`, role: role as "user" | "assistant", contentType: "text", text }));
     ctx.messages = msgs;
-    ctx.session.state.messageRefs = assignRefs(msgs, { existing: emptyRefMap(), nextIndex: 0 }).map;
+    ctx.session.state.messageRefs = assignRefs(msgs, { existing: emptyRefMap(), nextIndex: 0, egressPlaneOn: false }).map;
     ctx.config.preserveRecentMessages = 0;
     ctx.config.preserveRecentTokens = 0;
     ctx.config.compress.minCompressRange = 0;

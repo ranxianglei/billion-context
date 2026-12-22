@@ -43,7 +43,7 @@ function makeCtx(preserveRecentMessages: number): Ctx {
         log: (m: string) => { logs.push(m); },
         logs,
     };
-    ctx.session.state.messageRefs = assignRefs(MESSAGES, { existing: emptyRefMap(), nextIndex: 0 }).map;
+    ctx.session.state.messageRefs = assignRefs(MESSAGES, { existing: emptyRefMap(), nextIndex: 0, egressPlaneOn: false }).map;
     return ctx;
 }
 
@@ -92,7 +92,7 @@ test("#5558: replaying an already-covered range -> ext lane reports the covering
 test("#5558: a genuinely uncompressible range (too small) keeps the refused receipt", async () => {
     const ctx = makeCtx(5);
     ctx.messages = [{ id: "rawA", role: "user", text: "hi" }] as unknown as CoreMessage[];
-    ctx.session.state.messageRefs = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 }).map;
+    ctx.session.state.messageRefs = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0, egressPlaneOn: false }).map;
     withExternalSummary(ctx, 5);
     const res = await applyConfiguredCompression({ content: [{ startId: "m00001", endId: "m00001", summary: "hint" }] }, ctx);
     assert.equal(res.outcome, "refused", `genuine kernel error must stay refused: ${res.text}`);

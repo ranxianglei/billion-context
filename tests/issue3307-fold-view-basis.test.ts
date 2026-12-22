@@ -66,7 +66,7 @@ function totalTokens(msgs: CoreMessage[]): number {
 function makeCtx(raw: CoreMessage[], live: CoreMessage[]): Ctx {
     const logs: string[] = [];
     const session = makeSession();
-    const res = assignRefs(raw, { existing: emptyRefMap(), nextIndex: 0 });
+    const res = assignRefs(raw, { existing: emptyRefMap(), nextIndex: 0, egressPlaneOn: false });
     session.state.messageRefs = res.map;
     return {
         core: createCore(),

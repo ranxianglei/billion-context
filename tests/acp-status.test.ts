@@ -44,7 +44,10 @@ function makeCtx(messages: CoreMessage[]): {
 }
 
 function withRefs(ctx: ReturnType<typeof makeCtx>): ReturnType<typeof makeCtx> {
-    const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 });
+    // #9062: block coverage keys on the rid interval (CoreMessage.ledgerSeq).
+    // Pass egressPlaneOn:false so assignRefs stamps ledgerSeq = ref position,
+    // exactly as the production off-plane lane does (refs.ts counter path).
+    const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0, egressPlaneOn: false });
     ctx.session.state.messageRefs = res.map;
     return ctx;
 }

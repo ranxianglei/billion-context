@@ -123,7 +123,7 @@ test("#1733 end-to-end: kernel applyCompression + prune + patch yields protocol-
     config.compress.minCompressRange = 1;
     config.compress.minSummaryLength = 1;
     const state = createInitialState();
-    state.messageRefs = assignRefs(projection.msgs, { existing: emptyRefMap(), nextIndex: 0 }).map;
+    state.messageRefs = assignRefs(projection.msgs, { existing: emptyRefMap(), nextIndex: 0, egressPlaneOn: false }).map;
     const coveredCoreIds: string[] = [];
     for (const slot of projection.layout) {
         const text = firstText(slot.original);

@@ -54,7 +54,7 @@ function makeCtx(messages: CoreMessage[], overrides?: Record<string, unknown>): 
 }
 
 function withRefs(ctx: Ctx): Ctx {
-    const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 });
+    const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0, egressPlaneOn: false });
     ctx.session.state.messageRefs = res.map;
     return ctx;
 }

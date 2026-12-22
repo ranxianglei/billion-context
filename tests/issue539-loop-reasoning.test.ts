@@ -180,7 +180,7 @@ test("#539 compress-variant: current-round reasoning_content survives hideConsum
     // The loop does not run the kernel ref-assignment pipeline (in production the
     // proxy populates refs before the loop; processTurn alone left no usable map)
     // — mirror tests/loop-compress.test.ts withRefs so the compress range resolves.
-    session.state.messageRefs = assignRefs(processed, { existing: emptyRefMap(), nextIndex: 0 }).map;
+    session.state.messageRefs = assignRefs(processed, { existing: emptyRefMap(), nextIndex: 0, egressPlaneOn: false }).map;
     try {
         const adapter = createOpenaiAdapter(body, systemText);
         const ctx = {

@@ -232,7 +232,7 @@ function bigText(n: number): string {
 // runs processTurn once per client turn, BEFORE the loop). To create a REAL block,
 // the ref map must be pre-populated — otherwise resolveBoundaries finds nothing.
 function withRefs(ctx: ReturnType<typeof makeCtx>): ReturnType<typeof makeCtx> {
-    const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0 });
+    const res = assignRefs(ctx.messages, { existing: emptyRefMap(), nextIndex: 0, egressPlaneOn: false });
     ctx.session.state.messageRefs = res.map;
     return ctx;
 }

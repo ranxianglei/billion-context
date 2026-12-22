@@ -27,7 +27,7 @@ function makeCtx(count: number, preserveRecentMessages = 5): RewriteCtx {
         text: `Synthetic message ${i + 1}. ` + "x".repeat(6000),
     }));
     const session = getSession(`compress-recovery-${randomUUID()}`);
-    session.state.messageRefs = assignRefs(messages, { existing: emptyRefMap(), nextIndex: 0 }).map;
+    session.state.messageRefs = assignRefs(messages, { existing: emptyRefMap(), nextIndex: 0, egressPlaneOn: false }).map;
     // #7318: legacy recommendation tail (default is now OFF).
     storeUnpromptedGate(session, { nudgeInjected: false, requireNudge: false, requireRecommendation: false, postComPressTail: true });
     return {
