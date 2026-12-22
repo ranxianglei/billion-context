@@ -440,6 +440,17 @@ export async function prepareResponses(
                 incomingMsgIds = wireIds;
                 wireNative = true;
                 log("info", `[${sessionId}] responses wire-native: lifted ${wireIds.length} stable input[].id(s) — host identity, not content-hash`);
+            } else if (Array.isArray(parsed.input)) {
+                let any_wire_id = false;
+                for (const item of parsed.input) {
+                    if (item !== null && typeof item === "object" && typeof (item as { id?: unknown }).id === "string" && (item as { id: string }).id.length > 0) {
+                        any_wire_id = true;
+                        break;
+                    }
+                }
+                if (any_wire_id) {
+                    log("warn", `[${sessionId}] responses wire-native: degraded to content-hash despite wire ids present (input=${parsed.input.length}, msgs=${msgs.length})`);
+                }
             }
         }
         // #6181 2×2: stamp the M2 seqs carrier onto the converted array

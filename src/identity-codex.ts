@@ -31,6 +31,7 @@
 // id → undefined → the WHOLE turn degrades to content-derived h_. Never a
 // partial pin; bili never rewrites an upstream id.
 
+import { createHash } from "node:crypto";
 import type { BiliMessage } from "acp-kernel/wire";
 import { wirePinGroups, validateWireMsgIds } from "./msgid-pin.js";
 
@@ -47,6 +48,28 @@ const ZERO_CORE_OPAQUE_TYPES = new Set([
     "item_reference",
     "reasoning",
 ]);
+
+function assistant_content_digest(content: unknown): string {
+    let material = "";
+    if (typeof content === "string") {
+        material = content;
+    } else if (Array.isArray(content)) {
+        const text_parts: string[] = [];
+        let all_text = true;
+        for (const part of content) {
+            if (part !== null && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+                text_parts.push((part as { text: string }).text);
+            } else {
+                all_text = false;
+                break;
+            }
+        }
+        material = all_text ? text_parts.join("\n") : JSON.stringify(content);
+    } else {
+        material = JSON.stringify(content ?? "");
+    }
+    return createHash("sha256").update(material).digest("hex").slice(0, 16);
+}
 
 function isZeroCoreGapItem(item: unknown): boolean {
     if (item === null || typeof item !== "object") return false;
@@ -83,18 +106,49 @@ export function extractResponsesWireIds(
         if (groups.groups.has(g)) continue;
         if (!isZeroCoreGapItem(input[g])) return undefined;
     }
-    const ids: string[] = [];
+    const ids: (string | undefined)[] = [];
+    const fallback_slots: { slot: number; content: unknown }[] = [];
+    let has_explicit_id = false;
     for (const w of indices) {
         const item: unknown = input[w];
         let id: unknown;
         if (item !== null && typeof item === "object") {
-            const rawId = (item as { id?: unknown }).id;
-            id = typeof rawId === "string" && rawId.length > 0
-                ? rawId
-                : strippedBiliMessageIds.get(item);
+            const rec = item as Record<string, unknown>;
+            const raw_id = rec.id;
+            if (typeof raw_id === "string" && raw_id.length > 0) {
+                id = raw_id;
+                has_explicit_id = true;
+            } else {
+                const preserved = strippedBiliMessageIds.get(item);
+                if (typeof preserved === "string" && preserved.length > 0) {
+                    id = preserved;
+                    has_explicit_id = true;
+                } else if (
+                    (raw_id === undefined || raw_id === null)
+                    && rec.type === "message"
+                    && rec.role === "assistant"
+                ) {
+                    // Codex strips non-`msg_` ids (such as bili's round-2 `msg-proxy-*`)
+                    // before sending input[]; synthesize a deterministic host id so one
+                    // stripped assistant message does not degrade the entire turn to h_.
+                    fallback_slots.push({ slot: ids.length, content: rec.content });
+                    ids.push(undefined);
+                    continue;
+                }
+            }
         }
-        if (typeof id !== "string" || id.length === 0) return undefined; // all-or-nothing
+        if (typeof id !== "string" || id.length === 0) return undefined;
         ids.push(id);
+    }
+    if (!has_explicit_id) return undefined;
+    if (fallback_slots.length > 0) {
+        const seen_fallback = new Map<string, number>();
+        for (const entry of fallback_slots) {
+            const base_id = `msg_bili_anon_${assistant_content_digest(entry.content)}`;
+            const count = (seen_fallback.get(base_id) ?? 0) + 1;
+            seen_fallback.set(base_id, count);
+            ids[entry.slot] = count === 1 ? base_id : `${base_id}_${count}`;
+        }
     }
     if (ids.length !== groups.size) return undefined;
     const validation = validateWireMsgIds(ids, groups);
