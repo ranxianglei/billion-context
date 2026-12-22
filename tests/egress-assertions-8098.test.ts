@@ -284,18 +284,20 @@ test("#8098-12: sidecar-only drift (wireIndex restamped, content identical) — 
     const st = openStore();
     const sid = "s-sidecar";
     turn(st, sid, [MS("a1", TAG(1) + "alpha", "user", 0), MS("b1", TAG(2) + "bravo", "assistant", 1)], { armed: false });
-    // The kernel re-stamps wireIndex on every request (wirePinGroups). The old
-    // freeze model normalized the volatile sidecar away (ledger bytes won, no U).
-    // With the freeze retired (ruling 2026-12-18 ①) the diff compares raw bytes,
-    // so a re-stamped sidecar now surfaces as a U — recorded directly in the
-    // record-only lane. (armed lanes would 500 on the non-system U.)
+    // wireIndex is a volatile wire-element position stamp — the wire codecs
+    // re-stamp it on every request. buildEgressViewRows strips it at WRITE time
+    // (it is not message content), so the re-stamp never reaches the recorded
+    // bytes. The raw-bytes diff (ruling 2026-12-18 ①) therefore sees pure
+    // content: a re-stamped wireIndex is NOT a drift — no U op, and the armed
+    // no-U gate stays green. (Persisting it re-minted the row on every
+    // incremental resend and 500'd the armed lane — the rid-1 U fault.)
     const before = flowCount(dbOf(st), sid);
     const view = turn(st, sid, [MS("a1", TAG(1) + "alpha", "user", 9), MS("b1", TAG(2) + "bravo", "assistant", 10), M("c1", TAG(3) + "charlie")], { armed: false });
     assert.ok(view.length > 0, "the turn recorded (no invariant fault on a sidecar drift)");
     const db = dbOf(st);
-    assert.equal(uRows(db, sid).length, 2, "sidecar drift on both rows surfaces as two U ops (the freeze that normalized them is retired)");
+    assert.equal(uRows(db, sid).length, 0, "a re-stamped wireIndex is not content drift — no U op (wireIndex is stripped at write time, bytes stay pure)");
     const a = st.egressStateView(sid).find((r) => r.msgid === "a1")!;
-    assert.ok(a.bytes.includes('"wireIndex":9'), `the U adopted the re-stamped sidecar (got: ${a.bytes.slice(0, 120)})`);
+    assert.ok(!a.bytes.includes("wireIndex"), `recorded bytes carry no wireIndex (got: ${a.bytes.slice(0, 120)})`);
     assert.ok(flowCount(db, sid) > before, "the turn's fresh rows recorded normally");
 });
 
