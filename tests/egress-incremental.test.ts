@@ -230,13 +230,17 @@ test("probe: #7857 identity — prompt_cache_key alone is a safe identity when n
     assert.equal(r.hit.anchorRid, 2);
 });
 
-test("probe: #7857 identity — google rejects pck-alone (googleIdentity does not promote prompt_cache_key)", () => {
-    // B3#F1: googleIdentity uses v1ConvId ?? googleSignal only (it does NOT call
-    // preferPromptCacheKeyIdentity like openai/anthropic/responses). A pck-alone
-    // google request would get a CONSTANT content-fingerprint sessionId (the synth
-    // body's contents is a null marker), colliding two conversations onto one
-    // egress ledger. The probe requires a real conversation header for google;
-    // pck-alone google falls back to the byte-exact legacy full parse.
+test("probe: #9114 identity — google pck-alone arms (googleIdentity promotes prompt_cache_key)", () => {
+    // #9114: handle.ts's googleIdentity now calls preferPromptCacheKeyIdentity,
+    // mirroring openai/anthropic/responses. The omp plugin stamps pck onto
+    // google `contents` bodies (Gemini has no native pck field — prepareGoogle
+    // strips it before the real upstream, #268 parity), so a pck-bearing google
+    // turn keys on the client's stable session id. The old B3#F1 rejection
+    // existed ONLY because a pck-only google identity was a CONSTANT
+    // content-fingerprint (synth contents null marker → hashId("default")),
+    // which would collide two conversations onto one shared egress ledger —
+    // with the pck promoted, the identity IS the client's session id, and the
+    // probe arms like every other wire.
     const body = googleBody(
         [
             { role: "user", parts: [{ text: "hello" }] },
@@ -245,15 +249,13 @@ test("probe: #7857 identity — google rejects pck-alone (googleIdentity does no
         ],
         { prompt_cache_key: "sess-abc" },
     );
-    assert.equal(
-        probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: false }), bodyText: body, gateOn: true }),
-        null,
-        "google pck-alone is rejected (would collide on a constant sessionId)",
-    );
-    // Contrast: google WITH a real conversation header still arms.
-    const r = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: true }), bodyText: body, gateOn: true });
-    assert.ok(r !== null, "google with a conversation header arms");
+    const r = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: false }), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "google pck-alone arms (identity promoted like the other wires)");
     assert.equal(r.hit.anchorRid, 2);
+    // Contrast: google WITH a real conversation header still arms.
+    const r2 = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: true }), bodyText: body, gateOn: true });
+    assert.ok(r2 !== null, "google with a conversation header arms");
+    assert.equal(r2.hit.anchorRid, 2);
 });
 
 test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the ledger's", () => {
