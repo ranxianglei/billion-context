@@ -668,11 +668,24 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                             // early-minted res row (mintEarly) advances the latter WITHOUT
                             // reaching save() (no anchor), deadlocking the next probe with
                             // a permanent stale-anchor 500. Written ONLY here (save()), so
-                            // interrupted turns never advance it. Best-effort like the rest
-                            // of the egress-recording block (a write failure is caught
-                            // below and never breaks the reply path).
+                            // interrupted turns never advance it.
+                            //
+                            // #9076 review: the anchor is emitted from lastBookedRid
+                            // (anchorTag). If THIS write fails while the client holds an
+                            // OLDER anchor, emitting the new anchor would leave the client
+                            // ahead of ext — recreating the exact stale-anchor wedge this
+                            // PR fixes. So a write failure suppresses THIS turn's anchor
+                            // (lastBookedRid=null → anchorTag()=null): the client keeps the
+                            // previous anchor, which still matches ext. Degraded fork point
+                            // (the client re-sends more), never a wedge. Loud log, never a
+                            // silent best-effort on consistency-critical state (rule 0).
                             if (lastBookedRid !== null) {
-                                getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, lastBookedRid);
+                                try {
+                                    getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, lastBookedRid);
+                                } catch (extErr) {
+                                    lastBookedRid = null;
+                                    loggerLog("error", `[egress] anchor persistence FAILED (session=${session.id}): ${extErr instanceof Error ? extErr.message : String(extErr)} — anchor suppressed this turn, client keeps its previous anchor (no stale-anchor wedge)`);
+                                }
                             }
                         }
                     }

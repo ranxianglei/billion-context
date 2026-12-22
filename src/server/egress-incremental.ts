@@ -44,6 +44,7 @@ import type { EgressOpLogStore } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { scanMessagesSpans, type FastpathScanResult, type RawSpan } from "./fastpath-scan.js";
 import { getStore } from "../persist.js";
+import { log as loggerLog } from "../logger.js";
 import { rekeyWindowCores } from "./fastpath.js";
 import { stripRawStage } from "../marker/engine.js";
 import type { WireProtocol } from "../util.js";
@@ -617,7 +618,14 @@ export function readLastAnchorRid(sessionId: string): number | undefined {
     try {
         const v = getStore()?.getSessionExt(sessionId, EGRESS_LAST_ANCHOR_KEY);
         return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined;
-    } catch {
+    } catch (err) {
+        // #9076 review (rule 0): a session_ext read failure must not be silent — it
+        // disables the #9076 fix (falls back to the ledger's last res rid, the old
+        // behavior) and would be indistinguishable from a pre-fix session's absent
+        // key. Log loudly so the degradation is observable. Returning undefined keeps
+        // the reply path alive; the old check still 500s loudly downstream if the
+        // anchor truly is stale.
+        loggerLog("error", `[incr] readLastAnchorRid FAILED to read ${EGRESS_LAST_ANCHOR_KEY} (session=${sessionId}): ${err instanceof Error ? err.message : String(err)} — falling back to the ledger's last res rid (pre-fix behavior)`);
         return undefined;
     }
 }
@@ -666,8 +674,15 @@ export function assembleIncrementalView(opts: {
     // so a fold that retired the anchored row still fails loud here.
     const lastAnchoredRid = lastAnchorRid ?? lastResRid;
     if (hit.anchorRid !== lastAnchoredRid) {
-        log("error", `[incr] anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastAnchoredRid} — stale anchor, hard fail`);
-        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the ledger's last res rid ${lastAnchoredRid} — stale anchor`);
+        // #9076 review: name the comparison source + show BOTH numbers. Pre-fix the
+        // message said "the ledger's last res rid", but lastAnchoredRid is now the
+        // PERSISTED issued anchor — an operator inspecting the ledger would see a
+        // different number and be misled (the exact confusion that made #9076 hard).
+        const src = lastAnchorRid !== undefined
+            ? `egress:lastAnchorRid=${lastAnchorRid}`
+            : `ledger last res rid=${lastResRid} (no persisted anchor — pre-fix session)`;
+        log("error", `[incr] anchor rid ${hit.anchorRid} ≠ last anchor issued (${src}; ledger last res rid=${lastResRid}) — stale anchor, hard fail`);
+        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the last anchor the server issued (${src}; ledger last res rid=${lastResRid}) — stale anchor`);
     }
 
     const seed = rebuildCoreFromLog(view.slice(0, anchorRowIdx + 1));
@@ -812,7 +827,8 @@ export function tryAssembleIncrView(opts: {
     // NEVER fall through to the caller's full parse (that would silently drop every
     // message before the anchor — AGENTS.md rule 0: no silent history drop). A
     // re-prepare (isReprepare) or discarded body re-assembles against the CURRENT
-    // ledger instead: the anchor is re-validated (it must still be the ledger's
-    // last res rid); a stale anchor throws IncrementalResendError (loud).
+    // ledger instead: the anchor is re-validated (it must still be the last anchor
+    // the server ISSUED — egress:lastAnchorRid; pre-fix sessions fall back to the
+    // ledger's last res rid); a stale anchor throws IncrementalResendError (loud).
     return assembleIncrementalView({ hit: incrHit, st, sessionId, log, lastAnchorRid });
 }
