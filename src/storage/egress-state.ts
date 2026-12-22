@@ -701,18 +701,17 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     let runEnd: EgressViewRow | null = null;
     const flushRun = (): void => {
         if (runStart === null) return;
-        const s = runStart.rid!;
-        const e = runEnd!.rid!;
-        // By-value safety net: split [s, e] around every preserved rid strictly
-        // inside so no D range covers a preserved row even if rid order and
-        // index order disagree.
-        const inner = preserveRids.filter((p) => p > s && p < e).sort((a, b) => a - b);
-        let lo = s;
-        for (const p of inner) {
-            if (lo <= p - 1) ops.push({ type: "D", start: lo, end: p - 1 });
-            lo = p + 1;
-        }
-        if (lo <= e) ops.push({ type: "D", start: lo, end: e });
+        // #9076 review: D retires by INDEX span (egressReplay splices
+        // [idxOf(start), idxOf(end)]), and a preserved row is force-matched above —
+        // its index is excluded from every D-run, so no D range ever covers it.
+        // The by-value split this replaces was dead code for LIVE preserved rids and,
+        // for DEAD ones (a pre-fix fold already retired the anchored row — exactly the
+        // wedged sessions #9076 targets), emitted D endpoints at spent rids:
+        // idxOf(spent) === -1 → EgressStateCorruptError on replay, turning a
+        // recoverable client-side wedge into a hard ledger-replay failure. Dead
+        // preserved rids need no protection (the row is already gone); they are logged
+        // loudly in recordEgressTurn instead.
+        ops.push({ type: "D", start: runStart.rid!, end: runEnd!.rid! });
         runStart = runEnd = null;
     };
     for (let i = 0; i < prev.length; i++) {

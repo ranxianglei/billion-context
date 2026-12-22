@@ -1277,7 +1277,15 @@ export function recordEgressTurn(args: {
     // never pinned.
     const preserveRids: number[] = [];
     if (args.fold === true && !reanchor) {
-        const anchorRid = (args.readAnchorRid ?? store.readAnchorRid)?.(sessionId);
+        // #9076 review: resolve through an explicit branch, NOT `(a ?? b)?.(x)` —
+        // the ??-then-optional-call shape invokes the method DETACHED (this ===
+        // undefined in strict-mode ESM), so UnifiedStore.readAnchorRid's
+        // `this.getSessionExt` throws and its internal catch swallows it, silently
+        // disabling the fix in production. `store.readAnchorRid?.(sessionId)` is a
+        // member-expression call that binds `this`.
+        const anchorRid = args.readAnchorRid !== undefined
+            ? args.readAnchorRid(sessionId)
+            : store.readAnchorRid?.(sessionId);
         if (anchorRid !== undefined) preserveRids.push(anchorRid);
         // The last live res row in view (pos) order = the next anchor candidate
         // (save()'s rescan names the ledger's last res row by position).
@@ -1286,6 +1294,21 @@ export function recordEgressTurn(args: {
             if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) lastResRow = r;
         }
         if (lastResRow !== undefined && !preserveRids.includes(lastResRow.rid!)) preserveRids.push(lastResRow.rid!);
+    }
+    // #9076 review (rule 0): a preserved rid that is NOT in the current view is a
+    // dead/spent row — the wedged-session signal #9076 targets (a pre-fix fold
+    // already retired the client's anchor before this fix deployed). There is
+    // nothing to preserve; log loudly rather than silently no-op. (diffEgressView
+    // force-matches live preserved rids; the by-value D-split that once "protected"
+    // dead ones is removed because it emitted D endpoints at spent rids →
+    // EgressStateCorruptError on replay.)
+    if (preserveRids.length > 0) {
+        const presentRids = new Set(prev.map((r) => r.rid));
+        for (const p of preserveRids) {
+            if (!presentRids.has(p)) {
+                loggerLog("warn", `[egress] #9076 fold preserveRids: rid ${p} not present in the current view (session=${sessionId}) — already retired (pre-fix wedge?); nothing to preserve`);
+            }
+        }
     }
     const ops = useDiff
         ? diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor, matchCutoffRid, preserveRids })

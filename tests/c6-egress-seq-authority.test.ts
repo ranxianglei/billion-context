@@ -473,3 +473,41 @@ test("F: #9076 case-2 - the fold preserves the anchored res row (lastAnchorRid)"
         closeStore(store, dir, db);
     }
 });
+
+test("F2: #9076 case-2 - PRODUCTION wiring: store.readAnchorRid (no override) preserves the anchored res row", async () => {
+    // #9076 review NIT 4: test F injects readAnchorRid as a closure override, which
+    // bypasses UnifiedStore.readAnchorRid and the exact detached-call shape that
+    // BLOCKER 1 broke (`(a ?? b)?.(x)` lost `this`, the internal catch swallowed the
+    // TypeError, anchorRid was always undefined in production). This arm sets the ext
+    // key on the PRODUCTION store object and calls recordEgressTurn with NO override,
+    // so the fix is resolved through store.readAnchorRid (member-expression call).
+    const dir = mkdtempSync(join(tmpdir(), "c6-9076-prod-"));
+    const store = openStore(dir);
+    let db: Db | null = null;
+    const vd = () => { if (db === null) db = openSqliteDatabase(join(dir, "index.db")).db; return db; };
+    try {
+        const sid = "c6-9076-prod";
+        const ctx = makeCtx(sid);
+        ctx.session.metadata["egressAuthority"] = true;
+        const u = store.egressOpLogStore()!;
+        const row1 = recordEgressTurn({ store: u, sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
+        await store.writeNow(persistable(ctx, ctx.messages));
+        const anchorRid = 30;
+        // Set the key the way save() does — on the production store object.
+        u.setSessionExt(sid, "egress:lastAnchorRid", anchorRid);
+        const view0 = u.egressStateView(sid);
+        const conv0 = view0.filter((r) => r.type !== "system" && (ctx.session.state.messageRefs.byRaw["r" + r.rid] !== undefined || r.type === "acp_summary"));
+        ctx.messages = stampFlowNumbers(rebuildCoreFromLog(conv0)!, conv0) as unknown as CoreMessage[];
+        const res = applyRanges(SPEC(), ctx);
+        assert.equal(res.outcome, "applied", "real fold expected: " + (res.text ?? "").slice(0, 200));
+        const folded = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" }).messages;
+        // NO readAnchorRid override — exercise the production resolver path end to end.
+        recordEgressTurn({ store: u, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
+        const view = egressStateView(vd(), sid);
+        const anchored = view.find((r) => r.rid === anchorRid);
+        assert.ok(anchored, "PRODUCTION wiring: anchored res row rid " + anchorRid + " survives via store.readAnchorRid (BLOCKER 1 regression guard)");
+        assert.equal(anchored!.rid, anchorRid, "the preserved row keeps its rid (the client's anchor resolves to a live row)");
+    } finally {
+        closeStore(store, dir, db);
+    }
+});

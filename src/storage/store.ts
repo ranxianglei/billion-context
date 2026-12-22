@@ -4876,7 +4876,13 @@ export class UnifiedStore {
         try {
             const v = this.getSessionExt(sessionId, "egress:lastAnchorRid");
             return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined;
-        } catch {
+        } catch (err) {
+            // #9076 review (rule 0): a session_ext read failure must not be silent —
+            // it disables the fold's anchor preservation and is indistinguishable from
+            // a pre-fix session's absent key. Log loudly so the degradation is
+            // observable; undefined keeps the fold retiring freely (old behavior), and
+            // the anchor check still 500s loudly downstream if the anchor truly is stale.
+            loggerLog("error", `[egress] readAnchorRid FAILED to read egress:lastAnchorRid (session=${sessionId}): ${err instanceof Error ? err.message : String(err)} — fold retires freely (pre-fix behavior)`);
             return undefined;
         }
     }
