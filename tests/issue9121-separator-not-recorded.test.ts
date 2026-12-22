@@ -38,12 +38,12 @@ import {
     egressStateRead,
     egressStateView,
     type EgressOp,
-    type EgressOpLogStore,
     type EgressViewRow,
 } from "../src/storage/egress-state.ts";
 import {
     recordEgressTurn,
     EgressInvariantFaultError,
+    type EgressOpLogStore,
     type EgressSourceMsg,
 } from "../src/storage/egress-record.ts";
 import { repairResponsesAssistantOrdering } from "../src/server/responses-ordering.ts";

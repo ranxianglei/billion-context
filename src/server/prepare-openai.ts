@@ -55,6 +55,7 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { featureEnabled } from "../rollout.js";
 import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 // Structural mirror of egress-record.ts's EgressSourceMsg (kept private
 // there by the unused-export gate): the recording seam only reads this shape.
 interface EgressRecordSourceMsg {
@@ -870,7 +871,9 @@ export async function prepareOpenai(
                         sessionId,
                         prev: egressBaseRows ?? undefined,
                         baseSeq: egressBaseSeq,
-                        conversation: egressMessages,
+                        // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
+                        // through this lane must not re-book them (the record seam would fault).
+                        conversation: withoutTurnSeparators(egressMessages),
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),
@@ -1234,11 +1237,13 @@ export async function prepareOpenai(
                     // the ledger only ever sees r<rid>. (isServerIdMigrationU
                     // accepting ""/placeholder/h_ oldId is the backstop.) No-op
                     // when the plane is off.
-                    conversation:
-                        egressRecordSource ??
+                    // #9121: turn separators are OUTBOUND-ONLY (see the primary record above).
+                    conversation: withoutTurnSeparators(
+                        [...(egressRecordSource ??
                         (processedMessages.length > 0
                             ? processedMessages
-                            : stampEgressRids(st, sessionId, originalMessages, openaiOutboundSystem ?? openaiSystemText, { incrementalResend: incrView !== undefined })),                    systemText: openaiOutboundSystem ?? openaiSystemText,
+                            : stampEgressRids(st, sessionId, originalMessages, openaiOutboundSystem ?? openaiSystemText, { incrementalResend: incrView !== undefined })))]),
+                    systemText: openaiOutboundSystem ?? openaiSystemText,
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
