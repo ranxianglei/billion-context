@@ -202,7 +202,7 @@ async function seedFoldedSession(h: Harness, conv: string): Promise<void> {
     assert.ok(covered.size >= 8, `fold covers >=8 ids (got ${covered.size})`);
 }
 
-test("e2e #2451: dsh replaying [checkpoint, retained tail] on /v1/responses rebases the ACP state instead of drifting", async () => {
+test("e2e #2451: dsh replaying [checkpoint, retained tail] on /v1/responses is absorbed as an ordinary increment — no rebase, ledger intact (#9062)", async () => {
     const h = await startHarness();
     const conv = "dshc-resp-main";
     try {
@@ -220,16 +220,17 @@ test("e2e #2451: dsh replaying [checkpoint, retained tail] on /v1/responses reba
         await r.text();
 
         const s = dshSession(conv)!;
-        assert.equal((s.state.blocks ?? []).filter((b) => b.active).length, 0, "no active blocks survive the rebase");
-        assert.equal((s.state.blocks ?? []).length, 0, "block list is empty after the boundary reset");
-        // #2592/F5: 3 re-seeded entries + the pinned ref floor.
-        assert.equal(Object.keys(s.state.messageRefs.byRaw).length, 4, "refs were re-seeded onto exactly the compacted view (checkpoint + 2 retained + ref-floor)");
-        assert.ok(s.metadata.nativeCompactionBoundary, "native-compaction boundary is recorded");
-        assert.equal((s.metadata.nativeCompactionBoundary as { pendingRebase?: boolean }).pendingRebase, false, "rebase consumed within the same request");
-        assert.ok(s.metadata.nativeCompactionAt, "nativeCompactionAt recorded by the reset");
+        // #9062: client-side compaction is an ordinary increment. No rebase, no
+        // state reset — the fold block persists in the ledger (deactivated, since
+        // the compacted replay no longer carries its presence signal).
+        assert.equal(s.metadata.nativeCompactionBoundary, undefined, "no native-compaction boundary — dsh detection retired (#9062)");
+        assert.equal(s.metadata.nativeCompactionAt, undefined, "no rebase reset");
+        assert.equal((s.state.blocks ?? []).length, 1, "the fold block persists in the ledger (#9062: never reset)");
+        assert.equal((s.state.blocks ?? [])[0]?.active, false, "fold deactivated — the compacted replay no longer carries its presence signal");
+        assert.equal(Object.keys(s.state.messageRefs.byRaw).length, 15, "refs accumulate append-only (14 seeded + 1 checkpoint)");
 
         const events = conflictEventsOf(s);
-        assert.ok(events.some((e) => e.kind === "native-compaction"), "classified as native-compaction in the conflict ledger");
+        assert.ok(!events.some((e) => e.kind === "unannounced-rewrite"), "no unannounced-rewrite conflict (dsh checkpoint is recognized framing, not a rewrite)");
 
         // The compacted view actually reached the upstream.
         const forward = h.bodies[h.bodies.length - 1];
@@ -245,7 +246,7 @@ test("e2e #2451: dsh replaying [checkpoint, retained tail] on /v1/responses reba
         assert.equal(r2.status, 200, "post-compaction turn succeeds");
         await r2.text();
         const s2 = dshSession(conv)!;
-        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 5, "refs accumulate append-only after the rebase");
+        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 16, "refs accumulate append-only after the increment (15 + 1 new append)");
     } finally {
         await h.close();
     }

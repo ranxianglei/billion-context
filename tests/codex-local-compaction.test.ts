@@ -285,7 +285,7 @@ test("first observing an older native checkpoint preserves fully covered folds",
     } finally { await h.close(); }
 });
 
-test("e2e #2372: codex replaying [summary, retained tail] rebases the ACP state instead of drifting forever", async () => {
+test("e2e #2372: codex replaying [summary, retained tail] is absorbed as an ordinary increment — no rebase, ledger intact (#9062)", async () => {
     const h = await startHarness();
     try {
         await seedFoldedSession(h);
@@ -296,7 +296,9 @@ test("e2e #2372: codex replaying [summary, retained tail] rebases the ACP state 
         assert.ok(coveredBefore.size >= 8, `seed fold covers >=8 ids (got ${coveredBefore.size})`);
 
         // The compacted replay: same session id, codex UA, summary + retained
-        // tail. Must succeed and must have rebased (not drifted).
+        // tail. #9062: client-side compaction is an ordinary increment — the
+        // detection + rebase path is retired. The ledger records everything and
+        // is never reset. Must succeed (not drift).
         const r = await fetch(h.url, {
             method: "POST",
             headers: { "content-type": "application/json", "user-agent": CODEX_UA },
@@ -306,15 +308,18 @@ test("e2e #2372: codex replaying [summary, retained tail] rebases the ACP state 
         await r.text();
 
         const s = listSessions().find((x) => x.meta.label === "codex-sess-a")!;
-        assert.equal((s.state.blocks ?? []).filter((b) => b.active).length, 0, "no active blocks survive the rebase");
-        assert.equal((s.state.blocks ?? []).length, 0, "block list is empty after the boundary reset");
-        const byRawKeys = Object.keys(s.state.messageRefs.byRaw);
-        // #2592/F5: 3 re-seeded entries + the pinned REF_FLOOR_RAW_ID (the
-        // pre-rebase high-water mark must never be re-allocated onto new raw).
-        assert.equal(byRawKeys.length, 4, "refs were re-seeded onto exactly the compacted view (summary + 2 retained + ref-floor)");
-        assert.ok(s.metadata.nativeCompactionBoundary, "native-compaction boundary is recorded");
-        assert.equal((s.metadata.nativeCompactionBoundary as { pendingRebase?: boolean }).pendingRebase, false, "rebase consumed within the same request");
-        assert.ok(s.metadata.nativeCompactionAt, "nativeCompactionAt recorded by the reset");
+        // #9062: no rebase. The fold block is RETAINED (never reset) but
+        // deactivated, because the compacted replay no longer carries the fold's
+        // presence signal (the messages it covered fall outside the client's
+        // shrunken view). Deactivated, not deleted.
+        assert.equal(s.metadata.nativeCompactionBoundary, undefined, "no native-compaction boundary — codex detection retired (#9062)");
+        assert.equal(s.metadata.nativeCompactionAt, undefined, "no rebase reset");
+        const blocks = s.state.blocks ?? [];
+        assert.equal(blocks.length, 1, "the fold block persists in the ledger (#9062: never reset)");
+        assert.equal(blocks[0]?.active, false, "fold deactivated — the compacted replay no longer carries its presence signal");
+        // refs accumulate append-only: the replay's summary is a NEW message, so
+        // byRaw grows by one (no re-seed to the compacted view).
+        assert.equal(Object.keys(s.state.messageRefs.byRaw).length, 15, "refs accumulate append-only (14 seeded + 1 summary)");
 
         // The compacted view actually reached the upstream (summary + tail).
         const forward = h.bodies[h.bodies.length - 1];
@@ -330,7 +335,7 @@ test("e2e #2372: codex replaying [summary, retained tail] rebases the ACP state 
         assert.equal(r2.status, 200, "post-compaction turn succeeds");
         await r2.text();
         const s2 = listSessions().find((x) => x.meta.label === "codex-sess-a")!;
-        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 5, "refs accumulate append-only after the rebase");
+        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 16, "refs accumulate append-only after the compacted replay (15 with summary + 1 new)");
     } finally {
         await h.close();
     }
