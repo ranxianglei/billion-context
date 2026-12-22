@@ -683,8 +683,8 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // anchor pointing at a vanished res row → the next incremental-resend probe
     // hard-fails ("anchor rid N is not a res row") with no client-side recovery
     // (the client keeps resending the same dead anchor). So a fold never retires
-    // a preserved row: it is force-matched (excluded from every D-run) and any
-    // D-run spanning it is split around it. Only the compress fold (fold:true)
+    // a preserved row: it is force-matched, so its index is excluded from every
+    // D-run and no D range ever covers it. Only the compress fold (fold:true)
     // passes preserveRids; the reanchor path force-retires wholesale and never
     // sets them.
     const preserveRids = opts?.preserveRids ?? [];
