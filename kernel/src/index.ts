@@ -15,6 +15,7 @@ export {
   coveredMessageIds,
   blockCoveredIds,
   blockCoveredRawIds,
+  coverageIntervalsOf,
   highestActiveTier,
   advanceSurvival,
 } from "./state.js";

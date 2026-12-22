@@ -1,5 +1,5 @@
 import type * as http from "node:http";
-import { refToIndex } from "acp-kernel";
+import { refToIndex, coverageIntervalsOf } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
@@ -230,16 +230,15 @@ function loadTranscriptBase(session: Session): TranscriptBase | { reason: string
     const coveredSeqUnion = new Set<number>();
     for (const block of activeBlocks) {
         const blockSeqs = new Set<number>();
-        const { startSeq, endSeq } = block;
-        // #9062: the block's rid interval is the sole coverage record. Store
-        // seq is 0-based; the ledger space is 1-based (#4346), so a row is
-        // covered when row.seq + 1 falls inside [startSeq, endSeq].
-        if (typeof startSeq === "number" && Number.isInteger(startSeq)
-            && typeof endSeq === "number" && Number.isInteger(endSeq) && startSeq <= endSeq) {
-            for (let i = 0; i < rows.length; i++) {
-                const ls = rows[i].seq + 1;
-                if (ls >= startSeq && ls <= endSeq) blockSeqs.add(rows[i].seq);
-            }
+        // #9062: the block's coverage is its rid interval(s) — a single
+        // contiguous fold records [startSeq, endSeq], a holed fold records
+        // disjoint `intervals` (no bounding). coverageIntervalsOf normalizes
+        // both. Store seq is 0-based; the ledger space is 1-based (#4346), so
+        // a row is covered when row.seq + 1 falls inside one of the intervals.
+        const blockIntervals = coverageIntervalsOf(block);
+        for (let i = 0; i < rows.length; i++) {
+            const ls = rows[i].seq + 1;
+            if (blockIntervals.some((iv) => ls >= iv.start && ls <= iv.end)) blockSeqs.add(rows[i].seq);
         }
         // #3812: no fold-time id resolves against the view — the block cannot
         // be positioned (and its covered region cannot be bounded). Anchoring
@@ -650,12 +649,14 @@ function noteShadow(session: Session, deps: SnapshotRenderDeps, result: ViewResu
     const entries = Object.entries(session.state.messageRefs.byRaw);
     for (const b of session.state.blocks) {
         if (!b.active) continue;
-        const { startSeq, endSeq } = b;
-        if (typeof startSeq !== "number" || !Number.isInteger(startSeq)
-            || typeof endSeq !== "number" || !Number.isInteger(endSeq) || startSeq > endSeq) continue;
+        // #9062: coverage is the block's rid interval(s) — coverageIntervalsOf
+        // normalizes a single [startSeq, endSeq] fold and a holed fold's
+        // disjoint `intervals` alike.
+        const bIntervals = coverageIntervalsOf(b);
+        if (bIntervals.length === 0) continue;
         for (const [rawId, ref] of entries) {
             const num = refToIndex(ref);
-            if (num !== null && num >= startSeq && num <= endSeq) covered.add(rawId);
+            if (num !== null && bIntervals.some((iv) => num >= iv.start && num <= iv.end)) covered.add(rawId);
         }
     }
     const c = classifyShadowForTest({
