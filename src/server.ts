@@ -809,6 +809,9 @@ export async function startServer(opts: ProxyOptions, heldListener?: net.Server)
 
     const engine = await createEngineContext(opts);
     const { core, config, log, instanceId, instanceStartedAt, proxyWatchers, watcherLastSeen, initialWatcherPid, adminCtx } = engine;
+    // #2941 answers 503 until this instance can be found by name. The clients
+    // of a held port already have its address, and a 503 reads as a dead proxy.
+    if (heldListener !== undefined) engine.markBootReady();
 
     const dispatch = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
         armRequestWatchdog(req, res, log);

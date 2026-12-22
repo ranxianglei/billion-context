@@ -220,6 +220,8 @@ test("bili restart: running requests finish, new ones wait, twice in a row", { t
     await handedOver(old.child.pid);
 
     const second = chat("second");
+    // What the opencode lanes ask before every request; any other answer sends it out uncompressed.
+    const alive = fetch(`http://127.0.0.1:${port}/__bili/health`, { headers: { connection: "close" } });
     // Gone before it is served: the replacement must survive adopting it.
     const vanished = net.connect(port, "127.0.0.1");
     await once(vanished, "connect");
@@ -245,6 +247,7 @@ test("bili restart: running requests finish, new ones wait, twice in a row", { t
     assert.equal(left?.code, 0, "the old proxy leaves through its graceful path instead of taking further requests");
     const firstResult = await firstRestart.done;
     assert.equal(firstResult.code, 0, firstResult.out);
+    assert.equal((await alive).status, 200, "a health check that waited is told the proxy is alive");
     const replacement = await healthOf(port);
     assert.ok(replacement && replacement.pid !== old.child.pid);
     assert.deepEqual(JSON.parse((await launched.done).out.trim().split("\n").at(-1)!), { origin: `http://127.0.0.1:${port}`, attached: true }, "a client launched meanwhile attaches instead of spawning a second proxy");
