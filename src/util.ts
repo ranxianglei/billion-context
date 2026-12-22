@@ -93,6 +93,23 @@ export function isLoopbackAddress(addr: string | undefined): boolean {
     return !!addr && (addr.startsWith("127.") || addr === "::1" || addr.startsWith("::ffff:127."));
 }
 
+/** True if an upstream URL's HOST is loopback — the local trust domain
+ *  (#9273): e2e mocks and local relays may consume the plugin stamps to
+ *  group a conversation, so the egress filters keep x-bili-plugin* there.
+ *  NOT isLoopbackAddress: that is for socket addresses and does a raw
+ *  startsWith("127."), which would take 127.0.0.1.evil.com for loopback and
+ *  leak the stamps to an external host. Hostname-strict; an unparseable URL
+ *  is external (fail toward stripping). */
+export function isLoopbackUpstreamUrl(url: string): boolean {
+    try {
+        const h = new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+        if (h === "localhost" || h === "0.0.0.0" || h === "::1" || h === "0:0:0:0:0:0:0:1") return true;
+        return /^127\.\d+\.\d+\.\d+$/.test(h) || /^::ffff:(?:127\.\d+\.\d+\.\d+|7f[0-9a-f]{2}:[0-9a-f]{1,4})$/.test(h);
+    } catch {
+        return false;
+    }
+}
+
 /** #1933: reduce an upstream URL/origin to a comparable route key
  *  (scheme://host[:port]). Lanes report different shapes — `new URL().origin`
  *  from the forward path, full URLs with paths from resolveUpstream — and the
