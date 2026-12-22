@@ -210,7 +210,7 @@ test("probe: a res tag with NO anchor anywhere -> null (the res-tag fork fallbac
         "res tag present but no anchor anywhere -> null, never fork at the res tag");
 });
 
-test("probe: anchor quotes are rejected by the same uniqueness + role gates as res tags", () => {
+test("probe: anchor quotes are LOUDLY rejected by the same uniqueness + role gates as res tags (#9072-H1)", () => {
     // (a) the model quoted the anchor verbatim into a later USER message —
     //     two anchors with the same rid => ambiguous => reject.
     const dup = openaiBody([
@@ -219,16 +219,21 @@ test("probe: anchor quotes are rejected by the same uniqueness + role gates as r
         { role: "user", content: "quoting " + renderAnchorTag(5) + " verbatim" },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true }), null,
-        "a duplicated anchor rid (the real reply + a quote) is ambiguous -> reject");
+    // #9072-H1: ambiguous cut point = throw (loud 500), never a silent full
+    // parse of a body that may carry a ledger-only prefix.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true }),
+        /ambiguous cut point/,
+        "a duplicated anchor rid (the real reply + a quote) is ambiguous -> loud reject (#9072-H1)");
     // (b) the LAST anchor sits on a non-assistant element => reject.
     const roleBad = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: "a tool result quoting " + renderAnchorTag(5) },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true }), null,
-        "the anchored element must BE the server reply (assistant), not a user quote");
+    // #9072-H1: an unusable fork point is a loud reject, not a silent degrade.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true }),
+        /non-server-reply element/,
+        "the anchored element must BE the server reply (assistant), not a user quote (#9072-H1)");
 });
 
 test("probe: no anchor AND no res tag -> null (legacy full parse, unchanged)", () => {

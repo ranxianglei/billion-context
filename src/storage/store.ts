@@ -2073,9 +2073,33 @@ export class UnifiedStore {
             // and suppress the seq-0 message (PR #4725 N1); -1 keeps the
             // #4608 CASE guard honest (unknown < 0 → preserve stored bounds).
             let egressOn = false;
-            try {
-                egressOn = (JSON.parse(s.metadataJson) as Record<string, unknown>)["egressAuthority"] === true;
-            } catch { /* metadataJson parse failure → not egress-on */ }
+            {
+                // #9072-A3: egress authority is an identity flag. Empty/absent
+                // metadata is a legitimate legacy state (the latch is not set
+                // yet) → not egress-on. But NON-EMPTY metadata that fails to
+                // parse is CORRUPTION: reading it as "not egress-on" would
+                // silently skip the egress block-ledger gate below (:2380) and
+                // corrupt the ledger. Fail loud instead — rule 0: an identity
+                // flag is never silently downgraded. (Mirrors the authoritative
+                // isEgressOnSession gate, which treats null/"" as "{}".)
+                const mdText = (s.metadataJson ?? "").trim();
+                if (mdText !== "") {
+                    let md: unknown;
+                    try {
+                        md = JSON.parse(mdText);
+                    } catch (err) {
+                        throw new Error(`[storage] session ${s.sessionId}: metadataJson is corrupt — cannot decide egress authority, refusing to silently downgrade (#9072-A3): ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                    // #9072-A3: a non-object JSON (null / array / number /
+                    // string) parses but is not a metadata map — reading it
+                    // would yield undefined and silently downgrade the identity
+                    // flag. Require a real object (rule 0).
+                    if (typeof md !== "object" || md === null || Array.isArray(md)) {
+                        throw new Error(`[storage] session ${s.sessionId}: metadataJson is not a JSON object — cannot decide egress authority, refusing to silently downgrade (#9072-A3): ${mdText.slice(0, 80)}`);
+                    }
+                    egressOn = (md as Record<string, unknown>)["egressAuthority"] === true;
+                }
+            }
             // Steady-state detection — every incoming block is the
             // stored row, byte for byte. Then nothing below can produce a
             // write: the coverage span queries (40-50k covered ids on a long
@@ -2175,20 +2199,23 @@ export class UnifiedStore {
             // recorded have coordinates (every other session stays NULL). The
             // view (bounded egress_state serving read) is read LAZILY and only
             // when some block actually needs (re-)stamping — steady-state
-            // saves never pay it. A corrupt/absent flow degrades to NULL
-            // (summary_bytes carries the read); it must never fail the save.
+            // saves never pay it. An ABSENT/empty flow is a legitimate NULL
+            // (summary_bytes carries the read); a CORRUPT flow read propagates
+            // instead of degrading (#9072-A10 — the one-time msgid coordinates
+            // must not be papered over; see msgidBoundsForCovered below).
             let egressPos: Map<string, number> | null = null;
             const msgidBoundsForCovered = (payloadJson: string): [string | null, string | null] => {
                 if (egressPos === null) {
-                    try {
-                        // #7574: coordinates come from the op log only while
-                        // the plane is ON (see snapPinLiveIds).
-                        egressPos = egressPlaneGateOn()
-                            ? new Map(this.snapEgressPinLiveIds(s.sessionId).map((id, i) => [id, i] as const))
-                            : new Map();
-                    } catch {
-                        egressPos = new Map();
-                    }
+                    // #7574: coordinates come from the op log only while the
+                    // plane is ON (see snapPinLiveIds). Plane OFF / no flow =
+                    // legitimate empty (NULL bounds). #9072-A10: a CORRUPT flow
+                    // read propagates instead of silently degrading the bounds
+                    // to NULL — the one-time msgid coordinates must not be
+                    // papered over (the read failure is loud, not a silent
+                    // "no claim").
+                    egressPos = egressPlaneGateOn()
+                        ? new Map(this.snapEgressPinLiveIds(s.sessionId).map((id, i) => [id, i] as const))
+                        : new Map();
                 }
                 let lo = -1;
                 let hi = -1;
@@ -2875,9 +2902,11 @@ export class UnifiedStore {
 
     /** #7474 P2 (ruling 7439): ONE pin-ledger entry for both storage
      *  authorities — the egress op log when the session has one, the messages
-     *  rows otherwise (identical output for every non-egress session). A
-     *  corrupt op log degrades to the messages ledger: the tail-overlap check
-     *  then mismatches and takes the full signal — never a reject.
+     *  rows otherwise (identical output for every non-egress session). An
+     *  EMPTY/absent op log falls through to the messages ledger (legitimate);
+     *  a CORRUPT op log that even the rebuild could not recover from propagates
+     *  instead of degrading (#9072-A11 — a stale/wrong pin source risks tag
+     *  drift, and the old "never a reject" fallback hid the corruption).
      *
      *  #7574: the op log is the ledger only while the plane is ON for this
      *  install. Once it is switched off nothing maintains the log, while the
@@ -2887,13 +2916,14 @@ export class UnifiedStore {
      *  as on an install that never ran the plane. */
     snapPinLiveIds(sid: string): string[] {
         if (egressPlaneGateOn()) {
-            try {
-                const view = egressStateRead(this.db, sid);
-                if (view.length > 0) {
-                    return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
-                }
-            } catch {
-                // EgressStateCorruptError — degrade to the messages ledger below.
+            // #9072-A11: a CORRUPT op log that even egressStateRead's rebuild
+            // could not recover from propagates — it must NOT silently degrade
+            // to the messages ledger (the old "never a reject" fallback hid the
+            // corruption and risked tag drift). The legitimate empty/no-flow
+            // case (view.length === 0) falls through below, not through a catch.
+            const view = egressStateRead(this.db, sid);
+            if (view.length > 0) {
+                return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
             }
         }
         return this.snapMsgIdLiveIds(sid);

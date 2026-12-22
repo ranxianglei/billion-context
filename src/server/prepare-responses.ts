@@ -912,7 +912,12 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     } else {
                         nudgeOutcome = "skipped";
                     }
-                } catch {
+                } catch (err) {
+                    // #9072-L2: a render throw is NOT a silent skip — the
+                    // legitimate empty-nudge case is the else branch above; a
+                    // failure here must be loud like every other nudge outcome
+                    // (the decision path logs too).
+                    log("warn", `[${sessionId}] [acp-nudge] renderNudgeText failed (responses) — nudge injection skipped: ${err instanceof Error ? err.message : String(err)}`);
                     nudgeOutcome = "skipped";
                 }
             } else if (useDecide) {
@@ -959,7 +964,12 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     } else {
                         nudgeOutcome = "skipped";
                     }
-                } catch {
+                } catch (err) {
+                    // #9072-L2: a render throw is NOT a silent skip — the
+                    // legitimate empty-nudge case is the else branch above; a
+                    // failure here must be loud like every other nudge outcome
+                    // (the decision path logs too).
+                    log("warn", `[${sessionId}] [acp-nudge] renderNudgeText failed (responses) — nudge injection skipped: ${err instanceof Error ? err.message : String(err)}`);
                     nudgeOutcome = "skipped";
                 }
             }

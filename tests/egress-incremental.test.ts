@@ -169,19 +169,26 @@ test("probe: A#F2/B#2 — a later element quoting the res tag at value-start is 
         { role: "user", content: resContent(2, "quoting the bot verbatim") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true }), null,
-        "a duplicated res rid (the real reply + a quote) is ambiguous -> reject");
+    // #9072-H1: ambiguous cut point = LOUD reject (throw -> 500), not a silent
+    // full parse — the body carries an anchor, so it may be a truncated
+    // [anchor+delta] whose prefix lives only in the ledger.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: dup, gateOn: true }),
+        /ambiguous cut point/,
+        "a duplicated res rid (the real reply + a quote) is ambiguous -> loud reject (#9072-H1)");
     //  (b) role: the LAST value-start res tag sits on a non-assistant element.
     const roleBad = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: resContent(5, "a tool result opening with a stray res tag") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true }), null,
-        "the anchored element must BE the server reply (assistant), not a user quote");
+    // #9072-H1: same rule-0 path — the fork point is unusable, the full parse
+    // would silently drop the truncated conversation's prefix.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: roleBad, gateOn: true }),
+        /non-server-reply element/,
+        "the anchored element must BE the server reply (assistant), not a user quote (#9072-H1)");
 });
 
-test("probe: gates off / lane owned / small body / oversized tail -> null", () => {
+test("probe: gates off / lane owned / small body -> null; oversized tail -> loud reject (#9072-H1)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -193,7 +200,11 @@ test("probe: gates off / lane owned / small body / oversized tail -> null", () =
     assert.ok(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }) !== null, "a body below the old 1MiB floor now arms (floor retired #8994)");
     const many = [{ role: "user", content: "hello" }, { role: "assistant", content: resContent(2, "world") }];
     for (let i = 0; i < INCR_MAX_TAIL_ELEMENTS + 1; i++) many.push({ role: "user", content: "x" + i });
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }), null, "tail over the cap");
+    // #9072-H1: an oversized tail is a stalled booking loop or a corrupt body —
+    // NOT a reason to silently full-parse a body that may carry a ledger prefix.
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }),
+        /booking stalled or body corrupt/,
+        "tail over the cap -> loud reject (#9072-H1)");
 });
 
 test("probe: #7857 identity — no conversation header AND no prompt_cache_key -> null", () => {
