@@ -537,12 +537,16 @@ export async function prepareResponses(
         // space, and the by-rid bind rebinds the swapped-in flow rows
         // idempotently (never re-minting) while numbering only the fresh
         // tail. Placement after the swap (not at ingress) is deliberate:
-        // the authority probe (egressAuthorityProbe) matches ids strictly in
-        // occurrence order, so stamping at ingress would put server rids on
-        // the client's echo rows and tighten the probe from a quiet "" pass
-        // into a rid-strict check that hard-rejects (EgressAuthorityReject-
-        // Error) on any reorder. Off-plane (or store unavailable) this
-        // returns the same reference.
+        // the authority probe (egressAuthorityProbe) matches ids in strict
+        // occurrence order, so stamping at ingress would make it match on
+        // server rids instead of the stable "" handle — tightening it into a
+        // rid-strict reorder check, or (when the echoed rids don't align with
+        // the base flow's) no-oping the reorder protection entirely.
+        // Stamping after the swap keeps the probe seeing the same "" client
+        // rows as master. (The renderMsgs stamp below re-walks this array;
+        // it stays idempotent only while the store view does not advance
+        // between the two — the record leg buffers to res-done.) Off-plane
+        // (or store unavailable) this returns the same reference.
         msgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined, { incrementalResend: egressIncrActive });
         originalMessages = msgs;
         const wsAnchored = !pluginMode ? wsAnchoredPayload(req) : undefined;

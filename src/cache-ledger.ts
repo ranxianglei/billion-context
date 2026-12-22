@@ -528,6 +528,14 @@ const GENERATED_METERING_FIELDS: readonly string[] = ["thinkingTokens"];
 // declared identity for a standing message is a real client-side change.
 const MINTED_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?$/;
 
+// Server-issued egress row id (r<rid>, with optional #pN part suffix) — the
+// egress identity lane's numbering (#8514/#8716). #9093 stamps it onto
+// originalMessages, and fold re-sends re-mint it (the rid high-water mark does
+// not retain folded-away rids), so like h_ it is server-owned churn. Duplicated
+// from storage/egress-state's EGRESS_R_ROOT_RE, extended for the #pN part form
+// (a core message id carries the full wire rendering, root or part).
+const EGRESS_RID_RE = /^r[1-9]\d*(?:#p\d+)?$/;
+
 /** Canonical JSON of ONE message as ORIGIN EVIDENCE — the message minus the
  *  host-generated metering fields above and minus a server-minted id. Fast
  *  path: messages without any generated field stringify byte-identically to
@@ -538,9 +546,12 @@ function originEvidenceJson(m: CoreMessage): string {
     // #8781/#8949: the egress-plane transient placeholder (acp_flow, legacy
     // rows) is server-owned churn too — it re-mints when the wire reorders, so
     // a server-side churn must not be blamed on the client any more than an h_
-    // re-mint was. The post-#8949 "" handle never re-mints (stable by
+    // re-mint was. #9093: the server-issued r<rid> stamp joins that list — it
+    // is stamped onto originalMessages and re-mints on fold re-sends, so
+    // counting it would let bili's own renumbering trip detectSeam's #3023
+    // client arm. The post-#8949 "" handle never re-mints (stable by
     // construction) and needs no exclusion.
-    const idMinted = typeof r.id === "string" && (MINTED_ID_RE.test(r.id) || FLOW_PLACEHOLDER_RE.test(r.id));
+    const idMinted = typeof r.id === "string" && (MINTED_ID_RE.test(r.id) || FLOW_PLACEHOLDER_RE.test(r.id) || EGRESS_RID_RE.test(r.id));
     if (!idMinted && !GENERATED_METERING_FIELDS.some((k) => k in r)) return JSON.stringify(m);
     const stripped: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(r)) {
