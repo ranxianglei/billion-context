@@ -113,9 +113,18 @@ export function conversationHeaderSource(headers: Record<string, string | string
     //   would merge every gemini-cli session on a machine into one
     //   conversation.
     const pluginMarker = typeof headers["x-bili-plugin"] === "string";
+    // #9078 (F1): trust the conversation identity on the ownership marker OR the
+    // conversation-purpose sentinel. pi stamps both as soon as a sid exists, but
+    // the ownership marker is gated on tool registration (it doubles as the
+    // wire-injection-skip claim, #162) — a registration-failed pi session carries
+    // the purpose sentinel but not the marker, and must stay identifiable so its
+    // [anchor+delta] turn is not full-parsed (silent prefix loss). The purpose
+    // sentinel is an identity-trust signal ONLY here; steering/classification
+    // still requires the marker (pluginPurposeHeader, #6880).
+    const conversationTrusted = pluginMarker || headers["x-bili-plugin-purpose"] === "conversation";
     const names = ["x-bili-plugin-conversation", "x-claude-code-session-id", "x-grok-session-id", "x-grok-conv-id", "x-mavis-session-id", "agent-session-id", "x-opencode-session-id", "x-session-affinity", "x-acp-session", "x-conversation-id", "x-agent-task-id", "x-session-id", "x-opencode-session", "session-id", "session_id"];
     for (const name of names) {
-        if (name === "x-bili-plugin-conversation" && !pluginMarker) continue;
+        if (name === "x-bili-plugin-conversation" && !conversationTrusted) continue;
         const v = headers[name];
         if (typeof v === "string" && v.trim().length > 0) return { name, value: v.trim() };
     }

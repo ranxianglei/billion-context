@@ -428,11 +428,17 @@ export function probeFromScan(opts: {
     // truncation) — so for omp/dsh/opencode-v2 an anchored body reaching a
     // !hasIdentity gate is a NON-truncating client resending the whole
     // conversation, where the full parse is correct and nothing is lost.
-    // KNOWN HOLE (pre-existing, NOT introduced here): pi wire-mode gates
-    // header stamping on toolsReady but NOT truncation (pi.ts attachEnvelope),
-    // so a toolsReady-failed pi request can truncate without the header and
-    // hit this gate — tracked as a follow-up. The throws below are the rule-0
-    // path for anchored bodies a truncating client could have sent.
+    // HOLE CLOSED BY #9078 (F1): pi previously gated header stamping on
+    // toolsReady but NOT truncation, so a toolsReady-failed pi request could
+    // truncate without the identity header and silently hit this gate. F1
+    // decoupled them — pi now stamps the conversation identity + purpose
+    // sentinel whenever a sid exists (not gated on toolsReady), and the server
+    // trusts the identity on the purpose sentinel (session-id.ts). A per-request
+    // truncateOk permit (pi.ts) additionally guarantees a request is only cut
+    // after its identity actually hit the wire. So an anchored body reaching
+    // this gate is, for pi, a truncating client whose identity IS present — the
+    // throws below are the rule-0 path for anchored bodies a truncating client
+    // could have sent.
 
     const synth = synthFromScan(body, view, arrayKey);
     if (synth === null) return null;
