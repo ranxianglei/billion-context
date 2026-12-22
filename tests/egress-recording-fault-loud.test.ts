@@ -12,6 +12,11 @@
  *    egress recording. A regression deleting the mark/rethrow at the capture
  *    catch (handoff-response.ts eg block) fails here: save() would instead
  *    warn-and-continue and NOT throw.
+ *  - the NON-deferred booking path (recordEgressTurn's appendEgressTurnBatch,
+ *    re-review nit-3) marks a generic write fault the same way, and that mark is
+ *    eg-gated (re-review N1) — non-eg propagates but does NOT mark, preserving
+ *    the funnel's invariant that the marker is only ever set inside eg-mode
+ *    catches. Deleting nit-3's mark, or its gate, fails one of these two.
  *
  * The benign EgressConcurrentWriteError exception is NOT re-pinned here — it is
  * pinned end-to-end by egress-deferred-booking-8970.test.ts ("CAS loser books
@@ -151,6 +156,90 @@ test("eg mode: a generic recording failure from the deferred flush is MARKED and
     assert.equal(ret, undefined, "save() returns nothing when it throws");
 
     store.closeQuietly();
+});
+
+/** A store stub whose append throws a GENERIC Error — the exact shape the
+ *  non-deferred booking path hits on a write failure (the class the old code
+ *  let become a generic, misattributed 502). Every other REQUIRED method returns
+ *  the empty state so recordEgressTurn walks its normal path (empty prev + one
+ *  conversation message => one I, no D/U, no chain guard, unarmed) and reaches
+ *  the append. Optional methods omitted; recordEgressTurn tolerates undefined. */
+function genericAppendStore(): EgressOpLogStore {
+    return {
+        egressAppendTurn: (): never => {
+            throw new Error("injected non-deferred recording fault");
+        },
+        egressStateView: () => [],
+        egressStateViewAt: () => [],
+        egressStateMaxSeq: (): number => 0,
+        egressFlowWalkBack: () => null,
+        egressStateTruncateAfter: (): number => 0,
+    };
+}
+
+test("rule 0 / re-review N2: a GENERIC fault on the NON-deferred booking path is MARKED (nit-3 pin)", () => {
+    // nit-3's try/catch inside recordEgressTurn marks non-CAS faults from the
+    // NON-deferred booking path (appendEgressTurnBatch) so the dispatch funnel
+    // answers with egress attribution — never a generic, misattributed 502. The
+    // deferred path is pinned by the save() test above; THIS pins the other
+    // half. Deleting nit-3's try/catch (or its mark) fails here: the fault
+    // would propagate unmarked.
+    const sid = "sess-nit3-nondeferred";
+    let threw: unknown = undefined;
+    try {
+        recordEgressTurn({
+            store: genericAppendStore(),
+            sessionId: sid,
+            prev: undefined,
+            baseSeq: 0,
+            conversation: [M("m1", "alpha")],
+            systemText: "SYS",
+            nowMs: 1000,
+        });
+    } catch (e) {
+        threw = e;
+    }
+    assert.ok(threw !== undefined, "the non-deferred write fault must propagate out of recordEgressTurn");
+    assert.ok(
+        isEgressRecordingFault(threw),
+        "the fault must be MARKED so the funnel attributes it to egress recording (nit-3), not a generic 502",
+    );
+    assert.match((threw as Error).message, /injected non-deferred recording fault/);
+});
+
+test("rule 0 / re-review N1: the non-deferred mark is eg-gated — NON-eg does NOT mark (funnel invariant)", () => {
+    // N1: every mark site is gated by egressPlaneGateOn() (handoff-response.ts
+    // save()/fallback catches, egress-lane-io.ts reply-record catch), preserving
+    // the funnel's invariant that the marker is only ever set inside eg-mode
+    // catches. The non-deferred mark follows the same gate: in NON-eg the fault
+    // still propagates (unchanged) but is NOT marked. egressPlaneGateOn() reads
+    // the env per call, so flipping it here is safe.
+    const sid = "sess-nit3-nongated";
+    const saved = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    let threw: unknown = undefined;
+    try {
+        recordEgressTurn({
+            store: genericAppendStore(),
+            sessionId: sid,
+            prev: undefined,
+            baseSeq: 0,
+            conversation: [M("m1", "alpha")],
+            systemText: "SYS",
+            nowMs: 1000,
+        });
+    } catch (e) {
+        threw = e;
+    } finally {
+        if (saved === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = saved;
+    }
+    assert.ok(threw !== undefined, "the fault still propagates in non-eg (propagation is unchanged by the gate)");
+    assert.equal(
+        isEgressRecordingFault(threw),
+        false,
+        "the mark must NOT be set outside eg mode — the funnel's invariant is that the marker is only set inside eg-mode catches (N1)",
+    );
 });
 
 // NOTE: the plane-OFF branch (best-effort warn-and-continue, a recording failure

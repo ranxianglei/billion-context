@@ -49,6 +49,7 @@
 
 import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
@@ -1376,11 +1377,15 @@ export function recordEgressTurn(args: {
     // it with egress attribution — never a generic, misattributed 502. The deferred
     // path (save()'s flush) marks at its own catch in handoff-response.ts. CAS
     // (EgressConcurrentWriteError) is the benign deferred-booking signal, not a
-    // recording fault — exempt (matches the save() catch's exemption).
+    // recording fault — exempt (matches the save() catch's exemption). The mark is
+    // eg-gated like every other mark site (handoff-response.ts save()/fallback
+    // catches, egress-lane-io.ts reply-record catch), preserving the funnel's
+    // invariant that the marker is only ever set inside eg-mode catches; non-eg
+    // keeps its best-effort legacy behavior and the mark is not set.
     try {
         return appendEgressTurnBatch({ store, sessionId, ops, baseSeq, nowMs, prev, ledger: args.blockLedger });
     } catch (err) {
-        if (!(err instanceof EgressConcurrentWriteError)) markEgressRecordingFault(err);
+        if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) markEgressRecordingFault(err);
         throw err;
     }
 }
