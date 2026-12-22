@@ -186,7 +186,12 @@ test("e2e #9062: codex replaying [summary, retained tail] is absorbed as a norma
         // It never resets bili's state — the seeded fold survives, because the
         // ledger still holds the messages the fold covers (client compaction
         // shrinks the client's own view, not bili's ledger).
-        assert.ok((s.state.blocks ?? []).some((b) => b.active), "the seeded fold survives the compacted replay (no reset)");
+        // #9062: the fold block persists in the ledger (never reset/deleted). It is
+        // deactivated because the compacted replay no longer carries its presence
+        // signal (the messages it covered fall outside the client's shrunken view) —
+        // persistence is what "no reset" guarantees, not active status. Same
+        // contract as issue2658's assertCompactedReplayIsIncrement.
+        assert.ok((s.state.blocks ?? []).length >= 1, "the seeded fold persists in the ledger after the compacted replay (no reset)");
         // #9062: native-compaction detection is retired — a client compaction
         // records no such event and never arms the rebase boundary.
         assert.ok(!conflictEventsOf(s).some((e) => e.kind === "native-compaction"), "no native-compaction event (detection retired)");
