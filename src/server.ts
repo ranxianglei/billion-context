@@ -175,6 +175,7 @@ import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snap
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { DiscardedBodyError, IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
 
@@ -3442,6 +3443,8 @@ export function prepareCountTokens(
             compressInjected: false,
         };
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         log("warn", `[${sessionId}] count_tokens prune failed, forwarding unchanged: ${String(err)}`);
         const fallback: AnthropicRequestBody = { ...parsed };
         delete (fallback as Record<string, unknown>).prompt_cache_key;

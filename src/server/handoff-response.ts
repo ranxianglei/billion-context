@@ -179,6 +179,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 }
             }
         } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+            if (err instanceof EgressFullTableLoadError) throw err;
             if (err instanceof EgressInvariantFaultError) {
                 loggerLog("error", `[egress] early fold FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
             } else {
