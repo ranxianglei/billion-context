@@ -2459,6 +2459,12 @@ export const armJudgingWallLogged = new Set<string>();
  *  used only inside preflightCompressIfNeeded (unused-exports gate #1440 P6). */
 const preflightGateBlockedLogged = new Set<string>();
 
+/** #9103: per-session dedup for the egress-mode preflight-skip line — the
+ *  skip fires on every request of an egress session, so log it once per
+ *  session. Same pattern as preflightGateBlockedLogged; not exported
+ *  (unused-exports gate #1440 P6). */
+const egressPreflightSkippedLogged = new Set<string>();
+
 /** dsh restart continuation (kill→respawn): how many times the preflight one-shot gate will
  *  let an ALREADY-FOLDED session fold again while its payload provably overflows
  *  the effective window. The gate is one-fold-per-session-life by design (#726/
@@ -4197,6 +4203,25 @@ export async function preflightCompressIfNeeded(
     v1Meta?: Record<string, unknown>,
 ): Promise<Prepared | PreflightFailFast> {
     const session = prepared.session;
+    // #9103 (owner decision): egress mode SKIPS the preflight fold gate.
+    // Preflight explores folds on the inbound blind view — its kernel runs
+    // over originalMessages without reading the server-side flow table,
+    // mutates the real session state in place with no snapshot/restore
+    // (src/preflight.ts session.state assignment), and writes no egress
+    // ledger row. For an egress-on session the server flow table is the
+    // SOLE content authority (ruling 7439-5): folds are ops on the flow
+    // table, recorded by the lane's record step. A preflight fold would
+    // diverge from the flow-table ledger (#5974) and its session.state
+    // mutation could leak into later requests. Non-egress installs keep
+    // preflight unchanged; over-window recovery on eg sessions stays with
+    // the reactive path (#1195 in-request refold, #987 next-turn fold).
+    if (session.metadata["egressAuthority"] === true && egressPlaneGateOn()) {
+        if (!egressPreflightSkippedLogged.has(session.id)) {
+            egressPreflightSkippedLogged.add(session.id);
+            log("info", `[${session.id}] egress mode — preflight fold gate skipped (#9103): the server flow table is the sole content authority; folds are recorded by the lane's record step; window/fuse diagnostics remain at the relay fuse + kernel arm-judge`);
+        }
+        return prepared;
+    }
     // #3450: when an upstream-stated overflow proved this provider bills the
     // COMPLETION against the same wall ("N in the messages, N in the
     // completion"), the foldable quantity is MESSAGES — every payload-vs-wall
