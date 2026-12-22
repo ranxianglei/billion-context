@@ -55,7 +55,7 @@ import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { tryAssembleIncrView, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
+import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EgressAuthorityRejectError, EgressStateCorruptError } from "../storage/egress-record.js";
@@ -290,7 +290,7 @@ export async function prepareAnthropic(
         // undefined => the legacy full parse below runs (byte-identical).
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
-            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log });
+            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
                 // The incremental path does not APPLY (reprepare, internal
                 // fallback, or no store): the probe left a null conversation

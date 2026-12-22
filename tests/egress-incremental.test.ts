@@ -411,6 +411,40 @@ test("assemble: a STALE anchor (not the ledger's last res rid) -> throws Increme
     );
 });
 
+test("assemble: #9076 — a later res row booked WITHOUT an anchor (interrupted turn) must not stale the anchor once lastAnchorRid names the issued anchor", () => {
+    // Same ledger as the stale test above: res rid2 (the anchored reply) PLUS res
+    // rid4 booked by a turn that never reached save() — so it minted a res row
+    // (advancing the ledger's last res rid) but issued NO anchor. The client's
+    // anchor is rid2: the last anchor the server actually issued.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(4, "a4", "assistant", "newer", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 2);
+    // WITHOUT lastAnchorRid: the check falls back to the scanned last res rid (4),
+    // so the pre-fix behavior is preserved (migration shim) — throws.
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "without lastAnchorRid the check still falls back to the ledger's last res rid",
+    );
+    // WITH lastAnchorRid = 2 (the last ISSUED anchor, persisted by save()): the
+    // un-anchored res rid4 is ignored — the anchor is NOT stale and the turn
+    // assembles instead of hard-500ing every retry (#9076 deadlock broken).
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.ok(v !== null, "the last issued anchor (2) wins over the un-anchored res rid4 — no stale-anchor deadlock");
+    assert.equal(v.tailCount, 1);
+    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
+});
+
 test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalResendError", () => {
     const rows = [
         systemRow("SYS"),

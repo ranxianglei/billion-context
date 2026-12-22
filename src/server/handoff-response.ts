@@ -12,6 +12,7 @@ import type { EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { renderAnchorTag } from "./egress-anchor.js";
+import { EGRESS_LAST_ANCHOR_KEY } from "./egress-incremental.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -659,6 +660,32 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                             for (const wireKey of allKeys) {
                                 const rec = recordedParts.get(wireKey);
                                 if (rec !== undefined && liveRids.has(rec.rid)) lastBookedRid = rec.rid;
+                            }
+                            // #9076: persist the last anchor this reply issued, so the
+                            // incremental-resend anchor check compares the client anchor
+                            // against "the last anchor the server actually issued" instead
+                            // of "the ledger's last res row" — an interrupted turn's
+                            // early-minted res row (mintEarly) advances the latter WITHOUT
+                            // reaching save() (no anchor), deadlocking the next probe with
+                            // a permanent stale-anchor 500. Written ONLY here (save()), so
+                            // interrupted turns never advance it.
+                            //
+                            // #9076 review: the anchor is emitted from lastBookedRid
+                            // (anchorTag). If THIS write fails while the client holds an
+                            // OLDER anchor, emitting the new anchor would leave the client
+                            // ahead of ext — recreating the exact stale-anchor wedge this
+                            // PR fixes. So a write failure suppresses THIS turn's anchor
+                            // (lastBookedRid=null → anchorTag()=null): the client keeps the
+                            // previous anchor, which still matches ext. Degraded fork point
+                            // (the client re-sends more), never a wedge. Loud log, never a
+                            // silent best-effort on consistency-critical state (rule 0).
+                            if (lastBookedRid !== null) {
+                                try {
+                                    getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, lastBookedRid);
+                                } catch (extErr) {
+                                    lastBookedRid = null;
+                                    loggerLog("error", `[egress] anchor persistence FAILED (session=${session.id}): ${extErr instanceof Error ? extErr.message : String(extErr)} — anchor suppressed this turn, client keeps its previous anchor (no stale-anchor wedge)`);
+                                }
                             }
                         }
                     }
