@@ -102,8 +102,11 @@ recorded with a `conversationId`, keyed by the same conversation signal the
 session binds on (client conversation header, custom session header, or the
 body's `prompt_cache_key`) — model must match either way (#1531: omp stamps
 `prompt_cache_key` but no plugin header, and main/subagent sessions share
-the agent name while running different models). A reported `maxOutput` only
-stands in when the request body carries no output budget of its own.
+the agent name while running different models). Clients do not repeat a report
+to a restarted proxy, so each session remembers the reported window that sized
+its last request and goes on with it until the next report. A reported
+`maxOutput` only stands in when the request body carries no output budget of
+its own.
 Implementations: `src/agent/pi.ts` (covers pi and omp),
 `src/agent/opencode-native.ts` (v1), `src/agent/opencode-v2.ts`,
 `src/agent/dsh-native.ts`, `src/kimi/native-mcp.ts` (bootstrap-time report

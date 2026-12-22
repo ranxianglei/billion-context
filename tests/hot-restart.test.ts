@@ -95,6 +95,7 @@ async function startUpstream(t: TestContext) {
         finish(name: string): void {
             const res = replies.get(name);
             assert.ok(res, `upstream never received "${name}"`);
+            replies.delete(name);
             res.write(delta(`${name} ends`));
             res.end("data: [DONE]\n\n");
         },
@@ -205,9 +206,16 @@ test("bili restart: running requests finish, new ones wait, twice in a row", { t
     const registered = await fetch(`http://127.0.0.1:${port}/__bili/watcher`, { method: "POST", headers: { "content-type": "application/json", connection: "close" }, body: JSON.stringify({ pid: secondOwner }) });
     assert.equal(registered.status, 200);
 
+    // A client reports its model's window once; the restarted proxies below never hear it again.
+    const windowOf = async (name: string): Promise<unknown> =>
+        ((await (await fetch(`http://127.0.0.1:${port}/__bili/plugin/status?conversationId=hot-restart-${name}`, { headers: { connection: "close" } })).json()) as { contextLimit?: unknown }).contextLimit;
+    const reported = await fetch(`http://127.0.0.1:${port}/__bili/plugin/runtime-info`, { method: "POST", headers: { "content-type": "application/json", connection: "close" }, body: JSON.stringify({ agent: "omp", model: "test-model", contextWindow: 1_000_000, conversationId: "hot-restart-first" }) });
+    assert.equal(reported.status, 200);
+
     const pool = newPool();
     const first = chat("first", pool);
     await streaming("first", first);
+    assert.equal(await windowOf("first"), 1_000_000);
     const firstRestart = home.restart();
     await handedOver(old.child.pid);
 
@@ -256,6 +264,12 @@ test("bili restart: running requests finish, new ones wait, twice in a row", { t
     await streaming("third", third);
     upstream.finish("third");
     assert.match(await third, /^200 .*third begins, third ends/);
+
+    const firstAgain = chat("first");
+    await streaming("first", firstAgain);
+    upstream.finish("first");
+    assert.match(await firstAgain, /^200 .*first begins, first ends/);
+    assert.equal(await windowOf("first"), 1_000_000, "the chat is still judged on the window its client reported");
 
     const last = await healthOf(port);
     assert.ok(last && last.pid !== replacement.pid);

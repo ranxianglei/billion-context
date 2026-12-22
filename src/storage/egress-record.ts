@@ -715,13 +715,15 @@ export interface EgressIdentityInput {
  *  reply stashes handoffReply/handoffResponse, each capped at
  *  HANDOFF_REPLY_MAX_BYTES (1.5 MB): those must never land in the identity
  *  row (KDD #25; owner ruling 2026-11-26: the sessions table holds identity
- *  only). */
+ *  only). reportedWindow is the one number of that bag a restarted proxy cannot
+ *  recompute: the client reported it for lastModel and does not repeat it. */
 export const EGRESS_IDENTITY_METADATA_KEYS: readonly string[] = [
     "egressAuthority",
     "pluginAgent",
     "derivedFromSessionId",
     "egressFlowUnreadable",
     "lastModel",
+    "reportedWindow",
 ];
 
 /** Reduce a live session metadata bag to the identity-row whitelist:

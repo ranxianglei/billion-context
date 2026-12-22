@@ -55,7 +55,7 @@ import { resetThreadTailTracking } from "./thread-tracking.js";
 import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
-import { comparableHistory, consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
+import { comparableHistory, consumePluginRegisterFor, PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginCompressionProxyHeader, pluginConversationHeader, pluginHeadersMatchModel, pluginPurposeHeader, pluginReportedContextWindow, pluginReportedMaxOutput, pluginReportedModel, pluginRequestAgentHeader, pluginRuntimeInfoFor, pluginRuntimeInfoForConversation, preparePluginWireMetadata, publicForkInputCheck, recordChainVerdict, recordPluginRuntimeInfo, recordPluginSession, rememberPluginMessages, resolveConversation, runtimeConversationId, takePendingPluginRegister } from "../plugin.js";
 import { scheduleAffinityPersist } from "../affinity-persist.js";
 import { evaluateChain, extractChainCarriers } from "../chain-checkpoint.js";
 import { BILI_PASSTHROUGH_HEADER, BILI_PLUGIN_BYPASS_HEADER, isLoopbackAddress, normalizeUpstreamOrigin, provenCompletionReserve, reserveOutputHeadroom, resolveOutputHeadroomCap, shouldReserveOutputHeadroom, type WireProtocol } from "../util.js";
@@ -1364,6 +1364,9 @@ async function handleRequest(
     // FALLBACK_EFFECTIVE_WINDOW_FLOOR). Cleared when an async registry hit
     // replaces the value.
     let nativeFromFallback = false;
+    // Neither a plugin report nor tier evidence sized this request (set inside
+    // the window block; read where the session is bound — it may remember one).
+    let windowReportMissing = false;
     // C4 (PR #7684): model judged on the anonymous default window THIS request
     // (set inside the window block; read again where the session is bound, to
     // apply / record the session-local ratchet).
@@ -1491,6 +1494,7 @@ async function handleRequest(
             // beta/suffix windows are authoritative (the client's own runtime
             // negotiation), so they also clear the fallback flag.
             nativeFromFallback = !betaWindow && !suffixWindow && !pluginWindow && !runtimeWindow && !launcherWindow && !peekWindow && !configuredWindow && !operatorWindowTuned;
+            windowReportMissing = !betaWindow && !suffixWindow && !pluginWindow && !runtimeWindow;
             if (!native) {
                 native = capRegistryWindowByStandard(model, await contextFromRegistry(model, host), hasTierEvidence);
                 if (native) nativeFromFallback = false;
@@ -2429,6 +2433,35 @@ async function handleRequest(
             }
         }
         memProbe(opts.debug, log, sessionId, "inbound-parsed", bodyLen);
+        // A plugin reports its model's window once per proxy address, and the
+        // report lives in this process: after a restart nobody repeats it, and a
+        // 1M session judged on the registry's 200K gets emergency nudges and a
+        // forced fold. So the session remembers the report that sized its last
+        // request. Back in the table, it serves the session's child conversations
+        // too, until the client reports again.
+        const reportedWindow = session.metadata.reportedWindow
+            // A session saved before `reportedWindow` existed.
+            ?? (session.metadata.lastWindowSource === "runtime-info" ? session.metadata.effectiveContextLimit : undefined);
+        if (windowReportMissing && typeof reportedWindow === "number" && reqModelId !== undefined && session.metadata.lastModel === reqModelId) {
+            const agent = pluginAgentHeader(req.headers);
+            recordPluginRuntimeInfo({
+                agent: agent ?? (typeof session.metadata.pluginAgent === "string" ? session.metadata.pluginAgent : "unknown"),
+                model: reqModelId,
+                contextWindow: reportedWindow,
+                conversationId: agent === undefined ? runtimeConversationId(req.headers, parsed, opts.sessionHeader) : undefined,
+                source: "session",
+                ts: Date.now(),
+            });
+            reqConfig = resolveRequestConfig(config, opts.routes, providerDestUrl, reqModelId, reportedWindow, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} });
+            resolvedNativeWindow = reportedWindow;
+            // A report outranks codex's own table, so drop what a codex UA set above.
+            codexWindowNetsOutput = false;
+            windowShrinkReason = reqConfig.modelContextLimit < reportedWindow ? "operator" : undefined;
+            nativeFromFallback = false;
+            ratchetableWindowModel = undefined;
+            wsSourceForLog = "runtime-info";
+            log("info", `[${session.id}] [window] model=${reqModelId} source=runtime-info native=${reportedWindow} base=${reqConfig.modelContextLimit} — no report reached this process yet, using the one the session remembers`);
+        }
         // #5490: the first-sight warn above needs no session identity; this one
         // does — recurrence across DISTINCT sessions is what turns "a model I
         // haven't declared" into "an alias this host resolves internally that
@@ -3729,6 +3762,9 @@ async function handleRequest(
         // post-hoc forensics can tell which source sized the window.
         if (reqModelId !== undefined) session.metadata.lastModel = reqModelId;
         session.metadata.lastWindowSource = wsSourceForLog ?? null;
+        // Read back above after a restart. As reported, before
+        // compress.modelContextLimit, so a percentage is never applied twice.
+        session.metadata.reportedWindow = wsSourceForLog === "runtime-info" ? resolvedNativeWindow : undefined;
         // #833: remember the FINAL resolved Config (post self-heal + headroom,
         // same instant as effectiveContextLimit above) so request-context-free
         // display paths (/__bili/plugin/status Nudge line, plugin tool API)
