@@ -625,7 +625,12 @@ export async function prepareGoogle(
                     } else {
                         nudgeOutcome = "skipped";
                     }
-                } catch {
+                } catch (err) {
+                    // #9072-L2: a render throw is NOT a silent skip — the
+                    // legitimate empty-nudge case is the else branch above; a
+                    // failure here must be loud like every other nudge outcome
+                    // (the decision path logs too).
+                    log("warn", `[${sessionId}] [acp-nudge] renderNudgeText failed (google) — nudge injection skipped: ${err instanceof Error ? err.message : String(err)}`);
                     nudgeOutcome = "skipped";
                 }
             } else if (useDecide) {
@@ -657,7 +662,12 @@ export async function prepareGoogle(
                     } else {
                         nudgeOutcome = "skipped";
                     }
-                } catch {
+                } catch (err) {
+                    // #9072-L2: a render throw is NOT a silent skip — the
+                    // legitimate empty-nudge case is the else branch above; a
+                    // failure here must be loud like every other nudge outcome
+                    // (the decision path logs too).
+                    log("warn", `[${sessionId}] [acp-nudge] renderNudgeText failed (google) — nudge injection skipped: ${err instanceof Error ? err.message : String(err)}`);
                     nudgeOutcome = "skipped";
                 }
             }

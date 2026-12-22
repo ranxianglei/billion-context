@@ -104,10 +104,17 @@ export function serializeKstateResidual(state: CompressionState): string {
  *  SessionRow, not the in-memory CompressionState. */
 export function serializeKstateResidualFromKstateJson(kstateJson: string): string {
     let kstate: Record<string, unknown>;
+    // #9072-A7: an EMPTY column is a legitimate "no kstate" (residual "{}"); a
+    // non-empty UNPARSEABLE column is corruption — silently writing "{}" drops
+    // the kstate residual and the next cold rebuild synthesizes it from the
+    // flow (wrong token accounting). Fail loud on corruption only.
+    if (kstateJson.trim().length === 0) return "{}";
     try {
         kstate = JSON.parse(kstateJson) as Record<string, unknown>;
-    } catch {
-        return "{}";
+    } catch (err) {
+        throw new Error(
+            `[egress-block] corrupt kstate_json: ${err instanceof Error ? err.message : String(err)} (#9072-A7: refusing to silently residualize to {})`,
+        );
     }
     const residual: Record<string, unknown> = {};
     for (const field of KSTATE_RESIDUAL_FIELDS) {
@@ -172,8 +179,8 @@ export function buildEgressBlockSnapshots(
             full = c.full;
             one = c.one;
         } else if (carried !== undefined && !carried.reaped) {
-            full = parseStoredJson(carried.full, b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 });
-            one = carried.one === null ? null : parseStoredJson(carried.one, null);
+            full = parseStoredJson(carried.full, b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 }, `block ${b.blockId} full`);
+            one = carried.one === null ? null : parseStoredJson(carried.one, null, `block ${b.blockId} one`);
         } else {
             full = b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 };
             one = null;
@@ -259,13 +266,22 @@ export function rebuildEgressKstateOverlay(
 ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     if (blockReplay.kstate !== null) {
-        try {
-            const sidecar = JSON.parse(blockReplay.kstate) as Record<string, unknown>;
+        // #9072-A8: an empty sidecar is a legitimate "no kstate residual"
+        // (restore nothing); a non-empty UNPARSEABLE sidecar is corruption —
+        // silently keeping the stored (possibly stale) kstate lets a restart
+        // serve the wrong token accounting. Fail loud.
+        if (blockReplay.kstate.trim().length > 0) {
+            let sidecar: Record<string, unknown>;
+            try {
+                sidecar = JSON.parse(blockReplay.kstate) as Record<string, unknown>;
+            } catch (err) {
+                throw new Error(
+                    `[egress-block] corrupt kstate sidecar: ${err instanceof Error ? err.message : String(err)} (#9072-A8: refusing to keep a stale kstate on corruption)`,
+                );
+            }
             for (const field of KSTATE_RESIDUAL_FIELDS) {
                 if (sidecar[field] !== undefined) out[field] = sidecar[field];
             }
-        } catch {
-            // corrupt sidecar: keep the stored fields for this turn.
         }
     }
     if (blockReplay.blocks.size > 0) {
@@ -327,8 +343,16 @@ export function rebuildEgressKstateOverlay(
             let parsed: { id?: unknown } | null = null;
             try {
                 parsed = JSON.parse(row.bytes);
-            } catch {
-                parsed = null; // not core JSON — nothing to key on
+            } catch (err) {
+                // #9072-A9: ""-row bytes are ALWAYS core JSON (egress-record.ts
+                // writes `bytes: JSON.stringify(record)`); the system row carries
+                // raw text but is already filtered by the EGRESS_SYSTEM_MSGID
+                // check below. Non-JSON bytes here are corruption, not a keyable
+                // identity — silently dropping the row loses its identity handle
+                // (tag-drift on the next restart). Fail loud.
+                throw new Error(
+                    `[egress-block] corrupt idless flow row bytes (msgid ""): ${err instanceof Error ? err.message : String(err)} (#9072-A9: refusing to silently drop the row)`,
+                );
             }
             // 2026-12-21 (#9013 follow-up — res rows enter the citation space):
             // capture-time reply rows (assistant text/reasoning) now key on their
@@ -538,14 +562,19 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
 
 /** #8312: parse a stored JSON-string payload. The carry-forward path reads
  *  strings back out of the materialized block table; the live path reads
- *  objects off the blockContents map. Falls back on absent/corrupt content —
- *  never throws inside a fold. */
-function parseStoredJson(s: string | null | undefined, fallback: unknown): unknown {
+ *  objects off the blockContents map. An ABSENT payload (null/undefined) is a
+ *  legitimate "no content" and falls back; an UNPARSEABLE payload is
+ *  corruption and throws (#9072-A4 — synthesizing the fallback silently
+ *  fabricates an empty block snapshot, a spurious U on the next restart). */
+function parseStoredJson(s: string | null | undefined, fallback: unknown, context?: string): unknown {
     if (s === null || s === undefined) return fallback;
     try {
         return JSON.parse(s);
-    } catch {
-        return fallback;
+    } catch (err) {
+        throw new Error(
+            `[egress-block] corrupt stored snapshot${context ? ` (${context})` : ""}: ` +
+            `${err instanceof Error ? err.message : String(err)} (#9072-A4: refusing to synthesize a fallback)`,
+        );
     }
 }
 

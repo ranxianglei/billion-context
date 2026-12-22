@@ -3044,6 +3044,15 @@ async function forwardCapturedInner(
                 // downgrading to the raw upstream dump below. Every other error keeps
                 // the pre-#8856 best-effort behavior.
                 if (err instanceof EgressInvariantFaultError) throw err;
+                // #9072-H2: the raw dump below used to be SILENT — any error in the
+                // usage-settle / ledger-save / wire-anchor / citation chain dropped
+                // this turn from the ledger while the client still got a clean 200,
+                // with zero log. Rule 0 forbids a silent fallback: log the degraded
+                // turn loudly (naming what was skipped) so a ledger miss is visible
+                // to operators, THEN serve the raw upstream. The invariant rethrow
+                // above stays the only hard fault; everything else is best-effort +
+                // log, not best-effort + silence.
+                loggerLog("error", `[${prepared.session.id}] [relay-json] response finalize failed — serving RAW upstream; this turn is NOT booked in the ledger (usage settle / ledger save / wire anchor / citation tag skipped): ${err instanceof Error ? err.message : String(err)}`);
                 res.end(text);
             }
         } finally {

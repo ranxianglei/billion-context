@@ -2073,9 +2073,26 @@ export class UnifiedStore {
             // and suppress the seq-0 message (PR #4725 N1); -1 keeps the
             // #4608 CASE guard honest (unknown < 0 → preserve stored bounds).
             let egressOn = false;
-            try {
-                egressOn = (JSON.parse(s.metadataJson) as Record<string, unknown>)["egressAuthority"] === true;
-            } catch { /* metadataJson parse failure → not egress-on */ }
+            {
+                // #9072-A3: egress authority is an identity flag. Empty/absent
+                // metadata is a legitimate legacy state (the latch is not set
+                // yet) → not egress-on. But NON-EMPTY metadata that fails to
+                // parse is CORRUPTION: reading it as "not egress-on" would
+                // silently skip the egress block-ledger gate below (:2380) and
+                // corrupt the ledger. Fail loud instead — rule 0: an identity
+                // flag is never silently downgraded. (Mirrors the authoritative
+                // isEgressOnSession gate, which treats null/"" as "{}".)
+                const mdText = (s.metadataJson ?? "").trim();
+                if (mdText !== "") {
+                    let md: Record<string, unknown>;
+                    try {
+                        md = JSON.parse(mdText) as Record<string, unknown>;
+                    } catch (err) {
+                        throw new Error(`[storage] session ${s.sessionId}: metadataJson is corrupt — cannot decide egress authority, refusing to silently downgrade (#9072-A3): ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                    egressOn = md["egressAuthority"] === true;
+                }
+            }
             // Steady-state detection — every incoming block is the
             // stored row, byte for byte. Then nothing below can produce a
             // write: the coverage span queries (40-50k covered ids on a long
@@ -2180,15 +2197,16 @@ export class UnifiedStore {
             let egressPos: Map<string, number> | null = null;
             const msgidBoundsForCovered = (payloadJson: string): [string | null, string | null] => {
                 if (egressPos === null) {
-                    try {
-                        // #7574: coordinates come from the op log only while
-                        // the plane is ON (see snapPinLiveIds).
-                        egressPos = egressPlaneGateOn()
-                            ? new Map(this.snapEgressPinLiveIds(s.sessionId).map((id, i) => [id, i] as const))
-                            : new Map();
-                    } catch {
-                        egressPos = new Map();
-                    }
+                    // #7574: coordinates come from the op log only while the
+                    // plane is ON (see snapPinLiveIds). Plane OFF / no flow =
+                    // legitimate empty (NULL bounds). #9072-A10: a CORRUPT flow
+                    // read propagates instead of silently degrading the bounds
+                    // to NULL — the one-time msgid coordinates must not be
+                    // papered over (the read failure is loud, not a silent
+                    // "no claim").
+                    egressPos = egressPlaneGateOn()
+                        ? new Map(this.snapEgressPinLiveIds(s.sessionId).map((id, i) => [id, i] as const))
+                        : new Map();
                 }
                 let lo = -1;
                 let hi = -1;
@@ -2892,8 +2910,15 @@ export class UnifiedStore {
                 if (view.length > 0) {
                     return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
                 }
-            } catch {
-                // EgressStateCorruptError — degrade to the messages ledger below.
+            } catch (err) {
+                // #9072-A11: a CORRUPT op log that even egressStateRead's
+                // rebuild could not recover from must NOT silently degrade to
+                // the messages ledger — for an egress-on session that answers
+                // pins from a stale/wrong source (the "never a reject"
+                // fallback hid the corruption and risked tag drift). The
+                // legitimate empty/no-flow case falls through BELOW (it never
+                // reaches this catch). Propagate loudly.
+                throw err;
             }
         }
         return this.snapMsgIdLiveIds(sid);

@@ -824,6 +824,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                     // #8856 (review P1-1/P2-2): EXCEPT the owner's citation-tag
                     // assertion — same rethrow rule as the capture path above.
                     if (err instanceof EgressInvariantFaultError) throw err;
+                    // #9072-L8: best-effort, but NOT silent — this return-time
+                    // fallback only runs when the capture pass recorded nothing,
+                    // so a failure here loses this reply from the ledger on the
+                    // next restart. Log it like the capture path's degraded warn
+                    // and egress-lane-io.ts:617 do.
+                    loggerLog("warn", `[egress] return-time reply recording skipped (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
                 }
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };
