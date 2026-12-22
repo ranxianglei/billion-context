@@ -226,9 +226,9 @@ function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: 
             if (hit.direction !== undefined && row.direction !== undefined && hit.direction !== row.direction) continue;
             // #8908: ONLY a res echo is absorbed here. A req row coming back
             // (including a legacy h_→r<rid> id migration) is a real event the
-            // diff must handle (a U op, exempted by isServerIdMigrationU) — not
-            // an echo to swallow. Absorbing req rows would erase the migration U
-            // and break the #8781 convergence guarantee.
+            // diff must handle (a U op, exempted by isIdRemintU — any id-only
+            // change, #9013) — not an echo to swallow. Absorbing req rows would
+            // erase the migration U and break the #8781 convergence guarantee.
             if (row.direction !== "res") continue;
             if (!egressEchoContentEq(hit.bytes, row.bytes)) continue;
             row.rid = hit.rid;
@@ -840,8 +840,9 @@ function isKernelTruncationU(op: EgressOp, truncatedRids: ReadonlySet<number> | 
 // them (a chain-declaring resend against a tagged ledger would otherwise
 // fault 400 on every echoed row). #9013: the ledger row is found by rid —
 // the rid IS the address (the retired msgid-equality check guarded a U's
-// msgid column that no longer exists; an id change is isServerIdMigrationU's
-// business or a genuine fault, and the content check below decides). 
+// msgid column that no longer exists; an id change is isIdRemintU's business
+// (the general id-only-change rule, #9013) or a genuine fault, and the content
+// check below decides). 
 // Unparseable bytes are NOT exempt (egressRecordBytesContentEq returns
 // false) — a corrupt resend still faults loudly.
 export function isTagOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
@@ -1294,7 +1295,7 @@ export function recordEgressTurn(args: {
     // to keep it from tripping the armed U-check. Real content drift is NOT
     // dropped: it reaches the armed gate (throw) or record-only (written), per
     // ruling ①. A pure h_→r<rid> id migration is also not content-equal, so it
-    // survives to the armed gate, where isServerIdMigrationU exempts it.
+    // survives to the armed gate, where isIdRemintU exempts it (#9013).
     ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
     // #8856 (owner ruling 2026-12-18): mint the citation tag into the batch's
     // recorded bytes and assert the owner's two invariants BEFORE any write —
