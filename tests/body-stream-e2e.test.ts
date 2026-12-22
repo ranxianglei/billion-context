@@ -80,7 +80,7 @@ test("streaming(identity): probeStreamedBody === probeIncrResend on the same bod
     const scan = scanStreamed(streamed);
     assert.ok(scan.view !== null, "streaming scan produces a probe view");
     const probe = probeStreamedBody(scan, streamed, "openai", gate);
-    assert.ok(probe !== null, "streaming probe arms on the echoed res tag");
+    assert.ok(probe !== null, "streaming probe arms on the echoed anchor");
     assert.equal(probe.hit.anchorRid, legacy.hit.anchorRid);
     assert.equal(probe.hit.anchorIndex, legacy.hit.anchorIndex);
     assert.equal(probe.hit.total, legacy.hit.total);

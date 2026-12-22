@@ -97,8 +97,8 @@ test("anchor: render/scan round-trip, strict rendered form only", () => {
 });
 
 test("anchor: JSON-escaped quotes inside a string value scan like the wire form", () => {
-    // Inside a JSON string value the quotes are escaped: rid=\"N\". The same
-    // treatment RES_DIR_ATTR_RE gives dir=\"res\".
+    // Inside a JSON string value the quotes are escaped (wire form).
+    // scanAnchorTags accepts both the wire-escaped and raw quote forms.
     const escaped = '<bili-anchor rid=\\"12\\"></bili-anchor>';
     const found = scanAnchorTags(escaped);
     assert.deepEqual(found.map((a) => a.rid), [12]);

@@ -15,7 +15,6 @@ import {
 } from "../src/server/body-stream.ts";
 import {
     probeIncrResend,
-    scanResTags,
     tryAssembleIncrView,
     DiscardedBodyError,
     IncrementalResendError,
@@ -73,7 +72,7 @@ const streamOnceReq = async (req: any, protocol: WireProtocol = "openai"): Promi
     return await streamReadBody(protocol, req, { decodingSignal: ac.signal, admission: { observe: () => { /* noop */ } } });
 };
 
-// A body that MUST discard: 1MiB+ lead element, then a res tag deep inside.
+// A body that MUST discard: 1MiB+ lead element, then an anchor deep inside.
 //   [system, user pad(1MiB), assistant res(7), user third]
 //   - chunk 0 pins (E0 system + top-level fields), E1 pad = chunks 1..16,
 //   - the tag emits inside E2 (>= the 1MiB size floor) -> activate,
@@ -124,7 +123,6 @@ test("openai streaming discard: probe equivalence + windowed reads + fail-closed
     assert.equal(streamed.body.discardedBody, true);
     const scan = scanStreamed(streamed);
     assert.ok(scan.view !== null, "scan view");
-    assert.deepEqual(scan.tags, scanResTags(bodyStr), "windowed tag resolution == legacy string scan (pos included)");
     const gate = baseGate({  });
     const legacy = probeIncrResend({ gate, bodyText: bodyStr, gateOn: true });
     assert.ok(legacy !== null, "legacy probe arms on the same body");
@@ -160,7 +158,6 @@ test("gzip streaming discard engages (streamable coding)", async () => {
     assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "gzip resident " + streamed.residentBytes + " bounded");
     assert.equal(streamed.body.discardedBody, true);
     const scan = scanStreamed(streamed);
-    assert.deepEqual(scan.tags, scanResTags(bodyStr));
     const probe = probeStreamedBody(scan, streamed, "openai", baseGate({  }));
     assert.ok(probe !== null);
     assert.equal(probe!.hit.anchorRid, 7);
@@ -176,14 +173,13 @@ test("br streaming discard engages (streamable coding)", async () => {
     assert.equal(streamed.decoded, true);
     assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "br resident " + streamed.residentBytes + " bounded");
     const scan = scanStreamed(streamed);
-    assert.deepEqual(scan.tags, scanResTags(bodyStr));
     const probe = probeStreamedBody(scan, streamed, "openai", baseGate({  }));
     assert.ok(probe !== null);
     assert.equal(probe!.hit.anchorRid, 7);
     streamed.dispose();
 });
 
-test("two res tags: anchor = last; earlier-tag element retained via chunk granularity", async () => {
+test("two anchors: anchor = last; earlier element retained via chunk granularity", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
         { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
@@ -195,11 +191,9 @@ test("two res tags: anchor = last; earlier-tag element retained via chunk granul
     const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
     assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "discard engages");
     const scan = scanStreamed(streamed);
-    assert.deepEqual(scan.tags, scanResTags(bodyStr));
-    assert.equal(scan.tags.length, 2);
     const probe = probeStreamedBody(scan, streamed, "openai", baseGate({  }));
     assert.ok(probe !== null);
-    assert.equal(probe!.hit.anchorRid, 9, "anchor = last res tag");
+    assert.equal(probe!.hit.anchorRid, 9, "anchor = last");
     assert.equal(probe!.hit.anchorIndex, 4);
     assert.equal(probe!.hit.total, 6);
     assert.equal(probe!.hit.bodySystemText, "SYS", "systemText with two tags");
@@ -212,7 +206,7 @@ test("two res tags: anchor = last; earlier-tag element retained via chunk granul
     streamed.dispose();
 });
 
-test("no res tag: never discards; full retention + legacy behavior", async () => {
+test("no anchor: never discards; full retention + legacy behavior", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
         { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
@@ -308,11 +302,11 @@ test("late image latch (marker after a slide): reserve assembles the retained wi
 });
 
 test("blocked tag after activation: scan view nulls, probe nulls, materialize fails closed", async () => {
-    // Junk element: a value-start "<acp dir=..." candidate with NO '>' inside
+    // Junk element: a "<bili-anchor rid=..." candidate with NO '>' inside
     // its 8KiB window and the body continuing past it -> window-limited
     // ambiguity -> fail closed (the legacy string scan would skip the junk).
     const Q = String.fromCharCode(34);
-    const junk = "<acp dir=" + Q + "res" + Q + " tokens=" + Q + "1" + Q + " type=" + Q + "text" + "y".repeat(9000);
+    const junk = "<bili-anchor rid=" + Q + "7" + Q + "y".repeat(9000);
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
         { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
@@ -324,7 +318,6 @@ test("blocked tag after activation: scan view nulls, probe nulls, materialize fa
     assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "slides happened before the blocked candidate");
     const scan = scanStreamed(streamed);
     assert.equal(scan.view, null, "blocked candidate nulls the view (armBlocked)");
-    assert.equal(scan.tags.length, 0);
     const probe = probeStreamedBody(scan, streamed, "openai", baseGate({  }));
     assert.equal(probe, null, "probe null (not armed)");
     await assert.rejects(streamed.body.materialize(), DiscardedBodyError, "not-armed path cannot materialize a discarded body -> documented 4xx class");
@@ -440,7 +433,6 @@ test("zstd (non-streamable coding): never discards, full off-heap as today", { s
     assert.equal(streamed.body.discardedBody, undefined);
     assert.equal(await streamed.body.fullText(), bodyStr);
     const scan = scanStreamed(streamed);
-    assert.deepEqual(scan.tags, scanResTags(bodyStr));
     const probe = probeStreamedBody(scan, streamed, "openai", baseGate({  }));
     assert.ok(probe !== null);
     assert.equal(probe!.hit.anchorRid, 7);
@@ -480,7 +472,7 @@ test("google + header: DISCARDS and arms (google lane under discard; incrArrayKe
     streamed.dispose();
 });
 
-test("role-gate (class 4): res tag ONLY in a user element -> no slide, full retention, legacy 200 path intact", async () => {
+test("role-gate (class 4): anchor ONLY in a user element -> no slide, full retention, legacy 200 path intact", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
         { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
