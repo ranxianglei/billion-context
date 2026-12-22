@@ -55,11 +55,12 @@ git 代理)、`gitProxy`、`npmRegistry`(构建依赖镜像;与容器内车道 r
 一半证明——证据表必须也有记录。egress 平面打开的每条 P 车道,额外打开车道
 自己的 SQLite 库(`XDG_DATA_HOME/<data-dir>/sessions/index.db`,即同时承载
 session 的统一存储),对 `egress_debug` 行(每个转发请求一行)断言:native
-车道的行必须带 `x-bili-plugin-conversation` 身份头(行的 `inc_headers`,
-客户端→bili 原样收到)。x_bili_env envelope 协议已退役(#9019)——服务端
-不再解析它——行里没有 envelope 体可要求;插件身份头是剩下的宿主侧证据。
-prefix 车道只断言有行(无宿主侧插件可挂身份头)。`egress_debug` 表仅在
-egress 平面打开时存在(KDD #25 七表创建门),所以 snapbase 运行里缺表 = 真失败。
+车道必须在某行的 `inc_headers`(客户端→bili 原样收到)带
+`x-bili-plugin-conversation` 身份头。x_bili_env envelope wire 协议已退役
+(#8994)——插件在 egress 平面下走 [anchor+delta] 增量路径——所以 `ids`
+不再带 `body.x_bili_env` / `resp.x-bili-ack`,也没有 envelope 车道可断言;
+prefix 车道只断言有行(无宿主侧插件)。`egress_debug` 表仅在 egress 平面
+打开时存在(KDD #25 七表创建门),所以 snapbase 运行里缺表 = 真失败。
 
 并发:P(插件)车道与 R(重启)车道默认**并行**跑(各 agent 完全隔离——独立
 recorder 端口、XDG 目录、端口区间;共享上游能吃 ~6 路并发)。用宿主环境变量

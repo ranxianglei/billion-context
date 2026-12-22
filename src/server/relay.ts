@@ -80,7 +80,7 @@ import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
-import { prependAcpTagToWire } from "./acp-tag-wire.js";
+import { prependAcpTagToWire, appendAnchorToWire } from "./acp-tag-wire.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
 function capOverflowOutput(body: string | Buffer, info: ContextOverflowInfo): { body: string; cap: number } | null {
@@ -952,9 +952,7 @@ async function forwardCapturedInner(
     // is a SEPARATE plane: body biliMsgIds (MSG_IDS_BODY_FIELD) is a BODY
     // field (count only — it is stripped before forwarding), x-bili-pf-tail-ids
     // / x-bili-branch-
-    // ids are HEADERS, x_bili_env (discussions/7978) is a BODY field stripped
-    // in prepare so it arrives via Prepared.envDebug (cmd/anchorRid/entry
-    // count) plus its x-bili-ack reply header. Never folded into the header
+    // ids are HEADERS. Never folded into the header
     // JSON. Evidence table: never pruned, and this must NEVER break the
     // request path.
     let egDebugRowId = 0;
@@ -980,11 +978,6 @@ async function forwardCapturedInner(
             if (typeof tail === "string" && tail.length > 0) idsObj["hdr.x-bili-pf-tail-ids"] = decodeURIComponent(tail);
             const branch = req.headers["x-bili-branch-ids"];
             if (typeof branch === "string" && branch.length > 0) idsObj["hdr.x-bili-branch-ids"] = branch;
-            // Envelope (discussions/7978): x_bili_env is a BODY field stripped
-            // during prepare (never forwarded upstream), so the regex above
-            // can never see it — the prepare lane hands its identity over via
-            // Prepared.envDebug. Identity only: cmd + anchorRid + entry count.
-            if (prepared?.envDebug !== undefined) idsObj["body.x_bili_env"] = prepared.envDebug;
             // The matching ack (x-bili-ack, bili→client) is built at prepare
             // time and rides responseExtraHeaders — the upstream reply never
             // carries it, so it is recorded here too (it is the fence the
@@ -3036,6 +3029,14 @@ async function forwardCapturedInner(
                 // content (not a side field); the host strips it when rendering.
                 const acpCitationTag = reply?.citation();
                 if (acpCitationTag != null && acpCitationTag !== "") prependAcpTagToWire(json, prepared.protocol, acpCitationTag);
+                // #9036: append the wire anchor (the reply's LAST booked ledger
+                // row, ANY content type) so the client's echoed body gives the
+                // incremental probe a fork point that tracks the ledger — a
+                // tool-call / reasoning ending included. Same record-time
+                // discipline as the citation tag; a frame this codec does not
+                // recognise simply does not carry the anchor (no corruption).
+                const egressAnchor = reply?.anchorTag();
+                if (egressAnchor != null) appendAnchorToWire(json, prepared.protocol, egressAnchor);
                 res.end(JSON.stringify(json));
             } catch (err) {
                 // #8856 (review P2-3): the owner's citation-tag assertion is a hard

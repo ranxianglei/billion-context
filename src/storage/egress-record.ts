@@ -97,7 +97,7 @@ export class EgressAuthorityRejectError extends Error {
 // owner ruling: with the egress plane ON, ANY self-generated h_ id reaching
 // an egress_flow write fails the whole request). Re-exported here so the
 // existing importers (prepare-openai, egress-lane-io, tests) keep working.
-export { EgressIdentityFaultError, EgressChainAnchorError } from "./egress-state.js";
+export { EgressIdentityFaultError, EgressChainAnchorError, EgressStateCorruptError } from "./egress-state.js";
 
 /** #8098 (owner ruling 2026-12-02): 500-class fault — a ledger invariant the
  * record path must never produce (an update op on a non-system row; a ledger
@@ -918,7 +918,7 @@ function egressStripLeadingTagText(text: string): string {
  *  id (h_ / acp_flow / r<rid>) — an echoed line re-hashed by the kernel differs
  *  from the ledger row only in that transient fingerprint (a res row's id is
  *  r<rid>; the echo's is whatever the kernel minted). */
-function egressEchoContentEq(a: string, b: string): boolean {
+export function egressEchoContentEq(a: string, b: string): boolean {
     const normalize = (raw: string): string | undefined => {
         let p: unknown;
         try { p = JSON.parse(raw); } catch { return undefined; }
@@ -926,6 +926,15 @@ function egressEchoContentEq(a: string, b: string): boolean {
         const rec = { ...(p as Record<string, unknown>) };
         const id = rec.id;
         if (typeof id === "string" && (EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
+        // The kernel re-stamps these volatile sidecar fields per request (the
+        // citation renderer mints `ts` at first sight and re-renders wireIndex /
+        // ledgerSeq), and none of them is message content — an echoed line that
+        // re-renders through the kernel must not differ from the ledger row on
+        // them, or the #8908 res-echo absorption never fires and the echo is
+        // booked as a fresh row. Aligns with EGRESS_SIDEKEY_DROP above.
+        delete rec.wireIndex;
+        delete rec.ts;
+        delete rec.ledgerSeq;
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
         return JSON.stringify(rec);
@@ -1105,6 +1114,10 @@ export function recordEgressTurn(args: {
      *  by the fold (only a bytes change turns an I into a U, and compress re-renders
      *  the summary carrier, it does not rewrite live rows). */
     fold?: boolean;
+    /** #9021: this record is the INCREMENTAL-RESEND arm (#8966) re-recording
+     *  the session's own ledger seed rows — skip the fork cutoff like the fold
+     *  (the ack watermark lags a raw-client resend that never acks). */
+    incrementalResend?: boolean;
     /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
      *  caller declares this turn a CHAIN turn — the responses lane passes it
      *  when the body carries a non-empty previous_response_id, i.e. the client
@@ -1189,9 +1202,14 @@ export function recordEgressTurn(args: {
     // was told to keep" fault (#8098) is retired with it (issue #8908 pt 5).
     // Retirement (D) is produced ONLY by the compress fold (#8896). The rid
     // allocation + the two binding guards (#8841 direction, #8841 fork cutoff —
-    // #9013 retired msgid agreement: the rid IS the identity) mirror
-    // diffEgressView exactly, so the number the ingress leg handed the kernel
-    // IS the number this leg claims.
+    // #9013 retired msgid agreement: the rid IS the identity). NOTE (#9021):
+    // this upsert path binds RID-FIRST (r.rid ?? r.declaredRid — the server
+    // stamp is the sole numbering authority, #9030), whereas diffEgressView
+    // (the reanchor/fold path) stays TAG-FIRST (r.declaredRid ?? r.rid — client
+    // tag rows on reanchor genuinely carry no server rid). The two therefore no
+    // longer mirror exactly for rows carrying both rids; the incremental arm
+    // (#8966) records through upsert, so #9021's bind divergence is fixed there.
+    // diff's tag-first bind is deliberate and out of #9021's scope.
     //
     // The REANCHOR (envelope cmd=create) path keeps diffEgressView's
     // force-retire: a create round re-anchors the session, retiring the prior
@@ -1218,7 +1236,10 @@ export function recordEgressTurn(args: {
     // cutoff here would reject any survivor whose rid sits above the ack (the tail,
     // after a fold) and re-mint it to a fresh rid — which the snapshot filter then
     // drops, losing the tail. So the fold binds by rid ALONE, with no cutoff.
-    const matchCutoffRid = args.fold === true ? undefined : (store.getEgressBaseRid?.(sessionId) ?? undefined);
+    // #9021: the incremental-resend arm (#8966) re-records the session's OWN
+    // ledger seed rows; like the compress fold it binds by rid alone with no
+    // fork cutoff (the ack watermark lags a raw-client resend that never acks).
+    const matchCutoffRid = (args.fold === true || args.incrementalResend === true) ? undefined : (store.getEgressBaseRid?.(sessionId) ?? undefined);
     const ops = useDiff
         ? diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor, matchCutoffRid })
         : upsertEgressRows(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { matchCutoffRid });
@@ -1372,15 +1393,13 @@ export function appendEgressTurnBatch(args: {
         } else {
             stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
         }
-        if (ledger) ledgerEgressBlocks(store, sessionId, ledger, stamped, prev, nowMs);
+        if (ledger) ledgerEgressBlocks(store, sessionId, ledger, nowMs);
         return stamped;
     }
-    // The block batch is computed BEFORE the write (its coordinates resolve
-    // against the stamped view the fold is about to produce — the same pure
-    // replay egressAppendTurnBody runs internally, so plan and write cannot
-    // diverge).
-    const stampedPreview = ops.length === 0 ? prev : egressReplay(prev, ops, sessionId);
-    const foldPlan = computeFoldBlockPlan(store, sessionId, ledger, stampedPreview, prev);
+    // The block batch is computed BEFORE the write so plan and write ride
+    // the same fold transaction. #9052: the snapshots read the kernel's
+    // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+    const foldPlan = computeFoldBlockPlan(store, sessionId, ledger);
     if (ops.length === 0 && foldPlan === null) return prev;
     if (foldPlan === undefined) {
         // Block plane unreadable: the message batch still lands (a corrupt
@@ -1610,7 +1629,7 @@ export function updateEgressOrphanRowBytes(args: {
 
 /** The block-plane half of a fold write (discussions/8312), computed BEFORE
  *  the write: the diff between the stored block replica and the snapshots
- *  the stamped view implies. `undefined` = the block plane is unreadable
+ *  the kernel ledger implies. `undefined` = the block plane is unreadable
  *  (warned; the caller still lands the message batch — a corrupt block
  *  table must not brick the message plane; the ledger re-diffs from the
  *  stored replica next turn). `null` = nothing to write. Otherwise the
@@ -1619,19 +1638,15 @@ function computeFoldBlockPlan(
     store: EgressOpLogStore,
     sessionId: string,
     ledger: EgressBlockLedgerInput,
-    view: EgressViewRow[],
-    prevView: EgressViewRow[],
 ): EgressFoldBlockWrite | null | undefined {
     if (typeof store.egressBlockView !== "function") return undefined;
     try {
         // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
         // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves against the flow views. Re-resolving
-        // every turn collapses the coords to 0/0 once the covered rids are
-        // D-retired (they are one-shot), emitting a spurious U per turn and
-        // clobbering the birth coords in the materialized state.
+        // a fresh block (I) resolves. #9052: resolution reads the kernel's
+        // proven coverage coords (block.startSeq/endSeq) — no id parsing.
         const prev = store.egressBlockView(sessionId);
-        const current = buildEgressBlockSnapshots(ledger, view, prevView, prev);
+        const current = buildEgressBlockSnapshots(ledger, prev);
         const ops = diffBlockSet(prev, current);
         if (ops.length === 0) return null;
         return { ops, kstateJson: serializeKstateResidual(ledger.state) };
@@ -1659,23 +1674,16 @@ function ledgerEgressBlocks(
     store: EgressOpLogStore,
     sessionId: string,
     ledger: EgressBlockLedgerInput,
-    view: EgressViewRow[],
-    /** #8098: the pre-turn live view — ids D-retired by THIS turn (the fold
-     *  shape) still resolve their one-shot rids against it, so the block
-     *  plane's seq bounds join the flow clock instead of staying 0/0. */
-    prevView: EgressViewRow[],
     nowMs: number,
 ): void {
     if (typeof store.egressBlockView !== "function" || typeof store.egressBlockAppendOps !== "function") return;
     try {
         // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
         // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves against the flow views. Re-resolving
-        // every turn collapses the coords to 0/0 once the covered rids are
-        // D-retired (they are one-shot), emitting a spurious U per turn and
-        // clobbering the birth coords in the materialized state.
+        // a fresh block (I) resolves. #9052: resolution reads the kernel's
+        // proven coverage coords (block.startSeq/endSeq) — no id parsing.
         const prev = store.egressBlockView(sessionId);
-        const current = buildEgressBlockSnapshots(ledger, view, prevView, prev);
+        const current = buildEgressBlockSnapshots(ledger, prev);
         const ops = diffBlockSet(prev, current);
         if (ops.length === 0) return;
         store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);

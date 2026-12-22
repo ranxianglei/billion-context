@@ -739,3 +739,65 @@ test("syncCarrierRidsFromLedger writes the booked carrier rid back onto the bloc
     syncCarrierRidsFromLedger(session, []);
     assert.equal(session.state.blocks[0].carrierRid, 9, "empty view is a no-op");
 });
+
+test("#9021 rid-first bind: a divergent declared tag on a server-stamped row binds by its server rid, never fresh-I a colliding number", () => {
+    // The incremental arm (#8966) can re-render a ledger-booked seed row with a
+    // re-minted ref tag: the row's server rid is r2, but its leading acp tag now
+    // declares m3. Binding by the tag (declaredRid-first) would miss the live r2
+    // row and fresh-I the stamped r2 number — colliding with the live rid 2
+    // (egressReplay "duplicate row id 2", which #8921 used to soft-drop the whole
+    // req batch). Binding rid-first (r.rid ?? r.declaredRid) binds r2 -> U.
+    const prev = [stampedRow(2, '{"id":"r2","role":"user","text":"old"}')];
+    const next = [stampedRow(2, '{"id":"r2","role":"user","text":"new"}', { declaredRid: 3 })];
+    const ops = upsertEgressRows(prev, next, 2);
+    assert.equal(countType(ops, "I"), 0, "the divergent-tag row binds by its server rid, never fresh-I");
+    assert.equal(countType(ops, "U"), 1, "bytes changed on the bound rid -> exactly one U");
+    assert.equal((ops[0] as UpdateOp).rid, 2, "U keeps the bound rid 2");
+    // Replay must not fault (no duplicate-row collision).
+    const ledger = egressReplay(prev, ops, "s-9021b");
+    assert.equal(ledger.length, 1, "the bound row stays a single rid-2 row");
+    assert.equal(ledger[0].rid, 2);
+});
+
+test("#9021 fresh-I collision guard: a stamped rid that is already live is reallocated above the frontier, never re-stood", () => {
+    // Force the fresh-I path with a live stamped rid: the bind is rejected by the
+    // #8841 direction guard, so the row must NOT stand its live number (rid 2);
+    // fix A reallocates it above the frontier. (Under fix B this branch is only
+    // reachable via a rejected bind; the guard is the belt-and-suspenders that
+    // keeps egressReplay from ever seeing a duplicate row id.)
+    const prev = [stampedRow(2, '{"id":"r2","role":"user","text":"x"}', { direction: "res" })];
+    const next = [stampedRow(2, '{"id":"r2","role":"user","text":"y"}', { direction: "req" })];
+    const ops = upsertEgressRows(prev, next, 2);
+    assert.equal(countType(ops, "U"), 0, "direction mismatch must not bind");
+    const i = ops.find((o) => o.type === "I") as InsertOp | undefined;
+    assert.ok(i, "the rejected bind enters fresh");
+    assert.notEqual(i!.rid, 2, "fresh-I must not re-stand the live rid 2");
+    assert.ok(i!.rid > 2, "fresh-I reallocates above the frontier");
+    // The replay must not fault.
+    egressReplay(prev, ops, "s-9021a");
+});
+
+test("#9021 fresh-I collision guard (consumed set): two rows stamped with the SAME rid in one pass — the second reallocates above the frontier, never re-stands (egressReplay stays duplicate-free)", () => {
+    // Both rows arrive stamped with rid 5 (a divergent-tag re-mint can stamp the
+    // same fresh number onto two rows). prev is EMPTY, so for the second row both
+    // `existing === undefined` and `!prevByRid.has(5)` hold — only the per-pass
+    // `consumed` set (NIT-1) stops it from re-standing rid 5. Under the old guard
+    // (existing===undefined && r.rid>=1, no consumed check) BOTH rows stood rid 5
+    // → egressReplay "duplicate row id 5" → the whole req batch soft-dropped
+    // (#9021 silent history loss). This test FAILS on the old guard.
+    const prev: EgressViewRow[] = [];
+    const next = [
+        stampedRow(5, '{"id":"r5","role":"user","text":"a"}'),
+        stampedRow(5, '{"id":"r5","role":"user","text":"b"}'),
+    ];
+    const ops = upsertEgressRows(prev, next, 4);
+    const ins = ops.filter((o) => o.type === "I") as InsertOp[];
+    assert.equal(ins.length, 2, "both rows enter fresh (no prev to bind)");
+    assert.equal(ins[0].rid, 5, "the first row stands its stamped rid 5");
+    assert.notEqual(ins[1].rid, 5, "the second row must NOT re-stand rid 5 (consumed guard)");
+    assert.ok(ins[1].rid > 5, "the second row reallocates above the frontier");
+    // The replayed ledger must be duplicate-free (egressReplay faults on a dup rid).
+    const ledger = egressReplay(prev, ops, "s-9021-consumed");
+    const rids = ledger.map((l) => l.rid);
+    assert.equal(new Set(rids).size, rids.length, "no duplicate rid in the replayed ledger");
+});

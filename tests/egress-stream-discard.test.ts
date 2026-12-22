@@ -22,6 +22,7 @@ import {
     INCR_MIN_BODY_BYTES,
     type IncrGate,
 } from "../src/server/egress-incremental.ts";
+import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { imageTokensInRawBody } from "../src/image-tokens.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
@@ -40,7 +41,7 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 const NL = String.fromCharCode(10);
 
 const resContent = (rid: number, text: string, tokens = 1): string =>
-    acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + NL + text;
+    acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + NL + text + renderAnchorTag(rid);
 
 const openaiBody = (messages: unknown[], extra: Record<string, unknown> = {}): string =>
     JSON.stringify({ model: "test-model", messages, ...extra });
@@ -476,27 +477,6 @@ test("google + header: DISCARDS and arms (google lane under discard; incrArrayKe
     const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google", hasIdentity: true }));
     assert.ok(probe !== null, "google probe arms");
     assert.equal(probe!.hit.anchorRid, 7);
-    streamed.dispose();
-});
-
-test("x_bili_env field (envelope marker): never activates (envelope guard, pre-known)", async () => {
-    const bodyStr = JSON.stringify({
-        model: "test-model",
-        x_bili_env: "env-1",
-        messages: [
-            { role: "system", content: "SYS" },
-            { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
-            { role: "assistant", content: resContent(7, "world") },
-            { role: "user", content: "third" },
-        ],
-    });
-    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
-    assert.equal(streamed.body.discardedBody, undefined, "envSeen blocks activation");
-    assert.equal(streamed.residentBytes, streamed.decompressedBytes, "envelope field: full retention");
-    const scan = scanStreamed(streamed);
-    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({  }));
-    assert.equal(probe, null, "probe rejects envelope-carrying bodies (fieldSpans.has(x_bili_env))");
-    assert.equal(await streamed.body.fullText(), bodyStr, "full retention -> legacy parse intact");
     streamed.dispose();
 });
 

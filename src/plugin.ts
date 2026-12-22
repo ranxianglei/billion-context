@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, type EgressSourceMsg } from "./storage/egress-record.js";
-import { stampEgressSeqs, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
+import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
@@ -21,6 +21,7 @@ import { salvageCompressArgs } from "./plugin-compress-salvage.js";
 import { absorbEnabled, effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
+import { buildMessageItemSequence } from "./loop/adapter-responses.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
@@ -626,32 +627,20 @@ interface PluginWireMetadata {
 
 /** Capture the raw request's snapshot evidence before prepare mutates its
  *  parsed view. Only these scalars need to survive forwarding. */
-export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, precomputedWireHash?: string): PluginWireMetadata {
+export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, precomputedWireHash?: string, deferredComparable?: boolean): PluginWireMetadata {
     let textComparable = false;
     try {
         if (parsedWire !== null && typeof parsedWire === "object") {
             const wire = parsedWire as Record<string, unknown>;
-            // #8841: the x_bili_env envelope carries the conversation in
-            // `entries[].msg` (plus system blocks on `x_bili_system`) and has NO
-            // vendor `messages`/`input`/`contents` array — reading those yielded
-            // `comparableHistory(undefined)` = false, so EVERY envelope session was
-            // judged non-text-comparable and fork refused with 409 "multimodal or
-            // opaque content cannot be compared by text". Read the envelope's own
-            // payload instead; fall back to the legacy fields for non-envelope bodies.
-            const env = wire.x_bili_env;
-            const entries = env !== null && typeof env === "object"
-                ? (env as Record<string, unknown>).entries
-                : undefined;
-            if (Array.isArray(entries)) {
-                const sys = wire.x_bili_system;
-                const sysMsgs = Array.isArray(sys) ? sys : sys !== undefined && sys !== null ? [sys] : [];
-                textComparable = comparableHistory([
-                    ...sysMsgs,
-                    ...entries.map((e) => (e !== null && typeof e === "object" ? (e as Record<string, unknown>).msg : undefined)),
-                ]);
-            } else {
-                textComparable = comparableHistory(wire.messages ?? wire.input ?? wire.contents);
-            }
+            const marker = wire.messages ?? wire.input ?? wire.contents;
+            // #8966 deferred incremental arm: the conversation marker is absent
+            // (the synth body carries a null marker), so comparability cannot be
+            // read off `parsed` — the caller (handle.ts) computes the verdict from
+            // the real wire's delta element spans and hands it over here. Legacy
+            // full parse: the marker is present, read it directly (byte-identical
+            // to the pre-#8966 behaviour).
+            // #9044: a null marker (google `contents: null` synth — the last ?? operand, so null survives) means the deferred arm just like an absent marker; comparableHistory(null) is vacuously true and would silently ignore the delta verdict.
+            textComparable = marker === undefined || marker === null ? (deferredComparable ?? false) : comparableHistory(marker);
         }
     } catch {
         textComparable = false;
@@ -800,6 +789,15 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
                 } else {
                     comparable = rawWire.textComparable;
                 }
+                // #9044: false is sticky. An incremental [anchor+delta] verdict judges
+                // only the delta tail; the pre-anchor head is the already-booked ledger
+                // prefix whose comparability was vetted when it arrived as a tail. A clean
+                // delta must NOT flip a previously-recorded non-comparable session back to
+                // true — the fork snapshot still contains the opaque head. AND with the
+                // persisted flag so false, once seen, sticks (over-conservative,
+                // fail-closed; #4266). Turn 1 is always a full parse (whole-view verdict)
+                // and fork children init true with a clean prefix, so the induction holds.
+                comparable = comparable && session.metadata.publicSnapshotTextComparable !== false;
                 session.metadata.publicSnapshotWireHash = wireHash;
                 if (session.metadata.publicSnapshotTextComparable !== comparable) {
                     session.metadata.publicSnapshotTextComparable = comparable;
@@ -1321,7 +1319,7 @@ export function resolveConversation(conversationId: string): { session: Session 
 type ForkIdentity = { rawId: string; ref: string | null; identityHash: string };
 
 // Only inspect message content, not arbitrary tool arguments containing a `type` key.
-function comparableHistory(value: unknown): boolean {
+export function comparableHistory(value: unknown): boolean {
     if (value === null || typeof value === "string") return true;
     if (Array.isArray(value)) return value.every(comparableHistory);
     if (!value || typeof value !== "object") return false;
@@ -1635,14 +1633,10 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     if (conversation.length === 0) return null;
     const rebuilt = rebuildCoreFromLog(conversation);
     if (!rebuilt) return null;
-    return rebuilt.map((m, i) => {
-        // The carrier keeps its kernel identity (acp_summary_bN) — never re-key it to
-        // r<rid>: it has no rid-backed ref, and re-keying would mint a fake identity that
-        // forkSnapshot's byRaw check would then reject.
-        if (conversation[i]!.type === "acp_summary") return m;
-        const kernelId = `r${conversation[i]!.rid}`;
-        return m.id === kernelId ? m : { ...m, id: kernelId };
-    });
+    // #9052: bake the flow's STRUCTURED rid (row.rid) onto the rebuilt
+    // conversation at source — the record leg binds rows BY RID and the
+    // fold's attestation reads message.ledgerSeq. See stampFlowNumbers.
+    return stampFlowNumbers(rebuilt, conversation);
 }
 
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
@@ -2791,15 +2785,12 @@ export async function handlePluginTool(
             // state instead of a stale/empty window.
             const mem = session.transient?.pluginMessages;
             const rawMessages = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
-            // #7439 follow-up (C6): egress-on sessions number their live
-            // messages in the op log (the renumbered citation space — the
-            // system row holds 0). Stamp
-            // that space onto the fold's cores BEFORE the kernel runs — the
-            // same way the four wire lanes stamp their processTurn input.
-            // The kernel attests a fold block's startSeq/endSeq only from
-            // cores that carry ledgerSeq; without this, a plugin-channel fold
-            // on an egress-on session lands an unattested block ([-1,-1]).
-            const messages = stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, rawMessages);
+            // #9052: this raw window is tool CONTEXT, not the fold's attested
+            // input — the fold numbers its cores from compressMessages below,
+            // which is the egress flow with each row's STRUCTURED rid baked at
+            // source (stampFlowNumbers). A stamp here could only ever number
+            // rows the flow had already recorded, so this passes through as-is.
+            const messages = rawMessages;
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
@@ -2821,8 +2812,9 @@ export async function handlePluginTool(
                     // (mem.original = the swap result) carries PRE-RECORD ids for
                     // the messages that joined the conversation after the last
                     // snapshot — the flow stores them as r<rid>, but the window
-                    // still holds their content-hash id, so stampEgressSeqs cannot
-                    // match them and the kernel treats those refs as dangling
+                    // still holds their content-hash id, so no id-keyed stamp can
+                    // match them (the flow's STRUCTURED rid is baked at source —
+                    // #9052), and the kernel treats those refs as dangling
                     // ("no longer back any visible message") and refuses any range
                     // spanning them. Read the normative post-record flow instead:
                     // the same dense, kernel-aligned conversation (r<rid> ids, no
@@ -2832,11 +2824,22 @@ export async function handlePluginTool(
                     // never fold against the processed outbound view, which on the
                     // Responses wire carries synthetic acp_turn_sep_* separators).
                     const egressSource = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
+                    if (session.metadata.egressAuthority === true && (!egressSource || egressSource.length === 0)) {
+                        // #9052: the raw window's pre-record hash-id rows carry no rid —
+                        // they stay unstamped, so any range spanning them stays unattested.
+                        // Make the degradation visible instead of silent (rule 0).
+                        deps.log("warn", `[${session.id}] [plugin] egress flow unavailable for the compress window — falling back to the raw plugin window; pre-record hash-id rows stay unstamped and ranges spanning them stay unattested`);
+                    }
                     const src = egressSource && egressSource.length > 0
                         ? egressSource
                         : (mem && mem.original.length > 0 ? mem.original : undefined);
                     if (!src || src.length === 0) return undefined;
-                    return stampEgressSeqs(getStore()?.egressOpLogStore(), session.id, src);
+                    // #9052: the egress flow has each row's STRUCTURED rid baked
+                    // at source (stampFlowNumbers), so it comes back numbered.
+                    // The raw-window fallback has no structured rid to bake — it
+                    // passes through as-is (honestly unattested; ranges spanning
+                    // its pre-record hash-id rows stay unattested).
+                    return src;
                 })(),
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
@@ -2869,7 +2872,11 @@ export async function handlePluginTool(
                 const foldStore = getStore()?.egressOpLogStore();
                 const foldSrc = egressOpLogSource(session);
                 if (foldStore && foldSrc && foldSrc.length > 0) {
-                    const foldMessages = stampEgressSeqs(foldStore, session.id, foldSrc);
+                    // #9052: foldSrc comes from egressOpLogSource, which bakes the
+                    // flow's STRUCTURED rid at source (stampFlowNumbers) — the
+                    // kernel attests the fold block from those stamps, no table
+                    // and no id parsing.
+                    const foldMessages = foldSrc;
                     const turn = deps.core.processTurn({
                         messages: foldMessages,
                         state: session.state,
@@ -3775,6 +3782,31 @@ export async function pipePluginChatWithStrip(
         replySaved = true;
         reply?.save();
     };
+    // #9036 follow-up: the wire anchor frame, per protocol. Emitted exactly
+    // once per turn (the wasSaved gate at the terminal write). Anthropic gets
+    // a well-formed NEW text block at the next free index (blocksForwarded) —
+    // a bare delta at index 0 would land on an already-closed tool_use/thinking
+    // block and be dropped by strict hosts (mirrors core.ts emitText ->
+    // adapter-anthropic buildTextBlock). openai/google ride a single content
+    // frame; google omits finishReason — only the genuine held-tail flush
+    // re-stamps it (#9051 review).
+    const anchorFrame = (anchorTag: string): string => {
+        if (protocol === "anthropic") {
+            const idx = blocksForwarded;
+            return `event: content_block_start\n` +
+                `data: ${JSON.stringify({ type: "content_block_start", index: idx, content_block: { type: "text", text: "" } })}\n\n` +
+                `event: content_block_delta\n` +
+                `data: ${JSON.stringify({ type: "content_block_delta", index: idx, delta: { type: "text_delta", text: anchorTag } })}\n\n` +
+                `event: content_block_stop\n` +
+                `data: ${JSON.stringify({ type: "content_block_stop", index: idx })}\n\n`;
+        }
+        if (protocol === "google") {
+            const candidate = { index: 0, content: { role: "model", parts: [{ text: anchorTag }] } };
+            const frame = typeof lastChunkMeta["modelVersion"] === "string" ? { modelVersion: lastChunkMeta["modelVersion"], candidates: [candidate] } : { candidates: [candidate] };
+            return `data: ${JSON.stringify(frame)}\n\n`;
+        }
+        return `data: ${JSON.stringify({ ...lastChunkMeta, object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: anchorTag } }] })}\n\n`;
+    };
     const write = (s: string, terminal = false) => {
         if (reply && !firstReplyTextSeen) {
             s = mapReplyEvents(s, (ev) => {
@@ -3795,7 +3827,26 @@ export async function pipePluginChatWithStrip(
         // A host can start its next turn as soon as it reads the terminal
         // event. Finalize the ledger before writing that event, after tails
         // have been captured and any first-text citation minted.
-        if (terminal) saveReply();
+        if (terminal) {
+            // #9036: emit the wire anchor exactly once per turn, on the write
+            // that books the reply. openai fires write(terminal=true) twice
+            // (the finish_reason chunk + the [DONE] event); without this gate
+            // the [DONE] write re-emits the anchor, the client's resend body
+            // carries it twice, and the buffered probe rejects sameRid!==1 ->
+            // silent prefix loss (the #8994 rule-0 failure). The anchor rides
+            // its own frame just BEFORE the terminal event, so the client's
+            // incremental cut forks at the ledger's real last row whatever the
+            // reply's content type — a tool-call-ending reply carries no res
+            // tag, and the anchor is the only cut point. This plugin-stream
+            // pipe was the emission site #9041 missed, so dsh/opencode/pi/omp
+            // streaming all cut stale.
+            const wasSaved = replySaved;
+            saveReply();
+            const anchorTag = reply?.anchorTag() ?? null;
+            if (anchorTag !== null && !wasSaved) {
+                s = anchorFrame(anchorTag) + s;
+            }
+        }
         if (res.destroyed || res.writableEnded) return;
         forwardedAny = true;
         if (!res.write(Buffer.from(s, "utf8"))) {
@@ -4925,6 +4976,9 @@ export async function pipePluginResponsesWithStrip(
     let replyBytes = 0;
     let replyDropped = false;
     let sawReplyDelta = false;
+    // #9054: highest output_index seen on the wire; the synthesized anchor item
+    // takes the next slot so it lands after every upstream item.
+    let maxOutputIndex = -1;
     type ReplyPart = { output: number; content: number; itemId: unknown };
     let firstReplyPart: ReplyPart | undefined;
     let citedPart: (ReplyPart & { tag: string; text: string }) | undefined;
@@ -5602,6 +5656,10 @@ export async function pipePluginResponsesWithStrip(
                     const sample = usageFromSseEvent(ev);
                     if (sample) mergeUsageSample(acc, sample);
                     const type = ev["type"];
+                    // #9054: track the highest output_index seen so the synthesized
+                    // anchor message item lands AFTER every upstream item (next slot).
+                    const outputIndexMeta = ev["output_index"];
+                    if (typeof outputIndexMeta === "number" && outputIndexMeta > maxOutputIndex) maxOutputIndex = outputIndexMeta;
                     if (typeof type === "string") {
                         if (type.startsWith("response.reasoning")) sawReasoning = true;
                         if (type === "response.output_item.added" || type === "response.output_item.done") {
@@ -5792,7 +5850,31 @@ export async function pipePluginResponsesWithStrip(
                             if (citeEvent(evOut)) rebuild = true;
                         }
                         if (type !== "response.completed") reply?.discard();
-                        if (type === "response.completed" && !replySaved) { replySaved = true; reply?.save(); }
+                        if (type === "response.completed" && !replySaved) {
+                            replySaved = true;
+                            reply?.save();
+                            // #9054: the wire anchor rides its own message item just BEFORE
+                            // the terminal event, so the client's incremental cut forks at the
+                            // ledger's real last row whatever the reply's content type. A reply
+                            // ending on a tool-call / reasoning part carries no text and no res
+                            // tag, so without this anchor the next request's probe forks stale
+                            // (the res tag sticks on the last TEXT row — stale-anchor 500 on
+                            // every resend). Mirrors core.ts streaming emitText(anchorTag) and
+                            // the chat pipe's synthetic tail (#9051); this responses plugin pipe
+                            // was the one STREAMING emission site #9041 missed (the
+                            // non-streaming pipePluginJson path carries a parallel
+                            // pre-existing gap, tracked separately), so dsh/opencode/pi/omp
+                            // IR streaming all cut stale. cite=false: the anchor is a
+                            // bili-rendered control tag, never a reply part to capture or cite.
+                            // Nested inside the !replySaved guard so a rule-violating upstream
+                            // that repeats response.completed emits the anchor exactly once.
+                            if (!replyDropped && !reply?.discarded) {
+                                const anchorTag = reply?.anchorTag() ?? null;
+                                if (anchorTag !== null) {
+                                    await write(buildMessageItemSequence(`msg-bili-anchor-${Date.now()}`, maxOutputIndex + 1, anchorTag).toString("utf8"), false);
+                                }
+                            }
+                        }
                         await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n", false);
                         continue;
                     }

@@ -27,7 +27,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, recordEgressGenerationOrphan, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressGenerationOrphan, egressEchoContentEq, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { EgressIdentityFaultError } from "../src/storage/egress-state.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
@@ -323,4 +323,24 @@ test("#8908 review (duplicate content): absorption is located by rid, NEVER by c
     const firstAfter = after.filter((r) => r.rid === 1 && r.row_type === "I");
     assert.equal(firstAfter.length, 1, `rid 1 must stay a single row, got ${firstAfter.length}`);
     assert.equal(bytesOf(1), firstBytes, "rid 1's bytes must be untouched by a duplicate-content fresh row");
+});
+
+test("#9044 Fix A pin: egressEchoContentEq absorbs an echo that differs ONLY in kernel-volatile sidecar fields (ts/wireIndex/ledgerSeq)", () => {
+    // The ledger row (recorded at generation) and the client's echo of it carry
+    // the same content, but the kernel re-stamps the volatile citation sidecars
+    // on the echoed line (ts minted at first sight, wireIndex / ledgerSeq
+    // re-rendered per request — acp-kernel deriveMessageId). None of them is
+    // message content: the echo must still be absorbed onto the ledger row by
+    // rid (#8908), not booked as a fresh row. This is the direct pin the e2e
+    // cannot make — its stub never re-stamps, so the volatile divergence never
+    // occurs there (review Finding: reverting the strip left the e2e green).
+    const ledgerBytes = JSON.stringify({ id: "r3", role: "assistant", contentType: "text", text: "the answer", ts: 1_000, wireIndex: 5, ledgerSeq: 7 });
+    const echoBytes = JSON.stringify({ id: "r3", role: "assistant", contentType: "text", text: "the answer", ts: 9_000, wireIndex: 12, ledgerSeq: 19 });
+    assert.ok(egressEchoContentEq(ledgerBytes, echoBytes),
+        "an echo differing only in ts/wireIndex/ledgerSeq must be content-equal (absorbed), not re-booked");
+    // The strip must NOT swallow a genuine content change: same volatile
+    // re-stamping, different text -> not equal.
+    const diffTextBytes = JSON.stringify({ id: "r3", role: "assistant", contentType: "text", text: "a different answer", ts: 9_000, wireIndex: 12, ledgerSeq: 19 });
+    assert.ok(!egressEchoContentEq(ledgerBytes, diffTextBytes),
+        "a genuinely different text must not be absorbed as the same row");
 });

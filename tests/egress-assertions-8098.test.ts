@@ -42,11 +42,13 @@
  *     regressed.
  *  5. the system row is the ONE designed exception: a system-text change
  *     records as a +U (the cache-anchor refresh — owner-confirmed).
- *  6. buildEgressBlockSnapshots resolves #pN part ids by INT part number
- *     (owner: "partid 改成 int 而不是字符串"): a part-level wire id
- *     resolves exactly, a bare element id covers the element's rid range —
- *     before this fix every block's startSeq/endSeq stayed 0/0 and the
- *     block plane had no join to the flow clock.
+ *  6. buildEgressBlockSnapshots gives every block a real join to the flow
+ *     clock (startSeq/endSeq, never 0/0 for a proven fold). The mechanism
+ *     moved twice: #8098 resolved #pN part ids by INT part number, #9052
+ *     first parsed the rid out of the coverage id, and now (owner ruling:
+ *     "禁止正则解析") reads the kernel's OWN proven range — CompressionBlock
+ *     .startSeq/endSeq, recorded only when the fold proved the claim exact.
+ *     An unproven fold honestly keeps 0/0.
  *
  * Faults are atomic: they throw BEFORE egressAppendTurn, so a refused turn
  * records NOTHING (the flow never advances past a fault).
@@ -119,11 +121,12 @@ const uRows = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
 /** The kernel h_ shape (deriveMessageId): "h_" + 16 hex. */
 const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 /** A kernel block set (in-memory CompressionState shape) covering the given
- *  wire ids — what a fold hands the recorder. */
-const fold = (blockId: string, ids: string[]): EgressBlockLedgerInput =>
+ *  wire ids — what a fold hands the recorder. `coords` is the kernel's proof
+ *  of the covered range (startSeq/endSeq); omit it for an unproven fold. */
+const fold = (blockId: string, ids: string[], coords?: { startSeq: number; endSeq: number }): EgressBlockLedgerInput =>
     ({
         state: {
-            blocks: [{ blockId, tier: 1, active: true, summary: `summary of ${ids.join(", ")}`, effectiveMessageIds: ids }],
+            blocks: [{ blockId, tier: 1, active: true, summary: `summary of ${ids.join(", ")}`, effectiveMessageIds: ids, ...(coords ?? {}) }],
         },
         blockContents: new Map(),
     }) as unknown as EgressBlockLedgerInput;
@@ -219,52 +222,50 @@ test("#8098-9: the system row is the one designed U (cache-anchor refresh — ow
     assert.equal(sys.bytes, "SYS v2", "the system row carries the new bytes (the freeze exempts it)");
 });
 
-test("#8098-10: buildEgressBlockSnapshots — #pN part ids resolve by int part number (startSeq/endSeq are real rids, not 0/0)", { timeout: 60_000 }, () => {
-    const row = (rid: number, msgid: string, partNum: number | undefined, bytes = "x"): EgressViewRow =>
-        ({ rid, msgid, ...(partNum !== undefined ? { partNum } : {}), tokens: 1, type: "text", bytes });
-    // sys(0) + u1(1) + the assistant element a1: head(2) + two parts(3,4)
-    const view = [row(0, EGRESS_SYSTEM_MSGID, undefined, "SYS"), row(1, "u1", undefined), row(2, "a1", undefined), row(3, "a1", 1), row(4, "a1", 2)];
-    const snap = (blockId: string, ids: string[], retired?: EgressViewRow[]) =>
-        buildEgressBlockSnapshots(fold(blockId, ids), view, retired).get(blockId)!;
-    // part-level ids: exact resolution
-    const p = snap("b-parts", ["a1#p1", "a1#p2"]);
-    assert.equal(p.startSeq, 3, "first #p1 rid resolved (was 0 before the fix — the block plane lost its join to the flow clock)");
-    assert.equal(p.endSeq, 4, "last #p2 rid resolved");
-    assert.equal(p.startMsgid, "a1#p1");
-    assert.equal(p.endMsgid, "a1#p2");
-    // a bare element id covers the element's whole rid range (head part included)
-    const e = snap("b-element", ["a1"]);
-    assert.equal(e.startSeq, 2, "bare element id → the head part's rid");
-    assert.equal(e.endSeq, 4, "…through the last part's rid");
-    // mixed: part id + bare element id of the same element — min/max over the union
-    const m = snap("b-mixed", ["a1#p1", "a1"]);
-    assert.equal(m.startSeq, 2);
-    assert.equal(m.endSeq, 4);
-    // a covered id already retired from the LIVE view by this turn's D ops
-    // (the fold shape): the pre-turn view (the `retired` argument) still
-    // carries the part rows' one-shot rids
-    const f = snap("b-folded", ["a1", "a1#p1", "a1#p2"], view);
-    assert.equal(f.startSeq, 2, "a retired part id still resolves against the pre-turn view");
-    assert.equal(f.endSeq, 4);
-    // an id with no row at all keeps the unknown-bounds shape (the ingest
-    // contract — 0/0, never a guess)
+test("#8098-10: buildEgressBlockSnapshots — coords are the kernel's proven coverage (#9052), an unproven fold stays 0/0", { timeout: 60_000 }, () => {
+    const snap = (blockId: string, ids: string[], coords?: { startSeq: number; endSeq: number }) =>
+        buildEgressBlockSnapshots(fold(blockId, ids, coords)).get(blockId)!;
+    // a kernel-PROVEN block carries its proven range (the kernel recorded
+    // startSeq/endSeq because every direct folded message carried a ledgerSeq)
+    const p = snap("b-parts", ["r3#p1", "r4#p2"], { startSeq: 3, endSeq: 4 });
+    assert.equal(p.startSeq, 3, "the kernel-proven range (was 0/0 before the block plane joined the flow clock)");
+    assert.equal(p.endSeq, 4);
+    assert.equal(p.startMsgid, "r3#p1");
+    assert.equal(p.endMsgid, "r4#p2");
+    // a bare id is just the self-contained msgid key — the coords come from
+    // the kernel proof, not from the id (no parsing, owner ruling)
+    const e = snap("b-element", ["r3"], { startSeq: 3, endSeq: 3 });
+    assert.equal(e.startSeq, 3);
+    assert.equal(e.endSeq, 3);
+    // the fold shape: the covered ids D-retire in the SAME turn — the coords
+    // are the kernel proof, so resolution needs no view (pre-#9052 the
+    // pre-turn view was unioned into the index for exactly this)
+    const f = snap("b-folded", ["r2", "r3#p1"], { startSeq: 2, endSeq: 3 });
+    assert.equal(f.startSeq, 2, "a D-retired coverage still carries its proven range");
+    assert.equal(f.endSeq, 3);
+    // an UNPROVEN fold (no startSeq/endSeq) honestly keeps the unknown-bounds
+    // shape (the ingest contract — 0/0, never a guess)
     const none = snap("b-none", ["zz1"]);
     assert.equal(none.startSeq, 0);
     assert.equal(none.endSeq, 0);
+    assert.equal(none.startMsgid, "zz1", "the msgid bound remains the self-contained key");
 });
 
 test("#8098-11: end-to-end fold through the DB — the block plane rows carry real seq bounds (the two tables join)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-e2e-fold";
-    turn(st, sid, [M("u1", "hello"), M("a1", "reasoning…", "assistant"), M("a1#p1", "the answer", "assistant"), M("b1", "bye")]);
-    turn(st, sid, [M("acp_summary_y2", "fold summary"), M("b1", "bye")], { blockLedger: fold("blk1", ["u1", "a1", "a1#p1"]) });
+    // #9052: the fold block carries the kernel's proven range (startSeq/
+    // endSeq) — the coords the record leg writes, read structurally (no id
+    // parsing). The conversation carries the flow's own ids (r<rid>).
+    turn(st, sid, [M("r1", "hello"), M("r2", "reasoning…", "assistant"), M("r3#p1", "the answer", "assistant"), M("r4", "bye")]);
+    turn(st, sid, [M("acp_summary_y2", "fold summary"), M("r4", "bye")], { blockLedger: fold("blk1", ["r1", "r2", "r3#p1"], { startSeq: 1, endSeq: 3 }) });
     const db = dbOf(st);
     const stateRow = db.prepare("SELECT payload, flow_op_seq FROM egress_block_state WHERE session_id = ? AND block_id = ?").get(sid, "blk1") as { payload: string; flow_op_seq: number };
     const p = JSON.parse(stateRow.payload) as Record<string, unknown>;
-    assert.equal(p["startSeq"], 1, "startSeq = the first covered rid (u1) — non-zero, joins to egress_state.rid (was 0 before the fix)");
-    assert.equal(p["endSeq"], 3, "endSeq = the last covered rid (a1#p1) — the #pN fix resolves part rows");
-    assert.equal(p["startMsgid"], "u1");
-    assert.equal(p["endMsgid"], "a1#p1");
+    assert.equal(p["startSeq"], 1, "startSeq = the kernel-proven range start (r1) — non-zero, joins to egress_state.rid (was 0 before the fix)");
+    assert.equal(p["endSeq"], 3, "endSeq = the kernel-proven range end (the fold proved [1,3])");
+    assert.equal(p["startMsgid"], "r1");
+    assert.equal(p["endMsgid"], "r3#p1");
     // the JOIN: every covered rid exists in the flow (append-only — the D
     // rows never remove the I rows, so the retired ids still join back)
     const joined = db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND rid BETWEEN ? AND ?").get(sid, 1, 3) as { n: number };

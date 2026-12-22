@@ -30,6 +30,7 @@
 //   google -> "contents"   responses -> "input"
 
 import { refToIndex, type CoreMessage } from "acp-kernel";
+import { scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
 import {
     anthropicToCore,
     googleToCore,
@@ -68,7 +69,7 @@ export const INCR_MAX_TAIL_ELEMENTS = 2048;
  * #9006 it is ARMED (its payload is the child session's own echoed history,
  * keyed to its own conversation/session/ledger). The one case where even it
  * is not a session echo — a forked child inheriting the parent's history and
- * res tags on its FIRST turn, against an empty ledger — is handled by the
+ * anchors on its FIRST turn, against an empty ledger — is handled by the
  * bootstrap guard in `tryAssembleIncrView`, not here.
  */
 interface InternalFallbackLane {
@@ -194,9 +195,9 @@ export function incrArrayKey(protocol: WireProtocol): string {
     }
 }
 
-/** A located fork anchor: the body's last value-start res tag. */
+/** A located fork anchor: the body's last server-minted `<bili-anchor>`. */
 export interface IncrProbeHit {
-    /** The anchor rid (the server-issued message number of the last res tag). */
+    /** The anchor rid (the server-issued message number of the last `<bili-anchor>`). */
     readonly anchorRid: number;
     /** Index (into elementSpans) of the top-level element carrying the anchor. */
     readonly anchorIndex: number;
@@ -397,9 +398,9 @@ function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: stri
 }
 
 /**
- * Probe a raw body for a rid fork anchor from an ALREADY-CAPTURED scan + tag
- * set. This is the shared core: the legacy path (probeIncrResend) feeds it a
- * scanMessagesSpans result + scanResTags over an in-memory string; the
+ * Probe a raw body for a rid fork anchor from an ALREADY-CAPTURED scan +
+ * anchor set. This is the shared core: the legacy path (probeIncrResend) feeds
+ * it a scanMessagesSpans result + scanAnchorTags over an in-memory string; the
  * streaming path (body-stream.ts) feeds it a StreamSpanScanner result + an
  * off-heap BufferBodySource (the decompressed bytes never enter the V8 heap,
  * #8966 dir 1/4).
@@ -411,22 +412,23 @@ export function probeFromScan(opts: {
     readonly gate: IncrGate;
     readonly gateOn: boolean;
     readonly view: ProbeScanView;
-    readonly tags: readonly ResTag[];
+    /**
+     * #9036: the resolved anchor(s) in the body — 0 or 1 entries from the
+     * streaming path (resolveLastAnchor hands over the single LAST candidate;
+     * the legacy path hands over every scanned anchor and the probe still only
+     * ever looks at the last). Empty when the body carries none (a first turn,
+     * or a reply that booked no rows).
+     */
+    readonly anchors: readonly AnchorTag[];
     readonly body: IncrBodySource;
     readonly imageProbeHit: boolean;
 }): IncrProbeResult | null {
-    const { gate, gateOn, view, tags, body, imageProbeHit } = opts;
+    const { gate, gateOn, view, anchors, body, imageProbeHit } = opts;
     if (!gateOn) return null;
     if (gate.pfOwned || gate.responsesCompact) return null;
     if (view.total === 0) return null;
 
     const arrayKey = incrArrayKey(gate.protocol);
-
-    // #8966 reviewer A#F3 / B#6: the envelope lane is body-driven (x_bili_env)
-    // with its own append/splice pipeline. An envelope body that also carries a
-    // real conversation array must NOT take the incr arm — its splice would be
-    // silently discarded when a later checkpoint bails to the full re-parse.
-    if (view.fieldSpans.has("x_bili_env")) return null;
 
     // #7857 identity safety: deferring leaves the conversation array as a null
     // marker, which a first-user-message content fingerprint cannot read (it
@@ -458,18 +460,25 @@ export function probeFromScan(opts: {
     const synth = synthFromScan(body, view, arrayKey);
     if (synth === null) return null;
 
-    // Anchor = the LAST value-start res tag. Require it to be unambiguous (the
-    // anchor rid appears exactly once — a quote carrying a copy is rejected) and
-    // to sit on the server-reply element itself (A#F2 / B#2: a later element
-    // quoting the res tag at value-start would otherwise steal the anchor and
-    // silently drop the messages between the real reply and the quote).
-    if (tags.length === 0) return null;
-    const tag = tags[tags.length - 1];
+    // Anchor choice (#9051 server mirror): the LAST server-minted
+    // `<bili-anchor>` ONLY. The res-tag split fallback is RETIRED: the client
+    // (#9051) now truncates only at an anchor and sends the whole conversation
+    // when the body carries none, so "no anchor" means "no fork point — full
+    // parse", never "the client truncated at a res tag". The anchor tracks the
+    // ledger's real last res row (ANY content type), so a reply ending on a
+    // tool-call / reasoning part no longer leaves the fork point stuck on the
+    // last TEXT row (the #9036 stale-anchor 500). Same gates: unambiguous (its
+    // rid appears exactly once WITHIN THE ANCHOR SET — a quoted copy is
+    // rejected) and on the server-reply element itself (A#F2 / B#2).
+    const lastAnchor = anchors.length > 0 ? anchors[anchors.length - 1] : null;
+    if (lastAnchor === null) return null;
+    const anchorRid = lastAnchor.rid;
+    const anchorPos = lastAnchor.pos;
     let sameRid = 0;
-    for (const t of tags) if (t.rid === tag.rid) sameRid++;
+    for (const t of anchors) if (t.rid === anchorRid) sameRid++;
     if (sameRid !== 1) return null;
 
-    const anchorIndex = findElementIndex(view.messageSpans, tag.pos);
+    const anchorIndex = findElementIndex(view.messageSpans, anchorPos);
     if (anchorIndex < 0) return null;
     if (!anchorElementIsServerReply(body, view.messageSpans[anchorIndex], gate.protocol)) return null;
 
@@ -489,7 +498,7 @@ export function probeFromScan(opts: {
 
     return {
         hit: {
-            anchorRid: tag.rid,
+            anchorRid,
             anchorIndex,
             total: view.total,
             arrayKey,
@@ -505,8 +514,8 @@ export function probeFromScan(opts: {
 
 /**
  * Probe a raw in-memory body text for a rid fork anchor (legacy full-parse
- * path). Wraps probeFromScan with a scanMessagesSpans + scanResTags pass over
- * the string. The streaming caller uses probeFromScan directly.
+ * path). Wraps probeFromScan with a scanMessagesSpans + scanAnchorTags pass
+ * over the string. The streaming caller uses probeFromScan directly.
  */
 export function probeIncrResend(opts: {
     readonly gate: IncrGate;
@@ -523,7 +532,7 @@ export function probeIncrResend(opts: {
         gate,
         gateOn,
         view: { total: scan.total, fieldSpans: scan.fieldSpans, messageSpans: scan.messageSpans },
-        tags: scanResTags(bodyText),
+        anchors: scanAnchorTags(bodyText),
         body: legacyIncrBodySource(bodyText),
         imageProbeHit: true,
     });
@@ -799,7 +808,7 @@ export function tryAssembleIncrView(opts: {
     if (internalFallback && incrHit.body.discardedBody !== true) return undefined;
     // #9006 W1 bootstrap guard: an EMPTY ledger means there is no prior turn to
     // assemble against — a cold-start, or a forked child that inherited the
-    // parent's history (and its res tags) on its FIRST turn. The probe can fire
+    // parent's history (and its anchors) on its FIRST turn. The probe can fire
     // on an anchor the ledger never issued; assembling would throw on the
     // missing anchor and hard-500 the session on every retry. Full parse is the
     // correct ruling here: it bootstraps the ledger from this request (the

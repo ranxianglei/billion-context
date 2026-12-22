@@ -20,6 +20,7 @@ import { MARKER_LINE, stripMarkerLines } from "../loop/tag-echo-filter.js";
 import type { WireProtocol } from "../util.js";
 import { isNudgeEchoText } from "./anchors.js";
 import { consumeAcpStatusBody, type StatusBodyResult } from "./status-body.js";
+import { ANCHOR_OPEN, ANCHOR_TAG_STRIP_RE } from "../server/egress-anchor.js";
 
 export interface RawStripCounts {
     panels: number;
@@ -64,6 +65,25 @@ function countMarkerLines(text: string): number {
 // a single space.
 function stripTextSlot(text: string, counts: RawStripCounts, opts?: { latestUserTurn?: boolean }): string {
     let t = text;
+    // #9036: the egress anchor is a bili wire artifact that rides in echoed
+    // assistant history. The incremental path never decodes it (seed = ledger
+    // bytes, the decoded tail starts AFTER the anchor element); this strip is
+    // the FULL-parse path's counterpart (bodies < 1MiB and every probe miss
+    // parse the whole echoed body), keeping the anchor out of the model
+    // context (issue #9036 "到不了模型"). Only the exact rendered form
+    // matches; look-alikes (partial / foreign attrs / quoted fragments) are
+    // left byte-intact — the probe's role and uniqueness gates reject those.
+    // Not counted in RawStripCounts: the fastpath stamp serialization (#7884)
+    // and addStripCounts would both need the field, and an anchor is an
+    // invisible wire artifact whose absence from clean history is the normal
+    // state, not a marker anomaly worth a log line.
+    // Deliberately NOT deferred behind the #5812 latestUserTurn paste guard
+    // below: an anchor is a bili wire artifact, not user data, and issue
+    // #9036's "到不了模型" is unconditional -- even an anchor pasted into the
+    // latest user message must not ride into the model context.
+    if (t.includes(ANCHOR_OPEN)) {
+        t = t.replace(ANCHOR_TAG_STRIP_RE, "");
+    }
     if (!opts?.latestUserTurn) {
         const body: StatusBodyResult = consumeAcpStatusBody(t);
         if (body.bodies > 0) {

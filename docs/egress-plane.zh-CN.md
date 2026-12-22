@@ -256,7 +256,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 - **reply 记录 O(n)/响应**(全史 rebuild + diff),长会话每轮存储工作加倍;符合现有 per-request 成本模型;trailing-region 快速路径是未来工作。
 - **host 回显不再把 serve 时 tag 带进历史（#8759），但 D+I churn 仍在。** 因为 wire reply 现在是干净的（无 serve 时盖章），host 回显一条 reply 时**不再**带入任何 tag——回显行在记录路径上用其保留的 `rid` 重新 stamp。残留的问题是身份 churn，不是悬空 tag：原 capture 行（孤儿，`msgid = ""`）在下一轮退役为 `D`，而回显副本以 host msgid 重进、带新 `rid` 成 `I`（该行的身份仍是其内容哈希，所以这是一个小的、自洽的瑕疵，不是损坏）。无 id 客户端不受影响——其回显结构化匹配 capture 行、保留 rid。把回显行原地重指到 capture 的 `rid`/`msgid`（真正的回显提取）是未来工作，需要 op 字母表支持（#8759 的残留）。
 
-**测试。** `tests/server-issued-identity.test.ts`(无 id 首轮以递增 rid 记录 `""` 行;相同重发零 op;编辑是同一 rid 上的 `U`;重复内容保持在不同 rid;reply 在返回时记录并在重启后存活;幂等;冷加载 overlay 加 `stampEgressRids`/`stampEgressSeqs` 键 `""` 行)。`tests/egress-assertions-8098.test.ts`(#7/-8 重切:无 id 账本以 `""` 记录 `h_`;host-id 账本以 400 拒绝 `h_`,flow 不动)。
+**测试。** `tests/server-issued-identity.test.ts`(无 id 首轮以递增 rid 记录 `""` 行;相同重发零 op;编辑是同一 rid 上的 `U`;重复内容保持在不同 rid;reply 在返回时记录并在重启后存活;幂等;冷加载 overlay 加两个盖戳器——`stampEgressRids`(按位置)触达 `""` 行,`stampFlowNumbers`(自 #9052 起烤入行的**结构化** `row.rid`,无表、不解析 id)对内核交回的重建行(其 `r<rid>` id)复盖同一编号——两者编号一致)。`tests/egress-assertions-8098.test.ts`(#7/-8 重切:无 id 账本以 `""` 记录 `h_`;host-id 账本以 400 拒绝 `h_`,flow 不动)。
 
 ## 15. protocol guard——egress plane 的请求 header 白名单(2026-12-10)
 

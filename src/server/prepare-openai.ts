@@ -53,7 +53,7 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-respon
 import { injectOpenaiTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { featureEnabled } from "../rollout.js";
-import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError } from "../storage/egress-record.js";
+import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 // Structural mirror of egress-record.ts's EgressSourceMsg (kept private
 // there by the unused-export gate): the recording seam only reads this shape.
@@ -504,7 +504,7 @@ export async function prepareOpenai(
         // m + rid are one space from the very first turn — no restart
         // re-tagging, no foreign-tag drift). Same reference when the plane
         // is off or nothing changes.
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined);
+        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: incrView !== undefined });
 
         // #4241: the render lane replaced the view (reference-inequality is the
         // discriminator — maybeSnapshotView returns the SAME array when idle),
@@ -880,6 +880,8 @@ export async function prepareOpenai(
                         // #8921 (source-based): the kernel's own truncation latch → rids, so the
                         // armed U-gate exempts the kernel's emergency truncation by provenance.
                         truncatedRids: egressTruncationRids(session.state),
+                        // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
+                        incrementalResend: incrView !== undefined,
                         // #8970: defer the append — the batch is buffered as
                         // this turn's pending and flushes at res-done (save()).
                         deferTo: (batch) => {
@@ -914,6 +916,14 @@ export async function prepareOpenai(
                         throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
                     }
                     if (err instanceof EgressInvariantFaultError) {
+                        throw err;
+                    }
+                    // #9021 (rule 0 — no silent swallow): a RECORDING fault is a
+                    // server-side record regression, not a serve-rebuild hiccup.
+                    // Soft-catching it here dropped the whole req batch (silent
+                    // history loss — the ledger never got the turn's user/tool
+                    // rows). Fail loudly like the other record faults.
+                    if (err instanceof EgressStateCorruptError) {
                         throw err;
                     }
                     egressServedFromLog = false;
@@ -1054,6 +1064,11 @@ export async function prepareOpenai(
         // #8098: a server-side egress invariant fault is a loud 500 — the
         // generic forward below would serve the client's bytes on a regression.
         if (err instanceof EgressInvariantFaultError) throw err;
+        // #9021 (rule 0): a corrupt ledger point is a server-side record
+        // regression — the inner record catch rethrows it, but this outer catch
+        // would otherwise swallow it into the generic forward and silently drop
+        // the turn rows. Propagate loudly.
+        if (err instanceof EgressStateCorruptError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         // #8966 F-C: an ENGAGED incremental turn never decoded the client body
         // (parsed is the synth null-marker), so rebuiltMessages is null here and
@@ -1207,13 +1222,17 @@ export async function prepareOpenai(
                         egressRecordSource ??
                         (processedMessages.length > 0
                             ? processedMessages
-                            : stampEgressRids(st, sessionId, originalMessages, openaiOutboundSystem ?? openaiSystemText)),                    systemText: openaiOutboundSystem ?? openaiSystemText,
+                            : stampEgressRids(st, sessionId, originalMessages, openaiOutboundSystem ?? openaiSystemText, { incrementalResend: incrView !== undefined })),                    systemText: openaiOutboundSystem ?? openaiSystemText,
                     nowMs: Date.now(),
                     blockLedger: egressBlockLedgerFor(session),
                     armed: egressArmed,
                     // #8921 (source-based): the kernel's own truncation latch → rids, so the
                     // armed U-gate exempts the kernel's emergency truncation by provenance.
                     truncatedRids: egressTruncationRids(session.state),
+                    // #9021: incremental-resend arm — skip fork cutoff
+                    // (consistent with the primary record above; this fallback
+                    // re-records the own-ledger seed on an incremental turn).
+                    incrementalResend: incrView !== undefined,
                     // #8970: defer the append — the batch is buffered as this
                     // turn's pending and flushes at res-done (save()).
                     deferTo: (batch) => {
@@ -1240,6 +1259,11 @@ export async function prepareOpenai(
                 throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
             }
             if (err instanceof EgressInvariantFaultError) {
+                throw err;
+            }
+            // #9021 (rule 0): a corrupt ledger point is a server-side record
+            // regression — propagate it loudly, not warn-and-keep-going.
+            if (err instanceof EgressStateCorruptError) {
                 throw err;
             }
             if (err instanceof EgressConcurrentWriteError) {

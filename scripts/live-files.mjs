@@ -179,8 +179,9 @@ export const LIVE_FILES = [
     "tests/issue8167-lock-lifecycle.test.ts",
     // #8314: egress restart-survival e2e — spawns ONE real bili proxy child
     // (dist/index.js start) on a fixed port (EGRESS_E2E_PROXY_PORT, default
-    // 19942, re-probed free before every restart); gated on real-model
-    // reachability so CI skips it, per-run mkdtemp XDG sandbox, child detached
+    // 19942, re-probed free before every restart); hermetic upstream stub
+    // (#9044 fork-e2e pattern) drives the fold-survival flow, so it never
+    // skips and is CI-safe, per-run mkdtemp XDG sandbox, child detached
     // and SIGTERM'd → process-group SIGKILL'd in teardown. No zone band is
     // needed (explicit --port, no zone env) — the entry is for the SPAWN_RE
     // tripwire alone, like #5631's restart-survival rows.

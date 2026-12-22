@@ -4,10 +4,11 @@ import { pluginAgentHeader } from "../plugin.js";
 /**
  * Egress-plane protocol guard (#8530 follow-up — envelope-only enforcement).
  *
- * When the egress plane is ON, a plugin-lane request MUST speak the x-bili-env
- * envelope protocol and nothing else. Every request header that is not part of
- * the allowed protocol surface is rejected with a 400 that names the offending
- * header.
+ * When the egress plane is ON, a plugin-lane request MUST stay on the
+ * plugin-lane header surface (the [anchor+delta] incremental wire; the
+ * x-bili-env envelope protocol was retired in #8994). Every request header
+ * that is not part of the allowed protocol surface is rejected with a 400
+ * that names the offending header.
  *
  * This is deliberately a STRICT allowlist, not a denylist: the goal is to make
  * non-protocol traffic fail loudly (and turn CI red) so the truly useless headers

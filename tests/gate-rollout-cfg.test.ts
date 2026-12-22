@@ -7,7 +7,7 @@ import { gateRolloutCfg } from "../scripts/gate/rollout-cfg.mjs";
 // (scripts/gate/rollout-cfg.mjs, re-exported by plugin-lanes.mjs). These
 // tests pin the env matrix. The x_bili_env envelope lane (GATE_ENVELOPE /
 // pluginEnvelope) was retired together with the envelope wire protocol
-// (#9019) — the server no longer parses it — so gateRolloutCfg no longer
+// (#8994) — the server no longer parses it — so gateRolloutCfg no longer
 // reads that env knob.
 test("gateRolloutCfg: GATE_SNAPBASE on/off matrix", () => {
   // [GATE_SNAPBASE, want egressPlane]

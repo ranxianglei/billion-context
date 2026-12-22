@@ -48,7 +48,7 @@
 // Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
 // are owned by the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EgressConcurrentWriteError, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
@@ -559,6 +559,11 @@ export function recordEgressTurnSafely(
           *  egressTruncationRids). Forwarded to recordEgressTurn so the armed
           *  U-gate exempts the kernel's own truncation by provenance. */
         truncatedRids?: ReadonlySet<number>;
+        /** #9021: the incremental-resend arm re-records ledger seed rows the
+          *  session already owns; forwarded to recordEgressTurn so the fork
+          *  cutoff does not reject them (which re-mints each seed row every
+          *  turn and bloats the ledger). */
+        incrementalResend?: boolean;
         /** #8970: passed straight to recordEgressTurn — when present, the
           * append is DEFERRED (the batch is buffered as the turn's pending;
           * save() flushes it at res-done). */
@@ -579,6 +584,7 @@ export function recordEgressTurnSafely(
             reanchor: args.reanchor,
             chainDeclared: args.chainDeclared,
             truncatedRids: args.truncatedRids,
+            incrementalResend: args.incrementalResend,
             deferTo: args.deferTo,
         });
     } catch (err) {
@@ -601,6 +607,12 @@ export function recordEgressTurnSafely(
         if (err instanceof EgressInvariantFaultError) {
             throw err;
         }
+        // #9021 (rule 0): a corrupt ledger point is a server-side record
+        // regression — propagate it loudly (500). A warn-and-keep-going here
+        // would silently drop the turn rows from the ledger.
+        if (err instanceof EgressStateCorruptError) {
+            throw err;
+        }
         if (err instanceof EgressConcurrentWriteError) {
             args.log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
         } else {
@@ -610,72 +622,69 @@ export function recordEgressTurnSafely(
     }
 }
 
-/**
- * #7439 follow-up (C6): egress-on sequence authority. For a session the
- * op log records, the FLOW is the transcript: each core carries its
- * canonical message number — 2026-11-28 (discussions/7903): that number
- * IS the row's rid (one-shot, dense per session, the model-visible tag is
- * "m" + rid) — as `ledgerSeq`, the same display space the kernel's
- * refs/prune/sync/compress consume (CoreMessage .ledgerSeq, refs #4316 L3).
- * Block coordinates resolved from the same flow (ingestSession) live in
- * the identical space, so seq coverage, block pruning and the ref ledger
- * all line up without any conversion.
+/** #9052: stamp the flow's STRUCTURED rid onto a rebuilt conversation.
+ *  Every flow row carries its number as a structured field — `row.rid`, the
+ *  one-shot dense per-session number that IS the row's identity (#9013) —
+ *  and this stamps that number onto the core as `ledgerSeq`, the same space
+ *  the kernel's refs/prune/compress consume (CoreMessage .ledgerSeq, refs
+ *  #4316 L3). The block coordinates the kernel later proves from these
+ *  stamps (CompressionBlock.startSeq/endSeq, "recorded only when the fold
+ *  can prove the claim exact") therefore live in the identical flow space:
+ *  no conversion, no view lookup, no id parsing.
  *
- * A core not yet in the flow (fresh this turn) is left un-stamped — its
- * number exists only after recordEgressTurn assigns it, and the id path
- * stays authoritative for it until then. Never fails: an absent store, the
- * flag off, an empty/corrupt view returns the input untouched (the id path
- * keeps working — a sequence stamp is an optimization, not an authority).
- */
-export function stampEgressSeqs(
-    st: EgressOpLogStore | undefined | null,
-    sessionId: string,
-    msgs: readonly BiliMessage[],
+ *  The rid is read from the ROW, never parsed out of an id string. The id
+ *  parse this replaces (the first #9052 attempt) read `r<rid>` back out of
+ *  the message id with a regex — the owner ruled that out: identity must
+ *  never be recovered by parsing a string, because it silently degrades
+ *  every id that is not already `r<rid>` (host element ids, h_ content
+ *  hashes) to unattested, a rule-0 fallback. The row's rid is exact for
+ *  EVERY row — h_ and host rows included — because the record leg numbers
+ *  every row at record time (#8908) and the number travels WITH the row.
+ *
+ *  Non-carrier rows are re-keyed to their kernel-space id `r<rid>` so the
+ *  kernel's ref map (byRaw) agrees with the flow; the carrier
+ *  (acp_summary_bN) keeps its kernel identity — it has no rid-backed ref,
+ *  and re-keying would mint a fake identity forkSnapshot's byRaw check
+ *  rejects — but still carries its booked rid, so it never re-enters the
+ *  flow fresh and drifts (#9004/#9010). A row with no usable rid (none on
+ *  a healthy flow — rid is mandatory at record time) passes through
+ *  untouched, element by element. */
+export function stampFlowNumbers(
+    rebuilt: readonly BiliMessage[],
+    rows: readonly EgressViewRow[],
 ): BiliMessage[] {
-    if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
-    let view: EgressViewRow[];
-    try {
-        view = st.egressStateView(sessionId);
-    } catch {
-        return msgs as BiliMessage[];
-    }
-    if (view.length === 0) return msgs as BiliMessage[];
-    const byId = new Map<string, number>();
-    for (const row of view) {
-        if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid > 0) {
-            if (row.msgid !== "") {
-                byId.set(row.msgid, row.rid);
-                continue;
-            }
-            // 2026-12-10 (server-issued identity): a "" row carries no client
-            // id — the core id recorded in its BYTES is the only handle the
-            // compress face has (deterministic content hash; a resend matches
-            // byte-for-byte). First-wins: duplicate-content rows share one
-            // hash (ClusterCounter gives the _N variants distinct hashes), so
-            // the map stays injective; the live lane stamps positionally.
-            try {
-                const parsed = JSON.parse(row.bytes) as { id?: unknown };
-                if (typeof parsed.id === "string" && parsed.id.length > 0 && !byId.has(parsed.id)) byId.set(parsed.id, row.rid);
-            } catch { /* not core JSON — the row stays unkeyed here */ }
-        }
-    }
-    if (byId.size === 0) return msgs as BiliMessage[];
+    // Alignment contract: `rebuilt` comes from rebuildCoreFromLog, which
+    // skips system rows (and returns null on ANY unparseable row), so on
+    // success rebuilt is 1:1 with the NON-SYSTEM rows, in order. Mirror that
+    // skip so the pairing stays correct even if a future caller hands us an
+    // un-filtered view — the production caller (egressOpLogSource) pre-filters,
+    // so this is a no-op there. Never pair positionally against rows that
+    // still contain system rows: that would silently shift every stamp.
+    const numbered = rows.filter((r) => r.type !== "system");
     let touched = false;
-    const out = msgs.map((m) => {
-        const n = byId.get(m.id);
-        if (n === undefined || m.ledgerSeq === n) return m;
-        touched = true;
-        return { ...m, ledgerSeq: n };
+    const out = rebuilt.map((m, i) => {
+        const row = numbered[i];
+        if (row === undefined || typeof row.rid !== "number" || row.rid < 1) return m;
+        let next = m;
+        if (row.type !== "acp_summary") {
+            const kernelId = `r${row.rid}`;
+            if (next.id !== kernelId) next = { ...next, id: kernelId };
+        }
+        if (next.ledgerSeq !== row.rid) next = { ...next, ledgerSeq: row.rid };
+        if (next !== m) touched = true;
+        return next;
     });
-    // The SAME reference is returned whenever nothing was stamped, so the
-    // lanes' reference-inequality discriminators (snapshot-view replacement)
-    // keep their exact meaning; a stamped view is a genuine replacement.
-    return touched ? out : (msgs as BiliMessage[]);
+    // The SAME reference is returned whenever nothing was baked, so the
+    // lanes' reference-inequality discriminators keep their exact meaning
+    // (the same contract the positional stamper and the retired msgid table
+    // both honoured).
+    return touched ? out : (rebuilt as BiliMessage[]);
 }
 
 /** Live-rid stamping (2026-11-29 owner ruling; supersedes the msgid→rid
- * lookup in stampEgressSeqs for the prepare lanes — that one stays for the
- * kernel compress face, which stamps from the existing view only).
+ * lookup that the compress face used to run — retired outright (#9052):
+ * the compress face now bakes the row's structured rid at source
+ * (stampFlowNumbers), with no view and no table).
  *
  * WHY: the kernel mints `mNNNNN` from a per-process in-memory counter for
  * messages that arrive UNstamped, and a message that already has a ref is
@@ -703,7 +712,7 @@ export function stampEgressSeqs(
  * the OLD rids into the response while the record force-retires them —
  * every citation the client echoes back would anchor on a retired row).
  * Same reference returned whenever nothing changed (reference-inequality
- * discriminators, like stampEgressSeqs). Returns the input untouched when
+ * discriminators). Returns the input untouched when
  * the plane is off / the store is unavailable; a view that cannot be read
  * (corrupt or transient IO) fails closed rather than passing un-stamped rows
  * to the kernel (#9029).
@@ -713,7 +722,7 @@ export function stampEgressRids(
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
-    opts?: { reanchor?: boolean },
+    opts?: { reanchor?: boolean; incrementalResend?: boolean },
 ): BiliMessage[] {
     // #8908: the speculative full structural diff that used to live here is
     // retired. rid allocation is now the per-row pass in ingressEgressRows —
@@ -777,7 +786,7 @@ export function ingressEgressRows(
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
-    opts?: { reanchor?: boolean },
+    opts?: { reanchor?: boolean; incrementalResend?: boolean },
 ): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
     // #9029: fail closed when the view cannot be read. A view that cannot be
@@ -786,8 +795,10 @@ export function ingressEgressRows(
     // the sole address, #9013, and the kernel ref allocator now faults on
     // ledgerSeq-less rows, #9029), so returning these rows un-stamped would
     // only defer the failure into a misleading kernel fault. Let the real cause
-    // propagate instead. (stampEgressSeqs keeps its fail-open: on the compress
-    // face a sequence stamp is an optimization, not an authority.)
+    // propagate instead. (The compress face no longer reads the view at all —
+    // since #9052 it bakes the row's structured rid at source
+    // (stampFlowNumbers), so there is no view read here to fail open or
+    // closed.)
     const view = st.egressStateView(sessionId);
     const next = buildEgressViewRows(msgs, systemText);
     // Live rid → row (first-wins), mirroring upsertEgressRows' prevByRid. The
@@ -811,7 +822,14 @@ export function ingressEgressRows(
     }
     const forceRetire =
         opts?.reanchor === true && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
-    const cut = st.getEgressBaseRid?.(sessionId) ?? undefined;
+    // #9021: the incremental-resend arm (#8966) replays the session's OWN
+    // ledger seed rows (rebuilt from the recorded bytes) — the same "server
+    // re-recording its own view" category the compress fold is exempted under
+    // (recordEgressTurn matchCutoffRid). The ack watermark (egress_base_rid)
+    // lags a raw-client resend that never acks, so the fork cutoff would
+    // reject every seed row's bind and re-mint it to a fresh rid each turn
+    // (ledger bloat -> stale anchor). Skip the cutoff for the incremental arm.
+    const cut = opts?.incrementalResend === true ? undefined : (st.getEgressBaseRid?.(sessionId) ?? undefined);
     // #9014: the cutoff row's view position (undefined when it is not in the
     // live view — retired — and the numeric compare is the fallback below).
     const cutPos = cut !== undefined && cut >= 1 ? livePosByRid.get(cut) : undefined;
@@ -824,7 +842,9 @@ export function ingressEgressRows(
         // produce a row for are left untouched.
         if (!row || row.msgid === EGRESS_SYSTEM_MSGID) return m;
         let n: number;
-        const bindRid = forceRetire ? undefined : (row.declaredRid ?? row.rid);
+        // #9021: server-issued r<rid> first (sole numbering authority, #9030),
+        // declared tag only as the id-less fallback — mirrors upsertEgressRows.
+        const bindRid = forceRetire ? undefined : (row.rid ?? row.declaredRid);
         const existing = bindRid !== undefined && bindRid >= 1 ? liveByRid.get(bindRid) : undefined;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
             // Same guards as upsertEgressRows — #9013: the rid IS the identity
@@ -1008,6 +1028,16 @@ export function recordEgressReply(
         if (err instanceof EgressInvariantFaultError) {
             log?.("error", `[egress] reply record FAILED the citation-tag assertion (session=${sessionId}): ${err.message}`);
             throw err;
+        }
+        // #9021 (rule 0) + #8920: a corrupt ledger point on the reply shadow
+        // lane is observable but best-effort. #8920 makes the reply path never
+        // break the response, and the only caller swallows everything but
+        // EgressInvariantFaultError — so a rethrow here would be dead code over
+        // a zero-log silent drop (worse than master). Log loudly instead: the
+        // drop is never silent, and the response is never broken.
+        if (err instanceof EgressStateCorruptError) {
+            log?.("error", `[egress] reply record: corrupt ledger point (session=${sessionId}) — reply row dropped (best-effort, #8920): ${err.message}`);
+            return false;
         }
         log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
         return false;

@@ -981,14 +981,15 @@ async function runLane(agent, recipe) {
     record(agent, "prefix lane tools via proxy+manifest", allTools.length > 0, `${allTools.length} tool names on wire`);
   }
 
-  // ---- egress_debug evidence (database check) ----
+  // ---- egress_debug evidence (database check, owner ruling 2026-12-05) ----
   // The egress plane writes ONE row per forwarded request; the ids JSON
-  // records the wire channels observed and inc_headers (client→bili as
-  // received) must carry the plugin identity header on native lanes. The
-  // x_bili_env envelope protocol was retired (#9019) — the server no longer
-  // parses it — so the expected native-lane evidence is the recorded rows
-  // plus the x-bili-plugin-conversation identity header; a prefix lane (plain
-  // relay, no host-side plugin) needs only the rows.
+  // records the wire channels observed, and inc_headers (client to bili as
+  // received) must carry the plugin identity headers on native lanes. The
+  // x_bili_env envelope wire protocol was retired (#8994): the plugin now
+  // rides the anchor+delta incremental path under the egress plane alone,
+  // so ids no longer carries body.x_bili_env and there is no envelope lane
+  // to assert — the remaining native-lane expectation is simply that
+  // forwarded requests carry the plugin identity header.
   {
     const feats = (gateRolloutCfg().rollout || {}).features || {};
     const egressOn = feats.egressPlane === true;
@@ -1095,8 +1096,8 @@ async function runLane(agent, recipe) {
 //   - every `checkpointEvery` (5) new messages: strict deduped msgid
 //     reconciliation via scripts/gate/review-db-assert.mjs (R1).
 // The final verdict re-runs review-db-assert.mjs (R1..R8) after both kernels'
-// WALs settle. Turn failures do NOT abort the loop — the divergence they
-// create IS the measurement.
+// WALs settle, on bili's own egress_debug capture. Turn failures do NOT abort
+// the loop — the divergence they create IS the measurement.
 // ---------------------------------------------------------------------------
 async function runReviewLane(agent, recipe) {
   // Audit F7 (2026-12-16): with the plane OFF every record-only verdict is
@@ -1549,7 +1550,7 @@ const REVIEW_TASK_PR8728 = {
     `You are reviewing pull request #8728 on billion-context (commit 483415fa1, "fix(egress): make the authority probe occurrence-aware — duplicate server-issued ids ('') must not read as a reorder"). The full PR diff (with commit message) is at review/pr-8728.diff relative to your current directory — read it first. If that file is absent, review the current implementation in the repository at ${REPO} instead. Do all of this now, using your tools: (1) read the diff and its commit message; (2) read the surrounding implementation src/server/egress-lane-io.ts (the egressAuthorityProbe function) and the tests in tests/egress-authority-ladder.test.ts from the repository at ${REPO}; (3) trace the occurrence-aware matching by hand: base rows [id:'', id:'', id:'x'] with client rows [id:'', id:'', id:'x', id:''] — which base index does each client row match and what does the probe return? cite line numbers; (4) produce a structured review: Summary / Correctness / Edge cases / Test gaps / Verdict (LGTM | comment | request-changes) with file:line citations.`,
     `Follow-up 1: verify the fix against a THIRD duplicate. The base has three rows with id '' and the client echoes four rows with id ''. Walk the matching code line by line: which rows count as occurrences of '', which client row is "fresh content", and what does the probe return overall? Cite exact lines of src/server/egress-lane-io.ts.`,
     `Follow-up 2: the commit message says divergence sampling now samples against the FIRST occurrence of each id. Find that part of the diff, explain what sampling observed for duplicate ids BEFORE the fix versus AFTER, and identify any case where a later occurrence could be sampled instead of the first. Cite lines.`,
-    `Follow-up 3: consider the interaction with the rid-anchor envelope protocol (the client anchors its incremental envelope on server-dispatched rids). Could a re-anchored client that replays rows interact badly with occurrence-aware matching — for example a replayed '' row consuming an occurrence the server already acknowledged? Walk the relevant code paths in src/server/egress-lane-io.ts and the envelope handling, and state whether you see a real risk or a safe interaction.`,
+    `Follow-up 3: consider the interaction with the [anchor+delta] incremental protocol (the client anchors its incremental body on server-dispatched rids). Could a re-anchored client that replays rows interact badly with occurrence-aware matching — for example a replayed '' row consuming an occurrence the server already acknowledged? Walk the relevant code paths in src/server/egress-lane-io.ts and the incremental handling, and state whether you see a real risk or a safe interaction.`,
     `Follow-up 4: draft the tests you would ADD to tests/egress-authority-ladder.test.ts for the gaps you found above. Write real test code in the existing style (not pseudocode), covering at least: in-order echo of three duplicate '' rows, a fourth '' row beyond the base occurrence count, and a true reorder that must still be caught.`,
     `Final turn: produce the complete PR review as a single structured comment — Summary / Correctness / Edge cases / Test gaps / Verdict (LGTM | comment | request-changes) — with concrete file:line citations gathered across this session. This closes the review.`,
   ],
@@ -1993,10 +1994,9 @@ export const RECIPES = {
   // shape (egressPlane ON, never armed — src/server/egress-lane-io.ts:162):
   // the host carries its own session identity (x-opencode-session-id,
   // src/session-id.ts:82-92), the plane records every row idless (msgid ''),
-  // and the host-facing verdicts measure the proxy invariants
-  // R1 = identity discipline (no host msgid leaks),
-  // R5 = citation-space core id, R6 = idless reply rows (review-db-assert.mjs
-  // --proxy).
+  // and the host-facing verdicts measure the proxy invariants —
+  // R1 = identity discipline (no host msgid leaks), R5 = citation-space core
+  // id, R6 = idless reply rows (review-db-assert.mjs --proxy).
   opencode2proxyreview: {
     type: "prefix", pluginAgent: "opencode",
     hostEphemeral: true,
