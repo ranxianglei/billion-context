@@ -4236,6 +4236,15 @@ async function egressLedgerOverwindowFold(params: {
     const { upstreamUrl, headers, proxyUrl } = buildForwardTarget(req, opts, route, affinity, instanceId);
     const clientAbort = new AbortController();
     registerRequestAbort(res, clientAbort);
+    // #9103 follow-up (reviewer parity with the blind preflight path): abort the
+    // in-flight fold if the client disconnects mid-summary, and note the abort so
+    // it is observable. Mirrors the handler on the blind path (src/server.ts ~:4931).
+    res.on("close", () => {
+        if (!res.writableEnded) {
+            clientAbort.abort();
+            noteClientAbort(session);
+        }
+    });
     const forceStreamSummary = resolveCompress(opts.routes, route?.rewrittenUrl, model, opts.compress).streamSummary === true;
     const streamSummaryOff = resolveCompress(opts.routes, route?.rewrittenUrl, model, opts.compress).streamSummary === false;
     const preflightResignCtx = inboundResignCredential(req.headers, opts, upstreamUrl);
@@ -4281,7 +4290,23 @@ async function egressLedgerOverwindowFold(params: {
         streamSummaryOff,
     };
 
-    const result = await preflightCompress(preflightDeps, ledgerSrc);
+    // #9103 follow-up (reviewer parity): hold the client connection alive across a
+    // slow real-model summary fold. The undici 300s headersTimeout would otherwise
+    // kill a multi-round eg fold into a gateway retry storm — the blind path arms
+    // the same hold for the same reason (#568). try/finally, NOT try/catch: a
+    // summary or booking fault still propagates loudly (rule 0).
+    let stopHold: (() => void) | undefined;
+    const holdTimer = setTimeout(() => {
+        stopHold = beginPreflightHold(res, prepared, log);
+    }, preflightHoldGraceMs());
+    holdTimer.unref();
+    let result: PreflightResult;
+    try {
+        result = await preflightCompress(preflightDeps, ledgerSrc);
+    } finally {
+        clearTimeout(holdTimer);
+        stopHold?.();
+    }
     if (result.compressedRanges > 0) {
         // Book the fold into the flow table + block ledger (the #8887 recipe —
         // D-run + summary carrier + block snapshot + kstate in one transaction),
