@@ -311,7 +311,10 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         // territory. Coordinates are the audited fact either way.
         console.log(`  ✓ blocks table: exactly ${JSON.stringify(blockRows.map((r) => [r.start_seq, r.end_seq, r.active]))}`);
 
-        const eview = [...(store!.egressOpLogStore()!.egressBlockView(SID).values())].map((b) => [b.startSeq, b.endSeq] as [number, number]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+        const envelope = (b: { coveredRanges: Array<{ start: number; end: number }> }): [number, number] =>
+            b.coveredRanges.length === 0 ? [-1, -1]
+                : [Math.min(...b.coveredRanges.map((r) => r.start)), Math.max(...b.coveredRanges.map((r) => r.end))];
+        const eview = [...(store!.egressOpLogStore()!.egressBlockView(SID).values())].map(envelope).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
         assert.deepEqual(eview, [[1, 4], [6, 20]], `the egress block table matches: exactly the two folds (rows: ${JSON.stringify(eview)})`);
         console.log(`  ✓ egress block table: exactly ${JSON.stringify(eview)}`);
     } finally {

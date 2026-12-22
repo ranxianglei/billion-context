@@ -23,6 +23,7 @@ import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
 import type { CompressionBlock } from "../../kernel/src/types.js";
+import { coveredRangesOf } from "../../kernel/src/prune.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { hydrateSlimCcrStore } from "./slim.js";
@@ -269,10 +270,10 @@ export interface BlockRow {
     payloadJson: string;
     /** #7439 ruling 2: self-contained summary bytes (inline, no content JOIN). */
     summaryBytes?: string | null;
-    /** #7439 ruling 2: msgid of the first message in the block. */
-    startMsgid?: string | null;
-    /** #7439 ruling 2: msgid of the last message in the block. */
-    endMsgid?: string | null;
+    /* #9120: startMsgid/endMsgid RETIRED — the msgid coverage lane is gone;
+     * coverage is CompressionBlock.coveredRanges (multi-interval, rid space)
+     * inside payloadJson. The start_msgid/end_msgid COLUMNS stay in the DDL
+     * (nothing reads or writes them any more). */
     /** #7439 follow-up (C6): kernel-attested coverage bounds in the 1-based
      *  flow display space (CoreMessage.ledgerSeq / refs #4316 L3). Bound when
      *  the kernel could prove the fold covered a single contiguous span of
@@ -2194,49 +2195,23 @@ export class UnifiedStore {
                 } catch { /* malformed payload: keep the no-claim sentinel */ }
                 return hi < 0 ? [-1, -1] : [lo, hi];
             };
-            // #7439-2: msgid coordinates — ONE-TIME alignment with the egress
-            // flow view, zero joins thereafter. Only sessions the flow has
-            // recorded have coordinates (every other session stays NULL). The
-            // view (bounded egress_state serving read) is read LAZILY and only
-            // when some block actually needs (re-)stamping — steady-state
-            // saves never pay it. An ABSENT/empty flow is a legitimate NULL
-            // (summary_bytes carries the read); a CORRUPT flow read propagates
-            // instead of degrading (#9072-A10 — the one-time msgid coordinates
-            // must not be papered over; see msgidBoundsForCovered below).
-            let egressPos: Map<string, number> | null = null;
-            const msgidBoundsForCovered = (payloadJson: string): [string | null, string | null] => {
-                if (egressPos === null) {
-                    // #7574: coordinates come from the op log only while the
-                    // plane is ON (see snapPinLiveIds). Plane OFF / no flow =
-                    // legitimate empty (NULL bounds). #9072-A10: a CORRUPT flow
-                    // read propagates instead of silently degrading the bounds
-                    // to NULL — the one-time msgid coordinates must not be
-                    // papered over (the read failure is loud, not a silent
-                    // "no claim").
-                    egressPos = egressPlaneGateOn()
-                        ? new Map(this.snapEgressPinLiveIds(s.sessionId).map((id, i) => [id, i] as const))
-                        : new Map();
-                }
-                let lo = -1;
-                let hi = -1;
-                let loId: string | null = null;
-                let hiId: string | null = null;
-                try {
-                    const cov = JSON.parse(payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                    for (const id of [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])]) {
-                        const p = egressPos.get(id);
-                        if (p === undefined) continue;
-                        if (lo < 0 || p < lo) { lo = p; loId = id; }
-                        if (hi < 0 || p > hi) { hi = p; hiId = id; }
-                    }
-                } catch { /* malformed payload: keep the no-claim sentinel */ }
-                return hi < 0 ? [null, null] : [loId, hiId];
-            };
+            // #9120: the msgid coordinate lane is RETIRED. Block coverage is
+            // the kernel's own multi-interval proof (CompressionBlock.
+            // coveredRanges), carried verbatim in payloadJson and in the
+            // egress block ledger — no egress-view read, no per-id resolution
+            // on every save (the old lane read the whole flow view once and
+            // point-looked-up every covered id to derive start_msgid /
+            // end_msgid; the rid IS the address on this plane, #9013).
             const blocksUpsert = this.db.prepare(
+                // #9120: start_msgid/end_msgid are RETIRED (the msgid coverage
+                // lane is gone — coverage is the kernel's coveredRanges in
+                // payload_json). The columns stay in the DDL (no migration)
+                // but are no longer written: new rows carry NULL, existing
+                // rows keep stale values that nothing reads.
                 `INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier,
                    summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json,
-                   summary_bytes, start_msgid, end_msgid)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   summary_bytes)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                   ON CONFLICT(session_id, block_id) DO UPDATE SET
                     ord = excluded.ord,
                     start_seq = CASE WHEN excluded.start_seq >= 0 THEN excluded.start_seq ELSE blocks.start_seq END,
@@ -2246,26 +2221,15 @@ export class UnifiedStore {
                     supersedes_block_id = excluded.supersedes_block_id, active = excluded.active,
                     created_at = excluded.created_at, covered_hash = excluded.covered_hash,
                     payload_json = excluded.payload_json,
-                    summary_bytes = COALESCE(excluded.summary_bytes, blocks.summary_bytes),
-                    start_msgid = COALESCE(excluded.start_msgid, blocks.start_msgid),
-                    end_msgid = COALESCE(excluded.end_msgid, blocks.end_msgid)`,
+                    summary_bytes = COALESCE(excluded.summary_bytes, blocks.summary_bytes)`,
             );
-            // #7577: collect the transcript-resolved coordinates per block so
-            // the egress block recorder (below) can build self-contained
-            // snapshots without re-reading the egress flow view.
-            const blockCoords = new Map<string, { startSeq: number; endSeq: number; startMsgid: string | null; endMsgid: string | null }>();
             for (const b of input.blocks) {
                 if (skipIncomingBlocks) continue;
                 const unchangedRow = blocksUnchanged ? storedBlocks.get(b.blockId) : undefined;
                 if (unchangedRow) {
                     // Nothing to re-stamp (see blocksUnchanged): the stored
-                    // coordinates ARE the resolved ones.
-                    blockCoords.set(b.blockId, {
-                        startSeq: unchangedRow.start_seq,
-                        endSeq: unchangedRow.end_seq,
-                        startMsgid: unchangedRow.start_msgid,
-                        endMsgid: unchangedRow.end_msgid,
-                    });
+                    // row IS the resolved one — the per-block equality check
+                    // below would skip the write anyway.
                     continue;
                 }
                 let bStartSeq: number;
@@ -2299,20 +2263,6 @@ export class UnifiedStore {
                 // per unchanged block. #4608 bound preservation makes "the
                 // incoming -1 keeps the stored value" part of the equality.
                 const ex = storedBlocks.get(b.blockId);
-                // #7439-2 self-contained columns: a row already stamped with
-                // UNCHANGED coverage carries its stored values forward (no
-                // view read, no rewrite); anything else is (re-)computed.
-                const selfContainedStale = ex !== undefined && ex.payload_json === b.payloadJson
-                    && ex.summary_bytes !== null && ex.start_msgid !== null && ex.end_msgid !== null;
-                let bStartMsgid: string | null;
-                let bEndMsgid: string | null;
-                if (selfContainedStale) {
-                    bStartMsgid = ex.start_msgid;
-                    bEndMsgid = ex.end_msgid;
-                } else {
-                    [bStartMsgid, bEndMsgid] = msgidBoundsForCovered(b.payloadJson);
-                }
-                blockCoords.set(b.blockId, { startSeq: bStartSeq, endSeq: bEndSeq, startMsgid: bStartMsgid, endMsgid: bEndMsgid });
                 // b.summary is a LAZY getter (LazyBlockContents) —
                 // materializing 118 MB of summaries just to compare them was
                 // the block loop's cost. Nothing below compares the text any
@@ -2335,9 +2285,7 @@ export class UnifiedStore {
                     // summary_hash is the content address of these bytes (putContent
                     // hashes them), so a matching hash already proves equality — decoding
                     // 118 MB of stored summary text per save was the block phase's cost.
-                    ex.summary_bytes !== null &&
-                    (ex.start_msgid ?? null) === bStartMsgid &&
-                    (ex.end_msgid ?? null) === bEndMsgid) {
+                    ex.summary_bytes !== null) {
                     continue;
                 }
                 const incomingSummaryBytes = b.summaryBytes ?? b.summary;
@@ -2378,8 +2326,6 @@ export class UnifiedStore {
                     b.coveredHash,
                     b.payloadJson,
                     incomingSummaryBytes,
-                    bStartMsgid,
-                    bEndMsgid,
                 );
                 if (ex) {
                     if (ex.summary_hash === summaryHash) this.releaseContent(summaryHash);
@@ -2418,22 +2364,25 @@ export class UnifiedStore {
                     const currentBlocks = new Map<string, EgressBlockSnapshot>();
                     for (const b of input.blocks) {
                         const carried = prevBlocks.get(b.blockId);
-                        const coords = carried !== undefined && !carried.reaped
-                            ? { startMsgid: carried.startMsgid, startSeq: carried.startSeq, endMsgid: carried.endMsgid, endSeq: carried.endSeq }
-                            : blockCoords.get(b.blockId);
-                        if (!coords) continue;
                         let kernelBlock: CompressionBlock | null = null;
                         try {
                             kernelBlock = b.payloadJson ? JSON.parse(b.payloadJson) as CompressionBlock : null;
                         } catch {
                             kernelBlock = null;
                         }
+                        // #9120: coverage is the kernel's multi-interval proof
+                        // (coveredRanges). An existing block CARRIES its birth
+                        // ranges forward (#8242 — the fold's covered ids D-retire
+                        // in the same turn, so re-resolution is impossible and
+                        // wrong); a brand-new block reads the ranges off the
+                        // incoming kernel block. No egress-view read, no msgid
+                        // coordinates — the rid IS the address (#9013).
+                        const coveredRanges = carried !== undefined && !carried.reaped
+                            ? carried.coveredRanges
+                            : kernelBlock !== null ? coveredRangesOf(kernelBlock) : [];
                         currentBlocks.set(b.blockId, {
                             tier: b.tier,
-                            startMsgid: coords.startMsgid,
-                            startSeq: coords.startSeq,
-                            endMsgid: coords.endMsgid,
-                            endSeq: coords.endSeq,
+                            coveredRanges,
                             supersedesBlockId: b.supersedesBlockId,
                             active: b.active,
                             reaped: false,
@@ -2881,24 +2830,9 @@ export class UnifiedStore {
         return rows.map((r) => r.msg_id);
     }
 
-    /** #7474 P2 (ruling 7439): the pin ledger of an egress-on session lives
-     *  in the op log — egress_state is the materialized live view (7773), and
-     *  these sessions stop growing the messages projection entirely, so the
-     *  messages-row read would freeze at the arm turn. Order = pos = view
-     *  order (the pin's 0-based index ⇔ position contract); the constant
-     *  system row is not part of the msgid ledger.
-     *
-     *  #7836-PartA stores the msgid column at WIRE-ELEMENT granularity
-     *  (split cores share their element id), but the pin ledger is
-     *  CORE-granular (the #7439-Part2 contract: split cores keep their
-     *  `#pN` ids — stage0 dedupes by wire element over these). A row is the
-     *  FULL core message JSON (egress-serve rebuilds from it), so the
-     *  ledger reads the per-core id back out of `bytes` and falls back to
-     *  the stored msgid when the payload has no usable id. */
-    snapEgressPinLiveIds(sid: string): string[] {
-        const view = egressStateRead(this.db, sid);
-        return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
-    }
+    /* #9120: snapEgressPinLiveIds RETIRED — its only caller was the msgid
+     * coverage lane (msgidBoundsForCovered), gone with #9120. The pin ledger
+     * read below (snapPinLiveIds) inlines the same view lookup itself. */
 
     /** #7474 P2 (ruling 7439): ONE pin-ledger entry for both storage
      *  authorities — the egress op log when the session has one, the messages

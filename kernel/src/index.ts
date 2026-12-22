@@ -33,6 +33,7 @@ export {
 } from "./refs.js";
 export {
   prune,
+  coveredRangesOf,
   baseIdOf,
   isCovered,
   SUMMARY_HEADER,

@@ -20,9 +20,10 @@
  *   3. the block row carries the flow_op_seq pointer (== the fold's own
  *      compaction-base point) and its snapshot is self-contained: one/full
  *      keep the covered ORIGINALS while the SUMMARY text lives in the flow
- *      (the designed split); the fold's OWN coordinates are honestly NULL
- *      (snapEgressPinLiveIds resolves against the LIVE view, and this block's
- *      covered rows were D'd from it by the same turn's ops before the save);
+ *      (the designed split); the fold's OWN block carries the kernel's
+ *      multi-interval coverage proof (coveredRanges, recorded at fold time —
+ *      #9120), so the D-retirement of its covered rows in the same turn
+ *      changes nothing about its coverage;
  *   4. after restart: the view is byte-equal, tsStamps derive, and the block
  *      table replays to the live block set;
  *   5. fork-to-now copies all four tables (row counts + byte-equal views);
@@ -46,7 +47,7 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
-import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap } from "acp-kernel";
+import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap, coveredRangesOf } from "acp-kernel";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -161,14 +162,14 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.ok(bsnap, "block keyed by its id");
         assert.equal(bsnap.active, true);
         assert.equal(bsnap.reaped, false);
-        // Coordinate semantics, pinned to the REAL production behavior:
-        // startMsgid/endMsgid resolve against the egress LIVE view at save
-        // time (snapEgressPinLiveIds) — but this block's covered rows were D'd
-        // from that view by THIS turn's ops before the save runs, so a fold's
-        // OWN block coordinates are honestly NULL. The self-contained content
-        // guarantee (#7439-2) is the one/full payload, not the coordinates.
-        assert.equal(bsnap.startMsgid, null, "fold's own block: covered rows already left the live view");
-        assert.equal(bsnap.endMsgid, null);
+        // Coverage semantics (#9120), pinned to the REAL production behavior:
+        // the block carries the kernel's OWN multi-interval proof
+        // (coveredRanges) — recorded at fold time from the ledger stamps, so
+        // the fold's OWN block keeps its exact ranges even though its covered
+        // rows D-retire in the SAME turn (no view lookup, nothing to collapse).
+        // The msgid coordinate lane is retired; the self-contained content
+        // guarantee (#7439-2) remains the one/full payload.
+        assert.deepEqual(bsnap.coveredRanges, coveredRangesOf(blk), "the fold's own block carries the kernel-proven ranges");
         // one/full carry the covered ORIGINALS (collectBlockContent, cached at
         // applyRanges) — the SUMMARY text itself lives in the FLOW as the
         // summary message. Both sides of that split, asserted on the raw data:

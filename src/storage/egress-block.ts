@@ -69,7 +69,8 @@ import type { SqliteDatabase } from "./driver.js";
 import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
-import type { CompressionState, CompressionBlock } from "acp-kernel";
+import { coveredRangesOf } from "acp-kernel";
+import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kernel";
 
 /**
  * The bounded kstate residual (D4): the CompressionState fields that are NOT
@@ -146,8 +147,10 @@ export type EgressBlockLedgerInput = {
 /** #7664 (PR-A): build the block set for the ledger from the IN-MEMORY
  *  kernel state — the unified-leg recorder's twin (store.ts ingest builds
  *  the same snapshots from its incoming rows). Coordinates are the
- *  kernel's OWN proof of a fold's coverage — CompressionBlock.startSeq /
- *  endSeq, recorded ONLY when the fold could prove the claim exact (every
+ *  kernel's OWN proof of a fold's coverage — CompressionBlock.coveredRanges
+ *  (#9120: MULTIPLE rid(seq) intervals per fold — a protected message or a
+ *  host-deleted stretch inside the fold range stays a HOLE, never a
+ *  swallowed span), recorded ONLY when the fold could prove the claim exact (every
  *  direct folded message carried a ledgerSeq; kernel compress.ts). #9052
  *  reads those structured fields directly: no id parsing, no view index.
  *  The old msgid-keyed index (msgid + bytes-id fallback + pre-turn
@@ -195,37 +198,27 @@ export function buildEgressBlockSnapshots(
             full = b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 };
             one = null;
         }
-        let startMsgid: string | null = null;
-        let endMsgid: string | null = null;
-        let startSeq = 0;
-        let endSeq = 0;
+        // #9120: coverage is the kernel's OWN proof — multiple rid(seq)
+        // intervals (coveredRangesOf reads CompressionBlock.coveredRanges and
+        // keeps a compat shim for pre-#9120 persisted states). A hole inside
+        // the fold range stays a hole: the intervals are exact, never a
+        // min/max span. The msgid coords (startMsgid/endMsgid) are retired
+        // with them — the rid IS the address on this plane (#9013).
+        let coveredRanges: CoverageRange[];
         if (carried !== undefined && !carried.reaped) {
             // #8242: coords are a birth fact — carry the stored ones forward,
             // never re-resolve against the (shrinking) views.
-            startMsgid = carried.startMsgid;
-            startSeq = carried.startSeq;
-            endMsgid = carried.endMsgid;
-            endSeq = carried.endSeq;
+            coveredRanges = carried.coveredRanges;
         } else {
-            // #9052: the seqs are the kernel's OWN proof of the fold's
-            // coverage (CompressionBlock.startSeq/endSeq — recorded ONLY
-            // when every direct folded message carried a ledgerSeq), read
-            // as structured fields. No id parsing, no view. A block the
-            // kernel did not prove keeps the 0/0 unknown-bounds shape (the
-            // msgids remain the self-contained keys — ruling 7439-2).
-            for (const id of b.effectiveMessageIds) {
-                if (startMsgid === null) startMsgid = id;
-                endMsgid = id;
-            }
-            startSeq = typeof b.startSeq === "number" ? b.startSeq : 0;
-            endSeq = typeof b.endSeq === "number" ? b.endSeq : 0;
+            // #9052/#9120: structured kernel proof, no id parsing, no view.
+            // A block the kernel did not prove carries NO ranges (empty =
+            // unknown bounds; the effectiveMessageIds remain the self-
+            // contained identity — ruling 7439-2).
+            coveredRanges = coveredRangesOf(b);
         }
         out.set(b.blockId, {
             tier: b.tier,
-            startMsgid,
-            startSeq,
-            endMsgid,
-            endSeq,
+            coveredRanges,
             supersedesBlockId: null,
             active: b.active,
             reaped: false,
@@ -321,6 +314,10 @@ export function rebuildEgressKstateOverlay(
                 runId: s.runId ?? "",
                 tier: s.tier,
                 topic: undefined,
+                // #9120: pre-#8312 rows rebuild their coverage from the
+                // payload's ranges (the parseSnapshot shim lifts the retired
+                // single startSeq/endSeq interval when present).
+                ...(s.coveredRanges.length > 0 ? { coveredRanges: s.coveredRanges } : {}),
                 summary: s.summaryText ?? "",
                 directMessageIds: s.directMessageIds ?? [],
                 effectiveMessageIds: s.effectiveMessageIds ?? [],
@@ -451,10 +448,14 @@ export class EgressBlockCorruptError extends Error {
  *  (D2: zero content-CAS refs — replay/fork need nothing but this log). */
 export interface EgressBlockSnapshot {
     tier: number;
-    startMsgid: string | null;
-    startSeq: number;
-    endMsgid: string | null;
-    endSeq: number;
+    /** #9120: the block's coverage as MULTIPLE rid(seq) intervals — one
+     *  compression call can cover several disjoint segments (a protected or
+     *  host-deleted stretch inside the fold range is a HOLE, never swallowed
+     *  by a min/max span). Canonical form: sorted, adjacent/overlapping
+     *  merged. Empty = the kernel proved nothing (unknown bounds). Retired
+     *  with the msgid coords: startMsgid/endMsgid/startSeq/endSeq are gone
+     *  (#9120, msgid retired as identity by #9013). */
+    coveredRanges: CoverageRange[];
     supersedesBlockId: string | null;
     active: boolean;
     reaped: boolean;
@@ -558,10 +559,7 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean {
     return a.tier === b.tier
-        && a.startMsgid === b.startMsgid
-        && a.startSeq === b.startSeq
-        && a.endMsgid === b.endMsgid
-        && a.endSeq === b.endSeq
+        && sameJson(a.coveredRanges, b.coveredRanges)
         && a.supersedesBlockId === b.supersedesBlockId
         && a.active === b.active
         && a.reaped === b.reaped
@@ -608,12 +606,29 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
     if (typeof p.tier !== "number" || typeof p.active !== "boolean" || typeof p.reaped !== "boolean" || typeof p.full !== "string") {
         throw new EgressBlockCorruptError(sessionId, `malformed snapshot at op_seq=${opSeq}`);
     }
+    // #9120: coverage reads as multiple rid(seq) intervals. Pre-#9120 rows
+    // carry the retired single startSeq/endSeq interval (or the 0/0 unknown
+    // shape) — the shim lifts them to a one-element ranges array; a 0/0 row
+    // reads as [] (unknown bounds, same meaning as before). The msgid coords
+    // (startMsgid/endMsgid) are ignored on read — retired, not migrated
+    // (pre-GA tables are drop-rebuilt).
+    let coveredRanges: CoverageRange[] = [];
+    if (Array.isArray(p.coveredRanges)) {
+        coveredRanges = (p.coveredRanges as unknown[])
+            .filter((r): r is CoverageRange =>
+                typeof r === "object" && r !== null
+                && typeof (r as CoverageRange).start === "number"
+                && typeof (r as CoverageRange).end === "number"
+                && (r as CoverageRange).start >= 0
+                && (r as CoverageRange).end >= (r as CoverageRange).start)
+            .map((r) => ({ start: r.start, end: r.end }));
+    } else if (typeof p.startSeq === "number" && typeof p.endSeq === "number"
+        && p.startSeq >= 0 && p.endSeq >= p.startSeq) {
+        coveredRanges = [{ start: p.startSeq, end: p.endSeq }];
+    }
     return {
         tier: p.tier,
-        startMsgid: typeof p.startMsgid === "string" ? p.startMsgid : null,
-        startSeq: typeof p.startSeq === "number" ? p.startSeq : 0,
-        endMsgid: typeof p.endMsgid === "string" ? p.endMsgid : null,
-        endSeq: typeof p.endSeq === "number" ? p.endSeq : 0,
+        coveredRanges,
         supersedesBlockId: typeof p.supersedesBlockId === "string" ? p.supersedesBlockId : null,
         active: p.active,
         reaped: p.reaped,
