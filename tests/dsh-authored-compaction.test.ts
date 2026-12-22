@@ -415,7 +415,7 @@ test("e2e: a stale allowDshCompaction=true no longer lifts the guard — authore
     await withHarness(staleOptIn, { allowDshCompaction: true } as unknown as Partial<ProxyOptions>);
 });
 
-test("e2e: landed checkpoint is recognized on replay — rebase + authored-landed mark", async () => {
+test("e2e: authored checkpoint landing is an ordinary increment on replay — no recognition, no rebase (#9062)", async () => {
     await withHarness(async (h) => {
         await armBlock(h, "s-land");
         process.env.BILI_DSH_AUTHORED_COMPACTION = "1";
@@ -432,10 +432,10 @@ test("e2e: landed checkpoint is recognized on replay — rebase + authored-lande
         const payload = deltas.join("");
         assert.ok(payload.includes(BILI_SNAPSHOT_TAG_PREFIX));
         const checkpointText = `${DSH_CHECKPOINT_PREAMBLE_PREFIX}:\n\n${DSH_CHECKPOINT_OPEN_TAG}\n${payload}\n\x3c/compacted-summary\x3e`;
-        // Next turn: dsh replays [checkpoint, retained tail] against the same session.
-        // #2432/#3733 recognition is dsh-lane scoped: the replay carries the
-        // dsh plugin identity so laneDecisions.profile.compactsClientSide is
-        // true (the guard + forge above are marker-based and lane-agnostic).
+        // Next turn: dsh replays [checkpoint, retained tail] against the same
+        // session. #9062: this replay is an ORDINARY increment — the dsh
+        // detection + rebase path is retired, so there is no landing
+        // recognition. The replay still carries the dsh plugin identity.
         const r = await turn(h, "s-land", [
             { role: "user", content: checkpointText },
             { role: "assistant", content: "ack" },
@@ -443,16 +443,21 @@ test("e2e: landed checkpoint is recognized on replay — rebase + authored-lande
         ], { "x-bili-plugin": "dsh" });
         assert.equal(r.status, 200, r.body);
         const s = h.sessionOf("s-land")!;
-        assert.equal(s.metadata["dshAuthoredCheckpointLanded"], true, "authored landing recognized");
+        // The authored forge still marks the ledger; the replay leaves no
+        // landing mark and no rebase boundary (client-side compaction is just
+        // another increment the ledger records).
+        assert.equal(s.metadata["dshAuthoredCompactions"], 1, "authored forge still marks the ledger");
+        assert.equal(s.metadata["dshAuthoredCheckpointLanded"], undefined, "landing recognition retired (#9062) — key never set");
+        assert.equal(s.metadata.nativeCompactionBoundary, undefined, "no rebase — client-side compaction is an ordinary increment");
     });
 });
 
 // ---------------------------------------------------------------------------
 // E2E: real proxy + mock upstream on the RESPONSES wire — dsh desktop's actual
-// compaction lane (#2360). The landing recognition must hold there too, not
-// just on the openai wire above: authored answer (delegated to the codex
-// prompt-forge body) + replay through x-bili-plugin: dsh rebases and marks
-// dshAuthoredCheckpointLanded.
+// compaction lane (#2360). #9062: the authored landing is no longer specially
+// recognized on replay (dsh detection + rebase retired) — the replay is an
+// ordinary increment. The authored answer (delegated to the codex prompt-forge
+// body) and the ledger mark still hold.
 
 function respSse(type: string, data: unknown): string {
     return `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -480,7 +485,7 @@ function respConversation(): { type: string; role: string; content: string }[] {
     return out;
 }
 
-test("e2e: responses wire — authored answer + landed checkpoint recognized on replay", async () => {
+test("e2e: responses wire — authored answer + landing is an ordinary increment on replay (#9062)", async () => {
     const bodies: string[] = [];
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -568,7 +573,11 @@ test("e2e: responses wire — authored answer + landed checkpoint recognized on 
         ], { "x-bili-plugin": "dsh" });
         assert.equal(r2.status, 200);
         await r2.text();
-        assert.equal(sessionOf()?.metadata["dshAuthoredCheckpointLanded"], true, "authored landing recognized on the responses wire");
+        // #9062: landing recognition retired — the replay is an ordinary
+        // increment (no landing mark, no rebase). The authored forge above
+        // still marked dshAuthoredCompactions.
+        assert.equal(sessionOf()?.metadata["dshAuthoredCheckpointLanded"], undefined, "landing recognition retired (#9062) — key never set");
+        assert.equal(sessionOf()?.metadata.nativeCompactionBoundary, undefined, "no rebase — client-side compaction is an ordinary increment");
     } finally {
         proxy.close();
         proxy.closeIdleConnections?.();

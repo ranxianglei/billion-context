@@ -203,23 +203,28 @@ async function seedAndFold(rig: Rig, conv: string, body: Record<string, unknown>
     assert.ok(covered.size >= 8, `fold covers >=8 ids (got ${covered.size})`);
 }
 
-function assertRebased(conv: string, rig: Rig): void {
+function assertCompactedReplayIsIncrement(conv: string, rig: Rig): void {
     const s = getSession(conv)!;
-    assert.equal((s.state.blocks ?? []).filter((b) => b.active).length, 0, "no active blocks survive the rebase");
-    assert.equal((s.state.blocks ?? []).length, 0, "block list empty after the boundary reset");
-    const boundary = s.metadata.nativeCompactionBoundary as { pendingRebase?: boolean } | undefined;
-    assert.ok(boundary, "native-compaction boundary recorded");
-    assert.equal(boundary?.pendingRebase, false, "rebase consumed within the same request");
-    assert.ok(s.metadata.nativeCompactionAt, "nativeCompactionAt recorded by the reset");
-    assert.equal(Object.keys(s.state.messageRefs.byRaw).length, 4, "refs re-seeded onto exactly the compacted view (checkpoint + 2 retained + ref-floor)");
-    const events = conflictEventsOf(s);
-    assert.ok(events.some((e) => e.kind === "native-compaction"), "classified as native-compaction in the conflict ledger");
+    // #9062: dsh (client-side) compaction is an ordinary increment — the
+    // detection + rebase path is retired. The ledger records everything and is
+    // never reset: the fold block is RETAINED (it still covers its rid range)
+    // but deactivated, because the compacted replay no longer carries the
+    // fold's presence signal (the sync stillPresent gate). Deactivated, not
+    // deleted.
+    assert.equal(s.metadata.nativeCompactionBoundary, undefined, "no native-compaction boundary — dsh detection retired (#9062)");
+    assert.equal(s.metadata.nativeCompactionAt, undefined, "no rebase reset");
+    const blocks = s.state.blocks ?? [];
+    assert.equal(blocks.length, 1, "the fold block persists in the ledger (#9062: never reset)");
+    assert.equal(blocks[0]?.active, false, "fold deactivated — the compacted replay no longer carries its presence signal");
+    // refs accumulate append-only: the replay's checkpoint is a NEW message,
+    // so byRaw grows by one (no re-seed to the compacted view).
+    assert.equal(Object.keys(s.state.messageRefs.byRaw).length, 15, "refs accumulate append-only (14 seeded + 1 checkpoint)");
     const forward = rig.bodies[rig.bodies.length - 1];
     assert.ok(forward.includes(DSH_CHECKPOINT_OPEN_TAG), "checkpoint framing forwarded upstream");
     assert.ok(forward.includes("FILLER_13_"), "retained tail forwarded upstream");
 }
 
-test("e2e #2658: dsh replaying [checkpoint, retained tail] on /v1/messages rebases the ACP state instead of drifting forever", async () => {
+test("e2e #2658: dsh replaying [checkpoint, retained tail] on /v1/messages is an ordinary increment — the ledger keeps the fold, no rebase (#9062)", async () => {
     const rig = await startAnthropicRig();
     const conv = "dshc-ant-main";
     try {
@@ -243,16 +248,16 @@ test("e2e #2658: dsh replaying [checkpoint, retained tail] on /v1/messages rebas
         assert.equal(r.status, 200, "compacted replay request succeeds");
         await r.text();
 
-        assertRebased(conv, rig);
+        assertCompactedReplayIsIncrement(conv, rig);
         const s = getSession(conv)!;
-        assert.ok(!conflictEventsOf(s).some((e) => e.kind === "unannounced-rewrite"), "no double-record as unannounced-rewrite beside the native-compaction entry");
+        assert.ok(!conflictEventsOf(s).some((e) => e.kind === "unannounced-rewrite"), "no unannounced-rewrite recorded — the compacted replay is an ordinary increment (#9062)");
 
         // The session keeps working afterwards (append + forward).
         const r2 = await fetch(rig.url, { method: "POST", headers: dshHeaders(conv), body: JSON.stringify({ ...replay(), messages: [...replay().messages as unknown[], { role: "user", content: "Post-compaction turn continues fine." }] }) });
         assert.equal(r2.status, 200, "post-compaction turn succeeds");
         await r2.text();
         const s2 = getSession(conv)!;
-        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 5, "refs accumulate append-only after the rebase (4 with ref-floor + 1 new)");
+        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 16, "refs accumulate append-only after the compacted replay (15 with checkpoint + 1 new)");
     } finally {
         await rig.close();
     }
@@ -311,7 +316,7 @@ test("negative #2658: anthropic decimated history WITHOUT checkpoint framing sta
     }
 });
 
-test("e2e #2658: dsh replaying [checkpoint, retained tail] on generateContent rebases the ACP state instead of drifting forever", async () => {
+test("e2e #2658: dsh replaying [checkpoint, retained tail] on generateContent is an ordinary increment — the ledger keeps the fold, no rebase (#9062)", async () => {
     const rig = await startGoogleRig();
     const conv = "dshc-gem-main";
     try {
@@ -335,14 +340,14 @@ test("e2e #2658: dsh replaying [checkpoint, retained tail] on generateContent re
         assert.equal(r.status, 200, "compacted replay request succeeds");
         await r.text();
 
-        assertRebased(conv, rig);
+        assertCompactedReplayIsIncrement(conv, rig);
 
         // The session keeps working afterwards (append + forward).
         const r2 = await fetch(rig.url, { method: "POST", headers: dshHeaders(conv), body: JSON.stringify({ ...replay(), contents: [...replay().contents as unknown[], { role: "user", parts: [{ text: "Post-compaction turn continues fine." }] }] }) });
         assert.equal(r2.status, 200, "post-compaction turn succeeds");
         await r2.text();
         const s2 = getSession(conv)!;
-        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 5, "refs accumulate append-only after the rebase (4 with ref-floor + 1 new)");
+        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 16, "refs accumulate append-only after the compacted replay (15 with checkpoint + 1 new)");
     } finally {
         await rig.close();
     }
