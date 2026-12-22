@@ -108,7 +108,7 @@ function extractAllText(msg: Record<string, unknown>): string[] {
                 // #9076: google functionResponse part - the compress receipt
                 // anchor rides the tool-result text. jsonValue() wraps a plain
                 // (non-JSON) result as {output: text} and the kernel unwraps the
-                // single-key {output} form (wire/google.ts), so the anchor sits
+                // single-key {output} form (kernel/src/wire/google.ts), so the anchor sits
                 // in response.output; a string response is the raw form.
                 const fr = b.functionResponse;
                 if (fr !== null && typeof fr === "object") {
@@ -124,10 +124,6 @@ function extractAllText(msg: Record<string, unknown>): string[] {
                 }
             }
         }
-    }
-    // #9076: openai tool message - the entire content is the tool result
-    if (msg.role === "tool" && typeof msg.content === "string") {
-        out.push(msg.content as string);
     }
     // #9076: responses function_call_output / custom_tool_call_output - the
     // compress receipt anchor rides `output` (wire/responses.ts projects a tool

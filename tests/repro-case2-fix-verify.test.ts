@@ -117,7 +117,9 @@ test("receipt anchor on the last live row (any direction) keeps the triggering u
             console.log("[assemble] scan accepted req-row anchor; core messages =", core.length, "| triggering user msg in seed?", hasUserMsg);
             console.log(hasUserMsg ? "=== USER MSG KEPT (fix already effective) ===" : "=== USER MSG DROPPED ===");
         }
-        assert.ok(true, "observation test");
+        assert.equal(caught, null, "the widened anchor scan must accept a req-row anchor (no IncrementalResendError)");
+        const seedCore = (assembled as unknown as { core: Array<{ text?: string }> }).core;
+        assert.ok(seedCore.some((m) => typeof m.text === "string" && m.text.includes("please compress the conversation now")), "the triggering user message must be kept in the seed (a req-row anchor must not cut it)");
     } finally {
         closeStore(store, dir);
         rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

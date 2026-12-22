@@ -131,7 +131,7 @@ test("compress tool-call: does the receipt anchor leave a dangling tool_use?", a
             console.log("=== NO PAIRING BREAK ===");
             console.log("tool-call/tool-result pairing intact in the assembled conversation.");
         }
-        assert.ok(true, "observation test");
+        assert.equal(dangling.length, 0, "tool-call/tool-result pairing must stay intact (a dangling tool_use would make Anthropic 400)");
     } finally {
         closeStore(store, dir, db);
         rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

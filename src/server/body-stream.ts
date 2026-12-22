@@ -1014,7 +1014,8 @@ class DiscardController {
 
     /** Mirror of anchorElementIsServerReply (egress-incremental.ts): the probe
      *  anchors on the LAST wire anchor and requires its element to be a server
-     *  reply. An unparseable/unreadable element is treated as NOT a server
+     *  reply or a tool-result carrier (#9076: the compress receipt anchor rides
+     *  a tool result). An unparseable/unreadable element is treated as NOT a server
      *  reply (the probe would reject it too) — the slide is skipped, bytes stay
      *  resident (safe degradation to full retention). */
     private elementIsServerReply(sp: { start: number; end: number }): boolean {
@@ -1022,7 +1023,23 @@ class DiscardController {
         if (raw === null) return false;
         try {
             const el: unknown = JSON.parse(raw.toString("utf8"));
-            return el !== null && typeof el === "object" && (el as Record<string, unknown>).role === this.serverReplyRole;
+            if (el === null || typeof el !== "object") return false;
+            const o = el as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
+            // Mirror anchorElementIsServerReply's accept set exactly (egress-incremental.ts).
+            if (o.role === this.serverReplyRole) return true;
+            if (o.role === "tool") return true;
+            if (Array.isArray(o.content)) {
+                return o.content.some((block: unknown) =>
+                    block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+                );
+            }
+            if (Array.isArray(o.parts)) {
+                return o.parts.some((p: unknown) =>
+                    p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+                );
+            }
+            if (o.type === "function_call_output" || o.type === "custom_tool_call_output") return true;
+            return false;
         } catch {
             return false;
         }
