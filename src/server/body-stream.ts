@@ -744,7 +744,6 @@ class DiscardController {
 
     private activated = false;
     private stopped = false;   // image latched: never activate, stop sliding
-    private blocked = false;
     private identityKnown: boolean;
     private pckKnown = false;
 
@@ -874,10 +873,10 @@ class DiscardController {
             const len = Math.min(TAG_RESOLVE_WINDOW, remaining);
             if (len <= 0) continue;
             const win = this.readRetained(pos, len);
-            if (win === null || win.length < len) { this.verdicts[i] = V_BLOCKED; this.blocked = true; break; }
-            const v = this.verdictForAnchor(win, remaining, false);
+            if (win === null || win.length < len) { this.verdicts[i] = V_BLOCKED; break; }
+            const v = this.verdictForAnchor(win, remaining);
             this.verdicts[i] = v;
-            if (v === V_BLOCKED) { this.blocked = true; break; }
+            if (v === V_BLOCKED) break;
         }
 
         // Emit in candidate order (the slide keys off the LAST resolved anchor;
@@ -914,23 +913,23 @@ class DiscardController {
         while (this.emitIdx < this.candPos.length) {
             const v = this.verdicts[this.emitIdx];
             if (v === V_PENDING) break; // an unresolved earlier candidate blocks later emissions (slides stay blocked while any candidate is unresolved - safe degradation to full retention)
-            if (v === V_BLOCKED) { this.blocked = true; break; }
+            if (v === V_BLOCKED) break;
             if (v === V_TAG) this.lastAnchorPos = this.candPos[this.emitIdx];
             this.emitIdx++;
         }
     }
 
     /** The resolveLastAnchor verdict for an anchor candidate window, computed
-     *  incrementally. "final" = EOF (the window is the whole remainder -
-     *  windowLimited is false). Mid-stream with remaining <= TAG_RESOLVE_WINDOW
-     *  the candidate stays PENDING (bytes may still arrive); above it, a
+     *  incrementally. Mid-stream with remaining <= TAG_RESOLVE_WINDOW the
+     *  candidate stays PENDING (bytes may still arrive); above it, a
      *  window-limited ambiguity fails closed (the EOF resolver returns null in
-     *  exactly this case). Mirrors resolveLastAnchor's accept/reject decisions. */
-    private verdictForAnchor(win: Buffer, remaining: number, final: boolean): number {
+     *  exactly this case). Mirrors resolveLastAnchor's accept/reject decisions.
+     *  Only ever called mid-stream - EOF resolution is resolveLastAnchor's job. */
+    private verdictForAnchor(win: Buffer, remaining: number): number {
         const gt = win.indexOf(0x3e, 0); // '>'
         if (gt < 0) {
             if (remaining > TAG_RESOLVE_WINDOW) return V_BLOCKED;
-            return final ? V_SKIP : V_PENDING;
+            return V_PENDING;
         }
         if (gt - ANCHOR_OPEN_LEN > 64) return V_SKIP; // rendered attrs are ~24 bytes - foreign fragment
         const m = ANCHOR_ATTR_RE.exec(win.subarray(ANCHOR_OPEN_LEN, gt).toString("utf8"));
@@ -938,7 +937,7 @@ class DiscardController {
         const closeAt = gt + 1;
         if (closeAt + ANCHOR_CLOSE_LEN > win.length) {
             if (remaining > TAG_RESOLVE_WINDOW) return V_BLOCKED;
-            return final ? V_SKIP : V_PENDING;
+            return V_PENDING;
         }
         if (win.subarray(closeAt, closeAt + ANCHOR_CLOSE_LEN).toString("utf8") !== ANCHOR_CLOSE) return V_SKIP;
         const rid = Number(m[1]);
