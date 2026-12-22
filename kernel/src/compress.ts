@@ -291,30 +291,26 @@ function coveringBlockIds(
   for (const ref of [spec.startRef, spec.endRef]) {
     const parsed = parseBoundary(ref);
     if (!parsed) continue;
-    // #9062: resolve the ref to a ledger span, then find active blocks whose
-    // rid interval overlaps it. A message ref is a point (egress: the ref
-    // number IS the ledger number); a block ref is that block's interval.
-    let lo: number | undefined;
-    let hi: number | undefined;
+    // #9062: resolve the ref to the ledger interval(s) it represents, then find
+    // active blocks whose coverage overlaps ANY of them. A message ref is a
+    // point (egress: the ref number IS the ledger number); a block ref is that
+    // block's coverage intervals — for a holed fold these are disjoint, so the
+    // overlap test must be interval-to-interval, not against the bounding box
+    // (a box would wrongly match a candidate sitting only in a hole).
+    let refIntervals: Array<{ start: number; end: number }>;
     if (parsed.kind === "message") {
-      lo = parsed.numericId;
-      hi = parsed.numericId;
+      refIntervals = [{ start: parsed.numericId, end: parsed.numericId }];
     } else {
       const b = blockById(state, `b${parsed.numericId}`);
-      if (b) {
-        const bIntervals = coverageIntervalsOf(b);
-        if (bIntervals.length > 0) {
-          lo = Math.min(...bIntervals.map((iv) => iv.start));
-          hi = Math.max(...bIntervals.map((iv) => iv.end));
-        }
-      }
+      refIntervals = b ? coverageIntervalsOf(b) : [];
     }
-    if (lo === undefined || hi === undefined) continue;
+    if (refIntervals.length === 0) continue;
     for (const candidate of activeBlocks(state)) {
       const cIntervals = coverageIntervalsOf(candidate);
-      if (cIntervals.some((iv) => lo <= iv.end && iv.start <= hi)) {
-        found.add(candidate.blockId);
-      }
+      const overlaps = refIntervals.some(
+        (refIv) => cIntervals.some((candIv) => refIv.start <= candIv.end && candIv.start <= refIv.end),
+      );
+      if (overlaps) found.add(candidate.blockId);
     }
   }
   return [...found].sort((x, y) => numericBlockId(x) - numericBlockId(y));
