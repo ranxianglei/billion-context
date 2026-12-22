@@ -67,7 +67,7 @@ test("#987 summary max_tokens clamped to window headroom on small windows", asyn
         ];
         const deps: PreflightDeps = {
             core: createCore(), session,
-            config: defaultConfig(window, { preserveRecentMessages: 0, preserveRecentTokens: 0 }),
+            config: defaultConfig(window, { egressPlaneOn: false, preserveRecentMessages: 0, preserveRecentTokens: 0 }),
             prompts: defaultPrompts, protocol: "openai",
             url: `http://127.0.0.1:${port}/v1/messages`,
             headers: {}, model: "subagent",
@@ -120,7 +120,7 @@ test("#987 summary max_tokens keeps the 32k default when headroom is ample", asy
         ];
         const deps: PreflightDeps = {
             core: createCore(), session,
-            config: defaultConfig(window, { preserveRecentMessages: 0, preserveRecentTokens: 0 }),
+            config: defaultConfig(window, { egressPlaneOn: false, preserveRecentMessages: 0, preserveRecentTokens: 0 }),
             prompts: defaultPrompts, protocol: "openai",
             url: `http://127.0.0.1:${port}/v1/messages`,
             headers: {}, model: "big-model",

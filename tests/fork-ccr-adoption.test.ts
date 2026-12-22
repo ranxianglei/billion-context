@@ -67,7 +67,7 @@ function ccrConfig(on: boolean): Config {
         // preserve zones off: they are a production guard orthogonal to
         // #1341, and on these short fixtures the token walk would swallow the
         // whole fold range nondeterministically.
-        defaultConfig(LIMIT, { preserveRecentMessages: 0, preserveRecentTokens: 0, compress: { minCompressRange: 10, minSummaryLength: 20, maxSummaryLength: 5000 } }),
+        defaultConfig(LIMIT, { egressPlaneOn: false, preserveRecentMessages: 0, preserveRecentTokens: 0, compress: { minCompressRange: 10, minSummaryLength: 20, maxSummaryLength: 5000 } }),
         LIMIT,
         { absorb: { enabled: true, minToolTokens: 50 }, ccr: { enabled: on, minToolTokens: 50 } },
     ) as Config;
