@@ -291,6 +291,11 @@ export interface LoopCtx {
      *  host = upstream hostname, fp = `${billing}:${cap}` fingerprint. When
      *  present, each sent round captures its image facts alongside the body. */
     imageLearn?: { host: string; fp: string };
+    /** Closed-host dialects (e.g. Antigravity CloudCode v1internal) display
+     *  raw response text without stripping bili tags and never run the
+     *  incremental streaming probe (`body-stream.ts`). Suppress res citation
+     *  and bili-anchor wire emissions while keeping `reply.save()` active. */
+    suppressResWireTags?: boolean;
 }
 
 export interface RequestOptions {
@@ -886,7 +891,7 @@ export async function* runCompressLoop(
         // silently lose the rid). A permanent null (egress plane off) retries cheaply
         // and stays untagged, which is correct: there is no row to point at.
         function* emitTextFrameLive(frame: Buffer): Generator<Buffer, void, undefined> {
-            if (!firstTextFrameSent) {
+            if (!firstTextFrameSent && !ctx.suppressResWireTags) {
                 const tag = ctx.reply?.mintEarly() ?? null;
                 if (tag !== null && tag !== "") {
                     firstTextFrameSent = true;
@@ -1785,7 +1790,7 @@ export async function* runCompressLoop(
                 // text channel (same as the res-tag frame, emitTextFrameLive) —
                 // never through fwd(): it is a bili-rendered tag, not forwarded
                 // upstream bytes.
-                const anchorTag = ctx.reply?.anchorTag() ?? null;
+                const anchorTag = ctx.suppressResWireTags ? null : (ctx.reply?.anchorTag() ?? null);
                 if (anchorTag !== null) yield adapter.emitText(anchorTag);
                 // A passthrough round already streamed the upstream's own finish
                 // chunk + [DONE] verbatim (original id + order); re-emitting a

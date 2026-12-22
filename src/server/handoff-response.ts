@@ -85,7 +85,14 @@ function restampForJoin(protocol: string | undefined, m: CoreMessage): CoreMessa
     return m;
 }
 
-export function createHandoffReply(session: Session, canSave: () => boolean = () => true, protocol?: string, egressPendingHandle?: EgressPendingTurn) {
+export function createHandoffReply(
+    session: Session,
+    canSave: () => boolean = () => true,
+    protocol?: string,
+    egressPendingHandle?: EgressPendingTurn,
+    opts?: { suppressWireTags?: boolean },
+) {
+    const suppressWireTags = opts?.suppressWireTags === true;
     const request = session.stats.requests;
     const snapshot = session.lastMessages;
     const messages = new Map<string, { message: CoreMessage; bytes: number; textBytes: number; lastCodeUnit: number }>();
@@ -322,14 +329,15 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // (egress plane off, tool-call-only reply, or an idempotent skip). The
         // res wire stamps this onto the response so the client can read each
         // message's rid off the response instead of the flow table.
-        citation(): string | null { return capturedCitationTag; },
+        citation(): string | null { return suppressWireTags ? null : capturedCitationTag; },
         // #9036: the wire anchor for this reply's LAST booked res row — the rid
         // the incremental probe must fork at (ANY content type). null when
         // nothing was booked (plane off / interrupted / failed / idempotent
-        // skip): no anchor, the probe returns null and the server full-parses
-        // (the res-tag fork fallback is retired -- rule 0, #9056).
+        // skip) or wire tags are suppressed (e.g. closed-host v1internal): no
+        // anchor, the probe returns null and the server full-parses (the
+        // res-tag fork fallback is retired -- rule 0, #9056).
         anchorTag(): string | null {
-            return lastBookedRid === null ? null : renderAnchorTag(lastBookedRid);
+            return suppressWireTags || lastBookedRid === null ? null : renderAnchorTag(lastBookedRid);
         },
         // #8970: terminal hook for stream pipes that never run the kernel loop
         // (raw proxy passthrough / JSONL strip / reasoning guard / zed NDJSON /
@@ -384,6 +392,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // Idempotent: returns the already-minted tag. null when the egress plane
         // is off / no store / no text part yet / a genuine recording fault.
         mintEarly(partKey?: string): string | null {
+            if (suppressWireTags) return null;
             if (earlyTag !== null) return earlyTag;
             // #8970: deferred turns mint SPECULATIVELY -- no row is booked at
             // the first text chunk; the row lands atomically with the req
