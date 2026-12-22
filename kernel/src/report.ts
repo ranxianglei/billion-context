@@ -3,7 +3,7 @@ import { isToolMessage } from "./message-kind.js";
 import { BLOCKED_REF, orderedRefPair, refForRaw } from "./refs.js";
 import { countMessageTokens } from "./tokenize.js";
 import { segmentGroups } from "./segment.js";
-import { blockCoveredIds, isLiveCheckpointCarrier } from "./state.js";
+import { blockCoveredIds, coverageIntervalsOf, isLiveCheckpointCarrier } from "./state.js";
 import {
   isRenderedSummaryMessage,
   summaryBlockIdOf,
@@ -118,17 +118,14 @@ interface SummaryNodeRow {
   tokens: number;
 }
 
-// #9062: a block's covered message count is its rid interval width (egress
-// rids are dense, so width == covered count); unbounded ⇒ 0.
+// #9062: a block's covered message count is the SUM of its coverage-interval
+// widths (a holed block records disjoint intervals; the bounding span would
+// over-count by swallowing holes); unbounded ⇒ 0.
 function blockMsgCount(block: CompressionBlock): number {
-  const { startSeq, endSeq } = block;
-  return typeof startSeq === "number" &&
-    typeof endSeq === "number" &&
-    Number.isInteger(startSeq) &&
-    Number.isInteger(endSeq) &&
-    endSeq >= startSeq
-    ? endSeq - startSeq + 1
-    : 0;
+  return coverageIntervalsOf(block).reduce(
+    (sum, iv) => sum + (iv.end - iv.start + 1),
+    0,
+  );
 }
 
 function collectVisible(

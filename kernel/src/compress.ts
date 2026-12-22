@@ -994,16 +994,20 @@ export function createCore(ports: Ports = {}): CompressionCore {
       let foldStartRef: number | undefined;
       for (const b of state.blocks) {
         if (preFoldBlockIds.has(b.blockId)) continue;
-        // #9062: a block's coverage frontier is its rid interval's low end.
-        // Egress rids are dense and byRaw retains folded refs, so startSeq is
-        // the first covered ref — the same value the covered-id scan produced.
-        const { startSeq } = b;
+        // #9062: a block's coverage frontier is its lowest coverage-interval
+        // low end (a holed block records disjoint intervals; its startSeq
+        // bounding is absent, so read the intervals directly). Egress rids are
+        // dense and byRaw retains folded refs, so the interval low is the first
+        // covered ref — the same value the covered-id scan produced.
+        let blockLow: number | undefined;
+        for (const iv of coverageIntervalsOf(b)) {
+          if (blockLow === undefined || iv.start < blockLow) blockLow = iv.start;
+        }
         if (
-          typeof startSeq === "number" &&
-          Number.isInteger(startSeq) &&
-          (foldStartRef === undefined || startSeq < foldStartRef)
+          blockLow !== undefined &&
+          (foldStartRef === undefined || blockLow < foldStartRef)
         ) {
-          foldStartRef = startSeq;
+          foldStartRef = blockLow;
         }
       }
       if (foldStartRef !== undefined) {

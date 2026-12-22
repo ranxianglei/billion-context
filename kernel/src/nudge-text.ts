@@ -9,6 +9,7 @@ import type {
 import { defaultPrompts } from "./prompts.js";
 import type { Prompts } from "./prompts.js";
 import { orderedRefPair } from "./refs.js";
+import { coverageIntervalsOf } from "./state.js";
 
 /**
  * Wire protocol of the lane this nudge is rendered for. `undefined` means the
@@ -71,16 +72,13 @@ function formatTierTargetBlocks(blocks: CompressionBlock[]): string {
   const lines = blocks.map((b) => {
     const summaryTokens = Math.ceil((b.summary ?? "").length / 4);
     const topic = b.topic ? `  "${b.topic}"` : "";
-    // #9062: a block's covered size is its rid interval width (egress rids are
-    // dense, so this equals the covered message count); unbounded ⇒ 0.
-    const msgCount =
-      typeof b.startSeq === "number" &&
-      typeof b.endSeq === "number" &&
-      Number.isInteger(b.startSeq) &&
-      Number.isInteger(b.endSeq) &&
-      b.endSeq >= b.startSeq
-        ? b.endSeq - b.startSeq + 1
-        : 0;
+    // #9062: a block's covered size is the SUM of its coverage-interval
+    // widths (a holed block records disjoint intervals; the bounding span
+    // would over-count by swallowing holes). Unbounded ⇒ 0.
+    const msgCount = coverageIntervalsOf(b).reduce(
+      (sum, iv) => sum + (iv.end - iv.start + 1),
+      0,
+    );
     return `  ${b.blockId}  ${msgCount} msgs  ${formatK(b.compressedTokens)}→${formatK(summaryTokens)}${topic}`;
   });
   return `Target ${blocks[0]!.tier === 1 ? "tier-1" : "tier-2"} blocks to distill (${blocks.length}):\n${lines.join("\n")}`;
