@@ -1007,7 +1007,7 @@ export class UnifiedShadow {
                     try {
                         const max = store.egressBlockMaxSeq(id);
                         const replay = max > 0
-                            ? store.egressBlockReplay(id, max)
+                            ? store.egressBlockHead(id)
                             : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
                         Object.assign(view.state, rebuildEgressKstateOverlay(replay, store.egressStateView(id)));
                     } catch (err) {

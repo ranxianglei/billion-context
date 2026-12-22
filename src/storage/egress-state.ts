@@ -1387,12 +1387,26 @@ export function egressAppendTurnBody(
  * reconstruction point read (7773: any flow prefix, full history from 0 —
  * there is no base row to start from). Throws like egressStateView. */
 export function egressStateAt(db: SqliteDatabase, sessionId: string, x: number): EgressViewRow[] {
-    const rows = db
-        .prepare(
-            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, direction FROM egress_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC",
-        )
-        .all(sessionId, x) as unknown as FlowRow[];
-    return applyOps(sessionId, rows);
+    const stmt = db.prepare(
+        "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, direction FROM egress_flow WHERE session_id = ? AND op_seq > ? AND op_seq <= ? ORDER BY op_seq ASC LIMIT 128",
+    );
+    let view: EgressViewRow[] = [];
+    let prevSeq: number | null = null;
+    let cursor = -1;
+    while (true) {
+        const rows = stmt.all(sessionId, cursor, x) as unknown as FlowRow[];
+        if (rows.length === 0) break;
+        for (const row of rows) {
+            if (typeof row.op_seq !== "number" || (prevSeq !== null && row.op_seq !== prevSeq + 1)) {
+                throw new EgressStateCorruptError(sessionId, `op_seq jumps from ${String(prevSeq)} to ${String(row.op_seq)}`);
+            }
+            prevSeq = row.op_seq;
+            cursor = row.op_seq;
+            view = applyRow(sessionId, view, row);
+        }
+        if (rows.length < 128) break;
+    }
+    return view;
 }
 
 /** Fork (ruling 7439 裁定 B, 7773 shape): copy the parent's ENTIRE flow —
@@ -1544,29 +1558,34 @@ function applyOps(sessionId: string, rows: FlowRow[]): EgressViewRow[] {
  * never walks back from). Non-corruption errors are rethrown (this
  * ladder's consumer DELETES rows — it must never run on a guess). */
 export function egressFlowWalkBack(db: SqliteDatabase, sessionId: string): { seq: number; view: EgressViewRow[] } | null {
-    const rows = db
-        .prepare(
-            "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, direction FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC",
-        )
-        .all(sessionId) as unknown as FlowRow[];
+    const stmt = db.prepare(
+        "SELECT op_seq, row_type, rid, msgid, part_num, payload, bytes, direction FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC LIMIT 128",
+    );
     let view: EgressViewRow[] = [];
     let prevSeq: number | null = null;
-    for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        try {
-            if (typeof row.op_seq !== "number" || (prevSeq !== null && row.op_seq !== prevSeq + 1)) {
-                throw new EgressStateCorruptError(sessionId, `op_seq jumps from ${String(prevSeq)} to ${String(row.op_seq)}`);
+    let lastGoodSeq: number | null = null;
+    let cursor = -1;
+    while (true) {
+        const rows = stmt.all(sessionId, cursor) as unknown as FlowRow[];
+        if (rows.length === 0) break;
+        for (const row of rows) {
+            try {
+                if (typeof row.op_seq !== "number" || (prevSeq !== null && row.op_seq !== prevSeq + 1)) {
+                    throw new EgressStateCorruptError(sessionId, `op_seq jumps from ${String(prevSeq)} to ${String(row.op_seq)}`);
+                }
+                prevSeq = row.op_seq;
+                cursor = row.op_seq;
+                view = applyRow(sessionId, view, row);
+                lastGoodSeq = row.op_seq;
+            } catch (err) {
+                if (!(err instanceof EgressStateCorruptError)) throw err;
+                if (lastGoodSeq !== null && view.length > 0) {
+                    return { seq: lastGoodSeq, view };
+                }
+                return null;
             }
-            prevSeq = row.op_seq;
-            view = applyRow(sessionId, view, row);
-        } catch (err) {
-            if (!(err instanceof EgressStateCorruptError)) throw err;
-            // Row i does not apply: the newest healthy prefix ends at i-1.
-            if (i > 0 && view.length > 0) {
-                return { seq: rows[i - 1].op_seq, view };
-            }
-            return null;
         }
+        if (rows.length < 128) break;
     }
-    return view.length > 0 ? { seq: rows[rows.length - 1].op_seq, view } : null;
+    return lastGoodSeq !== null && view.length > 0 ? { seq: lastGoodSeq, view } : null;
 }
