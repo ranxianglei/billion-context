@@ -181,6 +181,10 @@ test("#9114 V2 google wire: anchored conversation ships [anchor + delta] content
             // model-API-shaped URLs — a real Gemini door carries the
             // models/<id>:generateContent suffix, not a bare /v1beta.
             const baseURL = `${proxy.origin}/bili/http://upstream.example/v1beta/models/gemini-2.5-pro:generateContent`;
+            // Pin the fixture shape: a "simplified" bare /v1beta baseURL would
+            // fail the route gate and silently skip the envelope path, making
+            // this test pass for the wrong reason in permissive environments.
+            assert.match(baseURL, /\/models\/[^/]+:generateContent$/);
             const contents = [googleMsg("user", "hi"), googleMsg("model", `hello ${anchorTag(2)}`), googleMsg("user", "follow-up")];
             // Gemini native bodies carry NO model field (the model rides the
             // URL) — the guard must not require one.
