@@ -941,7 +941,8 @@ interface BlockLike {
 
 /** #2297: only LIVE blocks count as covered. The kernel deactivates a block
  *  (consumed into a newer fold, host-expanded, or drifted out of the resent
- *  history) by setting active=false while KEEPING its effectiveMessageIds —
+ *  history) by setting active=false while KEEPING its coverage (rid
+ *  intervals) —
  *  those dead-lineage ids can never re-anchor and would sit in `missing`
  *  permanently, inflating the drift warn ~2x (#2293). Delegates to
  *  coveredRealHistoryIds so the single real-history caliber (#2627) is

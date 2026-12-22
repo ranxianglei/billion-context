@@ -25,11 +25,11 @@ import type { WireProtocol } from "./util.js";
  * toolName, wire/message-id.ts), so the same bytes produce the same id in
  * parent and child. A retained block that is neither explicitly expanded nor
  * consumed by another block is adoptable iff every id in its
- * effectiveMessageIds appears among the incoming request's core ids —
+ * coverage appears among the incoming request's core ids —
  * position-free, immune to subagent interleaving and reordering, and it
  * naturally rejects blocks that straddle the fork point (some source messages
  * beyond the fork are absent from the incoming). Tier blocks (T2/T3) carry
- * their children's messages in effectiveMessageIds, so a qualifying tier
+ * their children's messages in their coverage, so a qualifying tier
  * block drags its whole child closure along; children are copied as inactive
  * records exactly as they stand in the parent (consumed-by-parent).
  *

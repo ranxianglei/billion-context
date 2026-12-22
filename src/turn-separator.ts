@@ -9,7 +9,7 @@
  *  ever contains them, so they can never anchor or be covered. When a
  *  separator-bearing view reached applyCompression (the plugin lane handed its
  *  processed view straight in), their ids were registered into new blocks'
- *  direct/effectiveMessageIds and inherited by higher folds via child merge —
+ *  coverage and inherited by higher folds via child merge —
  *  permanently "missing" on every reconcile pass: false [acp-drift]/fold-
  *  reconcile warns and stalled per-block ledger evidence against an unchanged
  *  history. They are protocol-ordering artifacts, not compressible raw history:

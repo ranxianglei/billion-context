@@ -742,12 +742,12 @@ export async function prepareOpenai(
         processedMessages = applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary — syncBlocks above has already
-        // deactivated the blocks whose sources left the context. Skipped when
-        // the rewrite was just classified as dsh native compaction above
-        // (#2432) or codex local auto-compaction (#2372/#4521): it is already
-        // recorded as "native-compaction" and rebased — a second
-        // "unannounced-rewrite" entry beside it would present the substrate
-        // destruction as "another compressor fighting you".
+        // deactivated the blocks whose sources left the context. #9062
+        // retired the dsh/codex native-compaction detection + rebase
+        // (client-side compaction is an ordinary increment now), so
+        // dshRebased/codexRebased stay false and the detector always runs —
+        // there is no "native-compaction" entry to double-record beside any
+        // more.
         if (!dshRebased && !codexRebased) {
             const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {

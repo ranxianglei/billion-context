@@ -1015,7 +1015,7 @@ const DEGENERATE_FOLD_COVERAGE = 0.8;
  *  #3859: WHICH empty-view calls may still be handed to the kernel is decided
  *  by the kernel's own dead-ref test, not by span overlap. danglingMessageRefs
  *  records a requested ref dead exactly when that BOUNDARY ref is known to this
- *  session but not visible and not inside any active block's effectiveMessageIds
+ *  session but not visible and not covered by any active block's rid intervals
  *  — so a range that overlaps one block while its boundary refs sit in gaps
  *  between blocks passed the old overlap gate and got its live refs tombstoned.
  *  The gate now yields only when every requested range's message-ref boundaries
@@ -1036,7 +1036,7 @@ export function noVisibleContextRefusal(
     // #3859: yield to the kernel only when its own dead-ref test cannot fire on
     // anything here — i.e. every requested message-ref boundary is point-covered
     // by an active block (mirrors danglingMessageRefs: same byRef lookup, same
-    // effectiveMessageIds coverage; block-ref boundaries carry no raw id and are
+    // coverage resolution; block-ref boundaries carry no raw id and are
     // skipped there too). Any uncovered boundary would be recorded DEAD on this
     // empty view while still live on disk. A boundary with no known rawId is
     // yielded deliberately: the kernel then only re-records ids already dead
@@ -1700,7 +1700,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         ctx.session.state = res.state;
         // #2627 backstop: no committed state may carry outbound-only turn-
         // separator ids in coverage (a polluted child would otherwise re-
-        // poison higher folds via effectiveMessageIds inheritance). Runs
+        // poison higher folds via coverage inheritance). Runs
         // before CCR/storeCoveredOriginals and subagent mirroring below so
         // they see clean coverage.
         {

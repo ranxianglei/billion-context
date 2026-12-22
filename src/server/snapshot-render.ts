@@ -39,7 +39,7 @@ import { createHash } from "node:crypto";
  *     render — the tail is client-authoritative past the join point.
  *
  * The merged view keeps kernel semantics untouched downstream: covered rows
- * ride fold-time ids so prune strips them by effectiveMessageIds and renders
+ * ride fold-time ids so prune strips them by coverage (covered ids) and renders
  * the real summaries; a synthetic anchor (acp_summary_<blockId>) is inserted
  * past each block's covered region so collectSummaryAnchors resolves it at
  * a deterministic position even when every covered row is outside the view.
@@ -217,9 +217,10 @@ function loadTranscriptBase(session: Session): TranscriptBase | { reason: string
 
     // #4052: the covered-region map must exist BEFORE the chain — the signature
     // fallback must not offer covered rows as bind targets (see the bySig filter
-    // below). Per-block covered seqs seed from effectiveMessageIds (exact
-    // fold-time ids; upgrade twins are re-keyed by reconcile, NOT swept by
-    // signature here — #3812: the old sig sweep could not distinguish an upgrade
+    // below). Per-block covered seqs seed from
+    // the block's rid coverage intervals (coverageIntervalsOf — a single
+    // [startSeq, endSeq] fold or a holed fold's disjoint intervals; upgrade
+    // twins are re-keyed by reconcile, NOT swept by signature here — #3812: the old sig sweep could not distinguish an upgrade
     // twin from a genuine later duplicate of the same text and silently swallowed
     // real messages).
     // Retired blocks stay in the coverage set: their rows remain suppressed
@@ -329,7 +330,7 @@ function assembleView(rows: ViewRow[], blockSeeds: { blockId: string; seqs: Set<
     anchors.sort((a, b) => a.at - b.at);
 
     // The ENGINE owns coverage on this lane: covered rows never render —
-    // prune's effectiveMessageIds strip cannot be trusted here because
+    // prune's covered-messages strip cannot be trusted here because
     // reconcile may have re-keyed the block to the client's re-minted ids
     // (#3752 upgrade turns), while the transcript rows keep fold-time ids.
     // The synthesized anchor above carries each block's summary instead.
