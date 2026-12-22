@@ -33,6 +33,7 @@ import assert from "node:assert/strict";
 import { acpTag, indexToRef } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import { probeIncrResend, assembleIncrementalView, type IncrGate } from "../src/server/egress-incremental.ts";
+import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { egressAppendTurn, egressFlowWalkBack, egressStateAt, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -131,7 +132,7 @@ test("#9062 anchor present: a compacted resend is an increment — seed is the F
         const bodyA = openaiBody([
             { role: "system", content: "SYS" },
             { role: "user", content: "COMPACT-SUMMARY: earlier conversation folded by the client." },
-            { role: "assistant", content: resContent(lastResRid, "ANSWER_3") },
+            { role: "assistant", content: resContent(lastResRid, "ANSWER_3") + renderAnchorTag(lastResRid) },
             { role: "user", content: "NEW-QUESTION-4" },
         ]);
         const probe = probeIncrResend({ gate: baseGate(), bodyText: bodyA, gateOn: true });
