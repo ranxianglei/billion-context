@@ -539,7 +539,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
 // rebuilt ledger rows. Its #8351 guarantees (toolCallId family split,
 // single-vs-split shape) live on there.
 
-export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
+export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number; preserveRids?: readonly number[] }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
     // log gets a fresh rid — dense from 1 over ADDRESSABLE messages, strictly
@@ -677,20 +677,54 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     }
     const matchedPrev = new Set<number>();
     for (const i of spinePrev.values()) matchedPrev.add(i);
+    // #9076 case-2: the client's incremental-resend anchor names ONE live res
+    // row (the session's lastAnchorRid, or the ledger's last res row the next
+    // save() will issue). A fold that D-retires such a row leaves the client's
+    // anchor pointing at a vanished res row → the next incremental-resend probe
+    // hard-fails ("anchor rid N is not a res row") with no client-side recovery
+    // (the client keeps resending the same dead anchor). So a fold never retires
+    // a preserved row: it is force-matched (excluded from every D-run) and any
+    // D-run spanning it is split around it. Only the compress fold (fold:true)
+    // passes preserveRids; the reanchor path force-retires wholesale and never
+    // sets them.
+    const preserveRids = opts?.preserveRids ?? [];
+    const preserveSet = new Set(preserveRids);
+    // Force-match every preserved row so it is excluded from every D-run in
+    // index order (D retires by idxOf(start)..idxOf(end); a matched row breaks
+    // the runs around it and is never inside a D range's index span).
+    for (let pi = 0; pi < prev.length; pi++) {
+        const pr = prev[pi].rid;
+        if (pr !== undefined && preserveSet.has(pr)) matchedPrev.add(pi);
+    }
     const ops: EgressOp[] = [];
     let runStart: EgressViewRow | null = null;
     let runEnd: EgressViewRow | null = null;
+    const flushRun = (): void => {
+        if (runStart === null) return;
+        const s = runStart.rid!;
+        const e = runEnd!.rid!;
+        // By-value safety net: split [s, e] around every preserved rid strictly
+        // inside so no D range covers a preserved row even if rid order and
+        // index order disagree.
+        const inner = preserveRids.filter((p) => p > s && p < e).sort((a, b) => a - b);
+        let lo = s;
+        for (const p of inner) {
+            if (lo <= p - 1) ops.push({ type: "D", start: lo, end: p - 1 });
+            lo = p + 1;
+        }
+        if (lo <= e) ops.push({ type: "D", start: lo, end: e });
+        runStart = runEnd = null;
+    };
     for (let i = 0; i < prev.length; i++) {
         const r = prev[i];
         if (!matchedPrev.has(i)) {
             if (runStart === null) runStart = r;
             runEnd = r;
         } else if (runStart !== null) {
-            ops.push({ type: "D", start: runStart.rid!, end: runEnd!.rid! });
-            runStart = runEnd = null;
+            flushRun();
         }
     }
-    if (runStart !== null) ops.push({ type: "D", start: runStart.rid!, end: runEnd!.rid! });
+    flushRun();
     for (let j = 0; j < next.length; j++) {
         const r = next[j];
         const pi = spinePrev.get(j);

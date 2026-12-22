@@ -417,3 +417,59 @@ test("E: post-fold full-list resend anchors (no permanent h_, no 'reanchor next 
         closeStore(store, dir, null);
     }
 });
+// #9076 case-2: a fold must never D-retire the res row the client's incremental
+// resend is anchored to (the session's lastAnchorRid). Pre-fix the fold retired
+// it -> the client's anchor pointed at a vanished res row -> the next incremental
+// resend hard-failed (anchor rid N is not a res row) with no client-side recovery.
+test("F: #9076 case-2 - the fold preserves the anchored res row (lastAnchorRid)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "c6-9076-"));
+    const store = openStore(dir);
+    let db: Db | null = null;
+    const vd = () => { if (db === null) db = openSqliteDatabase(join(dir, "index.db")).db; return db; };
+    try {
+        const sid = "c6-9076-case2";
+        const ctx = makeCtx(sid);
+        ctx.session.metadata["egressAuthority"] = true;
+        const ustore = () => store.egressOpLogStore();
+        const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
+        assert.equal(row1.length, 81, "system + 80");
+        await store.writeNow(persistable(ctx, ctx.messages));
+        const anchorRid = 30;
+        store.setSessionExt(sid, "egress:lastAnchorRid", anchorRid);
+        const view0 = ustore()!.egressStateView(sid);
+        const conv0 = view0.filter((r) => r.type !== "system" && (ctx.session.state.messageRefs.byRaw["r" + r.rid] !== undefined || r.type === "acp_summary"));
+        ctx.messages = stampFlowNumbers(rebuildCoreFromLog(conv0)!, conv0) as unknown as CoreMessage[];
+        const res = applyRanges(SPEC(), ctx);
+        assert.equal(res.outcome, "applied", "real fold expected: " + (res.text ?? "").slice(0, 200));
+        const folded = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" }).messages;
+        recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true, readAnchorRid: (s) => store.getSessionExt(s, "egress:lastAnchorRid") as number | undefined });
+        const view = egressStateView(vd(), sid);
+        const anchored = view.find((r) => r.rid === anchorRid);
+        assert.ok(anchored, "anchored res row rid " + anchorRid + " SURVIVES the fold (pre-fix: D-retired -> permanent stale-anchor 500)");
+        assert.equal(anchored!.rid, anchorRid, "the preserved row keeps its rid (the client's anchor resolves to a live row)");
+        const dir2 = mkdtempSync(join(tmpdir(), "c6-9076-ctl-"));
+        const store2 = openStore(dir2);
+        let db2: Db | null = null;
+        const vd2 = () => { if (db2 === null) db2 = openSqliteDatabase(join(dir2, "index.db")).db; return db2; };
+        try {
+            const sid2 = "c6-9076-ctl";
+            const ctx2 = makeCtx(sid2);
+            ctx2.session.metadata["egressAuthority"] = true;
+            const u2 = () => store2.egressOpLogStore();
+            const row1b = recordEgressTurn({ store: u2()!, sessionId: sid2, prev: undefined, conversation: ctx2.messages, systemText: "sys", nowMs: 1_000_000 });
+            await store2.writeNow(persistable(ctx2, ctx2.messages));
+            const view0b = u2()!.egressStateView(sid2);
+            const conv0b = view0b.filter((r) => r.type !== "system" && (ctx2.session.state.messageRefs.byRaw["r" + r.rid] !== undefined || r.type === "acp_summary"));
+            ctx2.messages = stampFlowNumbers(rebuildCoreFromLog(conv0b)!, conv0b) as unknown as CoreMessage[];
+            applyRanges(SPEC(), ctx2);
+            const folded2 = ctx2.core.processTurn({ messages: ctx2.messages, state: ctx2.session.state, config: ctx2.config, tokenCount: 6000, tokenCountSource: "usage" }).messages;
+            recordEgressTurn({ store: u2()!, sessionId: sid2, prev: row1b, conversation: folded2, systemText: "sys", nowMs: 1_005_000, fold: true });
+            const view2 = egressStateView(vd2(), sid2);
+            assert.ok(!view2.find((r) => r.rid === anchorRid), "control: WITHOUT the resolver the fold retires rid 30 (old behavior)");
+        } finally {
+            closeStore(store2, dir2, db2);
+        }
+    } finally {
+        closeStore(store, dir, db);
+    }
+});

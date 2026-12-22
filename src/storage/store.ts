@@ -4866,6 +4866,21 @@ export class UnifiedStore {
         return row === undefined ? undefined : JSON.parse(row.value_json);
     }
 
+    /** #9076 case-2: the EgressOpLogStore.readAnchorRid resolver — the last
+     *  anchor rid the server issued for this session (session_ext
+     *  egress:lastAnchorRid, written by save()). The compress fold must never
+     *  D-retire this row. Undefined when absent (pre-fix session / best-effort
+     *  write failed) — the fold then retires freely (old behavior). Kept here
+     *  (storage layer) so egress-record stays free of any server-layer import. */
+    readAnchorRid(sessionId: string): number | undefined {
+        try {
+            const v = this.getSessionExt(sessionId, "egress:lastAnchorRid");
+            return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined;
+        } catch {
+            return undefined;
+        }
+    }
+
     listSessionExt(sessionId: string): { key: string; value: unknown; updatedAt: number }[] {
         validateExtKey(sessionId, "session id");
         return (

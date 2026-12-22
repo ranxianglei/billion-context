@@ -684,6 +684,15 @@ export interface EgressOpLogStore {
      *  tail onto a parent row past the fork). Optional: a shim without it keeps
      *  running (the cap no-ops); the production UnifiedStore implements it. */
     getEgressBaseRid?(sessionId: string): number | null;
+    /** #9076 case-2: resolve the last anchor rid the server ISSUED for this
+     *  session (the client's live incremental-resend cut point). The compress
+     *  fold must never D-retire this row — a fold that retires the anchored res
+     *  row leaves the client's anchor pointing at a vanished row and the next
+     *  incremental resend hard-fails with no client-side recovery. Optional: a
+     *  shim without it (or a pre-fix session with no persisted anchor) lets the
+     *  fold retire freely (old behavior). The production host wires this to
+     *  readLastAnchorRid (session_ext egress:lastAnchorRid). */
+    readAnchorRid?(sessionId: string): number | undefined;
 }
 
 /** Input to EgressOpLogStore.ensureEgressIdentity — the column mapping the
@@ -1172,6 +1181,11 @@ export function recordEgressTurn(args: {
         ledger: EgressBlockLedgerInput | undefined;
         projected: EgressViewRow[];
     }) => void;
+    /** #9076 case-2: override the anchor resolver used by the compress fold
+     *  (defaults to store.readAnchorRid). Tests pass an explicit resolver; the
+     *  production host relies on UnifiedStore.readAnchorRid. Undefined → the
+     *  fold retires freely (old behavior). */
+    readAnchorRid?: (sessionId: string) => number | undefined;
 }): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
@@ -1253,8 +1267,28 @@ export function recordEgressTurn(args: {
     // ledger seed rows; like the compress fold it binds by rid alone with no
     // fork cutoff (the ack watermark lags a raw-client resend that never acks).
     const matchCutoffRid = (args.fold === true || args.incrementalResend === true) ? undefined : (store.getEgressBaseRid?.(sessionId) ?? undefined);
+    // #9076 case-2: a fold never retires (a) the last anchor the server issued
+    // (lastAnchorRid, persisted by save()) nor (b) the ledger's last live res
+    // row — the row the NEXT save() names as the anchor. Retiring either leaves
+    // the client holding an anchor to a dead row → a permanent "not a res row"
+    // 500: the fold retires the row before save() can re-anchor it, and every
+    // retry re-sends the same dead anchor. Only the fold path (useDiff via
+    // fold:true) can emit D; the reanchor path force-retires wholesale and is
+    // never pinned.
+    const preserveRids: number[] = [];
+    if (args.fold === true && !reanchor) {
+        const anchorRid = (args.readAnchorRid ?? store.readAnchorRid)?.(sessionId);
+        if (anchorRid !== undefined) preserveRids.push(anchorRid);
+        // The last live res row in view (pos) order = the next anchor candidate
+        // (save()'s rescan names the ledger's last res row by position).
+        let lastResRow: EgressViewRow | undefined;
+        for (const r of prev) {
+            if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) lastResRow = r;
+        }
+        if (lastResRow !== undefined && !preserveRids.includes(lastResRow.rid!)) preserveRids.push(lastResRow.rid!);
+    }
     const ops = useDiff
-        ? diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor, matchCutoffRid })
+        ? diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor, matchCutoffRid, preserveRids })
         : upsertEgressRows(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { matchCutoffRid });
     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
     // anchor guard. A declared chain turn whose record diff would rewrite or
