@@ -226,9 +226,9 @@ function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: 
             if (hit.direction !== undefined && row.direction !== undefined && hit.direction !== row.direction) continue;
             // #8908: ONLY a res echo is absorbed here. A req row coming back
             // (including a legacy h_→r<rid> id migration) is a real event the
-            // diff must handle (a U op, exempted by isServerIdMigrationU) — not
-            // an echo to swallow. Absorbing req rows would erase the migration U
-            // and break the #8781 convergence guarantee.
+            // diff must handle (a U op, exempted by isIdRemintU — any id-only
+            // change, #9013) — not an echo to swallow. Absorbing req rows would
+            // erase the migration U and break the #8781 convergence guarantee.
             if (row.direction !== "res") continue;
             if (!egressEchoContentEq(hit.bytes, row.bytes)) continue;
             row.rid = hit.rid;
@@ -305,11 +305,12 @@ function assertEgressOpsInvariants(
     // diff-produced U ops (the unconditional drop is gone), so this gate rejects
     // a non-system U before anything is written. Record-only lanes skip this gate
     // and record the U. Restores the check #8767 removed.
-    // Exemption: a PURE h_→r<rid> id migration (isServerIdMigrationU — bytes
-    // identical apart from the server-managed id field) is NOT content drift.
-    // The chain guard below already exempts it (#8781); this gate must agree or
-    // a legacy idless row re-stamped after the upgrade would 500 in a permanent
-    // loop — the client's faithful resend re-mints the same migration every turn.
+    // Exemption: an id-only change (bytes identical apart from the
+    // server-managed id field) is NOT content drift. isServerIdMigrationU
+    // covers placeholder/""→r<rid>; the general isIdRemintU (#9013) below
+    // covers ANY id-only change (incl. residual h_→r<rid>). Without these a
+    // faithful client resend re-mints the same id change every turn → permanent
+    // 500 loop.
     // Exemption #8921 (SOURCE-based): a U on a ledger row the KERNEL's own
     // emergency-truncation latch declared it clipped (truncatedRids). When the
     // context crosses the truncation threshold, kernel truncateLargeToolOutputs
@@ -542,9 +543,9 @@ export function buildEgressViewRows(
         const declaredDir = egressDeclaredDirection(text);
         // Owner directive 2026-12-19 (#8908): ONLY a res row's bytes id is
         // canonicalized to `r<rid>` (a res row's identity is its rid, never a
-        // content hash). A req row keeps the id the client/kernel gave it — a
-        // legacy h_ fingerprint must survive so the #8781 h_→r<rid> id
-        // migration still records as a U (exempted, not faulted).
+        // content hash). A req row keeps the id the client/kernel gave it.
+        // (h_ retired: a residual req-row h_ is no longer preserved for a
+        // migration U — an id-only h_→r<rid> change is exempt via isIdRemintU.)
         if (declaredRid !== undefined && msgid === "" && !m.orphan && declaredDir === "res") {
             (record as { id?: unknown }).id = `r${declaredRid}`;
         }
@@ -732,22 +733,17 @@ export function sanitizeEgressIdentityMetadata(metadata: Record<string, unknown>
  *  carries its record-time tag while the client's resend rides the clean
  *  wire, so a leading-tag asymmetry is server metadata, never drift (same
  *  rule the swap layer's egressRowsEquivalent applies). */
-// fix-2 (#8856 dual-review, HIGH-#2): a migration id may carry the `#pN`
-// part suffix of a multi-part split element — store.ts persists that form
-// (EGRESS_MINTED_PIN_ID_RE accepts `#p\d+`). The shared EGRESS_H_ROOT_RE /
-// EGRESS_R_ROOT_RE are base-shape only and are relied on with that narrower
-// meaning at six other call sites, so accept the part form here instead of
-// widening the shared regexes. Without this a legitimate h_…#p1 → r<rid>#p1
-// migration is not exempted and the armed U check faults 500 on every resend.
-const MIGRATION_H_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?(?:#p\d+)?$/;
+// #pN part suffix: a migration id may carry the `#pN` suffix of a multi-part
+// split element — store.ts persists that form (EGRESS_MINTED_PIN_ID_RE
+// accepts `#p\d+`). The shared EGRESS_H_ROOT_RE / EGRESS_R_ROOT_RE are
+// base-shape only and are relied on with that narrower meaning at six other
+// call sites, so accept the part form here instead of widening them.
 const MIGRATION_R_ID_RE = /^r[1-9]\d*(?:#p\d+)?$/;
-// #8781: on the egress plane the kernel used to mint the transient flow
-// placeholder (`acp_flow`) instead of an h_ content hash, and that placeholder
-// migrates to the flow row id r<rid> exactly like a legacy h_ row. Accept the
-// `#pN` part suffix here (same reason as MIGRATION_H_ID_RE above) so a
-// multi-part placeholder row is exempt too; the base FLOW_PLACEHOLDER_RE has
-// no #pN arm. #8949: legacy — post-retirement rows carry "" or r<rid>; the arm
-// stays for placeholder-era ledger rows (see isServerIdMigrationU).
+// #8781/#8949: the transient flow placeholder (`acp_flow`) migrates to the
+// flow row id r<rid>; accept the `#pN` part suffix so a multi-part placeholder
+// row is exempt too (the base FLOW_PLACEHOLDER_RE has no #pN arm). Legacy —
+// post-retirement rows carry "" or r<rid>; the arm stays for placeholder-era
+// ledger rows (see isServerIdMigrationU).
 const MIGRATION_PLACEHOLDER_ID_RE = /^acp_flow(?:_\d+)?(?:#p\d+)?$/;
 
 function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
@@ -765,17 +761,13 @@ function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[]): boo
     if (typeof oldObj !== "object" || oldObj === null || typeof newObj !== "object" || newObj === null) return false;
     const oldId = (oldObj as { id?: unknown }).id;
     const newId = (newObj as { id?: unknown }).id;
-    // #8781: the old id may be a kernel h_ content hash (legacy rows) OR a
-    // transient flow placeholder (`acp_flow*`) recorded before the rewrite —
-    // BOTH are server-minted identities migrating to the flow row id r<rid>.
-    // A placeholder→rid rewrite is the same identity unification #8781 mandates,
-    // so it must be exempt exactly like h_→rid; otherwise a placeholder-era row
-    // faults every armed turn after it (permanent 500, no self-heal).
-    // #8949: "" (the post-retirement birth handle, where the placeholder used
-    // to sit) gets the same exemption — a ""→r<rid> change is a row receiving
-    // its server identity for the first time, the same identity-only change
-    // class; without it a leaked ""-era row faults every armed turn after it.
-    if (typeof oldId !== "string" || (oldId !== "" && !MIGRATION_H_ID_RE.test(oldId) && !MIGRATION_PLACEHOLDER_ID_RE.test(oldId))) return false;
+    // The old id may be a transient flow placeholder (`acp_flow*`) recorded
+    // before the rewrite, or "" (the post-retirement birth handle) — both are
+    // server-minted identities migrating to the flow row id r<rid>, an
+    // identity-only change class that must not fault. (h_ is retired: a
+    // residual h_→r<rid> id-only change is still exempt, but via the general
+    // isIdRemintU (#9013) below, which covers ANY id-only change.)
+    if (typeof oldId !== "string" || (oldId !== "" && !MIGRATION_PLACEHOLDER_ID_RE.test(oldId))) return false;
     if (typeof newId !== "string" || !MIGRATION_R_ID_RE.test(newId)) return false;
     const oldRest = { ...(oldObj as Record<string, unknown>) };
     const newRest = { ...(newObj as Record<string, unknown>) };
@@ -848,8 +840,9 @@ function isKernelTruncationU(op: EgressOp, truncatedRids: ReadonlySet<number> | 
 // them (a chain-declaring resend against a tagged ledger would otherwise
 // fault 400 on every echoed row). #9013: the ledger row is found by rid —
 // the rid IS the address (the retired msgid-equality check guarded a U's
-// msgid column that no longer exists; an id change is isServerIdMigrationU's
-// business or a genuine fault, and the content check below decides). 
+// msgid column that no longer exists; an id change is isIdRemintU's business
+// (the general id-only-change rule, #9013) or a genuine fault, and the content
+// check below decides). 
 // Unparseable bytes are NOT exempt (egressRecordBytesContentEq returns
 // false) — a corrupt resend still faults loudly.
 export function isTagOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
@@ -1302,7 +1295,7 @@ export function recordEgressTurn(args: {
     // to keep it from tripping the armed U-check. Real content drift is NOT
     // dropped: it reaches the armed gate (throw) or record-only (written), per
     // ruling ①. A pure h_→r<rid> id migration is also not content-equal, so it
-    // survives to the armed gate, where isServerIdMigrationU exempts it.
+    // survives to the armed gate, where isIdRemintU exempts it (#9013).
     ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
     // #8856 (owner ruling 2026-12-18): mint the citation tag into the batch's
     // recorded bytes and assert the owner's two invariants BEFORE any write —
