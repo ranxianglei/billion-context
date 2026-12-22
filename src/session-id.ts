@@ -655,7 +655,11 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  * Responses branch. Clients without these headers (older Claude Code, other
  * agents, curl) are untouched.
  */
-const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive agent"] as const;
+const MAIN_SYSTEM_PREFIXES = [
+    "You are Claude Code",
+    "You are an interactive agent",
+    "You are an agent working with the user toward their goals",
+] as const;
 
 // #5724a: system-text tail that identifies the Claude Agent SDK / VS Code
 // harness family's "You are Claude Code…" opening. NOT subagent-exclusive:
@@ -675,14 +679,19 @@ const CLAUDE_AGENT_SDK_SYSTEM_TAIL = "running within the Claude Agent SDK";
  *  `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` is set (bili's launcher sets it, see
  *  the `extras` on the claude preset in src/launcher.ts). Version floor
  *  corrected 2026-12-05 by capture: 2.1.247 sends no such header even with
- *  that env on; `docs/client-session-ids.md` pins 2.1.330. Validated against
- *  the observed set; undefined when absent or unknown so callers keep the
- *  legacy agent-id/system-prefix path byte-for-byte. */
-const CLAUDE_REQUEST_CLASSES = ["main", "subagent", "workflow", "compaction", "auxiliary", "side_reply"] as const;
+ *  that env on; `docs/client-session-ids.md` pins 2.1.330. On a 1p base URL the
+ *  twin `x-claude-1p-request-class` carries the same declaration (#5724 CC
+ *  2.1.308+ SDK field capture, which also observed `blocking-subagent`).
+ *  Validated against the observed set; undefined when absent or unknown so
+ *  callers keep the legacy agent-id/system-prefix path byte-for-byte. */
+const CLAUDE_REQUEST_CLASSES = ["main", "subagent", "blocking-subagent", "workflow", "compaction", "auxiliary", "side_reply"] as const;
 
 export function claudeRequestClassOf(headers: Record<string, string | string[] | undefined>): string | undefined {
-    const raw = headers["x-claude-code-request-class"];
-    const v = typeof raw === "string" ? raw.trim() : "";
+    const pick = (raw: unknown): string => (typeof raw === "string" ? raw.trim() : "");
+    const main = pick(headers["x-claude-code-request-class"]);
+    // The main header, when present, shadows the 1p twin: one request declares
+    // its class once, and the gateway-facing header is authoritative.
+    const v = main !== "" ? main : pick(headers["x-claude-1p-request-class"]);
     return v !== "" && (CLAUDE_REQUEST_CLASSES as readonly string[]).includes(v) ? v : undefined;
 }
 
@@ -698,14 +707,15 @@ export function claudeSubagentAgentId(
     const agentId = typeof agent === "string" && agent.trim().length > 0 ? agent.trim() : undefined;
     const parentId = typeof parent === "string" && parent.trim().length > 0 ? parent.trim() : undefined;
     if (agentId === undefined && parentId === undefined) return undefined;
-    // #7439: an explicit client-side task label (x-claude-code-request-class,
-    // gated on CLAUDE_CODE_GATEWAY_HINT_HEADERS) overrides the system-prefix
-    // heuristic. Strictly additive: "subagent" forces the split even when the
-    // system text looks main-like; "main" suppresses it; an absent label keeps
-    // the legacy path below byte-for-byte. The unique id is still
-    // agentId ?? parentId (no lane-token threading).
+    // #7439/#5724: an explicit client-side task label (x-claude-code-request-class
+    // + x-claude-1p-request-class twin, gated on CLAUDE_CODE_GATEWAY_HINT_HEADERS)
+    // overrides the system-prefix heuristic. Strictly additive:
+    // "subagent"/"blocking-subagent" force the split even when the system text
+    // looks main-like; "main" suppresses it; an absent label keeps the legacy
+    // path below byte-for-byte. The unique id is still agentId ?? parentId (no
+    // lane-token threading).
     const reqClass = claudeRequestClassOf(headers);
-    if (reqClass === "subagent") return agentId ?? parentId;
+    if (reqClass === "subagent" || reqClass === "blocking-subagent") return agentId ?? parentId;
     if (reqClass === "main") return undefined;
     // #5724a: the shared SDK/VS Code harness opening (the tail below) is sent
     // by the parent AND every subagent alike (#4352 field shape), so it does
