@@ -149,6 +149,22 @@ function resolveAnchorIndexByRid(
     return resolveAnchorIndex(st, sessionId, view, msgid);
 }
 
+/** Walk an egress view in view order and return the last non-system `req`
+ *  row's rid (0 when none). KDD #27 (#8718 / #8908): never take max(rid) — a
+ *  fold carrier or mid-view insert carries a higher rid at an earlier view
+ *  position, and anchoring on it moves the fork cutoff mid-conversation and
+ *  forces every subsequent row to re-mint. */
+export function lastReqRidInView(
+    view: readonly { msgid: string; rid?: number; direction?: "req" | "res" }[],
+): number {
+    for (let i = view.length - 1; i >= 0; i--) {
+        const r = view[i]!;
+        if (r.msgid === "egress-system" || r.direction === "res") continue;
+        if (typeof r.rid === "number" && r.rid > 0) return r.rid;
+    }
+    return 0;
+}
+
 /** #8908: the ack anchor is the last CLIENT cell (direction "req"), NEVER a
  *  transient reply row (direction "res"). Reply rows are server-capture
  *  artifacts that a compress fold retires (they are not part of the client's
@@ -160,27 +176,22 @@ export function currentBaseRid(sessionId: string): number {
     if (!st) return 0;
     let view: readonly { msgid: string; rid?: number; direction?: "req" | "res" }[];
     try { view = st.egressStateView(sessionId); } catch (err) { if (err instanceof EgressFullTableLoadError) throw err; return 0; }
-    const rows = view.filter((r) => r.msgid !== "egress-system" && r.direction !== "res");
-    let baseRid = 0;
-    for (let i = rows.length - 1; i >= 0; i--) {
-        const r = rows[i]!;
-        if (typeof r.rid === "number" && r.rid > 0) { baseRid = r.rid; break; }
-    }
-    return baseRid;
+    return lastReqRidInView(view);
 }
 
 /** Build the ack (`x-bili-ack: <base_rid>`) the client echoes back as its
  *  next anchor. #8970: with deferred req booking this turn's rows are NOT in
- *  the live view yet — they land at the res-done flush. The ack candidate is
- *  the max of the live view's last req rid and the pending batch's last req
- *  rid; without the pending term the ack never advances, the client's next
- *  append anchors a stale rid, and a fold retiring that rid makes the session
- *  unreanchorable. #8753 ①: persist the base on every successful ack — the
+ *  the live view yet — they land at the res-done flush. When the caller passes
+ *  the pending batch's projected last req rid (view order, NOT max(op.rid)),
+ *  use it directly rather than max-ing with an unflushed view; otherwise walk
+ *  the live view. #8753 ①: persist the base on every successful ack — the
  *  stored column (sessions.egress_base_rid) is the single source of truth. */
-export function buildAck(sessionId: string, pendingMaxRid?: number): string | undefined {
+export function buildAck(sessionId: string, pendingBaseRid?: number): string | undefined {
     const st = getStore()?.egressOpLogStore();
     if (!st) return undefined;
-    const baseRid = Math.max(currentBaseRid(sessionId), pendingMaxRid ?? 0);
+    const baseRid = pendingBaseRid !== undefined && pendingBaseRid > 0
+        ? pendingBaseRid
+        : currentBaseRid(sessionId);
     if (baseRid <= 0) return undefined;
     try {
         st.setEgressBaseRid(sessionId, baseRid);
