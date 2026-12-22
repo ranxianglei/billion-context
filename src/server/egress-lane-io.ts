@@ -452,6 +452,20 @@ export function resolveEgressAuthority(args: {
     });
     const base = rebuildCoreFromLog(swapBaseView) ?? [];
     if (base.length === 0 || !egressAuthorityProbe(base, core, sessionId, log)) {
+        // 2026-12-22 (rule 0 — owner ruling "eg mode: failure is failure";
+        // "a3 不要回退，eg 模式不能回退到其他模式"): in eg mode a probe failure
+        // (client echo reordered OR the view failed to rebuild) is a LOUD fault —
+        // the turn fails, the flow is NOT advanced, and we NEVER fall back to
+        // legacy client bytes. The non-eg best-effort degrade below (serve client
+        // bytes, re-attempt next turn) is retained ONLY outside eg mode. NO
+        // egressFlowUnreadable latch here: a probe failure is a per-turn
+        // divergence (the flow itself is healthy and a later conforming turn can
+        // still swap), unlike the "no healthy flow point" case above, which is
+        // whole-flow-unreadable and latches for an operator reset.
+        if (egressPlaneGateOn()) {
+            log("error", `[${sessionId}] egress-authority: probe/rebuild failed — flow NOT advanced; eg mode refuses the legacy fallback (turn fails; a later turn re-attempts if the client echo converges)`);
+            throw new EgressAuthorityRejectError(`egress-authority: session ${sessionId} conversation flow failed the probe (reordered echo or unrebuildable view) — eg mode refuses to fall back to legacy bytes`);
+        }
         if (base.length > 0) {
             log("warn", `[${sessionId}] egress-authority: probe failed — flow NOT advanced this turn; legacy bytes served (re-attempts next turn)`);
         }
