@@ -210,10 +210,14 @@ test("unit #4288 band: payload above the fold target but below the window + 429 
     const config = defaultConfig(20_000, { preserveRecentMessages: 0, preserveRecentTokens: 0 });
     session.stats.lastInputTokens = 300_000;
     session.stats.lastInputTokensSource = "usage";
+    // #9062: block coverage keys on the rid interval (CoreMessage.ledgerSeq);
+    // production feeds preflight stamped messages (server.ts stampedMsgs), so the
+    // fixture stamps too — an unstamped message yields an empty coverage interval
+    // and the fold's covered span renders no text, so the fold is never nominated.
     const messages: CoreMessage[] = [
-        { id: "first", role: "user", contentType: "text", text: "Keep the task goal." },
-        { id: "large", role: "assistant", contentType: "text", text: "FILLER_".repeat(7000) },
-        { id: "last", role: "user", contentType: "text", text: "Continue the task." },
+        { id: "first", role: "user", contentType: "text", text: "Keep the task goal.", ledgerSeq: 1 },
+        { id: "large", role: "assistant", contentType: "text", text: "FILLER_".repeat(7000), ledgerSeq: 2 },
+        { id: "last", role: "user", contentType: "text", text: "Continue the task.", ledgerSeq: 3 },
     ];
     try {
         const result = await preflightCompress(
