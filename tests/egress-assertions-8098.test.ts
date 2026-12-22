@@ -336,13 +336,13 @@ test("a PURE h_→r<rid> id migration U on an armed lane is exempt — no perman
     // the server-issued r<rid> — bytes identical apart from the id field. This
     // is a PURE id migration (#8781 owner ruling), not content drift.
     //
-    // The armed U check must exempt it (isServerIdMigrationU — the SAME
+    // The armed U check must exempt it (isIdRemintU — the SAME
     // exemption the chain guard below uses). Without it, the client's faithful
     // resend re-mints this migration U every turn and the gate rejects it
     // before anything is written: a permanent 500 loop on a legacy idless row
     // that can never converge. Ruling ① still WRITES the migration U.
     const t2 = turn(st, sid, [M("r1", TAG(1) + "legacy body", "assistant")], { armed: true });
-    assert.ok(t2.length >= 1, "turn 2 records without faulting — the migration U is exempted by isServerIdMigrationU");
+    assert.ok(t2.length >= 1, "turn 2 records without faulting — the migration U is exempted by isIdRemintU");
     const u = uRows(dbOf(st), sid);
     assert.ok(u.some((r) => r.rid === 1), "the migration U is WRITTEN on rid 1 (ruling ①), not faulted, not dropped");
 });
@@ -358,11 +358,11 @@ test("a PURE h_…#p1 → r<rid>#p1 PART id migration U on an armed lane is exem
     assert.ok(t1.length >= 1, "turn 1 records the legacy h_ part row");
     // Turn 2: the SAME part row after stampEgressRids rewrote h_<hex>#p1 to the
     // server-issued r<rid>#p1 — bytes identical apart from the id field. The
-    // migration exemption must accept the #p1 part suffix (MIGRATION_H_ID_RE /
-    // MIGRATION_R_ID_RE), else the armed U check faults 500 on every resend of a
+    // migration exemption (isIdRemintU — a pure id change) must accept the #p1
+    // part suffix, else the armed U check faults 500 on every resend of a
     // faithful legacy client that can never converge.
     const t2 = turn(st, sid, [M("r1#p1", TAG(1) + "legacy part body", "assistant")], { armed: true });
-    assert.ok(t2.length >= 1, "turn 2 records without faulting — the part migration U is exempted by isServerIdMigrationU");
+    assert.ok(t2.length >= 1, "turn 2 records without faulting — the part migration U is exempted by isIdRemintU");
     const u = uRows(dbOf(st), sid);
     assert.ok(u.some((r) => r.rid === 1), "the part migration U is WRITTEN on rid 1 (ruling ①), not faulted");
 });
