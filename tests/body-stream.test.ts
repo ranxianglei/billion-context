@@ -284,6 +284,52 @@ test("resolveLastAnchor rejects rid < 1 (rid=0)", () => {
         "rid=0 is rejected");
 });
 
+test("StreamTagScanner anchor candidates + resolveLastAnchor: anchor-fragment fuzz", () => {
+    // #9071 review (nit 4): the res-tag parity fuzz went away with the parser.
+    // Restore fuzz coverage on the anchor path: bodies stitched from anchor-like
+    // fragments (well-formed + malformed close tag + rid=0 + truncated + res-tags
+    // + filler) must (1) record a StreamTagScanner candidate at exactly every
+    // "<bili-anchor" byte offset an indexOf scan finds, and (2) let
+    // resolveLastAnchor run without crashing and return only well-formed anchors
+    // (rid >= 1, safe integer) or null/[].
+    const OPEN = "<bili-anchor";
+    const Q = String.fromCharCode(34);
+    const well = (rid: number) => OPEN + " rid=" + Q + rid + Q + "></bili-anchor>";
+    const frag = (rand: () => number): string => {
+        switch (Math.floor(rand() * 6)) {
+            case 0: return well(1 + Math.floor(rand() * 50));
+            case 1: return OPEN + " rid=" + Q + Math.floor(rand() * 50) + Q + "></wrongclose>";
+            case 2: return well(0);
+            case 3: return OPEN + " rid=" + Q + Math.floor(rand() * 50);
+            case 4: return "<acp dir=" + Q + "res" + Q + " tokens=" + Q + "1" + Q + " type=" + Q + "text" + Q + ">m0001</acp>";
+            default: return "y".repeat(1 + Math.floor(rand() * 40));
+        }
+    };
+    for (let seed = 1; seed <= 4000; seed++) {
+        const rand = rng(seed * 7919);
+        let body = "";
+        const n = Math.floor(rand() * 6);
+        for (let i = 0; i < n; i++) body += frag(rand);
+        const bytes = Buffer.from(body, "utf8");
+        const ts = new StreamTagScanner();
+        feedAll(ts, body, 1 + Math.floor(rand() * 24));
+        // (1) candidate byte offsets == every "<bili-anchor" occurrence.
+        const expected: number[] = [];
+        for (let p = body.indexOf(OPEN); p >= 0; p = body.indexOf(OPEN, p + 1)) {
+            expected.push(Buffer.byteLength(body.slice(0, p)));
+        }
+        assert.deepEqual(ts.anchorCandidates, expected, "seed " + seed + ": candidate positions for " + JSON.stringify(body));
+        // (2) resolveLastAnchor: no crash; only well-formed anchors or null/[].
+        const readWin = (off: number, len: number) => bytes.subarray(off, Math.min(off + len, bytes.length));
+        const resolved = resolveLastAnchor(ts.anchorCandidates, bytes.length, readWin);
+        if (resolved !== null) {
+            for (const a of resolved) {
+                assert.ok(Number.isSafeInteger(a.rid) && a.rid >= 1, "seed " + seed + ": rid well-formed for " + JSON.stringify(body));
+            }
+        }
+    }
+});
+
 test("StreamArtifactSeed === artifactSeedHit (fuzz)", () => {
     const Q = String.fromCharCode(34);
     const frags = [

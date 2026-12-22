@@ -328,6 +328,33 @@ test("blocked tag after activation: scan view nulls, probe nulls, materialize fa
     streamed.dispose();
 });
 
+test("readable malformed anchor (close-tag mismatch) in a server-reply element: V_SKIP, never slides", async () => {
+    // #9071 review (finding 2): verdictForAnchor's close-tag-mismatch V_SKIP
+    // branch had no controller-level coverage - deleting the check kept the whole
+    // suite green. A fully readable anchor whose close tag is NOT </bili-anchor>
+    // must be skipped: it never becomes the slide target. The candidate sits in a
+    // server-reply element (the only place a slide can trigger), so if the
+    // close-tag check were removed the anchor would resolve V_TAG and the body
+    // would slide - this asserts full retention, giving the check teeth.
+    const Q = String.fromCharCode(34);
+    const malformed = "<bili-anchor rid=" + Q + "8" + Q + "></not-the-close-tag>";
+    const bodyStr = openaiBody([
+        { role: "system", content: "SYS" },
+        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "assistant", content: malformed },
+        { role: "user", content: "third" },
+    ]);
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
+    assert.equal(streamed.residentBytes, streamed.decompressedBytes,
+        "V_SKIP anchor never slides -> full retention");
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({}));
+    assert.equal(probe, null, "probe null (malformed close tag is not armed)");
+    const legacy = probeIncrResend({ gate: baseGate({}), bodyText: bodyStr, gateOn: true });
+    assert.equal(legacy, null, "legacy probe agrees (no well-formed anchor)");
+    streamed.dispose();
+});
+
 test("prompt_cache_key activation: no conversation header, pck field arms the discard", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
