@@ -25,6 +25,8 @@
 import { strict as assert } from "node:assert";
 import test from "node:test";
 
+import { _headersForTest, ompIncrementalBeforeSend } from "../src/agent/omp-native.ts";
+import { opencodeV1EnvelopeBeforeSend } from "../src/agent/opencode-native.ts";
 import {
     PROTOCOL_HEADER_ALLOWLIST,
     inspectProtocolHeaders,
@@ -82,7 +84,6 @@ test("inspectProtocolHeaders rejects every legacy x-bili transport carrier", () 
     const carriers = [
         "x-bili-msg-ids",
         "x-bili-plugin-turn",
-        "x-bili-turn-id",
         "x-bili-msgid-mode",
     ];
     for (const carrier of carriers) {
@@ -102,8 +103,8 @@ test("inspectProtocolHeaders is case-insensitive and surfaces every offender", (
     // Header names are case-insensitive on the wire; the guard lowercases them.
     // A legacy carrier in any casing is still flagged under its lowercased name.
     assert.deepEqual(
-        inspectProtocolHeaders({ "X-Bili-Msg-Ids": "a", Accept: "*/*", "X-Bili-Turn-Id": "b" }),
-        ["x-bili-msg-ids", "x-bili-turn-id"],
+        inspectProtocolHeaders({ "X-Bili-Msg-Ids": "a", Accept: "*/*", "X-Bili-Plugin-Turn": "b" }),
+        ["x-bili-msg-ids", "x-bili-plugin-turn"],
     );
 });
 
@@ -140,6 +141,8 @@ test("allowlist keeps the consumed identity + plugin surfaces", () => {
         "x-bili-plugin",
         "x-bili-plugin-conversation",
         "x-bili-plugin-agent",
+        "x-bili-host-recovery-owner",
+        "x-bili-turn-id",
         "x-session-id",
         "x-session-affinity",
         "x-opencode-session",
@@ -183,11 +186,11 @@ test("inspectProtocolHeaders prefix tolerance does not widen the allowlist", () 
         inspectProtocolHeaders({
             "sec-fetch-mode": "cors",
             "x-stainless-arch": "arm64",
-            "x-bili-turn-id": "5",
+            "x-bili-plugin-turn": "5",
             "xsec-fetch-mode": "evil",
             "x-random-thing": "r",
         }),
-        ["x-bili-turn-id", "x-random-thing", "xsec-fetch-mode"],
+        ["x-bili-plugin-turn", "x-random-thing", "xsec-fetch-mode"],
     );
 });
 
@@ -380,4 +383,26 @@ test("inspectProtocolHeaders pf/zcode prefix tolerance does not over-widen", () 
         }),
         ["x-bili-pfl-count", "x-query-ids", "x-zcodely-thing"],
     );
+});
+
+test("the bundled omp and opencode V1 lanes pass with the headers they really send", async () => {
+    // Taken from the lanes instead of listed here: a header a lane starts to
+    // stamp without a matching allowlist entry has to fail this test.
+    const url = "http://127.0.0.1:1/bili/https://api.example.com/v1/chat/completions";
+    const lanes = [
+        { beforeSend: ompIncrementalBeforeSend, headers: _headersForTest(url), identity: { prompt_cache_key: "sess-omp" } },
+        { beforeSend: opencodeV1EnvelopeBeforeSend, headers: { "x-bili-plugin": "opencode", "x-bili-plugin-conversation": "sess-opencode" }, identity: {} },
+    ];
+    for (const lane of lanes) {
+        const init: RequestInit = {
+            method: "POST",
+            headers: { "content-type": "application/json", ...lane.headers },
+            body: JSON.stringify({ model: "test-model", messages: [{ role: "user", content: "hi" }], ...lane.identity }),
+        };
+        await lane.beforeSend(url, init);
+        const sent = Object.fromEntries(new Headers(init.headers));
+        assert.ok(sent["x-bili-turn-id"], "the lane converted the turn");
+        delete sent["x-bili-plugin-turn"]; // the marker divert in handle() consumes it before the guard runs
+        assert.deepEqual(inspectProtocolHeaders(sent), [], `${sent["x-bili-plugin"]} lane`);
+    }
 });
