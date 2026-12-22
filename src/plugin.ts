@@ -10,6 +10,8 @@ import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
+import { renderAnchorTag } from "./server/egress-anchor.js";
+import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
@@ -2923,6 +2925,34 @@ export async function handlePluginTool(
                     // kernel stamps it as ledgerSeq on every re-render — the record
                     // leg then binds the carrier by rid, retiring its msgid lookup.
                     syncCarrierRidsFromLedger(session, foldView);
+                    // #9076: the compress fold retires the ledger row the client's
+                    // incremental anchor points at, and the receipt below is the next
+                    // thing the client sees — so mint a fresh anchor ON the receipt and
+                    // persist it as the issued anchor. This deliberately breaks the
+                    // "an anchor is only ever written by save()" invariant
+                    // (handoff-response.ts): a fold happens mid-turn and the folding
+                    // turn never reaches save(), so without this the client keeps its
+                    // dead anchor and every resend 500s ("anchor rid N is not a res
+                    // row in the egress ledger"). The anchor rides the receipt text
+                    // (render-invisible HTML, "echoed never booked"); the client scans
+                    // tool-result elements for it (envelope-client findLastAnchorIndex).
+                    const liveResRows = foldView.filter(
+                        (row) => row.direction === "res" && typeof row.rid === "number" && row.rid >= 1,
+                    );
+                    if (liveResRows.length > 0) {
+                        const anchorRid = liveResRows[liveResRows.length - 1]!.rid as number;
+                        try {
+                            getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, anchorRid);
+                            toolResult.text = `${toolResult.text}\n${renderAnchorTag(anchorRid)}`;
+                        } catch (anchorErr) {
+                            // Mirror save()'s contract (handoff-response.ts): a failed ext
+                            // write suppresses THIS turn's anchor instead of half-committing
+                            // — the client keeps its previous anchor, which stays consistent
+                            // with the persisted ext value. Never silently best-effort
+                            // (AGENTS.md rule 0); the next fold/save re-mints.
+                            deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: ext write failed (${String(anchorErr)})`);
+                        }
+                    }
                 }
             }
             return toolResult;

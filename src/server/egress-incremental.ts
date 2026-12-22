@@ -236,18 +236,29 @@ export interface IncrGate {
     readonly responsesCompact: boolean;
 }
 
-/** The anchor element must BE the server reply itself. Wire anchors are minted
+/** The anchor element must BE the server reply itself OR a tool_result element
+ *  carrying the compress receipt anchor (#9076). Wire anchors are minted
  *  only on server replies (assistant on openai/anthropic/responses, model on
- *  google). A later element carrying a copy of the same anchor - a user quoting
- *  the bot's latest response, a tool_result whose content opens with the echoed
- *  tag - would otherwise steal the fork point and silently drop every message
- *  between the real reply and the quote (reviewer A#F2 / B#2). Require the
- *  anchored element's role to be the protocol's server-reply role. */
+ *  google) and now also on compress tool receipts. A later element carrying a
+ *  copy of the same anchor - a user quoting the bot's latest response - would
+ *  otherwise steal the fork point and silently drop every message between the
+ *  real reply and the quote (reviewer A#F2 / B#2). Require the anchored
+ *  element's role to be the protocol's server-reply role OR a tool_result. */
 function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
     try {
-        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown };
         if (el === null || typeof el !== "object") return false;
-        return el.role === (protocol === "google" ? "model" : "assistant");
+        // Server reply: assistant (openai/anthropic/responses) or model (google)
+        if (el.role === (protocol === "google" ? "model" : "assistant")) return true;
+        // #9076: tool_result element (anthropic) or tool message (openai)
+        if (el.role === "tool") return true;
+        // #9076: anthropic tool_result block in content array
+        if (Array.isArray(el.content)) {
+            return el.content.some((block: unknown) =>
+                block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+            );
+        }
+        return false;
     } catch {
         return false;
     }
