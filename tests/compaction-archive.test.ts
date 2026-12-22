@@ -203,7 +203,9 @@ test("zombie reap (#2695): decompress on a reaped block names the reap reason, n
     _setStoreForTest(new SessionStore({ enabled: false }));
     const session = makeSession();
     const ids = ["c1", "c2", "c3", "c4", "c5"];
-    session.state.blocks.push({ active: true, blockId: "bReap", effectiveMessageIds: ids, createdAt: 1, compressedTokens: 4000, summary: "reapable summary".repeat(40) } as never);
+    session.state.blocks.push({ active: true, blockId: "bReap", startSeq: 1, endSeq: 5, createdAt: 1, compressedTokens: 4000, summary: "reapable summary".repeat(40) } as never);
+    session.state.messageRefs.byRaw = { c1: "m00001", c2: "m00002", c3: "m00003", c4: "m00004", c5: "m00005" };
+    session.state.messageRefs.byRef = { m00001: "c1", m00002: "c2", m00003: "c3", m00004: "c4", m00005: "c5" };
     session.blockContents.set("bReap", { full: { text: "original covered payload", count: ids.length }, one: { text: "original covered payload", count: ids.length } });
     const cov = (m: CoreMessage[]) => reconcileFoldCoverage(session, m, { sessionId: session.id, mode: "repair" });
     const originals = ids.map((id, i) => ({ id, role: "user", contentType: "text", text: `covered original ${i} payload words` }) as CoreMessage);
