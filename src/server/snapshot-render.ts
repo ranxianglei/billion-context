@@ -520,7 +520,32 @@ export function buildAnchoredView(session: Session, tailMsgs: BiliMessage[], pro
     return { ok: true, view: merged, tailStart: merged.length - tailMsgs.length };
 }
 
+/** #6070: the previous turn's reply rides the client tail (no store ts) in every
+ *  mode — the D-lane doc's "the previous reply before it is re-observed ride the
+ *  client's own bytes". Attach the ts captured at its OWN turn (metadata.handoffReply,
+ *  stamped by handoff-response.ts save()) so the kernel's stamp node uses the carried
+ *  value instead of minting the current turn's Date.now(). Mutates the tail objects
+ *  in place; the array reference is preserved so the `renderMsgs !== msgs`
+ *  discriminator in the prepare lanes still holds. */
+function attachHandoffReplyTimestamps(session: Session, msgs: BiliMessage[]): void {
+    const stash = session.metadata["handoffReply"] as { rows?: Array<{ msgId: string; ts?: number }> } | undefined;
+    const rows = stash?.rows;
+    if (!rows || rows.length === 0) return;
+    const tsById = new Map<string, number>();
+    for (const row of rows) if (typeof row.ts === "number") tsById.set(row.msgId, row.ts);
+    if (tsById.size === 0) return;
+    for (const m of msgs) {
+        if (m.ts === undefined && tsById.has(m.id)) m.ts = tsById.get(m.id)!;
+    }
+}
+
 export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): BiliMessage[] {
+    const view = maybeSnapshotViewInner(session, clientMsgs, deps);
+    attachHandoffReplyTimestamps(session, view);
+    return view;
+}
+
+function maybeSnapshotViewInner(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): BiliMessage[] {
     // #4241: the judge reads this to know whether THIS turn's outbound prefix is
     // server-rendered. Clear unconditionally so presence ⟺ this call rendered a
     // live view — every early-return / degrade / shadow path leaves it unset,
