@@ -273,7 +273,7 @@ export function detectAndRebaseNativeCompaction(args: {
 // imageRescale); genuinely protocol-owned steps (cache marks, responses
 // ordering repair, the record seam, outbound rendering) stay in the adapters.
 // ---------------------------------------------------------------------------
-export interface RunCorePipelineInputs {
+interface RunCorePipelineInputs {
     readonly session: Session;
     readonly log: LaneLog;
     readonly sessionId: string;
@@ -314,7 +314,7 @@ export interface RunCorePipelineInputs {
     readonly foldWarnSuppressed?: boolean;
 }
 
-export interface RunCorePipelineResult {
+interface RunCorePipelineResult {
     readonly turn: ProcessTurnResult;
     readonly egIncremental: boolean;
     readonly nudge: NudgeDecision | undefined;
