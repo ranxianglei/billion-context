@@ -12,6 +12,7 @@
 ## 原則
 
 - **1つのパイプライン、4つのワイヤー。** Anthropic、OpenAI chat-completions、Responses、Google それぞれに `prepare-*` と `stream-*` アダプタが用意され、中間部分は共有されます。変更は両方の圧縮モード（AGENTS.md §6）で論理的に検討する必要があります — 1つのモードで正しくても、もう1つのモードを壊す可能性があります (#377)。
+- **1つの共有ミドル。** 4つのレーンのプロトコル非依存部分は、4つのコピーではなく共有モジュールに収束しました（#9174、3層分割）：ナッジ判定（`src/server/lane-decisions.ts`、`computeNudgeDecision`）、レコードシーム（`src/server/core-pipeline.ts`、`recordEgressLaneTurn` + `makeEgressDeferHandler`）、および wire↔core 変換 + カーネルターン。これにより受信アダプタ → 共有カーネルミドル → 送信アダプタの構造となり、受信と送信を異ならせることができます。ワイヤーごとに本当に異なるレーン固有の記録処理（キャッシュマーク、reasoning ドロップ、履歴書き換え検出）はレーンに残します。
 - **1つのフォールダビリティ定義。** レンジがフォールダブル（折りたたみ可能）かどうかは、カーネルの `projectUnit` によって決定され、バイト単位で同一に適用されます (KDD #12, #3236) — 推奨と適用は決して不一致になりません。
 - **重要な箇所ではバイト単位で正確に。** ツールコールの引数はユーザーの意図であり、バイト単位で正確に転送され、決してフィルタリングされません (#1039)。思考系ブロックは署名検証され、決して書き換えられません (#1960) — 散文フィルタはテキストチャネル専用です。
 
@@ -31,7 +32,7 @@
 
 ## 主要エントリ
 
-`src/server/handle.ts` (トリアージ) · `src/server/prepare-*.ts` (ワイヤーごとのリクエスト準備) · `src/marker/` (受信タグストリップ) · `src/loop/` (統一コア + アダプタ) · `src/server/stream-*.ts` (ワイヤーごとの送信) · `src/egress-transforms.ts` (ユーザー送信ボディ書き換えプラグイン、#6003) · `src/server/preflight.ts` · `src/server/exit-matrix.ts`
+`src/server/handle.ts` (トリアージ) · `src/server/prepare-*.ts` (ワイヤーごとのリクエスト準備) · `src/marker/` (受信タグストリップ) · `src/loop/` (統一コア + アダプタ) · `src/server/stream-*.ts` (ワイヤーごとの送信) · `src/egress-transforms.ts` (ユーザー送信ボディ書き換えプラグイン、#6003) · `src/server/preflight.ts` · `src/server/exit-matrix.ts` · `src/server/core-pipeline.ts` (共有レコードシーム + クロスプロトコル合成) · `src/server/lane-decisions.ts` (共有ナッジ判定)
 
 ## 関連
 
