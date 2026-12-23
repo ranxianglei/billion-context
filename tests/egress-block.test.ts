@@ -30,7 +30,6 @@ import {
     egressBlockView,
     egressBlockKstateResidual,
     egressBlockKstateSource,
-    egressBlockReplayPaged,
     egressPointFork,
     diffBlockSet,
     EgressBlockCorruptError,
@@ -97,14 +96,6 @@ test("materialized view: I/U op sequence → same block set, deterministic", () 
         assert.equal(v2.get("b1")!.active, false);
         assert.equal(v2.get("b1")!.supersedesBlockId, "b2");
         assert.equal(v2.get("b2")!.active, true);
-        // #9133: the paged replay agrees at each op_seq (the utility still
-        // exists for fork/rollback reconstruction, off the load path)
-        const r1 = egressBlockReplayPaged(H.db, S, 2);
-        assert.equal(r1.blocks.size, 2);
-        assert.equal(r1.blocks.get("b1")!.active, true);
-        const r2 = egressBlockReplayPaged(H.db, S, 3);
-        assert.equal(r2.blocks.size, 2);
-        assert.equal(r2.blocks.get("b1")!.active, false);
     } finally { close(H); }
 });
 
@@ -134,12 +125,6 @@ test("reap = terminal D row with the full final snapshot; the state row is physi
         // stamped by the D batch is still reachable — ONE bounded point query
         // on the flow (the materialized table cannot answer a D-tail session)
         assert.equal(egressBlockKstateResidual(H.db, S), JSON.stringify({ stats: { reaps: 1 } }));
-        // #9133: the paged replay sees the block only before the D
-        const before = egressBlockReplayPaged(H.db, S, 2);
-        assert.equal(before.blocks.has("b1"), true);
-        const atD = egressBlockReplayPaged(H.db, S, 3);
-        assert.equal(atD.blocks.has("b1"), false);
-        assert.equal(atD.blocks.get("b2")!.active, true);
         // the D row's payload carries the terminal snapshot
         const dRow = H.db.prepare("SELECT block_id, payload FROM egress_block_flow WHERE session_id = ? AND row_type = 'D'").get(S) as { block_id: string; payload: string };
         const parsed = JSON.parse(dRow.payload);
@@ -313,8 +298,6 @@ test("corrupt: the read path catches a missing flow twin and a state pos gap", (
         // post-write view read would warm the cache and mask flow-only
         // corruption (this test would then fail loudly — by design).
         assert.throws(() => egressBlockView(H.db, S), EgressBlockCorruptError);
-        // #9133: the paged replay's own op_seq density check catches the gap too
-        assert.throws(() => egressBlockReplayPaged(H.db, S, 3), EgressBlockCorruptError);
     } finally { close(H); }
     // a gap in the state table's OWN pos sequence (dense by construction)
     const H2 = open();
@@ -342,8 +325,6 @@ test("kstate sidecar: bounded residual snapshot at row-write time", () => {
         // the flow (PK (session_id, op_seq), IS NOT NULL, ORDER BY op_seq
         // DESC, LIMIT 1) — not a ledger replay.
         assert.equal(egressBlockKstateResidual(H.db, S), kstate);
-        // #9133: the paged replay's sidecar (last non-null up to op_seq) agrees
-        assert.equal(egressBlockReplayPaged(H.db, S, 1).kstate, kstate);
     } finally { close(H); }
 });
 
