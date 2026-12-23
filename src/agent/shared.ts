@@ -8,6 +8,7 @@
 import { envMillis } from "./native-bootstrap.js";
 import { parseBlocksCreated, parseToolOutcome, partialOutcomeNote } from "../proxy-tool-result.js";
 import type { ToolOutcomeKind } from "../proxy-tool-result.js";
+import type { PluginPrepareRequest, PluginPrepareResponse, PluginUsageRequest, PluginUsageResponse } from "../plugin-prepare.js";
 
 export type ManifestTool = {
     name: string;
@@ -554,4 +555,54 @@ export function fitNoticeDescription(text: string, max: number, kind: "panel" | 
     const dropped = lines.length - kept.length;
     const desc = kept.join("\n") + `\n\n[${kind} truncated] ${dropped} more line${dropped === 1 ? "" : "s"}`;
     return desc.length <= max ? desc : desc.slice(0, max);
+}
+
+const PREPARE_TIMEOUT_MS = 30000;
+
+export async function postPluginPrepare(
+    proxyBase: string,
+    agent: string,
+    request: PluginPrepareRequest,
+): Promise<PluginPrepareResponse | undefined> {
+    const { ok, json } = await fetchJson(
+        `${proxyBase}/__bili/plugin/prepare`,
+        {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-bili-plugin": agent,
+                "x-bili-plugin-conversation": request.conversationId,
+            },
+            body: JSON.stringify(request),
+        },
+        PREPARE_TIMEOUT_MS,
+    );
+    if (!ok || !json || typeof json !== "object") return undefined;
+    const data = json as { ok?: unknown };
+    if (data.ok !== true) return undefined;
+    return json as PluginPrepareResponse;
+}
+
+export async function postPluginUsage(
+    proxyBase: string,
+    agent: string,
+    request: PluginUsageRequest,
+): Promise<PluginUsageResponse | undefined> {
+    const { ok, json } = await fetchJson(
+        `${proxyBase}/__bili/plugin/usage`,
+        {
+            method: "POST",
+            headers: {
+                "content-type": "application/json",
+                "x-bili-plugin": agent,
+                "x-bili-plugin-conversation": request.conversationId,
+            },
+            body: JSON.stringify(request),
+        },
+        STATUS_TIMEOUT_MS,
+    );
+    if (!ok || !json || typeof json !== "object") return undefined;
+    const data = json as { ok?: unknown };
+    if (data.ok !== true) return undefined;
+    return json as PluginUsageResponse;
 }
