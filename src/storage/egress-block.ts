@@ -72,69 +72,111 @@ import { egressUsageForkCopy } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
 import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kernel";
 
-/**
- * The bounded kstate residual (D4): the CompressionState fields that are NOT
- * derivable from the egress message flow + block flow. These ride on every
- * I/U/B row as `kstate_json` so a fork/rollback reconstructs the full kstate
- * from (message flow → messageRefs/tokenSnapshot/tsStamps) + (block flow →
- * blocks) + (this sidecar → the residual). `lastPassIds` is deliberately
- * EXCLUDED — it is a self-heal field (one pass of 0.0.95 semantics on a
- * restart, then rewritten) and was 652.5KB of the measured 674KB kstate_json.
- * The residual is <2KB in practice (latches/records are small and bounded).
- */
-export const KSTATE_RESIDUAL_FIELDS = [
-    "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "nudge",
-    "stats", "terminalStreak", "nextRuleId", "deadRefs", "sweptOrphanCallIds",
-    "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq",
+/** #9151: the small, bounded CONSTANTS that survive an egress-on restart.
+ *  They ride the `session_ext` KV store (one row per session) instead of the
+ *  block-table sidecar, so the block tables stay pure history. refLedgerAligned
+ *  is here (not retired) per review M2: it is a one-shot boolean latch that
+ *  kernel contract #4797 (refs.ts) requires to survive — clearing it re-arms
+ *  restampRefsToLedger on every restart. */
+export const KSTATE_CONSTANTS_KEY = "kstate:constants";
+export const KSTATE_SESSION_CONSTANTS = [
+    "nudge", "stats", "terminalStreak", "nextRuleId", "timestampsHighWaterRefSeq",
+    "refLedgerAligned",
 ] as const;
 
+/** #9151: the retired sets dropped from egress-on persistence. On an egress-on
+ *  session these are either force-disabled features (absorbed, rules) or
+ *  structurally empty (the rest); the cold rebuild clears any stale value so a
+ *  retired field can never resurrect. None is fused (throws if the live kernel
+ *  populates it): the persistent flow ops already durably record the underlying
+ *  behavior — an emergency-truncation clip becomes a U op on the same rid, an
+ *  orphan-sweep becomes a D op — so the in-memory fields are transient and a
+ *  throw would only fault healthy egress-on turns. See serializeKstateResidual. */
+export const KSTATE_RETIRED_FIELDS = [
+    "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "deadRefs",
+    "sweptOrphanCallIds", "renderDeferredRefs",
+] as const;
+
+/** #9151: the block table is pure history — the kstate sidecar is the EMPTY
+ *  object on every new row and this serializes no kernel state. Kept as a named
+ *  function because the fold recorders (egress-record.ts) call it. */
 export function serializeKstateResidual(state: CompressionState): string {
-    const residual: Record<string, unknown> = {};
-    for (const field of KSTATE_RESIDUAL_FIELDS) {
-        const value = (state as unknown as Record<string, unknown>)[field];
-        if (value !== undefined) residual[field] = value;
-    }
-    return JSON.stringify(residual);
+    // #9151: the block ledger is pure history — no residual fields ride on it.
+    // Every retired growth-set field (emergencyTruncateLatch, sweptOrphanCallIds,
+    // viewLatches, absorbed, rules, deadRefs, renderDeferredRefs) is redundant
+    // with the persistent flow ops that already durably record the underlying
+    // behavior (refLedgerAligned is NOT retired — it moved to
+    // KSTATE_SESSION_CONSTANTS per review M2):
+    //   - emergency-truncation clip  -> truncate-tools.ts preserves m.id, so the
+    //     clipped text binds to the same rid and diffEgressView emits a U op
+    //     (egress-state.ts:852). The U op IS the durable "clipped to this text".
+    //   - orphan-sweep (hide-compress) -> the swept carrier is retired via a D op.
+    //     The D op IS the durable "this carrier is gone".
+    // So no fuse: these fields are transient in-memory state, not persisted here
+    // and cleared on cold rebuild. Throwing on their presence would fault healthy
+    // egress-on turns (review M1 sweptOrphanCallIds + MINOR-2 latch wedge).
+    void state;
+    return "{}";
 }
 
-/** Serialize the kstate residual from the persisted `kstateJson` (the
- *  SessionRow's serialized kernel-state fields, EXCLUDING
- *  blocks/messageRefs/deadRefs/nextBlockId/nextRunId which come from
- *  dedicated tables). `deadRefs` is not in kstateJson (it has its own table),
- *  so it is skipped here — the sidecar carries the 12 in-kstateJson residual
- *  fields. Used by the block recorder (store.ts ingest) which only has the
- *  SessionRow, not the in-memory CompressionState. */
-export function serializeKstateResidualFromKstateJson(kstateJson: string): string {
-    // #9072-A7: an EMPTY column is a legitimate "no kstate" (residual "{}"); a
-    // non-empty UNPARSEABLE column is corruption — silently writing "{}" drops
-    // the kstate residual and the next cold rebuild synthesizes it from the
-    // flow (wrong token accounting). Fail loud on corruption only.
-    if (kstateJson.trim().length === 0) return "{}";
+/** #9151: serialize the bounded constants (from the in-memory kernel state)
+ *  for the `session_ext` KV row. Only defined fields are written. */
+export function serializeKstateConstants(state: CompressionState): Record<string, unknown> {
+    const constants: Record<string, unknown> = {};
+    for (const field of KSTATE_SESSION_CONSTANTS) {
+        const value = (state as unknown as Record<string, unknown>)[field];
+        if (value !== undefined) constants[field] = value;
+    }
+    return constants;
+}
+
+/** #9151: extract the bounded constants from a persisted `kstateJson` string
+ *  (the SessionRow path — the store.ts block recorder there only has the
+ *  SessionRow, not the in-memory CompressionState). Corrupt non-empty JSON
+ *  fails loud (#9072-A7 discipline). */
+export function extractKstateConstants(kstateJson: string): Record<string, unknown> {
+    if (kstateJson.trim().length === 0) return {};
     let parsed: unknown;
     try {
         parsed = JSON.parse(kstateJson);
     } catch (err) {
         throw new Error(
-            `[egress-block] corrupt kstate_json: ${err instanceof Error ? err.message : String(err)} (#9072-A7: refusing to silently residualize to {})`,
+            `[egress-block] corrupt kstate_json: ${err instanceof Error ? err.message : String(err)} (#9072-A7: refusing to silently drop the constants)`,
         );
     }
-    // #9072-A7: a non-object JSON (null / array / number / string) parses but
-    // is not a residual map — reading fields off it would be a TypeError or
-    // silently yield {}. Require a real object.
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
         throw new Error(
-            `[egress-block] corrupt kstate_json: not a JSON object (#9072-A7: refusing to silently residualize to {})`,
+            `[egress-block] corrupt kstate_json: not a JSON object (#9072-A7: refusing to silently drop the constants)`,
         );
     }
     const kstate = parsed as Record<string, unknown>;
-    const residual: Record<string, unknown> = {};
-    for (const field of KSTATE_RESIDUAL_FIELDS) {
-        if (field === "deadRefs") continue; // not in kstateJson (dedicated table)
+    const constants: Record<string, unknown> = {};
+    for (const field of KSTATE_SESSION_CONSTANTS) {
         const value = kstate[field];
-        if (value !== undefined) residual[field] = value;
+        if (value !== undefined) constants[field] = value;
     }
-    return JSON.stringify(residual);
+    return constants;
 }
+
+/** #9151: parse the constants back out of a `session_ext` value at cold load.
+ *  A missing/empty value yields {} (the caller falls back to the stored
+ *  kstate column / defaults); a present non-object is corruption → fail loud. */
+export function parseKstateConstants(value: unknown): Record<string, unknown> {
+    if (value === undefined || value === null) return {};
+    if (typeof value !== "object" || Array.isArray(value)) {
+        throw new Error(
+            `[egress-block] corrupt session_ext ${KSTATE_CONSTANTS_KEY}: not a JSON object (#9151: refusing to silently ignore the constants)`,
+        );
+    }
+    const parsed = value as Record<string, unknown>;
+    const constants: Record<string, unknown> = {};
+    for (const field of KSTATE_SESSION_CONSTANTS) {
+        const v = parsed[field];
+        if (v !== undefined) constants[field] = v;
+    }
+    return constants;
+}
+
 
 /** The in-memory kernel block set + its contents — the inputs the
  *  egress-on block recorder needs (PR #7664 A). Structurally typed so the
@@ -245,14 +287,15 @@ export function buildEgressBlockSnapshots(
     return out;
 }
 
-/** #7658 PR-B: the egress-on LOAD REBUILD overlay. Returns only the fields
+/** #7658 PR-B / #9151: the egress-on LOAD REBUILD overlay. Returns the fields
  *  the op log can reconstruct — the caller Object.assigns the result onto the
- *  stored state, so every field NOT covered here keeps its stored value (the
- *  stored column remains the fallback of last resort; a failed REPLAY never
- *  reaches here — the caller catches and keeps the stored state verbatim):
- *  - the kstate residual sidecar from the LAST block-ledger row at/before the
- *    watermark (only the fields the sidecar actually carries — a corrupt or
- *    absent sidecar keeps the stored fields);
+ *  stored state, so every field NOT covered here keeps its stored value (a
+ *  failed REPLAY never reaches here — the caller catches and keeps the stored
+ *  state verbatim):
+ *  - the retired growth sets (KSTATE_RETIRED_FIELDS) are CLEARED to
+ *    undefined (#9151): the block-table sidecar is pure history and is no
+ *    longer read, so a retired field can never resurrect from a stale frozen
+ *    kstate column / state_fields value;
  *  - state.blocks from the ledger replay (the self-contained snapshots incl.
  *    the PR-B rebuild fields; pre-PR-B rows rebuild with empty coverage —
  *    inert but present, same as the #3573 no-persisted-blocks shape);
@@ -260,40 +303,43 @@ export function buildEgressBlockSnapshots(
  *    kernel raw id, row.ref the padded ref; num 0 = not numbered yet);
  *  - tsStamps from the flow rows' first-observed ts (#7577 D3, the same
  *    derivation as store.egressTsStamps).
- *  lastPassIds is deliberately NOT rebuilt — it is a self-heal field
- *  (excluded from the sidecar by design; one 0.95-semantics pass on restart
- *  rewrites it). */
+ *  The bounded CONSTANTS (KSTATE_SESSION_CONSTANTS) are NOT touched here —
+ *  they ride session_ext and are applied by the caller after this overlay.
+ *  lastPassIds is deliberately
+ *  NOT rebuilt — it is a self-heal field (one 0.95-semantics pass on restart
+ *  rewrites it). `blockReplay.kstate` is accepted for signature stability but
+ *  IGNORED (#9151: the sidecar carries no kernel state any more). */
 export function rebuildEgressKstateOverlay(
     blockReplay: { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null },
     view: readonly EgressViewRow[],
 ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
-    if (blockReplay.kstate !== null) {
-        // #9072-A8: an empty sidecar is a legitimate "no kstate residual"
-        // (restore nothing); a non-empty UNPARSEABLE sidecar is corruption —
-        // silently keeping the stored (possibly stale) kstate lets a restart
-        // serve the wrong token accounting. Fail loud.
-        if (blockReplay.kstate.trim().length > 0) {
-            let parsed: unknown;
-            try {
-                parsed = JSON.parse(blockReplay.kstate);
-            } catch (err) {
-                throw new Error(
-                    `[egress-block] corrupt kstate sidecar: ${err instanceof Error ? err.message : String(err)} (#9072-A8: refusing to keep a stale kstate on corruption)`,
-                );
-            }
-            // #9072-A8: a non-object JSON sidecar (null / array / number /
-            // string) parses but is not a residual map — require a real object.
-            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-                throw new Error(
-                    `[egress-block] corrupt kstate sidecar: not a JSON object (#9072-A8: refusing to keep a stale kstate on corruption)`,
-                );
-            }
-            const sidecar = parsed as Record<string, unknown>;
-            for (const field of KSTATE_RESIDUAL_FIELDS) {
-                if (sidecar[field] !== undefined) out[field] = sidecar[field];
-            }
+    // #9151: the block-table sidecar is PURE HISTORY for kernel STATE — the
+    // retired growth sets are CLEARED here (never restored; a resurrected
+    // growth set is a cache-breaking bug, owner ruling). The ONE backward-compat
+    // read: pre-#9151 sessions stored the bounded CONSTANTS in the sidecar;
+    // new sessions get them from session_ext (applied by the caller AFTER this
+    // overlay). So we still parse the sidecar to recover the constants for old
+    // sessions, keeping the #9072-A8 corrupt-sidecar guards.
+    if (blockReplay.kstate !== null && blockReplay.kstate.trim().length > 0) {
+        let sidecar: unknown;
+        try {
+            sidecar = JSON.parse(blockReplay.kstate);
+        } catch (err) {
+            throw new Error(`[egress-block] corrupt kstate sidecar: ${err instanceof Error ? err.message : String(err)} (#9072-A8: refusing to silently skip)`);
         }
+        if (typeof sidecar !== "object" || sidecar === null || Array.isArray(sidecar)) {
+            throw new Error(`[egress-block] corrupt kstate sidecar: not a JSON object (#9072-A8: refusing to silently skip)`);
+        }
+        for (const field of KSTATE_SESSION_CONSTANTS) {
+            const v = (sidecar as Record<string, unknown>)[field];
+            if (v !== undefined) out[field] = v;
+        }
+    }
+    // #9151: clear the retired growth sets — never restored, even if a stale
+    // sidecar / frozen kstate column / state_fields carried them.
+    for (const field of KSTATE_RETIRED_FIELDS) {
+        out[field] = undefined;
     }
     if (blockReplay.blocks.size > 0) {
         out["blocks"] = [...blockReplay.blocks.entries()].map(([blockId, s]) => {

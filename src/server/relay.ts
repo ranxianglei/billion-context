@@ -2733,7 +2733,13 @@ async function forwardCapturedInner(
             // tool is callable, keeping loop re-requests byte-consistent with
             // the first request (prefix-cache anchor).
             const absorbBlock = effectiveAbsorbBlock(prepared.pluginMode === true, config, opts.compress.absorb);
-            const absorbActive = absorbBlock?.enabled === true && opts.compress.injectTool && !textProtocol;
+            // #9151: egress-on sessions force absorb OFF — same gate as prepare*
+            // (the absorbed growth set is retired from the egress kstate residual,
+            // so the feature must not run). Arm marker = session-level egress
+            // commitment (KDD#25). Round-2 must strip absorb identically or the
+            // loop re-request forks at the absorb section (prefix-cache break).
+            const egMode = prepared.session.metadata["egressAuthority"] === true;
+            const absorbActive = absorbBlock?.enabled === true && opts.compress.injectTool && !textProtocol && !egMode;
             // #5765 cache-seam parity: the block-ops section rides the round-2
             // rebuild exactly like the steady prepare* paths (hybrid lane on
             // text protocol — it is a function tool there).

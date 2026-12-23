@@ -34,7 +34,7 @@ import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
-import { rebuildEgressKstateOverlay } from "./egress-block.ts";
+import { rebuildEgressKstateOverlay, parseKstateConstants, KSTATE_CONSTANTS_KEY } from "./egress-block.ts";
 import { EgressFullTableLoadError } from "./egress-state.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
@@ -1013,6 +1013,18 @@ export class UnifiedShadow {
                     // ONE switch; the former egressKstateRebuild gate was removed.
                     try {
                         Object.assign(view.state, rebuildEgressKstateOverlay(store.egressBlockKstateSource(id), store.egressStateView(id)));
+                        // #9151: the bounded CONSTANTS ride session_ext (the
+                        // block sidecar is pure history now — the overlay above
+                        // cleared the retired growth sets). Read them back and
+                        // apply AFTER the overlay so a retired field can never
+                        // resurrect. A missing value yields {} (the builder-
+                        // loaded kstate column / defaults stand). A corrupt
+                        // non-object value throws parseKstateConstants; the
+                        // catch below downgrades that to a warn (only the #9130
+                        // full-table-load fault propagates), so the session
+                        // continues on the builder-loaded column / defaults.
+                        const constants = parseKstateConstants(store.getSessionExt(id, KSTATE_CONSTANTS_KEY));
+                        if (Object.keys(constants).length > 0) Object.assign(view.state, constants);
                     } catch (err) {
                         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
                         if (err instanceof EgressFullTableLoadError) throw err;
