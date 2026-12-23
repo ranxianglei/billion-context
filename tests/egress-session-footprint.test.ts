@@ -57,7 +57,7 @@ for (const legacyTables of [false, true]) {
                 store.egressBlockAppendOps(sessionId, [{ type: "I", blockId: "b1", snapshot: {
                     tier: 1, coveredRanges: [{ start: 1, end: 1 }], supersedesBlockId: null,
                     active: true, reaped: false, one: null, full: '{"text":"概要","count":1}',
-                } }], 3);
+                } }], null, 3);
                 store.egressUsageAppend(sessionId, [{ type: "M", at: 4 }]);
                 store.setSessionExt(sessionId, "note", { text: "会话" });
             }

@@ -2398,13 +2398,14 @@ export class UnifiedStore {
                     }
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
-                        // #9151: the block table is PURE HISTORY — no kstate
-                        // sidecar rides it (the kstate_json column is gone from
-                        // both block tables). The bounded constants ride
-                        // session_ext, written by the fold path (egress-record.ts
-                        // computeFoldBlockPlan) where the in-memory state is
-                        // available; this ingest twin holds only the SessionRow.
-                        this.egressBlockAppendOps(s.sessionId, blockOps, Date.now());
+                        // #9151 follow-up: the block-table kstate_json column
+                        // is a WRITE-ONLY historical snapshot. This ingest twin
+                        // holds only the SessionRow (whose kstate column the
+                        // egress-on ingest gate has emptied), so no residual is
+                        // available here — the fold path (egress-record.ts
+                        // computeFoldBlockPlan, with the in-memory state) writes
+                        // the real snapshot. Best-effort "{}" for this mirror.
+                        this.egressBlockAppendOps(s.sessionId, blockOps, "{}", Date.now());
                     }
                 }
             }
@@ -3232,8 +3233,8 @@ export class UnifiedStore {
      *  append-only flow, 7773). Corruption throws EgressBlockCorruptError — in
      *  eg mode it propagates loudly (rule 0, no degrade ladder); non-eg callers
      *  may still degrade per the legacy ladder. */
-    egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], nowMs: number): number[] {
-        return egressBlockAppend(this.db, sessionId, ops, nowMs);
+    egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[] {
+        return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs);
     }
 
     egressBlockView(sessionId: string): Map<string, EgressBlockSnapshot> {

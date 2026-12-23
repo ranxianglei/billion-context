@@ -27,6 +27,7 @@ import {
     egressBlockView,
     egressPointFork,
     diffBlockSet,
+    serializeKstateResidual,
     EgressBlockCorruptError,
     type EgressBlockOp,
     type EgressBlockSnapshot,
@@ -76,7 +77,7 @@ test("materialized view: I/U op sequence → same block set, deterministic", () 
         egressBlockAppend(H.db, S, [
             { type: "I", blockId: "b1", snapshot: snap() },
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2, coveredRanges: [{ start: 6, end: 10 }] }) },
-        ], 1_000);
+        ], null, 1_000);
         // #9143: the live view is a DIRECT read of the materialized table —
         // no replay anywhere on the load path.
         const v1 = egressBlockView(H.db, S);
@@ -84,7 +85,7 @@ test("materialized view: I/U op sequence → same block set, deterministic", () 
         assert.equal(v1.get("b1")!.active, true);
         egressBlockAppend(H.db, S, [
             { type: "U", blockId: "b1", snapshot: snap({ active: false, supersedesBlockId: "b2" }) },
-        ], 2_000);
+        ], null, 2_000);
         // the U edited the state row IN PLACE — the next direct read sees it
         const v2 = egressBlockView(H.db, S);
         assert.equal(v2.size, 2);
@@ -101,12 +102,12 @@ test("reap = terminal D row with the full final snapshot; the state row is physi
         egressBlockAppend(H.db, S, [
             { type: "I", blockId: "b1", snapshot: snap() },
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
-        ], 1_000);
+        ], null, 1_000);
         // reap b1: the D row carries the terminal snapshot (reaped=true);
         // the D physically deletes the state row (#7773)
         egressBlockAppend(H.db, S, [
             { type: "D", blockId: "b1", snapshot: snap({ reaped: true, active: false }) },
-        ], 2_000);
+        ], null, 2_000);
         // the live view loses the block — it is deleted, not flagged
         const after = egressBlockView(H.db, S);
         assert.equal(after.size, 1);
@@ -135,7 +136,7 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         // block born — its flow_op_seq pointer is 1 (flow's MAX at write time)
         egressBlockAppend(H.db, P, [
             { type: "I", blockId: "b1", snapshot: snap() },
-        ], 1_500);
+        ], null, 1_500);
         // flow point 2
         egressAppendTurn(H.db, P, [
             { type: "I", rid: 2, msgid: "m00002", after: 1, tokens: 4, typeTag: "text", bytes: "b" },
@@ -143,7 +144,7 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         // block updated at flow point 2
         egressBlockAppend(H.db, P, [
             { type: "U", blockId: "b1", snapshot: snap({ active: false }) },
-        ], 2_500);
+        ], null, 2_500);
         // pointer sanity: I row → 1, U row → 2
         const ptrs = H.db.prepare("SELECT row_type, flow_op_seq FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq").all(P) as { row_type: string; flow_op_seq: number }[];
         assert.deepEqual(ptrs.map((r) => [r.row_type, r.flow_op_seq]), [["I", 1], ["U", 2]]);
@@ -163,7 +164,7 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         // independently of the parent's block clock position.
         egressBlockAppend(H.db, "child2", [
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
-        ], 3_000);
+        ], null, 3_000);
         assert.equal(egressBlockView(H.db, "child2").size, 2);
     } finally { close(H); }
 });
@@ -180,7 +181,7 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
             { type: "I", rid: 2, msgid: "m00002", after: 1, tokens: 4, typeTag: "text", bytes: "there" },
         ], 2_000, { baseSeq: 1 });
         // a block birth (block op 1 on the block's OWN clock; flow_op_seq 2)
-        egressBlockAppend(H.db, P, [{ type: "I", blockId: "blk_1", snapshot: snap() }], 3_000);
+        egressBlockAppend(H.db, P, [{ type: "I", blockId: "blk_1", snapshot: snap() }], null, 3_000);
         // a fold: delete both messages → compaction in the same write
         egressAppendTurn(H.db, P, [
             { type: "D", start: 1, end: 2 },
@@ -221,7 +222,7 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
             { type: "I", rid: 2, msgid: "m00002", after: 1, tokens: 4, typeTag: "text", bytes: "there" },
         ], 2_000, { baseSeq: 1 });
         // blk_1's flow_op_seq pointer is 2 - it "exists at flow point 2"
-        egressBlockAppend(H.db, P2, [{ type: "I", blockId: "blk_1", snapshot: snap() }], 3_000);
+        egressBlockAppend(H.db, P2, [{ type: "I", blockId: "blk_1", snapshot: snap() }], null, 3_000);
         // a TRUE point fork (wm=1 < flow high water=2) must be rejected ...
         assert.throws(
             () => egressPointFork(H.db, P2, "child-a-point", 1),
@@ -246,7 +247,7 @@ test("interleave regression (the review-critical bug): flow stays DENSE when mes
         ], 1_000, { baseSeq: 0 });
         // a fold turn lands a block at SAVE time (production write order:
         // message rows at prepare, block rows at save)
-        egressBlockAppend(H.db, S, [{ type: "I", blockId: "blk_1", snapshot: snap() }], 1_500);
+        egressBlockAppend(H.db, S, [{ type: "I", blockId: "blk_1", snapshot: snap() }], null, 1_500);
         // turn 2: a NEW message after the block rows — under the OLD shared
         // clock this row would have landed at op 4 (block took op 3), and
         // applyOps' density check (`op_seq === prevSeq + 1`) threw "jumps
@@ -280,7 +281,7 @@ test("corrupt: the read path catches a missing flow twin and a state pos gap", (
         for (const [blockId, tier] of [["b1", 1], ["b2", 2], ["b3", 3]] as const) {
             egressBlockAppend(H.db, S, [
                 { type: "I", blockId, snapshot: snap({ tier }) },
-            ], 1_000 * tier);
+            ], null, 1_000 * tier);
         }
         // delete b2's I row in the flow → its state row has NO I twin:
         // the direct read fails loud (the twin check), never serves a
@@ -300,7 +301,7 @@ test("corrupt: the read path catches a missing flow twin and a state pos gap", (
         for (const [blockId, tier] of [["b1", 1], ["b2", 2], ["b3", 3]] as const) {
             egressBlockAppend(H2.db, S, [
                 { type: "I", blockId, snapshot: snap({ tier }) },
-            ], 1_000 * tier);
+            ], null, 1_000 * tier);
         }
         H2.db.prepare("DELETE FROM egress_block_state WHERE session_id = ? AND pos = 1").run(S);
         assert.throws(() => egressBlockView(H2.db, S), EgressBlockCorruptError);
@@ -366,11 +367,11 @@ test("corrupt: duplicate I throws", () => {
         const S = "sess-1";
         egressBlockAppend(H.db, S, [
             { type: "I", blockId: "b1", snapshot: snap() },
-        ], 1_000);
+        ], null, 1_000);
         assert.throws(() => {
             egressBlockAppend(H.db, S, [
                 { type: "I", blockId: "b1", snapshot: snap() },
-            ], 2_000);
+            ], null, 2_000);
         }, EgressBlockCorruptError);
     } finally { close(H); }
 });
@@ -382,7 +383,7 @@ test("corrupt: U on missing target throws", () => {
         assert.throws(() => {
             egressBlockAppend(H.db, S, [
                 { type: "U", blockId: "b1", snapshot: snap() },
-            ], 1_000);
+            ], null, 1_000);
         }, EgressBlockCorruptError);
     } finally { close(H); }
 });
@@ -394,7 +395,39 @@ test("corrupt: D on missing target throws", () => {
         assert.throws(() => {
             egressBlockAppend(H.db, S, [
                 { type: "D", blockId: "b1", snapshot: snap({ reaped: true }) },
-            ], 1_000);
+            ], null, 1_000);
         }, EgressBlockCorruptError);
+    } finally { close(H); }
+});
+
+
+test("#9151 follow-up: block-table kstate_json is a WRITE-ONLY historical snapshot — the full kernel residual is persisted (owner ruling: keep the column + write it, never read it back)", () => {
+    const H = open();
+    try {
+        const S = "sess-kstate-snap";
+        const ops: EgressBlockOp[] = [{ type: "I", blockId: "blk_a", snapshot: snap() }];
+        const state = {
+            viewLatches: { m1: { text: "latched" } },
+            absorbed: { m2: { replacement: "x" } },
+            stats: { turns: 3, calls: 1 },
+            nudge: { atRefSeq: 5, atRawId: 2 },
+            nextRuleId: 7,
+        };
+        const kstateJson = serializeKstateResidual(state);
+        egressBlockAppend(H.db, S, ops, kstateJson, 1_000);
+        // the snapshot landed on BOTH block tables, byte-identical to the residual
+        const stateRow = H.db.prepare("SELECT kstate_json FROM egress_block_state WHERE session_id = ? AND block_id = ?").get(S, "blk_a") as { kstate_json: string } | undefined;
+        const flowRow = H.db.prepare("SELECT kstate_json FROM egress_block_flow WHERE session_id = ? AND row_type = ?").get(S, "I") as { kstate_json: string } | undefined;
+        assert.ok(stateRow, "egress_block_state row exists");
+        assert.equal(stateRow!.kstate_json, kstateJson, "state-table snapshot == serialized residual");
+        assert.ok(flowRow, "egress_block_flow row exists");
+        assert.equal(flowRow!.kstate_json, kstateJson, "flow-table snapshot == serialized residual");
+        // the residual captures BOTH the growth-set (retired) fields and the constants —
+        // a historical snapshot can restore the kernel state of that era
+        const parsed = JSON.parse(stateRow!.kstate_json);
+        assert.ok("viewLatches" in parsed, "retired field viewLatches captured");
+        assert.ok("absorbed" in parsed, "retired field absorbed captured");
+        assert.equal(parsed.stats.turns, 3, "constant stats captured");
+        assert.equal(parsed.nextRuleId, 7, "constant nextRuleId captured");
     } finally { close(H); }
 });

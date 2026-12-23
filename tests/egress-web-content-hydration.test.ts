@@ -119,7 +119,7 @@ test("#8378: egress sessions hydrate web message + block content from the op log
 
         // The block ledger: one folded block over u4/u5 with its content snapshot.
         const ops: EgressBlockOp[] = [{ type: "I", blockId: "b1", snapshot: SNAPSHOT }];
-        u!.egressBlockAppendOps(sid, ops, 1_000_001);
+        u!.egressBlockAppendOps(sid, ops, null, 1_000_001);
 
         // ---- 1. messageContentByMsgIds serves the flow bytes ----------------
         const got = store.unifiedMessageContentByIds(sid, ["u4", "u5"]);

@@ -69,7 +69,7 @@ function open(): Harness {
         egressStateMaxSeq: (sid) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => egressRowHighWater(db, sid),
         egressBlockView: (sid) => egressBlockView(db, sid),
-        egressBlockAppendOps: (sid, ops, nowMs) => egressBlockAppend(db, sid, ops, nowMs),
+        egressBlockAppendOps: (sid, ops, kstateJson, nowMs) => egressBlockAppend(db, sid, ops, kstateJson, nowMs),
         egressAppendFold: (sid, ops, baseSeq, nowMs, block) => egressAppendFoldTurn(db, sid, ops, nowMs, { baseSeq }, block),
     };
     return { db, store, dir };
@@ -245,7 +245,7 @@ test("#8312-R3: a pre-#8312 row (no `block` field) still reads without throwing 
                 generation: null,
             },
         };
-        egressBlockAppend(H.db, S, [legacy], now);
+        egressBlockAppend(H.db, S, [legacy], null, now);
         // Replay + rebuild must not throw; the legacy curated path fills in.
         const { blocks } = restart(H, S);
         assert.equal(blocks.length, 1, "the legacy row rebuilds");
@@ -294,7 +294,7 @@ test("#9120-R1: a pre-#9120 row (startSeq/endSeq span, no coveredRanges) reads v
                 generation: null,
             },
         } as unknown as EgressBlockOp;
-        egressBlockAppend(H.db, S, [legacy], now);
+        egressBlockAppend(H.db, S, [legacy], null, now);
         const { blocks } = restart(H, S);
         assert.equal(blocks.length, 1, "the legacy-span row rebuilds");
         assert.deepEqual(blocks[0].coveredRanges, [{ start: 1, end: 2 }], "the old single span lifts into the multi-interval form");
@@ -336,7 +336,7 @@ test("#9120-R2: an unproven legacy row (startSeq/endSeq 0/0, no coveredRanges) r
                 generation: null,
             },
         } as unknown as EgressBlockOp;
-        egressBlockAppend(H.db, S, [unproven], now);
+        egressBlockAppend(H.db, S, [unproven], null, now);
         const { blocks } = restart(H, S);
         assert.equal(blocks.length, 1, "the unproven row rebuilds");
         assert.deepEqual(blocks[0].coveredRanges, [], "0/0 reads as [] — no phantom coverage claim");

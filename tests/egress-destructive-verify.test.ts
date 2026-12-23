@@ -70,7 +70,7 @@ function open(): Harness {
         egressStateMaxSeq: (sid) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => egressRowHighWater(db, sid),
         egressBlockView: (sid) => egressBlockView(db, sid),
-        egressBlockAppendOps: (sid, ops, nowMs) => egressBlockAppend(db, sid, ops, nowMs),
+        egressBlockAppendOps: (sid, ops, kstateJson, nowMs) => egressBlockAppend(db, sid, ops, kstateJson, nowMs),
         egressAppendFold: (sid, ops, baseSeq, nowMs, block) => egressAppendFoldTurn(db, sid, ops, nowMs, { baseSeq }, block),
     };
     return { db, store, dir };
