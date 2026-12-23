@@ -13,6 +13,12 @@ import { isDshCompactionActive, _resetDshCompactionVerdictForTest } from "../src
 import { once } from "node:events";
 import { startServer } from "../src/server.ts";
 import { defaultConfig } from "acp-kernel";
+import { loadOptions } from "../src/config.ts";
+import { _resetStoreForTest } from "../src/persist.ts";
+import { _resetForTest as resetRegistryForTest, _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { _resetSessionsForTest } from "../src/session.ts";
+import type { OpenAIMessage, OpenAIRequestBody } from "acp-kernel/wire";
+import { startFakeUpstream } from "./wire-contract-fakes.ts";
 
 // #3370: the incremental-turn conversion must stamp the marker header on the
 // SAME init as the body swap (atomic, omp pattern) — the old arms-a-flag /
@@ -708,6 +714,129 @@ function mockCtx() {
         registrationOrder: () => [...order],
     };
 }
+
+test("#7240: native DSH preserves both titles and summaries of a documented two-range fold", async (t) => {
+    const cases = [
+        { source: "COPPER-FIELD-SHEET", topic: "Copper cover", summary: "The club recorded a copper notebook cover and verified the catalogue entry." },
+        { source: "LINEN-FIELD-SHEET", topic: "Linen binding", summary: "The club recorded a linen binding and verified the bookbinder's receipt." },
+    ];
+    // Leave enough later history for both source sheets to sit outside the default rolling protection.
+    const sheet = (name: string) => Array.from({ length: 100 }, (_, i) =>
+        `${name} entry ${i + 1}. The reading club checked the cover, binding and accession number.`).join("\n");
+    const history: OpenAIMessage[] = [
+        { role: "system", content: "You keep notes for a reading club." },
+        { role: "user", content: "Review the two field sheets." },
+        { role: "assistant", content: sheet(cases[0].source) },
+        { role: "user", content: "Keep the accession list separate." },
+        { role: "assistant", content: sheet(cases[1].source) },
+        ...Array.from({ length: 4 }, (_, i): OpenAIMessage => ({
+            role: i % 2 === 0 ? "user" : "assistant", content: sheet(`Later ledger ${i + 1}`),
+        })),
+        { role: "user", content: "File the completed field sheets." },
+    ];
+    const upstream = await startFakeUpstream("openai-chat");
+    t.after(upstream.close);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-7240-"));
+    t.after(() => rmrf(root));
+    await withEnv({
+        DSH_HOME: root, BILI_SESSIONS_DIR: path.join(root, "sessions"), BILI_CONFIG_FILE: path.join(root, "absent.json"),
+        XDG_STATE_HOME: path.join(root, "state"), XDG_DATA_HOME: path.join(root, "data"), XDG_CACHE_HOME: path.join(root, "cache"),
+        BILLION_CONTEXT_PROXY: undefined,
+    }, async () => {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+        setRegistryForTest({});
+        try {
+            const options = loadOptions({});
+            const server = await startServer({
+                ...options, port: 0, upstream: upstream.url, log: false, logFile: "off",
+                routes: { [upstream.url]: { models: { "gpt-test": { context: options.modelContextLimit } } } },
+                autoUpdate: false, advisoryCheck: false, releaseNotesCheck: false,
+            });
+            try {
+                await once(server, "listening");
+                const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+                process.env.BILLION_CONTEXT_PROXY = origin;
+                _resetRegisterForTest(origin);
+                const ctx = mockCtx();
+                const agent = { session: { id: "s7240-line-form" } };
+                ctx.setInitiator(agent);
+                apply(ctx);
+                await waitFor(() => ctx.registeredTools.some((tool) => tool.name === "compress"), "native compress registration");
+                const compress = ctx.registeredTools.find((tool) => tool.name === "compress")!;
+                const headersFor = _stateHeadersForTest();
+                assert.ok(headersFor);
+                const url = `${upstream.url}/v1/chat/completions`;
+                const post = async (messages: OpenAIMessage[]) => {
+                    const count = upstream.requests.length;
+                    const headers = headersFor(url);
+                    assert.equal(headers?.["x-bili-plugin-conversation"], agent.session.id);
+                    const res = await fetch(`${origin}/bili/${url}`, {
+                        method: "POST",
+                        headers: { "content-type": "application/json", ...headers },
+                        body: JSON.stringify({ model: "gpt-test", max_tokens: 4_096, messages, tools: [
+                            { type: "function", function: { name: "read", parameters: { type: "object" } } },
+                            { type: "function", function: { name: "compress", parameters: compress.parameters } },
+                        ] }),
+                    });
+                    assert.equal(res.status, 200, await res.text());
+                    assert.equal(upstream.requests.length, count + 1);
+                    return upstream.requests[count].body as OpenAIRequestBody;
+                };
+                // Establish the native session before reading the refs the model sees for the two sheets.
+                await post(history.slice(0, 2));
+                const before = await post(history);
+                const expected = cases.map(({ source, topic, summary }) => {
+                    const message = before.messages.find((m) => m.role === "assistant" && typeof m.content === "string" && m.content.includes(source));
+                    assert.ok(message && typeof message.content === "string", source);
+                    const ref = message.content.match(/<acp\b[^>]*>(m\d+)<\/acp>/)?.[1];
+                    assert.ok(ref, `missing visible ref for ${source}`);
+                    return { startRef: ref, endRef: ref, topic, summary };
+                });
+                const args = { content: expected.map((b) => `${b.startRef}–${b.endRef} ${b.topic}\n${b.summary}`).join("\n\n") };
+                const callId = "call-reading-club";
+                const receipt = await compress.execute(args, { agent, callId });
+                assert.ok(typeof receipt === "string");
+                assert.match(receipt, /2 block\(s\)/);
+                const detail = await fetch(`${origin}/__bili/sessions/${agent.session.id}/detail`);
+                assert.equal(detail.status, 200);
+                const { blockDetails } = await detail.json() as { blockDetails: Array<typeof expected[number] & { active: boolean }> };
+                assert.equal(blockDetails.length, 2);
+                assert.deepEqual(blockDetails.filter((b) => b.active).map(({ startRef, endRef, topic, summary }) => ({
+                    startRef, endRef, topic, summary,
+                })).sort((a, b) => a.startRef.localeCompare(b.startRef)), expected);
+                const after = await post([...history,
+                    { role: "assistant", content: null, tool_calls: [{ type: "function", id: callId, function: { name: "compress", arguments: JSON.stringify(args) } }] },
+                    { role: "tool", tool_call_id: callId, content: receipt },
+                ]);
+                const replay = after.messages.filter((m) => m.role === "assistant").flatMap((m) => m.tool_calls ?? [])
+                    .find((call) => call.id === callId && call.function.name === "compress");
+                assert.ok(replay, "next request carries the matching compress call");
+                assert.deepEqual(JSON.parse(replay.function.arguments), args);
+                const textOf = ({ content }: OpenAIMessage) => typeof content === "string" ? content
+                    : (content ?? []).map((p) => p.type === "text" && typeof p.text === "string" ? p.text : "").join("\n");
+                const result = after.messages.find((m) => m.role === "tool" && m.tool_call_id === callId);
+                assert.ok(result, "next request carries the matching tool result");
+                for (const { source, topic, summary } of cases) {
+                    assert.ok(!after.messages.some((m) => textOf(m).includes(source)), `folded field sheet still visible: ${source}`);
+                    assert.ok(textOf(result).includes(summary), `${topic} missing from the tool result`);
+                    const otherRoles = after.messages.filter((m) => m !== result && textOf(m).includes(summary)).map((m) => m.role);
+                    t.diagnostic(`${topic}: full summary in compress arguments and tool result; other message bodies: ${otherRoles.join(", ") || "none"}`);
+                }
+                assert.ok(after.messages.some((m) => m.role === "user" && textOf(m).includes("Keep the accession list separate.")));
+                t.diagnostic(receipt.split("\n")[0]);
+            } finally {
+                _resetRegisterForTest(undefined);
+                await _settleNativeForTest();
+                await new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections(); });
+            }
+        } finally {
+            _resetStoreForTest();
+            _resetSessionsForTest();
+            resetRegistryForTest();
+        }
+    });
+});
 
 test("apply() attach mode: registers manifest tools verbatim, gates headers, forwards with the session id", async () => {
     const proxy = await startMockProxy([]);
