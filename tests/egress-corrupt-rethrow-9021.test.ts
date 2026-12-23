@@ -45,10 +45,7 @@ function corruptAppendStore(sid: string): EgressOpLogStore {
             throw new EgressStateCorruptError(sid, "duplicate row id 1 (test-injected)");
         },
         egressStateView: () => [],
-        egressStateViewAt: () => [],
         egressStateMaxSeq: (): number => 0,
-        egressFlowWalkBack: () => null,
-        egressStateTruncateAfter: (): number => 0,
     };
 }
 

@@ -29,13 +29,10 @@ import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { hydrateSlimCcrStore } from "./slim.js";
 import {
     egressAppendTurn,
-    egressStateAt,
-    egressFlowWalkBack,
     egressStateRead,
     egressStateView,
     egressRowHighWater,
     egressFork,
-    egressMaterializeState,
     egressMessageHighWater,
     EgressStateCorruptError,
     EgressFullTableLoadError,
@@ -50,6 +47,7 @@ import {
     diffBlockSet,
     egressBlockAppend,
     egressBlockKstateSource,
+    egressBlockReplayPaged,
     egressBlockView,
     egressPointFork,
     serializeKstateResidual,
@@ -2851,11 +2849,10 @@ export class UnifiedStore {
      *  as on an install that never ran the plane. */
     snapPinLiveIds(sid: string): string[] {
         if (egressPlaneGateOn()) {
-            // #9072-A11: a CORRUPT op log that even egressStateRead's rebuild
-            // could not recover from propagates — it must NOT silently degrade
-            // to the messages ledger (the old "never a reject" fallback hid the
-            // corruption and risked tag drift). The legitimate empty/no-flow
-            // case (view.length === 0) falls through below, not through a catch.
+            // #9072-A11: a CORRUPT op log propagates — it must NOT silently
+            // degrade to the messages ledger (the old "never a reject" fallback
+            // hid the corruption and risked tag drift). The legitimate empty/
+            // no-flow case (view.length === 0) falls through below, not a catch.
             const view = egressStateRead(this.db, sid);
             if (view.length > 0) {
                 return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
@@ -3064,12 +3061,6 @@ export class UnifiedStore {
         return egressStateRead(this.db, sessionId);
     }
 
-    /** Rollback reconstruction at any op_seq (full history from 0 — there
-     *  is no base row). */
-    egressStateViewAt(sessionId: string, logSeq: number): EgressViewRow[] {
-        return egressStateAt(this.db, sessionId, logSeq);
-    }
-
     // ── egress_debug (wire evidence table, 2026-11-29 owner ruling; renamed
     //    eg_debug→egress_debug 2026-11-30) ─────────────────────────────────
     // ONE row per forwarded request: inc_headers = client→bili as received,
@@ -3106,13 +3097,6 @@ export class UnifiedStore {
         try {
             this.db.prepare("UPDATE egress_debug SET status = ?, resp_headers = ? WHERE id = ?").run(status, respHeaders, rowId);
         } catch { /* evidence table — never throw into the request path */ }
-    }
-
-    /** 7773 walk-back: one O(n) pass over the flow's FULL history returning
-     *  the newest healthy NON-EMPTY prefix (seq + view), or null when no
-     *  non-empty healthy prefix exists. */
-    egressFlowWalkBack(sessionId: string): { seq: number; view: EgressViewRow[] } | null {
-        return egressFlowWalkBack(this.db, sessionId);
     }
 
     /** Renumber (2026-11-25, egress-plane.md §10): the client's raw system
@@ -3190,69 +3174,6 @@ export class UnifiedStore {
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
-    /** #8796: the RECORDED ROWS of the client's branch UP TO (and including)
-     *  the flow row a rid was issued for — the "base" handshake's
-     *  continuation point, at ROW granularity. The rid anchors ONE flow row
-     *  (I rows only — every part row of a fan-out element carries its own
-     *  rid, so the anchor row may be a part row; the cut at its op_seq still
-     *  ends inside the same element). ROWS, not head elements: every client
-     *  item ↔ exactly one recorded row (a fan-out element is a head row plus
-     *  its #p part rows, each its own row — the client's branch carries each
-     *  of them as its own entry under the SAME id, so an element-granular
-     *  prefix desyncs at the run's second item: #8796). The caller cuts the
-     *  client's branch at the ROW COUNT and fences the run structure against
-     *  the per-element row counts (head opens, parts increment).
-     *  FOLD-SAFETY (review #8753 F1): a fold RETIRES view rows but never
-     *  removes flow rows, and the client's branch keeps the raw (unfolded)
-     *  history — so retired elements MUST stay in the count (they are
-     *  positional members of the client's branch). What must NOT appear is
-     *  the fold CARRIER: the carrier is server-minted (RESERVED_PREFIX
-     *  "acp_summary_", msgid-pin.ts — a client can never hold that id), and
-     *  a carrier recorded BEFORE the anchor row (a post-fold turn acked a
-     *  later element) would sit inside `op_seq <= anchor` and desync the
-     *  count. Hence the explicit GLOB exclusion. Rows after the anchor (a
-     *  later carrier, a later turn) stay excluded by op_seq.
-     *  DIRECTION: only the client's OWN sends ({@code direction='req'}) are
-     *  counted. The server's reply captures ({@code direction='res'} — the
-     *  empty-msgid orphan rows #8756 records at generation) are NOT part of
-     *  the client's branch: the client re-sends each reply as its own echoed
-     *  element next turn (a separate {@code 'req'} row), and the rid-first
-     *  absorption never binds across req/res (egress-state.ts direction
-     *  guard), so capture and echo are always distinct rows. Counting
-     *  captures here would double every reply slot and fence the next
-     *  handshake with a too-long cut.
-     *  A recorded "" msgid among the counted rows is the idless/h_-degraded
-     *  slot (no client-observable identity); it still counts as a row (the
-     *  client's branch carries its own "" entry there — §14 msgid OPTIONAL).
-     *  NULL = the rid was never recorded (never dispatched, or not an I
-     *  row). */
-    egressFlowRowsUpToRid(sessionId: string, rid: number): { msgid: string; partNum: number | null }[] | null {
-        const anchor = this.db
-            .prepare(`SELECT op_seq FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
-            .get(sessionId, rid) as { op_seq: number } | undefined;
-        if (!anchor) return null;
-        const rows = this.db
-            .prepare(`SELECT msgid, part_num FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND direction = 'req' AND op_seq <= ? AND COALESCE(msgid, '') NOT GLOB 'acp_summary_*' ORDER BY op_seq`)
-            .all(sessionId, Number(anchor.op_seq)) as { msgid: string | null; part_num: number | null }[];
-        return rows
-            .filter((r) => r.msgid !== "egress-system")
-            .map((r) => ({ msgid: r.msgid ?? "", partNum: r.part_num }));
-    }
-
-    /** 7773: truncate the flow past op_seq — and REBUILD the materialized
-     *  live state from the surviving flow, in ONE transaction (a crash
-     *  between a flow truncate and a state rebuild would leave the twin
-     *  check reporting corruption on every read). The returned count is the
-     *  number of FLOW rows removed (the warn-log figure). The prefix is
-     *  known-replayable by the caller (egressFlowWalkBack proved it). */
-    egressStateTruncateAfter(sessionId: string, opSeq: number): number {
-        return this.db.transaction(() => {
-            const b = this.db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sessionId, opSeq);
-            egressMaterializeState(this.db, sessionId, egressStateAt(this.db, sessionId, opSeq), Date.now());
-            return Number(b.changes);
-        });
-    }
-
     /** Ruling 7439 (fork = whole-table copy): copy the parent's entire egress
      *  record (flow AND materialized state, every row) to the child session_id
      *  inside the CALLER's transaction — the child inherits the parent's full
@@ -3318,15 +3239,30 @@ export class UnifiedStore {
         return egressBlockView(this.db, sessionId);
     }
 
-    /** #9143: the kstate rebuild source for the egress-on LOAD path —
-     *  blocks from the MATERIALIZED egress_block_state table (direct ORDER BY
-     *  pos read, O(live blocks)) + the residual from ONE bounded point query
-     *  on the flow (a D-tail session's residual exists only there).
-     *  Successor of the forbidden full-ledger replay (#9130) — that machinery
-     *  is deleted; the true point fork's block reconstruction is #9133's
-     *  pending rewrite. */
+    /** #9143: the kstate REBUILD source for the egress-on LOAD path (what
+     *  shadow.ts viewFor calls on session load) — the MATERIALIZED
+     *  egress_block_state view (egressBlockView, O(live blocks)) plus ONE
+     *  bounded point query on the flow for the residual (egressBlockKstateResidual).
+     *  Does NOT replay the ledger; egressBlockReplay (below) remains for the
+     *  fork/rollback reconstruction that needs the block set at an op_seq. */
     egressBlockKstateSource(sessionId: string): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
         return egressBlockKstateSource(this.db, sessionId);
+    }
+
+    /** Fork/rollback reconstruction of the block set at the block's OWN
+     *  op_seq x (dual clocks — this is egress_block_flow's sequence, not the
+     *  flow watermark), plus the kstate sidecar from the last row at/before
+     *  x. */
+    egressBlockReplay(sessionId: string, x: number): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
+        return egressBlockReplayPaged(this.db, sessionId, x);
+    }
+
+    /** The block table's own op_seq high-water (dual clocks — diagnostic
+     *  only; the point-fork watermark is the FLOW clock, egressStateMaxSeq,
+     *  because every block row's flow_op_seq pointer <= the flow MAX). */
+    egressBlockMaxSeq(sessionId: string): number {
+        const block = this.db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(sessionId) as { mx: number };
+        return Number(block.mx) || 0;
     }
 
     /** #7577 D5: point fork — copy the parent's egress + block op logs up to

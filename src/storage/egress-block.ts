@@ -12,11 +12,8 @@
  * op_seq, with no blocks/orphan_blocks/checkpoints involvement.
  *
  * TWO TABLES (mirror the egress dual-table ruling, 7773 materialized form):
- *   egress_block_flow   — append-only, NEVER deleted; the record/fork
- *                         authority. PK (session_id, op_seq). The load path
- *                         never replays it (#9143): serving reads go to the
- *                         materialized table; the one flow read left is the
- *                         residual point query (egressBlockKstateResidual).
+ *   egress_block_flow   — append-only, NEVER deleted; the record/replay/
+ *                         fork authority. PK (session_id, op_seq).
  *   egress_block_state  — MATERIALIZED live view: one row per LIVE block
  *                         (PK (session_id, block_id), pos = its position in
  *                         the current set). I inserts, U edits in place,
@@ -31,7 +28,7 @@
  * design was rejected because it broke egress_flow's density invariant: a
  * fold's block rows were written AFTER the same turn's message rows, so the
  * next message append started two op_seqs past the last flow row and
- * applyOps' `op_seq === prevSeq + 1` check threw on every subsequent read).
+ * the flow density check (`op_seq === prevSeq + 1`) threw on every subsequent read).
  *   - The block tables number THEMSELVES: egress_block_flow.op_seq is dense
  *     within its own table (1,2,3,…), issued from MAX(egress_block_flow)+1.
  *     What the block table does internally (compress, transform, renumber)
@@ -59,10 +56,8 @@
  *                                          state replica deletes its row)
  *
  * Every I/U/D row ALSO carries kstate_json — the bounded kstate residual
- * snapshot (D4) at write time. The load path takes the LAST non-null
- * sidecar with ONE bounded point query (#9143): a D row physically deletes
- * its state row, so a reap-tail session carries its residual ONLY here.
- * No sidecar ever stamped → null → the caller uses a fresh default.
+ * snapshot (D4) at write time. Replay takes the last sidecar with
+ * op_seq <= wm (else the caller uses a fresh default).
  *
  * Any duplicate I, U with a missing target, or D with a missing target is a
  * HARD ERROR (EgressBlockCorruptError) — the caller propagates it loudly
@@ -71,9 +66,9 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, EgressFullTableLoadError, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
-import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
+import { egressUsageForkCopy } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
 import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kernel";
 
@@ -253,16 +248,14 @@ export function buildEgressBlockSnapshots(
 /** #7658 PR-B: the egress-on LOAD REBUILD overlay. Returns only the fields
  *  the op log can reconstruct — the caller Object.assigns the result onto the
  *  stored state, so every field NOT covered here keeps its stored value (the
- *  stored column remains the fallback of last resort; a failed rebuild never
+ *  stored column remains the fallback of last resort; a failed REPLAY never
  *  reaches here — the caller catches and keeps the stored state verbatim):
- *  - the kstate residual sidecar from the flow's LAST non-null row (#9143:
- *    one bounded point query, egressBlockKstateResidual — only the fields the
- *    sidecar actually carries; a corrupt sidecar fails loud, an absent one
- *    keeps the stored fields);
- *  - state.blocks from the MATERIALIZED egress_block_state table (#9143 — the
- *    self-contained snapshots incl. the PR-B rebuild fields; pre-PR-B rows
- *    rebuild with empty coverage — inert but present, same as the #3573
- *    no-persisted-blocks shape);
+ *  - the kstate residual sidecar from the LAST block-ledger row at/before the
+ *    watermark (only the fields the sidecar actually carries — a corrupt or
+ *    absent sidecar keeps the stored fields);
+ *  - state.blocks from the ledger replay (the self-contained snapshots incl.
+ *    the PR-B rebuild fields; pre-PR-B rows rebuild with empty coverage —
+ *    inert but present, same as the #3573 no-persisted-blocks shape);
  *  - messageRefs derived from the LIVE message-flow rows (row.msgid IS the
  *    kernel raw id, row.ref the padded ref; num 0 = not numbered yet);
  *  - tsStamps from the flow rows' first-observed ts (#7577 D3, the same
@@ -271,19 +264,19 @@ export function buildEgressBlockSnapshots(
  *  (excluded from the sidecar by design; one 0.95-semantics pass on restart
  *  rewrites it). */
 export function rebuildEgressKstateOverlay(
-    source: { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null },
+    blockReplay: { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null },
     view: readonly EgressViewRow[],
 ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
-    if (source.kstate !== null) {
+    if (blockReplay.kstate !== null) {
         // #9072-A8: an empty sidecar is a legitimate "no kstate residual"
         // (restore nothing); a non-empty UNPARSEABLE sidecar is corruption —
         // silently keeping the stored (possibly stale) kstate lets a restart
         // serve the wrong token accounting. Fail loud.
-        if (source.kstate.trim().length > 0) {
+        if (blockReplay.kstate.trim().length > 0) {
             let parsed: unknown;
             try {
-                parsed = JSON.parse(source.kstate);
+                parsed = JSON.parse(blockReplay.kstate);
             } catch (err) {
                 throw new Error(
                     `[egress-block] corrupt kstate sidecar: ${err instanceof Error ? err.message : String(err)} (#9072-A8: refusing to keep a stale kstate on corruption)`,
@@ -302,8 +295,8 @@ export function rebuildEgressKstateOverlay(
             }
         }
     }
-    if (source.blocks.size > 0) {
-        out["blocks"] = [...source.blocks.entries()].map(([blockId, s]) => {
+    if (blockReplay.blocks.size > 0) {
+        out["blocks"] = [...blockReplay.blocks.entries()].map(([blockId, s]) => {
             // #8312 (B2, owner-approved): new rows carry the kernel
             // CompressionBlock VERBATIM — the rebuild is the identity map, so
             // no behavioral field drifts across a restart. compressCallId
@@ -516,6 +509,17 @@ interface EgressBlockDeleteOp {
 }
 export type EgressBlockOp = EgressBlockInsertOp | EgressBlockUpdateOp | EgressBlockDeleteOp;
 
+type EgressBlockRowType = "I" | "U" | "D";
+
+interface EgressBlockRow {
+    op_seq: number;
+    flow_op_seq: number;
+    row_type: EgressBlockRowType;
+    block_id: string | null;
+    payload: string;
+    kstate_json: string | null;
+}
+
 interface EgressBlockStateRow {
     pos: number;
     op_seq: number;
@@ -528,6 +532,9 @@ const INSERT_BLOCK_STATE = `INSERT INTO egress_block_state (session_id, block_id
 const UPDATE_BLOCK_STATE = `UPDATE egress_block_state SET op_seq = ?, flow_op_seq = ?, payload = ?, kstate_json = ?, created_at = ? WHERE session_id = ? AND block_id = ?`;
 const DELETE_BLOCK_STATE = `DELETE FROM egress_block_state WHERE session_id = ? AND block_id = ?`;
 const INSERT_BLOCK_FLOW = `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+
+// #9127 (streaming rewrite): keyset page size for the paged block replay.
+const EGRESS_BLOCK_PAGE = 512;
 
 /** The block table's OWN next op_seq: dense within egress_block_flow
  *  (dual-clock ruling — the flow number pool is NOT consulted). Must be read
@@ -834,20 +841,17 @@ export function egressBlockKstateResidual(db: SqliteDatabase, sessionId: string)
     return row === undefined ? null : row.kstate_json;
 }
 
-/** #9143: the kstate REBUILD source for the egress-on LOAD path — the
- *  successor of the forbidden full-ledger replay (#9130 forcing function:
- *  the old egressBlockReplay loaded the session's entire egress_block_flow
- *  history into memory; that machinery is now GONE — replaced, not parked).
- *  The two reads together are the whole load, and neither touches the
- *  ledger's history:
- *   - blocks: the MATERIALIZED egress_block_state table, direct ORDER BY pos
- *     read (egressBlockView — the same bounded live view the block-content
- *     leg already reads; O(live blocks), never O(ledger ops));
- *   - residual: ONE bounded point query on the flow
- *     (egressBlockKstateResidual — the D-tail case the materialized table
- *     cannot answer).
- *  Same return shape the overlay consumed from the old replay: blocks +
- *  the last kstate_json (null = none yet). */
+/** #9143: the kstate REBUILD source for the egress-on LOAD path — reads the
+ *  MATERIALIZED egress_block_state table (egressBlockView — the same bounded
+ *  live view the block-content leg reads; O(live blocks), never O(ledger
+ *  ops)) for the block set, plus ONE bounded point query on the flow
+ *  (egressBlockKstateResidual) for the residual the materialized table cannot
+ *  answer when the session's last block op is a reap (a D row physically
+ *  deletes its state row, #7773). This is what shadow.ts viewFor calls on
+ *  session load. (egressBlockReplayPaged — #9133's paged ledger walk — still
+ *  exists for its own consumers/tests, but the load path does NOT replay the
+ *  ledger: it reads the materialized table instead.) Same return shape the
+ *  overlay consumes: blocks + the last kstate_json (null = none yet). */
 export function egressBlockKstateSource(
     db: SqliteDatabase,
     sessionId: string,
@@ -855,103 +859,111 @@ export function egressBlockKstateSource(
     return { blocks: egressBlockView(db, sessionId), kstate: egressBlockKstateResidual(db, sessionId) };
 }
 
-/** Point fork (#7577 D5, dual-clock ruling): wm is a FLOW watermark
- *  (egress_flow's op_seq space). Copy the parent's egress op logs with
- *  op_seq <= wm and the block op logs with flow_op_seq <= wm (the pointer
- *  column — block rows carry their own op_seq clock, so filtering them by
- *  their op_seq would align two unrelated clocks) to the child session_id,
- *  inside ONE transaction. op_seq/rid are preserved verbatim, so the
- *  child inherits the parent's number space (nothing re-issued across the
- *  fork). wm >= the parent's flow MAX is the whole-copy special case (the
- *  existing egressFork path). Pre-existing child rows are replaced (an
- *  idempotent re-fork of the same parent pair). Returns the number of
- *  egress_flow rows copied. */
+/** #9127 (streaming rewrite): the paged replacement for egressBlockReplay —
+ * the block flow is walked with an op_seq keyset cursor (the PK) a page at a
+ * time; the SAME density invariant and the SAME row handling as the legacy
+ * replay. Returns the LIVE block set AND the kstate sidecar from the last
+ * row (I/U/D) with op_seq <= x. */
+export function egressBlockReplayPaged(
+    db: SqliteDatabase,
+    sessionId: string,
+    x: number,
+): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
+    const blocks = new Map<string, EgressBlockSnapshot>();
+    let kstate: string | null = null;
+    let prevSeq = 0;
+    let cursor = 0;
+    for (;;) {
+        const rows = db
+            .prepare(
+                "SELECT op_seq, flow_op_seq, row_type, block_id, payload, kstate_json FROM egress_block_flow WHERE session_id = ? AND op_seq > ? AND op_seq <= ? ORDER BY op_seq ASC LIMIT ?",
+            )
+            .all(sessionId, cursor, x, EGRESS_BLOCK_PAGE) as unknown as EgressBlockRow[];
+        if (rows.length === 0) break;
+        for (const row of rows) {
+            // Dual clocks: the block table numbers itself — its own op_seq
+            // must be dense (1,2,3,…). A gap means a missing row
+            // (corruption); the block flow is append-only with no row
+            // deletion, so the prefix is always complete.
+            if (row.op_seq !== prevSeq + 1) {
+                throw new EgressBlockCorruptError(sessionId, `op_seq jumps from ${prevSeq} to ${row.op_seq}`);
+            }
+            prevSeq = row.op_seq;
+            if (row.kstate_json !== null) kstate = row.kstate_json;
+            if (row.row_type === "I") {
+                if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no block_id`);
+                if (blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `duplicate block ${row.block_id} at op_seq=${row.op_seq}`);
+                blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
+            } else if (row.row_type === "U") {
+                if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `update at op_seq=${row.op_seq} has no block_id`);
+                if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `update target ${row.block_id} missing at op_seq=${row.op_seq}`);
+                blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
+            } else if (row.row_type === "D") {
+                if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `delete at op_seq=${row.op_seq} has no block_id`);
+                if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `delete target ${row.block_id} missing at op_seq=${row.op_seq}`);
+                blocks.delete(row.block_id);
+            } else {
+                throw new EgressBlockCorruptError(sessionId, `unknown row_type ${String(row.row_type)} at op_seq=${row.op_seq}`);
+            }
+        }
+        cursor = rows[rows.length - 1].op_seq;
+        if (rows.length < EGRESS_BLOCK_PAGE) break;
+    }
+    return { blocks, kstate };
+}
+
+/** Point fork (#7577 D5, dual-clock ruling; owner ruling 2026-12-23 — a fork is
+ *  a pure SQL insert...select): copy the parent's four egress tables
+ *  (egress_flow, egress_block_flow, egress_state, egress_block_state) and its
+ *  whole usage stream to the child session_id inside ONE transaction. op_seq/rid
+ *  are preserved verbatim, so the child inherits the parent's number space
+ *  (nothing re-issued across the fork). `wm` must cover the parent's flow high
+ *  water (the fork-to-now shape — the only one production uses); a true point
+ *  fork (wm < flow high water) would need the child's state materialized by
+ *  replaying the flow, and that replay path was removed (no in-JS
+ *  materialization on the fork path). Pre-existing child rows are replaced (an
+ *  idempotent re-fork of the same parent pair). Returns the number of egress_flow
+ *  rows copied. */
 export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSessionId: string, wm: number): number {
     if (fromSessionId === toSessionId) throw new Error("egressPointFork: conflicting fork lineage (child equals parent)");
     return db.transaction(() => {
-        // #7577 (a): fork-to-now fast path. The flow clock is the reference
-        // clock: when wm covers the parent's flow high water, every block row
-        // (whose flow_op_seq pointer <= flow MAX by construction) is in
-        // scope, and BOTH state replicas are already the parent's exact
-        // materialized views — copy all four tables straight by SQL. The replay
-        // below would instead materialize the child's egress_state as the
-        // FULL uncompacted flow (every historical B base row is a whole-view
-        // snapshot — ~8MB at 100k messages), making the fork transaction
-        // O(total history) and every later turn's prev-read a full-history
-        // JS replay until the child's first fold. Only a true point fork
-        // (wm < flow high water) needs the replay.
+        // Fork-to-now (the only supported shape): when wm covers the parent's
+        // flow high water, every block row (whose flow_op_seq pointer <= flow
+        // MAX by construction) is in scope, and BOTH state replicas are already
+        // the parent's exact materialized views — copy all four tables straight
+        // by SQL. A true point fork (wm < flow high water) would need the
+        // child's egress_state materialized by replaying the flow; that replay
+        // path was removed (owner ruling: a fork is a pure insert...select, no
+        // in-JS materialization), so it is an explicit error, not a silent
+        // full copy.
         const parentFlowMax = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(fromSessionId) as { m: number }).m;
-        const forkToNow = wm >= parentFlowMax;
-        const n = db
-            .prepare(forkToNow
-                ? "SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?"
-                : "SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq <= ?")
-            .get(...(forkToNow ? [fromSessionId] : [fromSessionId, wm])) as { c: number };
+        if (wm < parentFlowMax) {
+            throw new Error(`egressPointFork: true point fork (wm=${wm} < flow high water=${parentFlowMax}) is not supported — the state-materialization replay was removed; fork-to-now only`);
+        }
+        const n = db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(fromSessionId) as { c: number };
         db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_flow WHERE session_id = ?").run(toSessionId);
-        // Usage stream (8th egress table): the child inherits the parent's
-        // analytics prefix — fork-to-now copies the WHOLE stream (owner
-        // ruling: one usage stream per session), a true point fork copies
-        // the at <= watermark prefix. The boundary is the parent flow's
-        // MAX(created_at) at op_seq <= wm: the S events of exactly the
-        // settlements the child inherited.
-        if (forkToNow) {
-            egressUsageForkCopy(db, fromSessionId, toSessionId);
-        } else {
-            const usageWm = (
-                db.prepare("SELECT COALESCE(MAX(created_at), 0) AS m FROM egress_flow WHERE session_id = ? AND op_seq <= ?").get(fromSessionId, wm) as { m: number }
-            ).m;
-            egressUsageForkCopyPrefix(db, fromSessionId, toSessionId, usageWm);
-        }
-        if (forkToNow) {
-            db.prepare(
-                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
-                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
-            ).run(toSessionId, fromSessionId);
-            db.prepare(
-                `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
-                 SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ?`,
-            ).run(toSessionId, fromSessionId);
-            db.prepare(
-                `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at)
-                 SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at FROM egress_state WHERE session_id = ?`,
-            ).run(toSessionId, fromSessionId);
-            db.prepare(
-                `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
-                 SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
-            ).run(toSessionId, fromSessionId);
-            return Number(n.c);
-        }
-        // True point fork: copy the FLOW tables (append-only, op_seq <= wm).
+        // Usage stream (8th egress table): the child inherits the parent's WHOLE
+        // usage stream (owner ruling: one usage stream per session).
+        egressUsageForkCopy(db, fromSessionId, toSessionId);
         db.prepare(
             `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
-             SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
-        ).run(toSessionId, fromSessionId, wm);
-        // Block rows align on the FLOW clock via their pointer column
-        // (dual clocks: their own op_seq is unrelated to wm).
+             SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
+        ).run(toSessionId, fromSessionId);
         db.prepare(
             `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
-             SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ? AND flow_op_seq <= ?`,
-        ).run(toSessionId, fromSessionId, wm);
-        // Materialize the STATE replicas up to wm (a direct copy filtered by
-        // op_seq would not be the live view at wm — e.g. a message a later D
-        // removed, or a block whose terminal row is past wm).
-        const nowMs = Date.now();
-        egressMaterializeState(db, toSessionId, egressStateAt(db, toSessionId, wm), nowMs);
-        const blockX = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_block_flow WHERE session_id = ? AND flow_op_seq <= ?").get(toSessionId, wm) as { m: number }).m;
-        // #9143: the load path no longer replays the block ledger — it reads
-        // the materialized table (egressBlockKstateSource) — and the replay
-        // machinery is deleted. The true point fork is the ONE remaining
-        // consumer of a block-ledger reconstruction: it needs the block set
-        // AT wm, which the materialized table (the CURRENT live set only)
-        // cannot answer — a block born after wm must be excluded, one updated
-        // after wm must show its pre-wm snapshot, one reaped after wm must be
-        // present. Its streaming/paged rewrite is pending in #9133 (no such
-        // function exists yet); until that lands this stays a hard fault
-        // (#9130 ruling: no escape hatches — in practice the message-side
-        // egressStateAt above throws first anyway).
-        throw new EgressFullTableLoadError(toSessionId, `egressPointFork block-state materialization (egress_block_flow prefix replay up to block op_seq ${blockX})`);
+             SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ?`,
+        ).run(toSessionId, fromSessionId);
+        db.prepare(
+            `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at)
+             SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at FROM egress_state WHERE session_id = ?`,
+        ).run(toSessionId, fromSessionId);
+        db.prepare(
+            `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
+             SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
+        ).run(toSessionId, fromSessionId);
+        return Number(n.c);
     });
 }

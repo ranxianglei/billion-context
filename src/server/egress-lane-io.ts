@@ -366,9 +366,7 @@ export function resolveEgressAuthority(args: {
         if (!wasReset) return { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null };
         // wasReset: fall through — the (now empty) log bootstraps from this turn.
     }
-    // The walk-back (and the truncation it performs) is for authority
-    // sessions only — a mirror log is never repaired by deleting rows.
-    const base0 = recoverEgressBase(st, sessionId, { walk: armed });
+    const base0 = recoverEgressBase(st, sessionId);
     if (base0 === null) {
         if (!armed) {
             log("error", `[${sessionId}] egress: the op log is damaged — turn not recorded (the log is not this session's authority; POST /__bili/egress/reset { sessionId } drops it)`);
