@@ -19,6 +19,7 @@ billion-context/
 │   │   ├── chain-artifacts.ts    #   Allocation-free byte pre-filter for chain artifacts (#1421)
 │   │   ├── codex-catalog-cache.ts #   Same-credential, bounded offline model metadata for Codex discovery
 │   │   ├── context-window.ts     #   Context-window resolution (launcher model channel, beta headers)
+│   │   ├── core-pipeline.ts      #   The ONE shared middle layer of the request pipeline (#9174): the record seam (deferred-booking handler + record leg) lifted out of the four wire lanes into one copy, plus the cross-protocol composition that runs inbound(A) through the shared kernel turn to outbound(B) so the two ends can speak different protocols
 │   │   ├── dsh-compaction-guard.ts #   Rejects dsh whole-prefix compaction replays (#1729)
 │   │   ├── egress-lane-io.ts     #   Egress plane record/serve seam for the non-OpenAI lanes: serve rebuilds the recorded core view from the flow tables, record appends the turn's outbound core as sparse ops (#7398 ruling 7439-4)
 │   │   ├── egress-pending.ts     #   #8970 deferred req booking: buffers a turn computed egress batch in memory and flushes it to the flow at res-done (save()); identical in-flight resends are rejected, restart drops the buffer
