@@ -254,3 +254,45 @@ test("#1647 line-boundary guard: keep-alive never splices into a partial SSE lin
         (res as unknown as { emit(e: string): boolean }).emit("close");
     }
 });
+
+// #8300: the hold's beat lands in a response the client is already parsing as
+// the Google wire. An SSE comment is a spec-level no-op everywhere else, but
+// the Gemini parser has no comment concept — agy fails the whole turn on one
+// ("invalid stream chunk: : bili-keepalive"), while an empty Gemini chunk is
+// inert and still resets its inactivity timer.
+test("#8300 Gemini hold frame is an empty chunk, never an SSE comment", async () => {
+    process.env.BILI_STREAM_KEEPALIVE_MS = "60";
+    const { res, chunks } = makeStubRes();
+    beginStreamKeepalive(res as unknown as import("node:http").ServerResponse, "unit-google", () => {}, "google");
+    try {
+        await sleep(250);
+        const body = chunks.join("");
+        assert.ok(
+            countOccurrences(body, "data: {}\n\n") >= 1,
+            "no empty Gemini chunk was emitted while the socket saw no growth:\n" + body,
+        );
+        assert.equal(
+            countOccurrences(body, KEEPALIVE_LINE), 0,
+            "SSE comment reached the Gemini wire (agy fails the turn, #8300):\n" + body,
+        );
+    } finally {
+        delete process.env.BILI_STREAM_KEEPALIVE_MS;
+        (res as unknown as { emit(e: string): boolean }).emit("close");
+    }
+});
+
+test("#8300 non-Gemini wires keep the SSE comment frame", async () => {
+    process.env.BILI_STREAM_KEEPALIVE_MS = "60";
+    const { res, chunks } = makeStubRes();
+    beginStreamKeepalive(res as unknown as import("node:http").ServerResponse, "unit-anthropic", () => {}, "anthropic");
+    try {
+        await sleep(250);
+        assert.ok(
+            countOccurrences(chunks.join(""), KEEPALIVE_LINE) >= 1,
+            "the comment frame was lost on a wire that accepts it:\n" + chunks.join(""),
+        );
+    } finally {
+        delete process.env.BILI_STREAM_KEEPALIVE_MS;
+        (res as unknown as { emit(e: string): boolean }).emit("close");
+    }
+});

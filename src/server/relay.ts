@@ -2266,7 +2266,7 @@ async function forwardCapturedInner(
         prepared?.stream === true &&
         (upstream.headers.get("content-type") ?? "").includes("text/event-stream")
     ) {
-        beginStreamKeepalive(res, prepared.session.id, log);
+        beginStreamKeepalive(res, prepared.session.id, log, prepared.protocol);
     }
     // #1536: origin of the URL fetched for THIS request — cache-invalidation
     // attribution identity shared by the plugin pipes below and the compress
