@@ -779,7 +779,7 @@
 - **类型：** `boolean`
 - **默认值：** `true`
 - **状态：** ACTIVE
-- **说明：** 周期性 npm registry 版本检查（每 `update.checkIntervalMs`，默认 3 分钟；每进程首次检查忽略节流）。检测所配 `updateTag` 通道上的新版本构建；运行进程是否真正换装取决于 `autoRestartOnUpdate`（自我重启）或公告通道（强制安装）。`ACP_AUTO_UPDATE=0` 关闭。独立于 `advisoryCheck`：关闭自动更新的安装仍会经公告监视器被强制移出已知缺陷版本范围。自 #3619 起，发现新版本后不再立即应用——自动升级在随机延迟窗口内撒点执行（内置默认 15 分钟 – 48 小时，远程策略可调；见下文 [`update`](#update)），以便有问题发版能在铺满前拦下，而不是等全量升级完才发现。
+- **说明：** 周期性 npm registry 版本检查（每 `update.checkIntervalMs`，默认 3 分钟；每进程首次检查忽略节流）。检测所配 `updateTag` 通道上的新版本构建；运行进程是否真正换装取决于 `autoRestartOnUpdate`（自我重启）或公告通道（强制安装）。`ACP_AUTO_UPDATE=0` 关闭。独立于 `advisoryCheck`：关闭自动更新的安装仍会经公告监视器被强制移出已知缺陷版本范围。自 #3619 起，发现新版本后不再立即应用——自动升级在随机延迟窗口内撒点执行（内置默认 15 分钟 – 48 小时，远程策略可调；见下文 [`update`](#update)），以便有问题发版能在铺满前拦下，而不是等全量升级完才发现。要彻底关闭无人值守安装，见下文[受控更新（无人值守安装全关）](#受控更新无人值守安装全关)。
 
 ### `autoRestartOnUpdate`
 
@@ -800,7 +800,7 @@
 - **类型：** `boolean`
 - **默认值：** `true`
 - **状态：** ACTIVE
-- **说明：** 严重缺陷公告监视器（#1481）：轮询伴生包 `billion-context-advisories`（CI 从 `advisories/` 发布），运行版本落入声明的缺陷范围时强制安装钉死的 `target` 版本 —— 可能是**回滚**。独立于 `autoUpdate` 运行，所以关闭自动更新的安装也能被强制移出已知缺陷版本。fail-open：公告源不可达/格式错误只告警，绝不阻断模型流量。`BILI_ADVISORY_CHECK=0` 关闭。
+- **说明：** 严重缺陷公告监视器（#1481）：轮询伴生包 `billion-context-advisories`（CI 从 `advisories/` 发布），运行版本落入声明的缺陷范围时强制安装钉死的 `target` 版本 —— 可能是**回滚**。独立于 `autoUpdate` 运行，所以关闭自动更新的安装也能被强制移出已知缺陷版本。fail-open：公告源不可达/格式错误只告警，绝不阻断模型流量。`BILI_ADVISORY_CHECK=0` 关闭。关掉它即失去唯一的自动紧急回滚路径——放弃什么见下文[受控更新（无人值守安装全关）](#受控更新无人值守安装全关)。
 
 ### `advisoryUrl`
 
@@ -1114,6 +1114,40 @@
 - `pinned: "x.y.z"` — 升级天花板：自动升级永不超过该版本（绝不强制降级正在运行的安装；把运行版本回滚仍是公告通道的职责）。`null` = 不钉住。
 
 安全边界：文件只控制「何时升」和「跳过/钉住哪些已发布版本」，**从不控制装什么字节**。安装来源永远是 npm registry 的 dist-tag 解析；`blocked`/`pinned` 里不是真实已发布版本的值会被忽略并打日志。状态对用户可见：冻结/钉住/撒点等待期间，`/__bili/status` 上报 `updatePolicy`（`source`、`hold`、`pinned`、`blocked`、`plannedUpgrade`），日志同样可见。退出方式：手动 `bili update` 绕过 `hold` 和撒点（但仍遵守 `blocked`/`pinned`）、`ACP_AUTO_UPDATE=0` 完全停掉自动更新、本机 `0`/`0` 撒点恢复旧版时序。
+
+### 受控更新（无人值守安装全关）
+
+对于「只有人拍板才允许变更」的机器——受管工作站、变更受控的车队、钉死的 CI 镜像——三个开关覆盖所有无人值守安装路径：
+
+```jsonc
+{
+  "autoUpdate": false,                        // 不做后台版本检查 → 不自动安装
+  "advisoryCheck": false,                     // 不跑公告监视器 → 不强制安装（含回滚）
+  "storage": { "sqliteAutoDownload": false }  // 不下载一次性 SQLite 引擎
+}
+```
+
+三个全关后，bili 自己做的任何事都不会安装任何东西。剩下的安装路径都是有人值守的——每一条都由人显式发起：
+
+- `bili update [version]` — 显式安装最新版或某个精确已发布版本；绕过 `hold`/撒点；清除本地 pin。
+- `bili install <ref>` — 从 git ref（分支/tag/PR）源码构建安装；自动钉住结果。
+- `bili plugin update` — 驱动各宿主自己的渠道更新宿主自管的副本（pi、OpenCode、dsh 等）；bili 从不就地覆盖宿主自管的副本（#991）。
+- Web 面板 → 更新：安装按钮是显式安装；「立即检查」只检查不安装。
+
+**开关的解析规则（坑点）：**
+
+- 文件值必须是严格 JSON 布尔：字符串 `"false"` 被忽略，按默认值（开）处理。
+- 环境变量只要被设置就优先：`ACP_AUTO_UPDATE` 与 `BILI_ADVISORY_CHECK` 只在恰好为 `0` 时关闭——导出的空字符串或 `1` 会压过文件里的 `false` 重新启用。`BILI_SQLITE_AUTO_DOWNLOAD` 严格匹配（`1`/`true` 对 `0`/`false`）；垃圾值落到文件/默认层。
+- 无热加载：进程在自身重启前一直持有启动时解析到的值（别的客户端拉起的代理子进程持有它自己的启动解析结果）。配置文件不存在时静默按默认值（更新开）；文件解析失败会打日志 `[acp-config] failed to parse …`，然后同样回落到默认值。
+- 验证生效值：启动日志行 `[update] effective settings (this process, until restart): autoUpdate=… advisoryCheck=…` 与 `GET /__bili/status` → `lastInstall`（当前副本由谁/什么安装）。
+
+**`advisoryCheck: false` 放弃什么：** 公告监视器是唯一的紧急回滚路径——关掉后，停在已知缺陷版本上的机器永远不会被自动移出。两个开关相互独立：公告车道在 `autoUpdate: false` 时照样运行，且无视 `bili pin`（安装时清除 pin）。要人工跟踪公告，跑 `bili doctor`——它对公告源做只读评估，独立于该关闭开关，并报告对磁盘版本生效的任何公告。
+
+**SQLite 下载细节：** 只有当统一存储 sidecar 被需要、运行时没有内置 `node:sqlite`（Node ≥ 22.5）且宿主没有提供 `better-sqlite3`、且平台/Node 有对应钉死产物时才会下载。tarball 每次都用仓库内钉死的 sha512 校验；已缓存的副本在开关为 false 时也会使用（开关只门禁网络获取）。
+
+**车道：** 内联车道（`bili -i pi` / `bili -i opencode`）不跑代理进程、不跑更新器，但会跑 SQLite 引导。宿主自管的副本（pi、OpenCode、dsh）经宿主自己的渠道更新——全局自更新器从不就地写。
+
+出站数据源（远端公告 feed、models.dev 注册表拉取）从不安装任何东西；它们是否该有独立关闭开关跟踪在 #6307。`update.registry` 是为 hermetic 测试准备的——生产保持默认（#1153）。
 
 ### `diagnostics`
 
