@@ -844,3 +844,45 @@ test("integration: all four protocols record -> re-send -> probe -> assemble end
         }
     }
 });
+
+// --- #9136 repro: the incremental arm's record leg re-records the assembled
+// view. The seed rows re-declare turn-1 rids, so the #9119 armed U-gate fires.
+// The issue's ruling: the FIX is at the source (record only the tail), NOT a
+// prune at the assertion. This test pins the fault so the fix can't regress it.
+test("repro(#9136): re-recording the assembled core (seed echo) armed trips the #9119 assertion", () => {
+    const H = open();
+    try {
+        const S = "sess-9136-repro";
+        const lastResRid = recordTurn1(H, S);
+        const pad = "x".repeat(INCR_MIN_BODY_BYTES);
+        const body = openaiBody([
+            { role: "system", content: "SYS" },
+            { role: "user", content: "hello" },
+            { role: "assistant", content: resContent(lastResRid, "world") },
+            { role: "user", content: pad },
+            { role: "user", content: "third" },
+        ]);
+        const probe = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+        assert.ok(probe !== null, "probe arms on the echoed res tag");
+        const v = assembleIncrementalView({ hit: probe.hit, st: H.store, sessionId: S, log: LOG() });
+        assert.ok(v !== null, "assemble succeeds");
+        // The record leg re-records the WHOLE assembled core: the seed rows
+        // (hello/world) re-declare turn-1 rids -> the armed U-gate must fire.
+        const prev = H.store.egressStateView(S);
+        assert.throws(() => {
+            recordEgressTurn({
+                store: H.store,
+                sessionId: S,
+                prev,
+                conversation: v.core,
+                systemText: "SYS",
+                nowMs: 2000,
+                armed: true,
+                incrementalResend: true,
+            });
+        }, /full-duplicate write to existing ledger row/, "the seed echo must trip the assertion");
+    } finally {
+        close(H);
+    }
+});
+

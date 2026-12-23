@@ -3060,6 +3060,20 @@ export class UnifiedStore {
         return egressStateRead(this.db, sessionId);
     }
 
+    /** #9136: does this session's materialized ledger (egress_state) hold any
+     *  row? The cheap, NON-throwing emptiness signal for the full-resend gate.
+     *  Unlike egressStateView it runs NO state/flow integrity check
+     *  (assertStateTwinOfFlow), so a damaged ledger (flow rows present, state
+     *  emptied) reads as "not booked" here and falls through to the lane's own
+     *  loud "unreadable" authority handling instead of being pre-empted by a
+     *  replay refusal. Bounded: an index scan that stops at the first row. */
+    egressStateHasRows(sessionId: string): boolean {
+        const row = this.db
+            .prepare("SELECT 1 AS hit FROM egress_state WHERE session_id = ? LIMIT 1")
+            .get(sessionId) as { hit: number } | undefined;
+        return row !== undefined;
+    }
+
     // ── egress_debug (wire evidence table, 2026-11-29 owner ruling; renamed
     //    eg_debug→egress_debug 2026-11-30) ─────────────────────────────────
     // ONE row per forwarded request: inc_headers = client→bili as received,

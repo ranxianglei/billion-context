@@ -839,6 +839,13 @@ export async function prepareOpenai(
         // #3400: egress image rescale — outbound copies only; the originals
         // stay in session state/persistence untouched.
         const egressMessages = await applyImageRescalePass(processedMessages as BiliMessage[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) });
+        // #9136: the incremental-resend arm re-records its OWN already-booked seed rows —
+        // the #9119 assertion fires on the seed echo. Cut the echo at the root: record ONLY
+        // the tail (post-anchor new content); the seed is already in the ledger. The kernel
+        // still serves the FULL core for inference (egressMessages is untouched); only the
+        // record leg drops the seed prefix. The pipeline is idempotent for the already-stamped
+        // seed, so the tail boundary stays at seedCount.
+        const egressRecordCore = incrView !== undefined ? egressMessages.slice(incrView.seedCount) : egressMessages;
         // #4166: re-voice ONLY bili's own summary carriers (isRenderedSummaryMessage).
         // Client-origin mid system/developer messages (DSH tool_addition and
         // friends) are conversation data — they re-emit verbatim through the
@@ -873,7 +880,9 @@ export async function prepareOpenai(
                         baseSeq: egressBaseSeq,
                         // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
                         // through this lane must not re-book them (the record seam would fault).
-                        conversation: withoutTurnSeparators(egressMessages),
+                        // #9136: incremental arm records ONLY the tail — the seed prefix is
+                        // already booked; re-recording it is the #9119 full-duplicate fault.
+                        conversation: withoutTurnSeparators(egressRecordCore),
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),
@@ -936,7 +945,9 @@ export async function prepareOpenai(
             rebuiltMessages = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(egressMessages, (m) => isRenderedSummaryMessage(m))));
         }
         legacyCoreElements = rebuiltMessages;
-        egressRecordSource = egressMessages;
+        // #9136: the record source is the TAIL-only core (seed already booked) — the
+        // fallback record leg below must not re-book the seed either.
+        egressRecordSource = egressRecordCore;
 
         // ONLY the static compress prompt goes into the system message — the
         // system prompt is the prefix-cache anchor and must be byte-stable
