@@ -379,3 +379,58 @@ test("egress-lane-io: no healthy point → hard fail + egressFlowUnreadable latc
         fs.rmSync(H.dir, { recursive: true, force: true });
     }
 });
+
+// #9160: the swap reports the fresh-tail boundary. The incremental kernel pass
+// (processTurnIncremental) feeds the kernel ONLY the tail and judges the seed
+// prefix from the ledger view — the boundary is the first index the swap could
+// not pair with a ledger row. A contiguous suffix reports that index; a pure
+// echo (nothing fresh) and an interleaved insert (no contiguous suffix) report
+// -1, keeping the full pass.
+test("egress-lane-io: the swap reports a contiguous fresh-tail boundary (#9160)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        // turn 1 (bootstrap): the bootstrap branch carries no boundary.
+        const c1 = [M("m1", "alpha"), M("m2", "beta")];
+        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
+        assert.equal(a1.bootstrapping, true);
+        assert.equal(a1.tailFrom, undefined, "the bootstrap branch carries no boundary");
+        recordOutcome(H.store, S, a1);
+        // turn 2: echo both rows and append a fresh tail — a contiguous suffix.
+        const c2 = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma"), M("m4", "delta")];
+        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
+        assert.ok(a2.swappedCore !== null, "the echo plus a fresh tail swaps");
+        assert.equal(a2.tailFrom, 2, "the boundary is the first unpaired index");
+        recordOutcome(H.store, S, a2);
+        // turn 3: a pure echo — nothing fresh, the full pass stays.
+        const c3 = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma"), M("m4", "delta")];
+        const a3 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c3, log: quiet, armed: true });
+        assert.ok(a3.swappedCore !== null);
+        assert.equal(a3.tailFrom, -1, "a pure echo has no fresh tail");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+test("egress-lane-io: an interleaved insert has no contiguous suffix — boundary -1 (#9160)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        // turn 1 (bootstrap): a user row and a tool row — two structural groups.
+        const c1 = [M("u1", "alpha"), toolMsg("", "toolA")];
+        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
+        assert.equal(a1.bootstrapping, true);
+        recordOutcome(H.store, S, a1);
+        // turn 2: echo u1, INSERT a fresh user row BEFORE the echoed tool row —
+        // the user group exhausts (the insert is unpaired) but the tool group
+        // still pairs after it: no contiguous suffix, the full pass stays.
+        const c2 = [M("u1", "alpha"), M("u2", "beta"), toolMsg("", "toolA")];
+        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
+        assert.ok(a2.swappedCore !== null, "the interleaved echo still swaps (paired slots serve the log bytes)");
+        assert.equal(a2.tailFrom, -1, "a paired row after the first unpaired row means no contiguous suffix");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});

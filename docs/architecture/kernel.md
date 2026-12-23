@@ -21,6 +21,8 @@ The decision core of the whole product: given canonical cores plus the session's
 
 **Input.** Canonical cores (host-agnostic message form) plus `CompressionState` — blocks / refs / dead_refs / checkpoints / nudge / tokenSnapshot. The judgment runs on the EXACT array class `applyCompression` executes on (`applyView`, KDD #12).
 
+**Two entry points (#9160).** `processTurn` runs the full pipeline over the whole view — the fold path, and every lane without ledger authority. `processTurnIncremental` runs the TRANSFORM nodes over the fresh tail only; the decision nodes read the full ledger view (`ledgerView`) and the host-computed protection set (`protectedSnapshot`), and the global modules (prune, absorb) run only on the fold pass. The openai lane feeds it the tail from turn 2 onward; the seed prefix is judged from the ledger and never reprocessed.
+
 **Unit projection.** `projectUnit` (`kernel/src/unit-projection.ts`) is the ONLY foldability definition (#3236): boundary widen → carrier/coverage/media carve → protected-zone carve → turn-integrity → emptiness, returning either a structured projection or the ready-to-throw fatal error byte-identical to the apply side. The recommend side re-screens final units through it and demotes fatal units to gaps — no advertise→reject oscillation.
 
 **Decision & emission.** fold / archive / dead-refs; summary text follows the four load-bearing prompt rules (golden-pinned in `tests/golden/wire-contract/kernel.json`); ref numbering `mNNNNN` is mint-once; nudge cadence is the flat 50K growth step — deliberately NOT scaled with the context window (#379/#380; user escape hatch `compress.nudgeGrowthTokens`).
