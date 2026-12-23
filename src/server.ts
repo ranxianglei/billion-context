@@ -4856,6 +4856,7 @@ export async function preflightCompressIfNeeded(
         prompts: prepared.prompts ?? defaultPrompts,
         surface: prepared.surface,
         protocol: prepared.protocol,
+        renderTags: prepared.renderTags,
         billingBlock: prepared.anthropicBillingBlock,
         v1Meta,
         url: upstreamUrl,
