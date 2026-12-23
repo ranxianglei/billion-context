@@ -652,6 +652,76 @@ export function preparePluginWireMetadata(rawWire: Buffer, parsedWire: unknown, 
     return { wireHash: precomputedWireHash ?? createHash("sha256").update(rawWire).digest("hex"), textComparable };
 }
 
+const PLUGIN_MESSAGES_MEDIA_CAP_BYTES = 8 * 1024 * 1024;
+
+function messageMediaBytes(m: CoreMessage): number {
+    const bm = m as unknown as Record<string, unknown>;
+    let total = 0;
+    if (typeof bm.imageBase64 === "string") total += bm.imageBase64.length;
+    if (bm.rawResponseImagePart !== undefined) {
+        const part = bm.rawResponseImagePart as Record<string, unknown>;
+        if (typeof part?.image_url === "string") total += part.image_url.length;
+    }
+    if (bm.rawResponsesItem !== undefined) {
+        const item = bm.rawResponsesItem as Record<string, unknown>;
+        if (Array.isArray(item?.content)) {
+            for (const c of item.content) {
+                if (c && typeof c === "object" && typeof (c as Record<string, unknown>).image_url === "string") {
+                    total += ((c as Record<string, unknown>).image_url as string).length;
+                }
+            }
+        }
+    }
+    if (bm.rawAnthropicBlock !== undefined) {
+        const ab = bm.rawAnthropicBlock as Record<string, unknown>;
+        const src = ab?.source as Record<string, unknown> | undefined;
+        if (typeof src?.data === "string") total += src.data.length;
+    }
+    if (Array.isArray(bm.rawOpenaiContentParts)) {
+        for (const p of bm.rawOpenaiContentParts) {
+            if (p && typeof p === "object") {
+                const url = ((p as Record<string, unknown>).image_url as Record<string, unknown> | undefined)?.url;
+                if (typeof url === "string") total += url.length;
+            }
+        }
+    }
+    if (Array.isArray(bm.rawGoogleParts)) {
+        for (const p of bm.rawGoogleParts) {
+            if (p && typeof p === "object") {
+                const inline = (p as Record<string, unknown>).inlineData as Record<string, unknown> | undefined;
+                if (typeof inline?.data === "string") total += inline.data.length;
+            }
+        }
+    }
+    return total;
+}
+
+/** Bound in-RAM media residency in `session.transient.pluginMessages`.
+ *  Small turns (<= 8 MiB total media) stay byte-exact; oversize image-heavy
+ *  histories (100–556 MiB) strip duplicate raw base64 wire sidecars while
+ *  preserving every logical CoreMessage field (id, role, text, refs, tokens,
+ *  imagePart/imageTokens) so status/tool APIs work without pinning multi-GB
+ *  copies in V8 heap. */
+export function stripOversizeWireMedia(messages: CoreMessage[], capBytes = PLUGIN_MESSAGES_MEDIA_CAP_BYTES): CoreMessage[] {
+    let total = 0;
+    for (const m of messages) {
+        total += messageMediaBytes(m);
+        if (total > capBytes) break;
+    }
+    if (total <= capBytes) return messages;
+    return messages.map((m) => {
+        if (messageMediaBytes(m) <= 4096) return m;
+        const copy = { ...(m as unknown as Record<string, unknown>) };
+        delete copy.rawResponsesItem;
+        delete copy.rawResponseImagePart;
+        delete copy.rawAnthropicBlock;
+        delete copy.rawOpenaiContentParts;
+        delete copy.rawGoogleParts;
+        if (typeof copy.imageBase64 === "string") delete copy.imageBase64;
+        return copy as unknown as CoreMessage;
+    });
+}
+
 /** Keep the last prepare()'s view for a plugin session so tool-API execution
  *  sees the exact refs the model was shown (mirrors the wire-mode loop, which
  *  runs executeProxyTool against prepared.processedMessages). */
@@ -681,7 +751,11 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
             if (!incoming.some((m) => knownIds.has(m.id))) return;
         }
     }
-    transient.pluginMessages = { processed, original, nudge };
+    transient.pluginMessages = {
+        processed: stripOversizeWireMedia(processed),
+        original: stripOversizeWireMedia(original),
+        nudge,
+    };
     if (typeof session.metadata.pluginAgent === "string" && original.length > 0) {
         // #2077: copy-on-write snapshot maintenance. A raw id is a SHA-256 of
         // the message identity plus a deterministic within-conversation
