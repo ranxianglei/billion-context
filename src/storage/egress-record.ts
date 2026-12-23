@@ -55,6 +55,7 @@ import { log as loggerLog } from "../logger.js";
 import { elementOfCore, renderCoreId } from "../msgid-pin.js";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import { indexToRef, refToIndex } from "../../kernel/src/refs.js";
+import { summaryBlockIdOf } from "../../kernel/src/prune.js";
 import { defaultCountTokens, thinkingTokenValue } from "../../kernel/src/tokenize.js";
 import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
@@ -1426,6 +1427,31 @@ export function recordEgressTurn(args: {
  * deferred path buffers the batch instead of calling this at prepare time;
  * save() calls it when the turn's res reaches done.
  */
+function collectCarrierRidsFromView(view: readonly EgressViewRow[]): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const row of view) {
+        if (row.type !== "acp_summary" || typeof row.rid !== "number" || row.rid < 1) continue;
+        const blockId = summaryBlockIdOf(row.msgid);
+        if (blockId !== null) out.set(blockId, row.rid);
+    }
+    return out;
+}
+
+function carrierRidsAfterBatch(
+    prev: EgressViewRow[],
+    ops: EgressOp[],
+    sessionId: string,
+    ledger: EgressBlockLedgerInput | undefined,
+): ReadonlyMap<string, number> | undefined {
+    if (ledger === undefined || ledger.state.blocks.length === 0) return undefined;
+    const summaryTopologyChanged = ops.some(
+        (op) => op.type === "D" || (op.type === "I" && op.typeTag === "acp_summary"),
+    );
+    const view = summaryTopologyChanged ? egressReplay(prev, ops, sessionId) : prev;
+    const out = collectCarrierRidsFromView(view);
+    return out.size > 0 ? out : undefined;
+}
+
 export function appendEgressTurnBatch(args: {
     store: EgressOpLogStore;
     sessionId: string;
@@ -1458,13 +1484,19 @@ export function appendEgressTurnBatch(args: {
         } else {
             stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
         }
-        if (ledger) ledgerEgressBlocks(store, sessionId, ledger, nowMs);
+        if (ledger) {
+            const carrierRids = collectCarrierRidsFromView(stamped);
+            ledgerEgressBlocks(store, sessionId, ledger, nowMs, carrierRids.size > 0 ? carrierRids : undefined);
+        }
         return stamped;
     }
     // The block batch is computed BEFORE the write so plan and write ride
     // the same fold transaction. #9120: the snapshots read the kernel's
     // proven coverage intervals (block.coveredRanges) — no id parsing.
-    const foldPlan = computeFoldBlockPlan(store, sessionId, ledger);
+    // #9139: derive post-batch acp_summary carrier rids from prev + ops so
+    // newly folded blocks persist carrierRid atomically inside the fold txn.
+    const carrierRids = carrierRidsAfterBatch(prev, ops, sessionId, ledger);
+    const foldPlan = computeFoldBlockPlan(store, sessionId, ledger, carrierRids);
     if (ops.length === 0 && foldPlan === null) return prev;
     if (foldPlan === undefined) {
         // Legacy store with no block plane (egressBlockView absent): the message
@@ -1690,6 +1722,7 @@ function computeFoldBlockPlan(
     store: EgressOpLogStore,
     sessionId: string,
     ledger: EgressBlockLedgerInput,
+    carrierRids?: ReadonlyMap<string, number>,
 ): EgressFoldBlockWrite | null | undefined {
     if (typeof store.egressBlockView !== "function") return undefined;
     // 2026-12-22 (rule 0 — 兜底移除): NO "block ledger unreadable → message-only,
@@ -1700,7 +1733,7 @@ function computeFoldBlockPlan(
     // a fresh block (I) resolves. #9120: resolution reads the kernel's
     // proven coverage intervals (block.coveredRanges) — no id parsing.
     const prev = store.egressBlockView(sessionId);
-    const current = buildEgressBlockSnapshots(ledger, prev);
+    const current = buildEgressBlockSnapshots(ledger, prev, carrierRids);
     const ops = diffBlockSet(prev, current);
     if (ops.length === 0) return null;
     return { ops, kstateJson: serializeKstateResidual(ledger.state) };
@@ -1722,6 +1755,7 @@ function ledgerEgressBlocks(
     sessionId: string,
     ledger: EgressBlockLedgerInput,
     nowMs: number,
+    carrierRids?: ReadonlyMap<string, number>,
 ): void {
     if (typeof store.egressBlockView !== "function" || typeof store.egressBlockAppendOps !== "function") return;
     try {
@@ -1730,7 +1764,7 @@ function ledgerEgressBlocks(
         // a fresh block (I) resolves. #9120: resolution reads the kernel's
         // proven coverage intervals (block.coveredRanges) — no id parsing.
         const prev = store.egressBlockView(sessionId);
-        const current = buildEgressBlockSnapshots(ledger, prev);
+        const current = buildEgressBlockSnapshots(ledger, prev, carrierRids);
         const ops = diffBlockSet(prev, current);
         if (ops.length === 0) return;
         store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);

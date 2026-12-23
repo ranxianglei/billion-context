@@ -175,6 +175,10 @@ export function buildEgressBlockSnapshots(
     /** #8242: the materialized block table (the stored live view) — the
      *  carry-forward source. Blocks already in it are never re-resolved. */
     prev?: Map<string, EgressBlockSnapshot>,
+    /** #9139: booked acp_summary_<blockId> -> rid map from the same turn's
+     *  message batch so newly folded blocks persist carrierRid atomically in
+     *  the fold txn instead of waiting for post-return syncCarrierRidsFromLedger. */
+    carrierRids?: ReadonlyMap<string, number>,
 ): Map<string, EgressBlockSnapshot> {
     const out = new Map<string, EgressBlockSnapshot>();
     for (const b of ledger.state.blocks) {
@@ -216,6 +220,11 @@ export function buildEgressBlockSnapshots(
             // contained identity — ruling 7439-2).
             coveredRanges = coveredRangesOf(b);
         }
+        const bookedCarrierRid = carrierRids?.get(b.blockId);
+        const blockSnap: CompressionBlock =
+            bookedCarrierRid !== undefined && bookedCarrierRid >= 1 && b.carrierRid !== bookedCarrierRid
+                ? { ...b, carrierRid: bookedCarrierRid }
+                : b;
         out.set(b.blockId, {
             tier: b.tier,
             coveredRanges,
@@ -239,7 +248,7 @@ export function buildEgressBlockSnapshots(
             // the identity source for the load rebuild. compressCallId /
             // topic / retired / generation ("young"|"old") ride through a
             // restart untouched (the curated-field class dropped all of them).
-            block: b,
+            block: blockSnap,
         });
     }
     return out;
