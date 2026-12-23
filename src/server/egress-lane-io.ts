@@ -156,6 +156,14 @@ export interface EgressAuthorityOutcome {
      * NOT advanced (legacy turn, or a record-only turn whose log is
      * unreadable). */
     recordCore: BiliMessage[] | null;
+    /** #9160: index into `swappedCore` where the client's fresh (unpaired)
+     * rows begin — the seed is [0, tailFrom), everything after is this
+     * turn's tail. Only set on the swap outcome, and only when the
+     * unpaired rows form a contiguous suffix (append-only steady state);
+     * -1 = interleaved (the arrival-order pairing misaligned, #8966) or
+     * nothing fresh — the lane must stay on the full pass. Absent on every
+     * non-swap outcome. */
+    tailFrom?: number;
 }
 
 /** The ONE arming rule of the authority seam — the plane is on for this
@@ -494,13 +502,21 @@ export function resolveEgressAuthority(args: {
     }
     const baseCursor = new Map<string, number>();
     const swapped: BiliMessage[] = [];
+    // #9160: track where the client's fresh (unpaired) rows begin. Steady
+    // state is append-only — paired (seed) rows first, fresh rows after. A
+    // paired row AFTER the first fresh row means the arrival-order pairing
+    // misaligned (#8966): no clean seed/tail boundary — report tailFrom -1
+    // so the lane stays on the full pass instead of guessing.
+    let tailFrom = -1;
+    let tailInterleaved = false;
     for (let i = 0; i < core.length; i++) {
         const c = core[i]!;
         const k = coreKeys[i]!;
         const group = baseByKey.get(k);
-        if (!group) { swapped.push(c); continue; }
+        if (!group) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
         const occ = baseCursor.get(k) ?? 0;
-        if (occ >= group.length) { swapped.push(c); continue; }
+        if (occ >= group.length) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
+        if (tailFrom >= 0) tailInterleaved = true;
         baseCursor.set(k, occ + 1);
         const b = group[occ]!;
         // Ruling 7439-5: the served bytes follow the TABLE at every paired
@@ -511,7 +527,7 @@ export function resolveEgressAuthority(args: {
         swapped.push(b);
     }
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
-    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
+    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, tailFrom: tailInterleaved ? -1 : tailFrom };
 }
 
 /** #8921 (source-based): map the kernel's OWN emergency-truncation latch to the
@@ -523,6 +539,33 @@ export function resolveEgressAuthority(args: {
  *  such a rid BY PROVENANCE (the kernel said it clipped this row), never by
  *  inspecting the bytes. Exported so each prepare lane can pass
  *  `egressTruncationRids(session.state)` into its record call. */
+/**
+ * #9160: whether an openai-lane turn takes the incremental kernel pass. All
+ * four conjuncts are load-bearing — each direction is pinned in
+ * tests/egress-authority-ladder.test.ts:
+ *  - egressArmed && egressSwapApplied: the kernel input was ledger bytes
+ *    (authoritative); only then is a tail-only pass sound;
+ *  - egTailFrom >= 0: the swap found a contiguous fresh suffix. A fold-covered
+ *    echo (a stateless client resending a folded original) arrives unpaired
+ *    but MID-VIEW — paired ledger rows follow it, so the swap reports -1 and
+ *    the full pass (whose prune drops the echoes) stays in control. The
+ *    protected zone (preserveRecentTokens) is what guarantees folds never
+ *    cover the recent tail, so a covered echo can never form a contiguous
+ *    suffix. egTailFrom = 0 (whole view fresh) stays eligible and degenerates
+ *    to a full input;
+ *  - snapshotRenderTailStart === undefined: a D-lane render rewrote the view
+ *    with a synthetic summary anchor — no clean boundary, stay full.
+ */
+export function egressIncrementalPassEligible(args: {
+    egressArmed: boolean;
+    egressSwapApplied: boolean;
+    egTailFrom: number;
+    snapshotRenderTailStart: unknown;
+}): boolean {
+    return args.egressArmed && args.egressSwapApplied && args.egTailFrom >= 0
+        && args.snapshotRenderTailStart === undefined;
+}
+
 export function egressTruncationRids(state: CompressionState | undefined): ReadonlySet<number> {
     const rids = new Set<number>();
     for (const clip of state?.emergencyTruncateLatch ?? []) {
