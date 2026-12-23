@@ -529,6 +529,7 @@ const zh: Dict = {
     "upstreams_down_one": "1 个上游不可用",
     "upstreams_down_many": "{n} 个上游不可用",
     "upstream_retry_hint": "约 {s}s 后重试",
+    "upstream_dismiss": "关闭上游告警",
     "probe_error": "连接 bili 代理失败——最近一次探测报出的错误（可复制，便于反馈）：",
     "copy": "复制",
     "copied": "已复制",
@@ -558,6 +559,7 @@ const en: Dict = {
     "upstreams_down_one": "1 upstream unavailable",
     "upstreams_down_many": "{n} upstreams unavailable",
     "upstream_retry_hint": "~{s}s until retry",
+    "upstream_dismiss": "Dismiss upstream alert",
     "probe_error": "Failed to reach the bili proxy — last probe error (copyable for reporting):",
     "copy": "Copy",
     "copied": "Copied",
@@ -1111,6 +1113,7 @@ export function apply(ctx: ClientContext): void {
     const upstreamBanner = (): ((props?: Record<string, unknown>) => unknown) => () => {
         const [origin, setOrigin] = useState<string | undefined>(readOrigin());
         const [rows, setRows] = useState<UpstreamRow[]>([]);
+        const [dismissedKey, setDismissedKey] = useState<string | undefined>(undefined);
         useEffect(() => probeOrigin((o) => setOrigin(o)), []);
         useEffect(() => {
             if (origin === undefined) return;
@@ -1126,11 +1129,20 @@ export function apply(ctx: ClientContext): void {
             return () => { cancelled = true; clearInterval(timer); };
         }, [origin]);
         if (rows.length === 0) return null;
+        // Dismiss identity is the INCIDENT (host + failure kind + errno), never the
+        // live failure tally: the count grows on every new failure while the same
+        // upstream stays down, so keying on it would resurrect the banner on the next
+        // poll and defeat the close button. A different host/kind/errno is a new
+        // incident and re-arms the banner.
+        const key = rows.map((r) => `${r.host}|${r.kind}|${r.code ?? ""}`).join(";");
+        if (dismissedKey === key) return null;
         const header = rows.length === 1 ? t("upstreams_down_one") : t("upstreams_down_many").replace("{n}", String(rows.length));
         return createElement(
             "div",
-            { role: "status", style: { display: "flex", flexDirection: "column", gap: 4, maxWidth: 520, padding: "8px 12px", borderRadius: 8, border: "1px solid rgba(217,63,11,0.5)", background: "rgba(217,63,11,0.1)" } },
-            createElement("div", { style: { fontSize: 13, fontWeight: 600 } }, header),
+            { role: "status", style: { position: "absolute", top: "var(--dsh-frame-overlay-top, 20px)", right: 16, display: "flex", flexDirection: "column", gap: 4, maxWidth: 520, padding: "8px 12px", borderRadius: 8, border: "1px solid rgba(217,63,11,0.5)", background: "rgba(217,63,11,0.1)" } },
+            createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 13, fontWeight: 600 } }, header,
+                createElement("button", { type: "button", "aria-label": t("upstream_dismiss"), onClick: () => setDismissedKey(key), style: { border: 0, background: "transparent", color: "inherit", cursor: "pointer", fontSize: 14, lineHeight: 1, padding: "0 2px" } }, "×"),
+            ),
             ...rows.map((r) => {
                 const code = r.code !== undefined ? ` ${r.code}` : "";
                 // #6026: 0 means fail-fast already lifted (probe-eligible, and probes are
