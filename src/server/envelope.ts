@@ -35,6 +35,7 @@ import { wirePinGroups } from "../msgid-pin.js";
 import { getStore } from "../persist.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import type { EgressBlockSnapshot } from "../storage/egress-block.js";
+import { EgressFullTableLoadError } from "../storage/egress-state.js";
 
 export const ENV_ACK_HEADER = "x-bili-ack";
 export const ENV_FAULT_HEADER = "x-bili-env-fault";
@@ -158,7 +159,7 @@ export function currentBaseRid(sessionId: string): number {
     const st = getStore()?.egressOpLogStore();
     if (!st) return 0;
     let view: readonly { msgid: string; rid?: number; direction?: "req" | "res" }[];
-    try { view = st.egressStateView(sessionId); } catch { return 0; }
+    try { view = st.egressStateView(sessionId); } catch (err) { if (err instanceof EgressFullTableLoadError) throw err; return 0; }
     const rows = view.filter((r) => r.msgid !== "egress-system" && r.direction !== "res");
     let baseRid = 0;
     for (let i = rows.length - 1; i >= 0; i--) {

@@ -132,10 +132,7 @@ test("eg mode: a generic recording failure from the deferred flush is MARKED and
             throw new Error("injected recording fault (test)");
         },
         egressStateView: () => [],
-        egressStateViewAt: () => [],
         egressStateMaxSeq: () => 0,
-        egressFlowWalkBack: () => null,
-        egressStateTruncateAfter: () => 0,
     } as unknown as NonNullable<ReturnType<SessionStore["egressOpLogStore"]>>;
     store.egressOpLogStore = (() => throwingStub) as typeof store.egressOpLogStore;
 
@@ -170,10 +167,7 @@ function genericAppendStore(): EgressOpLogStore {
             throw new Error("injected non-deferred recording fault");
         },
         egressStateView: () => [],
-        egressStateViewAt: () => [],
         egressStateMaxSeq: (): number => 0,
-        egressFlowWalkBack: () => null,
-        egressStateTruncateAfter: (): number => 0,
     };
 }
 

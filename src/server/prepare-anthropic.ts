@@ -58,6 +58,7 @@ import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recor
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 
@@ -502,14 +503,19 @@ export async function prepareAnthropic(
         // (applyAbsorbView hides regardless of enablement).
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const absorbTools = absorbToolsFor(absorbBlock?.toolName ?? ABSORB_TOOL_NAME);
-        const absorbActive = absorbBlock?.enabled === true && modelSurfaceOn;
+        // #9151: egress-on sessions force absorb/rules OFF — the absorbed/rules
+        // growth sets are retired from the kstate residual (no dedicated egress
+        // table), so the features must not run. Arm marker = the session-level
+        // egress commitment (KDD#25).
+        const egMode = session.metadata["egressAuthority"] === true;
+        const absorbActive = absorbBlock?.enabled === true && modelSurfaceOn && !egMode;
         // #5765: block-lifecycle tools — one switch, off by default.
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && modelSurfaceOn;
         // acp_rule has no processTurn side effect (no markers/instructions are
         // ever injected into messages), so unlike absorb it needs no loop-
         // config stripping — only tool availability matters.
-        const rulesActive = rulesEnabled(config) && modelSurfaceOn;
+        const rulesActive = rulesEnabled(config) && modelSurfaceOn && !egMode;
         // [#1097] the kernel ccr-store node ID-references oversized tool results
         // BEFORE absorb (ID-reference wins over distill); armed policy is
         // stamped per-request — strip `ccr` from the loop config when disarmed
@@ -783,7 +789,9 @@ export async function prepareAnthropic(
                     baseSeq: egressAuth?.baseSeq ?? 0,
                     // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
                     incrementalResend: incrView !== undefined,
-                    conversation: laneCoreForRecord,
+                    // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
+                    // through this lane must not re-book them (the record seam would fault).
+                    conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: extractSystem(systemOut) ?? "",
                     log,
                     blockLedger: egressBlockLedgerFor(session),

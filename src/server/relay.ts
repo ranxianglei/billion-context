@@ -1,6 +1,7 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
 import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
 import { EgressInvariantFaultError, isEgressRecordingFault } from "../storage/egress-record.js";
+import { EgressFullTableLoadError } from "../storage/egress-state.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
@@ -2732,7 +2733,13 @@ async function forwardCapturedInner(
             // tool is callable, keeping loop re-requests byte-consistent with
             // the first request (prefix-cache anchor).
             const absorbBlock = effectiveAbsorbBlock(prepared.pluginMode === true, config, opts.compress.absorb);
-            const absorbActive = absorbBlock?.enabled === true && opts.compress.injectTool && !textProtocol;
+            // #9151: egress-on sessions force absorb OFF — same gate as prepare*
+            // (the absorbed growth set is retired from the egress kstate residual,
+            // so the feature must not run). Arm marker = session-level egress
+            // commitment (KDD#25). Round-2 must strip absorb identically or the
+            // loop re-request forks at the absorb section (prefix-cache break).
+            const egMode = prepared.session.metadata["egressAuthority"] === true;
+            const absorbActive = absorbBlock?.enabled === true && opts.compress.injectTool && !textProtocol && !egMode;
             // #5765 cache-seam parity: the block-ops section rides the round-2
             // rebuild exactly like the steady prepare* paths (hybrid lane on
             // text protocol — it is a function tool there).
@@ -2903,6 +2910,10 @@ async function forwardCapturedInner(
             // egress attribution; headers are already sent, so the funnel just
             // ends the response + logs (emitStreamError is skipped).
             if (e instanceof EgressInvariantFaultError) throw e;
+            // #9130 ruling: the full-table-load assertion is a hard fault — rethrow it
+            // so the dispatch funnel answers 5xx with egress attribution, instead of
+            // emitStreamError below degrading it to an in-band frame over HTTP 200.
+            if (e instanceof EgressFullTableLoadError) throw e;
             if (egressPlaneGateOn() && isEgressRecordingFault(e)) throw e;
             emitStreamError(res, prepared.commandcode ? "commandcode" : prepared.protocol, (e as Error)?.message ?? String(e), (m) => log("error", `[${prepared.session.id}] ${m}`), opts.streamErrorShape);
         } finally {
@@ -3053,6 +3064,9 @@ async function forwardCapturedInner(
                 // downgrading to the raw upstream dump below. Every other error keeps
                 // the pre-#8856 best-effort behavior.
                 if (err instanceof EgressInvariantFaultError) throw err;
+                // #9130 ruling: the full-table-load assertion is a hard fault — propagate,
+                // never the raw-upstream 200 dump below (mirrors the streaming twin above).
+                if (err instanceof EgressFullTableLoadError) throw err;
                 // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is
                 // failure", #9061 batch-3): an eg-mode egress recording fault is a
                 // hard fault — rethrow so the dispatch funnel answers it loudly

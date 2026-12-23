@@ -50,6 +50,8 @@ import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recor
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
+import { EgressFullTableLoadError } from "../storage/egress-state.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
@@ -342,14 +344,16 @@ export async function prepareGoogle(
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const absorbTools = absorbToolsFor(absorbBlock?.toolName ?? ABSORB_TOOL_NAME);
-        const absorbActive = absorbBlock?.enabled === true && shouldInject;
+        // #9151: egress-on sessions force absorb/rules OFF (growth sets retired).
+        const egMode = session.metadata["egressAuthority"] === true;
+        const absorbActive = absorbBlock?.enabled === true && shouldInject && !egMode;
         // #5765: block-lifecycle tools — one switch, off by default.
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject;
         // acp_rule has no processTurn side effect (no markers/instructions are
         // ever injected into messages), so unlike absorb it needs no loop-
         // config stripping — only tool availability matters.
-        const rulesActive = rulesEnabled(config) && shouldInject;
+        const rulesActive = rulesEnabled(config) && shouldInject && !egMode;
         const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
         // #2432/#2658: same post-landing recovery as the openai/responses/
         // anthropic lanes — dsh desktop's native compaction can land without
@@ -569,7 +573,9 @@ export async function prepareGoogle(
                     baseSeq: egressAuth?.baseSeq ?? 0,
                     // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
                     incrementalResend: incrView !== undefined,
-                    conversation: laneCoreForRecord,
+                    // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
+                    // through this lane must not re-book them (the record seam would fault).
+                    conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: googleOutboundSystem ?? googleClientSystem,
                     log,
                     blockLedger: egressBlockLedgerFor(session),
@@ -815,6 +821,8 @@ export function prepareGoogleCountTokens(
             compressInjected: false,
         };
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         log("warn", `[${sessionId}] countTokens prune failed, forwarding unchanged: ${String(err)}`);
         return {
             body: JSON.stringify({ ...parsed }),

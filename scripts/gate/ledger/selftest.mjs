@@ -558,26 +558,26 @@ if (!h6Writer) {
   const FLOW_DDL = "CREATE TABLE egress_block_flow (session_id TEXT, op_seq INTEGER, row_type TEXT, block_id TEXT, flow_op_seq INTEGER, payload TEXT);";
   const STATE_DDL = "CREATE TABLE egress_block_state (session_id TEXT, block_id TEXT, pos INTEGER);";
   const MSGFLOW_DDL = "CREATE TABLE egress_flow (session_id TEXT, op_seq INTEGER);";
-  const P = (sm, ss, em, es, extra) => JSON.stringify({ startMsgid: sm, startSeq: ss, endMsgid: em, endSeq: es, active: true, ...(extra ?? {}) });
+  const P = (ranges, extra) => JSON.stringify({ coveredRanges: ranges, active: true, ...(extra ?? {}) });
   // (a) healthy plane: b1 I + U (coords identical, active flips), b2 I + U + D
   // (terminal reaped carries the same coords) → pass.
   const goodDir = path.join(tmp, "h9-good", "sessions");
   mkBlockDb(goodDir, [[FLOW_DDL, [
-    `INSERT INTO egress_block_flow VALUES ('s1', 1, 'I', 'b1', 1, '${P("a", 1, "c", 3)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 2, 'U', 'b1', 2, '${P("a", 1, "c", 3, { active: false })}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 3, 'I', 'b2', 3, '${P("e", 5, "h", 8)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 4, 'U', 'b2', 4, '${P("e", 5, "h", 8)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 5, 'D', 'b2', 5, '${P("e", 5, "h", 8, { reaped: true })}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 1, 'I', 'b1', 1, '${P([{ start: 1, end: 3 }])}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 2, 'U', 'b1', 2, '${P([{ start: 1, end: 3 }], { active: false })}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 3, 'I', 'b2', 3, '${P([{ start: 5, end: 8 }])}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 4, 'U', 'b2', 4, '${P([{ start: 5, end: 8 }])}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 5, 'D', 'b2', 5, '${P([{ start: 5, end: 8 }], { reaped: true })}');`,
   ]]]);
   const h9good = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-good"));
   ok(h9good.layers.H.H9.status === "pass", "H9 = pass (U/D rows carry the I-row coords)", `${h9good.layers.H.H9.status} ${h9good.layers.H.H9.detail ?? ""}`);
   ok(h9good.layers.H.H9.value?.blocks === 2 && h9good.layers.H.H9.value?.uRows === 2 && h9good.layers.H.H9.value?.dRows === 1, "H9 value counts blocks/U/D", JSON.stringify(h9good.layers.H.H9.value));
-  // (b) the #8242 shape: a U whose coords collapsed to 0/0 after the fold →
+  // (b) the #8242 shape: a U whose coveredRanges collapsed to [] after the fold →
   // fail, sinks overall.
   const badDir = path.join(tmp, "h9-bad", "sessions");
   mkBlockDb(badDir, [[FLOW_DDL, [
-    `INSERT INTO egress_block_flow VALUES ('s2', 1, 'I', 'b3', 1, '${P("a", 1, "c", 3)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s2', 2, 'U', 'b3', 2, '${P(null, 0, null, 0)}');`,
+    `INSERT INTO egress_block_flow VALUES ('s2', 1, 'I', 'b3', 1, '${P([{ start: 1, end: 3 }])}');`,
+    `INSERT INTO egress_block_flow VALUES ('s2', 2, 'U', 'b3', 2, '${P([])}');`,
   ]]]);
   const h9bad = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-bad"));
   ok(h9bad.layers.H.H9.status === "fail" && /#8242/.test(h9bad.layers.H.H9.detail ?? ""), "H9 = fail (U moved coords off the I row)", `${h9bad.layers.H.H9.status} ${h9bad.layers.H.H9.detail ?? ""}`);
@@ -608,9 +608,9 @@ if (!h6Writer) {
   const reconDir = path.join(tmp, "h9-recon", "sessions");
   mkBlockDb(reconDir, [
     [FLOW_DDL, [
-      `INSERT INTO egress_block_flow VALUES ('s4', 1, 'I', 'b1', 10, '${P("a", 1, "c", 3)}');`,
-      `INSERT INTO egress_block_flow VALUES ('s4', 2, 'I', 'b2', 11, '${P("e", 5, "h", 8)}');`,
-      `INSERT INTO egress_block_flow VALUES ('s4', 3, 'D', 'b2', 11, '${P("e", 5, "h", 8, { reaped: true })}');`,
+      `INSERT INTO egress_block_flow VALUES ('s4', 1, 'I', 'b1', 10, '${P([{ start: 1, end: 3 }])}');`,
+      `INSERT INTO egress_block_flow VALUES ('s4', 2, 'I', 'b2', 11, '${P([{ start: 5, end: 8 }])}');`,
+      `INSERT INTO egress_block_flow VALUES ('s4', 3, 'D', 'b2', 11, '${P([{ start: 5, end: 8 }], { reaped: true })}');`,
     ]],
     [STATE_DDL, [`INSERT INTO egress_block_state VALUES ('s4', 'b1', 0);`]],
     [MSGFLOW_DDL, [`INSERT INTO egress_flow VALUES ('s4', 10);`, `INSERT INTO egress_flow VALUES ('s4', 11);`]],
@@ -621,7 +621,7 @@ if (!h6Writer) {
   // (h) twin mismatch: the flow shows 1 live block, the state lost it → fail.
   const twinDir = path.join(tmp, "h9-twin", "sessions");
   mkBlockDb(twinDir, [
-    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s5', 1, 'I', 'b1', 10, '${P("a", 1, "c", 3)}');`]],
+    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s5', 1, 'I', 'b1', 10, '${P([{ start: 1, end: 3 }])}');`]],
     [STATE_DDL, []],
     [MSGFLOW_DDL, [`INSERT INTO egress_flow VALUES ('s5', 10);`]],
   ]);
@@ -631,7 +631,7 @@ if (!h6Writer) {
   // (i) orphan state row: the state holds a block the flow never wrote → fail.
   const orphDir = path.join(tmp, "h9-orph", "sessions");
   mkBlockDb(orphDir, [
-    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s6', 1, 'I', 'b1', 10, '${P("a", 1, "c", 3)}');`]],
+    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s6', 1, 'I', 'b1', 10, '${P([{ start: 1, end: 3 }])}');`]],
     [STATE_DDL, [`INSERT INTO egress_block_state VALUES ('s6', 'b1', 0);`, `INSERT INTO egress_block_state VALUES ('s6', 'bX', 1);`]],
     [MSGFLOW_DDL, [`INSERT INTO egress_flow VALUES ('s6', 10);`]],
   ]);
@@ -642,8 +642,8 @@ if (!h6Writer) {
   const gapDir = path.join(tmp, "h9-gap", "sessions");
   mkBlockDb(gapDir, [
     [FLOW_DDL, [
-      `INSERT INTO egress_block_flow VALUES ('s7', 1, 'I', 'b1', 10, '${P("a", 1, "c", 3)}');`,
-      `INSERT INTO egress_block_flow VALUES ('s7', 2, 'I', 'b2', 11, '${P("e", 5, "h", 8)}');`,
+      `INSERT INTO egress_block_flow VALUES ('s7', 1, 'I', 'b1', 10, '${P([{ start: 1, end: 3 }])}');`,
+      `INSERT INTO egress_block_flow VALUES ('s7', 2, 'I', 'b2', 11, '${P([{ start: 5, end: 8 }])}');`,
     ]],
     [STATE_DDL, [`INSERT INTO egress_block_state VALUES ('s7', 'b1', 0);`, `INSERT INTO egress_block_state VALUES ('s7', 'b2', 2);`]],
     [MSGFLOW_DDL, [`INSERT INTO egress_flow VALUES ('s7', 10);`, `INSERT INTO egress_flow VALUES ('s7', 11);`]],
@@ -655,7 +655,7 @@ if (!h6Writer) {
   // fold forbids) → fail.
   const wmDir = path.join(tmp, "h9-wm", "sessions");
   mkBlockDb(wmDir, [
-    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s8', 1, 'I', 'b1', 99, '${P("a", 1, "c", 3)}');`]],
+    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s8', 1, 'I', 'b1', 99, '${P([{ start: 1, end: 3 }])}');`]],
     [STATE_DDL, [`INSERT INTO egress_block_state VALUES ('s8', 'b1', 0);`]],
     [MSGFLOW_DDL, [`INSERT INTO egress_flow VALUES ('s8', 10);`]],
   ]);

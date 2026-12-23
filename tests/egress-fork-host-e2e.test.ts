@@ -605,28 +605,28 @@ test("#7658 T9: the egress BLOCK LEDGER is written on the egress record path (th
         const iRow = flowRows.find((r) => r["row_type"] === "I" && r["block_id"] === "b1");
         assert(iRow !== undefined, "the I row for b1 in the block flow");
         // Self-contained (ruling 7439-2): the I row carries the block's FULL
-        // bytes (the original covered messages, not the summary) and the
-        // kstate residual sidecar; coordinates are best-effort on the egress
-        // clock — b1's covered cells were D-retired by THIS turn, so the seqs
-        // are the 0/0 "unknown bounds" shape and the msgids carry the range.
+        // bytes (the original covered messages, not the summary); coverage is
+        // the kernel's multi-interval proof (coveredRanges) recorded at fold
+        // time — b1's covered cells D-retire in THIS turn, but the proof does
+        // not depend on the view (#9120).
         const payload = JSON.parse(String(iRow!["payload"])) as Record<string, unknown>;
         assert(payload["full"] === undefined || String(payload["full"]).includes(String(HISTORY[1]!.content)), "the I row's full bytes carry the original covered messages");
-        const sidecar = iRow!["kstate_json"];
-        assert(typeof sidecar === "string" && sidecar.length > 0, "the kstate residual sidecar rides the row");
-        JSON.parse(sidecar as string);
         // #8841 behaviour assertion (was: `startMsgid === "p9-id-1"` /
-        // `endMsgid === "p9-id-3"`). Since #8804 the covered cells carry
-        // msgid="" and the coverage coordinates are recorded on the egress rid
-        // clock ("r<rid>"), so the host-msgid pins are meaningless. The
-        // behaviour: the ledger I row records a coverage RANGE (both bounds
-        // present) so replay/reconstruction knows what the block covers — the
-        // covered CONTENT is asserted above via the row's `full` bytes.
-        assert(typeof payload["startMsgid"] === "string" && (payload["startMsgid"] as string).length > 0, "coverage start coordinate recorded");
-        assert(typeof payload["endMsgid"] === "string" && (payload["endMsgid"] as string).length > 0, "coverage end coordinate recorded");
-        // Replay reconstructs the block set from the ledger alone.
-        const rep = h.store.egressOpLogStore()!.egressBlockReplay("p9", Number(stateRows[0]!["op_seq"]));
-        assert(rep.blocks.has("b1"), "replay returns b1");
-        assert(typeof rep.kstate === "string" && rep.kstate.length > 0, "replay returns the sidecar");
+        // `endMsgid === "p9-id-3"`); #9120 retires the msgid span entirely.
+        // The behaviour: the ledger I row records the kernel's multi-interval
+        // coverage PROOF (coveredRanges, rid clock) so replay/reconstruction
+        // knows exactly what the block covers — a hole stays a hole, never a
+        // min/max span. The covered CONTENT is asserted above via the row's
+        // `full` bytes.
+        const cov = payload["coveredRanges"];
+        assert(Array.isArray(cov) && cov.length > 0, "coverage ranges recorded (the kernel proof rides the I row)");
+        for (const r of cov as Array<{ start: unknown; end: unknown }>) {
+            assert(typeof r.start === "number" && typeof r.end === "number" && r.start >= 1 && r.end >= r.start, `every covered range is a sane rid interval: ${JSON.stringify(r)}`);
+        }
+        // #9151: the load source — materialized blocks (the sidecar column
+        // is GONE; the bounded constants ride session_ext, not this row).
+        const blocks = h.store.egressOpLogStore()!.egressBlockView("p9");
+        assert(blocks.has("b1"), "the materialized view returns b1");
     } finally {
         await h.close(h.store);
     }

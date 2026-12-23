@@ -10,6 +10,7 @@ import { currentCalibrationFactor, strippedResponseIdWarning } from "../util.js"
 import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared } from "../server.js";
 import { isSubagentPrompt } from "../session-title.js";
 import { collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot } from "./responses-ordering.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
@@ -59,6 +60,7 @@ import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
+import { EgressFullTableLoadError } from "../storage/egress-state.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER, rebuildAppendPrefix, restampTailCores } from "./envelope.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
@@ -360,6 +362,8 @@ export async function prepareResponses(
                     // #8966: the incremental path is engaged, so a wire-rebuild
                     // failure is a hard error — throw, NOT a silent full-parse
                     // fallback (AGENTS.md rule 0: no fallback / no retreat).
+                    // #9130 ruling: the full-table-load assertion keeps its identity — no conversion into a retryable resend error.
+                    if (err instanceof EgressFullTableLoadError) throw err;
                     throw new IncrementalResendError(`incremental resend: responses wire rebuild failed — ${err instanceof Error ? err.message : String(err)}`);
                 }
             }
@@ -554,12 +558,14 @@ export async function prepareResponses(
         // so strip absorb from the loop config there (both modes).
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const absorbTools = absorbToolsFor(absorbBlock?.toolName ?? ABSORB_TOOL_NAME);
-        const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !responsesTextProtocol;
+        // #9151: egress-on sessions force absorb/rules OFF (growth sets retired).
+        const egMode = session.metadata["egressAuthority"] === true;
+        const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !responsesTextProtocol && !egMode;
         // #5765: block ops ride the hybrid function lane too (text protocol
         // included — unlike absorb they ARE function tools there).
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
-        const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !responsesTextProtocol;
+        const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !responsesTextProtocol && !egMode;
         const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
         // #2372/#2432: LOCAL auto-compaction — the client compacts on its own
         // and the call never transits the proxy; the first the proxy hears of
@@ -742,7 +748,17 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
-        const ordered = repairResponsesAssistantOrdering(applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId), originalMessages);
+        // #9121: the ledger records ONLY the real conversation core. The ordering
+        // repair mints OUTBOUND-ONLY turn separators (acp_turn_sep_*) into its
+        // OUTPUT for the wire; those markers must never be booked into egress_flow
+        // (a position-scoped id re-minted per turn -> rid inflation, #9029
+        // collisions, ts drift). So the record uses `coreForRecord` — the repair
+        // INPUT, which by construction contains no separators — while the repair
+        // OUTPUT (processedMessages / laneCore) feeds the wire only. Separators are
+        // therefore never GENERATED into the recorded body, not stripped after the
+        // fact. (src/turn-separator.ts OUTBOUND-ONLY contract.)
+        const coreForRecord = applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId);
+        const ordered = repairResponsesAssistantOrdering(coreForRecord, originalMessages);
         processedMessages = ordered.messages;
         separatorSlots = ordered.slots;
         // #3477: consume the announced native-compaction boundary (pi session_compact
@@ -788,7 +804,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     // (stampEgressCitations) is retired with the issue's three
                     // defects (res untagged / idless exemption dead / stamped
                     // rid ≠ recorded rid).
-                    conversation: laneCore,
+                    // #9121: record the pre-repair CORE (coreForRecord). It is the
+                    // repair's INPUT, so it never contains the ordering repair's
+                    // OUTBOUND-ONLY turn separators (src/turn-separator.ts contract) —
+                    // they are minted only into the wire view (processedMessages /
+                    // laneCore) above. The serve-from-log swap below re-repairs the
+                    // rebuilt view so the wire keeps its separators.
+                    conversation: coreForRecord,
                     systemText: projection.systemParts.join("\n\n"),
                     log,
                     blockLedger: egressBlockLedgerFor(session),
@@ -824,7 +846,20 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                 egressRecordOk = recorded !== null;
                 if (recorded !== null && egressSwapApplied) {
                     const rebuilt = rebuildCoreFromLog(recorded);
-                    if (rebuilt !== null) laneCore = rebuilt;
+                    if (rebuilt !== null) {
+                        // #9121: the record above stripped the ordering separators,
+                        // so the rebuilt view has none. Re-run the ordering repair
+                        // on it: the separators land back on the SERVE view (the
+                        // wire keeps its legal shape) and separatorSlots is
+                        // re-minted in the same pass — collectSeparatorManifest
+                        // below matches carriers by object identity against the
+                        // final wire array, so the slots MUST come from this repair,
+                        // not the pre-record one. withoutTurnSeparators also heals
+                        // legacy ledgers that still carry acp_turn_sep_* rows.
+                        const reRepaired = repairResponsesAssistantOrdering(withoutTurnSeparators(rebuilt), originalMessages);
+                        laneCore = reRepaired.messages;
+                        separatorSlots = reRepaired.slots;
+                    }
                 }
             }
         }
@@ -1336,6 +1371,8 @@ export function prepareResponsesCompact(
         session.state = prevState;
         session.contentStore = prevStore;
         session.contentStoreDirty = prevStoreDirty;
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         log("warn", `[${session.id}] codex compact forge failed (${String(err)}); passing through to upstream`);
         return base;
     }

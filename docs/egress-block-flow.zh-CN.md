@@ -28,10 +28,7 @@
 ```json
 {
   "tier": 1,
-  "startMsgid": "m00001",
-  "startSeq": 1,
-  "endMsgid": "m00005",
-  "endSeq": 5,
+  "coveredRanges": [{ "start": 1, "end": 5 }],
   "supersedesBlockId": null,
   "active": true,
   "reaped": false,
@@ -41,6 +38,8 @@
 ```
 
 自包含字节（D2）：两表中零 content-CAS 引用。
+
+覆盖是内核的多区间 rid 证明（#9120）：`coveredRanges` 每段连续覆盖携带一个 `{start, end}` rid 区间——折叠范围内的保护消息或被宿主删除的段落保持为「洞」，绝不被吞并。`[]` = 折叠无法证明其覆盖（内核的诚实缺口）。携带已退役 `startMsgid`/`startSeq`/`endMsgid`/`endSeq` 形态的 pre-#9120 行在读取时升为单元素数组；`0/0` 行读作 `[]`。
 
 ## kstate 边车
 

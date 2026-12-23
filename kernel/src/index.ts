@@ -4,6 +4,7 @@ export type {
   Ports,
   CompressionCore,
   ProcessTurnInput,
+  ProcessTurnIncrementalInput,
   ApplyCompressionInput,
 } from "./compress.js";
 export {
@@ -33,6 +34,7 @@ export {
 } from "./refs.js";
 export {
   prune,
+  coveredRangesOf,
   baseIdOf,
   isCovered,
   SUMMARY_HEADER,
@@ -327,7 +329,9 @@ export {
   matchToolPath,
   matchToolPattern,
   toolPathOf,
+  computeProtectedSetSnapshot,
   type LatestProtected,
+  type ProtectedSetSnapshot,
 } from "./protected.js";
 export {
   runPipeline,

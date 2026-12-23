@@ -48,7 +48,7 @@
  */
 
 import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
-import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
@@ -59,6 +59,7 @@ import { defaultCountTokens, thinkingTokenValue } from "../../kernel/src/tokeniz
 import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
+import { isResponsesTurnSeparatorId } from "../turn-separator.js";
 
 // #8908: fork children copy the parent's WHOLE flow (ruling 7439), so the
 // parent tail past the fork point sits in the child's egress state. The normal
@@ -643,9 +644,6 @@ export interface EgressOpLogStore {
      *  batch does not replay. Returns the stamped view the tables now hold. */
     egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number): EgressViewRow[];
     egressStateView(sessionId: string): EgressViewRow[];
-    /** Rollback reconstruction at any op_seq (full history from 0 — there
-     *  is no base row). */
-    egressStateViewAt(sessionId: string, opSeq: number): EgressViewRow[];
     /** Highest op_seq in the flow (0 = no rows). */
     egressStateMaxSeq(sessionId: string): number;
     /** #8514 defense (sticky tier): did this session EVER hold a real,
@@ -668,21 +666,10 @@ export interface EgressOpLogStore {
      *  live view only (a retired rid then re-anchors — safe, never a false
      *  resolution); the production UnifiedStore implements it. */
     egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
-    /** 7773 walk-back: one O(n) pass over the flow's FULL history returning
-     *  the newest healthy NON-EMPTY prefix (seq + view), or null when no
-     *  non-empty healthy prefix exists (corruption reaching the floor).
-     *  The flow is append-only — there is no base row to anchor to, so the
-     *  walk has no fixed distance bound. */
-    egressFlowWalkBack(sessionId: string): { seq: number; view: EgressViewRow[] } | null;
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:
      *  shims without it keep the legacy ext read. */
     egressSystemInput?(sessionId: string): string | null;
-    /** Recovery (ruling 7439-5): delete rows past `opSeq` in BOTH tables —
-     *  rows beyond a corrupt point are unusable by definition (no replay can
-     *  ever include them), so recovery = flow back to the last healthy point.
-     *  Append-only covers HEALTHY history only. Returns rows removed. */
-    egressStateTruncateAfter(sessionId: string, opSeq: number): number;
     /** #7664 (PR-A): the block-lifecycle ledger (dual-clock tables). Optional
      *  — a store without block tables (test shims) skips ledgering entirely;
      *  the production UnifiedStore implements both. */
@@ -1212,6 +1199,27 @@ export function recordEgressTurn(args: {
     // (client msgid pinned onto rows vs server rid). Row identity is the rid
     // alone now; buildEgressViewRows demotes hash ids to the "" sentinel.
     const next = buildEgressViewRows(conversation, systemText);
+    // #9121 (owner directive 2026-12-22): the flow table stores REAL HISTORY
+    // ONLY. The Responses ordering repair's turn separators (acp_turn_sep_*)
+    // are OUTBOUND-ONLY markers (src/turn-separator.ts: "exclude them
+    // everywhere coverage is stored or compared"); their ids are per-turn
+    // position numbers that reset to _1 every round, so recording them booked
+    // the same id under a fresh rid every turn — rid inflation, #9029
+    // collisions, ts drift. This seam is the one gate every REQUEST-
+    // conversation write funnels through (the generation-side direct appends
+    // — orphan bytes, res-tag mints, handoff batches — carry only
+    // server-produced output, which never contains separators): a separator
+    // row reaching here is a caller bug — throw loudly (rule 0, no silent
+    // booking), never write.
+    for (const row of next) {
+        if (isResponsesTurnSeparatorId(row.msgid)) {
+            throw new EgressInvariantFaultError(
+                `egress record refused: turn separator row ${row.msgid} reached the flow writer — ` +
+                `ordering separators are OUTBOUND-ONLY (src/turn-separator.ts); the caller must ` +
+                `strip them (withoutTurnSeparators) before recordEgressTurn (#9121)`,
+            );
+        }
+    }
     // #8953 identity-only reconcile: absorb a resend onto its ledger row by rid
     // ONLY (leading rid tag or r<rid> bytes.id, content as confirmation). An h_
     // id or an identity-less row is a hard fault — no content-guessing fallback.
@@ -1454,8 +1462,8 @@ export function appendEgressTurnBatch(args: {
         return stamped;
     }
     // The block batch is computed BEFORE the write so plan and write ride
-    // the same fold transaction. #9052: the snapshots read the kernel's
-    // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+    // the same fold transaction. #9120: the snapshots read the kernel's
+    // proven coverage intervals (block.coveredRanges) — no id parsing.
     const foldPlan = computeFoldBlockPlan(store, sessionId, ledger);
     if (ops.length === 0 && foldPlan === null) return prev;
     if (foldPlan === undefined) {
@@ -1688,14 +1696,19 @@ function computeFoldBlockPlan(
     // self-heals next turn" degrade. A block ledger that cannot be read/diffed is
     // a bug — propagate loudly instead of silently dropping the block plane.
     // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
-    // an existing block CARRIES its stored startSeq/endSeq forward; only
-    // a fresh block (I) resolves. #9052: resolution reads the kernel's
-    // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+    // an existing block CARRIES its stored coveredRanges forward; only
+    // a fresh block (I) resolves. #9120: resolution reads the kernel's
+    // proven coverage intervals (block.coveredRanges) — no id parsing.
     const prev = store.egressBlockView(sessionId);
     const current = buildEgressBlockSnapshots(ledger, prev);
     const ops = diffBlockSet(prev, current);
     if (ops.length === 0) return null;
-    return { ops, kstateJson: serializeKstateResidual(ledger.state) };
+    // #9151 follow-up: the block-table kstate_json column is a WRITE-ONLY
+    // historical snapshot (owner ruling) — serialize the full kernel residual
+    // onto it. The 6 bounded CONSTANTS ALSO ride the fold transaction's
+    // session_ext write (atomic with the fold — see egress-fold.ts); the cold
+    // rebuild reads session_ext, never this sidecar.
+    return { ops, kstateJson: serializeKstateResidual(ledger.state), constants: serializeKstateConstants(ledger.state) };
 }
 
 /** #7664 (PR-A): the egress-on twin of the unified-leg block recorder
@@ -1718,9 +1731,9 @@ function ledgerEgressBlocks(
     if (typeof store.egressBlockView !== "function" || typeof store.egressBlockAppendOps !== "function") return;
     try {
         // 2026-12-04 (#8242, owner ruling: coords computed ONCE at birth) —
-        // an existing block CARRIES its stored startSeq/endSeq forward; only
-        // a fresh block (I) resolves. #9052: resolution reads the kernel's
-        // proven coverage coords (block.startSeq/endSeq) — no id parsing.
+        // an existing block CARRIES its stored coveredRanges forward; only
+        // a fresh block (I) resolves. #9120: resolution reads the kernel's
+        // proven coverage intervals (block.coveredRanges) — no id parsing.
         const prev = store.egressBlockView(sessionId);
         const current = buildEgressBlockSnapshots(ledger, prev);
         const ops = diffBlockSet(prev, current);
@@ -1735,60 +1748,25 @@ function ledgerEgressBlocks(
 }
 
 
-/** Ruling 7439-5 degrade ladder — hydrate the flow's CURRENT point; when
- * the log cannot replay (a corrupt row), WALK BACK (7773: one O(n) pass
- * over the flow's FULL history — it is append-only, there is no base row to
- * anchor to, so there is no fixed distance bound) to the NEWEST healthy
- * op_seq and TRUNCATE past it: rows beyond a corrupt point are unusable by
- * definition (no replay can ever include them), so recovery means flowing
- * back to the last healthy point in the tables themselves — never to the
- * client's bytes. Returns null = no healthy NON-EMPTY point: a session that
- * HAS rows but none that replay is whole-flow-unreadable, and the caller
- * hard-fails the turn instead of falling back to client bytes (ruling
- * 7439-5). The only legitimate empty flow is a ROW-LESS session, which the
- * try path above returns as seq 0 / degraded=false (the turn-1 bootstrap).
- * The truncated count is observability for the warn log. */
+/** Hydrate the flow's CURRENT point (the materialized live view). A log that
+ * does not replay (EgressStateCorruptError) returns null — the recovery
+ * ladder (walk-back + truncate) was removed together with the full-table-read
+ * machinery; the caller hard-fails (authority) or degrades (mirror) on null.
+ * Any other failure (busy, locked, I/O) propagates — never swallow it.
+ * The only legitimate empty flow is a ROW-LESS session, which returns
+ * seq 0 / degraded=false (the turn-1 bootstrap). */
 export function recoverEgressBase(
     store: EgressOpLogStore,
     sessionId: string,
-    options: { walk?: boolean } = {},
 ): { view: EgressViewRow[]; seq: number; degraded: boolean; truncated: number } | null {
     const maxSeq = store.egressStateMaxSeq(sessionId);
-    let damage: string;
     try {
         const view = store.egressStateView(sessionId);
         return { view, seq: maxSeq, degraded: false, truncated: 0 };
     } catch (err) {
-        // #7574: only a log that does not replay is corruption. Any other
-        // failure (busy, locked, I/O) is rethrown and the rows stay as they
-        // are — this ladder's next step DELETES rows, so it must never run
-        // on a guess. It used to start on every error.
+        // #7574: only a log that does not replay is corruption; anything else
+        // (busy, locked, I/O) propagates — the caller decides, never a guess.
         if (!(err instanceof EgressStateCorruptError)) throw err;
-        damage = err.reason;
+        return null;
     }
-    // #7574: a session whose log is only a mirror (no authority) never
-    // loses rows over it — no walk-back, no truncation. The turn is served
-    // unrecorded until an operator resets the log (POST /__bili/egress/reset).
-    if (options.walk === false) return null;
-    // 7773: single-pass full-history walk-back. The flow is append-only, so
-    // every healthy point is a prefix from 0; the first row that does not
-    // apply delimits the newest healthy prefix (a prefix that includes a bad
-    // row can never replay). A walk-back that itself reports the flow as
-    // whole-unreadable is "no healthy point" (null → the caller hard-fails
-    // the turn); any other failure still rethrows — the next step DELETES
-    // rows, so it must never run on a guess.
-    let healthy: { seq: number; view: EgressViewRow[] } | null;
-    try {
-        healthy = store.egressFlowWalkBack(sessionId);
-    } catch (err) {
-        if (!(err instanceof EgressStateCorruptError)) throw err;
-        healthy = null;
-    }
-    if (healthy === null) return null;
-    const truncated = store.egressStateTruncateAfter(sessionId, healthy.seq);
-    loggerLog(
-        "error",
-        `[storage] egress session=${sessionId}: the outbound log did not replay (${damage}) — ${truncated} row(s) after op_seq ${healthy.seq} were removed and the session continues from op_seq ${healthy.seq} (${healthy.view.length} rows)`,
-    );
-    return { view: healthy.view, seq: healthy.seq, degraded: true, truncated };
 }

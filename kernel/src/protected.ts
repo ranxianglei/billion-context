@@ -811,3 +811,51 @@ function isObjWith(v: unknown, key: string, value: unknown): boolean {
     (v as Record<string, unknown>)[key] === value
   );
 }
+
+/** #9160 (issue stage 1): the protection sets assign-refs needs, pre-computed
+ *  by the host over the FULL ledger view. The incremental pass gives
+ *  assign-refs a tail-only input — the seed history the collectors read is
+ *  no longer there — so the host folds this computation into its ledger
+ *  traversal (a stage-1 piggyback; nothing is persisted). The snapshot is
+ *  the hand-off: the incremental assign-refs reads these sets instead of
+ *  scanning its input. */
+export interface ProtectedSetSnapshot {
+  /** Failed compress exchanges (refuse-to-fold set), both ref layouts. */
+  readonly failedCompressCallIds: Set<string>;
+  /** Protected call ids for the path-pattern pairing layout; undefined when
+   *  the config carries no "/" pattern (the pairing layout is inactive). */
+  readonly pathProtectedCallIds: Set<string> | undefined;
+  /** Latest-per-path protection window; undefined when no protection config
+   *  is active (mirrors assign-refs' hasProtection gate). */
+  readonly latest: LatestProtected | undefined;
+}
+
+export function computeProtectedSetSnapshot(
+  messages: CoreMessage[],
+  config: Pick<
+    Config,
+    | "protectedTools"
+    | "isToolProtected"
+    | "isMessageProtected"
+    | "protectedLatestTools"
+    | "isCompressTool"
+    | "messagePathOf"
+  >,
+): ProtectedSetSnapshot {
+  const hasProtection =
+    (config.protectedTools?.length ?? 0) > 0 ||
+    !!config.isToolProtected ||
+    !!config.isMessageProtected ||
+    (config.protectedLatestTools?.length ?? 0) > 0;
+  const hasPathPatterns = (config.protectedTools ?? []).some((p) =>
+    p.includes("/"),
+  );
+  return {
+    failedCompressCallIds: collectFailedCompressCallIds(messages, config),
+    pathProtectedCallIds:
+      hasProtection && hasPathPatterns
+        ? collectProtectedToolCallIds(messages, config)
+        : undefined,
+    latest: hasProtection ? collectLatestProtected(messages, config) : undefined,
+  };
+}

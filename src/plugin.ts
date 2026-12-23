@@ -9,11 +9,13 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
+import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
 import { renderAnchorTag } from "./server/egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
+import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
 import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
@@ -1591,7 +1593,7 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
  *  from. Last resort after the raw snapshot and the raw-tail
  *  reconstruction, so sessions where those still work keep today's
  *  behavior. */
-function egressOpLogSource(session: Session): CoreMessage[] | null {
+export function egressOpLogSource(session: Session): CoreMessage[] | null {
     if (session.metadata.egressAuthority !== true) return null;
     const st = getStore().egressOpLogStore();
     if (!st) return null;
@@ -1605,6 +1607,8 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     try {
         view = st.egressStateView(session.id);
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
         return null;
     }
@@ -1631,7 +1635,11 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     // (kernel ccr: "no ref is ever assigned"), so it has NO r<rid> entry in byRaw. Keep it
     // beside the ref-backed rows, else a folded parent loses its summary on the fork
     // identity path (the carrier row would be filtered out and the fold invisible to fork).
-    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
+    // #9121: legacy ledgers may carry acp_turn_sep_* rows (booked before the
+    // flow writer refused them). They are OUTBOUND-ONLY artifacts — drop them
+    // at the source so every consumer (fold/fork/compress) replays a clean
+    // conversation and the fold's full diff force-retires the stale rows.
+    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
     if (conversation.length === 0) return null;
     const rebuilt = rebuildCoreFromLog(conversation);
     if (!rebuilt) return null;
@@ -2137,8 +2145,8 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // shorter than the rebuilt prefix -> 400 envelope_base_mismatch
             // ("prefix has N element(s) but branch has only M id-run(s)"). Seed
             // the child's stored base at the last forked row so the handshake
-            // rebuilds exactly the fork prefix (egressFlowRowsUpToRid returns the
-            // 'req' rows up to it) and the child's first turn retires the dropped
+            // rebuilds exactly the fork prefix (the 'req' rows up to
+            // it) and the child's first turn retires the dropped
             // tail — the self-heal the fork e2e describes. The fork point rid is
             // read off the aligned source id (r<rid>, the kernel-numbered flow rid);
             // a non-aligned fallback source (h_/host id) simply does not match and
@@ -2878,9 +2886,10 @@ export async function handlePluginTool(
                     // flow's STRUCTURED rid at source (stampFlowNumbers) — the
                     // kernel attests the fold block from those stamps, no table
                     // and no id parsing.
-                    const foldMessages = foldSrc;
+                    // #9121: egressOpLogSource already drops legacy acp_turn_sep_*
+                    // rows at the source, so foldSrc is a clean replay.
                     const turn = deps.core.processTurn({
-                        messages: foldMessages,
+                        messages: foldSrc,
                         state: session.state,
                         config: ccrLoopConfig(session, effectiveConfig(session, deps.config)),
                         tokenCount: statusInputBaseline(session),
@@ -4669,6 +4678,10 @@ export async function pipePluginChatWithStrip(
         // as "upstream read failed" and would send an in-band truncation signal).
         // The top-level handler answers the fault loudly instead.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // #9130 ruling: the full-table-load assertion is a hard fault — rethrow it
+        // before the misattribution branches below, which would read it as "upstream
+        // read failed" and emit an in-band truncation signal over HTTP 200.
+        if (e instanceof EgressFullTableLoadError) throw e;
         // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
         // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
         // rethrow it (same rule as the citation-tag assertion above) so the top-level
@@ -6022,6 +6035,9 @@ export async function pipePluginResponsesWithStrip(
         // #8856 (review P1-1): same rule as the chat pipe — the owner's
         // citation-tag assertion is a hard fault, never an upstream-read failure.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // #9130 ruling: the full-table-load assertion is a hard fault — same rule as
+        // the chat lane, never an in-band "stream error" frame over HTTP 200.
+        if (e instanceof EgressFullTableLoadError) throw e;
         // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
         // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
         // rethrow it (same rule as the citation-tag assertion above) so the top-level

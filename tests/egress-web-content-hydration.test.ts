@@ -77,10 +77,7 @@ const FULL_TEXT = "[user]\nm00004 — archived turn body\n\n[user]\nm00005 — a
 
 const SNAPSHOT: EgressBlockSnapshot = {
     tier: 1,
-    startMsgid: "u4",
-    startSeq: 4,
-    endMsgid: "u5",
-    endSeq: 5,
+    coveredRanges: [{ start: 4, end: 5 }],
     supersedesBlockId: null,
     active: true,
     reaped: false,

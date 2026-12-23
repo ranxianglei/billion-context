@@ -68,10 +68,7 @@ test("#8061: fork an egress-on session on a fresh 7-table egress store — succe
         const ops: EgressOpLogStore = {
             egressAppendTurn: (s, o, b, n) => ustore!.egressAppendTurn(s, o, b, n),
             egressStateView: (s) => ustore!.egressStateView(s),
-            egressStateViewAt: (s, x) => ustore!.egressStateViewAt(s, x),
             egressStateMaxSeq: (s) => ustore!.egressStateMaxSeq(s),
-            egressFlowWalkBack: (s) => ustore!.egressFlowWalkBack(s),
-            egressStateTruncateAfter: (s, x) => ustore!.egressStateTruncateAfter(s, x),
         };
         const msgs: CoreMessage[] = [M("m1", "hello world"), M("m2", "hi there", "assistant")];
         const recorded = recordEgressTurn({ store: ops, sessionId: "parent-eg", prev: undefined, conversation: msgs, systemText: "sys", nowMs: 1000 });
