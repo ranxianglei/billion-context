@@ -49,7 +49,7 @@ import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import {
     diffBlockSet,
     egressBlockAppend,
-    egressBlockReplay,
+    egressBlockKstateSource,
     egressBlockView,
     egressPointFork,
     serializeKstateResidual,
@@ -3318,20 +3318,15 @@ export class UnifiedStore {
         return egressBlockView(this.db, sessionId);
     }
 
-    /** Fork/rollback reconstruction of the block set at the block's OWN
-     *  op_seq x (dual clocks — this is egress_block_flow's sequence, not the
-     *  flow watermark), plus the kstate sidecar from the last row at/before
-     *  x. */
-    egressBlockReplay(sessionId: string, x: number): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
-        return egressBlockReplay(this.db, sessionId, x);
-    }
-
-    /** The block table's own op_seq high-water (dual clocks — diagnostic
-     *  only; the point-fork watermark is the FLOW clock, egressStateMaxSeq,
-     *  because every block row's flow_op_seq pointer <= the flow MAX). */
-    egressBlockMaxSeq(sessionId: string): number {
-        const block = this.db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(sessionId) as { mx: number };
-        return Number(block.mx) || 0;
+    /** #9143: the kstate rebuild source for the egress-on LOAD path —
+     *  blocks from the MATERIALIZED egress_block_state table (direct ORDER BY
+     *  pos read, O(live blocks)) + the residual from ONE bounded point query
+     *  on the flow (a D-tail session's residual exists only there).
+     *  Successor of the forbidden full-ledger replay (#9130) — that machinery
+     *  is deleted; the true point fork's block reconstruction is #9133's
+     *  pending rewrite. */
+    egressBlockKstateSource(sessionId: string): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
+        return egressBlockKstateSource(this.db, sessionId);
     }
 
     /** #7577 D5: point fork — copy the parent's egress + block op logs up to

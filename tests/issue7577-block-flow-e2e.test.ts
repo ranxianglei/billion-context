@@ -55,7 +55,7 @@ import { createSession } from "../src/session.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView, egressStateAt } from "../src/storage/egress-state.ts";
-import { egressBlockReplay } from "../src/storage/egress-block.ts";
+import { egressBlockView } from "../src/storage/egress-block.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
 
@@ -220,9 +220,10 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.deepEqual(VIEW_KEY(view4), VIEW_KEY(row3), "post-restart view is byte-equal (replay works over the interleaved log)");
         const tsStamps = db2.egressTsStamps(sid);
         assert.ok(tsStamps && Object.keys(tsStamps).length >= 52, "tsStamps derive from the log after the trim");
-        const replayed = egressBlockReplay(dbv, sid, (dbv.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx);
-        assert.equal(replayed.blocks.size, 1, "block table replays to the live set");
-        assert.equal(replayed.blocks.get(blk.blockId)?.active, true);
+        // #9143: the live set is a DIRECT read of the materialized table.
+        const live = egressBlockView(dbv, sid);
+        assert.equal(live.size, 1, "the materialized table reads to the live set");
+        assert.equal(live.get(blk.blockId)?.active, true);
 
         // ---------------- fork-to-now: all four tables ---------------------
         const parentMax = db2.egressStateMaxSeq(sid);

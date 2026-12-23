@@ -60,7 +60,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
-import { rebuildEgressKstateOverlay, egressBlockReplay, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
+import { rebuildEgressKstateOverlay, egressBlockKstateSource } from "../src/storage/egress-block.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-rid-restart-"));
@@ -101,12 +101,8 @@ const coldKernel = (st: EgressOpLogStore): KernelSim => {
     // the concrete store (UnifiedStore) carries the raw db handle; the
     // minimal EgressOpLogStore interface does not.
     const db = (st as unknown as { db: import("../src/storage/driver.js").SqliteDatabase }).db;
-    const row = db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(SID) as { mx: number };
-    const max = Number(row.mx) || 0;
-    const replay = max > 0
-        ? egressBlockReplay(db, SID, max)
-        : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
-    const overlay = rebuildEgressKstateOverlay(replay, st.egressStateView(SID)) as {
+    // #9143: the load source — materialized blocks + bounded residual point query.
+    const overlay = rebuildEgressKstateOverlay(egressBlockKstateSource(db, SID), st.egressStateView(SID)) as {
         messageRefs?: { byRaw: Record<string, string>; byRef: Record<string, string> };
     };
     // The kernel never persists its cursor: every turn derives

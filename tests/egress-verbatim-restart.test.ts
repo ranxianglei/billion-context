@@ -41,7 +41,7 @@ import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import {
     egressBlockAppend,
     egressBlockView,
-    egressBlockReplay,
+    egressBlockKstateSource,
     buildEgressBlockSnapshots,
     diffBlockSet,
     rebuildEgressKstateOverlay,
@@ -100,8 +100,6 @@ const blockFlowCount = (db: Harness["db"], sid: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_block_flow WHERE session_id = ?").get(sid) as { n: number }).n);
 const blockUCount = (db: Harness["db"], sid: string, blockId: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_block_flow WHERE session_id = ? AND block_id = ? AND row_type = 'U'").get(sid, blockId) as { n: number }).n);
-const blockMaxSeq = (db: Harness["db"], sid: string) =>
-    Number((db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(sid) as { mx: number }).mx);
 
 /** A kernel block with the behavioral fields the curated snapshot used to
  *  drop — compressCallId (#4311 skip), topic, generation ("young"|"old"),
@@ -156,11 +154,11 @@ function turn(
     });
 }
 
-/** Simulate a restart: replay the block flow + rebuild the kstate overlay
+/** Simulate a restart: read the block load source (#9143 — materialized
+ *  table + bounded residual point query) + rebuild the kstate overlay
  *  (exactly what shadow.ts viewFor does on load for an egress-on session). */
 function restart(H: Harness, sid: string): { blocks: Array<Record<string, unknown>>; overlay: Record<string, unknown> } {
-    const replay = egressBlockReplay(H.db, sid, blockMaxSeq(H.db, sid));
-    const overlay = rebuildEgressKstateOverlay(replay, H.store.egressStateView(sid));
+    const overlay = rebuildEgressKstateOverlay(egressBlockKstateSource(H.db, sid), H.store.egressStateView(sid));
     return { blocks: (overlay.blocks ?? []) as Array<Record<string, unknown>>, overlay };
 }
 
