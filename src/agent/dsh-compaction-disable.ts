@@ -22,7 +22,7 @@
 // declared by bili-native's apply(); an absent declaration means bili-native
 // never ran and every row passes through stock.
 // #4147: the transform matches STRUCTURALLY — any entry whose resolved config
-// nests compaction-basic/command-compact rows in a plugins tree gets them
+// nests compaction-basic rows in a plugins tree gets their automatic mode
 // disabled, not just the factory @deepseek-ai/dsh-agent-preset entry. Custom
 // presets (preset-general, profile-local rosters, …) run their compaction
 // inside their own nested rows no patch layer can address by id (#1772), so
@@ -38,16 +38,15 @@
 // into its in-memory PresetTree without the internal/config transform the
 // loader runs, and no boot-time file can name a row that does not exist yet.
 // The register() wrap extends the SAME disable verdict to that birth point —
-// definition.plugins rows carrying compaction packages are rewritten to
-// disabled:true before the registry mounts them. Without it the preset's
+// definition.plugins compaction-basic rows get auto:false before the registry
+// mounts them. Without it the preset's
 // compaction engine is fully armed (per-step pressure + model-switch
 // pre-compaction + overflow recovery) while bili's wire guard refuses every
 // call: the #7062 refusal storm, the #7178 model-switch dead-end, and the
 // #7169 landed-checkpoint rebase clobber are all that engine firing.
 
-/** The two dsh packages whose backends must not instantiate while bili owns the lane. */
+/** DSH backend whose automatic listener would compete with ACP. */
 const DSH_COMPACTION_BASIC_PACKAGE = "@deepseek-ai/dsh-compaction-basic";
-const DSH_COMMAND_COMPACT_PACKAGE = "@deepseek-ai/dsh-command-compact";
 /** The agent-preset entry whose resolved config carries the plugin rows. */
 const DSH_AGENT_PRESET_PACKAGE = "@deepseek-ai/dsh-agent-preset";
 /** Gate service name referenced by the preset `inject:` entries in
@@ -199,7 +198,7 @@ export function compactionCoverageText(telemetry: DshCompactionGateTelemetry | n
 
 type PresetRow = { name?: unknown; group?: unknown; config?: unknown };
 
-/** Count compaction-basic/command-compact rows the disable walk would mark
+/** Count compaction-basic rows the overlay would configure
  *  (recursing through group rows with the SAME shape gate as
  *  disableBasicCompaction, so telemetry counts never drift from what the
  *  rewrite actually did). Zero = nothing to rewrite here. */
@@ -208,21 +207,22 @@ function countCompactionRows(rows: readonly unknown[]): number {
     for (const row of rows) {
         if (row === null || typeof row !== "object") continue;
         const r = row as PresetRow;
-        if (r.name === DSH_COMPACTION_BASIC_PACKAGE || r.name === DSH_COMMAND_COMPACT_PACKAGE) n += 1;
+        if (r.name === DSH_COMPACTION_BASIC_PACKAGE) n += 1;
         else if (r.group && Array.isArray(r.config)) n += countCompactionRows(r.config);
     }
     return n;
 }
 
-/** Mark every compaction row of a preset plugins tree disabled. Pure: returns
- *  detached copies and never mutates the input rows (the resolved config may
- *  be shared with other consumers). */
+/** Suppress automatic compaction while preserving the backend required by
+ *  the native manual command. Preserve existing per-preset configuration. */
 export function disableBasicCompaction(rows: readonly unknown[]): unknown[] {
     return rows.map((row) => {
         if (row === null || typeof row !== "object") return row;
         const r = row as PresetRow & Record<string, unknown>;
-        if (r.name === DSH_COMPACTION_BASIC_PACKAGE || r.name === DSH_COMMAND_COMPACT_PACKAGE) {
-            return { ...r, disabled: true };
+        if (r.name === DSH_COMPACTION_BASIC_PACKAGE) {
+            const config = r.config;
+            if (config !== undefined && (config === null || typeof config !== "object" || Array.isArray(config))) return row;
+            return { ...r, config: { ...config, auto: false } };
         }
         if (r.group && Array.isArray(r.config)) {
             return { ...r, config: disableBasicCompaction(r.config) };
