@@ -3999,7 +3999,20 @@ async function handleRequest(
                     const forwardBody = normalized ? Buffer.from(JSON.stringify({ ...original, input: items })) : bodyBuffer;
                     const why = mode !== "intercept" ? "BILI_CODEX_COMPACT=pass" : !gatePre ? "gate preconditions not met" : "transform/forge failed";
                     log("info", `[${session.id}] codex compaction_trigger request not intercepted (${why}) — forwarding ${normalized ? `with bili summaries normalized (replaced=${replaced}, dropped=${dropped})` : "verbatim"} (no preflight, no rebuild, no window clamp)`);
-                    return { body: forwardBody, prepared: null };
+                    // Schedule native compaction rebase on upstream 2xx so billion-context
+                    // cleanly takes over the post-compaction conversation instead of staying
+                    // stuck on pre-compaction nudge/suppression state.
+                    const resetPrepared: Prepared = {
+                        protocol: "responses",
+                        body: forwardBody,
+                        stream: original.stream === true,
+                        session,
+                        processedMessages: [],
+                        originalMessages: [],
+                        compressInjected: false,
+                        resetAfterSuccess: true,
+                    };
+                    return { body: forwardBody, prepared: resetPrepared };
                 }
                 // #3450: ONE wall per request — on the refold path the
                 // prepare/nudge stage must judge against the same window the
