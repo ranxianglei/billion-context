@@ -448,6 +448,10 @@ export function probeFromScan(opts: {
     // truncation) — so for omp/dsh/opencode-v2 an anchored body reaching a
     // !hasIdentity gate is a NON-truncating client resending the whole
     // conversation, where the full parse is correct and nothing is lost.
+    // (#9136 note: that full parse is now refused at the request gate when the
+    // session already carries ledger history — an anchor-less body on a booked
+    // ledger is a full replay, not a new message. The probe null stays null;
+    // the gate in handle.ts decides.)
     // HOLE CLOSED BY #9078 (F1): pi previously gated header stamping on
     // toolsReady but NOT truncation, so a toolsReady-failed pi request could
     // truncate without the identity header and silently hit this gate. F1

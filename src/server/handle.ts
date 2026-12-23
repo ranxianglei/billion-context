@@ -3068,7 +3068,7 @@ async function handleRequest(
             && !(protocol === "responses" && isResponsesServerToolSingleShot(parsed))) {
             const ledgerStore = getStore()?.egressOpLogStore();
             if (ledgerStore && ledgerStore.egressStateHasRows(sessionId)) {
-                throw new IncrementalResendError(`full resend on a booked ledger (no anchor) — incremental mode requires anchoring the resend on the last server rid; refusing the replay rather than re-parsing/re-recording the whole conversation (#9136)`);
+                throw new IncrementalResendError(`full resend on a booked ledger (unanchored / below the incremental floor) — incremental mode requires anchoring the resend on the last server rid; refusing the replay rather than re-parsing/re-recording the whole conversation (#9136)`);
             }
         }
         // [#1097/#1271] Stamp the resolved CCR policy. acp_retrieve needs a tool
