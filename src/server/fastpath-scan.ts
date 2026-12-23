@@ -27,13 +27,13 @@ export interface RawSpan { readonly start: number; readonly end: number }
  *  guess — same contract as the scan itself). `counts.total`, when given,
  *  receives the wire element count on success (the caller's inbound message
  *  count, otherwise unknown until the array is decoded). */
-export function synthesizeTopLevel(bodyText: string, counts?: { total: number }): Record<string, unknown> | null {
-    const scan = scanMessagesSpans(bodyText, "all");
+export function synthesizeTopLevel(bodyText: string, counts?: { total: number }, arrayKey: string = "messages"): Record<string, unknown> | null {
+    const scan = scanMessagesSpans(bodyText, "all", arrayKey);
     if (!scan) return null;
     if (counts) counts.total = scan.total;
     const out: Record<string, unknown> = {};
     for (const [key, span] of scan.fieldSpans) {
-        if (key === "messages") continue;
+        if (key === arrayKey) continue;
         try {
             out[key] = JSON.parse(bodyText.slice(span.start, span.end));
         } catch {
@@ -43,7 +43,7 @@ export function synthesizeTopLevel(bodyText: string, counts?: { total: number })
     // Marker for the deliberately-unparsed conversation array. No legal
     // chat-completions body carries a non-array "messages", so downstream
     // Array.isArray checks degrade exactly like a parse failure.
-    out["messages"] = null;
+    out[arrayKey] = null;
     return out;
 }
 
@@ -62,6 +62,7 @@ const DEPTH_CAP = 1024;
 export function scanMessagesSpans(
     bodyText: string,
     extraKeys: readonly string[] | "all" = [],
+    arrayKey: string = "messages",
 ): FastpathScanResult | null {
     const s = bodyText;
     const n = s.length;
@@ -169,7 +170,7 @@ export function scanMessagesSpans(
             if (i >= n || s.charCodeAt(i) !== 58) throw new Error("e");
             i++;
             skipWs();
-            if (key === "messages") {
+            if (key === arrayKey) {
                 // Last-wins on duplicates, matching JSON.parse.
                 if (messagesSeen) messageSpans.length = 0;
                 else messagesSeen = true;
@@ -197,7 +198,7 @@ export function scanMessagesSpans(
                 // Position-only entry (the value is never re-parsed): consumers rebuild the
                 // top-level object in WIRE KEY ORDER — the key sequence is part of the byte
                 // contract, appending "messages" late would reorder its siblings (#5418).
-                if (extraKeys === "all" || extraKeys.includes("messages")) fieldSpans.set("messages", { start: arrStart, end: i });
+                if (extraKeys === "all" || extraKeys.includes(arrayKey)) fieldSpans.set(arrayKey, { start: arrStart, end: i });
             } else {
                 const fs = i;
                 walkValue();

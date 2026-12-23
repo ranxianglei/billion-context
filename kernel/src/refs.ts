@@ -16,15 +16,6 @@ const REF_PATTERN = /^m0*(\d{1,7})$/;
 // number, never a content hash — see the tripwire in assignRefs below.
 const CONTENT_HASH_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?(?:#.*)?$/;
 
-// #8781: the transient flow-placeholder id shape (mirrors FLOW_PLACEHOLDER_RE
-// in wire/identity.ts: "acp_flow" + optional cluster suffix, optional #pN
-// part). On the egress rid channel the host stamps the placeholder to the
-// server-issued r<rid> BEFORE the kernel — a placeholder reaching refs means
-// that stamp regressed (or the egress store is missing), so it is the SAME
-// rid-channel violation as an h_ and must fail loud, not silently mint a
-// positional counter ref that collides across turns.
-const FLOW_PLACEHOLDER_ID_RE = /^acp_flow(?:_\d+)?(?:#.*)?$/;
-
 export const BLOCKED_REF = "BLOCKED";
 
 export function emptyRefMap(): MessageRefMap {
@@ -127,16 +118,15 @@ export function assignRefs(
     // h_ id reaching the kernel on this plane means a content-derived id rode
     // the rid channel — keying the ref map by it would drift citations on any
     // content churn. Fail loud instead (the egress lane must stamp rid
-    // identity upstream). #8781: the transient flow placeholder is caught too —
-    // the host rewrites it to r<rid> before the kernel, so a placeholder here
-    // is the same rid-channel violation (a stamp regression), not a legal id.
-    // Gated on egressPlaneOn: ledgerSeq is ALSO stamped off-plane (incremental
-    // lane, msgid pin), where h_ + ledgerSeq is the normal state, not a
-    // violation — only the plane being ON makes these ids a violation here.
-    if (options.egressPlaneOn === true && (CONTENT_HASH_ID_RE.test(message.id) || FLOW_PLACEHOLDER_ID_RE.test(message.id))) {
-      const kind = CONTENT_HASH_ID_RE.test(message.id) ? "content hash" : "flow placeholder";
+    // identity upstream). Gated on egressPlaneOn: ledgerSeq is ALSO stamped
+    // off-plane (incremental lane, msgid pin), where h_ + ledgerSeq is the
+    // normal state, not a violation — only the plane being ON makes these ids
+    // a violation here. (#8949 retired the sibling acp_flow-placeholder arm:
+    // the codec now emits "" on the plane, and an unstamped "" row simply
+    // carries no ref this turn instead of being a violation.)
+    if (options.egressPlaneOn === true && CONTENT_HASH_ID_RE.test(message.id)) {
       throw new Error(
-        `rid-channel identity violation: message id ${message.id} is a ${kind} on the egress plane; the egress plane must stamp rid identity (not h_/placeholder) (#8797 #8781)`,
+        `rid-channel identity violation: message id ${message.id} is a content hash on the egress plane; the egress plane must stamp rid identity (not h_) (#8797)`,
       );
     }
 
@@ -166,8 +156,10 @@ export function assignRefs(
     // transcript position, assigned once and never re-minted. The ref IS the
     // ledger number (direct display), so byte churn cannot renumber
     // citations. Collisions (should be impossible — (session, seq) is a PK)
-    // fall through to the counter path; the cursor advances past the stamp so
-    // later counter-allocated refs never collide with future stamps either.
+    // fall through to the counter path off-plane; on the egress plane a missing
+    // or colliding ledgerSeq is a fault (#9029 below). The cursor advances past
+    // the stamp so later counter-allocated refs never collide with future stamps
+    // either.
     const ledgerSeq: number | undefined = message.ledgerSeq;
     if (
       typeof ledgerSeq === "number" &&
@@ -185,6 +177,20 @@ export function assignRefs(
       }
     }
 
+    // #9029 (kernel purity): on the egress plane the flow-table rid is the SOLE
+    // numbering authority — the kernel must never mint its own ref number. A row
+    // reaching here has no usable ledgerSeq stamp (the egress lane failed to
+    // stamp its rid), so a counter-allocated ref would diverge from the flow
+    // table and reintroduce the two-issuer split #9029 removes. Fail loud (the
+    // #8797 tripwire's sibling): the egress lane must stamp every row's rid
+    // before the kernel sees it. Off-plane the counter path stays — the unified
+    // lane (incremental lane, msgid pin) mints ledgerSeq differently and relies
+    // on the counter for unbacked rows.
+    if (options.egressPlaneOn === true) {
+      throw new Error(
+        `rid-channel identity violation: message ${message.id} reached the kernel ref allocator without a usable ledgerSeq on the egress plane (ledgerSeq=${String(ledgerSeq)}); the flow-table rid is the sole numbering authority and the kernel must never mint its own ref number (#9029)`,
+      );
+    }
     const ref = allocateFreeRef(map, cursor);
     cursor = ref.index + 1;
     map.byRaw[message.id] = ref.text;

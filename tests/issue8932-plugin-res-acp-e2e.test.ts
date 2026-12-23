@@ -11,6 +11,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { LEADING_ACP_TAG_RE } from "../src/storage/egress-record.ts";
+import { HANDOFF_REPLY_MAX_BYTES } from "../src/server/handoff-response.ts";
 
 const model = "gpt-test";
 const echo = "\x3cacp tokens=\"3\" type=\"text\"\x3em99999\x3c/acp\x3e";
@@ -89,7 +90,7 @@ function visible(wire: string, frame: Record<string, unknown>): string[] {
 test("#8932 plugin envelope sends the persisted citation on all four JSON and SSE wires", async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "bili-plugin-citation-"));
     const env = { XDG_STATE_HOME: dir, XDG_DATA_HOME: dir, XDG_CACHE_HOME: dir, XDG_CONFIG_HOME: dir,
-        BILI_STORAGE_UNIFIED: "full", BILI_TEST_FORCE_FULL_DDL: "1", BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_ROLLOUT_PLUGIN_ENVELOPE: "1" };
+        BILI_STORAGE_UNIFIED: "full", BILI_TEST_FORCE_FULL_DDL: "1", BILI_ROLLOUT_EGRESS_PLANE: "1" };
     const previous = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
     Object.assign(process.env, env);
     setRegistryForTest({});
@@ -98,11 +99,27 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
     let releaseTail = () => {};
     let releaseEof = () => {};
     let incompleteResponsesProjection = false;
+    let aliasResponsesProjection = false;
+    let oversizedResponsesReply = false;
+    let oversizedResponsesTerminal = false;
+    let oversizedResponsesError: "incomplete" | "failed" | undefined;
+    let oversizedResponsesDone = false;
+    let aliasResponsesJson = false;
     let reorderedResponsesProjection = false;
     let cutAfterTextDone = false;
+    let cutWithHeldText = false;
     let incompleteTerminal = false;
+    let terminalOmittingSecondPart: "completed" | "incomplete" | undefined;
     let cutAfterSecondary = false;
     const sse = (frames: readonly unknown[]) => frames.map((f) => `data: ${typeof f === "string" ? f : JSON.stringify(f)}\n\n`).join("");
+    const longDeltaCount = Math.ceil(HANDOFF_REPLY_MAX_BYTES / 600) + 10;
+    // Non-repetitive data keeps the reply-size test independent of the
+    // relay's separate runaway-output guard.
+    let seed = 8932;
+    const longDeltas = Array.from({ length: longDeltaCount }, () => Array.from({ length: 600 }, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return String.fromCharCode(97 + ((seed >>> 16) % 26));
+    }).join(""));
     const upstream = http.createServer(async (req, res) => {
         const chunks: Buffer[] = [];
         for await (const chunk of req) chunks.push(chunk);
@@ -113,18 +130,40 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
         const fixture = cases.find((c) => req.url === c.path || ("streamPath" in c && req.url === c.streamPath));
         if (!fixture) { res.writeHead(404).end(); return; }
         if (!JSON.parse(Buffer.concat(chunks).toString()).stream && !req.url?.includes(":streamGenerateContent")) {
-            const json = JSON.stringify(fixture.json);
+            const json = JSON.stringify(aliasResponsesJson ? { ...response, output: [
+                { ...item, content: [{ ...item.content[0], type: "text" }] }, terminalItem,
+            ] } : fixture.json);
             res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(json) }).end(json);
             return;
         }
         const atIndexOne = (frame: unknown) => frame && typeof frame === "object" && "output_index" in frame ? { ...frame, output_index: 1 } : frame;
         res.writeHead(200, { "content-type": "text/event-stream" }).write(sse(reorderedResponsesProjection ? fixture.start.map(atIndexOne) : fixture.start));
         releaseTail = () => {
-            const end = fixture.wire !== "responses" ? fixture.end : incompleteResponsesProjection
-                ? [fixture.end[0], { ...fixture.end[0], content_index: 1, delta: "ephemeral" },
+            const end = fixture.wire !== "responses" ? fixture.end : oversizedResponsesReply
+                ? [...longDeltas.map((delta) => ({ ...fixture.end[0], delta })),
+                    fixture.end[5],
                     { ...fixture.end[1], text: "" }, { ...fixture.end[2], part: { type: "output_text", text: "" } },
-                    { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ type: "output_text", annotations: [annotation] }, { type: "output_text", text: "" }] }] } }]
+                    { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ type: "output_text", text: "" }] }] } }]
+                : oversizedResponsesTerminal
+                ? [...fixture.end.slice(0, 4), { type: "response.completed", response: { ...response, output: [
+                    { ...item, content: [...item.content, { type: "text", text: longDeltas.join("") }] },
+                ] } }]
+                : oversizedResponsesError
+                ? [{ type: `response.${oversizedResponsesError}`, response: { ...response, status: oversizedResponsesError, output: [
+                    { ...item, content: [...item.content, { type: "output_text", text: longDeltas.join("") }] },
+                ] } }]
+                : oversizedResponsesDone
+                ? [fixture.end[1], { ...fixture.end[1], content_index: 1, text: longDeltas.join("") }, fixture.end[4]]
+                : incompleteResponsesProjection
+                ? [fixture.end[0], { ...fixture.end[0], content_index: 1, delta: "ephemeral" },
+                    { ...fixture.end[1], text: "" }, { ...fixture.end[2], part: aliasResponsesProjection ? { type: "text", text: first + second } : { type: "output_text", text: "" } },
+                    { type: "response.completed", response: { ...response, output: [{ ...item, content: [{ type: aliasResponsesProjection ? "text" : "output_text", annotations: [annotation] }, { type: "output_text", text: "" }] }] } }]
                 : incompleteTerminal ? [{ type: "response.incomplete", response: { ...response, status: "incomplete" } }]
+                : terminalOmittingSecondPart ? [{ ...fixture.end[0], content_index: 1, delta: second },
+                    { type: `response.${terminalOmittingSecondPart}`, response: { ...response, status: terminalOmittingSecondPart, output: [
+                        { ...item, content: [{ ...item.content[0], text: first }] },
+                    ] } }]
+                : cutWithHeldText ? [fixture.end[1]]
                 : cutAfterTextDone ? [fixture.end[1], { type: "response.output_item.added", output_index: 1, item: { ...terminalItem, content: [] } }]
                 : reorderedResponsesProjection
                     ? [...fixture.end.slice(0, 4).map(atIndexOne), { type: "response.completed", response: { ...response, output: [terminalItem, item] } }]
@@ -132,7 +171,11 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             const secondary = fixture.wire === "openai"
                 ? [{ choices: [{ index: 1, delta: {}, finish_reason: "stop" }] }]
                 : fixture.wire === "google" ? [{ candidates: [{ index: 1, content: { role: "model", parts: [] }, finishReason: "STOP" }] }] : [];
-            res.write(sse([...secondary, ...(cutAfterSecondary ? [] : fixture.wire === "openai" ? end.slice(0, 1) : end)]));
+            if (oversizedResponsesReply) {
+                // Write bounded batches so the test also exercises multiple
+                // upstream reads rather than a single giant fixture chunk.
+                for (let i = 0; i < end.length; i += 32) res.write(sse(end.slice(i, i + 32)));
+            } else res.write(sse([...secondary, ...(cutAfterSecondary ? [] : fixture.wire === "openai" ? end.slice(0, 1) : end)]));
         };
         releaseEof = () => res.end(fixture.wire === "openai" && !cutAfterSecondary ? sse(["[DONE]"]) : undefined);
     });
@@ -152,6 +195,16 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
         proxy = await startServer(opts);
         if (!proxy.listening) await once(proxy, "listening");
         const base = address(proxy);
+        // Projection-only citation check. The egress batch is deferred (#8970)
+        // and flushes at res-done, so mid-stream the ledger is still empty —
+        // verify the citation is projected on the wire here; the ledger assert
+        // lives in checkRow, called after the response completes.
+        const checkCitation = (wireText: string, prose: string): string => {
+            const tag = LEADING_ACP_TAG_RE.exec(wireText);
+            assert.ok(tag, `wire text must start with a citation: ${wireText}`);
+            assert.equal(wireText, tag[0] + prose);
+            return tag[0];
+        };
         const checkRow = (sid: string, wireText: string, prose: string) => {
             const tag = LEADING_ACP_TAG_RE.exec(wireText);
             assert.ok(tag, `wire text must start with a citation: ${wireText}`);
@@ -161,15 +214,35 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             assert.equal(JSON.parse(row.bytes).text, `${tag[0]}\n${prose}`);
             return tag[0];
         };
+        // #8970/#4861: these turns do NOT persist (cut / incomplete / oversized) -- the citation
+        // rides the wire but the ledger holds no row for it, so assert the row is absent.
+        const checkRowAbsent = (sid: string, wireText: string, prose: string) => {
+            const tag = LEADING_ACP_TAG_RE.exec(wireText);
+            assert.ok(tag, `wire text must start with a citation: ${wireText}`);
+            assert.equal(wireText, tag[0] + prose);
+            const row = store.egressOpLogStore()?.egressStateView(sid).find((r) => r.rid === refToIndex(tag[1]!));
+            assert.equal(row, undefined, `wire rid ${tag[1]} must NOT be in the ledger for a non-persisted turn`);
+            return tag[0];
+        };
         for (const fixture of cases) for (const mode of ["JSON", "SSE", ...(fixture.wire === "responses"
-            ? ["SSE with partial projections", "SSE with terminal-only preceding item", "SSE cut after text done", "SSE incomplete terminal"]
+            ? ["JSON with alias", "SSE with partial projections", "SSE with aliased partial projection", "SSE past capture limit", "SSE with oversized terminal alias", "SSE with oversized incomplete terminal", "SSE with oversized failed terminal", "SSE with oversized done", "SSE with terminal-only preceding item", "SSE cut after text done", "SSE cut with held text", "SSE incomplete terminal", "SSE incomplete terminal omits second part", "SSE completed terminal omits second part"]
             : fixture.wire === "openai" ? ["SSE cut after secondary finishes"] : [])]) {
             await t.test(`${fixture.wire} ${mode}`, async () => {
-                const stream = mode !== "JSON";
-                incompleteResponsesProjection = mode === "SSE with partial projections";
+                const stream = !mode.startsWith("JSON");
+                aliasResponsesJson = mode === "JSON with alias";
+                aliasResponsesProjection = mode === "SSE with aliased partial projection";
+                incompleteResponsesProjection = mode === "SSE with partial projections" || aliasResponsesProjection;
+                oversizedResponsesReply = mode === "SSE past capture limit";
+                oversizedResponsesTerminal = mode === "SSE with oversized terminal alias";
+                oversizedResponsesError = mode === "SSE with oversized incomplete terminal" ? "incomplete"
+                    : mode === "SSE with oversized failed terminal" ? "failed" : undefined;
+                oversizedResponsesDone = mode === "SSE with oversized done";
                 reorderedResponsesProjection = mode === "SSE with terminal-only preceding item";
                 cutAfterTextDone = mode === "SSE cut after text done";
+                cutWithHeldText = mode === "SSE cut with held text";
                 incompleteTerminal = mode === "SSE incomplete terminal";
+                terminalOmittingSecondPart = mode === "SSE incomplete terminal omits second part" ? "incomplete"
+                    : mode === "SSE completed terminal omits second part" ? "completed" : undefined;
                 cutAfterSecondary = mode === "SSE cut after secondary finishes";
                 const sid = `8932-${fixture.wire}-${mode.replaceAll(" ", "-")}`;
                 const path = stream && "streamPath" in fixture ? fixture.streamPath : fixture.path;
@@ -177,10 +250,14 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                 const resp = await fetch(base + path, {
                     method: "POST", signal: AbortSignal.timeout(5000),
                     headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": sid },
-                    body: JSON.stringify({ model, stream, x_bili_env: { v: 1, cmd: "create", entries: [{ id: "u1", msg }] } }),
+                    body: JSON.stringify(
+                        fixture.wire === "google" ? { model, contents: [msg] }
+                            : fixture.wire === "responses" ? { model, stream, input: [{ type: "message", ...msg }] }
+                            : fixture.wire === "anthropic" ? { model, stream, max_tokens: 1024, messages: [msg] }
+                            : { model, stream, messages: [msg] },
+                    ),
                 });
                 assert.equal(resp.status, 200, resp.ok ? undefined : await resp.text());
-                assert.match(resp.headers.get("x-bili-ack") ?? "", /^\d+$/);
                 if (!stream) {
                     const body: unknown = await resp.json();
                     assert.ok(body && typeof body === "object" && !Array.isArray(body));
@@ -212,7 +289,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         if (ref) citationOffsets.push([ref.start_index, ref.end_index]);
                         const candidate = event.candidates?.[0];
                         const choice = event.choices?.[0];
-                        if (event.type === "message_stop" || event.type === "response.completed" || (candidate?.index === 0 && candidate.finishReason) || (choice?.index === 0 && choice.finish_reason)) terminal = true;
+                        if (event.type === "message_stop" || event.type === "response.completed" || (terminalOmittingSecondPart && event.type === `response.${terminalOmittingSecondPart}`) || (oversizedResponsesError && event.type === `response.${oversizedResponsesError}`) || (candidate?.index === 0 && candidate.finishReason) || (choice?.index === 0 && choice.finish_reason)) terminal = true;
                         return visible(fixture.wire, event).filter(Boolean);
                     }) };
                 };
@@ -223,9 +300,9 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                         assert.equal(chunk.done, false, "first prose arrives before upstream completion");
                         head = chunk.prose.join("");
                     }
-                    const tag = checkRow(sid, head, first);
+                    const tag = checkCitation(head, first);
                     releaseTail();
-                    if (cutAfterTextDone || incompleteTerminal || cutAfterSecondary) {
+                    if (cutAfterTextDone || cutWithHeldText || incompleteTerminal || cutAfterSecondary) {
                         releaseEof();
                         const tail: string[] = [];
                         for (;;) {
@@ -233,17 +310,51 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
                             tail.push(...chunk.prose);
                             if (chunk.done) break;
                         }
-                        assert.deepEqual(tail, cutAfterSecondary ? [] : [tag + first + second]);
+                        assert.deepEqual(tail, cutAfterSecondary || cutWithHeldText ? [] : [tag + first + second]);
                         assert.equal(terminal, false);
-                        const expected = cutAfterSecondary ? first : first + second;
-                        checkRow(sid, tag + expected, expected);
+                        const expected = cutAfterSecondary || cutWithHeldText ? first : first + second;
+                        // cut turn: no terminal frame -> #4861 never captures it.
+                        checkRowAbsent(sid, tag + expected, expected);
                         return;
                     }
                     const tail: string[] = [];
                     while (!terminal) {
                         const chunk = await read();
-                        assert.equal(chunk.done, false, "terminal frame arrives before upstream EOF");
+                        assert.equal(chunk.done, false, `terminal frame arrives before upstream EOF (${tail.length} prose events)`);
                         tail.push(...chunk.prose);
+                    }
+                    if (terminalOmittingSecondPart) {
+                        assert.deepEqual(tail, [second, tag + first, second]);
+                        const omittedProjected = first + "\n" + second;
+                        // response.completed books the turn; response.incomplete does not (#8970).
+                        if (terminalOmittingSecondPart === "completed") checkRow(sid, tag + omittedProjected, omittedProjected);
+                        else checkRowAbsent(sid, tag + omittedProjected, omittedProjected);
+                        releaseEof();
+                        while (!(await read()).done) { /* drain */ }
+                        return;
+                    }
+                    if (oversizedResponsesReply) {
+                        assert.equal(tail.length, longDeltaCount, "no replacement prose after capture is discarded");
+                        assert.ok(tail.every((delta, index) => delta === longDeltas[index]), "all upstream deltas still reach the client");
+                        const rid = refToIndex(LEADING_ACP_TAG_RE.exec(tag)![1]!);
+                        const row = store.egressOpLogStore()?.egressStateView(sid).find((r) => r.rid === rid);
+                        // oversized reply is discarded mid-stream; #8970 deferred
+                        // foldEarlyIntoRow no-ops, so no row is ever persisted.
+                        assert.equal(row, undefined, "an oversized reply is discarded and never persisted");
+                        assert.deepEqual(citationOffsets, [[tag.length, tag.length + 5]]);
+                        releaseEof();
+                        while (!(await read()).done) { /* drain */ }
+                        return;
+                    }
+                    if (oversizedResponsesTerminal || oversizedResponsesError || oversizedResponsesDone) {
+                        assert.equal(tail.at(oversizedResponsesDone ? -1 : -2), first + second, "an oversized projection is not tagged");
+                        if (oversizedResponsesDone) assert.equal(tail[0], tag + first + second, "the earlier accepted done frame keeps its tag");
+                        const stored = oversizedResponsesError ? first : first + second;
+                        // oversized projection discarded -> no persisted row.
+                        checkRowAbsent(sid, tag + stored, stored);
+                        releaseEof();
+                        while (!(await read()).done) { /* drain */ }
+                        return;
                     }
                     if (incompleteResponsesProjection) {
                         assert.deepEqual(tail, [second, "ephemeral", ...Array(3).fill(tag + first + second)]);
@@ -277,7 +388,7 @@ test("#8932 plugin envelope sends the persisted citation on all four JSON and SS
             const resp = await fetch(`${base}/v1beta/models/${model}:streamGenerateContent`, {
                 method: "POST", signal: AbortSignal.timeout(5000),
                 headers: { "content-type": "application/json", "x-bili-plugin": "pi", "x-acp-session": sid },
-                body: JSON.stringify({ model, x_bili_env: { v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "user", parts: [{ text: "hello" }] } }] } }),
+                body: JSON.stringify({ model, contents: [{ role: "user", parts: [{ text: "hello" }] }] }),
             });
             assert.equal(resp.status, 200, resp.ok ? undefined : await resp.text());
             const result = await resp.json() as Record<string, unknown>[];

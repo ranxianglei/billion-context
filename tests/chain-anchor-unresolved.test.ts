@@ -73,8 +73,6 @@ function openStore(): EgressOpLogStore {
 }
 const dbOf = (st: EgressOpLogStore) => (st as unknown as { db: ReturnType<typeof openSqliteDatabase>["db"] }).db;
 
-/** The kernel h_ shape (deriveMessageId): "h_" + 16 hex. */
-const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user", contentType = "text") =>
     ({ id, role, contentType, text }) as EgressSourceMsg;
 
@@ -119,8 +117,8 @@ const flowCount = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string)
 test("2: declared FULL resend with an addition (clean I-only diff) → records", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-2";
-    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
-    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant"), M(H(3), "next question")], { chainDeclared: true });
+    turn(st, sid, [M("r1","hello"), M("r2","the answer", "assistant")]);
+    const view = turn(st, sid, [M("r1","hello"), M("r2","the answer", "assistant"), M("r3","next question")], { chainDeclared: true });
     assert.deepEqual(
         view.map((r) => [r.msgid, r.rid]),
         [[EGRESS_SYSTEM_MSGID, 0], ["", 1], ["", 2], ["", 3]],
@@ -131,13 +129,13 @@ test("2: declared FULL resend with an addition (clean I-only diff) → records",
 test("3: declared turn whose only U is the system row → records (system churn is exempt)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-3";
-    turn(st, sid, [M(H(1), "hello")]);
-    const view = turn(st, sid, [M(H(1), "hello")], { chainDeclared: true, systemText: "SYS2" });
+    turn(st, sid, [M("r1","hello")]);
+    const view = turn(st, sid, [M("r1","hello")], { chainDeclared: true, systemText: "SYS2" });
     // #8856: the pinned message row's bytes now carry the record-time citation
     // tag declaring their own rid (owner assertion #1 — every addressable flow
     // row's bytes carry one). The tag is the ONLY delta: id/role/contentType/
     // text content unchanged, and the system row still updates to SYS2.
-    const pinnedBytes = JSON.stringify({ ...M(H(1), "hello"), text: `<acp tokens="2" type="text">m00001</acp>\nhello` });
+    const pinnedBytes = JSON.stringify({ ...M("r1","hello"), text: `<acp dir="req" tokens="2" type="text">m00001</acp>\nhello` });
     assert.deepEqual(
         view.map((r) => [r.msgid, r.rid, r.bytes]),
         [[EGRESS_SYSTEM_MSGID, 0, "SYS2"], ["", 1, pinnedBytes]],
@@ -148,9 +146,9 @@ test("3: declared turn whose only U is the system row → records (system churn 
 test("4: declared identical resend (zero-op diff) → no fault, nothing new", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-4";
-    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
+    turn(st, sid, [M("r1","hello"), M("r2","the answer", "assistant")]);
     const countBefore = flowCount(dbOf(st), sid);
-    const view = turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")], { chainDeclared: true });
+    const view = turn(st, sid, [M("r1","hello"), M("r2","the answer", "assistant")], { chainDeclared: true });
     assert.equal(view.length, 3, "the view is unchanged");
     assert.equal(flowCount(dbOf(st), sid), countBefore, "a zero-op diff appends nothing");
 });
@@ -158,7 +156,7 @@ test("4: declared identical resend (zero-op diff) → no fault, nothing new", { 
 test("5: declared chain turn on an EMPTY ledger (bootstrap) → records", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-5";
-    const view = turn(st, sid, [M(H(1), "hello")], { chainDeclared: true });
+    const view = turn(st, sid, [M("r1","hello")], { chainDeclared: true });
     assert.deepEqual(
         view.map((r) => [r.msgid, r.rid]),
         [[EGRESS_SYSTEM_MSGID, 0], ["", 1]],
@@ -169,7 +167,7 @@ test("5: declared chain turn on an EMPTY ledger (bootstrap) → records", { time
 test("6: UNDECLARED tail-only turn → records without a chain fault; accepted rows stay FROZEN, no U (2026-12-16 no-U ruling; #8908: the replacement appends instead of freezing a survivor)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-chain-6";
-    turn(st, sid, [M(H(1), "hello"), M(H(2), "the answer", "assistant")]);
+    turn(st, sid, [M("r1","hello"), M("r2","the answer", "assistant")]);
     // No previous_response_id declaration: the chain fault fires on the
     // DECLARATION, not on the diff shape — an undeclared tail-only turn
     // must not fault (the rollout gate must not brick a generic client).
@@ -181,7 +179,7 @@ test("6: UNDECLARED tail-only turn → records without a chain fault; accepted r
     // emits no D — the h_ replacement carries no rid, so it APPENDS as a
     // fresh row and the accepted rows stay frozen in the append-only ledger.
     // Either way there is no U: the accepted bytes are never rewritten.
-    const view = turn(st, sid, [M(H(3), "replaced history")]);
+    const view = turn(st, sid, [M("r3","replaced history")]);
     assert.ok(view.some((r) => r.bytes.includes("hello")), "the accepted row 'hello' is untouched");
     assert.ok(view.some((r) => r.bytes.includes("the answer")), "the accepted row 'the answer' is untouched");
     assert.ok(view.some((r) => r.bytes.includes("replaced history")), "#8908: the replacement appended as a fresh row");

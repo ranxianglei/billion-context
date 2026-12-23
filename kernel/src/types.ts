@@ -65,6 +65,13 @@ export interface EmergencyTruncateLatchEntry {
   text: string;
 }
 
+/** A closed, inclusive [start, end] range of ledger seqs (rid space on the
+ *  egress plane). #9120: the unit of block coverage. */
+export interface CoverageRange {
+  start: number;
+  end: number;
+}
+
 export interface CompressionBlock {
   blockId: string;
   runId: string;
@@ -112,16 +119,29 @@ export interface CompressionBlock {
   compressCallId?: string;
   startRef?: string;
   endRef?: string;
-  /** #4316 layer 3: the block's coverage as a unified-ledger seq interval
-   *  [startSeq, endSeq] (inclusive, 1-based display space — same space as
-   *  CoreMessage.ledgerSeq). Recorded ONLY when the fold can prove the claim
-   *  exact: every direct folded message carried a ledgerSeq stamp, every
-   *  consumed block carried its own bounds, and the union of those segments
-   *  is one contiguous span (a hole means min/max would swallow uncovered
-   *  messages, so no bounds are recorded — the id path stays authoritative).
-   *  Undefined = unstamped traffic or provably-loose coverage; never guessed. */
-  startSeq?: number;
-  endSeq?: number;
+  /** #9120: the block's coverage as MULTIPLE rid(seq) intervals (issue
+   *  #9120: one compression call can cover several disjoint segments — the
+   *  protected messages inside a fold range are holes, and a single span
+   *  cannot say so without swallowing them). Inclusive bounds in the same
+   *  1-based display space as CoreMessage.ledgerSeq (on the egress plane
+   *  that space IS the rid). Canonical form: sorted, disjoint, adjacent or
+   *  overlapping segments merged — resolveCoverageRanges produces it.
+   *  Recorded ONLY when the fold can prove the claim exact: every direct
+   *  folded message carried a ledgerSeq stamp and every consumed block
+   *  carried its own ranges. Undefined/empty = unstamped traffic or a
+   *  fold the kernel could not prove positionally; never guessed — the id
+   *  path stays authoritative for those. Replaces the #4316 layer-3 single
+   *  interval (startSeq/endSeq, retired 2026-12-22; old persisted states
+   *  are read through the coveredRangesOf compat shim). */
+  coveredRanges?: CoverageRange[];
+  /** #9004: the egress-plane rid (message number) this block's summary
+   *  carrier binds to. The host writes it back when the fold books the
+   *  carrier (diffEgressView allocates the rid); the kernel then stamps it
+   *  onto the re-rendered carrier as CoreMessage.ledgerSeq, so the record
+   *  leg binds the carrier by rid — retiring the carrier's last msgid-keyed
+   *  lookup (#9016). Undefined = not yet booked (legacy blocks, or the fold
+   *  turn before the host writes back): the carrier enters fresh (#9010). */
+  carrierRid?: number;
 }
 
 /** A compression block's current ref span, pre-resolved for display. */

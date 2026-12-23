@@ -604,20 +604,33 @@ function withEnvelopeGates(fn: () => Promise<void>): Promise<void> {
     });
 }
 
-test("side dispatches (declared purpose) never ride the envelope; the main turn does (#6880 × envelope)", async () => {
+test("side dispatches (declared purpose) ride verbatim; the main turn rides the incremental lane (#6880 × #8994)", async () => {
     await withSetup(async (handle, proxy) => {
         await withEnvelopeGates(async () => {
             const beforeSend = _stateBeforeSendForTest();
             assert.ok(beforeSend, "beforeSend hook is installed after apply()");
-            // Host messages with usable ids — exactly the shape the envelope
-            // WOULD attach on (openai wire, ids align positionally).
-            const hostMsgs = [{ id: "u1", role: "user", content: "hello", timestamp: 1 }];
-            const wire = { model: "deepseek-chat", messages: [{ role: "user", content: "hello" }] };
+            // #8994 retired the x_bili_env envelope: the main turn now rides
+            // the incremental lane — an ORDINARY body whose conversation is cut
+            // to [anchor + delta] (anchor = the last dir="res" element, re-derived
+            // from the conversation). The conversation below carries a res-tagged
+            // anchor mid-branch so the cut is observable (pre-anchor prefix drops).
+            const resTagged = { role: "assistant", content: `\x3cacp dir="res" tokens="2" type="text"\x3em00002\x3c/acp\x3eold answer` };
+            const hostMsgs = [
+                { id: "u1", role: "user", content: "old question", timestamp: 1 },
+                { id: "a1", role: "assistant", content: "old answer", timestamp: 2 },
+                { id: "u2", role: "user", content: "new question", timestamp: 3 },
+            ];
+            const wire = { model: "deepseek-chat", messages: [
+                { role: "user", content: "old question" },
+                resTagged,
+                { role: "user", content: "new question" },
+            ] };
 
-            // 1. MAIN turn (no declared purpose) → the control case: the
-            //    envelope attaches and the body is swapped to the minimal
-            //    form (no vendor conversation, x_bili_env base handshake —
-            //    #8753: a fresh session's first request carries cmd "base").
+            // 1. MAIN turn (no declared purpose) → rides the incremental lane:
+            //    the conversation is cut to [anchor + delta] — the res-tagged
+            //    element and everything after it; the pre-anchor prefix stays in
+            //    the server ledger. No x_bili_env (envelope retired), no
+            //    minimal-body swap — an ordinary vendor body.
             let init: { headers?: Record<string, string>; body?: string } = {
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify(wire),
@@ -627,13 +640,9 @@ test("side dispatches (declared purpose) never ride the envelope; the main turn 
                 yield 1;
             })) { /* drain */ }
             const mainBody = JSON.parse(init.body as string) as Record<string, unknown>;
-            assert.ok(mainBody["x_bili_env"] && typeof mainBody["x_bili_env"] === "object",
-                `main turn: envelope attached — got ${JSON.stringify(Object.keys(mainBody))}`);
-            const env = mainBody["x_bili_env"] as { cmd: string; entries: Array<{ id: string }> };
-            assert.equal(env.cmd, "base");
-            assert.equal(env.entries.length, 1);
-            assert.equal(env.entries[0].id, "u1");
-            assert.equal(mainBody["messages"], undefined, "main turn: vendor conversation dropped (minimal body)");
+            assert.equal(mainBody["x_bili_env"], undefined, "main turn: envelope retired (#8994) — ordinary body");
+            assert.deepEqual(mainBody["messages"], [resTagged, { role: "user", content: "new question" }],
+                `main turn: conversation cut to [anchor + delta] — got ${JSON.stringify(mainBody["messages"])}`);
 
             // 2. SIDE turn (declared purpose) → the fix: no envelope, no
             //    legacy id stamp — the full vendor body rides the side lane

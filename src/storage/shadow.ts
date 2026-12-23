@@ -34,7 +34,8 @@ import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
-import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
+import { rebuildEgressKstateOverlay, parseKstateConstants, KSTATE_CONSTANTS_KEY } from "./egress-block.ts";
+import { EgressFullTableLoadError } from "./egress-state.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
@@ -995,22 +996,38 @@ export class UnifiedShadow {
                     // #7658 PR-B: the FULL egress-on kstate retirement — the
                     // unified legs are frozen for these sessions (the
                     // kstate_json column never tracks the live state), so the
-                    // load IS the rebuild point: blocks + messageRefs +
-                    // tsStamps + the residual sidecar come from the op log
-                    // (block ledger replay at its own high-water + the live
-                    // message-flow view). ANY replay corruption keeps the
-                    // stored state verbatim (no fuzzy guessing — same
-                    // discipline as the message-log degrade ladder); lastPassIds
-                    // self-heals on the first pass (deliberately not rebuilt).
+                    // load IS the rebuild point. #9143: the block side reads
+                    // the MATERIALIZED egress_block_state table (direct
+                    // ORDER BY pos — the same bounded live view the
+                    // block-content leg below reads) + ONE bounded residual
+                    // point query on the flow (a D-tail session's residual
+                    // exists only there); NO ledger replay. The message side
+                    // is the live message-flow view. ANY rebuild corruption
+                    // keeps the stored state verbatim (no fuzzy guessing —
+                    // same discipline as the message-log degrade ladder) —
+                    // EXCEPT the #9130 full-table-load assertion, which
+                    // propagates (owner ruling: no escape hatches);
+                    // lastPassIds self-heals on the first pass (deliberately
+                    // not rebuilt).
                     // KDD #25 (owner ruling 2026-11-26): folded into egressPlane —
                     // ONE switch; the former egressKstateRebuild gate was removed.
                     try {
-                        const max = store.egressBlockMaxSeq(id);
-                        const replay = max > 0
-                            ? store.egressBlockReplay(id, max)
-                            : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
-                        Object.assign(view.state, rebuildEgressKstateOverlay(replay, store.egressStateView(id)));
+                        Object.assign(view.state, rebuildEgressKstateOverlay(store.egressBlockView(id), store.egressStateView(id)));
+                        // #9151: the bounded CONSTANTS ride session_ext (the
+                        // block sidecar is pure history now — the overlay above
+                        // cleared the retired growth sets). Read them back and
+                        // apply AFTER the overlay so a retired field can never
+                        // resurrect. A missing value yields {} (the builder-
+                        // loaded kstate column / defaults stand). A corrupt
+                        // non-object value throws parseKstateConstants; the
+                        // catch below downgrades that to a warn (only the #9130
+                        // full-table-load fault propagates), so the session
+                        // continues on the builder-loaded column / defaults.
+                        const constants = parseKstateConstants(store.getSessionExt(id, KSTATE_CONSTANTS_KEY));
+                        if (Object.keys(constants).length > 0) Object.assign(view.state, constants);
                     } catch (err) {
+                        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+                        if (err instanceof EgressFullTableLoadError) throw err;
                         loggerLog("warn", `[storage] egress kstate rebuild failed for ${id} (${String(err)}) — stored kstate kept`);
                     }
                     if (view.state.tsStamps === undefined) {
@@ -1047,6 +1064,9 @@ export class UnifiedShadow {
             warnTailGaps(id, unified as unknown as { tailGaps?: number });
             return unified;
         } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate,
+            // never degrade to the legacy file (frozen state served as the current view).
+            if (err instanceof EgressFullTableLoadError) throw err;
             loggerLog("warn", `[storage] unified load failed for ${id} (${String(err)}) — falling back to the legacy file`);
             return null;
         }

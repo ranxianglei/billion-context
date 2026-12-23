@@ -37,7 +37,7 @@ test("drops whitespace-only user/assistant message items, keeps everything else"
 });
 
 test("keeps messages with any non-whitespace text, even mostly blank", () => {
-    const tag = (tokens: string, ref: string): string => `\x3cacp tokens="${tokens}" type="text"\x3e${ref}\x3c/acp\x3e`;
+    const tag = (tokens: string, ref: string): string => `\x3cacp dir="req" tokens="${tokens}" type="text"\x3e${ref}\x3c/acp\x3e`;
     const input: unknown[] = [
         msg("assistant", "\n\nx"),
         msg("assistant", `\n\n${tag("1", "m00004")}\n\n`), // tag over nothing: replayed empty

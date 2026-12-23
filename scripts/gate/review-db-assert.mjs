@@ -27,7 +27,7 @@
 //       the replay handles dRows === 0 correctly (pure I/U replay).
 //   R3  egress_block_flow <-> egress_block_state replay (live-set + dual
 //       clock; passes vacuously with a note when the session never folded).
-//   R3b block I coords join real flow rids/msgids (#8098 shape; audit F8 —
+//   R3b block I coveredRanges join real flow rids (#9120 shape; audit F8 —
 //       added 2026-12-16; vacuous-with-note when the session never folded).
 //   R4  no holes in the autoincrement ids: flow rids dense from 0, flow
 //       op_seq dense from 1, and the plane actually recorded rows.
@@ -433,51 +433,40 @@ if (identity) {
   );
 }
 
-// ---- R3b: block I coords join real flow rows (#8098 shape) -------------------
+// ---- R3b: block I coveredRanges join real flow rows (#9120 shape) ----------
 // Audit F8 (2026-12-16): R3 replays block state against block flow but never
 // checked the block COORDS against the message flow — a fold booking a block
-// whose startSeq/endSeq reference nonexistent rids passed green. Mirrors the
-// native lane's check (scripts/gate/egress-db-assert.mjs, "block I rows:
-// startSeq/endSeq > 0 and join real flow rids/msgids").
+// whose coverage references nonexistent rids passed green. #9120: the coord
+// IS the coverage proof — `coveredRanges`, multiple {start,end} rid intervals
+// per I row; an unproven fold carries [] (well-formed, nothing to join).
+// Mirrors the native lane's check (scripts/gate/egress-db-assert.mjs, "block
+// I rows: coveredRanges well-formed and join real flow rids").
 {
   const ridSet = new Set(flowRows.map((x) => x.rid).filter((x) => x !== null && x !== undefined));
-  const flowMsgs = new Set(flowRows.map((x) => x.msgid));
-  // Review round 2 (agent A, 2026-12-16): the msgid-bounds join must be
-  // idless-aware. In a record-only session every flow row's msgid column is
-  // "" (or a carrier sentinel), while the block bounds ARE bytes.id-space
-  // core ids (the citation-space keys of ruling 7439-2) — they could never
-  // be found in the msgid column, so ANY folded proxy session would fail
-  // R3b even with correct coords (and the lane consumes the gate exit
-  // status). Add the citation-space key of every empty/NULL-msgid row (the
-  // same extraction R5 uses; D rows included — the product's coord index
-  // keys retired rows too). Armed rows carry real msgids and never match.
-  for (const r of flowRows) {
-    if (r.msgid) continue;
-    const b = bytesJson(r.bytes);
-    if (b && typeof b.id === "string" && b.id.length > 0) {
-      flowMsgs.add(b.id);
-      flowMsgs.add(String(b.id).split("#")[0]);
-    }
-  }
   let checked = 0;
   const bad = [];
   for (const r of blockFlow) {
     if (r.row_type !== "I" || r.block_id === "b0") continue;
     let p;
     try { p = JSON.parse(r.payload); } catch { bad.push(`${r.block_id}:payload-not-json`); continue; }
-    if (typeof p.startSeq !== "number" || typeof p.endSeq !== "number" || p.startSeq <= 0 || p.endSeq < p.startSeq) {
-      bad.push(`${r.block_id}:startSeq=${p.startSeq}/endSeq=${p.endSeq}`);
-      continue;
+    if (!Array.isArray(p.coveredRanges)) { bad.push(`${r.block_id}:coveredRanges-missing`); continue; }
+    let blockBad = false;
+    for (const iv of p.coveredRanges) {
+      if (typeof iv?.start !== "number" || typeof iv?.end !== "number"
+          || iv.start <= 0 || iv.end < iv.start) {
+        bad.push(`${r.block_id}:range ${iv?.start}/${iv?.end}`);
+        blockBad = true;
+        break;
+      }
+      for (let rid = iv.start; rid <= iv.end; rid++) {
+        if (!ridSet.has(rid)) { bad.push(`${r.block_id}:rid ${rid} not in flow`); blockBad = true; break; }
+      }
+      if (blockBad) break;
     }
-    checked++;
-    for (let rid = p.startSeq; rid <= p.endSeq; rid++) {
-      if (!ridSet.has(rid)) { bad.push(`${r.block_id}:rid ${rid} not in flow`); break; }
-    }
-    if (p.startMsgid && !flowMsgs.has(String(p.startMsgid).split("#")[0])) bad.push(`${r.block_id}:startMsgid ${p.startMsgid} unknown`);
-    if (p.endMsgid && !flowMsgs.has(String(p.endMsgid).split("#")[0])) bad.push(`${r.block_id}:endMsgid ${p.endMsgid} unknown`);
+    if (!blockBad) checked++;
   }
   record(
-    "R3b block I coords join real flow rids/msgids (#8098 shape)",
+    "R3b block I coveredRanges join real flow rids (#9120 shape)",
     bad.length === 0,
     bad.length === 0 ? `checked ${checked} block I row(s)${checked === 0 ? " (no folds this session — vacuous)" : ""}` : bad.slice(0, 4).join(" ; "),
   );

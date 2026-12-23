@@ -15,16 +15,17 @@
  * own row. Pinned here:
  *   1. the flow stays DENSE (op_seq strictly +1) across the interleaving —
  *      applied on the raw rows, not just "the view did not throw";
- *   2. egressStateView/egressStateAt never throw after the fold — at the
- *      original freeze point (turn 3) and after a full RESTART;
+ *   2. egressStateView never throws after the fold — at the original freeze
+ *      point (turn 3) and after a full RESTART;
  *   3. the block row carries the flow_op_seq pointer (== the fold's own
  *      compaction-base point) and its snapshot is self-contained: one/full
  *      keep the covered ORIGINALS while the SUMMARY text lives in the flow
- *      (the designed split); the fold's OWN coordinates are honestly NULL
- *      (snapEgressPinLiveIds resolves against the LIVE view, and this block's
- *      covered rows were D'd from it by the same turn's ops before the save);
- *   4. after restart: the view is byte-equal, tsStamps derive, and the block
- *      table replays to the live block set;
+ *      (the designed split); the fold's OWN block carries the kernel's
+ *      multi-interval coverage proof (coveredRanges, recorded at fold time —
+ *      #9120), so the D-retirement of its covered rows in the same turn
+ *      changes nothing about its coverage;
+ *   4. after restart: the view is byte-equal, tsStamps derive, and the
+ *      MATERIALIZED block table reads to the live block set (#9143);
  *   5. fork-to-now copies all four tables (row counts + byte-equal views);
  *      the flow is append-only (7773: no compaction base rows — the fold's
  *      D batch is the only record of the fold), so a point fork BELOW the
@@ -46,15 +47,15 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
-import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap } from "acp-kernel";
+import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap, coveredRangesOf } from "acp-kernel";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { createSession } from "../src/session.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
-import { egressStateView, egressStateAt } from "../src/storage/egress-state.ts";
-import { egressBlockReplay } from "../src/storage/egress-block.ts";
+import { egressStateView } from "../src/storage/egress-state.ts";
+import { egressBlockView } from "../src/storage/egress-block.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
 
@@ -161,14 +162,14 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.ok(bsnap, "block keyed by its id");
         assert.equal(bsnap.active, true);
         assert.equal(bsnap.reaped, false);
-        // Coordinate semantics, pinned to the REAL production behavior:
-        // startMsgid/endMsgid resolve against the egress LIVE view at save
-        // time (snapEgressPinLiveIds) — but this block's covered rows were D'd
-        // from that view by THIS turn's ops before the save runs, so a fold's
-        // OWN block coordinates are honestly NULL. The self-contained content
-        // guarantee (#7439-2) is the one/full payload, not the coordinates.
-        assert.equal(bsnap.startMsgid, null, "fold's own block: covered rows already left the live view");
-        assert.equal(bsnap.endMsgid, null);
+        // Coverage semantics (#9120), pinned to the REAL production behavior:
+        // the block carries the kernel's OWN multi-interval proof
+        // (coveredRanges) — recorded at fold time from the ledger stamps, so
+        // the fold's OWN block keeps its exact ranges even though its covered
+        // rows D-retire in the SAME turn (no view lookup, nothing to collapse).
+        // The msgid coordinate lane is retired; the self-contained content
+        // guarantee (#7439-2) remains the one/full payload.
+        assert.deepEqual(bsnap.coveredRanges, coveredRangesOf(blk), "the fold's own block carries the kernel-proven ranges");
         // one/full carry the covered ORIGINALS (collectBlockContent, cached at
         // applyRanges) — the SUMMARY text itself lives in the FLOW as the
         // summary message. Both sides of that split, asserted on the raw data:
@@ -197,8 +198,6 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         const view3 = egressStateView(dbv, sid);
         assert.equal(view3.length, 52, "the post-fold view is readable (the original bug froze here)");
         assert.deepEqual(VIEW_KEY(view3), VIEW_KEY(row3), "view equals the recorded turn-3 rows");
-        const midSeq = seqs[Math.floor(seqs.length / 2)]!;
-        assert.ok(egressStateAt(dbv, sid, midSeq).length > 0, "point-in-time reads work inside the log");
 
         // 3. the block row's dual-clock fields, on the raw rows
         const ptrRow = dbv.prepare(`SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ?`).get(sid) as { op_seq: number; flow_op_seq: number };
@@ -219,9 +218,10 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.deepEqual(VIEW_KEY(view4), VIEW_KEY(row3), "post-restart view is byte-equal (replay works over the interleaved log)");
         const tsStamps = db2.egressTsStamps(sid);
         assert.ok(tsStamps && Object.keys(tsStamps).length >= 52, "tsStamps derive from the log after the trim");
-        const replayed = egressBlockReplay(dbv, sid, (dbv.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx);
-        assert.equal(replayed.blocks.size, 1, "block table replays to the live set");
-        assert.equal(replayed.blocks.get(blk.blockId)?.active, true);
+        // #9143: the live set is a DIRECT read of the materialized table.
+        const live = egressBlockView(dbv, sid);
+        assert.equal(live.size, 1, "the materialized table reads to the live set");
+        assert.equal(live.get(blk.blockId)?.active, true);
 
         // ---------------- fork-to-now: all four tables ---------------------
         const parentMax = db2.egressStateMaxSeq(sid);
