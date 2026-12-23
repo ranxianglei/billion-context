@@ -57,7 +57,7 @@ import {clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, d
 import {FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool} from "./inject.js";
 import {computeNudgeDecision, resolveLaneDecisions, surfaceOffDetail} from "./lane-decisions.js";
 import {pluginAgentHeader} from "../plugin.js";
-import {egressAuthorityArmed, egressTinyBudget, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome} from "./egress-lane-io.js";
+import {egressAuthorityArmed, egressTinyBudget, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, type EgressAuthorityOutcome} from "./egress-lane-io.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
 import {makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, runCorePipeline} from "./core-pipeline.js";
 import {EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError} from "../storage/egress-record.js";
@@ -750,6 +750,10 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
                     const reRepaired = repairResponsesAssistantOrdering(withoutTurnSeparators(rebuilt), originalMessages);
                     laneCore = reRepaired.messages;
                     separatorSlots = reRepaired.slots;
+                    // #9176: on the incremental arm restore the full ledger view
+                    // for the relay re-request rebuild (the kernel output is the
+                    // tail alone now — the host no longer splices the seed).
+                    if (pipeline.egIncremental) processedMessages = laneCore;
                 });
             }
         }

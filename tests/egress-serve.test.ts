@@ -14,7 +14,8 @@ import { isRenderedSummaryMessage } from "acp-kernel";
 import { coreToOpenai, type BiliMessage } from "acp-kernel/wire";
 import { hardenOpenaiAssistantContent, systemToUser } from "../src/util.ts";
 import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
-import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, EgressInvariantFaultError, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { serveFromLedger } from "../src/server/core-pipeline.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { serveOpenaiOutbound } from "../src/server/prepare-openai.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -187,4 +188,56 @@ test("byte identity survives compaction: fold shape → base row → still ident
     } finally {
         close(H);
     }
+});
+
+// --- serveFromLedger (#9176): the READ half's loud contract ---
+// With the host-side splice gone, an authoritative turn's served wire IS the
+// ledger view. A null rebuild (log gap / out-of-scope row) must fail loud —
+// serving kernel output (or a tail-only view) beside the ledger is the exact
+// desync #9176 removes.
+test("serveFromLedger: authoritative turn with a corrupt row fails loud, never serves beside the ledger", () => {
+    const H = open();
+    try {
+        const S = "sess-sfl-corrupt";
+        const msgs: BiliMessage[] = [M("a", "hello"), M("b", "world", "assistant")];
+        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
+        assert.ok(view !== null);
+        // Corrupt one content row (index >= 1 is never the system row).
+        const corrupt = view.map((r, i) => (i === 1 ? { ...r, bytes: "{not json" } : r));
+        let called = 0;
+        assert.throws(
+            () => serveFromLedger(corrupt, true, () => { called++; }),
+            (err: unknown) => err instanceof EgressInvariantFaultError,
+        );
+        assert.equal(called, 0, "onRebuilt must not run on a null rebuild");
+    } finally { close(H); }
+});
+
+test("serveFromLedger: healthy authoritative turn replays the ledger view into onRebuilt", () => {
+    const H = open();
+    try {
+        const S = "sess-sfl-healthy";
+        const msgs: BiliMessage[] = [M("a", "hello"), M("b", "world", "assistant"), M("c", "third")];
+        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
+        assert.ok(view !== null);
+        const seen: BiliMessage[][] = [];
+        serveFromLedger(view, true, (r) => { seen.push(r); });
+        assert.equal(seen.length, 1, "onRebuilt ran exactly once");
+        assert.deepEqual(seen[0].map((m) => m.id), ["a", "b", "c"]);
+        assert.equal(stripLeadingTags(seen[0][0].text ?? "") as string, "hello", "record-time citation tag stripped for comparison");
+    } finally { close(H); }
+});
+
+test("serveFromLedger: non-authoritative (no swap) or unrecorded turn is a no-op", () => {
+    const H = open();
+    try {
+        const S = "sess-sfl-noop";
+        const msgs: BiliMessage[] = [M("a", "hello")];
+        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
+        assert.ok(view !== null);
+        let called = 0;
+        serveFromLedger(view, false, () => { called++; });
+        serveFromLedger(null, true, () => { called++; });
+        assert.equal(called, 0);
+    } finally { close(H); }
 });

@@ -8,7 +8,7 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { EgressAuthorityRejectError } from "../src/storage/egress-record.ts";
-import { egressAuthorityProbe, egressIncrementalPassEligible, egressSpliceKernelView, egressSwapConsume, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
+import { egressAuthorityProbe, egressIncrementalPassEligible, egressSwapConsume, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 
@@ -478,17 +478,4 @@ test("egressSwapConsume: all three branches (#9160)", () => {
     // tailFrom undefined on a byte-swap degrades to -1 (full pass).
     const noBoundary = egressSwapConsume({ swappedCore: [tail], tailFrom: undefined, incrActive: false, incrSeedCount: -1, msgs: [seed, tail] });
     assert.equal(noBoundary.egTailFrom, -1);
-});
-
-test("egressSpliceKernelView: reattaches the untouched seed only when incremental (#9160)", () => {
-    const renderMsgs = [M("u1", "seed-1"), M("u2", "seed-2"), M("u3", "tail-3")];
-    const turnMessages = [M("u3-out", "tail-3 processed")];
-    // incremental: seed prefix [0,2) + the kernel's tail output.
-    const spliced = egressSpliceKernelView(renderMsgs, 2, true, turnMessages);
-    assert.equal(spliced.length, 3);
-    assert.equal(spliced[0].id, "u1");
-    assert.equal(spliced[1].id, "u2");
-    assert.equal(spliced[2].id, "u3-out", "the tail slot carries the kernel output");
-    // non-incremental: the kernel output passes through untouched.
-    assert.equal(egressSpliceKernelView(renderMsgs, 2, false, turnMessages), turnMessages);
 });

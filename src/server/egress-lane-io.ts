@@ -65,7 +65,7 @@ import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
-import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
+import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type MessageContentStore, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -613,10 +613,11 @@ export function egressSwapConsume(args: {
  *  ledgerView, and the protection set rides a snapshot computed on that same
  *  view (the stage-1 piggyback — no persistence).
  *
- *  NOTE: this returns the RAW kernel result. The seed is NOT spliced back
- *  here — the lane mutates turn.messages (applyAbsorbView,
- *  attachSubagentSessions) between the kernel call and the splice point, so
- *  the lane calls egressSpliceKernelView AFTER those mutations. */
+ *  NOTE: this returns the RAW kernel result. On the incremental arm that is
+ *  the fresh tail alone — the seed is NOT spliced back anywhere (#9176: the
+ *  host no longer re-assembles the full view from the ledger bytes). The lane
+ *  restores the full view only where it is actually served (the record leg's
+ *  write-back is the tail; the served wire is rebuilt from the ledger). */
 export function egressKernelPass(args: {
     core: CompressionCore;
     renderMsgs: BiliMessage[];
@@ -652,22 +653,6 @@ export function egressKernelPass(args: {
             renderTags: args.renderTags, contentStore: args.contentStore,
         });
     return { turn, egIncremental };
-}
-
-/** #9160: splice the untouched ledger seed back in front of the kernel's tail
- *  output so every downstream consumer (reasoning plan, image rescale, record
- *  diff, relay re-request rebuild) keeps seeing the FULL view — byte-identical
- *  to what the full pass would have produced. No-op (returns turnMessages
- *  unchanged) when the turn was not the incremental pass. The lane calls this
- *  AFTER its turn.messages mutations (applyAbsorbView, attachSubagentSessions),
- *  passing the mutated messages. */
-export function egressSpliceKernelView(
-    renderMsgs: BiliMessage[],
-    egTailFrom: number,
-    egIncremental: boolean,
-    turnMessages: CoreMessage[],
-): CoreMessage[] {
-    return egIncremental ? [...renderMsgs.slice(0, egTailFrom), ...turnMessages] : turnMessages;
 }
 
 export function egressTruncationRids(state: CompressionState | undefined): ReadonlySet<number> {
