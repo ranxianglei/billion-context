@@ -18,7 +18,7 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, syncCarrierRidsFromLedger, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
@@ -45,13 +45,13 @@ import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectGoogleTool, injectTool } from "./inject.js";
 import { computeNudgeDecision, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
-import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
+import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
+import { makeEgressDeferHandler, recordEgressLaneTurn } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { EgressFullTableLoadError } from "../storage/egress-state.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
-import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
     const last = contents[contents.length - 1];
@@ -553,51 +553,20 @@ export async function prepareGoogle(
         // bootstrap turns keep their default outbound bytes (no regression).
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
-            // #7574: recordCore === null = resolve refused to hand this turn a
-            // recordable view (damaged log — "turn not recorded" already
-            // logged — or armed probe failure: the ruling keeps the flow
-            // unadvanced). Skip the write; the turn keeps its default
-            // outbound and the retry self-heals.
-            if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
-                const recorded = recordEgressTurnSafely(st, sessionId, {
-                    prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
-                    baseSeq: egressAuth?.baseSeq ?? 0,
-                    // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
+            if (st) {
+                // #9174: the record leg + serve-from-log + deferred booking now live
+                // in core-pipeline.ts (recordEgressLaneTurn) — the #7574 recordCore
+                // gate, the #9004 carrier backfill and the #8970 defer are inside it.
+                // The lane supplies only its wire-shape onRebuilt.
+                egressRecordOk = recordEgressLaneTurn({
+                    st, sessionId, session, log,
+                    egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
-                    // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
-                    // through this lane must not re-book them (the record seam would fault).
                     conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: googleOutboundSystem ?? googleClientSystem,
-                    log,
-                    blockLedger: egressBlockLedgerFor(session),
-                    armed: egressArmed,
-                    // #8921 (source-based): the kernel's own truncation latch → rids, so the
-                    // armed U-gate exempts the kernel's emergency truncation by provenance.
-                    truncatedRids: egressTruncationRids(session.state),
-                    // #8970: defer the append — the batch is buffered as this
-                    // turn's pending and flushes at res-done (save()).
-                    deferTo: (batch) => {
-                        // #8970 (review HIGH-1): overflow refold re-prepares the SAME
-                        // round — migrate the pending in place so the reply's handle stays
-                        // valid; a non-reprepare same-tail register is the TOCTOU resend
-                        // (register's eviction drops the stale one).
-                        const migrated = isReprepare ? migrateEgressPendingForRefold(sessionId, egressTailKey, batch) : undefined;
-                        preparedEgressHandle = migrated ?? registerEgressPending(sessionId, batch, egressTailKey);
-                        let maxRid: number | undefined;
-                        for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
-                        egressPendingMaxRid = maxRid;
-                    },
+                    deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
+                    onRebuilt: (rebuilt) => { rebuiltContents = coreToGoogle(rebuilt, { model }); },
                 });
-                // #9004: backfill block.carrierRid from the booked carrier so the kernel
-                // stamps it with ledgerSeq on later turns — the carrier binds by rid, not msgid.
-                if (recorded !== null) syncCarrierRidsFromLedger(session, recorded);
-                egressRecordOk = recorded !== null;
-                if (recorded !== null && egressSwapApplied) {
-                    const rebuilt = rebuildCoreFromLog(recorded);
-                    if (rebuilt !== null) {
-                        rebuiltContents = coreToGoogle(rebuilt, { model });
-                    }
-                }
             }
         }
         if (injectTools) {

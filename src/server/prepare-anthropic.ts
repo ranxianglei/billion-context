@@ -18,7 +18,7 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, syncCarrierRidsFromLedger, type PendingRetrieval, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
@@ -53,10 +53,10 @@ import { collectRequestIds, probeRequestMembership } from "../request-membership
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
-import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
-import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
+import { makeEgressDeferHandler, recordEgressLaneTurn } from "./core-pipeline.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
@@ -771,51 +771,20 @@ export async function prepareAnthropic(
         // resolved base, and keep their default outbound — no swap.
         if (egressPlaneGateOn() && !anthropicTitleGen) {
             const st = getStore().egressOpLogStore();
-            // #7574: recordCore === null = resolve refused to hand this turn a
-            // recordable view (damaged log — "turn not recorded" already
-            // logged — or armed probe failure: the ruling keeps the flow
-            // unadvanced). Skip the write; the turn keeps its default
-            // outbound and the retry self-heals.
-            if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
-                const recorded = recordEgressTurnSafely(st, sessionId, {
-                    prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
-                    baseSeq: egressAuth?.baseSeq ?? 0,
-                    // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
+            if (st) {
+                // #9174: the record leg + serve-from-log + deferred booking now live
+                // in core-pipeline.ts (recordEgressLaneTurn) — the #7574 recordCore
+                // gate, the #9004 carrier backfill and the #8970 defer are inside it.
+                // The lane supplies only its wire-shape onRebuilt.
+                egressRecordOk = recordEgressLaneTurn({
+                    st, sessionId, session, log,
+                    egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
-                    // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
-                    // through this lane must not re-book them (the record seam would fault).
                     conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: extractSystem(systemOut) ?? "",
-                    log,
-                    blockLedger: egressBlockLedgerFor(session),
-                    armed: egressArmed,
-                    // #8921 (source-based): the kernel's own truncation latch → rids, so the
-                    // armed U-gate exempts the kernel's emergency truncation by provenance.
-                    truncatedRids: egressTruncationRids(session.state),
-                    // #8970: defer the append — the batch is buffered as this
-                    // turn's pending and flushes at res-done (save()).
-                    deferTo: (batch) => {
-                        // #8970 (review HIGH-1): overflow refold re-prepares the SAME
-                        // round — migrate the pending in place so the reply's handle stays
-                        // valid; a non-reprepare same-tail register is the TOCTOU resend
-                        // (register's eviction drops the stale one).
-                        const migrated = isReprepare ? migrateEgressPendingForRefold(sessionId, egressTailKey, batch) : undefined;
-                        preparedEgressHandle = migrated ?? registerEgressPending(sessionId, batch, egressTailKey);
-                        let maxRid: number | undefined;
-                        for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
-                        egressPendingMaxRid = maxRid;
-                    },
+                    deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
+                    onRebuilt: (rebuilt) => { rebuiltMessages = coreToAnthropic(rebuilt, anthropicCacheMarks ?? clientCacheControls); },
                 });
-                // #9004: backfill block.carrierRid from the booked carrier so the kernel
-                // stamps it with ledgerSeq on later turns — the carrier binds by rid, not msgid.
-                if (recorded !== null) syncCarrierRidsFromLedger(session, recorded);
-                egressRecordOk = recorded !== null;
-                if (recorded !== null && egressSwapApplied) {
-                    const rebuilt = rebuildCoreFromLog(recorded);
-                    if (rebuilt !== null) {
-                        rebuiltMessages = coreToAnthropic(rebuilt, anthropicCacheMarks ?? clientCacheControls);
-                    }
-                }
             }
         }
         // #1637: stamp the steady body's system. NOTE: parsed.system stays the

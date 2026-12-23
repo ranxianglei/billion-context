@@ -27,7 +27,7 @@ import { extractResponsesWireIds } from "../identity-codex.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { pluginLaneDegraded } from "../session-self-heal.js";
 import { withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, syncCarrierRidsFromLedger, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, applyCompactionArchive, coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, nudgeStampsOf, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, restoreNudgeStamps, snapshotMessages, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -57,11 +57,11 @@ import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, 
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { computeNudgeDecision, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
+import { egressAuthorityArmed, egressTinyBudget, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
+import { makeEgressDeferHandler, recordEgressLaneTurn } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { EgressFullTableLoadError } from "../storage/egress-state.js";
-import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER, rebuildAppendPrefix, restampTailCores } from "./envelope.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 
@@ -786,80 +786,34 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // churn the system row).
         if (!egressSide && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
-            // #7574: recordCore === null = resolve refused to hand this turn a
-            // recordable view (damaged log — "turn not recorded" already
-            // logged — or armed probe failure: the ruling keeps the flow
-            // unadvanced). Skip the write; the turn keeps its default
-            // outbound and the retry self-heals.
-            if (st && (egressAuth === null || egressAuth.recordCore !== null)) {
-                const recorded = recordEgressTurnSafely(st, sessionId, {
-                    prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
-                    baseSeq: egressAuth?.baseSeq ?? 0,
-                    // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
+            if (st) {
+                // #9174: the record leg + serve-from-log + deferred booking now live
+                // in core-pipeline.ts (recordEgressLaneTurn) — the #7574 recordCore
+                // gate, the #9004 carrier backfill and the #8970 defer are inside it.
+                // The lane supplies its pre-repair CORE (#9121: coreForRecord is the
+                // repair's INPUT, never carries the OUTBOUND-ONLY separators), the
+                // chain declaration, and the re-repair onRebuilt.
+                egressRecordOk = recordEgressLaneTurn({
+                    st, sessionId, session, log,
+                    egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: egressIncrActive,
-                    // #8856: the citation tag is minted at record time
-                    // (stampEgressOpCitations in the storage layer) — the
-                    // conversation goes in as-is; the old serve-time stamper
-                    // (stampEgressCitations) is retired with the issue's three
-                    // defects (res untagged / idless exemption dead / stamped
-                    // rid ≠ recorded rid).
-                    // #9121: record the pre-repair CORE (coreForRecord). It is the
-                    // repair's INPUT, so it never contains the ordering repair's
-                    // OUTBOUND-ONLY turn separators (src/turn-separator.ts contract) —
-                    // they are minted only into the wire view (processedMessages /
-                    // laneCore) above. The serve-from-log swap below re-repairs the
-                    // rebuilt view so the wire keeps its separators.
                     conversation: coreForRecord,
                     systemText: projection.systemParts.join("\n\n"),
-                    log,
-                    blockLedger: egressBlockLedgerFor(session),
-                    armed: egressArmed,
-                    // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
-                    // declaration rides the body; the storage layer faults it
-                    // (400 + chain_anchor_unresolved, nothing recorded) when
-                    // this turn's diff would rewrite or retire ledger rows —
-                    // an unverifiable anchor and a corrupting tail-only
-                    // record in one check (see recordEgressTurn chainDeclared).
-                    // A clean full resend carrying the id is unaffected.
                     chainDeclared: typeof parsed.previous_response_id === "string" && parsed.previous_response_id !== "",
-                    // #8921 (source-based): the kernel's own truncation latch → rids, so the
-                    // armed U-gate exempts the kernel's emergency truncation by provenance.
-                    truncatedRids: egressTruncationRids(session.state),
-                    // #8970: defer the append — the batch is buffered as this
-                    // turn's pending and flushes at res-done (save()).
-                    deferTo: (batch) => {
-                        // #8970 (review HIGH-1): overflow refold re-prepares the SAME
-                        // round — migrate the pending in place so the reply's handle stays
-                        // valid; a non-reprepare same-tail register is the TOCTOU resend
-                        // (register's eviction drops the stale one).
-                        const migrated = isReprepare ? migrateEgressPendingForRefold(sessionId, egressTailKey, batch) : undefined;
-                        preparedEgressHandle = migrated ?? registerEgressPending(sessionId, batch, egressTailKey);
-                        let maxRid: number | undefined;
-                        for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
-                        egressPendingMaxRid = maxRid;
-                    },
-                });
-                // #9004: backfill block.carrierRid from the booked carrier so the kernel
-                // stamps it with ledgerSeq on later turns — the carrier binds by rid, not msgid.
-                if (recorded !== null) syncCarrierRidsFromLedger(session, recorded);
-                egressRecordOk = recorded !== null;
-                if (recorded !== null && egressSwapApplied) {
-                    const rebuilt = rebuildCoreFromLog(recorded);
-                    if (rebuilt !== null) {
-                        // #9121: the record above stripped the ordering separators,
-                        // so the rebuilt view has none. Re-run the ordering repair
-                        // on it: the separators land back on the SERVE view (the
-                        // wire keeps its legal shape) and separatorSlots is
-                        // re-minted in the same pass — collectSeparatorManifest
-                        // below matches carriers by object identity against the
-                        // final wire array, so the slots MUST come from this repair,
-                        // not the pre-record one. withoutTurnSeparators also heals
-                        // legacy ledgers that still carry acp_turn_sep_* rows.
+                    deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
+                    onRebuilt: (rebuilt) => {
+                        // #9121: the record stripped the ordering separators, so the
+                        // rebuilt view has none. Re-run the ordering repair on it: the
+                        // separators land back on the SERVE view and separatorSlots is
+                        // re-minted in the same pass (collectSeparatorManifest matches
+                        // carriers by object identity against the final wire array, so
+                        // the slots MUST come from this repair). withoutTurnSeparators
+                        // also heals legacy ledgers that still carry acp_turn_sep_* rows.
                         const reRepaired = repairResponsesAssistantOrdering(withoutTurnSeparators(rebuilt), originalMessages);
                         laneCore = reRepaired.messages;
                         separatorSlots = reRepaired.slots;
-                    }
-                }
+                    },
+                });
             }
         }
         rebuiltInput = patchResponsesInput(projection, laneCore);

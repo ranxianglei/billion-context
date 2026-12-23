@@ -63,9 +63,10 @@ interface EgressRecordSourceMsg {
     contentType?: unknown;
     text?: unknown;
 }
-import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
+import { rebuildOutboundFromLog } from "../storage/egress-serve.js";
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView } from "./egress-lane-io.js";
-import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
+import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
+import { makeEgressDeferHandler } from "./core-pipeline.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { tryAssembleIncrView, readLastAnchorRid, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
@@ -882,17 +883,7 @@ export async function prepareOpenai(
                         incrementalResend: incrView !== undefined,
                         // #8970: defer the append — the batch is buffered as
                         // this turn's pending and flushes at res-done (save()).
-                        deferTo: (batch) => {
-                            // #8970 (review HIGH-1): overflow refold re-prepares the
-                            // SAME round — migrate the pending in place so the reply's
-                            // handle stays valid; a non-reprepare same-tail register is
-                            // the TOCTOU resend (register's eviction drops the stale one).
-                            const migrated = isReprepare ? migrateEgressPendingForRefold(sessionId, egressTailKey, batch) : undefined;
-                            preparedEgressHandle = migrated ?? registerEgressPending(sessionId, batch, egressTailKey);
-                            let maxRid: number | undefined;
-                            for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
-                            egressPendingMaxRid = maxRid;
-                        },
+                        deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                     });
                     // #9004: backfill block.carrierRid from the booked carrier so the
                     // kernel stamps it with ledgerSeq on later turns — the carrier
@@ -1278,17 +1269,7 @@ export async function prepareOpenai(
                     incrementalResend: incrView !== undefined,
                     // #8970: defer the append — the batch is buffered as this
                     // turn's pending and flushes at res-done (save()).
-                    deferTo: (batch) => {
-                        // #8970 (review HIGH-1): overflow refold re-prepares the SAME
-                        // round — migrate the pending in place so the reply's handle stays
-                        // valid; a non-reprepare same-tail register is the TOCTOU resend
-                        // (register's eviction drops the stale one).
-                        const migrated = isReprepare ? migrateEgressPendingForRefold(sessionId, egressTailKey, batch) : undefined;
-                        preparedEgressHandle = migrated ?? registerEgressPending(sessionId, batch, egressTailKey);
-                        let maxRid: number | undefined;
-                        for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
-                        egressPendingMaxRid = maxRid;
-                    },
+                    deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });
                 // #9004: backfill block.carrierRid from the booked carrier so the kernel
                 // stamps it with ledgerSeq on later turns — the carrier binds by rid, not msgid.
