@@ -4,6 +4,7 @@ export type {
   Ports,
   CompressionCore,
   ProcessTurnInput,
+  ProcessTurnIncrementalInput,
   ApplyCompressionInput,
 } from "./compress.js";
 export {
@@ -328,7 +329,9 @@ export {
   matchToolPath,
   matchToolPattern,
   toolPathOf,
+  computeProtectedSetSnapshot,
   type LatestProtected,
+  type ProtectedSetSnapshot,
 } from "./protected.js";
 export {
   runPipeline,
