@@ -81,6 +81,7 @@ import { compactionCoverageText, declareDshCompactionActive, detectCompactionOve
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
+import { gateAllowsSession, readSessionGate, writeSessionGate } from "./dsh-session-gate.js";
 export { sideShapedBody } from "./fork-adopt.js";
 export { mediaBytesOfWireBody } from "./media-bytes.js";
 
@@ -221,9 +222,9 @@ export function planNativeDsh(env: NodeJS.ProcessEnv): { mode: "off" | "attach" 
     if (env.BILLION_CONTEXT_PLUGIN === "0" || env.BILI_NATIVE_DSH === "0") return { mode: "off" };
     if (env.BILI_PROVIDER_REWRITES !== undefined) return { mode: "off" };
     // #3278 parity with the pi lane: BILI_DSH_INLINE=1 runs the compression
-    // pipeline IN-PROCESS (inline engine, no proxy process). An ANNOUNCED
-    // attach target still outranks it unless inline was asked for explicitly;
-    // an explicit 0/false keeps today's attach/spawn ladder.
+    // pipeline IN-PROCESS (inline engine, no proxy process). An explicit
+    // inline request outranks an announced attach target; an explicit
+    // 0/false/no/off keeps today's attach/spawn ladder.
     const inlineEnv = env.BILI_DSH_INLINE?.trim().toLowerCase();
     const inlineOff = inlineEnv === "0" || inlineEnv === "false" || inlineEnv === "no" || inlineEnv === "off";
     const inlineOn = inlineEnv !== undefined && inlineEnv.length > 0 && !inlineOff;
@@ -258,15 +259,13 @@ type RegisterState = {
 
 const register: RegisterState = { base: undefined, toolsReady: false, dead: false, retryAt: 0, pending: undefined, failStreak: 0, lastRegistrationError: undefined, giveUpSeq: 0 };
 
-// #3278 parity: inline mode binds a pseudo-origin no browser can dial, so the
-// web entry must serve the admin surface itself (relay-shaped snapshot)
-// regardless of security.adminRelay — otherwise the client is handed an
-// unreachable origin. Reset by every activation, set by the inline arm.
+// #3278 parity: inline mode binds a pseudo-origin no browser can dial. The
+// browser-facing admin origin is the engine's loopback web listener (published
+// once it boots) — never the pseudo-origin. The admin relay stays governed by
+// security.adminRelay alone (fail-closed), exactly as in attach/spawn mode.
+// Reset by every activation, set by the inline arm.
 let inlineModeActive = false;
-
-function relaySurfaceActive(): boolean {
-    return inlineModeActive || adminRelayEnabled();
-}
+let inlineWebOrigin: string | undefined;
 
 // #3616: generation of the origin plane. Each non-off apply() (and each test
 // reset) establishes a new world; an in-flight verify/spawn flight from an
@@ -365,7 +364,7 @@ async function relayAdminRequest(req: unknown, res: RelayRes): Promise<void> {
     };
     // Fail-closed presentation first: while the gate is off the route answers
     // 404 regardless of proxy state (no state disclosure).
-    if (!relaySurfaceActive()) {
+    if (!adminRelayEnabled()) {
         fail(404, "admin relay disabled");
         return;
     }
@@ -2173,6 +2172,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // A fresh activation decides the relay face from scratch (inline may have
     // been switched off by an env change between lifecycles).
     inlineModeActive = false;
+    inlineWebOrigin = undefined;
     // #3616: a fresh activation is a fresh origin world — in-flight recoveries
     // from the previous world are superseded here (their late landings must not
     // write this world's register/state). Off-mode arms nothing and bumps
@@ -2235,8 +2235,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // non-string origin as unresolved and keeps polling /bili/origin, and
         // readCtxTabFace() only needs contextTab/contextTabLabel. Mirrors the
         // /bili/origin route expression below so snapshot ≡ route at any instant.
-        const origin = currentOrigin();
-        table.push({ kind: "global", name: "__BILI__", value: withCtxTabFace(origin !== undefined && relaySurfaceActive() ? { origin: null, relay: true } : { origin: origin ?? null }) });
+        table.push({ kind: "global", name: "__BILI__", value: withCtxTabFace(publishedOrigin()) });
     });
 
     // #2604: follow the host session name (dsh-session-title service). Every
@@ -2264,18 +2263,91 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // the origin live on a named route instead; the client half polls it
     // while unresolved. Missing webServer (TUI/headless profiles) keeps the
     // snapshot row as the only source.
+    // The browser-facing admin origin. Spawn/attach: the proxy origin, or null
+    // for the same-origin admin relay (#3373). Inline: the pseudo-origin is
+    // not dialable by any browser, so publish the engine's loopback web
+    // listener once it boots — unless the operator opted into the same-origin
+    // admin relay. Both the snapshot row and the live route read this one
+    // function so they can never disagree.
+    const publishedOrigin = (): { origin: string | null; relay?: true } => {
+        if (inlineModeActive) {
+            if (adminRelayEnabled()) return { origin: null, relay: true };
+            return { origin: inlineWebOrigin ?? null };
+        }
+        const origin = currentOrigin();
+        return origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null };
+    };
     const originRoute = {
         kind: "exact" as const,
         path: "/bili/origin",
         handler: (_req: unknown, res: { writeHead: (status: number, headers?: Record<string, string>) => void; end: (body?: string) => void }): void => {
-            const origin = currentOrigin();
-            // #3373: relay mode ⇒ the client derives its base from the probe
-            // response URL itself; the loopback origin is useless (and leaky)
-            // to a remote browser. #4237: same Context-tab face flags as the
-            // snapshot row.
-            const body = JSON.stringify(withCtxTabFace(origin !== undefined && relaySurfaceActive() ? { origin: null, relay: true } : { origin: origin ?? null }));
+            // #4237: same Context-tab face flags as the snapshot row.
+            const body = JSON.stringify(withCtxTabFace(publishedOrigin()));
             res.writeHead(200, { "content-type": "application/json" });
             res.end(body);
+        },
+    };
+    // Per-session million-context gate route (served on the dsh web entry, the
+    // same entry the composer model menu talks to): GET returns the gate, POST
+    // flips one session. The client bundle (dsh-native-client.ts) owns the
+    // menu row + switch and reads/writes through this route.
+    type GateRes = {
+        writeHead: (status: number, headers?: Record<string, string>) => void;
+        end: (body?: string) => void;
+    };
+    const sendGateJson = (res: GateRes, status: number, payload: Record<string, unknown>): void => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(payload));
+    };
+    const sessionGateRoute = {
+        kind: "exact" as const,
+        path: "/bili/session-gate",
+        handler: (req: unknown, res: GateRes): void | Promise<void> => {
+            const request = req as { method?: string; text?: () => Promise<string>; [Symbol.asyncIterator]?: () => AsyncIterator<unknown> };
+            if (request.method === "GET") {
+                sendGateJson(res, 200, { ok: true, ...readSessionGate() });
+                return;
+            }
+            if (request.method !== "POST") {
+                sendGateJson(res, 405, { ok: false, error: "method not allowed" });
+                return;
+            }
+            return (async () => {
+                try {
+                    let bodyText: string | undefined;
+                    if (typeof request.text === "function") {
+                        bodyText = await request.text();
+                    } else if (typeof request[Symbol.asyncIterator] === "function") {
+                        const chunks: Uint8Array[] = [];
+                        for await (const chunk of request as AsyncIterable<Uint8Array | string>) {
+                            chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+                        }
+                        bodyText = Buffer.concat(chunks).toString("utf8");
+                    }
+                    let payload: unknown;
+                    try {
+                        payload = JSON.parse(bodyText ?? "");
+                    } catch {
+                        sendGateJson(res, 400, { ok: false, error: "invalid JSON body" });
+                        return;
+                    }
+                    const rec = payload !== null && typeof payload === "object" ? (payload as { sessionId?: unknown; enabled?: unknown }) : undefined;
+                    const sessionId = rec !== undefined && typeof rec.sessionId === "string" ? rec.sessionId.trim() : "";
+                    if (sessionId.length === 0) {
+                        sendGateJson(res, 400, { ok: false, error: "sessionId is required" });
+                        return;
+                    }
+                    if (rec === undefined || typeof rec.enabled !== "boolean") {
+                        sendGateJson(res, 400, { ok: false, error: "enabled must be a boolean" });
+                        return;
+                    }
+                    writeSessionGate(sessionId, rec.enabled);
+                    sendGateJson(res, 200, { ok: true, ...readSessionGate() });
+                } catch (err) {
+                    persistClientEvent(`bili-native-dsh: session-gate write failed — ${err instanceof Error ? err.message : String(err)}`);
+                    sendGateJson(res, 500, { ok: false, error: "session-gate write failed" });
+                }
+            })();
         },
     };
     const adminRelayRoute = {
@@ -2339,22 +2411,26 @@ export async function apply(ctx: PluginContext): Promise<void> {
             if (typeof sub.effect === "function") sub.effect(() => {
                 const offOrigin = ws.register(originRoute);
                 const offRelay = ws.register(adminRelayRoute);
+                const offGate = ws.register(sessionGateRoute);
                 // The effect's return value is how dsh disposes this
-                // registration on re-run — combine both route disposers or
+                // registration on re-run — combine ALL route disposers or
                 // stale duplicates accumulate in the router table.
                 return () => {
                     offOrigin?.();
                     offRelay?.();
+                    offGate?.();
                 };
             }, "bili: panel routes (origin + admin relay)");
             else {
                 ws.register(originRoute);
                 ws.register(adminRelayRoute);
+                ws.register(sessionGateRoute);
             }
         });
     } else if (ctx.webServer !== undefined) {
         ctx.webServer.register(originRoute);
         ctx.webServer.register(adminRelayRoute);
+        ctx.webServer.register(sessionGateRoute);
     }
 
     // #1295: declared custom-wire endpoints — the SAME config source the proxy
@@ -2417,6 +2493,20 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // instead; a failed bridge settles undefined and that lane degrades
         // DIRECT while HTTP compression keeps running in-process.
         state.wsOrigin = (async () => (await getInlineEngine()).wsOrigin)().catch(() => undefined);
+        // The browser-facing admin surface: the engine's loopback web listener
+        // (127.0.0.1:<ephemeral>, /__bili only) — NOT the pseudo-origin. Published
+        // once it boots so the snapshot row and /bili/origin hand the client a
+        // dialable URL; undefined keeps the client in its degraded/poll state.
+        inlineWebOrigin = undefined;
+        void (async () => {
+            try {
+                const engine = await getInlineEngine();
+                if (!inlineModeActive) return;
+                inlineWebOrigin = await engine.webOrigin;
+            } catch {
+                inlineWebOrigin = undefined;
+            }
+        })();
         markNativeHost(process.env, "dsh");
         persistClientEvent("bili-native-dsh: inline mode — compression runs in-process, no proxy server will be started");
     } else if (process.env.NODE_TEST_CONTEXT === undefined) {
@@ -2648,6 +2738,13 @@ export async function apply(ctx: PluginContext): Promise<void> {
         }
         return refuse(url, attr, body);
     };
+    const gateOptOutsNoticed = new Set<string>();
+    const noteSessionGateOptOut = (sid: string): void => {
+        if (gateOptOutsNoticed.has(sid)) return;
+        if (gateOptOutsNoticed.size >= 256) gateOptOutsNoticed.clear();
+        gateOptOutsNoticed.add(sid);
+        persistClientEvent(`bili-native-dsh: session ${sid} is NOT enabled for million-context — model traffic goes DIRECT (uncompressed)`);
+    };
     state.takeoverGate = (url, body, init) => {
         // #1295: an operator-declared endpoint is explicitly "this URL IS my
         // model API" — declaration outranks heuristic attribution (a provider
@@ -2661,6 +2758,14 @@ export async function apply(ctx: PluginContext): Promise<void> {
             threwGiveUpNoticed = false;
             hostDyingNoticed = false;
             noteAttrRecovery();
+            // Per-session enablement gate (the dsh host side of
+            // /bili/session-gate): an unclaimed verdict is the opt-out — the
+            // request goes DIRECT, uncompressed, exactly like a refused
+            // attribution, but WITHOUT the takeover-health refusal accounting.
+            if (!gateAllowsSession(attr.sid)) {
+                noteSessionGateOptOut(attr.sid);
+                return false;
+            }
             return true;
         }
         // #4082: before refusing an unattributed dispatch, try the negotiated
@@ -3505,6 +3610,8 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     register.lastRegistrationError = undefined;
     register.giveUpSeq = 0;
     regAdoptLogged = false;
+    inlineModeActive = false;
+    inlineWebOrigin = undefined;
     modelInfo.byKey.clear();
     modelInfo.refreshingKeys.clear();
     modelInfo.retryAtByKey.clear();

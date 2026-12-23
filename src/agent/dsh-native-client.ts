@@ -52,13 +52,14 @@
 // historical latest-session behaviour); while no session exists yet the tab
 // shows an honest hint instead of an empty frame.
 
-import { createElement, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createElement, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
 type Dict = Record<string, string>;
 
 type SlotOptions =
     | { name: string; id: string; order: number; label: () => string; locale: string }
-    | { name: string; key: string; locale: string };
+    | { name: string; key: string; locale: string }
+    | { name: string; key: string; locale: string; inject: (sessionId: string) => Record<string, unknown> };
 
 type ClientContext = {
     effect: (fn: () => void | (() => void), label?: string) => void;
@@ -177,6 +178,177 @@ const ensureBiliSurfaceStyle = (): void => {
     style.textContent = BILI_SURFACE_CSS;
     doc.head.appendChild(style);
 };
+
+// 百万上下文 (million context): per-session gate for bili's million-context
+// compression, contributed to the composer's model menu as a first-level row
+// plus its own pane. The row is a real menuitem BUTTON carrying
+// data-model-menu-pane — the host ties row and pane together by that attribute
+// and its keyboard walk only ever sees real buttons, so the pane key and the
+// row's attribute are the same literal below. State is server-owned (GET/POST
+// /__bili/plugin/session-gate on the bili proxy origin): nothing is cached in
+// the browser, so a reload, another window, or a re-opened menu reads the same
+// truth and the pane can never show a stale switch.
+const MC_ROW_ID = "billion-context";
+const MC_PANE_KEY = "billion-context";
+const MC_ROW_ORDER = 200;
+const SESSION_GATE_PATH = "/bili/session-gate";
+const MC_GATE_ATTR = "data-bili-gate";
+const MC_ROW_ATTR = "data-bili-gate-row";
+const MC_SWITCH_ATTR = "data-bili-gate-switch";
+// Hover/focus feedback cannot ride inline styles; one attribute-scoped sheet
+// (same discipline as the Context tab surface rule above) keeps the row and
+// the switch looking like the host's own menu controls without touching
+// anybody else's nodes. Unknown host tokens fall back to neutral values.
+const MC_GATE_CSS = [
+    `[${MC_ROW_ATTR}]:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.25))}`,
+    `[${MC_ROW_ATTR}]:focus-visible{outline:none;background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.25))}`,
+    `[${MC_SWITCH_ATTR}]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px}`,
+].join("");
+const ensureGateStyle = (): void => {
+    const doc = biliSurfaceDoc();
+    if (doc === undefined || doc.querySelector(`style[${MC_GATE_ATTR}]`) !== null) return;
+    const style = doc.createElement("style");
+    style.setAttribute(MC_GATE_ATTR, "");
+    style.textContent = MC_GATE_CSS;
+    doc.head.appendChild(style);
+};
+
+// Geometry and palette mirror the host's shipped menu rows (34px cell, 8px
+// gutter, radius md) so the pair never looks bolted on beside the built-in
+// 模型 / 推理等级 rows and the Team row.
+const MC_ROW_STYLE = {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    boxSizing: "border-box",
+    width: "100%",
+    height: 34,
+    padding: "0 8px",
+    border: "none",
+    borderRadius: "var(--dsw-radius-md, 8px)",
+    background: "transparent",
+    color: "var(--dsw-alias-label-primary, inherit)",
+    fontFamily: "inherit",
+    fontSize: 13,
+    fontWeight: 400,
+    lineHeight: "20px",
+    textAlign: "start",
+    cursor: "pointer",
+};
+const MC_ROW_LABEL_STYLE = { flex: 1, minWidth: 0, overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" };
+const MC_ROW_VALUE_STYLE = { flex: "none", color: "var(--dsw-alias-label-tertiary, inherit)" };
+const MC_ROW_CHEVRON_STYLE = { flex: "none", color: "var(--dsw-alias-label-tertiary, inherit)", fontSize: 12, lineHeight: "12px" };
+// The pane never sets width or position: the host supplies the MenuSurface
+// (role=group) and its width budget, this column only fills it.
+const MC_PANE_STYLE = { display: "flex", flexDirection: "column", minWidth: 0 };
+const MC_PANE_ROW_STYLE = {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 16,
+    minHeight: 34,
+    padding: "0 8px",
+    borderRadius: "var(--dsw-radius-md, 8px)",
+    color: "var(--dsw-alias-label-primary, inherit)",
+    fontSize: 13,
+    lineHeight: "20px",
+};
+const MC_PANE_LABEL_STYLE = { minWidth: 0, overflowWrap: "anywhere" };
+const MC_DESC_STYLE = { margin: 0, padding: "4px 8px", color: "var(--dsw-alias-label-tertiary, inherit)", fontSize: 12, lineHeight: "18px", overflowWrap: "anywhere" };
+const MC_ERROR_STYLE = { margin: 0, padding: "4px 8px", color: "var(--dsw-alias-label-error, #d93f0b)", fontSize: 12, lineHeight: "18px", overflowWrap: "anywhere" };
+const mcSwitchStyle = (on: boolean, dimmed: boolean): Record<string, unknown> => ({
+    position: "relative",
+    flex: "none",
+    width: 32,
+    height: 18,
+    padding: 0,
+    border: "none",
+    borderRadius: 999,
+    background: on
+        ? "var(--dsw-alias-state-business-primary, #4d6bfe)"
+        : "var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.35))",
+    cursor: dimmed ? "default" : "pointer",
+    opacity: dimmed ? 0.6 : 1,
+    transition: "background 120ms ease",
+});
+const mcKnobStyle = (on: boolean): Record<string, unknown> => ({
+    position: "absolute",
+    top: 2,
+    left: on ? 16 : 2,
+    width: 14,
+    height: 14,
+    borderRadius: "50%",
+    background: "#fff",
+    transition: "left 120ms ease",
+});
+
+/** Server-owned gate: 'all' compresses every session (the historical
+ *  default), 'sessions' only the listed ones. */
+type SessionGate = { mode: "all" | "sessions"; enabled: string[] };
+
+/** Guard-wrapped parse of the gate body — an older or foreign build answering
+ *  the route yields undefined (degraded switch), never a throw mid-render. */
+function parseSessionGate(raw: unknown): SessionGate | undefined {
+    const o = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+    if (o === null || o.ok === false) return undefined;
+    const mode = o.mode === "all" || o.mode === "sessions" ? o.mode : undefined;
+    if (mode === undefined) return undefined;
+    const enabled: string[] = [];
+    if (Array.isArray(o.enabled)) {
+        for (const item of o.enabled) {
+            if (typeof item === "string" && item.length > 0) enabled.push(item);
+        }
+    }
+    return { mode, enabled };
+}
+
+/** A session is compressed when the gate is global or names this exact id. */
+function gateEnabledFor(gate: SessionGate | undefined, sessionId: string | undefined): boolean {
+    if (gate === undefined) return false;
+    if (gate.mode === "all") return true;
+    return sessionId !== undefined && gate.enabled.includes(sessionId);
+}
+
+let sessionGateSnapshot: SessionGate | undefined;
+const sessionGateListeners = new Set<() => void>();
+
+function publishSessionGate(gate: SessionGate): void {
+    sessionGateSnapshot = gate;
+    for (const listener of sessionGateListeners) listener();
+}
+
+function subscribeSessionGate(listener: () => void): () => void {
+    sessionGateListeners.add(listener);
+    return () => { sessionGateListeners.delete(listener); };
+}
+
+async function readSessionGate(): Promise<SessionGate> {
+    const res = await fetch(SESSION_GATE_PATH);
+    if (res.ok !== true) throw new Error(`HTTP ${typeof res.status === "number" ? res.status : "?"}`);
+    const gate = parseSessionGate(await res.json());
+    if (gate === undefined) throw new Error("unexpected session-gate body");
+    return gate;
+}
+
+async function refreshSessionGate(): Promise<void> {
+    try {
+        publishSessionGate(await readSessionGate());
+    } catch {
+        // Keep the last known gate when the host route is unreachable.
+    }
+}
+
+async function writeSessionGate(sessionId: string, enabled: boolean): Promise<SessionGate> {
+    const res = await fetch(SESSION_GATE_PATH, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId, enabled }),
+    });
+    if (res.ok !== true) throw new Error(`HTTP ${typeof res.status === "number" ? res.status : "?"}`);
+    const gate = parseSessionGate(await res.json());
+    if (gate === undefined) throw new Error("unexpected session-gate body");
+    return gate;
+}
 
 type CtxStatus = {
     ok: boolean;
@@ -532,6 +704,15 @@ const zh: Dict = {
     "probe_error": "连接 bili 代理失败——最近一次探测报出的错误（可复制，便于反馈）：",
     "copy": "复制",
     "copied": "已复制",
+    "mc_row": "百万上下文",
+    "mc_title": "百万上下文",
+    "mc_state_on": "已开启",
+    "mc_state_off": "未开启",
+    "mc_desc": "仅对当前会话启用压缩，其他会话直连上游。",
+    "mc_switch_on": "开启",
+    "mc_switch_off": "关闭",
+    "mc_switch_label": "百万上下文开关",
+    "mc_failed": "更新失败：{message}",
 };
 
 const en: Dict = {
@@ -561,6 +742,15 @@ const en: Dict = {
     "probe_error": "Failed to reach the bili proxy — last probe error (copyable for reporting):",
     "copy": "Copy",
     "copied": "Copied",
+    "mc_row": "Million context",
+    "mc_title": "Million context",
+    "mc_state_on": "On",
+    "mc_state_off": "Off",
+    "mc_desc": "Compression applies to this session only; other sessions talk to the upstream directly.",
+    "mc_switch_on": "On",
+    "mc_switch_off": "Off",
+    "mc_switch_label": "Million context",
+    "mc_failed": "Update failed: {message}",
 };
 
 function readOrigin(): string | undefined {
@@ -1141,6 +1331,106 @@ export function apply(ctx: ClientContext): void {
             }),
         );
     };
+    // 百万上下文: first-level row of the composer's model menu. It only reports
+    // the current session's gate and drills into the pane — a click here never
+    // flips the gate, so a stray Enter can't change what the model sees.
+    const sessionGateRow = (): ((props?: Record<string, unknown>) => unknown) => (props) => {
+        const own = props ?? {};
+        const sessionId = typeof own.sessionId === "string" && own.sessionId.length > 0 ? own.sessionId : undefined;
+        const openPane = own.openPane;
+        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
+        useEffect(() => {
+            ensureGateStyle();
+            void refreshSessionGate();
+        }, []);
+        const enabled = gateEnabledFor(gate, sessionId);
+        return createElement(
+            "button",
+            {
+                type: "button",
+                role: "menuitem",
+                "data-model-menu-pane": MC_PANE_KEY,
+                [MC_ROW_ATTR]: "",
+                disabled: own.locked === true,
+                onClick: () => {
+                    if (typeof openPane !== "function") return;
+                    (openPane as (pane: { key: string; title: string }) => void)({ key: MC_PANE_KEY, title: t("mc_title") });
+                },
+                style: MC_ROW_STYLE,
+            },
+            createElement("span", { style: MC_ROW_LABEL_STYLE }, t("mc_row")),
+            createElement("span", { style: MC_ROW_VALUE_STYLE }, t(enabled ? "mc_state_on" : "mc_state_off")),
+            createElement("span", { "aria-hidden": "true", style: MC_ROW_CHEVRON_STYLE }, "\u203a"),
+        );
+    };
+    // 百万上下文 pane: ONE switch for the CURRENT session. The host hands
+    // keyboard control to this pane on drill-in, so the pane owns initial focus
+    // (the switch, on mount). Reads the gate on mount, writes it on change; a
+    // failed write keeps the previous state, stops the pending state and reports
+    // the failure through the host's toast lane.
+    const sessionGatePane = (): ((props?: Record<string, unknown>) => unknown) => (props) => {
+        const own = props ?? {};
+        const injectedId = typeof own.sessionGateSessionId === "string" && own.sessionGateSessionId.length > 0 ? own.sessionGateSessionId : undefined;
+        const ownId = typeof own.sessionId === "string" && own.sessionId.length > 0 ? own.sessionId : undefined;
+        const sessionId = injectedId ?? ownId;
+        const reportFailure = own.reportFailure;
+        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
+        const [pending, setPending] = useState(false);
+        const [error, setError] = useState<string | undefined>(undefined);
+        const switchRef = useRef<{ focus?: () => void } | null>(null);
+        useLayoutEffect(() => {
+            ensureGateStyle();
+            const node = switchRef.current;
+            if (node !== null && typeof node.focus === "function") node.focus();
+            void refreshSessionGate();
+        }, []);
+        const enabled = gateEnabledFor(gate, sessionId);
+        const toggle = (): void => {
+            if (pending || sessionId === undefined) return;
+            const next = !enabled;
+            setPending(true);
+            setError(undefined);
+            void writeSessionGate(sessionId, next).then(
+                (value) => {
+                    setPending(false);
+                    publishSessionGate(value);
+                },
+                (err: unknown) => {
+                    setPending(false);
+                    const message = t("mc_failed").replace("{message}", describeProbeError(err, SESSION_GATE_PATH));
+                    setError(message);
+                    if (typeof reportFailure === "function") (reportFailure as (m: string) => void)(message);
+                },
+            );
+        };
+        return createElement(
+            "div",
+            { style: MC_PANE_STYLE },
+            createElement(
+                "div",
+                { style: MC_PANE_ROW_STYLE },
+                createElement("span", { style: MC_PANE_LABEL_STYLE }, t(enabled ? "mc_switch_on" : "mc_switch_off")),
+                createElement(
+                    "button",
+                    {
+                        ref: switchRef,
+                        type: "button",
+                        role: "switch",
+                        "aria-checked": enabled ? "true" : "false",
+                        "aria-label": t("mc_switch_label"),
+                        "aria-busy": pending ? "true" : undefined,
+                        [MC_SWITCH_ATTR]: "",
+                        disabled: own.locked === true,
+                        onClick: toggle,
+                        style: mcSwitchStyle(enabled, pending),
+                    },
+                    createElement("span", { "aria-hidden": "true", style: mcKnobStyle(enabled) }),
+                ),
+            ),
+            createElement("p", { style: MC_DESC_STYLE }, t("mc_desc")),
+            error === undefined ? null : createElement("p", { role: "alert", style: MC_ERROR_STYLE }, error),
+        );
+    };
     ctx.slots.inject(
         "settings.section",
         () => ctx.slots.register({ name: "settings.section", id: "bili", order: 100, label: () => t("nav"), locale: NS }, panel(true)),
@@ -1171,5 +1461,23 @@ export function apply(ctx: ClientContext): void {
     ctx.slots.inject(
         "shell.overlay",
         () => ctx.slots.register({ name: "shell.overlay", id: "bili-upstreams", order: 100, label: () => t("upstreams_label"), locale: NS }, upstreamBanner()),
+    );
+    // 百万上下文: composer model-menu pair. The row (list slot) and the pane
+    // (keyed slot) share one key literal — the host pairs them through the
+    // row's data-model-menu-pane attribute, so an unmatched key would leave the
+    // row inert. order 200 keeps the row BELOW the shipped rows (the agent-team
+    // row ships at 0) and below any contributor that keeps the default order.
+    // Deferred injection is fail-open on hosts whose build lacks either slot.
+    ctx.slots.inject(
+        "conversation.input.model.options",
+        () => ctx.slots.register({ name: "conversation.input.model.options", id: MC_ROW_ID, order: MC_ROW_ORDER, label: () => t("mc_row"), locale: NS }, sessionGateRow()),
+    );
+    ctx.slots.inject(
+        "conversation.input.model.pane",
+        () =>
+            ctx.slots.register(
+                { name: "conversation.input.model.pane", key: MC_PANE_KEY, locale: NS, inject: (sessionId: string) => ({ sessionGateSessionId: sessionId }) },
+                sessionGatePane(),
+            ),
     );
 }

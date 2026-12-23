@@ -298,6 +298,9 @@ function channelRunner(home: string, calls: string[][]): { sync: (p: DshPlan) =>
 }
 
 async function withEnv<T>(env: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
+    // A machine-level BILI_DSH_INLINE=1 must not flip these attach/spawn
+    // scenarios into the inline arm: neutralized unless the case sets it.
+    if (!Object.prototype.hasOwnProperty.call(env, 'BILI_DSH_INLINE')) env = { ...env, BILI_DSH_INLINE: undefined };
     const saved: Record<string, string | undefined> = {};
     for (const k of Object.keys(env)) {
         saved[k] = process.env[k];
