@@ -564,6 +564,11 @@ export class SessionStore {
      *  synchronously on EVERY call; a microtask-batched run per turn keeps
      *  the immediate-ish semantics while coalescing same-tick calls. */
     private readonly writerOffPending = new Map<string, () => void>();
+    /** TailPersistenceGuard: defers mid-turn markDirty saves while session.inFlight > 0
+     *  and session.lastMessagesFolded === true so a pre-snapshot microtask (e.g.
+     *  s0.anchorAdvanced at yieldToEventLoop) never overwrites raw tail_json.tailSeqs
+     *  with the inter-turn folded shadow tail. Flushed by onRawTailRestored / onInFlightReleased. */
+    private readonly deferredPostSnapshot = new Set<string>();
     /** #6780 P0: armed proof that a pre-forward durability ingest (#6326,
      *  ingestRowsNow) already made THIS session's current state durable in
      *  this tick. The writer-off coalesced build (armed by prepare's
@@ -3632,6 +3637,14 @@ export class SessionStore {
             this.durabilityArms.delete(session.id);
             return;
         }
+        // TailPersistenceGuard: while a request is in flight and lastMessages still
+        // holds the inter-turn folded shadow (before snapshotMessages restores the
+        // full raw incoming history), do NOT arm a microtask or debounced save that
+        // would clobber raw tail_json.tailSeqs and force path=full on the next save.
+        if (session.inFlight > 0 && session.lastMessagesFolded === true) {
+            this.deferredPostSnapshot.add(session.id);
+            return;
+        }
         const frozen = this.envelopeFrozen(session.id);
         if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
             if (frozen) this.noteFrozenSkip(session.id, "scheduled");
@@ -3793,6 +3806,23 @@ export class SessionStore {
         // resolved`). Keep the timer referenced exactly while someone waits.
         if (!this.flushWaiters.has(id)) timer.unref?.();
         this.saveTimers.set(id, timer);
+    }
+
+    /** TailPersistenceGuard hook: called by snapshotMessages once raw tail replaces
+     *  the inter-turn folded shadow. Re-arms any deferred mid-turn save. */
+    onRawTailRestored(session: Session): void {
+        if (this.deferredPostSnapshot.delete(session.id)) {
+            this.scheduleSave(session);
+        }
+    }
+
+    /** TailPersistenceGuard hook: called by releaseInFlight when inFlight drops to 0.
+     *  Ensures early-exit requests (count_tokens, aborts) that never hit snapshotMessages
+     *  still flush any deferred metadata mutation. */
+    onInFlightReleased(session: Session): void {
+        if (session.inFlight === 0 && this.deferredPostSnapshot.delete(session.id)) {
+            this.scheduleSave(session);
+        }
     }
 
     /** #5155/#4788 D2: resolves once everything currently queued or in flight
