@@ -67,7 +67,7 @@ test("#6770: the argument-less default reads the live record the overlay writes"
             ],
         };
         mw.call(null, { entry: { options: { name: "preset-dsh-go-companion" } } }, () => cfg);  // #7112: fiber rides the first arg, not `this`
-        assert.equal(compactionCoverageText(), "1 preset entry rewritten (preset-dsh-go-companion\u00d72)");
+        assert.equal(compactionCoverageText(), "1 preset entry rewritten (preset-dsh-go-companion\u00d71)");
     } finally {
         _resetDshCompactionVerdictForTest();
         _resetDshCompactionGateTelemetryForTest();

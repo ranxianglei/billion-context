@@ -52,12 +52,13 @@
 // historical latest-session behaviour); while no session exists yet the tab
 // shows an honest hint instead of an empty frame.
 
-import { createElement, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 type Dict = Record<string, string>;
 
 type SlotOptions =
     | { name: string; id: string; order: number; label: () => string; locale: string }
+    | { name: string; id: string; order: number; locale: string; inject: (sessionId: string) => Record<string, unknown> }
     | { name: string; key: string; locale: string }
     | { name: string; key: string; locale: string; inject: (sessionId: string) => Record<string, unknown> };
 
@@ -179,108 +180,85 @@ const ensureBiliSurfaceStyle = (): void => {
     doc.head.appendChild(style);
 };
 
-// 百万上下文 (million context): per-session gate for bili's million-context
-// compression, contributed to the composer's model menu as a first-level row
-// plus its own pane. The row is a real menuitem BUTTON carrying
-// data-model-menu-pane — the host ties row and pane together by that attribute
-// and its keyboard walk only ever sees real buttons, so the pane key and the
-// row's attribute are the same literal below. State is server-owned (GET/POST
-// /__bili/plugin/session-gate on the bili proxy origin): nothing is cached in
-// the browser, so a reload, another window, or a re-opened menu reads the same
-// truth and the pane can never show a stale switch.
-const MC_ROW_ID = "billion-context";
-const MC_PANE_KEY = "billion-context";
-const MC_ROW_ORDER = 200;
+// DSH rc.2 has no slot inside the Token usage dialog. The session-scoped
+// composer dock identifies its owner; the native dialog supplies its own dl.
+// Later builds mark the usage trigger directly. For rc.2, the shipped
+// database icon has these two vertical paths in the single stats group.
+const USAGE_SEAT_ID = "bili-usage";
 const SESSION_GATE_PATH = "/bili/session-gate";
-const MC_GATE_ATTR = "data-bili-gate";
-const MC_ROW_ATTR = "data-bili-gate-row";
-const MC_SWITCH_ATTR = "data-bili-gate-switch";
-// Hover/focus feedback cannot ride inline styles; one attribute-scoped sheet
-// (same discipline as the Context tab surface rule above) keeps the row and
-// the switch looking like the host's own menu controls without touching
-// anybody else's nodes. Unknown host tokens fall back to neutral values.
-const MC_GATE_CSS = [
-    `[${MC_ROW_ATTR}]:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.25))}`,
-    `[${MC_ROW_ATTR}]:focus-visible{outline:none;background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.25))}`,
-    `[${MC_SWITCH_ATTR}]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px}`,
-].join("");
-const ensureGateStyle = (): void => {
-    const doc = biliSurfaceDoc();
-    if (doc === undefined || doc.querySelector(`style[${MC_GATE_ATTR}]`) !== null) return;
-    const style = doc.createElement("style");
-    style.setAttribute(MC_GATE_ATTR, "");
-    style.textContent = MC_GATE_CSS;
-    doc.head.appendChild(style);
+const LEGACY_USAGE_ICON = ':has(svg path[d="M2 3.80371V11.7848"]):has(svg path[d="M14 3.80371V11.7848"])';
+const SWITCH_ATTR = "data-bili-usage-switch";
+
+// This browser bundle shares the Node project tsconfig. Keep its DOM
+// boundary structural so DOM fetch types never replace the Node types.
+interface UsageElement {
+    ownerDocument: UsageDocument;
+    parentElement: UsageElement | null;
+    style: { display: string; getPropertyValue(name: string): string };
+    textContent: string | null;
+    type: string;
+    querySelector(selector: string): UsageElement | null;
+    closest(selector: string): UsageElement | null;
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    append(...nodes: UsageElement[]): void;
+    remove(): void;
+    addEventListener(type: string, listener: () => void): void;
+}
+
+interface UsageDocument {
+    head: UsageElement;
+    body: UsageElement;
+    createElement(tag: string): UsageElement;
+    querySelectorAll(selector: string): ArrayLike<UsageElement>;
+}
+
+interface UsageObserver {
+    observe(node: UsageElement, options: { childList: boolean; subtree: boolean; attributes: boolean; attributeFilter: string[] }): void;
+    disconnect(): void;
+}
+
+const usageBrowser = globalThis as {
+    document?: UsageDocument;
+    MutationObserver?: new (changed: () => void) => UsageObserver;
 };
 
-// Geometry and palette mirror the host's shipped menu rows (34px cell, 8px
-// gutter, radius md) so the pair never looks bolted on beside the built-in
-// 模型 / 推理等级 rows and the Team row.
-const MC_ROW_STYLE = {
-    display: "flex",
-    alignItems: "center",
-    gap: 6,
-    boxSizing: "border-box",
-    width: "100%",
-    height: 34,
-    padding: "0 8px",
-    border: "none",
-    borderRadius: "var(--dsw-radius-md, 8px)",
-    background: "transparent",
-    color: "var(--dsw-alias-label-primary, inherit)",
-    fontFamily: "inherit",
-    fontSize: 13,
-    fontWeight: 400,
-    lineHeight: "20px",
-    textAlign: "start",
-    cursor: "pointer",
-};
-const MC_ROW_LABEL_STYLE = { flex: 1, minWidth: 0, overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" };
-const MC_ROW_VALUE_STYLE = { flex: "none", color: "var(--dsw-alias-label-tertiary, inherit)" };
-const MC_ROW_CHEVRON_STYLE = { flex: "none", color: "var(--dsw-alias-label-tertiary, inherit)", fontSize: 12, lineHeight: "12px" };
-// The pane never sets width or position: the host supplies the MenuSurface
-// (role=group) and its width budget, this column only fills it.
-const MC_PANE_STYLE = { display: "flex", flexDirection: "column", minWidth: 0 };
-const MC_PANE_ROW_STYLE = {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 16,
-    minHeight: 34,
-    padding: "0 8px",
-    borderRadius: "var(--dsw-radius-md, 8px)",
-    color: "var(--dsw-alias-label-primary, inherit)",
-    fontSize: 13,
-    lineHeight: "20px",
-};
-const MC_PANE_LABEL_STYLE = { minWidth: 0, overflowWrap: "anywhere" };
-const MC_DESC_STYLE = { margin: 0, padding: "4px 8px", color: "var(--dsw-alias-label-tertiary, inherit)", fontSize: 12, lineHeight: "18px", overflowWrap: "anywhere" };
-const MC_ERROR_STYLE = { margin: 0, padding: "4px 8px", color: "var(--dsw-alias-label-error, #d93f0b)", fontSize: 12, lineHeight: "18px", overflowWrap: "anywhere" };
-const mcSwitchStyle = (on: boolean, dimmed: boolean): Record<string, unknown> => ({
-    position: "relative",
-    flex: "none",
-    width: 32,
-    height: 18,
-    padding: 0,
-    border: "none",
-    borderRadius: 999,
-    background: on
-        ? "var(--dsw-alias-state-business-primary, #4d6bfe)"
-        : "var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.35))",
-    cursor: dimmed ? "default" : "pointer",
-    opacity: dimmed ? 0.6 : 1,
-    transition: "background 120ms ease",
-});
-const mcKnobStyle = (on: boolean): Record<string, unknown> => ({
-    position: "absolute",
-    top: 2,
-    left: on ? 16 : 2,
-    width: 14,
-    height: 14,
-    borderRadius: "50%",
-    background: "#fff",
-    transition: "left 120ms ease",
-});
+function ensureGateStyle(doc: UsageDocument): void {
+    if (doc.head.querySelector("style[data-bili-usage-switch]") !== null) return;
+    const style = doc.createElement("style");
+    style.setAttribute(SWITCH_ATTR, "");
+    style.textContent = [
+        "[data-bili-usage-switch]{box-sizing:border-box;flex:none;width:36px;height:20px;padding:2px;border:0;border-radius:999px;corner-shape:round;background:var(--dsw-alias-border-l3,#888);cursor:pointer}",
+        "[data-bili-usage-switch][aria-checked=true]{background:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#4d6bfe))}",
+        "[data-bili-usage-switch] span{display:block;width:16px;height:16px;border-radius:50%;corner-shape:round;background:var(--dsw-alias-switch-thumb,#fff)}",
+        "[data-bili-usage-switch][aria-checked=true] span{transform:translateX(16px);background:var(--dsw-alias-label-primary-foreground,#fff)}",
+        "[data-bili-usage-switch][aria-disabled=true]{cursor:default;opacity:.5}",
+        "[data-bili-usage-switch]:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe));outline-offset:2px}",
+    ].join("");
+    doc.head.append(style);
+}
+
+function usageTrigger(seat: UsageElement): UsageElement | null {
+    const dock = seat.closest("[data-composer-dock]") ?? seat.parentElement;
+    return dock?.querySelector(
+        '[data-composer-stat="usage"] button[aria-haspopup="dialog"], [data-composer-stats] button[aria-haspopup="dialog"]' + LEGACY_USAGE_ICON,
+    ) ?? null;
+}
+
+function usageRows(seat: UsageElement): UsageElement | undefined {
+    const trigger = usageTrigger(seat);
+    if (trigger?.getAttribute("aria-expanded") !== "true") return undefined;
+    const rows = Array.from(seat.ownerDocument.querySelectorAll('[role="dialog"] [data-session-stats-usage]'));
+    const anchor = trigger.closest('[data-composer-stat="usage"]')?.style.getPropertyValue("anchor-name");
+    if (anchor) {
+        return rows.find((list) => list.closest('[role="dialog"]')?.style.getPropertyValue("position-anchor") === anchor);
+    }
+    // rc.2 dismisses one stats dialog when opening another. In its non-anchor
+    // layout only accept a single dialog and a single expanded owner.
+    const open = Array.from(seat.ownerDocument.querySelectorAll("[data-bili-usage-seat]"))
+        .filter((candidate) => usageTrigger(candidate)?.getAttribute("aria-expanded") === "true");
+    return rows.length === 1 && open.length === 1 ? rows[0] : undefined;
+}
 
 /** Server-owned gate: 'all' compresses every session (the historical
  *  default), 'sessions' only the listed ones. */
@@ -310,10 +288,11 @@ function gateEnabledFor(gate: SessionGate | undefined, sessionId: string | undef
 }
 
 let sessionGateSnapshot: SessionGate | undefined;
+let gateRefreshSerial = 0;
+let gateWrite: Promise<void> | undefined;
 const sessionGateListeners = new Set<() => void>();
 
-function publishSessionGate(gate: SessionGate): void {
-    sessionGateSnapshot = gate;
+function notifySessionGate(): void {
     for (const listener of sessionGateListeners) listener();
 }
 
@@ -331,8 +310,12 @@ async function readSessionGate(): Promise<SessionGate> {
 }
 
 async function refreshSessionGate(): Promise<void> {
+    const serial = ++gateRefreshSerial;
     try {
-        publishSessionGate(await readSessionGate());
+        const gate = await readSessionGate();
+        if (serial !== gateRefreshSerial || gateWrite !== undefined) return;
+        sessionGateSnapshot = gate;
+        notifySessionGate();
     } catch {
         // Keep the last known gate when the host route is unreachable.
     }
@@ -349,6 +332,22 @@ async function writeSessionGate(sessionId: string, enabled: boolean): Promise<Se
     if (gate === undefined) throw new Error("unexpected session-gate body");
     return gate;
 }
+
+async function toggleSessionGate(sid: string): Promise<void> {
+    if (sessionGateSnapshot === undefined || gateWrite !== undefined) return;
+    gateRefreshSerial += 1;
+    gateWrite = writeSessionGate(sid, !gateEnabledFor(sessionGateSnapshot, sid)).then((gate) => {
+        sessionGateSnapshot = gate;
+    });
+    notifySessionGate();
+    try {
+        await gateWrite;
+    } finally {
+        gateWrite = undefined;
+        notifySessionGate();
+    }
+}
+
 
 type CtxStatus = {
     ok: boolean;
@@ -704,14 +703,9 @@ const zh: Dict = {
     "probe_error": "连接 bili 代理失败——最近一次探测报出的错误（可复制，便于反馈）：",
     "copy": "复制",
     "copied": "已复制",
-    "mc_row": "百万上下文",
-    "mc_title": "百万上下文",
+    "mc_row": "ACP 百万上下文",
     "mc_state_on": "已开启",
     "mc_state_off": "未开启",
-    "mc_desc": "仅对当前会话启用压缩，其他会话直连上游。",
-    "mc_switch_on": "开启",
-    "mc_switch_off": "关闭",
-    "mc_switch_label": "百万上下文开关",
     "mc_failed": "更新失败：{message}",
 };
 
@@ -742,14 +736,9 @@ const en: Dict = {
     "probe_error": "Failed to reach the bili proxy — last probe error (copyable for reporting):",
     "copy": "Copy",
     "copied": "Copied",
-    "mc_row": "Million context",
-    "mc_title": "Million context",
+    "mc_row": "ACP million context",
     "mc_state_on": "On",
     "mc_state_off": "Off",
-    "mc_desc": "Compression applies to this session only; other sessions talk to the upstream directly.",
-    "mc_switch_on": "On",
-    "mc_switch_off": "Off",
-    "mc_switch_label": "Million context",
     "mc_failed": "Update failed: {message}",
 };
 
@@ -885,6 +874,28 @@ function probeForms(): string[] {
  *  a fresh theme pin — mid-session theme toggles land within one slow phase.
  *  No extra timers are scheduled here (the test pins in tests/dsh-settings-ui
  *  count every delay on this queue). */
+async function readUsageContext(sessionId: string, signal: AbortSignal): Promise<string | undefined> {
+    // Resolve the live host route: attach recovery and late inline startup
+    // can make the page's original boot snapshot stale.
+    const live = await fetch(ORIGIN_PATH, { signal });
+    if (!live.ok) return undefined;
+    const face = await live.json() as { origin?: unknown; relay?: unknown } | null;
+    const origin = face?.relay === true ? "" : typeof face?.origin === "string" ? face.origin : undefined;
+    if (origin === undefined) return undefined;
+    const params = new URLSearchParams({ conversationId: sessionId });
+    const response = await fetch(origin + "/__bili/plugin/status?" + params, { signal });
+    if (!response.ok) return undefined;
+    const data = await response.json() as {
+        conversationId?: unknown; viaFallback?: unknown; contextTokens?: unknown; contextLimit?: unknown;
+    } | null;
+    if (data === null || data.conversationId !== sessionId || data.viaFallback === true ||
+        typeof data.contextTokens !== "number" || !Number.isFinite(data.contextTokens) || data.contextTokens < 0) return undefined;
+    const tokens = data.contextTokens.toLocaleString();
+    return typeof data.contextLimit === "number" && Number.isFinite(data.contextLimit) && data.contextLimit > 0
+        ? tokens + " / " + data.contextLimit.toLocaleString()
+        : tokens;
+}
+
 function probeOrigin(onOrigin: (origin: string) => void, onTheme?: (theme: "light" | "dark") => void, onTick?: (origin: string) => void): () => void {
     if (typeof fetch !== "function") return () => {};
     let cancelled = false;
@@ -1331,105 +1342,118 @@ export function apply(ctx: ClientContext): void {
             }),
         );
     };
-    // 百万上下文: first-level row of the composer's model menu. It only reports
-    // the current session's gate and drills into the pane — a click here never
-    // flips the gate, so a stray Enter can't change what the model sees.
-    const sessionGateRow = (): ((props?: Record<string, unknown>) => unknown) => (props) => {
-        const own = props ?? {};
-        const sessionId = typeof own.sessionId === "string" && own.sessionId.length > 0 ? own.sessionId : undefined;
-        const openPane = own.openPane;
-        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
+    const usageSeat = (props: Record<string, unknown>) => {
+        const sessionId = props.biliUsageSessionId;
+        const ref = useRef<UsageElement | null>(null);
         useEffect(() => {
-            ensureGateStyle();
-            void refreshSessionGate();
-        }, []);
-        const enabled = gateEnabledFor(gate, sessionId);
-        return createElement(
-            "button",
-            {
-                type: "button",
-                role: "menuitem",
-                "data-model-menu-pane": MC_PANE_KEY,
-                [MC_ROW_ATTR]: "",
-                disabled: own.locked === true,
-                onClick: () => {
-                    if (typeof openPane !== "function") return;
-                    (openPane as (pane: { key: string; title: string }) => void)({ key: MC_PANE_KEY, title: t("mc_title") });
-                },
-                style: MC_ROW_STYLE,
-            },
-            createElement("span", { style: MC_ROW_LABEL_STYLE }, t("mc_row")),
-            createElement("span", { style: MC_ROW_VALUE_STYLE }, t(enabled ? "mc_state_on" : "mc_state_off")),
-            createElement("span", { "aria-hidden": "true", style: MC_ROW_CHEVRON_STYLE }, "\u203a"),
-        );
+            const seat = ref.current;
+            const Observer = usageBrowser.MutationObserver;
+            if (typeof sessionId !== "string" || sessionId.length === 0 || seat === null || Observer === undefined) return;
+            const doc = seat.ownerDocument;
+            ensureGateStyle(doc);
+            let list: UsageElement | undefined;
+            let readingRequest: AbortController | undefined;
+            const label = doc.createElement("dt");
+            label.textContent = t("mc_row");
+            const value = doc.createElement("dd");
+            const button = doc.createElement("button");
+            button.type = "button";
+            button.setAttribute("role", "switch");
+            button.setAttribute("aria-label", t("mc_row"));
+            button.setAttribute(SWITCH_ATTR, "");
+            button.append(doc.createElement("span"));
+            const reading = doc.createElement("small");
+            reading.style.display = "block";
+            const error = doc.createElement("small");
+            error.setAttribute("role", "alert");
+            error.style.display = "block";
+            value.append(button, reading, error);
+            const clearReading = (): void => {
+                readingRequest?.abort();
+                readingRequest = undefined;
+                if (reading.textContent) reading.textContent = "";
+            };
+            const sync = (): void => {
+                const enabled = gateEnabledFor(sessionGateSnapshot, sessionId);
+                button.setAttribute("aria-checked", String(enabled));
+                button.setAttribute("aria-disabled", String(sessionGateSnapshot === undefined || gateWrite !== undefined));
+                if (!enabled) clearReading();
+                else if (list !== undefined && readingRequest === undefined) {
+                    const controller = new AbortController();
+                    readingRequest = controller;
+                    void readUsageContext(sessionId, controller.signal).then((text) => {
+                        if (!controller.signal.aborted && text !== undefined) reading.textContent = text;
+                    }).catch(() => {});
+                }
+            };
+            button.addEventListener("click", () => {
+                if (button.getAttribute("aria-disabled") === "true") return;
+                error.textContent = "";
+                void toggleSessionGate(sessionId).catch((err: unknown) => {
+                    error.textContent = t("mc_failed").replace("{message}", describeProbeError(err, SESSION_GATE_PATH));
+                });
+            });
+            const move = (): void => {
+                const next = usageRows(seat);
+                if (next === list) return;
+                clearReading();
+                error.textContent = "";
+                label.remove();
+                value.remove();
+                list = next;
+                if (list !== undefined) {
+                    list.append(label, value);
+                    sync();
+                    void refreshSessionGate();
+                }
+            };
+            const observer = new Observer(move);
+            observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-expanded"] });
+            const unsubscribe = subscribeSessionGate(sync);
+            move();
+            return () => {
+                observer.disconnect();
+                unsubscribe();
+                clearReading();
+                label.remove();
+                value.remove();
+            };
+        }, [sessionId, t]);
+        return createElement("span", { ref, hidden: true, "data-bili-usage-seat": typeof sessionId === "string" ? sessionId : "" });
     };
-    // 百万上下文 pane: ONE switch for the CURRENT session. The host hands
-    // keyboard control to this pane on drill-in, so the pane owns initial focus
-    // (the switch, on mount). Reads the gate on mount, writes it on change; a
-    // failed write keeps the previous state, stops the pending state and reports
-    // the failure through the host's toast lane.
-    const sessionGatePane = (): ((props?: Record<string, unknown>) => unknown) => (props) => {
-        const own = props ?? {};
-        const injectedId = typeof own.sessionGateSessionId === "string" && own.sessionGateSessionId.length > 0 ? own.sessionGateSessionId : undefined;
-        const ownId = typeof own.sessionId === "string" && own.sessionId.length > 0 ? own.sessionId : undefined;
-        const sessionId = injectedId ?? ownId;
-        const reportFailure = own.reportFailure;
-        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
-        const [pending, setPending] = useState(false);
-        const [error, setError] = useState<string | undefined>(undefined);
-        const switchRef = useRef<{ focus?: () => void } | null>(null);
-        useLayoutEffect(() => {
-            ensureGateStyle();
-            const node = switchRef.current;
-            if (node !== null && typeof node.focus === "function") node.focus();
+
+    // Before the first billed turn and in DSH's compact stats mode there is
+    // no usage dialog. Keep a single model-menu control available then.
+    const gateFallback = (props: Record<string, unknown>) => {
+        const sid = props.sessionId;
+        const [, update] = useState(0);
+        useEffect(() => {
             void refreshSessionGate();
+            return subscribeSessionGate(() => update((prior) => prior + 1));
         }, []);
-        const enabled = gateEnabledFor(gate, sessionId);
-        const toggle = (): void => {
-            if (pending || sessionId === undefined) return;
-            const next = !enabled;
-            setPending(true);
-            setError(undefined);
-            void writeSessionGate(sessionId, next).then(
-                (value) => {
-                    setPending(false);
-                    publishSessionGate(value);
-                },
-                (err: unknown) => {
-                    setPending(false);
-                    const message = t("mc_failed").replace("{message}", describeProbeError(err, SESSION_GATE_PATH));
-                    setError(message);
-                    if (typeof reportFailure === "function") (reportFailure as (m: string) => void)(message);
-                },
-            );
-        };
-        return createElement(
-            "div",
-            { style: MC_PANE_STYLE },
-            createElement(
-                "div",
-                { style: MC_PANE_ROW_STYLE },
-                createElement("span", { style: MC_PANE_LABEL_STYLE }, t(enabled ? "mc_switch_on" : "mc_switch_off")),
-                createElement(
-                    "button",
-                    {
-                        ref: switchRef,
-                        type: "button",
-                        role: "switch",
-                        "aria-checked": enabled ? "true" : "false",
-                        "aria-label": t("mc_switch_label"),
-                        "aria-busy": pending ? "true" : undefined,
-                        [MC_SWITCH_ATTR]: "",
-                        disabled: own.locked === true,
-                        onClick: toggle,
-                        style: mcSwitchStyle(enabled, pending),
-                    },
-                    createElement("span", { "aria-hidden": "true", style: mcKnobStyle(enabled) }),
-                ),
-            ),
-            createElement("p", { style: MC_DESC_STYLE }, t("mc_desc")),
-            error === undefined ? null : createElement("p", { role: "alert", style: MC_ERROR_STYLE }, error),
-        );
+        const doc = usageBrowser.document;
+        if (typeof sid !== "string" || sid.length === 0 || doc === undefined) return null;
+        const seat = Array.from(doc.querySelectorAll("[data-bili-usage-seat]"))
+            .find((node) => node.getAttribute("data-bili-usage-seat") === sid);
+        if (seat !== undefined && usageTrigger(seat) !== null) return null;
+        const reportFailure = props.reportFailure;
+        const enabled = gateEnabledFor(sessionGateSnapshot, sid);
+        return createElement("button", {
+            type: "button",
+            role: "switch",
+            "aria-checked": enabled,
+            disabled: props.locked === true || sessionGateSnapshot === undefined || gateWrite !== undefined,
+            onClick: () => {
+                void toggleSessionGate(sid).catch((err: unknown) => {
+                    if (typeof reportFailure === "function") reportFailure(t("mc_failed").replace("{message}", describeProbeError(err, SESSION_GATE_PATH)));
+                });
+            },
+            style: {
+                display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", minHeight: 34,
+                padding: "0 8px", border: "none", borderRadius: "var(--dsw-radius-md, 8px)",
+                background: "transparent", color: "inherit", font: "inherit", cursor: "pointer",
+            },
+        }, t("mc_row"), createElement("span", { "aria-hidden": true }, t(enabled ? "mc_state_on" : "mc_state_off")));
     };
     ctx.slots.inject(
         "settings.section",
@@ -1462,22 +1486,11 @@ export function apply(ctx: ClientContext): void {
         "shell.overlay",
         () => ctx.slots.register({ name: "shell.overlay", id: "bili-upstreams", order: 100, label: () => t("upstreams_label"), locale: NS }, upstreamBanner()),
     );
-    // 百万上下文: composer model-menu pair. The row (list slot) and the pane
-    // (keyed slot) share one key literal — the host pairs them through the
-    // row's data-model-menu-pane attribute, so an unmatched key would leave the
-    // row inert. order 200 keeps the row BELOW the shipped rows (the agent-team
-    // row ships at 0) and below any contributor that keeps the default order.
-    // Deferred injection is fail-open on hosts whose build lacks either slot.
-    ctx.slots.inject(
-        "conversation.input.model.options",
-        () => ctx.slots.register({ name: "conversation.input.model.options", id: MC_ROW_ID, order: MC_ROW_ORDER, label: () => t("mc_row"), locale: NS }, sessionGateRow()),
-    );
-    ctx.slots.inject(
-        "conversation.input.model.pane",
-        () =>
-            ctx.slots.register(
-                { name: "conversation.input.model.pane", key: MC_PANE_KEY, locale: NS, inject: (sessionId: string) => ({ sessionGateSessionId: sessionId }) },
-                sessionGatePane(),
-            ),
-    );
+    ctx.slots.inject("conversation.composer.dock", () => ctx.slots.register({
+        name: "conversation.composer.dock", id: USAGE_SEAT_ID, order: 100, locale: NS,
+        inject: (sessionId: string) => ({ biliUsageSessionId: sessionId }),
+    }, usageSeat));
+    ctx.slots.inject("conversation.input.model.options", () => ctx.slots.register({
+        name: "conversation.input.model.options", id: USAGE_SEAT_ID, order: 200, label: () => t("mc_row"), locale: NS,
+    }, gateFallback));
 }

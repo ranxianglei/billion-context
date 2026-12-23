@@ -671,10 +671,14 @@ test("#1590/#2125: client bundle registers the settings.section entry bili AND t
         "plugins.bundle.config",
         "conversation.view",
         "shell.overlay",
+        "conversation.composer.dock",
         "conversation.input.model.options",
-        "conversation.input.model.pane",
     ]);
     assert.equal(m.optionsBySlot.size, 6);
+    const usageSlot = m.optionsBySlot.get("conversation.composer.dock")!;
+    assert.equal(usageSlot.id, "bili-usage");
+    const injectUsage = usageSlot.inject as (sessionId: string) => { biliUsageSessionId: string };
+    assert.equal(injectUsage("session-usage-owner").biliUsageSessionId, "session-usage-owner");
     // #3862: the per-session Context tab sits right of the built-in chat (0) /
     // trajectory (10) faces and any third-party context tab (dsh-context: 20).
     const viewSlot = m.optionsBySlot.get("conversation.view")!;
@@ -2025,8 +2029,8 @@ test("#4237: contextTab=false hides the Context tab; absent field fails open to 
         "settings.section",
         "plugins.bundle.config",
         "shell.overlay",
+        "conversation.composer.dock",
         "conversation.input.model.options",
-        "conversation.input.model.pane",
     ]);
     assert.equal(hidden.optionsBySlot.size, 5);
     assert.ok(!hidden.optionsBySlot.has("conversation.view"), "hidden tab registers nothing");
@@ -2044,8 +2048,8 @@ test("#4237: contextTab=false hides the Context tab; absent field fails open to 
         "plugins.bundle.config",
         "conversation.view",
         "shell.overlay",
+        "conversation.composer.dock",
         "conversation.input.model.options",
-        "conversation.input.model.pane",
     ]);
     shown.runCleanups();
 });

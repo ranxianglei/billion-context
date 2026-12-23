@@ -35,6 +35,8 @@ import {
     type PluginContext,
     type ForkChildVerdict,
 } from "../src/agent/dsh-native.ts";
+import { _resetSessionGateCacheForTest, writeSessionGate } from "../src/agent/dsh-session-gate.ts";
+import { installNativeFetchIntercept, _resetForTest as resetFetchIntercept } from "../src/agent/native-intercept.ts";
 import { __resetConversationRecallForTests } from "../src/agent/conversation-recall.ts";
 import { installNativeWebSocketIntercept, _resetForTest as resetWsIntercept } from "../src/agent/native-ws-intercept.ts";
 import { WebSocket, WebSocketServer } from "ws";
@@ -404,6 +406,79 @@ test("agentless compaction dispatch (sessionId, no initiator) is attributed", as
         // #6880: the declared purpose rides its own header on the same dispatch.
         assert.equal(stamped["x-bili-plugin-purpose"], "compaction");
     });
+});
+
+test("DSH manual compact reaches the provider once, isolated from ACP sessions", async () => {
+    const stateHome = mkdtempSync(join(tmpdir(), "dsh-compact-gate-"));
+    const anchor = globalThis.fetch;
+    const saved = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = stateHome;
+    _resetSessionGateCacheForTest();
+    try {
+        writeSessionGate("enabled", true);
+        writeSessionGate("other-enabled", true);
+        await withSetup(async (handle, proxy) => {
+            installNativeFetchIntercept(_nativeStateForTest());
+            const { createServer } = await import("node:http");
+            const sent: Array<{ body: string; privateHeader: string | undefined }> = [];
+            const provider = createServer(async (req, res) => {
+                const chunks = [];
+                for await (const chunk of req) chunks.push(Buffer.from(chunk));
+                sent.push({ body: Buffer.concat(chunks).toString(), privateHeader: req.headers["x-bili-private"] as string | undefined });
+                res.writeHead(sent.length === 2 ? 503 : 200);
+                res.end("provider reply");
+            });
+            await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
+            try {
+                const address = provider.address();
+                assert.ok(address && typeof address !== "string");
+                const url = "http://127.0.0.1:" + address.port + "/v1/messages";
+                const body = JSON.stringify({ messages: [{ role: "user", content: "Summarize this native conversation" }] });
+                const lifecycle = handle.events.get("session/event")?.[0] as unknown as
+                    (session: { id: string }, event: unknown) => void;
+                assert.ok(lifecycle);
+                const native = _nativeStateForTest().isNativeDshCompaction;
+                const check = async (sid: string, purpose?: string) => {
+                    let active = false;
+                    const stream = runWaterfall(handle.events, { sessionId: sid, purpose }, async function* () {
+                        active = native?.() === true;
+                        yield 0;
+                    });
+                    await stream[Symbol.asyncIterator]().next();
+                    return active;
+                };
+                assert.equal(await check("enabled", "compaction"), false, "automatic compaction remains guarded for ACP");
+                lifecycle({ id: "enabled" }, { type: "compaction/start", data: { compactionId: "compact-1", sourceCommandId: "command-1", turn: null } });
+                assert.equal(await check("other-enabled", "compaction"), false, "manual event is scoped to its own session");
+                assert.equal(await check("enabled", "title"), false, "a different side request keeps its route");
+                const send = async (sid: string, target: string) => {
+                    let response: Response | undefined;
+                    const stream = runWaterfall(handle.events, { sessionId: sid, purpose: "compaction" }, async function* () {
+                        response = await fetch(target, { method: "POST", body, headers: { "x-bili-private": "private" } });
+                        yield 0;
+                    });
+                    await stream[Symbol.asyncIterator]().next();
+                    return response;
+                };
+                const manual = await send("enabled", url);
+                assert.equal(manual?.status, 200);
+                assert.equal(await manual?.text(), "provider reply");
+                lifecycle({ id: "enabled" }, { type: "compaction/end", data: { compactionId: "compact-1", turn: null } });
+                assert.equal(await check("enabled", "compaction"), false, "completed command cannot authorize another request");
+                const optedOut = await send("opted-out", proxy.origin + "/bili/" + url);
+                assert.equal(optedOut?.status, 503, "the provider's failure reaches DSH");
+                assert.deepEqual(sent, [{ body, privateHeader: undefined }, { body, privateHeader: undefined }]);
+            } finally {
+                provider.close();
+            }
+        });
+    } finally {
+        resetFetchIntercept({ anchor });
+        if (saved === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = saved;
+        _resetSessionGateCacheForTest();
+        rmSync(stateHome, { recursive: true, force: true });
+    }
 });
 
 test("#6880: the dispatch purpose is captured into the scope and stamped per fetch", async (t) => {

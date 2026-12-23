@@ -128,19 +128,14 @@ Two lanes, same plugin (#941):
      beside `bili-native`, mounted by the same patch layers, so it stays
      alive when `bili-native` is disabled or kill-switched (#3662) —
      registers a cordis `internal/config` overlay (vendored from
-     deshark42/dsh-compaction-basic-disable, MIT) that marks the preset's
-     `compaction-basic` and `command-compact` rows `disabled: true` while
-     bili owns the lane, and the preset gate rows in the bundle patch make
-     each Web preset wait for that overlay's service before it can register.
-     Native
-    auto-compaction is OFF in these profiles too (and `/compact` is
-    unavailable there — that is EXPECTED, not a bug (#4002): bili owns
-    compression on the lane, so the preset's compact command and its
-    auto-compaction are both stood down deliberately; there is no
-    re-enable switch by design (#3651/#3666), see configuration.md);
-    ACP compression is unaffected. Since #4147 the overlay matches
-    STRUCTURALLY — any entry whose resolved `config.plugins` nests
-    `compaction-basic`/`command-compact` rows gets them disabled, custom
+     deshark42/dsh-compaction-basic-disable, MIT) that sets `config.auto: false`
+     on the preset's `compaction-basic` backend while bili owns the lane.
+     The native `/compact` command remains in DSH's composer menu. DSH sends
+     the summary request to the selected model and owns its checkpoint and
+     command lifecycle. ACP appears in the composer Token usage dialog and
+     can be enabled for each session. Before the first billed request, or
+     with compact statistics, the model menu supplies the session switch.
+     Since #4147 the overlay matches structurally and covers custom
     and profile-local presets exactly like the factory ones (the four
     gate-row ids in `dsh.bundle.patch.yml` are ordering insurance for the
     factory roster, not the coverage boundary — a profile shipping other

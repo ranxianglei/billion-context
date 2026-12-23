@@ -13,7 +13,7 @@
 # whose internal 'internal/config' hook moved.
 # #3662: the gate lives in its OWN always-on entry, not in bili-native —
 # disabling or kill-switching bili-native must leave the gate service alive so
-# the presets fall back to STOCK dsh compaction instead of pending forever
+# the preset compaction rows keep their stock behavior instead of pending forever
 # (the old wiring bricked session creation on exactly that path). Do NOT
 # disable the bili-compaction-gate entry itself: it carries the service the
 # presets wait on; to uninstall, remove billion-context from
@@ -26,17 +26,6 @@
 - id: compaction-basic
   config:
     auto: false
-# #7154: `/compact` drives the SAME host-side compaction call bili's wire
-# guard refuses unconditionally (#1729) — on a lane bili owns the command has
-# no outcome except failure, and dsh reports that failure as "Compaction could
-# not produce a useful summary", which blames the model for a policy refusal.
-# Stand it down with the same static semantics as the `auto: false` row above
-# (a kill-switched bili-native does not bring it back either). To get the
-# command back, set `disabled: false` for this id in the profile's own
-# cordis.patch.yml — be aware every invocation is still refused at the wire.
-# Keep in sync with the launcher overlay (writeDshAcpPatch).
-- id: command-compact
-  disabled: true
 # #3354: keep in sync with writeDshAcpPatch in src/launcher.ts — entry inject
 # lists are REPLACED by patches, not concatenated; if a future dsh ships its
 # own inject list on these entries, merge manually in BOTH layers.

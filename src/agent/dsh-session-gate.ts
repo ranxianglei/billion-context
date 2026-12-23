@@ -12,7 +12,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, st
 import path from "node:path";
 import { stateDir } from "../paths.js";
 
-export type SessionGateMode = "all" | "sessions";
+type SessionGateMode = "all" | "sessions";
 
 export interface SessionGate {
     mode: SessionGateMode;
@@ -63,7 +63,7 @@ function copyGate(gate: SessionGate): SessionGate {
 
 /** Normalize parsed JSON into a gate. Anything that is not a v1 "sessions"
  *  document — wrong version, wrong mode, non-array enabled — is corrupt state
- *  and degrades to "all". */
+ *  and degrades to the default. */
 function normalizeGate(doc: unknown): SessionGate {
     if (doc === null || typeof doc !== "object" || Array.isArray(doc)) return defaultGate();
     const rec = doc as { version?: unknown; mode?: unknown; enabled?: unknown };

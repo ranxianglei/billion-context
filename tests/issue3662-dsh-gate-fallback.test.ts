@@ -104,7 +104,7 @@ test("#3662: bili-native absent (disabled / kill-switched) — service still pro
     }
 });
 
-test("#3662: normal boot (verdict active) — the gate entry disables the compaction rows", () => {
+test("#3662: normal boot (verdict active) — the gate entry disables automatic compaction", () => {
     try {
         _resetDshCompactionVerdictForTest();
         declareDshCompactionActive();
@@ -118,9 +118,9 @@ test("#3662: normal boot (verdict active) — the gate entry disables the compac
         const cfg: Record<string, unknown> = { plugins, x: 1 };
         const out = mw.call(null, PRESET_FIBER, () => cfg) as { plugins?: Array<Record<string, unknown>>; x?: number };
         assert.equal(out.x, 1);
-        assert.deepEqual(out.plugins?.[0]?.config, { auto: true });
-        assert.equal(out.plugins?.[0]?.disabled, true);
-        assert.equal(out.plugins?.[1]?.disabled, true);
+        assert.deepEqual(plugins[0]?.config, { auto: true });
+        assert.deepEqual(out.plugins?.[0]?.config, { auto: false });
+        assert.equal(out.plugins?.[1]?.disabled, undefined);
         assert.equal(out.plugins?.[2]?.disabled, undefined);
         // #4147: non-agent-preset entries pass through verbatim ONLY when
         // they nest no compaction rows — a custom preset nesting them is
@@ -129,7 +129,7 @@ test("#3662: normal boot (verdict active) — the gate entry disables the compac
         assert.equal(mw.call(null, { entry: { options: { name: "something-else" } } }, () => otherCfg), otherCfg);
         const customCfg: Record<string, unknown> = { plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] };
         const customOut = mw.call(null, { entry: { options: { name: "preset-general" } } }, () => customCfg) as { plugins?: Array<Record<string, unknown>> };
-        assert.equal(customOut.plugins?.[0]?.disabled, true);
+        assert.deepEqual(customOut.plugins?.[0]?.config, { auto: false });
     } finally {
         _resetDshCompactionVerdictForTest();
     }
