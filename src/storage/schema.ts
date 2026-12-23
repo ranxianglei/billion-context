@@ -507,8 +507,9 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  / state.num / state.ref, flow.log_seq) and the old payload keys (num,
  *  ref) are GONE with no compatibility layer (owner ruling): the tables
  *  never shipped, a dev DB in the old shape is dropped and recreated below
- *  (the same one-step never-shipped rule), and the state rebuilds from the
- *  flow on demand. The state PK covers (session_id, rid); the msgid index
+ *  (the same one-step never-shipped rule), and the state is materialized
+ *  from the flow on every write (a serving read never rebuilds it). The
+ *  state PK covers (session_id, rid); the msgid index
  *  stays (the pin channel keys on it). The flow index serves +U targeting
  *  and -D endpoint resolution.
  *  Probe-first, no version bump (the tables never shipped). */

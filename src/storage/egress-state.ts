@@ -96,7 +96,8 @@
  * state.ref / state.log_seq / flow.log_seq) and the old payload keys
  * (num, ref) simply stop being written or read — the tables are addressed
  * by explicit column lists only, and the state is a materialized view of
- * the flow anyway (a stale state rebuilds from the flow). Pre-existing
+ * the flow anyway (materialized from the flow on every write; a serving
+ * read never rebuilds it). Pre-existing
  * number space is retired: model-visible tags of old sessions re-derive
  * from their rids, conversation content is untouched.
  *
@@ -107,10 +108,10 @@
  *   - the state's pos sequence is dense 0..n-1;
  *   - every state row has its I twin in the flow (same rid — rids are
  *     one-shot, so rid alone identifies the I row; 2026-11-28);
- * a failed check = rebuild the state by replaying the flow's FULL
- * history (rare path — #7475 measured ~2.6s at 100k rows, one-shot,
- * acceptable); a flow that does not replay is corruption (the caller
- * degrades per the degrade ladder — never to client bytes). The write
+ * a failed check = the COPY is damaged: the error propagates to the
+ * caller and the degrade ladder decides what to do — there is NO silent
+ * rebuild (repairing the state from the flow is a separate, deliberate
+ * operation; see egressStateRead). The write
  * path enforces the strong invariant at every turn: the batch is
  * validated against the current view (egressReplay), both tables take
  * the same ops in one transaction, and the state's row count is asserted
