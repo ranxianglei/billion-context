@@ -46,7 +46,6 @@ import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import {
     diffBlockSet,
     egressBlockAppend,
-    egressBlockKstateSource,
     egressBlockView,
     egressPointFork,
     type EgressBlockOp,
@@ -2399,15 +2398,13 @@ export class UnifiedStore {
                     }
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
-                        // #9151: the block-table sidecar is PURE HISTORY — no
-                        // kernel state rides it, so it is always "{}". The
-                        // bounded constants ride session_ext, written by the fold
-                        // path (egress-record.ts computeFoldBlockPlan) where the
-                        // in-memory state is available; this ingest twin holds
-                        // only the SessionRow, whose kstate column the ingest
-                        // gate has already emptied to "{}" for egress-on
-                        // sessions — so there is nothing to extract here.
-                        this.egressBlockAppendOps(s.sessionId, blockOps, "{}", Date.now());
+                        // #9151: the block table is PURE HISTORY — no kstate
+                        // sidecar rides it (the kstate_json column is gone from
+                        // both block tables). The bounded constants ride
+                        // session_ext, written by the fold path (egress-record.ts
+                        // computeFoldBlockPlan) where the in-memory state is
+                        // available; this ingest twin holds only the SessionRow.
+                        this.egressBlockAppendOps(s.sessionId, blockOps, Date.now());
                     }
                 }
             }
@@ -3235,21 +3232,12 @@ export class UnifiedStore {
      *  append-only flow, 7773). Corruption throws EgressBlockCorruptError — in
      *  eg mode it propagates loudly (rule 0, no degrade ladder); non-eg callers
      *  may still degrade per the legacy ladder. */
-    egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[] {
-        return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs);
+    egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], nowMs: number): number[] {
+        return egressBlockAppend(this.db, sessionId, ops, nowMs);
     }
 
     egressBlockView(sessionId: string): Map<string, EgressBlockSnapshot> {
         return egressBlockView(this.db, sessionId);
-    }
-
-    /** #9143: the kstate REBUILD source for the egress-on LOAD path (what
-     *  shadow.ts viewFor calls on session load) — the MATERIALIZED
-     *  egress_block_state view (egressBlockView, O(live blocks)) plus ONE
-     *  bounded point query on the flow for the residual (egressBlockKstateResidual).
-     *  Does NOT replay the ledger. */
-    egressBlockKstateSource(sessionId: string): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
-        return egressBlockKstateSource(this.db, sessionId);
     }
 
     /** #7577 D5: point fork — copy the parent's egress + block op logs up to
@@ -3973,8 +3961,8 @@ export class UnifiedStore {
                 FROM egress_state WHERE session_id = ?
             UNION ALL SELECT 'egressFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(bytes AS BLOB)), 0))
                 FROM egress_flow WHERE session_id = ?
-            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0)) FROM egress_block_state WHERE session_id = ?
-            UNION ALL SELECT 'egressBlockFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0))
+            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_block_state WHERE session_id = ?
+            UNION ALL SELECT 'egressBlockFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)))
                 FROM egress_block_flow WHERE session_id = ?
             UNION ALL SELECT 'egressUsage', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_usage WHERE session_id = ?
         `).all(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as { kind: keyof typeof coreRows; n: number; bytes: number | null }[];

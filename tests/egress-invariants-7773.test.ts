@@ -95,7 +95,7 @@ function checkBlockPlane(tag: string): void {
 const b1 = snap();
 const b2 = snap({ tier: 2, coveredRanges: [{ start: 4, end: 5 }] });
 blockMaxPayload = Math.max(blockMaxPayload, JSON.stringify(b1).length, JSON.stringify(b2).length);
-egressBlockAppend(db, S, [{ type: "I", blockId: "blk_a", snapshot: b1 }, { type: "I", blockId: "blk_b", snapshot: b2 }], null, 1_000);
+egressBlockAppend(db, S, [{ type: "I", blockId: "blk_a", snapshot: b1 }, { type: "I", blockId: "blk_b", snapshot: b2 }], 1_000);
 checkBlockPlane("block turn 1");
 
 // turn 2: fold b..d into one summary — the state rows of the covered
@@ -118,7 +118,7 @@ for (const op of blockOps) {
     const snapshot = "snapshot" in op ? (op as { snapshot: EgressBlockSnapshot }).snapshot : undefined;
     if (snapshot) blockMaxPayload = Math.max(blockMaxPayload, JSON.stringify(snapshot).length);
 }
-egressBlockAppend(db, S, blockOps, null, 2_000);
+egressBlockAppend(db, S, blockOps, 2_000);
 checkBlockPlane("block fold turn");
 assert.equal(egressBlockView(db, S).size, 0, "the reaped blocks are physically gone from the live view");
 

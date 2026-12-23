@@ -37,7 +37,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
-import { rebuildEgressKstateOverlay, egressBlockKstateSource } from "../src/storage/egress-block.ts";
+import { rebuildEgressKstateOverlay, egressBlockView } from "../src/storage/egress-block.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-idless-restart-"));
@@ -71,7 +71,7 @@ interface KernelSim {
 const coldKernel = (st: EgressOpLogStore): KernelSim => {
     const db = (st as unknown as { db: import("../src/storage/driver.js").SqliteDatabase }).db;
     // #9143: the load source — materialized blocks + bounded residual point query.
-    const overlay = rebuildEgressKstateOverlay(egressBlockKstateSource(db, SID), st.egressStateView(SID)) as {
+    const overlay = rebuildEgressKstateOverlay(egressBlockView(db, SID), st.egressStateView(SID)) as {
         messageRefs?: { byRaw: Record<string, string>; byRef: Record<string, string> };
     };
     return {

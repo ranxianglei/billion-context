@@ -55,9 +55,9 @@
  *                                          terminal-U is now a D row, and the
  *                                          state replica deletes its row)
  *
- * Every I/U/D row ALSO carries kstate_json — the bounded kstate residual
- * snapshot (D4) at write time. Replay takes the last sidecar with
- * op_seq <= wm (else the caller uses a fresh default).
+ * Block rows carry NO kstate residual — the block tables are pure history
+ * (snapshots only). The bounded kernel constants live in the sessions table's
+ * session_ext (key "kstate:constants"), written once at fold time (#9151).
  *
  * Any duplicate I, U with a missing target, or D with a missing target is a
  * HARD ERROR (EgressBlockCorruptError) — the caller propagates it loudly
@@ -91,33 +91,11 @@ export const KSTATE_SESSION_CONSTANTS = [
  *  populates it): the persistent flow ops already durably record the underlying
  *  behavior — an emergency-truncation clip becomes a U op on the same rid, an
  *  orphan-sweep becomes a D op — so the in-memory fields are transient and a
- *  throw would only fault healthy egress-on turns. See serializeKstateResidual. */
+ *  throw would only fault healthy egress-on turns. */
 export const KSTATE_RETIRED_FIELDS = [
     "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "deadRefs",
     "sweptOrphanCallIds", "renderDeferredRefs",
 ] as const;
-
-/** #9151: the block table is pure history — the kstate sidecar is the EMPTY
- *  object on every new row and this serializes no kernel state. Kept as a named
- *  function because the fold recorders (egress-record.ts) call it. */
-export function serializeKstateResidual(state: CompressionState): string {
-    // #9151: the block ledger is pure history — no residual fields ride on it.
-    // Every retired growth-set field (emergencyTruncateLatch, sweptOrphanCallIds,
-    // viewLatches, absorbed, rules, deadRefs, renderDeferredRefs) is redundant
-    // with the persistent flow ops that already durably record the underlying
-    // behavior (refLedgerAligned is NOT retired — it moved to
-    // KSTATE_SESSION_CONSTANTS per review M2):
-    //   - emergency-truncation clip  -> truncate-tools.ts preserves m.id, so the
-    //     clipped text binds to the same rid and diffEgressView emits a U op
-    //     (egress-state.ts:852). The U op IS the durable "clipped to this text".
-    //   - orphan-sweep (hide-compress) -> the swept carrier is retired via a D op.
-    //     The D op IS the durable "this carrier is gone".
-    // So no fuse: these fields are transient in-memory state, not persisted here
-    // and cleared on cold rebuild. Throwing on their presence would fault healthy
-    // egress-on turns (review M1 sweptOrphanCallIds + MINOR-2 latch wedge).
-    void state;
-    return "{}";
-}
 
 /** #9151: serialize the bounded constants (from the in-memory kernel state)
  *  for the `session_ext` KV row. Only defined fields are written. */
@@ -310,39 +288,22 @@ export function buildEgressBlockSnapshots(
  *  rewrites it). `blockReplay.kstate` is accepted for signature stability but
  *  IGNORED (#9151: the sidecar carries no kernel state any more). */
 export function rebuildEgressKstateOverlay(
-    blockReplay: { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null },
+    blocks: Map<string, EgressBlockSnapshot>,
     view: readonly EgressViewRow[],
 ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
-    // #9151: the block-table sidecar is PURE HISTORY for kernel STATE — the
-    // retired growth sets are CLEARED here (never restored; a resurrected
-    // growth set is a cache-breaking bug, owner ruling). The ONE backward-compat
-    // read: pre-#9151 sessions stored the bounded CONSTANTS in the sidecar;
-    // new sessions get them from session_ext (applied by the caller AFTER this
-    // overlay). So we still parse the sidecar to recover the constants for old
-    // sessions, keeping the #9072-A8 corrupt-sidecar guards.
-    if (blockReplay.kstate !== null && blockReplay.kstate.trim().length > 0) {
-        let sidecar: unknown;
-        try {
-            sidecar = JSON.parse(blockReplay.kstate);
-        } catch (err) {
-            throw new Error(`[egress-block] corrupt kstate sidecar: ${err instanceof Error ? err.message : String(err)} (#9072-A8: refusing to silently skip)`);
-        }
-        if (typeof sidecar !== "object" || sidecar === null || Array.isArray(sidecar)) {
-            throw new Error(`[egress-block] corrupt kstate sidecar: not a JSON object (#9072-A8: refusing to silently skip)`);
-        }
-        for (const field of KSTATE_SESSION_CONSTANTS) {
-            const v = (sidecar as Record<string, unknown>)[field];
-            if (v !== undefined) out[field] = v;
-        }
-    }
-    // #9151: clear the retired growth sets — never restored, even if a stale
-    // sidecar / frozen kstate column / state_fields carried them.
+    // #9151: the block-table sidecar is PURE HISTORY — no kernel state rides
+    // it (the kstate_json column is GONE from both block tables; the feature
+    // never shipped, so there are no pre-#9151 sessions to be compatible
+    // with — no backward-compat sidecar read). The retired growth sets are
+    // CLEARED here (never restored; a resurrected growth set is a
+    // cache-breaking bug, owner ruling). The bounded CONSTANTS ride
+    // session_ext, applied by the caller AFTER this overlay.
     for (const field of KSTATE_RETIRED_FIELDS) {
         out[field] = undefined;
     }
-    if (blockReplay.blocks.size > 0) {
-        out["blocks"] = [...blockReplay.blocks.entries()].map(([blockId, s]) => {
+    if (blocks.size > 0) {
+        out["blocks"] = [...blocks.entries()].map(([blockId, s]) => {
             // #8312 (B2, owner-approved): new rows carry the kernel
             // CompressionBlock VERBATIM — the rebuild is the identity map, so
             // no behavioral field drifts across a restart. compressCallId
@@ -563,10 +524,10 @@ interface EgressBlockStateRow {
     payload: string;
 }
 
-const INSERT_BLOCK_STATE = `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
-const UPDATE_BLOCK_STATE = `UPDATE egress_block_state SET op_seq = ?, flow_op_seq = ?, payload = ?, kstate_json = ?, created_at = ? WHERE session_id = ? AND block_id = ?`;
+const INSERT_BLOCK_STATE = `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+const UPDATE_BLOCK_STATE = `UPDATE egress_block_state SET op_seq = ?, flow_op_seq = ?, payload = ?, created_at = ? WHERE session_id = ? AND block_id = ?`;
 const DELETE_BLOCK_STATE = `DELETE FROM egress_block_state WHERE session_id = ? AND block_id = ?`;
-const INSERT_BLOCK_FLOW = `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+const INSERT_BLOCK_FLOW = `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`;
 
 
 /** The block table's OWN next op_seq: dense within egress_block_flow
@@ -731,11 +692,10 @@ export function egressBlockAppend(
     db: SqliteDatabase,
     sessionId: string,
     ops: EgressBlockOp[],
-    kstateJson: string | null,
     nowMs: number,
 ): number[] {
     if (ops.length === 0) return [];
-    const firstOpSeq = db.transaction(() => egressBlockAppendBody(db, sessionId, ops, kstateJson, nowMs));
+    const firstOpSeq = db.transaction(() => egressBlockAppendBody(db, sessionId, ops, nowMs));
     return Array.from({ length: ops.length }, (_, i) => firstOpSeq + i);
 }
 
@@ -748,7 +708,6 @@ export function egressBlockAppendBody(
     db: SqliteDatabase,
     sessionId: string,
     ops: EgressBlockOp[],
-    kstateJson: string | null,
     nowMs: number,
 ): number {
     // #7577 (b-fix): the state replica read (validation) and the next op_seq
@@ -775,12 +734,12 @@ export function egressBlockAppendBody(
         const op = ops[i];
         const opSeq = firstOpSeq + i;
         const payload = JSON.stringify(op.snapshot);
-        db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, op.type, op.blockId, payload, kstateJson, nowMs);
+        db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, op.type, op.blockId, payload, nowMs);
         if (op.type === "I") {
             const pos = (db.prepare("SELECT COALESCE(MAX(pos), -1) AS p FROM egress_block_state WHERE session_id = ?").get(sessionId) as { p: number }).p + 1;
-            db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, pos, opSeq, wm, payload, kstateJson, nowMs);
+            db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, pos, opSeq, wm, payload, nowMs);
         } else if (op.type === "U") {
-            db.prepare(UPDATE_BLOCK_STATE).run(opSeq, wm, payload, kstateJson, nowMs, sessionId, op.blockId);
+            db.prepare(UPDATE_BLOCK_STATE).run(opSeq, wm, payload, nowMs, sessionId, op.blockId);
         } else {
             const p = db
                 .prepare("SELECT pos FROM egress_block_state WHERE session_id = ? AND block_id = ?")
@@ -849,47 +808,6 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
     return blocks;
 }
 
-/** #9143: the kstate residual — the LAST non-null kstate_json in the
- *  append-only block flow, fetched with ONE bounded point query (PK
- *  (session_id, op_seq): session_id equality, op_seq DESC, IS NOT NULL
- *  filter, LIMIT 1). Every production write path stamps the residual
- *  (serializeKstateResidual / serializeKstateResidualFromKstateJson always
- *  return a JSON string), so in practice this reads exactly one row. The
- *  worst case — trailing NULL stamps — is a backward scan through the
- *  session's flow rows (bounded by the session; holds one row either way).
- *  Why the flow and not the materialized table: a D row physically DELETES
- *  its state row (#7773), so a session whose last block op is a reap
- *  carries its residual ONLY here — and the flow keeps every row forever,
- *  so the last sidecar is always there. null = no sidecar was ever stamped
- *  (the caller uses a fresh default). */
-export function egressBlockKstateResidual(db: SqliteDatabase, sessionId: string): string | null {
-    const row = db
-        .prepare(
-            `SELECT kstate_json FROM egress_block_flow
-              WHERE session_id = ? AND kstate_json IS NOT NULL
-              ORDER BY op_seq DESC
-              LIMIT 1`,
-        )
-        .get(sessionId) as { kstate_json: string } | undefined;
-    return row === undefined ? null : row.kstate_json;
-}
-
-/** #9143: the kstate REBUILD source for the egress-on LOAD path — reads the
- *  MATERIALIZED egress_block_state table (egressBlockView — the same bounded
- *  live view the block-content leg reads; O(live blocks), never O(ledger
- *  ops)) for the block set, plus ONE bounded point query on the flow
- *  (egressBlockKstateResidual) for the residual the materialized table cannot
- *  answer when the session's last block op is a reap (a D row physically
- *  deletes its state row, #7773). This is what shadow.ts viewFor calls on
- *  session load — the load path does NOT replay the ledger. Same return shape
- *  the overlay consumes: blocks + the last kstate_json (null = none yet). */
-export function egressBlockKstateSource(
-    db: SqliteDatabase,
-    sessionId: string,
-): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
-    return { blocks: egressBlockView(db, sessionId), kstate: egressBlockKstateResidual(db, sessionId) };
-}
-
 /** Point fork (#7577 D5, dual-clock ruling; owner ruling 2026-12-23 — a fork is
  *  a pure SQL insert...select): copy the parent's four egress tables
  *  (egress_flow, egress_block_flow, egress_state, egress_block_state) and its
@@ -931,16 +849,16 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
              SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         db.prepare(
-            `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
-             SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ?`,
+            `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, created_at)
+             SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, created_at FROM egress_block_flow WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         db.prepare(
             `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at)
              SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at FROM egress_state WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         db.prepare(
-            `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
-             SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
+            `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, created_at)
+             SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, created_at FROM egress_block_state WHERE session_id = ?`,
         ).run(toSessionId, fromSessionId);
         return Number(n.c);
     });

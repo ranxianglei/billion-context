@@ -36,7 +36,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
-import { rebuildEgressKstateOverlay, egressBlockKstateSource } from "../src/storage/egress-block.ts";
+import { rebuildEgressKstateOverlay, egressBlockView } from "../src/storage/egress-block.ts";
 import { stampEgressRids, stampFlowNumbers, recordEgressReply } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
@@ -172,7 +172,7 @@ test("6: a server restart preserves every rid and seeds the citation space from 
     // so the kernel's citation space re-seeds with the ISSUED numbers.
     const db = dbOf(st2);
     // #9143: the load source — materialized blocks + bounded residual point query.
-    const overlay = rebuildEgressKstateOverlay(egressBlockKstateSource(db, sid), st2.egressStateView(sid)) as {
+    const overlay = rebuildEgressKstateOverlay(egressBlockView(db, sid), st2.egressStateView(sid)) as {
         messageRefs?: { byRaw: Record<string, string>; byRef: Record<string, string> };
     };
     assert.equal(overlay.messageRefs?.byRaw[H(1)], "m00001", "the cold seed keys the recorded bytes id at its issued number");

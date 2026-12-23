@@ -48,7 +48,7 @@
  */
 
 import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
-import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, serializeKstateConstants, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
@@ -674,7 +674,7 @@ export interface EgressOpLogStore {
      *  — a store without block tables (test shims) skips ledgering entirely;
      *  the production UnifiedStore implements both. */
     egressBlockView?(sessionId: string): Map<string, EgressBlockSnapshot>;
-    egressBlockAppendOps?(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[];
+    egressBlockAppendOps?(sessionId: string, ops: EgressBlockOp[], nowMs: number): number[];
     /** discussions/8312 (the table-as-input-domain flip): the FOLD write —
       *  the message batch and the block batch in ONE transaction (either
       *  both commit or neither does). Optional: a shim without it keeps the
@@ -1703,10 +1703,11 @@ function computeFoldBlockPlan(
     const current = buildEgressBlockSnapshots(ledger, prev);
     const ops = diffBlockSet(prev, current);
     if (ops.length === 0) return null;
-    // #9151: the sidecar is the EMPTY object (the block table is pure history);
-    // the 6 bounded kernel CONSTANTS ride the fold transaction's session_ext
-    // write instead (atomic with the fold — see egress-fold.ts).
-    return { ops, kstateJson: serializeKstateResidual(ledger.state), constants: serializeKstateConstants(ledger.state) };
+    // #9151: the block table is PURE HISTORY — no kstate sidecar rides it (the
+    // kstate_json column is gone from both block tables). The 6 bounded kernel
+    // CONSTANTS ride the fold transaction's session_ext write instead (atomic
+    // with the fold — see egress-fold.ts).
+    return { ops, constants: serializeKstateConstants(ledger.state) };
 }
 
 /** #7664 (PR-A): the egress-on twin of the unified-leg block recorder
@@ -1736,7 +1737,7 @@ function ledgerEgressBlocks(
         const current = buildEgressBlockSnapshots(ledger, prev);
         const ops = diffBlockSet(prev, current);
         if (ops.length === 0) return;
-        store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);
+        store.egressBlockAppendOps(sessionId, ops, nowMs);
     } catch (err) {
         loggerLog(
             "warn",

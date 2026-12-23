@@ -10,9 +10,6 @@
  *     final snapshot) and their payload shapes;
  *   - point fork: 4-table copy preserves op_seq/rid, child inherits
  *     parent number space;
- *   - kstate sidecar: bounded residual snapshot at row-write time, read
- *     back with ONE bounded flow point query — a D-tail session's residual
- *     exists only in the flow (#9143);
  *   - reap semantics: terminal D row (snapshot reaped=true) + physical state
  *     delete, instead of an UPDATE or an UPDATE-with-reaped-flag;
  *   - diffBlockSet: I for new, U for changed, D for live→gone.
@@ -28,8 +25,6 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import {
     egressBlockAppend,
     egressBlockView,
-    egressBlockKstateResidual,
-    egressBlockKstateSource,
     egressPointFork,
     diffBlockSet,
     EgressBlockCorruptError,
@@ -81,7 +76,7 @@ test("materialized view: I/U op sequence → same block set, deterministic", () 
         egressBlockAppend(H.db, S, [
             { type: "I", blockId: "b1", snapshot: snap() },
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2, coveredRanges: [{ start: 6, end: 10 }] }) },
-        ], null, 1_000);
+        ], 1_000);
         // #9143: the live view is a DIRECT read of the materialized table —
         // no replay anywhere on the load path.
         const v1 = egressBlockView(H.db, S);
@@ -89,7 +84,7 @@ test("materialized view: I/U op sequence → same block set, deterministic", () 
         assert.equal(v1.get("b1")!.active, true);
         egressBlockAppend(H.db, S, [
             { type: "U", blockId: "b1", snapshot: snap({ active: false, supersedesBlockId: "b2" }) },
-        ], null, 2_000);
+        ], 2_000);
         // the U edited the state row IN PLACE — the next direct read sees it
         const v2 = egressBlockView(H.db, S);
         assert.equal(v2.size, 2);
@@ -106,13 +101,12 @@ test("reap = terminal D row with the full final snapshot; the state row is physi
         egressBlockAppend(H.db, S, [
             { type: "I", blockId: "b1", snapshot: snap() },
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
-        ], null, 1_000);
+        ], 1_000);
         // reap b1: the D row carries the terminal snapshot (reaped=true);
-        // the batch ALSO stamps a residual (#9143: the D physically deletes
-        // the state row, so the D batch is the residual's LAST home)
+        // the D physically deletes the state row (#7773)
         egressBlockAppend(H.db, S, [
             { type: "D", blockId: "b1", snapshot: snap({ reaped: true, active: false }) },
-        ], JSON.stringify({ stats: { reaps: 1 } }), 2_000);
+        ], 2_000);
         // the live view loses the block — it is deleted, not flagged
         const after = egressBlockView(H.db, S);
         assert.equal(after.size, 1);
@@ -121,10 +115,6 @@ test("reap = terminal D row with the full final snapshot; the state row is physi
         // the flow keeps both rows (append-only): I@1, I@2, D@3
         const rows = H.db.prepare("SELECT row_type FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq").all(S) as { row_type: string }[];
         assert.deepEqual(rows.map((r) => r.row_type), ["I", "I", "D"]);
-        // #9143 boundary: b1's state row is physically gone, yet the residual
-        // stamped by the D batch is still reachable — ONE bounded point query
-        // on the flow (the materialized table cannot answer a D-tail session)
-        assert.equal(egressBlockKstateResidual(H.db, S), JSON.stringify({ stats: { reaps: 1 } }));
         // the D row's payload carries the terminal snapshot
         const dRow = H.db.prepare("SELECT block_id, payload FROM egress_block_flow WHERE session_id = ? AND row_type = 'D'").get(S) as { block_id: string; payload: string };
         const parsed = JSON.parse(dRow.payload);
@@ -145,7 +135,7 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         // block born — its flow_op_seq pointer is 1 (flow's MAX at write time)
         egressBlockAppend(H.db, P, [
             { type: "I", blockId: "b1", snapshot: snap() },
-        ], null, 1_500);
+        ], 1_500);
         // flow point 2
         egressAppendTurn(H.db, P, [
             { type: "I", rid: 2, msgid: "m00002", after: 1, tokens: 4, typeTag: "text", bytes: "b" },
@@ -153,7 +143,7 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         // block updated at flow point 2
         egressBlockAppend(H.db, P, [
             { type: "U", blockId: "b1", snapshot: snap({ active: false }) },
-        ], null, 2_500);
+        ], 2_500);
         // pointer sanity: I row → 1, U row → 2
         const ptrs = H.db.prepare("SELECT row_type, flow_op_seq FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq").all(P) as { row_type: string; flow_op_seq: number }[];
         assert.deepEqual(ptrs.map((r) => [r.row_type, r.flow_op_seq]), [["I", 1], ["U", 2]]);
@@ -173,7 +163,7 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         // independently of the parent's block clock position.
         egressBlockAppend(H.db, "child2", [
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
-        ], null, 3_000);
+        ], 3_000);
         assert.equal(egressBlockView(H.db, "child2").size, 2);
     } finally { close(H); }
 });
@@ -190,7 +180,7 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
             { type: "I", rid: 2, msgid: "m00002", after: 1, tokens: 4, typeTag: "text", bytes: "there" },
         ], 2_000, { baseSeq: 1 });
         // a block birth (block op 1 on the block's OWN clock; flow_op_seq 2)
-        egressBlockAppend(H.db, P, [{ type: "I", blockId: "blk_1", snapshot: snap() }], null, 3_000);
+        egressBlockAppend(H.db, P, [{ type: "I", blockId: "blk_1", snapshot: snap() }], 3_000);
         // a fold: delete both messages → compaction in the same write
         egressAppendTurn(H.db, P, [
             { type: "D", start: 1, end: 2 },
@@ -205,7 +195,7 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         // every one of the four tables is byte-identical to the parent's
         for (const [table, cols] of [
             ["egress_flow", "op_seq, row_type, rid, msgid, payload, bytes, created_at"],
-            ["egress_block_flow", "op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at"],
+            ["egress_block_flow", "op_seq, flow_op_seq, row_type, block_id, payload, created_at"],
             ["egress_state", "rid, msgid, pos, tokens, type, role, ts, sys_in, bytes, created_at"],
             ["egress_block_state", "block_id, pos, op_seq, flow_op_seq, payload, created_at"],
         ] as const) {
@@ -231,7 +221,7 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
             { type: "I", rid: 2, msgid: "m00002", after: 1, tokens: 4, typeTag: "text", bytes: "there" },
         ], 2_000, { baseSeq: 1 });
         // blk_1's flow_op_seq pointer is 2 - it "exists at flow point 2"
-        egressBlockAppend(H.db, P2, [{ type: "I", blockId: "blk_1", snapshot: snap() }], null, 3_000);
+        egressBlockAppend(H.db, P2, [{ type: "I", blockId: "blk_1", snapshot: snap() }], 3_000);
         // a TRUE point fork (wm=1 < flow high water=2) must be rejected ...
         assert.throws(
             () => egressPointFork(H.db, P2, "child-a-point", 1),
@@ -256,7 +246,7 @@ test("interleave regression (the review-critical bug): flow stays DENSE when mes
         ], 1_000, { baseSeq: 0 });
         // a fold turn lands a block at SAVE time (production write order:
         // message rows at prepare, block rows at save)
-        egressBlockAppend(H.db, S, [{ type: "I", blockId: "blk_1", snapshot: snap() }], null, 1_500);
+        egressBlockAppend(H.db, S, [{ type: "I", blockId: "blk_1", snapshot: snap() }], 1_500);
         // turn 2: a NEW message after the block rows — under the OLD shared
         // clock this row would have landed at op 4 (block took op 3), and
         // applyOps' density check (`op_seq === prevSeq + 1`) threw "jumps
@@ -290,7 +280,7 @@ test("corrupt: the read path catches a missing flow twin and a state pos gap", (
         for (const [blockId, tier] of [["b1", 1], ["b2", 2], ["b3", 3]] as const) {
             egressBlockAppend(H.db, S, [
                 { type: "I", blockId, snapshot: snap({ tier }) },
-            ], null, 1_000 * tier);
+            ], 1_000 * tier);
         }
         // delete b2's I row in the flow → its state row has NO I twin:
         // the direct read fails loud (the twin check), never serves a
@@ -310,89 +300,11 @@ test("corrupt: the read path catches a missing flow twin and a state pos gap", (
         for (const [blockId, tier] of [["b1", 1], ["b2", 2], ["b3", 3]] as const) {
             egressBlockAppend(H2.db, S, [
                 { type: "I", blockId, snapshot: snap({ tier }) },
-            ], null, 1_000 * tier);
+            ], 1_000 * tier);
         }
         H2.db.prepare("DELETE FROM egress_block_state WHERE session_id = ? AND pos = 1").run(S);
         assert.throws(() => egressBlockView(H2.db, S), EgressBlockCorruptError);
     } finally { close(H2); }
-});
-
-test("kstate sidecar: bounded residual snapshot at row-write time", () => {
-    const H = open();
-    try {
-        const S = "sess-1";
-        const kstate = JSON.stringify({ viewLatches: {}, stats: { requests: 1 } });
-        egressBlockAppend(H.db, S, [
-            { type: "I", blockId: "b1", snapshot: snap() },
-        ], kstate, 1_000);
-        // #9143: the residual comes back with ONE bounded point query on
-        // the flow (PK (session_id, op_seq), IS NOT NULL, ORDER BY op_seq
-        // DESC, LIMIT 1) — not a ledger replay.
-        assert.equal(egressBlockKstateResidual(H.db, S), kstate);
-    } finally { close(H); }
-});
-
-test("#9143 residual point query: a D-tail session (every block reaped) still carries its residual", () => {
-    // The issue's boundary: the materialized table physically deletes a D
-    // row's state row, so when a session's LAST block op is a reap, the
-    // residual exists ONLY in the append-only flow. The bounded point query
-    // is the one read that still answers it.
-    const H = open();
-    try {
-        const S = "sess-dtail";
-        const k1 = JSON.stringify({ stats: { requests: 1 } });
-        const k2 = JSON.stringify({ stats: { requests: 2 }, nextRuleId: 7 });
-        egressBlockAppend(H.db, S, [
-            { type: "I", blockId: "b1", snapshot: snap() },
-            { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
-        ], k1, 1_000);
-        // reap BOTH blocks — the D rows delete the state rows, so the
-        // materialized table ends EMPTY …
-        egressBlockAppend(H.db, S, [
-            { type: "D", blockId: "b1", snapshot: snap({ reaped: true, active: false }) },
-            { type: "D", blockId: "b2", snapshot: snap({ tier: 2, reaped: true, active: false }) },
-        ], k2, 2_000);
-        assert.equal(egressBlockView(H.db, S).size, 0, "the materialized table is empty");
-        // … but the D batch's residual is still reachable (last non-null
-        // wins), and the load source assembles both reads.
-        assert.equal(egressBlockKstateResidual(H.db, S), k2);
-        const source = egressBlockKstateSource(H.db, S);
-        assert.equal(source.blocks.size, 0);
-        assert.equal(source.kstate, k2);
-    } finally { close(H); }
-});
-
-test("#9143 residual point query: last non-null wins; null stamps are skipped", () => {
-    const H = open();
-    try {
-        const S = "sess-nulls";
-        const k1 = JSON.stringify({ stats: { requests: 1 } });
-        // a null stamp (frozen legacy legs and test fixtures write null) —
-        // the point query skips it and returns the PREVIOUS non-null
-        // sidecar, exactly like the old replay's "last non-null wins".
-        egressBlockAppend(H.db, S, [
-            { type: "I", blockId: "b1", snapshot: snap() },
-        ], k1, 1_000);
-        egressBlockAppend(H.db, S, [
-            { type: "U", blockId: "b1", snapshot: snap({ active: false }) },
-        ], null, 2_000);
-        assert.equal(egressBlockKstateResidual(H.db, S), k1);
-        // a later non-null stamp wins again
-        const k2 = JSON.stringify({ stats: { requests: 2 } });
-        egressBlockAppend(H.db, S, [
-            { type: "U", blockId: "b1", snapshot: snap({ active: true }) },
-        ], k2, 3_000);
-        assert.equal(egressBlockKstateResidual(H.db, S), k2);
-    } finally { close(H); }
-});
-
-test("#9143 load source: an empty session reads as { empty blocks, null residual }", () => {
-    const H = open();
-    try {
-        const source = egressBlockKstateSource(H.db, "sess-never-written");
-        assert.equal(source.blocks.size, 0);
-        assert.equal(source.kstate, null);
-    } finally { close(H); }
 });
 
 test("diffBlockSet: I for new, U for changed, D for live→gone (snapshot reaped=true)", () => {
@@ -454,11 +366,11 @@ test("corrupt: duplicate I throws", () => {
         const S = "sess-1";
         egressBlockAppend(H.db, S, [
             { type: "I", blockId: "b1", snapshot: snap() },
-        ], null, 1_000);
+        ], 1_000);
         assert.throws(() => {
             egressBlockAppend(H.db, S, [
                 { type: "I", blockId: "b1", snapshot: snap() },
-            ], null, 2_000);
+            ], 2_000);
         }, EgressBlockCorruptError);
     } finally { close(H); }
 });
@@ -470,7 +382,7 @@ test("corrupt: U on missing target throws", () => {
         assert.throws(() => {
             egressBlockAppend(H.db, S, [
                 { type: "U", blockId: "b1", snapshot: snap() },
-            ], null, 1_000);
+            ], 1_000);
         }, EgressBlockCorruptError);
     } finally { close(H); }
 });
@@ -482,7 +394,7 @@ test("corrupt: D on missing target throws", () => {
         assert.throws(() => {
             egressBlockAppend(H.db, S, [
                 { type: "D", blockId: "b1", snapshot: snap({ reaped: true }) },
-            ], null, 1_000);
+            ], 1_000);
         }, EgressBlockCorruptError);
     } finally { close(H); }
 });

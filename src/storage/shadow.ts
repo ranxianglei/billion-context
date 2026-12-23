@@ -1012,7 +1012,7 @@ export class UnifiedShadow {
                     // KDD #25 (owner ruling 2026-11-26): folded into egressPlane —
                     // ONE switch; the former egressKstateRebuild gate was removed.
                     try {
-                        Object.assign(view.state, rebuildEgressKstateOverlay(store.egressBlockKstateSource(id), store.egressStateView(id)));
+                        Object.assign(view.state, rebuildEgressKstateOverlay(store.egressBlockView(id), store.egressStateView(id)));
                         // #9151: the bounded CONSTANTS ride session_ext (the
                         // block sidecar is pure history now — the overlay above
                         // cleared the retired growth sets). Read them back and
