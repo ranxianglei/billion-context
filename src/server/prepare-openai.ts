@@ -60,7 +60,7 @@ import {rebuildCoreFromLog} from "../storage/egress-serve.js";
  *  not in the shared storage helper (#9174 write/read split: the read half is
  *  the lane's core→protocol render). Returns null when any row is unrebuildable
  *  byte-exactly (the caller decides: serve kernel output, or fail loud). */
-function serveOpenaiOutbound(view: readonly EgressViewRow[]): OpenAIMessage[] | null {
+export function serveOpenaiOutbound(view: readonly EgressViewRow[]): OpenAIMessage[] | null {
     const core = rebuildCoreFromLog(view);
     if (core === null) return null;
     return hardenOpenaiAssistantContent(coreToOpenai(systemToUser(core, (m: BiliMessage) => isRenderedSummaryMessage(m))));
