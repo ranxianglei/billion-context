@@ -929,6 +929,23 @@ export async function prepareOpenai(
                     if (err instanceof EgressStateCorruptError) {
                         throw err;
                     }
+                    // 2026-12-23 (owner ruling — #9154 point 4, converge the
+                    // shared legacy fallback): an egress-on session (egMode)
+                    // that cannot serve from its log is a FAILURE — propagate
+                    // it loudly instead of silently shipping the legacy kernel
+                    // output. The legacy fallback is the NORMAL exit only for a
+                    // non-egress session (no ledger to serve from); for an
+                    // egress-on session it masks a record regression — the exact
+                    // silent-swallow rule 0 forbids (the sibling tail-record
+                    // block below already fails loud this way). This catches the
+                    // throwables the three hard faults above miss —
+                    // EgressChainAnchorError, EgressConcurrentWriteError,
+                    // EgressFullTableLoadError, EgressAuthorityRejectError. The
+                    // reb===null corrupt-bytes degrade is NOT an exception (it
+                    // returns null and stays legacy) and is untouched.
+                    if (egMode) {
+                        throw err;
+                    }
                     egressServedFromLog = false;
                     log("warn", `[${sessionId}] egress-serve rebuild failed — legacy kept: ${String(err)}`);
                 }
