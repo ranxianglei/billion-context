@@ -176,6 +176,12 @@ export interface ProcessTurnInput {
  *  the ledger seed is the ledger's business; this pass must not reprocess
  *  it (the #9136 seed-echo family). The two extra fields restore what the
  *  seed would have provided to a full pass. */
+/**
+ * #9160: the incremental entry. EGRESS-PLANE ONLY — the tail boundary
+ * (`ledgerView` = ledger seed + tail) is a ledger construct; an off-plane
+ * caller has no ledger to seed from and must use `processTurn`. The host gate
+ * (prepare-openai) only takes this path on an armed+swapped egress turn.
+ */
 export interface ProcessTurnIncrementalInput extends ProcessTurnInput {
   /** The FULL authoritative view (ledger seed + tail) that the decision
    *  nodes (recommend) judge foldability on. Required — without it a
@@ -1262,7 +1268,10 @@ export function createCore(ports: Ports = {}): CompressionCore {
    *  ledger the seed rows are authoritative bytes between folds, prune's
    *  covered set is a fold-time product (the fold records its own retire
    *  rows), the view-latch source-of-truth is the ledger, and absorb is
-   *  retired on the plane. The default "all" list stays byte-identical. */
+   *  retired on the plane. view-latch stays in the incremental list but is a
+   *  guaranteed no-op there (its source, preTransformMessages, is set only by
+   *  the omitted pre-transform-snapshot node). The default "all" list stays
+   *  byte-identical. */
   function buildNodes(
     strategy: RenderStrategy,
     phase: "all" | "incremental" = "all",
@@ -1793,7 +1802,16 @@ const emergencyTruncateNode: PipelineNode = {
     // BLOCKED is shared by protected messages, not a message identity (#5101).
     const latch = storedLatch.filter((entry) => entry.ref !== BLOCKED_REF);
     const liveRefs = new Set<string>();
-    for (const m of io.messages) {
+    // #9160: liveness is judged on the FULL view — on the incremental pass
+    // `ctx.ledgerView` carries the ledger seed, whose messages did NOT leave
+    // the view (they moved to the seed), so their latch entries survive.
+    // Truncation decisions still run on `io.messages` (the tail): re-clipping
+    // seed bytes would rewrite frozen ledger rows. This is the one node the
+    // issue table classifies FULL while the incremental phase runs it on the
+    // tail — deliberate: under ledger authority, re-clipping the seed is the
+    // unsafe direction (it rewrites frozen bytes). Full pass: ledgerView is
+    // unset → io.messages, byte-identical.
+    for (const m of ctx.ledgerView ?? io.messages) {
       const ref = io.state.messageRefs.byRaw[m.id];
       if (ref !== undefined && ref !== BLOCKED_REF) liveRefs.add(ref);
     }
