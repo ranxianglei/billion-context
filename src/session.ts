@@ -1956,6 +1956,7 @@ export function resetSessionCompression(session: Session): void {
     // to the old context and must not silence billion-context after compaction.
     resetSelfHeal(session);
     delete session.metadata.emergencyNudgeGate;
+    delete session.metadata.compressFailStreak;
     delete session.metadata.compressLoopStreak;
     delete session.metadata.foldEpochConfirmPending;
     session.stats.contextTokens = 0;

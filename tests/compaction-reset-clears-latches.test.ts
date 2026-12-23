@@ -31,6 +31,7 @@ test("resetSessionCompression clears selfHeal latch + streak counters, emergency
     } as never;
     assert.equal(emergencyNudgeArmed(s, fakeEmergency, 5_000, 180_000, 50_000, 0.75), true);
     assert.equal(emergencyNudgeArmed(s, fakeEmergency, 5_000, 180_000, 50_000, 0.75), false);
+    s.metadata.compressFailStreak = 5;
     s.metadata.compressLoopStreak = 5;
     s.metadata.foldEpochConfirmPending = true;
 
@@ -38,6 +39,7 @@ test("resetSessionCompression clears selfHeal latch + streak counters, emergency
 
     assert.equal(nudgeSuppressed(s), false, "selfHeal must be cleared after compaction rebase");
     assert.equal(emergencyNudgeArmed(s, fakeEmergency, 5_000, 145_000, 50_000, 0.75), true, "emergencyNudgeGate must re-arm after compaction rebase");
+    assert.equal(s.metadata.compressFailStreak, undefined);
     assert.equal(s.metadata.compressLoopStreak, undefined);
     assert.equal(s.metadata.foldEpochConfirmPending, undefined);
 });
