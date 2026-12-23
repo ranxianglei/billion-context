@@ -16,13 +16,13 @@
 //   - the fault ladder (per-lane: the typed-fault sets genuinely differ by
 //     what each lane can reach, and the F-C re-decode tail is protocol-specific).
 
-import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
-import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, type Session } from "../session.js";
+import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type PendingRetrieval, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
-import { recordConflict } from "../conflict-watch.js";
+import { recordConflict, dshNativeCompactionWitness } from "../conflict-watch.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { type EgressViewRow } from "../storage/egress-state.js";
 import {
@@ -33,7 +33,25 @@ import {
     type AnthropicRequestBody, type OpenAIRequestBody, type GoogleRequestBody, type ResponsesRequestBody,
     type BiliMessage,
 } from "acp-kernel/wire";
-import type { CompressionCore, Config, RenderStrategy } from "acp-kernel";
+import { viableRanges } from "acp-kernel";
+import type { CompressionCore, Config, CoreMessage, RenderStrategy, ProcessTurnResult, NudgeDecision } from "acp-kernel";
+import { reapOrphansLogged, diagNudge, diagTagSummary, deriveTitle, isAutoInjectedNotification, stripKernelSummaries, applyReasoningDrop } from "../server.js";
+import { adoptContentStore, ccrEnabled, contentStoreOf, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, snapshotPendingRetrievals } from "../store.js";
+import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
+import { storeEffectiveBlockOps } from "../acp-block-ops.js";
+import { storeEffectiveRules } from "../rules-feature.js";
+import { attachSubagentSessions } from "../subagent-sessions.js";
+import { filterDeadRanges } from "../dead-ranges.js";
+import { excludeDeadRefRanges } from "../acp-status.js";
+import { isSubagentPrompt } from "../session-title.js";
+import { recordNudgeObservation } from "../context-analysis.js";
+import { yieldToEventLoop } from "../yield-loop.js";
+import { SessionStore } from "../persist.js";
+import { applyImageRescalePass } from "../image-rescale.js";
+import { imageRescaleMaxDim } from "../knobs.js";
+import { computeNudgeDecision, surfaceOffDetail, type LaneDecisions } from "./lane-decisions.js";
+import type { DecideConfig } from "../nudge-decide.js";
+import type { FoldReconcileResult } from "../fold-reconcile.js";
 
 /** The log funnel every lane already passes around (egress-lane-io.ts keeps
  *  its LaneLog private; the signature is identical). */
@@ -234,6 +252,195 @@ export function detectAndRebaseNativeCompaction(args: {
         }
     }
     return { dshRebased, codexRebased };
+}
+
+// ---------------------------------------------------------------------------
+// 2b. runCorePipeline — the unified protocol-agnostic middle.
+//
+// #9174: the protocol adapters (prepare-*.ts) keep only the wire format
+// (inbound XToCore / outbound coreToX + protocol-specific system / tools /
+// nudge / cache / record bits). Everything protocol-agnostic that used to be
+// hand-copied into all four lanes lives here once:
+//
+//   pre-kernel   yield (#4528) -> absorb aborted growth (#5293) -> nudge stamps
+//   kernel       egressKernelPass (#9160, already shared)
+//   post-kernel  absorb view -> nudge ranges -> title -> nudge decision ->
+//                splice/strip/reasoning-drop -> rewrite detection -> compaction
+//                archive -> reap orphans -> retrieval notes -> image rescale
+//
+// Lane branches that are the same work under a different gate are parameters
+// (reasoningPlan, snapshotTarget, detectRewrite, compactForm, retrievals,
+// imageRescale); genuinely protocol-owned steps (cache marks, responses
+// ordering repair, the record seam, outbound rendering) stay in the adapters.
+// ---------------------------------------------------------------------------
+export interface RunCorePipelineInputs {
+    readonly session: Session;
+    readonly log: LaneLog;
+    readonly sessionId: string;
+    readonly core: CompressionCore;
+    readonly config: Config;
+    readonly loopConfig: Config;
+    readonly renderMsgs: BiliMessage[];
+    readonly egTailFrom: number;
+    readonly egressArmed: boolean;
+    readonly egressSwapApplied: boolean;
+    readonly msgs: BiliMessage[];
+    readonly originalMessages: BiliMessage[];
+    readonly tokenCount: number;
+    readonly tokenCountSource: "usage" | "estimate";
+    readonly renderStrategy: RenderStrategy;
+    readonly knownRefsBefore: ReadonlySet<string>;
+    readonly activeBefore: Set<string>;
+    readonly reconcileOutcome: FoldReconcileResult;
+    readonly foldCoveredBefore: ReadonlySet<string> | null;
+    readonly laneDecisions: LaneDecisions;
+    readonly injectNudge: boolean;
+    readonly injectTool: boolean;
+    readonly decide?: DecideConfig;
+    readonly compactionTrigger?: boolean;
+    readonly growthFoldingHealthTarget?: number | undefined;
+    readonly modelForDiag: string | undefined;
+    readonly pluginMode: boolean;
+    // Lane hooks - protocol-agnostic steps that vary only by gate / omission.
+    readonly reasoningPlan?: Set<string>;
+    readonly snapshotTarget?: CoreMessage[];
+    readonly lastMessagesFolded?: boolean;
+    readonly detectRewrite?: { readonly shouldRun: boolean; readonly dshWitness: boolean };
+    readonly compactForm?: "trigger" | "prompt" | undefined;
+    readonly retrievals?: boolean;
+    readonly imageRescale?: boolean;
+    /** Fold-coverage warning suppressor — lane gate varies: google/openai pass
+     *  isTitleGen, responses passes isCompactionTrigger, anthropic omits. */
+    readonly foldWarnSuppressed?: boolean;
+}
+
+export interface RunCorePipelineResult {
+    readonly turn: ProcessTurnResult;
+    readonly egIncremental: boolean;
+    readonly nudge: NudgeDecision | undefined;
+    readonly processedMessages: BiliMessage[];
+    readonly egressMessages: BiliMessage[];
+    readonly snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    readonly attachedRetrievals: PendingRetrieval[];
+    readonly willInjectNudge: boolean;
+    readonly decideTier1Arm: boolean;
+    readonly decideFallbackOverride: boolean;
+    readonly emergencyPressureHeld: boolean;
+    readonly nudgeStampsBefore: NudgeStamps;
+}
+
+export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCorePipelineResult> {
+    const {
+        session, log, sessionId, core, config, loopConfig, renderMsgs, egTailFrom,
+        egressArmed, egressSwapApplied, msgs, originalMessages, tokenCount, tokenCountSource,
+        renderStrategy, knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
+        laneDecisions, injectNudge, injectTool, decide, compactionTrigger, growthFoldingHealthTarget,
+        modelForDiag, pluginMode,
+    } = inp;
+
+    // --- pre-kernel (protocol-agnostic) ---
+    // #4528: yield before the largest synchronous pass so queued requests serve.
+    await yieldToEventLoop();
+    // #5293: re-anchor the nudge growth reference after a user-aborted turn.
+    absorbAbortedTurnGrowth(session, tokenCount);
+    const nudgeStampsBefore = nudgeStampsOf(session);
+
+    // --- kernel pass (the one shared entry, #9160) ---
+    const { turn, egIncremental } = egressKernelPass({
+        core, renderMsgs, egTailFrom, egressArmed, egressSwapApplied,
+        snapshotRenderTailStart: session.metadata["snapshotRenderTailStart"],
+        state: session.state, config: loopConfig, tokenCount, tokenCountSource,
+        renderTags: renderStrategy, contentStore: contentStoreOf(session),
+    });
+    session.state = turn.state;
+    const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
+    if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
+    adoptContentStore(session, turn.contentStore);
+
+    // --- snapshot + flush ---
+    snapshotMessages(session, inp.snapshotTarget ?? originalMessages);
+    if (inp.lastMessagesFolded !== undefined) session.lastMessagesFolded = inp.lastMessagesFolded;
+    const snapFlush = await SessionStore.flushOrSkip(session);
+    // #4528: split the post-processing scan passes from the kernel pass.
+    await yieldToEventLoop();
+    session.stats.compressCreditTokens = 0;
+    if (!inp.foldWarnSuppressed && foldCoveredBefore !== null && msgs.length >= REWRITE_MIN_INCOMING_TOTAL) {
+        const gap = foldCoverage(foldCoveredBefore, msgs.map((m) => m.id));
+        if (gap) log("warn", `[${sessionId}] [acp-drift] fold coverage mismatch: ${gap.matched}/${gap.expected} covered message id(s) present in resent history — ${gap.expected - gap.matched} covered id(s) missing from resent history — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire); observability complement to the #1328 overflow rescue (#1195)`);
+    }
+
+    // --- absorb / block-ops / rules persistence ---
+    storeEffectiveAbsorb(session, loopConfig);
+    storeEffectiveBlockOps(session, loopConfig);
+    storeEffectiveRules(session, config);
+    turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
+    turn.messages = attachSubagentSessions(turn.messages, session);
+
+    // --- nudge ranges + stats + title ---
+    if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
+    const nudge = turn.nudge;
+    session.stats.contextTokens = tokenCount;
+    session.stats.contextTokensSource = tokenCountSource;
+    if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isSubagentPrompt(session.meta.title)) {
+        const t = deriveTitle(msgs);
+        if (t) session.meta.title = t;
+    }
+    log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
+
+    // --- nudge decision (#9174 layer-2: the one shared computation) ---
+    const nudgeDecision = computeNudgeDecision({
+        nudge, injectNudge, laneDecisions, session, loopConfig, tokenCount,
+        nudgeHeldAfterReject, decide, compactionTrigger, growthFoldingHealthTarget,
+    });
+    const { decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, willInjectNudge } = nudgeDecision;
+    const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, injectTool));
+    if (caLine) log("info", caLine);
+    log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, modelForDiag, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, injectTool)));
+
+    // --- splice + strip + reasoning drop ---
+    const kernelView = egressSpliceKernelView(renderMsgs, egTailFrom, egIncremental, turn.messages);
+    let processedMessages = stripKernelSummaries(kernelView, turn.state);
+    if (inp.reasoningPlan !== undefined) processedMessages = applyReasoningDrop(processedMessages, inp.reasoningPlan, log, sessionId);
+
+    // --- rewrite detection (#1001; responses skips) ---
+    if (inp.detectRewrite !== undefined && inp.detectRewrite.shouldRun) {
+        const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
+        if (rewrite.churnExplained) {
+            recordConflict(session, "id-churn-adoption", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known; fold-reconcile re-anchored every covered id (0 unmatched) — bili-side id re-mint across builds (#3642), not a client rewrite — no compaction boundary (#4131)`);
+            log("info", `[${sessionId}] cross-build id churn adopted: hash-identity collapse (${rewrite.knownIncoming}/${rewrite.incomingTotal} pre-turn refs of ${rewrite.knownBefore} known) explained by fold-reconcile full re-anchor (0 unmatched) — skipping compaction boundary (#4131/#3642)`);
+        } else if (rewrite.detected) {
+            const dshWitness = inp.detectRewrite.dshWitness ? dshNativeCompactionWitness(session, { incomingTotal: rewrite.incomingTotal, knownBefore: rewrite.knownBefore }) : undefined;
+            log("warn", `[${sessionId}] ${dshWitness !== undefined ? "client-native compaction landing (framing absent; attributed from refusal ledger)" : "unannounced client history rewrite"} detected (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known) — marking compaction boundary (#1001${dshWitness !== undefined ? "/#2709" : ""})`);
+            if (dshWitness !== undefined) {
+                recordConflict(session, "native-compaction-inferred", `framing absent on replay; bili refused ${dshWitness} client-native compaction call(s) this session (#1729/#2028) — attributed to client-native compaction [inferred] (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming carry pre-turn refs of ${rewrite.knownBefore} known, #2709)`);
+            } else {
+                recordConflict(session, "unannounced-rewrite", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known`);
+            }
+            markCompactionBoundary(session);
+        }
+    }
+
+    // --- compaction archive (#3477: responses gates on compactForm) ---
+    if (inp.compactForm === undefined) applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
+
+    // --- reap orphans ---
+    reapOrphansLogged(session, msgs, log, sessionId);
+
+    // --- retrieval notes (#1271/#1343; openai/anthropic only) ---
+    let attachedRetrievals: PendingRetrieval[] = [];
+    if (inp.retrievals === true && pluginMode && ccrEnabled(session)) {
+        reconcileReloadedRetrievals(session);
+        pruneExpiredRetrievals(session);
+        attachedRetrievals = snapshotPendingRetrievals(session);
+        if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
+    }
+
+    // --- image rescale (#3400; responses skips) ---
+    const egressMessages = inp.imageRescale !== false
+        ? await applyImageRescalePass(processedMessages as BiliMessage[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) })
+        : processedMessages;
+
+    return { turn, egIncremental, nudge, processedMessages, egressMessages, snapFlush, attachedRetrievals, willInjectNudge, decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, nudgeStampsBefore };
 }
 
 // ---------------------------------------------------------------------------

@@ -1,58 +1,48 @@
 import http from "node:http";
-import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { isRenderedSummaryMessage, renderNudgeText, viableRanges } from "acp-kernel";
-import { recordNudgeInject } from "../cache-ledger.js";
-import { coreToOpenai, injectOpenaiSystem, openaiToCore, type BiliMessage, type OpenAIMessage, type OpenAIRequestBody, type OpenAITool } from "acp-kernel/wire";
-import type { CompressReasoningConfig } from "../reasoning-drop.js";
-import type { ProxyOptions } from "../config.js";
-import { effectivePromptCacheRouting } from "../config.js";
-import { currentCalibrationFactor, hardenOpenaiAssistantContent, systemToUser } from "../util.js";
-import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs } from "../msgid-pin.js";
-import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
-import { applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageBillingFor, imageReserveFor, imageTokenCapFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared } from "../server.js";
-import { isSubagentPrompt } from "../session-title.js";
-import { recordNudgeObservation } from "../context-analysis.js";
-import { yieldToEventLoop } from "../yield-loop.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
-import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
-import { excludeDeadRefRanges } from "../acp-status.js";
-import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { maybeSnapshotView } from "./snapshot-render.js";
-import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
-import { withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, syncCarrierRidsFromLedger, type PendingRetrieval, type Session } from "../session.js";
-import { getStore } from "../persist.js";
-import { isCodexHost } from "../codex-compact.js";
-import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, RULE_TOOL_OPENAI, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
-import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
-import { storeEffectiveBlockOps } from "../acp-block-ops.js";
-import { buildBlockOpsSystemPrompt } from "acp-kernel";
-import { adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, dropRetrievals, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes } from "../store.js";
-import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
-import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
-import { filterDeadRanges } from "../dead-ranges.js";
-import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
-import { attachSubagentSessions } from "../subagent-sessions.js";
-import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js";
-import { dshNativeCompactionWitness, recordConflict } from "../conflict-watch.js";
-import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning } from "../strict-echo.js";
-import { reconcileSystemAnchor } from "../system-anchor.js";
-import { logRawStripCounts, markerArtifactCount, stripRawStage, type RawStripCounts } from "../marker/engine.js";
-import { egressPlaneGateOn, imageRescaleMaxDim, renderNone as knobRenderNone } from "../knobs.js";
-import { SessionStore } from "../persist.js";
-import { FoundationRejectError } from "../snapshot/plane.js";
-import { runStage0 } from "../snapshot/stage0.js";
-import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
-import { applyImageRescalePass } from "../image-rescale.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
-import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
-import { injectOpenaiTool, injectTool } from "./inject.js";
-import { computeNudgeDecision, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { featureEnabled } from "../rollout.js";
-import { recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
-import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
-import { withoutTurnSeparators } from "../turn-separator.js";
+import type {CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts} from "acp-kernel";
+import {isRenderedSummaryMessage, renderNudgeText} from "acp-kernel";
+import {recordNudgeInject} from "../cache-ledger.js";
+import {coreToOpenai, injectOpenaiSystem, openaiToCore, type BiliMessage, type OpenAIMessage, type OpenAIRequestBody, type OpenAITool} from "acp-kernel/wire";
+import type {CompressReasoningConfig} from "../reasoning-drop.js";
+import type {ProxyOptions} from "../config.js";
+import {effectivePromptCacheRouting} from "../config.js";
+import {currentCalibrationFactor, hardenOpenaiAssistantContent, systemToUser} from "../util.js";
+import {conversationHeaderSource, resolveRelayAffinityPck} from "../session-id.js";
+import {MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs} from "../msgid-pin.js";
+import {pluginAgentHeader, reconcilePluginFoldCallIds} from "../plugin.js";
+import {applyReasoningDrop, effectiveTokenCount, imageReserveFor, planReasoningDrop, resolveKnownOutputCeiling, runNudgeDecision, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared} from "../server.js";
+import {buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig} from "../nudge-decide.js";
+import {emitNudgeInjected, nudgeDebugMeta} from "../nudge-debug.js";
+import {reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode} from "../fold-reconcile.js";
+import {maybeSnapshotView} from "./snapshot-render.js";
+import {storedMessagesFor, storedRowLookupFor} from "../fold-decomposition-lookup.js";
+import {withBreakerRescueSuffix} from "../stream.js";
+import {coveredRealHistoryIds, detectUnannouncedHistoryRewrite, markDirty, syncCarrierRidsFromLedger, type PendingRetrieval, type Session} from "../session.js";
+import {getStore} from "../persist.js";
+import {isCodexHost} from "../codex-compact.js";
+import {ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, RULE_TOOL_OPENAI, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution} from "../compress-tool.js";
+import {absorbToolName} from "../absorb.js";
+import {buildBlockOpsSystemPrompt} from "acp-kernel";
+import {ccrEnabled, ccrLoopConfig, dropRetrievals, imageRescaleToolArmed, renderRetrievalNotes, retrieveToolName, snapshotRetrievalNotes} from "../store.js";
+import {rulesEnabled} from "../rules-feature.js";
+import {conversationPromptSections, externalSummaryEnabled, messageTimestampSections} from "../external-summary-surface.js";
+import {detectGenerationBoundary, GENERATION_BOUNDARY_NOTE} from "../generation-boundary.js";
+import {estimateCoreMessages, estimateCoreMessagesUpper} from "../preflight.js";
+import {isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning} from "../strict-echo.js";
+import {reconcileSystemAnchor} from "../system-anchor.js";
+import {logRawStripCounts, markerArtifactCount, stripRawStage, type RawStripCounts} from "../marker/engine.js";
+import {egressPlaneGateOn, renderNone as knobRenderNone} from "../knobs.js";
+import {FoundationRejectError} from "../snapshot/plane.js";
+import {runStage0} from "../snapshot/stage0.js";
+import {buildAck, EnvelopeRejectError, ENV_ACK_HEADER} from "./envelope.js";
+import {clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens} from "./budget.js";
+import {effectiveAbsorbBlock, effectiveBlockOpsEnabled} from "./prepare-responses.js";
+import {injectOpenaiTool, injectTool} from "./inject.js";
+import {resolveLaneDecisions} from "./lane-decisions.js";
+import {featureEnabled} from "../rollout.js";
+import {recordEgressTurn, EgressAuthorityRejectError, EgressIdentityFaultError, EgressInvariantFaultError, EgressStateCorruptError} from "../storage/egress-record.js";
+import {EgressFullTableLoadError, type EgressViewRow} from "../storage/egress-state.js";
+import {withoutTurnSeparators} from "../turn-separator.js";
 // Structural mirror of egress-record.ts's EgressSourceMsg (kept private
 // there by the unused-export gate): the recording seam only reads this shape.
 interface EgressRecordSourceMsg {
@@ -61,7 +51,7 @@ interface EgressRecordSourceMsg {
     contentType?: unknown;
     text?: unknown;
 }
-import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import {rebuildCoreFromLog} from "../storage/egress-serve.js";
 
 /** READ half (openai): replay the booked rows back into core and render the
  *  openai wire shape. The flow-table replay (rebuildCoreFromLog) is the SAME
@@ -75,12 +65,12 @@ function serveOpenaiOutbound(view: readonly EgressViewRow[]): OpenAIMessage[] | 
     if (core === null) return null;
     return hardenOpenaiAssistantContent(coreToOpenai(systemToUser(core, (m: BiliMessage) => isRenderedSummaryMessage(m))));
 }
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView } from "./egress-lane-io.js";
-import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
-import { makeEgressDeferHandler, detectAndRebaseNativeCompaction } from "./core-pipeline.js";
-import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
-import { tryAssembleIncrView, readLastAnchorRid, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
-import { collectRequestIds, probeRequestMembership } from "../request-membership.js";
+import {resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume} from "./egress-lane-io.js";
+import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
+import {makeEgressDeferHandler, detectAndRebaseNativeCompaction, runCorePipeline} from "./core-pipeline.js";
+import {DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome} from "./fastpath.js";
+import {tryAssembleIncrView, readLastAnchorRid, type IncrAssembledView, type IncrProbeHit} from "./egress-incremental.js";
+import {collectRequestIds, probeRequestMembership} from "../request-membership.js";
 
 /** #7398: put the conversation array back into a body whose parse handle.ts
  *  deferred. Everything else is kept EXACTLY as it stands on `parsed`.
@@ -595,218 +585,41 @@ export async function prepareOpenai(
         // inactive call+result pairs inside, which would strip the anchors
         // this pass needs (the leak applies to the bare name too).
         reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
-        // #4528: processTurn is the largest single synchronous pass over the
-        // resent history; yield before it so UI/API requests that queued during
-        // this turn are served, not frozen behind the whole turn.
-        await yieldToEventLoop();
-        // #5293: re-anchor the nudge growth reference after a user-aborted turn (no-op otherwise).
-        absorbAbortedTurnGrowth(session, tokenCount);
-        // #6531: snapshot before the kernel pass so a 4xx reject of the
-        // nudge-carrying request rolls the cadence back to pre-turn (lane
-        // mirror of the anthropic-lane fix).
-        nudgeStampsBefore = nudgeStampsOf(session);
-        // #9160 kernel split: on an authoritative swap the kernel only
-        // processes the client's fresh tail — the seed is ledger bytes with
-        // refs/blocks already reconstructed from the log (#9151). The global
-        // modules (prune / absorb) are skipped between folds; the decision
-        // nodes (recommend) judge on the full ledger view via ledgerView, and
-        // the protection set rides a snapshot computed on that same view (the
-        // stage-1 piggyback — no persistence). D-lane-rendered turns
-        // (snapshotRenderTailStart set) have no clean boundary: full pass,
-        // byte-identical to pre-#9160.
-        // #9160 follow-up: shared kernel pass (egressKernelPass) — the gate, the
-        // tail slice, the ledger view and the protection snapshot live in one
-        // place for all four lanes.
-        const { turn, egIncremental } = egressKernelPass({
-            core, renderMsgs, egTailFrom,
-            egressArmed, egressSwapApplied,
-            snapshotRenderTailStart: session.metadata["snapshotRenderTailStart"],
-            state: session.state, config: loopConfig, tokenCount, tokenCountSource,
-            renderTags: renderStrategy, contentStore: contentStoreOf(session),
+        // #9174: the unified protocol-agnostic middle (runCorePipeline) — yield,
+        // kernel pass, snapshot, absorb, nudge decision, splice/strip/reasoning-
+        // drop, rewrite detection, compaction archive, reap, retrieval notes and
+        // image rescale all live in core-pipeline.ts now; this adapter keeps the
+        // wire format, the openai-only egress identity re-upsert, and the form-B
+        // record leg below.
+        // #7366/#7064: the wpHit pin/window snapshot choice (openai-only; dead
+        // under the egress plane — #8994 — where it collapses to the plain view).
+        const wpHitPinned = wpHit !== undefined && s0.pinned !== null && s0.pinned.length === wpHit.view.length;
+        const pipeline = await runCorePipeline({
+            session, log, sessionId, core, config, loopConfig, renderMsgs, egTailFrom,
+            egressArmed, egressSwapApplied, msgs, originalMessages, tokenCount, tokenCountSource,
+            renderStrategy, knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
+            laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
+            decide, modelForDiag: parsed.model, pluginMode,
+            reasoningPlan,
+            snapshotTarget: wpHitPinned ? (s0.pinned ?? originalMessages) : (wpHit?.windowCores ?? originalMessages),
+            lastMessagesFolded: wpHit !== undefined ? (wpHitPinned ? false : true) : undefined,
+            detectRewrite: { shouldRun: !dshRebased && !codexRebased, dshWitness: true },
+            foldWarnSuppressed: isTitleGen,
+            retrievals: true,
         });
-        session.state = turn.state;
-        const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
-        if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
-        adoptContentStore(session, turn.contentStore);
-        // In-request ledger flush: the transcript up to THIS user message is
-        // durable before the model call (#3397 durability-before-render) and
-        // the stage-0 envelope / M2 evidence read a current ledger.
-        // snapshotMessages first: the persist build reads session.lastMessages
-        // — and it stays the RAW client resend (never the D-lane view: its
-        // synthetic acp_summary anchor is not a transcript message). The
-        // watermark window pin is preserved.
-        // #7366: the ledger rows must carry the DECLARED ids, not the
-        // content-hash ids minted when the tail fragment is re-converted by
-        // openaiToCore (msg_id is write-once — INSERT OR IGNORE on
-        // (session_id, seq) — so a h_… mint poisons the row for good and the
-        // next turn's KDD#22 tail-overlap check drifts → full form forever).
-        // s0.pinned is the same view with the id field re-stamped to the
-        // client-declared host msgids (stage 0), so it is the safe source
-        // for every presentation below; unpinned turns fall back to the
-        // legacy windowCores and are byte-identical to pre-fix behavior.
-        if (wpHit !== undefined && s0.pinned !== null && s0.pinned.length === wpHit.view.length) {
-            // PINNED HIT turn: present the FULL stamped view as the raw tail
-            // and claim rawness. The full view is honest rawness — every
-            // position carries a stable id (declared host ids, re-stamped
-            // from the ledger prefix), so the #3285 authoritative-set sweep
-            // sees the complete set, retires nothing, and the pin ledger
-            // densifies by the window's worth. That is what tryIncrementalPin
-            // needs: with the ledger lagging the view (the #7064 pruned
-            // envelope only lands ~2-3 rows/turn while a tool_calling host
-            // appends ~5 wire elements/turn), n = T-C outruns the client's
-            // tail list L, the tail form degrades to the full signal every
-            // turn, and the anchor/unpinned ping-pong re-mints the id
-            // namespace turn after turn (h_ <-> host) — the ref/ts churn
-            // that rewrites acp tags mid-history and forks the prompt-cache
-            // prefix. Dense ledger + stable restamp = steady-state pure
-            // append. UNPINNED hit turns keep the #7064 behavior below.
-            // (The guard itself compares in CORE space: s0.pinned is the core
-            // array — one assistant message with tool_calls is ONE wire
-            // element but several cores — while wpHit.totalT is the RAW wire
-            // element count including the system row; comparing them only
-            // held in tool-call-free conversations, so every agent session
-            // fell through to the h_ windowCores fallback. On hit turns
-            // pinned derives from msgs, which IS wpHit.view, so view.length
-            // is the same-space shape check.)
-            snapshotMessages(session, s0.pinned);
-            session.lastMessagesFolded = false;
-        } else {
-            const ledgerWindow = wpHit?.windowCores;
-            snapshotMessages(session, ledgerWindow ?? originalMessages);
-            // #7064 ledger drain (UNPINNED hit turns only): that snapshot is
-            // the ~2-row tail WINDOW — a verified suffix of the ledger (head
-            // check + pf-seq vouch for the prefix), NOT the complete log.
-            // Claiming rawness (lastMessagesFolded=false) makes the save
-            // present it as the raw tail, and the #3285 authoritative-set
-            // sweep then retires every prefix row the window omits — draining
-            // the msgid pin ledger (snapMsgIdLiveIds) to the window, so
-            // tryIncrementalPin sees ledger≈2 and the KDD#22 tail form
-            // degrades to the full form every turn (full-list body + 100k id
-            // validation + path=full ingest, alternating with window turns).
-            // Mark the tail non-raw: persist presents the envelope view, the
-            // sweep stays off, and the ledger keeps the watermark-protected
-            // prefix live (KDD#21 水位线以下存活行). Pinned hit turns take
-            // the full-view branch above and claim rawness there instead
-            // (complete authoritative set — the sweep retires nothing).
-            if (wpHit !== undefined) session.lastMessagesFolded = true;
-        }
-        snapFlush = await SessionStore.flushOrSkip(session);
-        // #4528: split the kernel pass from its post-processing scan passes so
-        // each is a bounded synchronous stretch rather than one long block.
-        await yieldToEventLoop();
-        // The fold from last turn's compress has now materialized in state —
-        // future usage reports are post-fold reality, drop the credit.
-        session.stats.compressCreditTokens = 0;
-        if (foldCoveredBefore !== null && !isTitleGen && msgs.length >= REWRITE_MIN_INCOMING_TOTAL) {
-            const gap = foldCoverage(foldCoveredBefore, msgs.map((m) => m.id));
-            if (gap) log("warn", `[${sessionId}] [acp-drift] fold coverage mismatch: ${gap.matched}/${gap.expected} covered message id(s) present in resent history — ${gap.expected - gap.matched} covered id(s) missing from resent history — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire); observability complement to the #1328 overflow rescue (#1195)`);
-        }
-        storeEffectiveAbsorb(session, loopConfig);
-        storeEffectiveBlockOps(session, loopConfig);
-        storeEffectiveRules(session, config);
-        turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
-        turn.messages = attachSubagentSessions(turn.messages, session);
-        // Drop sub-viability fragments before any consumer sees them: a tiny
-        // range in the list makes batched compress attempts fail atomically
-        // (kernel validates the whole batch). Mirrors billion-context-pi.
-        // #3204: also drop DEAD-ref-bracketing spans at this single point so
-        // every downstream consumer (decision prompt + directive, prose nudge,
-        // emergency override, preflight length gates) sees only spans the
-        // submit gate can accept — no surface advertises a doomed span.
-        // #2638: also drop remembered structurally-dead spans (kernel preview
-        // returned "no new compressible messages") — a nudge advertising them
-        // steers the model into an atomically-refused compress call.
-        if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
-        nudge = turn.nudge;
-        session.stats.contextTokens = tokenCount;
-        session.stats.contextTokensSource = tokenCountSource;
-        if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isSubagentPrompt(session.meta.title)) {
-            const t = deriveTitle(msgs);
-            if (t) session.meta.title = t;
-        }
-        // #B3: resolveEgressAuthority (above) upserted the egress identity row
-        // BEFORE this derived-title block, so a fresh session's turn-1 title
-        // was stored as null and only landed on the next turn (the upsert runs
-        // per turn; a single-turn egress-on session then listed with a NULL
-        // title). Re-upsert now that session.meta.title is set. egressArmed
-        // excludes title-gen side requests, so this is a no-op there.
+        const { turn, egressMessages, willInjectNudge, emergencyPressureHeld } = pipeline;
+        nudge = pipeline.nudge;
+        processedMessages = pipeline.processedMessages;
+        snapFlush = pipeline.snapFlush;
+        nudgeStampsBefore = pipeline.nudgeStampsBefore;
+        attachedRetrievals = pipeline.attachedRetrievals;
+        // #B3 (openai-only; rule 0 — 2026-12-22 owner ruling): the egress
+        // identity upsert once the title is set. Gated on egressArmed (eg
+        // mode) — a failed identity upsert IS the failure; propagate it loudly.
         if (egressArmed && session.meta.title) {
-            // 2026-12-22 (rule 0 — 兜底移除, owner ruling): gated on egressArmed (eg
-            // mode) — a failed identity upsert IS the failure; propagate it loudly
-            // instead of the "best-effort" warn-and-continue.
             const st = getStore().egressOpLogStore();
             st?.ensureEgressIdentity?.(buildEgressIdentityInput(session));
         }
-        log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
-        // #3004: a tier-1 arm that would route through the model-decided gate.
-        // Two post-gate facts hang off it: the label (PENDING until the gate
-        // answers) and the fallback override below.
-        // #9174 layer-2: the ONE nudge decision computation (lane-decisions).
-        // The four adapters hand-copied this block and it drifted (#3293/#3401
-        // class) — the gate itself (nudgeOn) was already shared; this folds the
-        // surrounding decision into the same home. The logging tail below stays
-        // here (it needs the session log / diagNudge plumbing).
-        const nudgeDecision = computeNudgeDecision({
-            nudge: turn.nudge,
-            injectNudge: opts.compress.injectNudge,
-            laneDecisions,
-            session,
-            loopConfig,
-            tokenCount,
-            nudgeHeldAfterReject,
-            decide,
-        });
-        const { decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, willInjectNudge } = nudgeDecision;
-        const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
-        if (caLine) log("info", caLine);
-        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
-        // #9160: the incremental pass only processed the tail — splice the
-        // untouched ledger seed back so every downstream consumer (reasoning
-        // plan, image rescale, record diff, relay re-request rebuild) keeps
-        // seeing the FULL view, byte-identical to the full pass.
-        const kernelView = egressSpliceKernelView(renderMsgs, egTailFrom, egIncremental, turn.messages);
-        processedMessages = applyReasoningDrop(stripKernelSummaries(kernelView, turn.state), reasoningPlan, log, sessionId);
-        // #1001: a silent client history rewrite takes the same archive+prune path
-        // as an announced /compact boundary — syncBlocks above has already
-        // deactivated the blocks whose sources left the context. Skipped when
-        // the rewrite was just classified as dsh native compaction above
-        // (#2432) or codex local auto-compaction (#2372/#4521): it is already
-        // recorded as "native-compaction" and rebased — a second
-        // "unannounced-rewrite" entry beside it would present the substrate
-        // destruction as "another compressor fighting you".
-        if (!dshRebased && !codexRebased) {
-            const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
-            if (rewrite.churnExplained) {
-                // #4131: cross-build id re-mint (#3642) — fold-reconcile found every
-                // covered id on the wire; adopt instead of destroying.
-                recordConflict(session, "id-churn-adoption", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known; fold-reconcile re-anchored every covered id (0 unmatched) — bili-side id re-mint across builds (#3642), not a client rewrite — no compaction boundary (#4131)`);
-                log("info", `[${sessionId}] cross-build id churn adopted: hash-identity collapse (${rewrite.knownIncoming}/${rewrite.incomingTotal} pre-turn refs of ${rewrite.knownBefore} known) explained by fold-reconcile full re-anchor (0 unmatched) — skipping compaction boundary (#4131/#3642)`);
-            } else if (rewrite.detected) {
-                // #2709: attribute a framing-absent rewrite to client-native compaction when bili witnessed the client's own compaction being refused — stops the phantom-second-compressor errand.
-                const dshWitness = dshNativeCompactionWitness(session, { incomingTotal: rewrite.incomingTotal, knownBefore: rewrite.knownBefore });
-                log("warn", `[${sessionId}] ${dshWitness !== undefined ? "client-native compaction landing (framing absent; attributed from refusal ledger)" : "unannounced client history rewrite"} detected (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known) — marking compaction boundary (#1001${dshWitness !== undefined ? "/#2709" : ""})`);
-                if (dshWitness !== undefined) {
-                    recordConflict(session, "native-compaction-inferred", `framing absent on replay; bili refused ${dshWitness} client-native compaction call(s) this session (#1729/#2028) — attributed to client-native compaction [inferred] (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming carry pre-turn refs of ${rewrite.knownBefore} known, #2709)`);
-                } else {
-                    recordConflict(session, "unannounced-rewrite", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known`);
-                }
-                markCompactionBoundary(session);
-            }
-        }
-        applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
-        reapOrphansLogged(session, msgs, log, sessionId);
-        // [#1271/#1343] plugin mode: acp_retrieve already acked via the tool API; snapshot
-        // the queued full text onto THIS forward (stays in the queue until commit/drop, so an
-        // upstream failure drops-and-logs it instead of vanishing it).
-        if (pluginMode && ccrEnabled(session)) {
-            reconcileReloadedRetrievals(session);
-            pruneExpiredRetrievals(session);
-            attachedRetrievals = snapshotPendingRetrievals(session);
-            if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
-        }
-        // #3400: egress image rescale — outbound copies only; the originals
-        // stay in session state/persistence untouched.
-        const egressMessages = await applyImageRescalePass(processedMessages as BiliMessage[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) });
         // #4166: re-voice ONLY bili's own summary carriers (isRenderedSummaryMessage).
         // Client-origin mid system/developer messages (DSH tool_addition and
         // friends) are conversation data — they re-emit verbatim through the
