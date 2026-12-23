@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Session } from "../src/session.ts";
 import { pipePluginChatWithStrip, pipePluginJson, pipePluginResponsesWithStrip } from "../src/plugin.ts";
-import { lookupToolWitness, resetToolRingForTest } from "../src/tool-ring.ts";
+import { lookupToolWitness, lookupToolWitnessCallId, resetToolRingForTest } from "../src/tool-ring.ts";
 
 function makeSession(id: string): Session {
     return {
@@ -78,6 +78,7 @@ test("chat pipe openai: fragmented named compress call lands in the witness ring
     ];
     await pipePluginChatWithStrip(streamOf(events), makeRes([]), "openai", makeSession("w-oai"));
     assert.deepEqual([...lookupToolWitness("compress", COMPRESS_ARGS)], ["w-oai"]);
+    assert.equal(lookupToolWitnessCallId("w-oai", "compress", COMPRESS_ARGS), "call_1", "#7478: the wire tool_calls id rides the witness");
 });
 
 test("chat pipe anthropic: tool_use partial_json accumulation lands in the witness ring", async () => {
@@ -93,6 +94,7 @@ test("chat pipe anthropic: tool_use partial_json accumulation lands in the witne
     ];
     await pipePluginChatWithStrip(streamOf(events), makeRes([]), "anthropic", makeSession("w-ant"));
     assert.deepEqual([...lookupToolWitness("compress", COMPRESS_ARGS)], ["w-ant"]);
+    assert.equal(lookupToolWitnessCallId("w-ant", "compress", COMPRESS_ARGS), "toolu_1", "#7478: the wire tool_use id rides the witness");
 });
 
 test("chat pipe google: whole-part functionCall lands in the witness ring", async () => {
@@ -104,20 +106,22 @@ test("chat pipe google: whole-part functionCall lands in the witness ring", asyn
     await pipePluginChatWithStrip(streamOf(events), makeRes([]), "google", makeSession("w-goo"));
     // google args are an OBJECT on the wire; lookup with the string form must match
     assert.deepEqual([...lookupToolWitness("compress", COMPRESS_ARGS)], ["w-goo"]);
+    assert.equal(lookupToolWitnessCallId("w-goo", "compress", COMPRESS_ARGS), undefined, "#7478: functionCall carries no id on this lane");
 });
 
 test("responses pipe: function_call output item + arguments.done lands in the witness ring", async () => {
     resetToolRingForTest();
     const events = [
         sse("response.created", { type: "response.created", response: { id: "resp_1" } }),
-        sse("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_1", name: "compress", arguments: "" } }),
+        sse("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: "call_res_1", name: "compress", arguments: "" } }),
         sse("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", item_id: "fc_1", output_index: 0, delta: '{"startId":"m00001",' }),
         sse("response.function_call_arguments.done", { type: "response.function_call_arguments.done", item_id: "fc_1", output_index: 0, arguments: COMPRESS_ARGS }),
-        sse("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_1", name: "compress", arguments: COMPRESS_ARGS } }),
+        sse("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: "call_res_1", name: "compress", arguments: COMPRESS_ARGS } }),
         sse("response.completed", { type: "response.completed", response: { id: "resp_1", usage: {} } }),
     ];
     await pipePluginResponsesWithStrip(streamOf(events), makeRes([]), makeSession("w-res"));
     assert.deepEqual([...lookupToolWitness("compress", COMPRESS_ARGS)], ["w-res"]);
+    assert.equal(lookupToolWitnessCallId("w-res", "compress", COMPRESS_ARGS), "call_res_1", "#7478: the host resends call_id, never the fc_ item id");
 });
 
 test("json pipe: non-stream tool_calls land in the witness ring", async () => {
@@ -128,6 +132,7 @@ test("json pipe: non-stream tool_calls land in the witness ring", async () => {
     });
     await pipePluginJson(streamOf([body]), makeRes([]), makeSession("w-json"), "openai");
     assert.deepEqual([...lookupToolWitness("compress", COMPRESS_ARGS)], ["w-json"]);
+    assert.equal(lookupToolWitnessCallId("w-json", "compress", COMPRESS_ARGS), "call_1", "#7478: the wire tool_calls id rides the witness");
 });
 
 test("nameless tool call never becomes a witness (#1484 class)", async () => {
@@ -154,4 +159,21 @@ test("witness survives a legacy conversation_id echo in the args (#760 parity)",
     ];
     await pipePluginChatWithStrip(streamOf(events), makeRes([]), "openai", makeSession("w-echo"));
     assert.deepEqual([...lookupToolWitness("compress", COMPRESS_ARGS)], ["w-echo"], "echoed id never forks the witness key");
+    assert.equal(lookupToolWitnessCallId("w-echo", "compress", COMPRESS_ARGS), "call_1", "#7478: same parity for the id lookup");
+});
+
+test("json pipe: anthropic tool_use id and responses call_id ride the witness (#7478)", async () => {
+    resetToolRingForTest();
+    await pipePluginJson(streamOf([JSON.stringify({
+        id: "msg_1", type: "message", role: "assistant", model: "qwen", stop_reason: "tool_use", stop_sequence: null, usage: {},
+        content: [{ type: "tool_use", id: "toolu_9", name: "compress", input: JSON.parse(COMPRESS_ARGS) }],
+    })]), makeRes([]), makeSession("w-json-ant"), "anthropic");
+    assert.deepEqual([...lookupToolWitness("compress", COMPRESS_ARGS)], ["w-json-ant"]);
+    assert.equal(lookupToolWitnessCallId("w-json-ant", "compress", COMPRESS_ARGS), "toolu_9");
+    await pipePluginJson(streamOf([JSON.stringify({
+        id: "resp_1", object: "response", status: "completed", usage: {},
+        output: [{ type: "function_call", id: "fc_9", call_id: "call_9", name: "compress", arguments: COMPRESS_ARGS }],
+    })]), makeRes([]), makeSession("w-json-res"), "responses");
+    assert.ok([...lookupToolWitness("compress", COMPRESS_ARGS)].includes("w-json-res"));
+    assert.equal(lookupToolWitnessCallId("w-json-res", "compress", COMPRESS_ARGS), "call_9", "the host resends call_id, never the fc_ item id");
 });
