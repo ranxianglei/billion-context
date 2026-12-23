@@ -106,10 +106,7 @@ function opsFor(store: UnifiedStore): EgressOpLogStore {
     return {
         egressAppendTurn: (s, o, baseSeq, nowMs) => store.egressAppendTurn(s, o, baseSeq, nowMs),
         egressStateView: (s) => store.egressStateView(s),
-        egressStateViewAt: (s, x) => store.egressStateViewAt(s, x),
         egressStateMaxSeq: (s) => store.egressStateMaxSeq(s),
-        egressStateTruncateAfter: (s, x) => store.egressStateTruncateAfter(s, x),
-        egressFlowWalkBack: (s) => store.egressFlowWalkBack(s),
     };
 }
 

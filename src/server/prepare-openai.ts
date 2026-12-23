@@ -65,7 +65,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { tryAssembleIncrView, readLastAnchorRid, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
@@ -190,6 +190,11 @@ export async function prepareOpenai(
     let egressBootstrap = false;
     let egressArmed = false;
     let egressServedFromLog = false;
+    // #9160: where the client's fresh tail begins inside the kernel input
+    // view — seed = [0, egTailFrom) ledger bytes, tail = [egTailFrom, T)
+    // fresh client bytes. -1 = no clean boundary: the full pass runs
+    // unchanged (byte-identical to pre-#9160).
+    let egTailFrom = -1;
     // #8970: the pending req batch handle this turn's reply flushes at
     // res-done (deferred booking). Set by the recordEgressTurn deferTo
     // closures below; travels to createHandoffReply via Prepared.
@@ -471,23 +476,21 @@ export async function prepareOpenai(
                 egressBaseRows = auth.base;
                 egressBaseSeq = auth.baseSeq;
                 egressBootstrap = auth.bootstrapping;
-                if (auth.swappedCore !== null) {
-                    if (incrView !== undefined) {
-                        // #8966 incremental lane: the core is ALREADY authoritative —
-                        // seed rows are ledger bytes (rebuildCoreFromLog), the tail is
-                        // new client bytes. The armed swap's arrival-order pairing
-                        // misaligns on interleaved res rows (it drops assistant replies
-                        // and duplicates user turns; proven in tests/verify-b2.test.ts),
-                        // so skip the byte replacement — it is a no-op for an
-                        // authoritative core anyway — but mark the swap applied so the
-                        // record leg still records this turn's tail.
-                        originalMessages = msgs;
-                        egressSwapApplied = true;
-                    } else {
-                        msgs = auth.swappedCore;
-                        originalMessages = msgs;
-                        egressSwapApplied = true;
-                    }
+                // #9160 follow-up: shared swap consumption (egressSwapConsume) —
+                // derive the incremental tail boundary and apply the ledger-paired
+                // core. originalMessages = the consumed core in both branches (the
+                // pre-swap core in the #8966 incr branch, the swapped core
+                // otherwise); egressSwapApplied marks the record leg.
+                const swap = egressSwapConsume({
+                    swappedCore: auth.swappedCore, tailFrom: auth.tailFrom,
+                    incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1,
+                    msgs,
+                });
+                if (swap.consumed) {
+                    msgs = swap.msgs;
+                    originalMessages = msgs;
+                    egressSwapApplied = true;
+                    egTailFrom = swap.egTailFrom;
                 }
             }
         }
@@ -524,11 +527,13 @@ export async function prepareOpenai(
         // prefix-cache stability, so strip absorb from the loop config there.
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const absorbTools = absorbToolsFor(absorbBlock?.toolName ?? ABSORB_TOOL_NAME);
-        const absorbActive = absorbBlock?.enabled === true && shouldInject;
+        // #9151: egress-on sessions force absorb/rules OFF (growth sets retired).
+        const egMode = session.metadata["egressAuthority"] === true;
+        const absorbActive = absorbBlock?.enabled === true && shouldInject && !egMode;
         // #5765: block-lifecycle tools — one switch, off by default.
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject;
-        const rulesActive = rulesEnabled(config) && shouldInject;
+        const rulesActive = rulesEnabled(config) && shouldInject && !egMode;
         const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
         // #2432: dsh desktop's native compaction can LAND without ever
         // transiting bili — its summarizer calls ctx.llm.stream() directly,
@@ -630,7 +635,25 @@ export async function prepareOpenai(
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
+        // #9160 kernel split: on an authoritative swap the kernel only
+        // processes the client's fresh tail — the seed is ledger bytes with
+        // refs/blocks already reconstructed from the log (#9151). The global
+        // modules (prune / absorb) are skipped between folds; the decision
+        // nodes (recommend) judge on the full ledger view via ledgerView, and
+        // the protection set rides a snapshot computed on that same view (the
+        // stage-1 piggyback — no persistence). D-lane-rendered turns
+        // (snapshotRenderTailStart set) have no clean boundary: full pass,
+        // byte-identical to pre-#9160.
+        // #9160 follow-up: shared kernel pass (egressKernelPass) — the gate, the
+        // tail slice, the ledger view and the protection snapshot live in one
+        // place for all four lanes.
+        const { turn, egIncremental } = egressKernelPass({
+            core, renderMsgs, egTailFrom,
+            egressArmed, egressSwapApplied,
+            snapshotRenderTailStart: session.metadata["snapshotRenderTailStart"],
+            state: session.state, config: loopConfig, tokenCount, tokenCountSource,
+            renderTags: renderStrategy, contentStore: contentStoreOf(session),
+        });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
@@ -797,7 +820,12 @@ export async function prepareOpenai(
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
-        processedMessages = applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId);
+        // #9160: the incremental pass only processed the tail — splice the
+        // untouched ledger seed back so every downstream consumer (reasoning
+        // plan, image rescale, record diff, relay re-request rebuild) keeps
+        // seeing the FULL view, byte-identical to the full pass.
+        const kernelView = egressSpliceKernelView(renderMsgs, egTailFrom, egIncremental, turn.messages);
+        processedMessages = applyReasoningDrop(stripKernelSummaries(kernelView, turn.state), reasoningPlan, log, sessionId);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary — syncBlocks above has already
         // deactivated the blocks whose sources left the context. Skipped when
@@ -907,6 +935,14 @@ export async function prepareOpenai(
                         rebuiltMessages = reb.elements;
                         egressServedFromLog = true;
                         log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
+                    } else if (egressArmed && egressSwapApplied) {
+                        // #9160 exit control: a NULL rebuild on an authoritative
+                        // turn (log gap / out-of-scope row) is the same
+                        // ledger/outbound desync as a thrown rebuild fault — but
+                        // a null RETURN is not a throw, so the catch below never
+                        // sees it. Fail loudly (rule 0); never fall through to
+                        // the kernel-output fallback.
+                        throw new EgressInvariantFaultError(`egress-serve rebuild returned null on an authoritative turn (log gap or out-of-scope row) — refusing to serve kernel output beside the ledger`);
                     }
                 } catch (err) {
                     // #8098: the hard-assertion faults propagate (400 → the
@@ -927,12 +963,29 @@ export async function prepareOpenai(
                     if (err instanceof EgressStateCorruptError) {
                         throw err;
                     }
+                    // #9160 exit control: on an authoritative turn (ledger
+                    // bytes were the kernel input) a record/rebuild failure
+                    // must NOT fall through to the kernel-output fallback
+                    // below — the ledger and the outbound would desync, and
+                    // every incremental inference built on them fails with
+                    // it. Fail the request loudly (rule 0); the client's
+                    // retry re-attempts from the last acked boundary.
+                    if (egressArmed && egressSwapApplied) {
+                        throw err;
+                    }
                     egressServedFromLog = false;
                     log("warn", `[${sessionId}] egress-serve rebuild failed — legacy kept: ${String(err)}`);
                 }
             }
         }
         if (!egressServedFromLog) {
+            // #9160 exit control — reachable set (post-fix): egress plane
+            // OFF, title-gen, or a non-authoritative record-only turn whose
+            // log was never armed/swapped. None of those has a ledger serving
+            // as the content authority, so the kernel output IS the outbound
+            // — no desync is possible. Authoritative turns (armed+swapApplied)
+            // throw above instead of landing here: a record/rebuild fault in
+            // the catch, or a null rebuild at the serve site (review round 1).
             rebuiltMessages = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(egressMessages, (m) => isRenderedSummaryMessage(m))));
         }
         legacyCoreElements = rebuiltMessages;

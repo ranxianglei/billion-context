@@ -65,7 +65,7 @@ import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
-import { refToIndex, type CompressionState } from "acp-kernel";
+import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -156,6 +156,14 @@ export interface EgressAuthorityOutcome {
      * NOT advanced (legacy turn, or a record-only turn whose log is
      * unreadable). */
     recordCore: BiliMessage[] | null;
+    /** #9160: index into `swappedCore` where the client's fresh (unpaired)
+     * rows begin — the seed is [0, tailFrom), everything after is this
+     * turn's tail. Only set on the swap outcome, and only when the
+     * unpaired rows form a contiguous suffix (append-only steady state);
+     * -1 = interleaved (the arrival-order pairing misaligned, #8966) or
+     * nothing fresh — the lane must stay on the full pass. Absent on every
+     * non-swap outcome. */
+    tailFrom?: number;
 }
 
 /** The ONE arming rule of the authority seam — the plane is on for this
@@ -366,9 +374,7 @@ export function resolveEgressAuthority(args: {
         if (!wasReset) return { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null };
         // wasReset: fall through — the (now empty) log bootstraps from this turn.
     }
-    // The walk-back (and the truncation it performs) is for authority
-    // sessions only — a mirror log is never repaired by deleting rows.
-    const base0 = recoverEgressBase(st, sessionId, { walk: armed });
+    const base0 = recoverEgressBase(st, sessionId);
     if (base0 === null) {
         if (!armed) {
             log("error", `[${sessionId}] egress: the op log is damaged — turn not recorded (the log is not this session's authority; POST /__bili/egress/reset { sessionId } drops it)`);
@@ -496,13 +502,21 @@ export function resolveEgressAuthority(args: {
     }
     const baseCursor = new Map<string, number>();
     const swapped: BiliMessage[] = [];
+    // #9160: track where the client's fresh (unpaired) rows begin. Steady
+    // state is append-only — paired (seed) rows first, fresh rows after. A
+    // paired row AFTER the first fresh row means the arrival-order pairing
+    // misaligned (#8966): no clean seed/tail boundary — report tailFrom -1
+    // so the lane stays on the full pass instead of guessing.
+    let tailFrom = -1;
+    let tailInterleaved = false;
     for (let i = 0; i < core.length; i++) {
         const c = core[i]!;
         const k = coreKeys[i]!;
         const group = baseByKey.get(k);
-        if (!group) { swapped.push(c); continue; }
+        if (!group) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
         const occ = baseCursor.get(k) ?? 0;
-        if (occ >= group.length) { swapped.push(c); continue; }
+        if (occ >= group.length) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
+        if (tailFrom >= 0) tailInterleaved = true;
         baseCursor.set(k, occ + 1);
         const b = group[occ]!;
         // Ruling 7439-5: the served bytes follow the TABLE at every paired
@@ -513,7 +527,7 @@ export function resolveEgressAuthority(args: {
         swapped.push(b);
     }
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
-    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
+    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, tailFrom: tailInterleaved ? -1 : tailFrom };
 }
 
 /** #8921 (source-based): map the kernel's OWN emergency-truncation latch to the
@@ -525,6 +539,137 @@ export function resolveEgressAuthority(args: {
  *  such a rid BY PROVENANCE (the kernel said it clipped this row), never by
  *  inspecting the bytes. Exported so each prepare lane can pass
  *  `egressTruncationRids(session.state)` into its record call. */
+/**
+ * #9160: whether an openai-lane turn takes the incremental kernel pass. All
+ * four conjuncts are load-bearing — each direction is pinned in
+ * tests/egress-authority-ladder.test.ts:
+ *  - egressArmed && egressSwapApplied: the kernel input was ledger bytes
+ *    (authoritative); only then is a tail-only pass sound;
+ *  - egTailFrom >= 0: the swap found a contiguous fresh suffix. A fold-covered
+ *    echo (a stateless client resending a folded original) arrives unpaired
+ *    but MID-VIEW — paired ledger rows follow it, so the swap reports -1 and
+ *    the full pass (whose prune drops the echoes) stays in control. The
+ *    protected zone (preserveRecentTokens) is what guarantees folds never
+ *    cover the recent tail, so a covered echo can never form a contiguous
+ *    suffix. egTailFrom = 0 (whole view fresh) stays eligible and degenerates
+ *    to a full input;
+ *  - snapshotRenderTailStart === undefined: a D-lane render rewrote the view
+ *    with a synthetic summary anchor — no clean boundary, stay full.
+ */
+export function egressIncrementalPassEligible(args: {
+    egressArmed: boolean;
+    egressSwapApplied: boolean;
+    egTailFrom: number;
+    snapshotRenderTailStart: unknown;
+}): boolean {
+    return args.egressArmed && args.egressSwapApplied && args.egTailFrom >= 0
+        && args.snapshotRenderTailStart === undefined;
+}
+
+/** #9160 follow-up: consume a resolveEgressAuthority outcome into the lane's
+ *  swap state and derive the incremental tail boundary. ONE function shared by
+ *  all four prepare lanes — the openai lane grew the inline version first
+ *  (#9160) and anthropic/google/responses were still full-pass; this is the
+ *  shared shape so the boundary derivation cannot drift between lanes.
+ *
+ *  - swappedCore === null: no swap happened (bootstrap / probe-fail legacy /
+ *    non-armed). Nothing consumed; boundary -1 (full pass).
+ *  - incrActive (#8966): the core is ALREADY authoritative — the incremental
+ *    assembly (seed = ledger bytes, tail = fresh client bytes) replaced it
+ *    upstream, so there is nothing to byte-swap. The boundary is the seed
+ *    prefix length (incrSeedCount).
+ *  - otherwise: byte-replace the client core with the ledger-paired core
+ *    (table-wins, ruling 7439-5); the fresh rows are the contiguous unpaired
+ *    suffix the swap reported (tailFrom), -1 when the swap found them
+ *    interleaved (no contiguous suffix).
+ *
+ *  The lane assigns originalMessages = the returned msgs in BOTH consumed
+ *  branches (the pre-swap core in the incr branch, the swapped core
+ *  otherwise) and sets egressSwapApplied — identical to the pre-refactor
+ *  inline blocks. */
+export function egressSwapConsume(args: {
+    swappedCore: BiliMessage[] | null;
+    tailFrom: number | undefined;
+    incrActive: boolean;
+    incrSeedCount: number;
+    msgs: BiliMessage[];
+}): { consumed: boolean; msgs: BiliMessage[]; egTailFrom: number } {
+    if (args.swappedCore === null) return { consumed: false, msgs: args.msgs, egTailFrom: -1 };
+    if (args.incrActive) return { consumed: true, msgs: args.msgs, egTailFrom: args.incrSeedCount };
+    return { consumed: true, msgs: args.swappedCore, egTailFrom: args.tailFrom ?? -1 };
+}
+
+/** #9160: run the kernel for one turn — the incremental tail pass when the
+ *  turn is egress-authoritative with a contiguous fresh tail, the full pass
+ *  otherwise. The ONLY place the two kernel entry points are chosen; all four
+ *  prepare lanes call it so the gate, the tail slice, the ledger view and the
+ *  protection snapshot can never drift between lanes.
+ *
+ *  The incremental pass feeds the kernel ONLY the fresh tail
+ *  (renderMsgs.slice(egTailFrom)); the seed is ledger bytes whose
+ *  refs/blocks were reconstructed from the log (#9151). The global modules
+ *  (prune / absorb) are skipped between folds; the decision nodes (recommend,
+ *  sync-blocks, emergency-truncate) judge on the FULL ledger view via
+ *  ledgerView, and the protection set rides a snapshot computed on that same
+ *  view (the stage-1 piggyback — no persistence).
+ *
+ *  NOTE: this returns the RAW kernel result. The seed is NOT spliced back
+ *  here — the lane mutates turn.messages (applyAbsorbView,
+ *  attachSubagentSessions) between the kernel call and the splice point, so
+ *  the lane calls egressSpliceKernelView AFTER those mutations. */
+export function egressKernelPass(args: {
+    core: CompressionCore;
+    renderMsgs: BiliMessage[];
+    egTailFrom: number;
+    egressArmed: boolean;
+    egressSwapApplied: boolean;
+    snapshotRenderTailStart: unknown;
+    state: CompressionState;
+    config: Config;
+    tokenCount: number;
+    tokenCountSource?: "usage" | "estimate";
+    renderTags?: RenderStrategy;
+    contentStore?: MessageContentStore;
+}): { turn: ProcessTurnResult; egIncremental: boolean } {
+    const egIncremental = egressIncrementalPassEligible({
+        egressArmed: args.egressArmed,
+        egressSwapApplied: args.egressSwapApplied,
+        egTailFrom: args.egTailFrom,
+        snapshotRenderTailStart: args.snapshotRenderTailStart,
+    });
+    const turn = egIncremental
+        ? args.core.processTurnIncremental({
+            messages: args.renderMsgs.slice(args.egTailFrom),
+            ledgerView: args.renderMsgs,
+            protectedSnapshot: computeProtectedSetSnapshot(args.renderMsgs, args.config),
+            state: args.state, config: args.config, tokenCount: args.tokenCount,
+            tokenCountSource: args.tokenCountSource,
+            renderTags: args.renderTags, contentStore: args.contentStore,
+        })
+        : args.core.processTurn({
+            messages: args.renderMsgs, state: args.state, config: args.config,
+            tokenCount: args.tokenCount, tokenCountSource: args.tokenCountSource,
+            renderTags: args.renderTags, contentStore: args.contentStore,
+        });
+    return { turn, egIncremental };
+}
+
+/** #9160: splice the untouched ledger seed back in front of the kernel's tail
+ *  output so every downstream consumer (reasoning plan, image rescale, record
+ *  diff, relay re-request rebuild) keeps seeing the FULL view — byte-identical
+ *  to what the full pass would have produced. No-op (returns turnMessages
+ *  unchanged) when the turn was not the incremental pass. The lane calls this
+ *  AFTER its turn.messages mutations (applyAbsorbView, attachSubagentSessions),
+ *  passing the mutated messages. */
+export function egressSpliceKernelView(
+    renderMsgs: BiliMessage[],
+    egTailFrom: number,
+    egIncremental: boolean,
+    turnMessages: CoreMessage[],
+): CoreMessage[] {
+    return egIncremental ? [...renderMsgs.slice(0, egTailFrom), ...turnMessages] : turnMessages;
+}
+
 export function egressTruncationRids(state: CompressionState | undefined): ReadonlySet<number> {
     const rids = new Set<number>();
     for (const clip of state?.emergencyTruncateLatch ?? []) {

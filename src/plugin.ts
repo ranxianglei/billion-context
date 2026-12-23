@@ -2145,8 +2145,8 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // shorter than the rebuilt prefix -> 400 envelope_base_mismatch
             // ("prefix has N element(s) but branch has only M id-run(s)"). Seed
             // the child's stored base at the last forked row so the handshake
-            // rebuilds exactly the fork prefix (egressFlowRowsUpToRid returns the
-            // 'req' rows up to it) and the child's first turn retires the dropped
+            // rebuilds exactly the fork prefix (the 'req' rows up to
+            // it) and the child's first turn retires the dropped
             // tail — the self-heal the fork e2e describes. The fork point rid is
             // read off the aligned source id (r<rid>, the kernel-numbered flow rid);
             // a non-aligned fallback source (h_/host id) simply does not match and

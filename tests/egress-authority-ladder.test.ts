@@ -5,10 +5,10 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressFlowWalkBack, egressMaterializeState, egressStateAt, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { EgressAuthorityRejectError } from "../src/storage/egress-record.ts";
-import { egressAuthorityProbe, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
+import { egressAuthorityProbe, egressIncrementalPassEligible, egressSpliceKernelView, egressSwapConsume, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 
@@ -27,14 +27,7 @@ function open() {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid, seq) => {
-            const b = db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
-            return Number(b.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 }
@@ -385,4 +378,117 @@ test("egress-lane-io: no healthy point → hard fail + egressFlowUnreadable latc
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
     }
+});
+
+// #9160: the swap reports the fresh-tail boundary. The incremental kernel pass
+// (processTurnIncremental) feeds the kernel ONLY the tail and judges the seed
+// prefix from the ledger view — the boundary is the first index the swap could
+// not pair with a ledger row. A contiguous suffix reports that index; a pure
+// echo (nothing fresh) and an interleaved insert (no contiguous suffix) report
+// -1, keeping the full pass.
+test("egress-lane-io: the swap reports a contiguous fresh-tail boundary (#9160)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        // turn 1 (bootstrap): the bootstrap branch carries no boundary.
+        const c1 = [M("m1", "alpha"), M("m2", "beta")];
+        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
+        assert.equal(a1.bootstrapping, true);
+        assert.equal(a1.tailFrom, undefined, "the bootstrap branch carries no boundary");
+        recordOutcome(H.store, S, a1);
+        // turn 2: echo both rows and append a fresh tail — a contiguous suffix.
+        const c2 = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma"), M("m4", "delta")];
+        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
+        assert.ok(a2.swappedCore !== null, "the echo plus a fresh tail swaps");
+        assert.equal(a2.tailFrom, 2, "the boundary is the first unpaired index");
+        recordOutcome(H.store, S, a2);
+        // turn 3: a pure echo — nothing fresh, the full pass stays.
+        const c3 = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma"), M("m4", "delta")];
+        const a3 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c3, log: quiet, armed: true });
+        assert.ok(a3.swappedCore !== null);
+        assert.equal(a3.tailFrom, -1, "a pure echo has no fresh tail");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+test("egress-lane-io: an interleaved insert has no contiguous suffix — boundary -1 (#9160)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        // turn 1 (bootstrap): a user row and a tool row — two structural groups.
+        const c1 = [M("u1", "alpha"), toolMsg("", "toolA")];
+        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
+        assert.equal(a1.bootstrapping, true);
+        recordOutcome(H.store, S, a1);
+        // turn 2: echo u1, INSERT a fresh user row BEFORE the echoed tool row —
+        // the user group exhausts (the insert is unpaired) but the tool group
+        // still pairs after it: no contiguous suffix, the full pass stays.
+        const c2 = [M("u1", "alpha"), M("u2", "beta"), toolMsg("", "toolA")];
+        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
+        assert.ok(a2.swappedCore !== null, "the interleaved echo still swaps (paired slots serve the log bytes)");
+        assert.equal(a2.tailFrom, -1, "a paired row after the first unpaired row means no contiguous suffix");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+// #9160: the incremental-pass gate. Every conjunct is load-bearing — the
+// positive direction proves an armed+swapped+contiguous turn is eligible, the
+// negative directions prove each single conjunct flipping it off keeps the full
+// pass. egTailFrom=0 (whole view fresh) stays eligible and degenerates to a
+// full input.
+test("egress-lane-io: the incremental-pass gate — every conjunct load-bearing, both directions (#9160)", () => {
+    const base = { egressArmed: true, egressSwapApplied: true, egTailFrom: 2, snapshotRenderTailStart: undefined };
+    // positive: armed + swapped + contiguous boundary + no D-lane render.
+    assert.equal(egressIncrementalPassEligible(base), true, "the happy path is eligible");
+    // negative — each conjunct alone flips it off:
+    assert.equal(egressIncrementalPassEligible({ ...base, egressArmed: false }), false, "unarmed stays full");
+    assert.equal(egressIncrementalPassEligible({ ...base, egressSwapApplied: false }), false, "no swap stays full");
+    assert.equal(egressIncrementalPassEligible({ ...base, egTailFrom: -1 }), false, "interleaved / pure echo stays full");
+    assert.equal(egressIncrementalPassEligible({ ...base, snapshotRenderTailStart: 3 }), false, "D-lane render stays full");
+    // degenerate boundary: the whole view is fresh (tailFrom 0) — eligible.
+    assert.equal(egressIncrementalPassEligible({ ...base, egTailFrom: 0 }), true, "a whole-view-fresh tail is eligible");
+});
+
+// #9160 follow-up: the shared swap-consumption + splice helpers that all four
+// lanes now route through. The swap has three outcomes (no swap / incremental
+// core / full byte-swap); the splice reattaches the untouched ledger seed.
+test("egressSwapConsume: all three branches (#9160)", () => {
+    const seed = M("u1", "seed-1");
+    const tail = M("u2", "tail-2");
+    // (a) no swapped core (null) → not consumed, tail boundary -1.
+    const noSwap = egressSwapConsume({ swappedCore: null, tailFrom: 1, incrActive: false, incrSeedCount: 1, msgs: [seed, tail] });
+    assert.equal(noSwap.consumed, false);
+    assert.equal(noSwap.egTailFrom, -1);
+    assert.equal(noSwap.msgs.length, 2, "msgs echoed unchanged when there is no swap");
+    // (b) incremental core active → msgs kept as-is, boundary = seedCount.
+    const incr = egressSwapConsume({ swappedCore: [seed, tail], tailFrom: undefined, incrActive: true, incrSeedCount: 1, msgs: [seed, tail] });
+    assert.equal(incr.consumed, true);
+    assert.equal(incr.egTailFrom, 1, "the seed prefix length is the tail boundary");
+    assert.equal(incr.msgs.length, 2, "the core is already authoritative — no byte replacement");
+    // (c) full byte-swap → msgs replaced by swappedCore, boundary = tailFrom.
+    const swapped = egressSwapConsume({ swappedCore: [tail], tailFrom: 1, incrActive: false, incrSeedCount: -1, msgs: [seed, tail] });
+    assert.equal(swapped.consumed, true);
+    assert.equal(swapped.egTailFrom, 1);
+    assert.equal(swapped.msgs.length, 1, "the core replaces the bytes on a full swap");
+    assert.equal(swapped.msgs[0].id, "u2", "swappedCore is the consumed core");
+    // tailFrom undefined on a byte-swap degrades to -1 (full pass).
+    const noBoundary = egressSwapConsume({ swappedCore: [tail], tailFrom: undefined, incrActive: false, incrSeedCount: -1, msgs: [seed, tail] });
+    assert.equal(noBoundary.egTailFrom, -1);
+});
+
+test("egressSpliceKernelView: reattaches the untouched seed only when incremental (#9160)", () => {
+    const renderMsgs = [M("u1", "seed-1"), M("u2", "seed-2"), M("u3", "tail-3")];
+    const turnMessages = [M("u3-out", "tail-3 processed")];
+    // incremental: seed prefix [0,2) + the kernel's tail output.
+    const spliced = egressSpliceKernelView(renderMsgs, 2, true, turnMessages);
+    assert.equal(spliced.length, 3);
+    assert.equal(spliced[0].id, "u1");
+    assert.equal(spliced[1].id, "u2");
+    assert.equal(spliced[2].id, "u3-out", "the tail slot carries the kernel output");
+    // non-incremental: the kernel output passes through untouched.
+    assert.equal(egressSpliceKernelView(renderMsgs, 2, false, turnMessages), turnMessages);
 });

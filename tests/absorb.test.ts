@@ -100,6 +100,21 @@ test("effectiveAbsorbConfig: session metadata wins over fallback", () => {
     assert.equal(eff?.enabled, false);
 });
 
+test("#9151: egress-on forces absorb off at the source predicate (absorbed field is retired)", () => {
+    const on: Config = { ...defaultConfig(200000), absorb: { ...DEFAULT_ABSORB_CONFIG, enabled: true } };
+    const session = makeSession();
+    storeEffectiveAbsorb(session, on);
+    assert.equal(effectiveAbsorbConfig(session, on)?.enabled, true, "sanity: enabled when the session is not egress-on");
+    // egress-on retires the absorbed field, so the feature must read disabled no
+    // matter what was stamped — otherwise a hallucinated acp_absorb populates
+    // state.absorbed, the retirement drops it on cold load, and the unconditional
+    // view-hide resurrects the pair mid-history (the cache-break class #9151 removes).
+    session.metadata["egressAuthority"] = true;
+    assert.equal(effectiveAbsorbConfig(session, on), undefined, "egress-on: effectiveAbsorbConfig returns undefined");
+    assert.equal(isProxyToolFor("absorb", session, on), false, "egress-on: absorb tool is not proxied");
+    assert.equal(isProxyToolFor("acp_absorb", session, { ...on, absorb: { ...DEFAULT_ABSORB_CONFIG, enabled: true, toolName: "acp_absorb" } }), false, "egress-on: renamed absorb tool is not proxied");
+});
+
 test("executeAbsorb: success records absorption, credits net exactly once", () => {
     const { turn, config, refFor } = makeTurn();
     const ref = refFor("t-res");

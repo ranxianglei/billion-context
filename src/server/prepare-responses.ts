@@ -57,7 +57,7 @@ import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, 
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { pluginAgentHeader } from "../plugin.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { EgressFullTableLoadError } from "../storage/egress-state.js";
@@ -336,6 +336,9 @@ export async function prepareResponses(
         // ledger's authoritative bytes, so prefix churn on the wire is
         // irrelevant — only the rid anchor and the decoded tail matter.
         let egressIncrActive = false;
+        // #9160: the incremental view's seed prefix length (tail boundary); -1 =
+        // unknown (incrView is block-scoped, hoisted here for the swap block).
+        let egressIncrSeedCount = -1;
         if (incrHit !== undefined) {
             const incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
@@ -358,6 +361,7 @@ export async function prepareResponses(
                     parsed = { ...parsed, input: newInput } as unknown as ResponsesRequestBody;
                     inboundMessageCount = prefix.length + incrView.tailCount;
                     egressIncrActive = true;
+                    egressIncrSeedCount = incrView.seedCount;
                 } catch (err) {
                     // #8966: the incremental path is engaged, so a wire-rebuild
                     // failure is a hard error — throw, NOT a silent full-parse
@@ -494,6 +498,9 @@ export async function prepareResponses(
         const egressSide = isCompactionTrigger || egressTinyBudget(parsed);
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
+        // #9160: index into the swapped core where the fresh tail begins (-1 =
+        // no clean boundary: full pass, byte-identical to pre-#9160).
+        let egTailFrom = -1;
         if (!egressSide && egressPlaneGateOn()) {
             // One egress seam for every lane (#8964): plugin AND anonymous
             // proxy/idle alike arm it; only internal-fallback lanes (memory /
@@ -511,20 +518,19 @@ export async function prepareResponses(
             if (st) {
                 egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
                 if (egressArmed && egressAuth.swappedCore !== null) {
-                    if (egressIncrActive) {
-                        // #8966 incremental lane: core already authoritative (seed =
-                        // ledger bytes, tail = new client bytes). The armed swap's
-                        // arrival-order pairing misaligns on interleaved res rows
-                        // (drops assistant replies, duplicates user turns; see
-                        // tests/verify-b2.test.ts), so skip byte replacement — a no-op
-                        // for an authoritative core — but mark applied so the record
-                        // leg still records this turn's tail.
+                    // #9160 follow-up: shared swap consumption (egressSwapConsume) —
+                    // derive the incremental tail boundary; originalMessages = the
+                    // consumed core in both branches.
+                    const swap = egressSwapConsume({
+                        swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom,
+                        incrActive: egressIncrActive, incrSeedCount: egressIncrSeedCount,
+                        msgs,
+                    });
+                    if (swap.consumed) {
+                        msgs = swap.msgs;
                         originalMessages = msgs;
                         egressSwapApplied = true;
-                    } else {
-                        msgs = egressAuth.swappedCore;
-                        originalMessages = msgs;
-                        egressSwapApplied = true;
+                        egTailFrom = swap.egTailFrom;
                     }
                 }
             }
@@ -558,12 +564,14 @@ export async function prepareResponses(
         // so strip absorb from the loop config there (both modes).
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const absorbTools = absorbToolsFor(absorbBlock?.toolName ?? ABSORB_TOOL_NAME);
-        const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !responsesTextProtocol;
+        // #9151: egress-on sessions force absorb/rules OFF (growth sets retired).
+        const egMode = session.metadata["egressAuthority"] === true;
+        const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !responsesTextProtocol && !egMode;
         // #5765: block ops ride the hybrid function lane too (text protocol
         // included — unlike absorb they ARE function tools there).
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
-        const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !responsesTextProtocol;
+        const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !responsesTextProtocol && !egMode;
         const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
         // #2372/#2432: LOCAL auto-compaction — the client compacts on its own
         // and the call never transits the proxy; the first the proxy hears of
@@ -652,7 +660,16 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags, contentStore: contentStoreOf(session) });
+        // #9160 follow-up: shared kernel pass (egressKernelPass) — the gate, the
+        // tail slice, the ledger view and the protection snapshot live in one
+        // place for all four lanes.
+        const { turn, egIncremental } = egressKernelPass({
+            core, renderMsgs, egTailFrom,
+            egressArmed, egressSwapApplied,
+            snapshotRenderTailStart: session.metadata["snapshotRenderTailStart"],
+            state: session.state, config: loopConfig, tokenCount, tokenCountSource,
+            renderTags, contentStore: contentStoreOf(session),
+        });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
@@ -755,7 +772,10 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // OUTPUT (processedMessages / laneCore) feeds the wire only. Separators are
         // therefore never GENERATED into the recorded body, not stripped after the
         // fact. (src/turn-separator.ts OUTBOUND-ONLY contract.)
-        const coreForRecord = applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId);
+        // #9160: splice the untouched ledger seed back so downstream consumers
+        // keep seeing the FULL view (byte-identical to the full pass).
+        const kernelView = egressSpliceKernelView(renderMsgs, egTailFrom, egIncremental, turn.messages);
+        const coreForRecord = applyReasoningDrop(stripKernelSummaries(kernelView, turn.state), reasoningPlan, log, sessionId);
         const ordered = repairResponsesAssistantOrdering(coreForRecord, originalMessages);
         processedMessages = ordered.messages;
         separatorSlots = ordered.slots;

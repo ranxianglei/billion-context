@@ -46,7 +46,7 @@ import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { injectGoogleTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
@@ -285,6 +285,9 @@ export async function prepareGoogle(
         // flow → hard fail (reject), never a silent legacy run.
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
+        // #9160: index into the swapped core where the fresh tail begins (-1 =
+        // no clean boundary: full pass, byte-identical to pre-#9160).
+        let egTailFrom = -1;
         if (!isTitleGen && egressPlaneGateOn()) {
             // One egress seam for every lane (#8964): plugin AND anonymous
             // proxy/idle alike arm it; only internal-fallback lanes (memory /
@@ -302,20 +305,19 @@ export async function prepareGoogle(
             if (st) {
                 egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
                 if (egressArmed && egressAuth.swappedCore !== null) {
-                    if (incrView !== undefined) {
-                        // #8966 incremental lane: core already authoritative (seed =
-                        // ledger bytes, tail = new client bytes). The armed swap's
-                        // arrival-order pairing misaligns on interleaved res rows
-                        // (drops assistant replies, duplicates user turns; see
-                        // tests/verify-b2.test.ts), so skip byte replacement — a no-op
-                        // for an authoritative core — but mark applied so the record
-                        // leg still records this turn's tail.
+                    // #9160 follow-up: shared swap consumption (egressSwapConsume) —
+                    // derive the incremental tail boundary; originalMessages = the
+                    // consumed core in both branches.
+                    const swap = egressSwapConsume({
+                        swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom,
+                        incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1,
+                        msgs,
+                    });
+                    if (swap.consumed) {
+                        msgs = swap.msgs;
                         originalMessages = msgs;
                         egressSwapApplied = true;
-                    } else {
-                        msgs = egressAuth.swappedCore;
-                        originalMessages = msgs;
-                        egressSwapApplied = true;
+                        egTailFrom = swap.egTailFrom;
                     }
                 }
             }
@@ -344,14 +346,16 @@ export async function prepareGoogle(
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const absorbTools = absorbToolsFor(absorbBlock?.toolName ?? ABSORB_TOOL_NAME);
-        const absorbActive = absorbBlock?.enabled === true && shouldInject;
+        // #9151: egress-on sessions force absorb/rules OFF (growth sets retired).
+        const egMode = session.metadata["egressAuthority"] === true;
+        const absorbActive = absorbBlock?.enabled === true && shouldInject && !egMode;
         // #5765: block-lifecycle tools — one switch, off by default.
         const blockOps = blockOpsTools();
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject;
         // acp_rule has no processTurn side effect (no markers/instructions are
         // ever injected into messages), so unlike absorb it needs no loop-
         // config stripping — only tool availability matters.
-        const rulesActive = rulesEnabled(config) && shouldInject;
+        const rulesActive = rulesEnabled(config) && shouldInject && !egMode;
         const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
         // #2432/#2658: same post-landing recovery as the openai/responses/
         // anthropic lanes — dsh desktop's native compaction can land without
@@ -403,7 +407,16 @@ export async function prepareGoogle(
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
+        // #9160 follow-up: shared kernel pass (egressKernelPass) — the gate, the
+        // tail slice, the ledger view and the protection snapshot live in one
+        // place for all four lanes.
+        const { turn, egIncremental } = egressKernelPass({
+            core, renderMsgs, egTailFrom,
+            egressArmed, egressSwapApplied,
+            snapshotRenderTailStart: session.metadata["snapshotRenderTailStart"],
+            state: session.state, config: loopConfig, tokenCount, tokenCountSource,
+            renderTags: renderStrategy, contentStore: contentStoreOf(session),
+        });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
@@ -495,7 +508,10 @@ export async function prepareGoogle(
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
-        processedMessages = stripKernelSummaries(turn.messages, turn.state);
+        // #9160: splice the untouched ledger seed back so downstream consumers
+        // keep seeing the FULL view (byte-identical to the full pass).
+        const kernelView = egressSpliceKernelView(renderMsgs, egTailFrom, egIncremental, turn.messages);
+        processedMessages = stripKernelSummaries(kernelView, turn.state);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary — syncBlocks above has already
         // deactivated the blocks whose sources left the context.

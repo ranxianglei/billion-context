@@ -29,19 +29,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import {
-    egressAppendTurn,
-    egressStateRead,
-    egressStateAt,
-    egressRowHighWater,
-    egressMaterializeState,
-    egressFlowWalkBack,
-} from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, egressRowHighWater } from "../src/storage/egress-state.ts";
 import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import {
     egressBlockAppend,
     egressBlockView,
-    egressBlockReplay,
     buildEgressBlockSnapshots,
     diffBlockSet,
     rebuildEgressKstateOverlay,
@@ -74,15 +66,8 @@ function open(): Harness {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => egressRowHighWater(db, sid),
-        egressStateTruncateAfter: (sid, seq) => {
-            const b = db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
-            return Number(b.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
         egressBlockView: (sid) => egressBlockView(db, sid),
         egressBlockAppendOps: (sid, ops, kstateJson, nowMs) => egressBlockAppend(db, sid, ops, kstateJson, nowMs),
         egressAppendFold: (sid, ops, baseSeq, nowMs, block) => egressAppendFoldTurn(db, sid, ops, nowMs, { baseSeq }, block),
@@ -100,8 +85,6 @@ const blockFlowCount = (db: Harness["db"], sid: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_block_flow WHERE session_id = ?").get(sid) as { n: number }).n);
 const blockUCount = (db: Harness["db"], sid: string, blockId: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_block_flow WHERE session_id = ? AND block_id = ? AND row_type = 'U'").get(sid, blockId) as { n: number }).n);
-const blockMaxSeq = (db: Harness["db"], sid: string) =>
-    Number((db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(sid) as { mx: number }).mx);
 
 /** A kernel block with the behavioral fields the curated snapshot used to
  *  drop — compressCallId (#4311 skip), topic, generation ("young"|"old"),
@@ -156,11 +139,11 @@ function turn(
     });
 }
 
-/** Simulate a restart: replay the block flow + rebuild the kstate overlay
+/** Simulate a restart: read the block load source (#9143 — materialized
+ *  table + bounded residual point query) + rebuild the kstate overlay
  *  (exactly what shadow.ts viewFor does on load for an egress-on session). */
 function restart(H: Harness, sid: string): { blocks: Array<Record<string, unknown>>; overlay: Record<string, unknown> } {
-    const replay = egressBlockReplay(H.db, sid, blockMaxSeq(H.db, sid));
-    const overlay = rebuildEgressKstateOverlay(replay, H.store.egressStateView(sid));
+    const overlay = rebuildEgressKstateOverlay(egressBlockView(H.db, sid), H.store.egressStateView(sid));
     return { blocks: (overlay.blocks ?? []) as Array<Record<string, unknown>>, overlay };
 }
 
@@ -262,7 +245,7 @@ test("#8312-R3: a pre-#8312 row (no `block` field) still reads without throwing 
                 generation: null,
             },
         };
-        egressBlockAppend(H.db, S, [legacy], JSON.stringify({ blocks: [] }), now);
+        egressBlockAppend(H.db, S, [legacy], null, now);
         // Replay + rebuild must not throw; the legacy curated path fills in.
         const { blocks } = restart(H, S);
         assert.equal(blocks.length, 1, "the legacy row rebuilds");
@@ -311,7 +294,7 @@ test("#9120-R1: a pre-#9120 row (startSeq/endSeq span, no coveredRanges) reads v
                 generation: null,
             },
         } as unknown as EgressBlockOp;
-        egressBlockAppend(H.db, S, [legacy], JSON.stringify({ blocks: [] }), now);
+        egressBlockAppend(H.db, S, [legacy], null, now);
         const { blocks } = restart(H, S);
         assert.equal(blocks.length, 1, "the legacy-span row rebuilds");
         assert.deepEqual(blocks[0].coveredRanges, [{ start: 1, end: 2 }], "the old single span lifts into the multi-interval form");
@@ -353,7 +336,7 @@ test("#9120-R2: an unproven legacy row (startSeq/endSeq 0/0, no coveredRanges) r
                 generation: null,
             },
         } as unknown as EgressBlockOp;
-        egressBlockAppend(H.db, S, [unproven], JSON.stringify({ blocks: [] }), now);
+        egressBlockAppend(H.db, S, [unproven], null, now);
         const { blocks } = restart(H, S);
         assert.equal(blocks.length, 1, "the unproven row rebuilds");
         assert.deepEqual(blocks[0].coveredRanges, [], "0/0 reads as [] — no phantom coverage claim");
