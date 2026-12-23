@@ -149,6 +149,15 @@ function loadJimp(): Promise<JimpModule | null> {
     return jimpLoad;
 }
 
+/** True when any pixel in an RGBA bitmap has alpha < 255. Transparent PNGs
+ *  must stay PNG so alpha channels are never destroyed by JPEG transcoding. */
+function hasNonOpaqueAlpha(data: Uint8Array | Buffer): boolean {
+    for (let i = 3; i < data.length; i += 4) {
+        if (data[i]! < 255) return true;
+    }
+    return false;
+}
+
 async function doRescale(mime: RescaledMime, b64: string, origBytes: number, maxDim: number): Promise<RescaledImage | null> {
     try {
         const mod = await loadJimp();
@@ -163,10 +172,31 @@ async function doRescale(mime: RescaledMime, b64: string, origBytes: number, max
         const tw = Math.max(1, Math.round(ow * scale));
         const th = Math.max(1, Math.round(oh * scale));
         if (tw !== ow || th !== oh) await img.resize({ w: tw, h: th });
-        const out = mime === "image/jpeg"
+
+        // Try same-format encode first so flat/uncompressed PNGs stay lossless
+        // and pixel-exact (#7146). When an opaque PNG is photographic/3D-rendered
+        // (so lossless PNG fails KEEP_RATIO or stays heavy >200 KiB while JPEG
+        // halves it further), transcode to JPEG q=80; originals remain lossless
+        // on disk for acp_read_original_image. Transparent PNGs never lose alpha.
+        const sameBuf = mime === "image/jpeg"
             ? await img.getBuffer("image/jpeg", { quality: JPEG_QUALITY })
             : await img.getBuffer(mime);
-        if (out.length >= origBytes * KEEP_RATIO) return null;
+        const sameWins = sameBuf.length < origBytes * KEEP_RATIO;
+        let out: Buffer | null = sameWins ? sameBuf : null;
+        let outMime: RescaledMime = mime;
+        if (mime === "image/png" && !hasNonOpaqueAlpha(img.bitmap.data)) {
+            const needJpegFallback = !sameWins || sameBuf.length > 200 * 1024;
+            if (needJpegFallback) {
+                const jpegBuf = await img.getBuffer("image/jpeg", { quality: JPEG_QUALITY });
+                const beatsOriginal = jpegBuf.length < origBytes * KEEP_RATIO;
+                const beatsSame = !sameWins || jpegBuf.length < sameBuf.length * 0.5;
+                if (beatsOriginal && beatsSame) {
+                    out = jpegBuf;
+                    outMime = "image/jpeg";
+                }
+            }
+        }
+        if (out === null) return null;
         return {
             base64: out.toString("base64"),
             width: tw,
@@ -175,7 +205,7 @@ async function doRescale(mime: RescaledMime, b64: string, origBytes: number, max
             origHeight: oh,
             origBytes,
             newBytes: out.length,
-            mime,
+            mime: outMime,
             fresh: true,
         };
     } catch {
@@ -321,7 +351,7 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
         if (!r) return undefined;
         const ref = refFor(ctx.session, m.id);
         logCompression(ctx, ref, r);
-        const copy: BiliMessage = { ...m, rawAnthropicBlock: { ...block, source: { ...src, data: r.base64 } } };
+        const copy: BiliMessage = { ...m, rawAnthropicBlock: { ...block, source: { ...src, media_type: r.mime, data: r.base64 } } };
         // The codec drops m.text ("[image]") when rawAnthropicBlock is set, so
         // the annotation rides a SEPARATE adjacent core message: same role →
         // coreToAnthropic merges both into one wire message [image, text].
@@ -342,7 +372,7 @@ async function rescaleAnthropic(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMe
                     if (r) {
                         any = true;
                         logCompression(ctx, ref, r);
-                        changed.push({ ...p, source: { ...src, data: r.base64 } });
+                        changed.push({ ...p, source: { ...src, media_type: r.mime, data: r.base64 } });
                         changed.push({ type: "text", text: noteFor(ctx, ref, r) });
                         continue;
                     }
@@ -373,7 +403,7 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
                         if (r) {
                             any = true;
                             logCompression(ctx, ref, r);
-                            changed.push({ ...p, image_url: { ...(asPart(p.image_url) ?? {}), url: `data:${d.mediaType};base64,${r.base64}` } });
+                            changed.push({ ...p, image_url: { ...(asPart(p.image_url) ?? {}), url: `data:${r.mime};base64,${r.base64}` } });
                             changed.push({ type: "text", text: noteFor(ctx, ref, r) });
                             continue;
                         }
@@ -401,7 +431,7 @@ async function rescaleOpenaiParts(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
         const copy: BiliMessage = {
             ...m,
             rawOpenaiContentParts: [
-                { ...p, image_url: { ...(asPart(p.image_url) ?? {}), url: `data:${d.mediaType};base64,${r.base64}` } },
+                { ...p, image_url: { ...(asPart(p.image_url) ?? {}), url: `data:${r.mime};base64,${r.base64}` } },
                 { type: "text", text: noteFor(ctx, ref, r) },
             ],
         };
@@ -428,7 +458,7 @@ async function rescaleGoogle(m: BiliMessage, ctx: RescaleCtx): Promise<BiliMessa
             if (r) {
                 any = true;
                 logCompression(ctx, ref, r);
-                changed.push({ ...p, inlineData: { ...inline, data: r.base64 } });
+                changed.push({ ...p, inlineData: { ...inline, mimeType: r.mime, data: r.base64 } });
                 notes.push(noteFor(ctx, ref, r));
                 continue;
             }
@@ -463,7 +493,7 @@ async function rescaleResponsesItem(m: BiliMessage, ctx: RescaleCtx): Promise<Bi
                 if (r) {
                     if (!first) first = r;
                     logCompression(ctx, ref, r);
-                    changed.push({ ...p, image_url: `data:${d.mediaType};base64,${r.base64}` });
+                    changed.push({ ...p, image_url: `data:${r.mime};base64,${r.base64}` });
                     // NO note part inside the item: coreToResponses' verbatim
                     // condition compares the item's display text against
                     // m.text — an inserted text part breaks the round-trip and
@@ -490,7 +520,7 @@ async function rescaleBareSidecar(m: BiliMessage, ctx: RescaleCtx): Promise<Bili
     logCompression(ctx, ref, r);
     const note = noteFor(ctx, ref, r);
     const text = (m.text ?? "") + ((m.text ?? "").length > 0 ? "\n\n" : "") + note;
-    return [{ ...m, imageBase64: r.base64, text }];
+    return [{ ...m, imageMediaType: r.mime, imageBase64: r.base64, text }];
 }
 
 /** The shared egress pass: walks the generic message structure once and
@@ -604,7 +634,7 @@ export async function applyImageRescaleItems(items: unknown[], ctx: RescaleCtx):
                             any = true;
                             const ref = await refForItemBytes(ctx.session, d.mediaType, d.base64);
                             logCompression(ctx, ref, r);
-                            changed.push({ ...p, image_url: `data:${d.mediaType};base64,${r.base64}` });
+                            changed.push({ ...p, image_url: `data:${r.mime};base64,${r.base64}` });
                             changed.push({ type: "input_text", text: noteFor(ctx, ref, r) });
                             continue;
                         }
