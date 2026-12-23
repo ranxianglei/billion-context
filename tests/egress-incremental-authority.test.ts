@@ -71,7 +71,7 @@ function buildIncrementalCore(view: ReturnType<EgressOpLogStore["egressStateView
 
 import assert from "node:assert/strict";
 
-test("incremental core: the armed swap WOULD corrupt it (latent bug, justifies bypass)", () => {
+test("incremental core: the armed swap preserves roles when biliStructKeys isolates user vs assistant (#9138)", () => {
     const H = open();
     const sessionId = "incr-swap-corrupt";
     const session = { metadata: {} } as unknown as Session;
@@ -85,9 +85,9 @@ test("incremental core: the armed swap WOULD corrupt it (latent bug, justifies b
         // leading tag to compare message bodies.
         const stripLead = (t: string): string => t.replace(/^<acp\b[^>]*>[^<]*<\/acp>\n/, "");
         const texts = swapped.map((m) => stripLead(m.text ?? ""));
-        // The misalignment drops the assistant reply a1 and duplicates u2.
-        assert.ok(!texts.includes("a1"), `swap drops assistant reply a1 (got ${JSON.stringify(texts)})`);
-        assert.equal(texts.filter((t) => t === "u2").length, 2, `swap duplicates user turn u2 (got ${JSON.stringify(texts)})`);
+        // #9138: role-isolated biliStructKeys pairs user rows with user base rows
+        // and leaves assistant res rows untouched — no dropped a1, no duplicated u2.
+        assert.deepEqual(texts, ["u1", "a1", "u2", "a2", "u3"], `swap must preserve roles without dropping a1 or duplicating u2 (got ${JSON.stringify(texts)})`);
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
