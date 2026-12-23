@@ -65,7 +65,7 @@ interface EgressRecordSourceMsg {
     text?: unknown;
 }
 import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../storage/egress-serve.js";
-import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids } from "./egress-lane-io.js";
+import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressIncrementalPassEligible } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { tryAssembleIncrView, readLastAnchorRid, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
@@ -655,8 +655,10 @@ export async function prepareOpenai(
         // stage-1 piggyback — no persistence). D-lane-rendered turns
         // (snapshotRenderTailStart set) have no clean boundary: full pass,
         // byte-identical to pre-#9160.
-        const egIncremental = egressArmed && egressSwapApplied && egTailFrom >= 0
-            && session.metadata["snapshotRenderTailStart"] === undefined;
+        const egIncremental = egressIncrementalPassEligible({
+            egressArmed, egressSwapApplied, egTailFrom,
+            snapshotRenderTailStart: session.metadata["snapshotRenderTailStart"],
+        });
         const turn = egIncremental
             ? core.processTurnIncremental({
                 messages: renderMsgs.slice(egTailFrom),
@@ -947,6 +949,14 @@ export async function prepareOpenai(
                         rebuiltMessages = reb.elements;
                         egressServedFromLog = true;
                         log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
+                    } else if (egressArmed && egressSwapApplied) {
+                        // #9160 exit control: a NULL rebuild on an authoritative
+                        // turn (log gap / out-of-scope row) is the same
+                        // ledger/outbound desync as a thrown rebuild fault — but
+                        // a null RETURN is not a throw, so the catch below never
+                        // sees it. Fail loudly (rule 0); never fall through to
+                        // the kernel-output fallback.
+                        throw new EgressInvariantFaultError(`egress-serve rebuild returned null on an authoritative turn (log gap or out-of-scope row) — refusing to serve kernel output beside the ledger`);
                     }
                 } catch (err) {
                     // #8098: the hard-assertion faults propagate (400 → the
@@ -988,7 +998,8 @@ export async function prepareOpenai(
             // log was never armed/swapped. None of those has a ledger serving
             // as the content authority, so the kernel output IS the outbound
             // — no desync is possible. Authoritative turns (armed+swapApplied)
-            // throw in the catch above instead of landing here.
+            // throw above instead of landing here: a record/rebuild fault in
+            // the catch, or a null rebuild at the serve site (review round 1).
             rebuiltMessages = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(egressMessages, (m) => isRenderedSummaryMessage(m))));
         }
         legacyCoreElements = rebuiltMessages;

@@ -8,7 +8,7 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { EgressAuthorityRejectError } from "../src/storage/egress-record.ts";
-import { egressAuthorityProbe, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
+import { egressAuthorityProbe, egressIncrementalPassEligible, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 
@@ -433,4 +433,22 @@ test("egress-lane-io: an interleaved insert has no contiguous suffix — boundar
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
     }
+});
+
+// #9160: the incremental-pass gate. Every conjunct is load-bearing — the
+// positive direction proves an armed+swapped+contiguous turn is eligible, the
+// negative directions prove each single conjunct flipping it off keeps the full
+// pass. egTailFrom=0 (whole view fresh) stays eligible and degenerates to a
+// full input.
+test("egress-lane-io: the incremental-pass gate — every conjunct load-bearing, both directions (#9160)", () => {
+    const base = { egressArmed: true, egressSwapApplied: true, egTailFrom: 2, snapshotRenderTailStart: undefined };
+    // positive: armed + swapped + contiguous boundary + no D-lane render.
+    assert.equal(egressIncrementalPassEligible(base), true, "the happy path is eligible");
+    // negative — each conjunct alone flips it off:
+    assert.equal(egressIncrementalPassEligible({ ...base, egressArmed: false }), false, "unarmed stays full");
+    assert.equal(egressIncrementalPassEligible({ ...base, egressSwapApplied: false }), false, "no swap stays full");
+    assert.equal(egressIncrementalPassEligible({ ...base, egTailFrom: -1 }), false, "interleaved / pure echo stays full");
+    assert.equal(egressIncrementalPassEligible({ ...base, snapshotRenderTailStart: 3 }), false, "D-lane render stays full");
+    // degenerate boundary: the whole view is fresh (tailFrom 0) — eligible.
+    assert.equal(egressIncrementalPassEligible({ ...base, egTailFrom: 0 }), true, "a whole-view-fresh tail is eligible");
 });
