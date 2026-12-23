@@ -48,7 +48,7 @@
  */
 
 import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
-import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateResidual, serializeKstateConstants, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
+import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
 import { log as loggerLog } from "../logger.js";
@@ -1703,9 +1703,11 @@ function computeFoldBlockPlan(
     const current = buildEgressBlockSnapshots(ledger, prev);
     const ops = diffBlockSet(prev, current);
     if (ops.length === 0) return null;
-    // #9151: the sidecar is the EMPTY object (the block table is pure history);
-    // the 6 bounded kernel CONSTANTS ride the fold transaction's session_ext
-    // write instead (atomic with the fold — see egress-fold.ts).
+    // #9151 follow-up: the block-table kstate_json column is a WRITE-ONLY
+    // historical snapshot (owner ruling) — serialize the full kernel residual
+    // onto it. The 6 bounded CONSTANTS ALSO ride the fold transaction's
+    // session_ext write (atomic with the fold — see egress-fold.ts); the cold
+    // rebuild reads session_ext, never this sidecar.
     return { ops, kstateJson: serializeKstateResidual(ledger.state), constants: serializeKstateConstants(ledger.state) };
 }
 

@@ -138,7 +138,7 @@ test("#8312-1: the fold write is atomic — message batch and block batch land t
         const next = buildEgressViewRows([M("a1", "alpha"), M("b1", "bravo")], "SYS");
         const ops = diffEgressView([], next, 0);
         assert.ok(ops.length >= 2);
-        const stamped = egressAppendFoldTurn(H.db, S, ops, now, { baseSeq: 0 }, { ops: [{ type: "I", blockId: "b1", snapshot: snap() }], kstateJson: JSON.stringify({ blocks: [] }) });
+        const stamped = egressAppendFoldTurn(H.db, S, ops, now, { baseSeq: 0 }, { ops: [{ type: "I", blockId: "b1", snapshot: snap() }] });
         // message plane landed
         assert.equal(flowCount(H.db, S), ops.length, "every flow op landed");
         assert.equal(stateCount(H.db, S), stamped.length, "the materialized view matches the stamped rows");
@@ -165,7 +165,7 @@ test("#8312-2: a corrupt block batch rolls the WHOLE fold back — the message b
         // D on a missing block = the corrupt-batch shape egressBlockAppendBody
         // rejects during validation (before any write inside the transaction).
         assert.throws(
-            () => egressAppendFoldTurn(H.db, S, ops, now, { baseSeq: 0 }, { ops: [{ type: "D", blockId: "ghost", snapshot: snap() }], kstateJson: null }),
+            () => egressAppendFoldTurn(H.db, S, ops, now, { baseSeq: 0 }, { ops: [{ type: "D", blockId: "ghost", snapshot: snap() }] }),
             (err: unknown) => err instanceof EgressBlockCorruptError,
         );
         assert.equal(flowCount(H.db, S), 0, "the message batch rolled back with the block batch");

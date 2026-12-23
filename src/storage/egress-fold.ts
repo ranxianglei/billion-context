@@ -34,15 +34,20 @@ import type { EgressOp, EgressViewRow } from "./egress-state.js";
 import { egressAppendTurnBody } from "./egress-state.js";
 
 /** The block-plane half of a fold write, ready to append: the diffed block
- *  ops plus the kstate residual sidecar to store with them. */
+ *  ops plus the bounded kernel CONSTANTS to persist to session_ext (atomic
+ *  with the fold). The block table itself is pure history — no kstate sidecar
+ *  rides it (the kstate_json column is gone from both block tables). */
 export interface EgressFoldBlockWrite {
     ops: EgressBlockOp[];
-    kstateJson: string | null;
     /** #9151: the 6 bounded kernel CONSTANTS to persist to session_ext in the
      *  SAME transaction (atomic with the fold). Undefined = nothing to write
-     *  (a block-only turn with no kernel-state change). The block table itself
-     *  stays pure history; the constants live in the session KV. */
+     *  (a block-only turn with no kernel-state change). The constants live in
+     *  the session KV; the cold rebuild reads them from there. */
     constants?: Record<string, unknown>;
+    /** #9151 follow-up: the full kernel residual serialized onto the block
+     *  table's write-only kstate_json snapshot column (historical restore —
+     *  the cold rebuild never reads it). Undefined/null = no snapshot. */
+    kstateJson?: string | null;
 }
 
 /** One transaction, both planes: the message batch (`ops`, may be empty)
@@ -61,7 +66,7 @@ export function egressAppendFoldTurn(
     return db.transaction(() => {
         const stamped = egressAppendTurnBody(db, sessionId, ops, nowMs, guard);
         if (block !== null && block.ops.length > 0) {
-            egressBlockAppendBody(db, sessionId, block.ops, block.kstateJson, nowMs);
+            egressBlockAppendBody(db, sessionId, block.ops, block.kstateJson ?? null, nowMs);
         }
         // #9151: the 6 bounded kernel CONSTANTS ride session_ext, atomic with
         // the fold. A crash between the fold commit and a separate constants

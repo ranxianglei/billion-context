@@ -46,7 +46,6 @@ import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import {
     diffBlockSet,
     egressBlockAppend,
-    egressBlockKstateSource,
     egressBlockView,
     egressPointFork,
     type EgressBlockOp,
@@ -2399,14 +2398,13 @@ export class UnifiedStore {
                     }
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
-                        // #9151: the block-table sidecar is PURE HISTORY — no
-                        // kernel state rides it, so it is always "{}". The
-                        // bounded constants ride session_ext, written by the fold
-                        // path (egress-record.ts computeFoldBlockPlan) where the
-                        // in-memory state is available; this ingest twin holds
-                        // only the SessionRow, whose kstate column the ingest
-                        // gate has already emptied to "{}" for egress-on
-                        // sessions — so there is nothing to extract here.
+                        // #9151 follow-up: the block-table kstate_json column
+                        // is a WRITE-ONLY historical snapshot. This ingest twin
+                        // holds only the SessionRow (whose kstate column the
+                        // egress-on ingest gate has emptied), so no residual is
+                        // available here — the fold path (egress-record.ts
+                        // computeFoldBlockPlan, with the in-memory state) writes
+                        // the real snapshot. Best-effort "{}" for this mirror.
                         this.egressBlockAppendOps(s.sessionId, blockOps, "{}", Date.now());
                     }
                 }
@@ -3243,15 +3241,6 @@ export class UnifiedStore {
         return egressBlockView(this.db, sessionId);
     }
 
-    /** #9143: the kstate REBUILD source for the egress-on LOAD path (what
-     *  shadow.ts viewFor calls on session load) — the MATERIALIZED
-     *  egress_block_state view (egressBlockView, O(live blocks)) plus ONE
-     *  bounded point query on the flow for the residual (egressBlockKstateResidual).
-     *  Does NOT replay the ledger. */
-    egressBlockKstateSource(sessionId: string): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
-        return egressBlockKstateSource(this.db, sessionId);
-    }
-
     /** #7577 D5: point fork — copy the parent's egress + block op logs up to
      *  (and including) FLOW watermark wm to the child (one transaction; the
      *  child inherits the parent's number space). Block rows are selected by
@@ -3973,8 +3962,8 @@ export class UnifiedStore {
                 FROM egress_state WHERE session_id = ?
             UNION ALL SELECT 'egressFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(bytes AS BLOB)), 0))
                 FROM egress_flow WHERE session_id = ?
-            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0)) FROM egress_block_state WHERE session_id = ?
-            UNION ALL SELECT 'egressBlockFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(kstate_json AS BLOB)), 0))
+            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_block_state WHERE session_id = ?
+            UNION ALL SELECT 'egressBlockFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)))
                 FROM egress_block_flow WHERE session_id = ?
             UNION ALL SELECT 'egressUsage', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_usage WHERE session_id = ?
         `).all(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as { kind: keyof typeof coreRows; n: number; bytes: number | null }[];

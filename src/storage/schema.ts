@@ -648,9 +648,6 @@ CREATE TABLE IF NOT EXISTS egress_block_state (
     op_seq INTEGER NOT NULL,
     flow_op_seq INTEGER NOT NULL DEFAULT 0,
     payload TEXT NOT NULL,
-    -- #8949 (owner ruling): the state is a lossless snapshot of the block flow
-    -- rows — the kstate residual that rides every flow row rides the state row
-    -- too. Nothing useful is dropped; the snapshot stays recoverable to the flow.
     kstate_json TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, block_id)
@@ -880,12 +877,14 @@ export function migrateSchema(db: {
     const blockFlowSql = String((db
         .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'egress_block_flow'")
         .get() as { sql?: unknown } | undefined)?.sql ?? "");
-    // 7773 old shapes: the shared-clock dev layout (no flow_op_seq), the
-    // pre-7773 state replica (no pos column), or a flow whose row_type
-    // CHECK still names the retired 'B'. Never-shipped dev tables; a dev DB
-    // with any of them is dropped and recreated (one step, same #7574
-    // rule). Data loss is the accepted dev cost.
-    if (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || (blockStateCols.length > 0 && (!blockStateCols.includes("pos") || !blockStateCols.includes("kstate_json"))) || blockFlowSql.includes("'B'")) {
+    // Old shapes that get dropped and recreated: the shared-clock dev layout
+    // (no flow_op_seq), the pre-7773 state replica (no pos column), a block
+    // table missing the write-only kstate_json snapshot column (#9151
+    // follow-up restored it), or a flow whose row_type CHECK still names the
+    // retired 'B'. Never-shipped dev tables; a dev DB with any of them is
+    // dropped and recreated (one step, same #7574 rule). Data loss is the
+    // accepted dev cost.
+    if (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || !blockCols.includes("kstate_json") || (blockStateCols.length > 0 && (!blockStateCols.includes("pos") || !blockStateCols.includes("kstate_json"))) || blockFlowSql.includes("'B'")) {
         db.transaction(() => {
             db.exec("DROP TABLE IF EXISTS egress_block_flow");
             db.exec("DROP TABLE IF EXISTS egress_block_state");

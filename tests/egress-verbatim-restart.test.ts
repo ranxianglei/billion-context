@@ -34,7 +34,6 @@ import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import {
     egressBlockAppend,
     egressBlockView,
-    egressBlockKstateSource,
     buildEgressBlockSnapshots,
     diffBlockSet,
     rebuildEgressKstateOverlay,
@@ -144,7 +143,7 @@ function turn(
  *  table + bounded residual point query) + rebuild the kstate overlay
  *  (exactly what shadow.ts viewFor does on load for an egress-on session). */
 function restart(H: Harness, sid: string): { blocks: Array<Record<string, unknown>>; overlay: Record<string, unknown> } {
-    const overlay = rebuildEgressKstateOverlay(egressBlockKstateSource(H.db, sid), H.store.egressStateView(sid));
+    const overlay = rebuildEgressKstateOverlay(egressBlockView(H.db, sid), H.store.egressStateView(sid));
     return { blocks: (overlay.blocks ?? []) as Array<Record<string, unknown>>, overlay };
 }
 
@@ -246,7 +245,7 @@ test("#8312-R3: a pre-#8312 row (no `block` field) still reads without throwing 
                 generation: null,
             },
         };
-        egressBlockAppend(H.db, S, [legacy], JSON.stringify({ blocks: [] }), now);
+        egressBlockAppend(H.db, S, [legacy], null, now);
         // Replay + rebuild must not throw; the legacy curated path fills in.
         const { blocks } = restart(H, S);
         assert.equal(blocks.length, 1, "the legacy row rebuilds");
@@ -295,7 +294,7 @@ test("#9120-R1: a pre-#9120 row (startSeq/endSeq span, no coveredRanges) reads v
                 generation: null,
             },
         } as unknown as EgressBlockOp;
-        egressBlockAppend(H.db, S, [legacy], JSON.stringify({ blocks: [] }), now);
+        egressBlockAppend(H.db, S, [legacy], null, now);
         const { blocks } = restart(H, S);
         assert.equal(blocks.length, 1, "the legacy-span row rebuilds");
         assert.deepEqual(blocks[0].coveredRanges, [{ start: 1, end: 2 }], "the old single span lifts into the multi-interval form");
@@ -337,7 +336,7 @@ test("#9120-R2: an unproven legacy row (startSeq/endSeq 0/0, no coveredRanges) r
                 generation: null,
             },
         } as unknown as EgressBlockOp;
-        egressBlockAppend(H.db, S, [unproven], JSON.stringify({ blocks: [] }), now);
+        egressBlockAppend(H.db, S, [unproven], null, now);
         const { blocks } = restart(H, S);
         assert.equal(blocks.length, 1, "the unproven row rebuilds");
         assert.deepEqual(blocks[0].coveredRanges, [], "0/0 reads as [] — no phantom coverage claim");
