@@ -22,10 +22,22 @@
  * Kernel purity: host-side only, imports nothing from kernel internals.
  */
 
-import { biliToolsDeclaredOnWire, declaredToolEntries } from "../session-self-heal.js";
+import { biliToolsDeclaredOnWire, declaredToolEntries, nudgeSuppressed } from "../session-self-heal.js";
 import { extractBillingAttributionBlock } from "../preflight.js";
 import { ANONYMOUS, hostProfileFor, type HostProfile } from "../host-profiles.js";
 import { CODE_MODE_OMNIBUS_TOOL_NAMES, mcpBiliToolName } from "../compress-tool.js";
+// #9174 layer-2 (nudge decision): the four wire adapters each hand-copied the
+// ~40-line nudge decision block (decideTier1Arm → nudgeEligible → nudgeEmergency
+// → modelWantsIt → nudgeOn → return) and it is the same drift class as
+// #3293/#3401 that built this module — so the block lives here, once. The only
+// genuine per-lane differences (responses compaction trigger + codex health
+// window) are explicit inputs on computeNudgeDecision, mirroring NudgeGateInputs.
+import { type DecideConfig, ladderMode } from "../nudge-decide.js";
+import { breakerRescueGrant, compressBreakerArmed } from "../stream.js";
+import { autoFoldEngaged, autoFoldFloor, growthFoldingArmed } from "../external-summary-surface.js";
+import { emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
+import type { Config, NudgeDecision } from "acp-kernel";
+import type { Session } from "../session.js";
 
 type LaneProtocol = "anthropic" | "openai" | "google" | "responses";
 
@@ -188,7 +200,7 @@ export function resolveWireClientProfile(signals: WireClientSignals): HostProfil
     return ANONYMOUS;
 }
 // ③ LaneDecisions — the frozen decision object every gate reads.
-interface LaneDecisions {
+export interface LaneDecisions {
     /** The resolved profile (identity + declared defaults). */
     readonly profile: HostProfile;
     /** Observed per-request facts. */
@@ -309,6 +321,95 @@ export function nudgeOn(i: NudgeGateInputs): boolean {
         && i.suppressionBypassed && (!i.breakerArmed || i.breakerRescue === true)
         && !(i.autoFoldEngaged && i.growthFoldingArmed)
         && i.modelWantsIt;
+}
+
+/** #9174 layer-2: the ONE nudge decision computation, shared by all four wire
+ * adapters. The block (decideTier1Arm → nudgeEligible → emergencyPressureHeld →
+ * nudgeEmergency → modelWantsIt → willInjectNudge) was hand-copied into
+ * prepare-openai/-anthropic/-google/-responses; the only genuine per-lane
+ * differences are EXPLICIT inputs here, mirroring NudgeGateInputs:
+ *   - `compactionTrigger` — responses only (#2155/#2432 family); others false.
+ *   - `growthFoldingHealthTarget` — responses codex-intercept health window;
+ *     others undefined (windowless growth folding).
+ * The logging tail (recordNudgeObservation + diagNudge) stays in the adapters
+ * (it needs the session-scoped log / diagNudge plumbing); this returns the
+ * decision values. `emergencyPressureHeld` is returned because adapters branch
+ * on it right after the call (the #3461 self-heal-credit path).
+ *
+ * emergencyNudgeArmed ARMS its gate on first sight (metadata side effect), so
+ * it runs exactly ONCE here — the ternary mirrors the adapters'
+ * `shouldInject || emergencyNudgeArmed(...)` short-circuit (same call count,
+ * same first-seen arm, #8193). */
+export interface NudgeDecisionArgs {
+    /** turn.nudge — the kernel nudge plan for this turn (undefined = none). */
+    readonly nudge: NudgeDecision | undefined;
+    /** opts.compress.injectNudge — the config-level master switch. */
+    readonly injectNudge: boolean;
+    /** The frozen lane-decision object (resolveLaneDecisions output). */
+    readonly laneDecisions: LaneDecisions;
+    readonly session: Session;
+    /** loopConfig — kernel Config (compress.minCompressRange, nudge.*). */
+    readonly loopConfig: Config;
+    /** Effective token count for the turn (emergency-bar measurement). */
+    readonly tokenCount: number;
+    /** nudgeHeldAfterReject — the self-heal backoff latch. */
+    readonly nudgeHeldAfterReject: boolean;
+    /** decide config (runNudgeDecision output) — undefined = no decide ladder. */
+    readonly decide: DecideConfig | undefined;
+    /** responses: hasCompactionTrigger(parsed.input); others: false (#2155). */
+    readonly compactionTrigger?: boolean;
+    /** responses codex-intercept: modelContextLimit × CODEX_COMPACT_HEALTH_RATIO
+     * when that mode is live; others undefined (windowless growth folding). */
+    readonly growthFoldingHealthTarget?: number | undefined;
+}
+
+export interface NudgeDecisionResult {
+    readonly decideTier1Arm: boolean;
+    readonly decideFallbackOverride: boolean;
+    readonly emergencyPressureHeld: boolean;
+    readonly nudgeEmergency: boolean;
+    readonly modelWantsIt: boolean;
+    readonly willInjectNudge: boolean;
+}
+
+export function computeNudgeDecision(args: NudgeDecisionArgs): NudgeDecisionResult {
+    const { nudge, injectNudge, laneDecisions, session, loopConfig, tokenCount, nudgeHeldAfterReject, decide } = args;
+    const compactionTrigger = args.compactionTrigger === true;
+    const growthFoldingHealthTarget = args.growthFoldingHealthTarget;
+    const decideTier1Arm = decide !== undefined && !!nudge && nudge.tier === 1 && nudge.breakdown.emergencyOverride !== 1;
+    // #3004: the decide ladder's fallback is the failure-recovery path — it must
+    // reach the model even while self-heal suppression is latched (the ONE
+    // exception that punches through, see nudgeOn's suppressionBypassed).
+    const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
+    const nudgeEligible = injectNudge && !!nudge && laneDecisions.compressSurfaceOn && !compactionTrigger && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, growthFoldingHealthTarget, autoFoldFloor(session)));
+    // #3461: pressure admitted by every standing gate but held by the backoff is
+    // still an active nudge round — self-heal credit (#2155/#3004) must not
+    // starve because we chose not to re-inject this round.
+    const emergencyPressureHeld = nudgeEligible && !!nudge && !nudge.shouldInject && emergencyNudgeForConfig(nudge, loopConfig);
+    // #8193: hoist the emergency-bar check so the rescue permission and
+    // modelWantsIt share ONE call — emergencyNudgeArmed arms its gate on first
+    // sight, so it must not run twice in one turn. The ternary mirrors the old
+    // `shouldInject || emergencyNudgeArmed(...)` short-circuit exactly.
+    const nudgeEmergency = nudge === undefined || nudge.shouldInject
+        ? false
+        : emergencyNudgeArmed(session, nudge, loopConfig.compress.minCompressRange, tokenCount, loopConfig.nudge.growthFloor, loopConfig.nudge.maxContextLimitPct);
+    // #8205: hoist so the rescue grant and the modelWantsIt conjunct share the
+    // SAME value — the grant must cover kernel-driven decisions (shouldInject),
+    // not only the host emergency arm (see breakerRescueGrant).
+    const modelWantsIt = nudge !== undefined && (nudge.shouldInject || nudgeEmergency);
+    const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
+        injectNudge,
+        hasNudgePlan: !!nudge,
+        compressSurfaceOn: laneDecisions.compressSurfaceOn,
+        compactionTrigger,
+        suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
+        breakerArmed: compressBreakerArmed(session),
+        breakerRescue: breakerRescueGrant(session, modelWantsIt),
+        autoFoldEngaged: autoFoldEngaged(loopConfig, session),
+        growthFoldingArmed: growthFoldingArmed(loopConfig, growthFoldingHealthTarget, autoFoldFloor(session)),
+        modelWantsIt,
+    });
+    return { decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, nudgeEmergency, modelWantsIt, willInjectNudge };
 }
 
 /** Lane-decision resolver — truth-table pinned across all four wires × lanes
