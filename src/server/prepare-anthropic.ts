@@ -54,7 +54,7 @@ import { collectRequestIds, probeRequestMembership } from "../request-membership
 import { alignIdSet, looksLikeSummaryCarrier } from "../msgid-algebra.js";
 import { currentCalibrationFactor } from "../util.js";
 import { yieldToEventLoop } from "../yield-loop.js";
-import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, recordEgressTurnSafely, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, migrateEgressPendingForRefold, registerEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
@@ -415,6 +415,9 @@ export async function prepareAnthropic(
         const anthropicTitleGen = typeof parsed.max_tokens === "number" && parsed.max_tokens <= 200;
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
+        // #9160: index into the swapped core where the fresh tail begins (-1 =
+        // no clean boundary: full pass, byte-identical to pre-#9160).
+        let egTailFrom = -1;
         if (egressPlaneGateOn() && !anthropicTitleGen) {
             // One egress seam for every lane (#8964): plugin AND anonymous
             // proxy/idle alike arm it; only internal-fallback lanes (memory /
@@ -431,20 +434,19 @@ export async function prepareAnthropic(
             if (st) {
                 egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
                 if (egressArmed && egressAuth.swappedCore !== null) {
-                    if (incrView !== undefined) {
-                        // #8966 incremental lane: core already authoritative (seed =
-                        // ledger bytes, tail = new client bytes). The armed swap's
-                        // arrival-order pairing misaligns on interleaved res rows
-                        // (drops assistant replies, duplicates user turns; see
-                        // tests/verify-b2.test.ts), so skip byte replacement — a no-op
-                        // for an authoritative core — but mark applied so the record
-                        // leg still records this turn's tail.
+                    // #9160 follow-up: shared swap consumption (egressSwapConsume) —
+                    // derive the incremental tail boundary; originalMessages = the
+                    // consumed core in both branches.
+                    const swap = egressSwapConsume({
+                        swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom,
+                        incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1,
+                        msgs,
+                    });
+                    if (swap.consumed) {
+                        msgs = swap.msgs;
                         originalMessages = msgs;
                         egressSwapApplied = true;
-                    } else {
-                        msgs = egressAuth.swappedCore;
-                        originalMessages = msgs;
-                        egressSwapApplied = true;
+                        egTailFrom = swap.egTailFrom;
                     }
                 }
             }
@@ -588,7 +590,16 @@ export async function prepareAnthropic(
         // #5293: re-anchor the nudge growth reference after a user-aborted turn (no-op otherwise).
         absorbAbortedTurnGrowth(session, tokenCount);
         nudgeStampsBefore = nudgeStampsOf(session);
-        const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
+        // #9160 follow-up: shared kernel pass (egressKernelPass) — the gate, the
+        // tail slice, the ledger view and the protection snapshot live in one
+        // place for all four lanes.
+        const { turn, egIncremental } = egressKernelPass({
+            core, renderMsgs, egTailFrom,
+            egressArmed, egressSwapApplied,
+            snapshotRenderTailStart: session.metadata["snapshotRenderTailStart"],
+            state: session.state, config: loopConfig, tokenCount, tokenCountSource,
+            renderTags: renderStrategy, contentStore: contentStoreOf(session),
+        });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
         if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
@@ -683,7 +694,10 @@ export async function prepareAnthropic(
         const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
         if (caLine) log("info", caLine);
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, resolvedModel ?? parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
-        processedMessages = applyReasoningDrop(stripKernelSummaries(turn.messages, turn.state), reasoningPlan, log, sessionId);
+        // #9160: splice the untouched ledger seed back so downstream consumers
+        // keep seeing the FULL view (byte-identical to the full pass).
+        const kernelView = egressSpliceKernelView(renderMsgs, egTailFrom, egIncremental, turn.messages);
+        processedMessages = applyReasoningDrop(stripKernelSummaries(kernelView, turn.state), reasoningPlan, log, sessionId);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary — syncBlocks above has already
         // deactivated the blocks whose sources left the context. Skipped when
