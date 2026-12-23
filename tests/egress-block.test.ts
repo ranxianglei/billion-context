@@ -157,21 +157,24 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         // pointer sanity: I row → 1, U row → 2
         const ptrs = H.db.prepare("SELECT row_type, flow_op_seq FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq").all(P) as { row_type: string; flow_op_seq: number }[];
         assert.deepEqual(ptrs.map((r) => [r.row_type, r.flow_op_seq]), [["I", 1], ["U", 2]]);
-        // fork at FLOW watermark 1 → only the I row is in scope (flow_op_seq <= 1)
-        egressPointFork(H.db, P, "child", 1);
-        const childView = egressBlockView(H.db, "child");
-        assert.equal(childView.size, 1);
-        assert.equal(childView.get("b1")!.active, true);
-        // fork-to-now at FLOW watermark 2 (parent's flow MAX) → includes the U
+        // #9133 (owner ruling): a TRUE point fork (wm < flow high water) is an
+        // explicit error - the state-materialization replay it needed was removed
+        // (a fork is a pure insert...select, no in-JS materialization). Only
+        // fork-to-now is supported.
+        assert.throws(
+            () => egressPointFork(H.db, P, "child", 1),
+            /true point fork/,
+            "true point fork (wm=1 < flow high water=2) must be rejected",
+        );
+        // fork-to-now at FLOW watermark 2 (parent's flow MAX) -> includes the U
         egressPointFork(H.db, P, "child2", 2);
         assert.equal(egressBlockView(H.db, "child2").get("b1")!.active, false);
-        // the child's block clock is ITS OWN: it inherited block op 1, so the
-        // next append numbers op 2 in the child's space (independent of the
-        // parent's block clock position)
-        egressBlockAppend(H.db, "child", [
+        // the child's block clock is ITS OWN: after a fork-to-now it appends
+        // independently of the parent's block clock position.
+        egressBlockAppend(H.db, "child2", [
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
         ], null, 3_000);
-        assert.equal(egressBlockView(H.db, "child").size, 2);
+        assert.equal(egressBlockView(H.db, "child2").size, 2);
     } finally { close(H); }
 });
 
@@ -217,10 +220,9 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         assert.equal(childMax, parentMax + 1);
         assert.equal(egressBlockView(H.db, C).get("blk_1")!.active, true);
 
-        // a TRUE point fork (wm < flow high water) replays: tables truncated
-        // at the FLOW watermark; block rows align via flow_op_seq. Use a
-        // separate non-folded parent so the watermark lands before the fold
-        // and the flow rows 1,2 are still the fork's source.
+        // #9133 (owner ruling): a TRUE point fork (wm < flow high water) is an
+        // explicit error - the state-materialization replay it needed was removed.
+        // Only fork-to-now (pure insert...select) is supported.
         const P2 = "parent-a2";
         egressAppendTurn(H.db, P2, [
             { type: "I", rid: 1, msgid: "m00001", after: null, tokens: 3, typeTag: "text", bytes: "hello" },
@@ -228,13 +230,15 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         egressAppendTurn(H.db, P2, [
             { type: "I", rid: 2, msgid: "m00002", after: 1, tokens: 4, typeTag: "text", bytes: "there" },
         ], 2_000, { baseSeq: 1 });
-        // blk_1's flow_op_seq pointer is 2 — it "exists at flow point 2"
+        // blk_1's flow_op_seq pointer is 2 - it "exists at flow point 2"
         egressBlockAppend(H.db, P2, [{ type: "I", blockId: "blk_1", snapshot: snap() }], null, 3_000);
-        const C2 = "child-a-point";
-        egressPointFork(H.db, P2, C2, 1); // at flow point 1, before the block's flow point
-        assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(C2) as { c: number }).c, 1);
-        assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_block_flow WHERE session_id = ?").get(C2) as { c: number }).c, 0, "the block's flow point is 2, past wm=1");
-        // at flow point 2 the block IS in scope
+        // a TRUE point fork (wm=1 < flow high water=2) must be rejected ...
+        assert.throws(
+            () => egressPointFork(H.db, P2, "child-a-point", 1),
+            /true point fork/,
+            "true point fork (wm=1 < flow high water=2) must be rejected",
+        );
+        // ... while fork-to-now at the high water still copies the block row.
         const C3 = "child-a-point2";
         egressPointFork(H.db, P2, C3, 2);
         assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_block_flow WHERE session_id = ?").get(C3) as { c: number }).c, 1);
