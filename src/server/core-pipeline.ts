@@ -16,7 +16,7 @@
 //   - the fault ladder (per-lane: the typed-fault sets genuinely differ by
 //     what each lane can reach, and the F-C re-decode tail is protocol-specific).
 
-import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
 import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type PendingRetrieval, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -24,6 +24,7 @@ import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
 import { recordConflict, dshNativeCompactionWitness } from "../conflict-watch.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { EgressInvariantFaultError } from "../storage/egress-record.js";
 import { type EgressViewRow } from "../storage/egress-state.js";
 import {
     anthropicToCore, coreToAnthropic,
@@ -161,15 +162,21 @@ export function recordEgressLaneTurn(args: {
  *  serves from the log; a non-authoritative turn keeps the kernel output it
  *  already rendered.
  *
- *  A null rebuild here is NOT a typed fault: it preserves these three lanes'
- *  long-standing behavior — the kernel output is served beside the ledger and
- *  onRebuilt is simply skipped. (The openai leg fails loudly on this exact case
- *  with EgressInvariantFaultError; aligning these lanes to that is a behavior
- *  change that belongs in its own PR, not a silent refactor.) */
+ *  A null rebuild on an authoritative turn is a typed fault: the served wire
+ *  is the ledger view, so serving kernel output beside it (or a tail-only
+ *  view with no seed) would silently desync the model from the ledger. This
+ *  aligns the three lanes with the openai leg's long-standing loud
+ *  EgressInvariantFaultError (openai: "refusing to serve kernel output beside
+ *  the ledger") — the behavior change #9176's splice removal forces. */
 export function serveFromLedger(recorded: EgressViewRow[] | null, egressSwapApplied: boolean, onRebuilt: (rebuilt: BiliMessage[]) => void): void {
     if (recorded !== null && egressSwapApplied) {
         const rebuilt = rebuildCoreFromLog(recorded);
-        if (rebuilt !== null) onRebuilt(rebuilt);
+        if (rebuilt === null) {
+            throw new EgressInvariantFaultError(
+                "egress-serve rebuild returned null on an authoritative turn (log gap or out-of-scope row) — refusing to serve kernel output beside the ledger",
+            );
+        }
+        onRebuilt(rebuilt);
     }
 }
 
@@ -397,9 +404,13 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
     if (caLine) log("info", caLine);
     log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, modelForDiag, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, injectTool)));
 
-    // --- splice + strip + reasoning drop ---
-    const kernelView = egressSpliceKernelView(renderMsgs, egTailFrom, egIncremental, turn.messages);
-    let processedMessages = stripKernelSummaries(kernelView, turn.state);
+    // --- strip + reasoning drop (#9176: no host-side splice) ---
+    // The incremental pass's kernel output IS the tail; the ledger is the only
+    // full view. Downstream consumers that need the full history get it from
+    // the record leg's write-back (recordEgressTurnSafely → ledger) and the
+    // served-view restore each lane does after serveFromLedger — the host no
+    // longer re-assembles the seed prefix from renderMsgs into the record leg.
+    let processedMessages = stripKernelSummaries(turn.messages, turn.state);
     if (inp.reasoningPlan !== undefined) processedMessages = applyReasoningDrop(processedMessages, inp.reasoningPlan, log, sessionId);
 
     // --- rewrite detection (#1001; responses skips) ---

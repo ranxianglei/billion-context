@@ -593,27 +593,34 @@ export async function prepareAnthropic(
         // sidecar against the outbound (stamped) ids — the codec's map is keyed
         // by the minted id, which collapses to "" on the egress plane and never
         // matches r<rid>, dropping every client breakpoint.
-        const clientControls = clientCacheControlsFromSidecars(processedMessages as BiliMessage[]);
-        anthropicCacheMarks = clientControls.size > 0 || anthropicToolsCarryCacheControl(parsed.tools)
-            ? undefined
-            : computeAnthropicMessageMarks(processedMessages as { id?: string }[], attachedRetrievals.length, session);
-        // #6861: a client-managed session's moving breakpoints are pinned
-        // cumulatively (same discipline as our own marks) so the outbound
-        // history stays append-stable: without pinning, the client's last-
-        // message breakpoint moves every turn and the old message's bytes
-        // rewrite mid-history on every request. The pinned map is what the
-        // round-2 adapter rebuilds from too (#2499). Proxy mode ONLY: in
-        // plugin mode the host owns the rolling marks (opencode retouch
-        // channel, "no accumulation" contract) — pinning there breaks the
-        // host's latest-only discipline (opencode-rolling-cache-marks).
-        const clientManaged = anthropicCacheMarks === undefined && !pluginMode;
-        if (clientManaged) {
-            const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools));
-            const liveIds = new Set(processedMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0));
-            clientCacheControls = pinClientMessageMarks(clientControls, liveIds, session, messageCap);
-        } else {
-            clientCacheControls = clientControls;
-        }
+        // #9176: marks are computed ONCE per turn, on the view that is actually
+        // SERVED. On the incremental arm that is the rebuilt ledger view (the
+        // serve callback below) — computing on the tail alone would retire the
+        // seed's marks every turn (both writers persist to session metadata).
+        const computeMarksOn = (view: CoreMessage[]) => {
+            const clientControls = clientCacheControlsFromSidecars(view as BiliMessage[]);
+            anthropicCacheMarks = clientControls.size > 0 || anthropicToolsCarryCacheControl(parsed.tools)
+                ? undefined
+                : computeAnthropicMessageMarks(view as { id?: string }[], attachedRetrievals.length, session);
+            // #6861: a client-managed session's moving breakpoints are pinned
+            // cumulatively (same discipline as our own marks) so the outbound
+            // history stays append-stable: without pinning, the client's last-
+            // message breakpoint moves every turn and the old message's bytes
+            // rewrite mid-history on every request. The pinned map is what the
+            // round-2 adapter rebuilds from too (#2499). Proxy mode ONLY: in
+            // plugin mode the host owns the rolling marks (opencode retouch
+            // channel, "no accumulation" contract) — pinning there breaks the
+            // host's latest-only discipline (opencode-rolling-cache-marks).
+            const clientManaged = anthropicCacheMarks === undefined && !pluginMode;
+            if (clientManaged) {
+                const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools));
+                const liveIds = new Set(view.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0));
+                clientCacheControls = pinClientMessageMarks(clientControls, liveIds, session, messageCap);
+            } else {
+                clientCacheControls = clientControls;
+            }
+        };
+        if (!pipeline.egIncremental) computeMarksOn(processedMessages);
         // #7398 all-lanes (ruling 7439-4): the egress round-trip for this
         // lane runs AFTER injectSystem below — the recorded system row must
         // be the lane's OUTBOUND system, post-injection (a pre-injection
@@ -651,7 +658,16 @@ export async function prepareAnthropic(
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });
                 egressRecordOk = recorded !== null;
-                serveFromLedger(recorded, egressSwapApplied, (rebuilt) => { rebuiltMessages = coreToAnthropic(rebuilt, anthropicCacheMarks ?? clientCacheControls); });
+                serveFromLedger(recorded, egressSwapApplied, (rebuilt) => {
+                    // #9176: on the incremental arm the served wire IS the ledger
+                    // view — compute the marks on it (once, on the final served
+                    // view) and restore processedMessages to the full view so the
+                    // relay re-request rebuild keeps the history the tail-only
+                    // kernel output no longer carries.
+                    if (pipeline.egIncremental) computeMarksOn(rebuilt);
+                    rebuiltMessages = coreToAnthropic(rebuilt, anthropicCacheMarks ?? clientCacheControls);
+                    if (pipeline.egIncremental) processedMessages = rebuilt;
+                });
             }
         }
         // #1637: stamp the steady body's system. NOTE: parsed.system stays the

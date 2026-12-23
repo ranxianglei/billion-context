@@ -678,6 +678,15 @@ export async function prepareOpenai(
                         rebuiltMessages = elements;
                         egressServedFromLog = true;
                         log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
+                        // #9176: on the incremental arm restore the full ledger view
+                        // for the downstream consumers (clampOutgoingOutput, local
+                        // input estimates, relay re-request rebuild) — the kernel
+                        // output is the tail alone now; the host no longer splices
+                        // the seed back into processedMessages.
+                        if (pipeline.egIncremental) {
+                            const servedCore = rebuildCoreFromLog(view);
+                            if (servedCore !== null) processedMessages = servedCore;
+                        }
                     } else if (egressArmed && egressSwapApplied) {
                         // #9160 exit control: a NULL rebuild on an authoritative
                         // turn (log gap / out-of-scope row) is the same

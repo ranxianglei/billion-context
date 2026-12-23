@@ -445,7 +445,13 @@ export async function prepareGoogle(
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });
                 egressRecordOk = recorded !== null;
-                serveFromLedger(recorded, egressSwapApplied, (rebuilt) => { rebuiltContents = coreToGoogle(rebuilt, { model }); });
+                serveFromLedger(recorded, egressSwapApplied, (rebuilt) => {
+                    rebuiltContents = coreToGoogle(rebuilt, { model });
+                    // #9176: on the incremental arm restore the full ledger view
+                    // for the relay re-request rebuild (the kernel output is the
+                    // tail alone now — the host no longer splices the seed).
+                    if (pipeline.egIncremental) processedMessages = rebuilt;
+                });
             }
         }
         if (injectTools) {
