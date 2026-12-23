@@ -59,7 +59,7 @@ import {computeNudgeDecision, resolveLaneDecisions, surfaceOffDetail} from "./la
 import {pluginAgentHeader} from "../plugin.js";
 import {egressAuthorityArmed, egressTinyBudget, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome} from "./egress-lane-io.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
-import {makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger} from "./core-pipeline.js";
+import {makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, runCorePipeline} from "./core-pipeline.js";
 import {EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError} from "../storage/egress-record.js";
 import {EgressFullTableLoadError} from "../storage/egress-state.js";
 import {buildAck, EnvelopeRejectError, ENV_ACK_HEADER, rebuildAppendPrefix, restampTailCores} from "./envelope.js";
@@ -627,6 +627,7 @@ export async function prepareResponses(
         // boundary (#395) against this pre-turn set. Mirrors the anthropic/openai/
         // google lanes — the responses lane was the only one missing the consumer.
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
+        const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
         // #3587: keep native Pi compress carrier identity — plugin lanes re-send
         // their own compress call pairs; reconcile their ids before the re-anchor.
         if (pluginMode && !isCompactionTrigger && !hasCompactionPrompt(parsed.input)) reconcilePluginFoldCallIds(session, msgs);
@@ -634,7 +635,7 @@ export async function prepareResponses(
         // before the #1195 snapshot, so covered ids surviving a client
         // re-serialization stay covered (src/fold-reconcile.ts).
 const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
-reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
+const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
         if (!isCompactionTrigger) {
             noteSystemPromptFingerprint(session, responsesClientSystem, { sessionId, log });
             // #2867: the mode-independent twin — lets the ledger classify a
@@ -663,113 +664,48 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // #9160 follow-up: shared kernel pass (egressKernelPass) — the gate, the
         // tail slice, the ledger view and the protection snapshot live in one
         // place for all four lanes.
-        const { turn, egIncremental } = egressKernelPass({
-            core, renderMsgs, egTailFrom,
-            egressArmed, egressSwapApplied,
-            snapshotRenderTailStart: session.metadata["snapshotRenderTailStart"],
-            state: session.state, config: loopConfig, tokenCount, tokenCountSource,
-            renderTags, contentStore: contentStoreOf(session),
-        });
-        session.state = turn.state;
-        const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
-        if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
-        adoptContentStore(session, turn.contentStore);
-        // In-request ledger flush: the transcript up to THIS user message is
-        // durable before the model call (#3397 durability-before-render) and
-        // the stage-0 envelope / M2 evidence read a current ledger.
-        // snapshotMessages first: the persist build reads session.lastMessages
-        // — and it stays the RAW client resend (never the D-lane view: its
-        // synthetic acp_summary anchor is not a transcript message).
-        snapshotMessages(session, originalMessages);
-        snapFlush = await SessionStore.flushOrSkip(session);
-        // #4528: split the kernel pass from its post-processing scan passes so
-        // each is a bounded synchronous stretch rather than one long block.
-        await yieldToEventLoop();
-        // The fold from last turn's compress has now materialized in state —
-        // future usage reports are post-fold reality, drop the credit.
-        session.stats.compressCreditTokens = 0;
-        if (foldCoveredBefore !== null && !isCompactionTrigger && msgs.length >= REWRITE_MIN_INCOMING_TOTAL) {
-            const gap = foldCoverage(foldCoveredBefore, msgs.map((m) => m.id));
-            if (gap) log("warn", `[${sessionId}] [acp-drift] fold coverage mismatch: ${gap.matched}/${gap.expected} covered message id(s) present in resent history — ${gap.expected - gap.matched} covered id(s) missing from resent history — mutation (content edit invalidates content-hash refs, fold silently lost) or client-side deletion/truncation (benign, message no longer on the wire); observability complement to the #1328 overflow rescue (#1195)`);
-        }
-        storeEffectiveAbsorb(session, loopConfig);
-        storeEffectiveBlockOps(session, loopConfig);
-        storeEffectiveRules(session, config);
-        turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
-        turn.messages = attachSubagentSessions(turn.messages, session);
-        // Drop sub-viability fragments before any consumer sees them: a tiny
-        // range in the list makes batched compress attempts fail atomically
-        // (kernel validates the whole batch). Mirrors billion-context-pi.
-        // #3204: also drop DEAD-ref-bracketing spans at this single point so
-        // every downstream consumer (decision prompt + directive, prose nudge,
-        // emergency override, preflight length gates) sees only spans the
-        // submit gate can accept — no surface advertises a doomed span.
-        // #2638: also drop remembered structurally-dead spans (kernel preview
-        // returned "no new compressible messages") — a nudge advertising them
-        // steers the model into an atomically-refused compress call.
-        if (turn.nudge) turn.nudge.compressibleRanges = filterDeadRanges(session, excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs));
-        nudge = turn.nudge;
-        session.stats.contextTokens = tokenCount;
-        session.stats.contextTokensSource = tokenCountSource;
-        if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isSubagentPrompt(session.meta.title)) {
-            const t = deriveTitle(msgs);
-            if (t) session.meta.title = t;
-        }
-        log("info", diagTagSummary(turn.messages, sessionId, renderTags));
-        // #2155: a self-heal-suppressed session stops nagging. #3004: the decide
-        // ladder's fallback is the ONE exception — it is the failure-recovery path
-        // and must reach the model even while suppression is latched, or the two
-        // mechanisms dead-lock (suppression gates this flag, which gates the branch
-        // that breaks it; release waits on compression only a nudge could prompt).
-        // Self-limiting: consumeFallback resets on the same round, so at most one
-        // advisory punches through per 3 consecutive decision failures.
-        // #9174 layer-2: the ONE nudge decision computation (lane-decisions).
-        // The responses lane's two DELIBERATE differences are explicit inputs:
-        // the compaction trigger (#2155/#2432 — a trigger request never carries
-        // the nudge) and the codex-intercept health window (#2774). The logging
-        // tail below stays here (it needs the session log / diagNudge plumbing).
-        const nudgeDecision = computeNudgeDecision({
-            nudge: turn.nudge,
-            injectNudge: opts.compress.injectNudge,
+        // #9174: protocol-agnostic middle — kernel pass, snapshot, absorb, title,
+        // nudge decision, archive, reap live in runCorePipeline (shared with the
+        // other three lanes). The responses-specific ordering repair stays here:
+        // it mints OUTBOUND-ONLY turn separators into the wire view (#9121), and
+        // the record leg below books the pre-repair `coreForRecord`.
+        const pipeline = await runCorePipeline({
+            session, log, sessionId, core, config, loopConfig,
+            renderMsgs, egTailFrom, egressArmed, egressSwapApplied,
+            msgs, originalMessages,
+            tokenCount, tokenCountSource,
+            renderStrategy: renderTags,
+            knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
             laneDecisions,
-            session,
-            loopConfig,
-            tokenCount,
-            nudgeHeldAfterReject,
+            injectNudge: opts.compress.injectNudge,
+            injectTool: opts.compress.injectTool,
             decide,
             compactionTrigger: isCompactionTrigger,
             growthFoldingHealthTarget: codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined,
+            modelForDiag: parsed.model,
+            pluginMode,
+            reasoningPlan,
+            detectRewrite: undefined,
+            compactForm,
+            foldWarnSuppressed: isCompactionTrigger,
+            imageRescale: false,
         });
-        const { decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, willInjectNudge } = nudgeDecision;
-        const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
-        if (caLine) log("info", caLine);
-        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, parsed.model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
+        const { turn, willInjectNudge, emergencyPressureHeld } = pipeline;
+        nudge = pipeline.nudge;
+        processedMessages = pipeline.processedMessages;
+        snapFlush = pipeline.snapFlush;
+        nudgeStampsBefore = pipeline.nudgeStampsBefore;
         // #9121: the ledger records ONLY the real conversation core. The ordering
         // repair mints OUTBOUND-ONLY turn separators (acp_turn_sep_*) into its
         // OUTPUT for the wire; those markers must never be booked into egress_flow
-        // (a position-scoped id re-minted per turn -> rid inflation, #9029
+        // (a position-scoped id re-minted per turn → rid inflation, #9029
         // collisions, ts drift). So the record uses `coreForRecord` — the repair
         // INPUT, which by construction contains no separators — while the repair
-        // OUTPUT (processedMessages / laneCore) feeds the wire only. Separators are
-        // therefore never GENERATED into the recorded body, not stripped after the
-        // fact. (src/turn-separator.ts OUTBOUND-ONLY contract.)
-        // #9160: splice the untouched ledger seed back so downstream consumers
-        // keep seeing the FULL view (byte-identical to the full pass).
-        const kernelView = egressSpliceKernelView(renderMsgs, egTailFrom, egIncremental, turn.messages);
-        const coreForRecord = applyReasoningDrop(stripKernelSummaries(kernelView, turn.state), reasoningPlan, log, sessionId);
+        // OUTPUT (processedMessages / laneCore) feeds the wire only.
+        const coreForRecord = pipeline.processedMessages;
         const ordered = repairResponsesAssistantOrdering(coreForRecord, originalMessages);
         processedMessages = ordered.messages;
         separatorSlots = ordered.slots;
-        // #3477: consume the announced native-compaction boundary (pi session_compact
-        // → /__bili/plugin/compact → markCompactionBoundary) exactly once, after the
-        // post-compaction history was processed: archives the deactivated blocks,
-        // prunes obsolete refs, clears pending. No-op when the boundary is absent or
-        // already consumed. Skipped on a compaction-generation request (trigger/prompt
-        // form) so that turn cannot eat an unrelated pending marker.
-        if (compactForm === undefined) {
-            applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
-        }
-        reapOrphansLogged(session, msgs, log, sessionId);
         // #7398 all-lanes (ruling 7439-4): serve this turn's outbound core
         // from the egress op-log before the item rebuild — the recorded bytes
         // are this session's server truth. Compaction-generation turns
