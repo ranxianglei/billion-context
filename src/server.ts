@@ -2339,6 +2339,11 @@ export type Prepared = {
      *  relay's reply flushes at res-done (save()). Undefined = legacy
      *  immediate-booking turns (title generation, forge paths) — unchanged. */
     egressPendingHandle?: EgressPendingTurn;
+    /** #9140: whether this turn ran on the armed egress plane and recorded
+     *  cleanly (used by in-loop `refreshFolded` to book Round-2 folds on the
+     *  egress plane). */
+    egressArmed?: boolean;
+    egressRecordOk?: boolean;
     /** Set when a codex native-compaction request was intercepted and a
      *  success response was forged locally (BILI_CODEX_COMPACT=intercept +
      *  gate passed). forward() serves `body` without contacting upstream. */

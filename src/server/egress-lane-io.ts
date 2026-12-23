@@ -52,22 +52,23 @@
 
 import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError, egressReplay, type EgressOp, type EgressViewRow } from "../storage/egress-state.js";
+import { composeEgressPendingFold, getEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import { getStore } from "../persist.js";
-import type { EgressViewRow } from "../storage/egress-state.js";
 import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
+import { summaryBlockIdOf } from "../../kernel/src/prune.js";
 // #8921 (source-based): refToIndex maps a kernel message ref (m<ledgerSeq>)
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
 import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
-import type { Session } from "../session.js";
+import { syncCarrierRidsFromLedger, type Session } from "../session.js";
 
 type LaneLog = (level: string, msg: string) => void;
 
@@ -735,6 +736,10 @@ export function recordEgressTurnSafely(
           * append is DEFERRED (the batch is buffered as the turn's pending;
           * save() flushes it at res-done). */
         deferTo?: Parameters<typeof recordEgressTurn>[0]["deferTo"];
+        /** #9140: forwarded to recordEgressTurn for in-loop fold booking. */
+        fold?: boolean;
+        deferFold?: boolean;
+        ridHighWater?: number;
     },
 ): EgressViewRow[] {
     try {
@@ -753,6 +758,9 @@ export function recordEgressTurnSafely(
             truncatedRids: args.truncatedRids,
             incrementalResend: args.incrementalResend,
             deferTo: args.deferTo,
+            fold: args.fold,
+            deferFold: args.deferFold,
+            ridHighWater: args.ridHighWater,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -1230,4 +1238,182 @@ export function recordEgressReply(
         log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
         return false;
     }
+}
+
+function maxRidInEgressView(view: readonly EgressViewRow[]): number {
+    let max = 0;
+    for (const r of view) {
+        if (typeof r.rid === "number" && r.rid > max) max = r.rid;
+    }
+    return max;
+}
+
+function maxRidInEgressOps(ops: readonly EgressOp[]): number {
+    let max = 0;
+    for (const op of ops) {
+        if (op.type === "I" && typeof op.rid === "number" && op.rid > max) max = op.rid;
+    }
+    return max;
+}
+
+/** #9140: re-hydrate surviving non-summary and already-booked summary rows from
+ *  `baseView` so in-loop `refreshFolded` preserves frozen post-prepare bytes
+ *  (e.g. `#3400` rescaled images, truncated tools, wire sidecars, prior
+ *  provisional summary rids) and never emits a phantom U op on a surviving
+ *  row. Newly minted `acp_summary_*` carriers stay untouched so `diffEgressView`
+ *  inserts and stamps them with canonical leading `\x3cacp dir="req"\x3e` tags. */
+function hydrateRefreshFoldedFromBaseView(
+    foldBase: readonly BiliMessage[],
+    baseView: readonly EgressViewRow[],
+): { hydrated: BiliMessage[]; baseSummaryIds: Set<string>; systemText: string } | null {
+    const baseCoreByRid = new Map<number, BiliMessage>();
+    const baseSummaryRidByBlockId = new Map<string, number>();
+    const baseSummaryIds = new Set<string>();
+    let systemText = "";
+    for (const row of baseView) {
+        if (row.type === "system" || row.rid === 0) {
+            if (typeof row.bytes === "string" && row.bytes.length > 0) systemText = row.bytes;
+            continue;
+        }
+        if (typeof row.rid !== "number" || row.rid < 1) continue;
+        if (typeof row.bytes !== "string" || row.bytes.length === 0) return null;
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(row.bytes);
+        } catch {
+            return null;
+        }
+        if (typeof parsed !== "object" || parsed === null) return null;
+        const msg = parsed as BiliMessage;
+        baseCoreByRid.set(row.rid, { ...msg, ledgerSeq: row.rid });
+        if (row.type === "acp_summary") {
+            baseSummaryIds.add(row.msgid);
+            const bid = summaryBlockIdOf(row.msgid);
+            if (bid !== null) baseSummaryRidByBlockId.set(bid, row.rid);
+        }
+    }
+    const hydrated: BiliMessage[] = [];
+    for (const m of foldBase) {
+        let rid: number | undefined;
+        if (typeof m.ledgerSeq === "number" && Number.isInteger(m.ledgerSeq) && m.ledgerSeq >= 1) {
+            rid = m.ledgerSeq;
+        } else if (typeof m.id === "string") {
+            if (m.id.startsWith("acp_summary_")) {
+                const bid = summaryBlockIdOf(m.id);
+                if (bid !== null) rid = baseSummaryRidByBlockId.get(bid);
+            } else {
+                const el = elementOfCore(m.id).element;
+                if (EGRESS_R_ROOT_RE.test(el)) {
+                    const parsedRid = Number(el.slice(1));
+                    if (Number.isInteger(parsedRid) && parsedRid >= 1) rid = parsedRid;
+                }
+            }
+        }
+        const frozen = rid !== undefined ? baseCoreByRid.get(rid) : undefined;
+        hydrated.push(frozen !== undefined ? frozen : m);
+    }
+    return { hydrated, baseSummaryIds, systemText };
+}
+
+/** #9140: book and citation-stamp a solo-`compress` in-loop `refreshFolded`
+ *  view on the egress plane so Round 2 sends the exact `\x3cacp dir="req"\x3e`
+ *  tagged `acp_summary_*` and frozen surviving prefix that Turn T+1 will serve
+ *  from `egress_state` (eliminating the solo-compress double fold-miss).
+ *
+ *  - Deferred turns (`egressPendingHandle` live, `resRid === null`): computes
+ *    fold ops against `pending.projected` with `deferFold: true`, composes
+ *    them onto `pending` IN PLACE so `#8970` abort rollback stays atomic, and
+ *    backfills `carrierRid` via `onFlushed` only once `save()` commits.
+ *  - Immediate turns (prepare already committed directly and no early res mint
+ *    exists): commits the fold directly and syncs `carrierRid` immediately.
+ *  - Returns `rebuildCoreFromLog(recorded)` on success, or `null` when
+ *    ineligible/skipped (caller keeps its pre-egress `foldBase`). */
+export function bookRefreshFoldedEgress(args: {
+    session: Session;
+    foldBase: readonly BiliMessage[];
+    egressPendingHandle?: EgressPendingTurn;
+    egressArmed?: boolean;
+    egressRecordOk?: boolean;
+    hasEarlyMint?: boolean;
+    log?: LaneLog;
+    store?: EgressOpLogStore;
+}): BiliMessage[] | null {
+    if (!egressPlaneGateOn() || args.hasEarlyMint === true) return null;
+    if (args.egressPendingHandle === undefined && !(args.egressArmed === true && args.egressRecordOk === true)) return null;
+    const st = args.store ?? getStore()?.egressOpLogStore?.();
+    if (!st) return null;
+    const sessionId = args.session.id;
+    const logFn: LaneLog = args.log ?? (() => {});
+    const cleanBase = withoutTurnSeparators([...args.foldBase]);
+
+    if (args.egressPendingHandle !== undefined) {
+        const pending = getEgressPending(args.egressPendingHandle);
+        if (pending === undefined || pending.resRid !== null) return null;
+        const baseView = pending.projected ?? (pending.ops.length === 0 ? pending.prev : egressReplay(pending.prev, pending.ops, sessionId));
+        if (baseView.length === 0) return null;
+        const prep = hydrateRefreshFoldedFromBaseView(cleanBase, baseView);
+        if (prep === null) return null;
+        const hasNewSummary = prep.hydrated.some(
+            (m) => typeof m.id === "string" && m.id.startsWith("acp_summary_") && !prep.baseSummaryIds.has(m.id),
+        );
+        if (!hasNewSummary) return null;
+        const ridHighWater = Math.max(
+            st.egressStateMaxRid?.(sessionId) ?? 0,
+            maxRidInEgressView(baseView),
+            maxRidInEgressOps(pending.ops),
+        );
+        let foldBatch: {
+            ops: EgressOp[];
+            nowMs: number;
+            ledger: EgressBlockLedgerInput | undefined;
+            projected: EgressViewRow[];
+        } | undefined;
+        const recorded = recordEgressTurnSafely(st, sessionId, {
+            prev: baseView,
+            baseSeq: pending.baseSeq ?? 0,
+            ridHighWater,
+            fold: true,
+            deferFold: true,
+            conversation: prep.hydrated,
+            systemText: prep.systemText,
+            log: logFn,
+            blockLedger: egressBlockLedgerFor(args.session),
+            armed: args.egressArmed === true,
+            truncatedRids: egressTruncationRids(args.session.state),
+            deferTo: (batch) => { foldBatch = batch; },
+        });
+        if (foldBatch === undefined) return null;
+        const composed = composeEgressPendingFold(args.egressPendingHandle, {
+            foldOps: foldBatch.ops,
+            projected: foldBatch.projected,
+            ledger: foldBatch.ledger,
+            nowMs: foldBatch.nowMs,
+            onFlushed: (view) => syncCarrierRidsFromLedger(args.session, view),
+        });
+        if (!composed) return null;
+        return rebuildCoreFromLog(recorded);
+    }
+
+    const baseSeq = st.egressStateMaxSeq(sessionId);
+    const baseView = st.egressStateView(sessionId);
+    if (baseView.length === 0) return null;
+    const prep = hydrateRefreshFoldedFromBaseView(cleanBase, baseView);
+    if (prep === null) return null;
+    const hasNewSummary = prep.hydrated.some(
+        (m) => typeof m.id === "string" && m.id.startsWith("acp_summary_") && !prep.baseSummaryIds.has(m.id),
+    );
+    if (!hasNewSummary) return null;
+    const recorded = recordEgressTurnSafely(st, sessionId, {
+        prev: baseView,
+        baseSeq,
+        fold: true,
+        conversation: prep.hydrated,
+        systemText: prep.systemText,
+        log: logFn,
+        blockLedger: egressBlockLedgerFor(args.session),
+        armed: args.egressArmed === true,
+        truncatedRids: egressTruncationRids(args.session.state),
+    });
+    syncCarrierRidsFromLedger(args.session, recorded);
+    return rebuildCoreFromLog(recorded);
 }
