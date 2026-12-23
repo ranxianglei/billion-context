@@ -16,11 +16,19 @@
 //   - the fault ladder (per-lane: the typed-fault sets genuinely differ by
 //     what each lane can reach, and the F-C re-decode tail is protocol-specific).
 
-import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
 import { syncCarrierRidsFromLedger, type Session } from "../session.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import type { BiliMessage } from "acp-kernel/wire";
+import {
+    anthropicToCore, coreToAnthropic,
+    openaiToCore, coreToOpenai,
+    googleToCore, coreToGoogle,
+    responsesToCore, coreToResponses,
+    type AnthropicRequestBody, type OpenAIRequestBody, type GoogleRequestBody, type ResponsesRequestBody,
+    type BiliMessage,
+} from "acp-kernel/wire";
+import type { CompressionCore, Config, RenderStrategy } from "acp-kernel";
 
 /** The log funnel every lane already passes around (egress-lane-io.ts keeps
  *  its LaneLog private; the signature is identical). */
@@ -124,4 +132,105 @@ export function recordEgressLaneTurn(args: {
         if (rebuilt !== null) onRebuilt(rebuilt);
     }
     return recorded !== null;
+}
+
+// ---------------------------------------------------------------------------
+// 3. The cross-protocol composition — the payoff of the three-layer split.
+//
+//    LAYER 1 inbound  : wire(A) → protocol-agnostic core messages  (XToCore)
+//    LAYER 2 middle   : the ONE protocol-agnostic kernel turn       (egressKernelPass → processTurn)
+//    LAYER 3 outbound : core messages → wire(B)                    (coreToX)
+//
+//    Before the split, each prepare* lane FUSED layer 1 and layer 3 into one
+//    1000+ line function bound to a single `protocol` variable, so inbound and
+//    outbound could never differ. The split makes A ≠ B expressible: the middle
+//    below is the same code path every same-protocol lane runs; only the two
+//    adapters around it change.
+// ---------------------------------------------------------------------------
+
+/** The four wire protocols a lane can speak, inbound or outbound. */
+export type CrossWireProtocol = "anthropic" | "openai" | "google" | "responses";
+
+/** LAYER 1 — inbound adapter: wire(A) → core messages. One per protocol; a thin
+ *  call over the kernel's pure XToCore primitive (the conversion itself lives in
+ *  the kernel, untouched). This is the inbound half the lanes used to fuse. */
+export function inboundToCore(
+    protocol: CrossWireProtocol,
+    body: unknown,
+    opts: { egressPlaneOn?: boolean } = {},
+): BiliMessage[] {
+    switch (protocol) {
+        case "anthropic": return anthropicToCore(body as AnthropicRequestBody, opts).msgs;
+        case "openai":    return openaiToCore(body as OpenAIRequestBody, opts).msgs;
+        case "google":    return googleToCore(body as GoogleRequestBody, opts).msgs;
+        case "responses": return responsesToCore(body as ResponsesRequestBody, opts).msgs;
+    }
+}
+
+/** LAYER 3 — outbound adapter: core messages → wire(B). One per protocol; a thin
+ *  call over the kernel's pure coreToX primitive. */
+export function coreToWire(
+    protocol: CrossWireProtocol,
+    messages: BiliMessage[],
+    opts: { model?: string } = {},
+): unknown {
+    switch (protocol) {
+        case "anthropic": return coreToAnthropic(messages);
+        case "openai":    return coreToOpenai(messages);
+        case "google":    return coreToGoogle(messages, { model: opts.model });
+        case "responses": return coreToResponses(messages);
+    }
+}
+
+/** The cross-protocol composition: inbound(A) → shared kernel middle →
+ *  outbound(B). This is what the three-layer split makes EXPRESSIBLE. The middle
+ *  (egressKernelPass → processTurn) is the SAME protocol-agnostic code path every
+ *  same-protocol lane runs; only the two adapters differ.
+ *
+ *  The middle here is the lean, deterministic path (egressArmed=false → a plain
+ *  processTurn: no egress authority, no swap, no record). The full production
+ *  middle layers egress authority, the record seam (recordEgressLaneTurn above),
+ *  nudge injection and each protocol's bookkeeping ON TOP of this same kernel
+ *  call — the lane-specific bookkeeping is deliberately NOT folded into a single
+ *  pass (it genuinely differs per lane: see the divergence notes in the issue);
+ *  what the split guarantees is that the wire↔core conversion and the kernel turn
+ *  are each written ONCE and freely composable. */
+export function composeCrossProtocol(args: {
+    core: CompressionCore;
+    session: Session;
+    config: Config;
+    inboundProtocol: CrossWireProtocol;
+    inboundBody: unknown;
+    outboundProtocol: CrossWireProtocol;
+    model?: string;
+    renderTags?: RenderStrategy;
+}): { outbound: unknown; turn: ReturnType<typeof egressKernelPass>["turn"] } {
+    const renderMsgs = inboundToCore(args.inboundProtocol, args.inboundBody, { egressPlaneOn: false });
+    const tokenCount = estimateWireTokens(renderMsgs);
+    const { turn } = egressKernelPass({
+        core: args.core,
+        renderMsgs,
+        egTailFrom: 0,
+        egressArmed: false,
+        egressSwapApplied: false,
+        snapshotRenderTailStart: undefined,
+        state: args.session.state,
+        config: args.config,
+        tokenCount,
+        tokenCountSource: "estimate",
+        renderTags: args.renderTags,
+        contentStore: undefined,
+    });
+    const outbound = coreToWire(args.outboundProtocol, turn.messages as BiliMessage[], { model: args.model });
+    return { outbound, turn };
+}
+
+/** A rough token estimate for the lean composition path. The production lanes
+ *  use effectiveTokenCount with protocol-specific image reserves; this only needs
+ *  to stay small enough that a short prompt runs a deterministic pass-through
+ *  turn under the ceiling. */
+function estimateWireTokens(messages: BiliMessage[]): number {
+    let chars = 0;
+    for (const m of messages) if (typeof m.text === "string") chars += m.text.length;
+    return Math.max(1, Math.ceil(chars / 4));
 }
