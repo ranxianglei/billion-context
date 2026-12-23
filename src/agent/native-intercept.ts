@@ -951,7 +951,8 @@ function emptySlotOversizeRefusal(
  *  when the media split is known, name it in the message so the user can tell
  *  at a glance whether any folding could ever bring this body under the cap. */
 export function unattributedByteOversizeRefusal(url: string, detail: { bytes: number; cap: number; mediaBytes?: number }): Response {
-    const basis = `its body (${detail.bytes.toLocaleString("en-US")} B) is larger than the silent-direct byte ceiling (${detail.cap.toLocaleString("en-US")} B)`;
+    const estTokens = Math.ceil(detail.bytes / 7.5);
+    const basis = `its body (${detail.bytes.toLocaleString("en-US")} B, ≥ ~${estTokens.toLocaleString("en-US")} tokens at ~7.5 bytes/token, #2122) is larger than the silent-direct byte ceiling (${detail.cap.toLocaleString("en-US")} B)`;
     // #8147: the media-only-oversize case is unrecoverable — the media alone
     // exceeds the ceiling, so no retry (or re-attribution, which would not
     // remove the media) can bring it under. The remedy text already says so;
@@ -971,7 +972,7 @@ export function unattributedByteOversizeRefusal(url: string, detail: { bytes: nu
     if (url.endsWith("/messages")) {
         return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message, retryable } }), { status: 422, headers });
     }
-    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed_bytes", message, retryable } }), { status: 422, headers });
+    return new Response(JSON.stringify({ error: { type: "server_error", code: "context_too_large", message, retryable } }), { status: 422, headers });
 }
 
 // ———— Oversized doom math (#2924/#4068, media-aware since #4111) ——————
