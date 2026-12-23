@@ -380,7 +380,7 @@ export function snapshotRetrievalNotes(session: Session): DropNote[] {
 
 /** Render buffered drop notes into ONE model-facing correction (pure — does
  *  not consume them). Returns null when nothing is pending. Rides as an
- *  ephemeral trailing user message (same channel as nudges). */
+ *  ephemeral trailing user message. */
 export function renderRetrievalNotes(notes: DropNote[]): string | null {
     if (notes.length === 0) return null;
     const lines = notes.map((n) => `${n.refs.join(", ")}: ${n.reason}`).join("; ");

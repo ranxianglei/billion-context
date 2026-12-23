@@ -53,7 +53,7 @@ function formatK(n: number): string {
     return `${n}`;
 }
 
-/** The neutral question appended as the trailing user message of the decision
+/** The neutral question appended at the end of the decision
  *  call. Host-owned wording (the kernel owns the ADVISORY nudge text; this is
  *  a different artifact). Deliberately non-imperative: the whole point of the
  *  feature is that the model gets a real veto instead of an instruction with
