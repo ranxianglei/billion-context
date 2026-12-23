@@ -83,8 +83,8 @@ import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kern
  * The residual is <2KB in practice (latches/records are small and bounded).
  */
 export const KSTATE_RESIDUAL_FIELDS = [
-    "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "nudge",
-    "stats", "terminalStreak", "nextRuleId", "deadRefs", "sweptOrphanCallIds",
+    "emergencyTruncateLatch", "absorbed", "rules", "nudge",
+    "stats", "terminalStreak", "nextRuleId",
     "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq",
 ] as const;
 
@@ -100,9 +100,8 @@ export function serializeKstateResidual(state: CompressionState): string {
 /** Serialize the kstate residual from the persisted `kstateJson` (the
  *  SessionRow's serialized kernel-state fields, EXCLUDING
  *  blocks/messageRefs/deadRefs/nextBlockId/nextRunId which come from
- *  dedicated tables). `deadRefs` is not in kstateJson (it has its own table),
- *  so it is skipped here — the sidecar carries the 12 in-kstateJson residual
- *  fields. Used by the block recorder (store.ts ingest) which only has the
+ *  dedicated tables. The sidecar carries the in-kstateJson residual fields.
+ *  Used by the block recorder (store.ts ingest) which only has the
  *  SessionRow, not the in-memory CompressionState. */
 export function serializeKstateResidualFromKstateJson(kstateJson: string): string {
     // #9072-A7: an EMPTY column is a legitimate "no kstate" (residual "{}"); a
@@ -129,7 +128,6 @@ export function serializeKstateResidualFromKstateJson(kstateJson: string): strin
     const kstate = parsed as Record<string, unknown>;
     const residual: Record<string, unknown> = {};
     for (const field of KSTATE_RESIDUAL_FIELDS) {
-        if (field === "deadRefs") continue; // not in kstateJson (dedicated table)
         const value = kstate[field];
         if (value !== undefined) residual[field] = value;
     }
