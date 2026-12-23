@@ -48,7 +48,7 @@ import { computeNudgeDecision, resolveLaneDecisions, surfaceOffDetail } from "./
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
-import { makeEgressDeferHandler, recordEgressLaneTurn } from "./core-pipeline.js";
+import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { EgressFullTableLoadError } from "../storage/egress-state.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
@@ -554,19 +554,20 @@ export async function prepareGoogle(
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                // #9174: the record leg + serve-from-log + deferred booking now live
-                // in core-pipeline.ts (recordEgressLaneTurn) — the #7574 recordCore
-                // gate, the #9004 carrier backfill and the #8970 defer are inside it.
-                // The lane supplies only its wire-shape onRebuilt.
-                egressRecordOk = recordEgressLaneTurn({
+                // #9174: WRITE half — book this turn's rows into the flow table
+                // (recordEgressLaneTurn: the #7574 recordCore gate, the #9004 carrier
+                // backfill, the #8970 defer). READ half — serveFromLedger replays them
+                // back and renders the lane's wire shape. Write and read are separate.
+                const recorded = recordEgressLaneTurn({
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
                     conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: googleOutboundSystem ?? googleClientSystem,
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
-                    onRebuilt: (rebuilt) => { rebuiltContents = coreToGoogle(rebuilt, { model }); },
                 });
+                egressRecordOk = recorded !== null;
+                serveFromLedger(recorded, egressSwapApplied, (rebuilt) => { rebuiltContents = coreToGoogle(rebuilt, { model }); });
             }
         }
         if (injectTools) {

@@ -20,6 +20,7 @@ import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egr
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
 import { syncCarrierRidsFromLedger, type Session } from "../session.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { type EgressViewRow } from "../storage/egress-state.js";
 import {
     anthropicToCore, coreToAnthropic,
     openaiToCore, coreToOpenai,
@@ -70,36 +71,33 @@ export function makeEgressDeferHandler(args: {
 }
 
 // ---------------------------------------------------------------------------
-// 2. The record leg (form A) — was three near-identical copies (google,
-//    anthropic, responses). openai's leg is a different shape and stays inline.
+// 2. The record seam — WRITE and READ are SEPARATE steps now (#9174). The flow
+//    table (the egress op-log: InsertOp/DeleteOp/UpdateOp rows + a system row)
+//    is the seam between them. recordEgressLaneTurn books this turn's rows
+//    (WRITE half); serveFromLedger replays them back into core and hands the
+//    lane its wire-shape render (READ half). Before the split the two were fused
+//    in one call (onRebuilt), so "recording" secretly did outbound work too —
+//    exactly the write/read tangle #9174 untangles.
+//
+//    Form A (google/anthropic/responses) uses the pair below. openai's leg is a
+//    different shape (recordEgressTurn direct + an inner try/catch + a loud
+//    null-rebuild fault) and stays inline, but its read half now replays through
+//    the SAME rebuildCoreFromLog (see serveOpenaiOutbound in prepare-openai).
 // ---------------------------------------------------------------------------
 
-/** Record this turn through the egress op-log seam and serve the rebuilt view
- *  back through onRebuilt. This is the whole "ledger record + outbound
- *  rebuild" step the lanes used to duplicate.
+/** WRITE half (form A): book this turn's IUD rows into the egress op-log (the
+ *  "flow table") and backfill the carrier rids from the booked ledger (#9004:
+ *  the carrier binds by rid, not msgid). Returns the booked rows, or null when
+ *  the turn was NOT recorded.
  *
  *  Gate (#7574): when the authority resolved a base but its recordCore is null
  *  (a resolve that refused to hand this turn a recordable view — damaged log or
- *  armed probe failure), the flow is NOT written; return false and let the lane
+ *  armed probe failure), the flow is NOT written; return null and let the lane
  *  keep its own core (the retry self-heals).
  *
- *  On a successful record the carrier rids are backfilled from the booked
- *  ledger (#9004: the carrier binds by rid, not msgid), and — only on an
- *  authoritative turn (armed + swap applied) — the outbound is rebuilt from the
- *  log and handed to onRebuilt so the lane renders ITS wire shape from the
- *  rebuilt core.
- *
- *  A null rebuild here is NOT a typed fault: it preserves these three lanes'
- *  long-standing behavior — the kernel output is served beside the ledger and
- *  onRebuilt is simply skipped. This extraction deliberately does not change
- *  that. (The openai leg fails loudly on this exact case with
- *  EgressInvariantFaultError; aligning these lanes to that is a behavior change
- *  that belongs in its own PR, not a silent refactor.) Typed faults raised by
- *  the record itself ARE rethrown by recordEgressTurnSafely and surface through
- *  the lane's catch ladder.
- *
- *  Returns whether the turn was recorded (recorded !== null), which the lane
- *  stores as egressRecordOk for the ack gate. */
+ *  Typed faults raised by the record itself ARE rethrown by recordEgressTurnSafely
+ *  and surface through the lane's catch ladder. This function does NO outbound
+ *  work — reading the booked rows back is serveFromLedger's job. */
 export function recordEgressLaneTurn(args: {
     st: Parameters<typeof recordEgressTurnSafely>[0];
     sessionId: string;
@@ -116,10 +114,9 @@ export function recordEgressLaneTurn(args: {
     systemText: string;
     chainDeclared?: boolean;
     deferTo: EgressDeferHandler;
-    onRebuilt: (rebuilt: BiliMessage[]) => void;
-}): boolean {
-    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, conversation, systemText, chainDeclared, deferTo, onRebuilt } = args;
-    if (egressAuth !== null && egressAuth.recordCore === null) return false;
+}): EgressViewRow[] | null {
+    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, conversation, systemText, chainDeclared, deferTo } = args;
+    if (egressAuth !== null && egressAuth.recordCore === null) return null;
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
         baseSeq: egressAuth?.baseSeq ?? 0,
@@ -134,11 +131,24 @@ export function recordEgressLaneTurn(args: {
         deferTo,
     });
     if (recorded !== null) syncCarrierRidsFromLedger(session, recorded);
+    return recorded;
+}
+
+/** READ half (form A): replay the booked rows back into core and hand the lane
+ *  its wire-shape render via onRebuilt. Only an authoritative turn (swap applied)
+ *  serves from the log; a non-authoritative turn keeps the kernel output it
+ *  already rendered.
+ *
+ *  A null rebuild here is NOT a typed fault: it preserves these three lanes'
+ *  long-standing behavior — the kernel output is served beside the ledger and
+ *  onRebuilt is simply skipped. (The openai leg fails loudly on this exact case
+ *  with EgressInvariantFaultError; aligning these lanes to that is a behavior
+ *  change that belongs in its own PR, not a silent refactor.) */
+export function serveFromLedger(recorded: EgressViewRow[] | null, egressSwapApplied: boolean, onRebuilt: (rebuilt: BiliMessage[]) => void): void {
     if (recorded !== null && egressSwapApplied) {
         const rebuilt = rebuildCoreFromLog(recorded);
         if (rebuilt !== null) onRebuilt(rebuilt);
     }
-    return recorded !== null;
 }
 
 // ---------------------------------------------------------------------------

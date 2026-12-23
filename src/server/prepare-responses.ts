@@ -59,7 +59,7 @@ import { computeNudgeDecision, resolveLaneDecisions, surfaceOffDetail } from "./
 import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressTinyBudget, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
-import { makeEgressDeferHandler, recordEgressLaneTurn } from "./core-pipeline.js";
+import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { EgressFullTableLoadError } from "../storage/egress-state.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER, rebuildAppendPrefix, restampTailCores } from "./envelope.js";
@@ -787,13 +787,13 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         if (!egressSide && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                // #9174: the record leg + serve-from-log + deferred booking now live
-                // in core-pipeline.ts (recordEgressLaneTurn) — the #7574 recordCore
-                // gate, the #9004 carrier backfill and the #8970 defer are inside it.
-                // The lane supplies its pre-repair CORE (#9121: coreForRecord is the
-                // repair's INPUT, never carries the OUTBOUND-ONLY separators), the
-                // chain declaration, and the re-repair onRebuilt.
-                egressRecordOk = recordEgressLaneTurn({
+                // #9174: WRITE half — book this turn's rows into the flow table
+                // (recordEgressLaneTurn: the #7574 recordCore gate, the #9004 carrier
+                // backfill, the #8970 defer). The lane supplies its pre-repair CORE
+                // (#9121: coreForRecord is the repair's INPUT, never carries the
+                // OUTBOUND-ONLY separators) and the chain declaration. READ half —
+                // serveFromLedger replays the rows back and re-repairs the ordering.
+                const recorded = recordEgressLaneTurn({
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: egressIncrActive,
@@ -801,18 +801,19 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
                     systemText: projection.systemParts.join("\n\n"),
                     chainDeclared: typeof parsed.previous_response_id === "string" && parsed.previous_response_id !== "",
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
-                    onRebuilt: (rebuilt) => {
-                        // #9121: the record stripped the ordering separators, so the
-                        // rebuilt view has none. Re-run the ordering repair on it: the
-                        // separators land back on the SERVE view and separatorSlots is
-                        // re-minted in the same pass (collectSeparatorManifest matches
-                        // carriers by object identity against the final wire array, so
-                        // the slots MUST come from this repair). withoutTurnSeparators
-                        // also heals legacy ledgers that still carry acp_turn_sep_* rows.
-                        const reRepaired = repairResponsesAssistantOrdering(withoutTurnSeparators(rebuilt), originalMessages);
-                        laneCore = reRepaired.messages;
-                        separatorSlots = reRepaired.slots;
-                    },
+                });
+                egressRecordOk = recorded !== null;
+                serveFromLedger(recorded, egressSwapApplied, (rebuilt) => {
+                    // #9121: the record stripped the ordering separators, so the
+                    // rebuilt view has none. Re-run the ordering repair on it: the
+                    // separators land back on the SERVE view and separatorSlots is
+                    // re-minted in the same pass (collectSeparatorManifest matches
+                    // carriers by object identity against the final wire array, so
+                    // the slots MUST come from this repair). withoutTurnSeparators
+                    // also heals legacy ledgers that still carry acp_turn_sep_* rows.
+                    const reRepaired = repairResponsesAssistantOrdering(withoutTurnSeparators(rebuilt), originalMessages);
+                    laneCore = reRepaired.messages;
+                    separatorSlots = reRepaired.slots;
                 });
             }
         }

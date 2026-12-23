@@ -56,7 +56,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
-import { makeEgressDeferHandler, recordEgressLaneTurn } from "./core-pipeline.js";
+import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger } from "./core-pipeline.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
@@ -772,19 +772,19 @@ export async function prepareAnthropic(
         if (egressPlaneGateOn() && !anthropicTitleGen) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                // #9174: the record leg + serve-from-log + deferred booking now live
-                // in core-pipeline.ts (recordEgressLaneTurn) — the #7574 recordCore
-                // gate, the #9004 carrier backfill and the #8970 defer are inside it.
-                // The lane supplies only its wire-shape onRebuilt.
-                egressRecordOk = recordEgressLaneTurn({
+                // #9174: WRITE half — book this turn's rows into the flow table
+                // (recordEgressLaneTurn). READ half — serveFromLedger replays them
+                // back and renders the lane's wire shape. Write and read are separate.
+                const recorded = recordEgressLaneTurn({
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
                     conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: extractSystem(systemOut) ?? "",
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
-                    onRebuilt: (rebuilt) => { rebuiltMessages = coreToAnthropic(rebuilt, anthropicCacheMarks ?? clientCacheControls); },
                 });
+                egressRecordOk = recorded !== null;
+                serveFromLedger(recorded, egressSwapApplied, (rebuilt) => { rebuiltMessages = coreToAnthropic(rebuilt, anthropicCacheMarks ?? clientCacheControls); });
             }
         }
         // #1637: stamp the steady body's system. NOTE: parsed.system stays the

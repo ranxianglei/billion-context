@@ -63,7 +63,20 @@ interface EgressRecordSourceMsg {
     contentType?: unknown;
     text?: unknown;
 }
-import { rebuildOutboundFromLog } from "../storage/egress-serve.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+
+/** READ half (openai): replay the booked rows back into core and render the
+ *  openai wire shape. The flow-table replay (rebuildCoreFromLog) is the SAME
+ *  shared primitive the form-A lanes use; openai's outbound chain (systemToUser
+ *  + coreToOpenai + harden) is applied HERE in the lane — the outbound adapter —
+ *  not in the shared storage helper (#9174 write/read split: the read half is
+ *  the lane's core→protocol render). Returns null when any row is unrebuildable
+ *  byte-exactly (the caller decides: serve kernel output, or fail loud). */
+function serveOpenaiOutbound(view: readonly EgressViewRow[]): OpenAIMessage[] | null {
+    const core = rebuildCoreFromLog(view);
+    if (core === null) return null;
+    return hardenOpenaiAssistantContent(coreToOpenai(systemToUser(core, (m: BiliMessage) => isRenderedSummaryMessage(m))));
+}
 import { resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView } from "./egress-lane-io.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { makeEgressDeferHandler } from "./core-pipeline.js";
@@ -890,9 +903,9 @@ export async function prepareOpenai(
                     // binds by rid, not msgid (the #9016 lookup is retired).
                     syncCarrierRidsFromLedger(session, view);
                     egressRecordOk = true;
-                    const reb = rebuildOutboundFromLog(view);
-                    if (reb !== null) {
-                        rebuiltMessages = reb.elements;
+                    const elements = serveOpenaiOutbound(view);
+                    if (elements !== null) {
+                        rebuiltMessages = elements;
                         egressServedFromLog = true;
                         log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
                     } else if (egressArmed && egressSwapApplied) {
@@ -1309,11 +1322,11 @@ export async function prepareOpenai(
             const st = getStore().egressOpLogStore();
             const view = egressBaseRows ?? (st ? st.egressStateView(sessionId) : undefined);
             if (st && view && legacyCoreElements !== undefined) {
-                const reb = rebuildOutboundFromLog(view);
-                if (reb === null) {
+                const elements = serveOpenaiOutbound(view);
+                if (elements === null) {
                     log("info", `[${sessionId}] egress-serve shadow: unrebuildable (log gap or out-of-scope row) — legacy kept`);
                 } else {
-                    const same = JSON.stringify(reb.elements) === JSON.stringify(legacyCoreElements);
+                    const same = JSON.stringify(elements) === JSON.stringify(legacyCoreElements);
                     log("info", `[${sessionId}] egress-serve shadow: ${same ? "IDENTICAL" : "DIVERGENT"} (${view.length} rows)`);
                 }
             }
