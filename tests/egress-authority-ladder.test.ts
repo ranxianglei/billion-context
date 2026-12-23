@@ -8,7 +8,7 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { EgressAuthorityRejectError } from "../src/storage/egress-record.ts";
-import { egressAuthorityProbe, egressIncrementalPassEligible, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
+import { egressAuthorityProbe, egressIncrementalPassEligible, egressSpliceKernelView, egressSwapConsume, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 
@@ -451,4 +451,44 @@ test("egress-lane-io: the incremental-pass gate — every conjunct load-bearing,
     assert.equal(egressIncrementalPassEligible({ ...base, snapshotRenderTailStart: 3 }), false, "D-lane render stays full");
     // degenerate boundary: the whole view is fresh (tailFrom 0) — eligible.
     assert.equal(egressIncrementalPassEligible({ ...base, egTailFrom: 0 }), true, "a whole-view-fresh tail is eligible");
+});
+
+// #9160 follow-up: the shared swap-consumption + splice helpers that all four
+// lanes now route through. The swap has three outcomes (no swap / incremental
+// core / full byte-swap); the splice reattaches the untouched ledger seed.
+test("egressSwapConsume: all three branches (#9160)", () => {
+    const seed = M("u1", "seed-1");
+    const tail = M("u2", "tail-2");
+    // (a) no swapped core (null) → not consumed, tail boundary -1.
+    const noSwap = egressSwapConsume({ swappedCore: null, tailFrom: 1, incrActive: false, incrSeedCount: 1, msgs: [seed, tail] });
+    assert.equal(noSwap.consumed, false);
+    assert.equal(noSwap.egTailFrom, -1);
+    assert.equal(noSwap.msgs.length, 2, "msgs echoed unchanged when there is no swap");
+    // (b) incremental core active → msgs kept as-is, boundary = seedCount.
+    const incr = egressSwapConsume({ swappedCore: [seed, tail], tailFrom: undefined, incrActive: true, incrSeedCount: 1, msgs: [seed, tail] });
+    assert.equal(incr.consumed, true);
+    assert.equal(incr.egTailFrom, 1, "the seed prefix length is the tail boundary");
+    assert.equal(incr.msgs.length, 2, "the core is already authoritative — no byte replacement");
+    // (c) full byte-swap → msgs replaced by swappedCore, boundary = tailFrom.
+    const swapped = egressSwapConsume({ swappedCore: [tail], tailFrom: 1, incrActive: false, incrSeedCount: -1, msgs: [seed, tail] });
+    assert.equal(swapped.consumed, true);
+    assert.equal(swapped.egTailFrom, 1);
+    assert.equal(swapped.msgs.length, 1, "the core replaces the bytes on a full swap");
+    assert.equal(swapped.msgs[0].id, "u2", "swappedCore is the consumed core");
+    // tailFrom undefined on a byte-swap degrades to -1 (full pass).
+    const noBoundary = egressSwapConsume({ swappedCore: [tail], tailFrom: undefined, incrActive: false, incrSeedCount: -1, msgs: [seed, tail] });
+    assert.equal(noBoundary.egTailFrom, -1);
+});
+
+test("egressSpliceKernelView: reattaches the untouched seed only when incremental (#9160)", () => {
+    const renderMsgs = [M("u1", "seed-1"), M("u2", "seed-2"), M("u3", "tail-3")];
+    const turnMessages = [M("u3-out", "tail-3 processed")];
+    // incremental: seed prefix [0,2) + the kernel's tail output.
+    const spliced = egressSpliceKernelView(renderMsgs, 2, true, turnMessages);
+    assert.equal(spliced.length, 3);
+    assert.equal(spliced[0].id, "u1");
+    assert.equal(spliced[1].id, "u2");
+    assert.equal(spliced[2].id, "u3-out", "the tail slot carries the kernel output");
+    // non-incremental: the kernel output passes through untouched.
+    assert.equal(egressSpliceKernelView(renderMsgs, 2, false, turnMessages), turnMessages);
 });
