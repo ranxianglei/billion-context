@@ -359,6 +359,21 @@ export class ResponsesWsUpstream {
         this.log("debug", `upstream checkpoint reset reason=${reason}`);
     }
 
+    /** Forward a lightweight WS control frame (e.g. `response.interrupt` or
+     *  `response.cancel`) verbatim to the active upstream WebSocket. Returns
+     *  true when delivered, false if no active upstream WS exchange is open. */
+    sendControlFrame(rawText: string): boolean {
+        if (!this.active || !this.socket || this.socket.readyState !== UpstreamWebSocket.OPEN) {
+            return false;
+        }
+        try {
+            this.socket.send(rawText);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     close(reason = "transport-close"): void {
         const socket = this.socket;
         this.socket = undefined;
@@ -790,6 +805,41 @@ export class ResponsesWsSession implements WsBridgeSession {
     onMessage(data: Buffer, binary: boolean): void {
         const peer = this.context.peer;
         if (binary) { peer.close(1003, "Responses requires text frames"); return; }
+        // Fast-path lightweight WS control frames (`response.interrupt` /
+        // `response.cancel`) BEFORE `this.busy`: Codex sends `response.interrupt`
+        // mid-turn to steer/interrupt an active generation OR right as a turn
+        // finishes (racing `response.completed`). Rejecting with 409 while busy
+        // or 400 ("expected a response.create frame, got response.interrupt")
+        // while idle breaks Codex turns on real sessions.
+        let preParsedFrame: unknown;
+        let hasPreParsedFrame = false;
+        if (data.length <= 64 * 1024) {
+            try {
+                preParsedFrame = JSON.parse(data.toString("utf8"));
+                hasPreParsedFrame = true;
+            } catch {
+                // Fall through to standard busy / JSON error handling below.
+            }
+            if (
+                hasPreParsedFrame &&
+                object(preParsedFrame) &&
+                (preParsedFrame.type === "response.interrupt" || preParsedFrame.type === "response.cancel")
+            ) {
+                const frameType = String(preParsedFrame.type);
+                if (!this.busy) {
+                    this.context.log("debug", `ignoring late ${frameType} frame while idle (turn already finished)`);
+                    return;
+                }
+                const forwarded = this.transport.sendControlFrame(data.toString("utf8"));
+                if (forwarded) {
+                    this.context.log("info", `forwarded client control frame upstream type=${frameType}`);
+                } else {
+                    this.context.log("info", `cancelling active non-WS exchange for client control frame type=${frameType}`);
+                    this.active?.destroy();
+                }
+                return;
+            }
+        }
         if (this.busy) { this.context.log("warn", "client rejected reason=response-in-progress"); peer.send(errorFrame("response_in_progress", "Only one active response is supported", 409)); return; }
         // Each admission failure names its own branch on the wire AND in the log:
         // the old shared "invalid_request" / "Invalid or oversized" bucket (#2126)
@@ -807,7 +857,7 @@ export class ResponsesWsSession implements WsBridgeSession {
         // below it would double-count history).
         let deltaContinuation: { id: string; tail: unknown[] } | undefined;
         try {
-            const rawFrame: unknown = JSON.parse(data.toString());
+            const rawFrame: unknown = hasPreParsedFrame ? preParsedFrame : JSON.parse(data.toString());
             if (!object(rawFrame) || rawFrame.type !== "response.create") {
                 refuse("invalid_request", `expected a response.create frame, got ${describeEventType(rawFrame)}`, 400);
                 return;
