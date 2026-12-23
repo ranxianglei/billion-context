@@ -193,6 +193,13 @@ type SelfHealRoundInputs = {
 
 type LogFn = (level: "info" | "warn", message: string) => void;
 
+/** Reset both the persisted self-heal latch and in-memory streak counters
+ *  (e.g. on native compaction rebase when the session starts a fresh lifecycle). */
+export function resetSelfHeal(session: Session): void {
+    clearSelfHeal(session);
+    counters.delete(session);
+}
+
 /** Evaluate one prepared round. Pure w.r.t. inputs; mutates only the WeakMap
  * counters and (on transitions) session.metadata.selfHeal. Called once per
  * HTTP request after prepare, on EVERY main round — the kernel emits a
