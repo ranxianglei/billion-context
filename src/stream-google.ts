@@ -59,8 +59,8 @@ function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
         }
         keptParts.push(part);
     }
-    // #1097: non-stream has no re-request to ride — retrieval full text rides
-    // inline after the ack, same as the anthropic rewrite twin.
+    // #1097: terminal/mixed responses have no re-request to carry a queued
+    // original. Deliver its full text inline with the tool receipt.
     for (const injection of drainPendingRetrievals(ctx.session)) {
         if (typeof injection.text === "string") noteParts.push(injection.text);
     }
