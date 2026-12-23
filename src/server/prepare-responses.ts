@@ -739,7 +739,14 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });
                 egressRecordOk = recorded !== null;
-                serveFromLedger(recorded, egressSwapApplied, (rebuilt) => {
+                // #9174 serve ordering (owner ruling 2026-12-24): the render
+                // CONSUMES the table read — replay the booked rows back and repair
+                // the ordering on the REBUILT view. An authoritative turn whose
+                // rebuild is null is a loud fault (serveFromLedger throws, #9160);
+                // a ledger-free turn (serveSource null) keeps the default laneCore
+                // (the repaired kernel output) — the "provably ledger-free" fallback.
+                const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
+                if (serveSource !== null) {
                     // #9121: the record stripped the ordering separators, so the
                     // rebuilt view has none. Re-run the ordering repair on it: the
                     // separators land back on the SERVE view and separatorSlots is
@@ -747,10 +754,10 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
                     // carriers by object identity against the final wire array, so
                     // the slots MUST come from this repair). withoutTurnSeparators
                     // also heals legacy ledgers that still carry acp_turn_sep_* rows.
-                    const reRepaired = repairResponsesAssistantOrdering(withoutTurnSeparators(rebuilt), originalMessages);
+                    const reRepaired = repairResponsesAssistantOrdering(withoutTurnSeparators(serveSource), originalMessages);
                     laneCore = reRepaired.messages;
                     separatorSlots = reRepaired.slots;
-                });
+                }
             }
         }
         rebuiltInput = patchResponsesInput(projection, laneCore);

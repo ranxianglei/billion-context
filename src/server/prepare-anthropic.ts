@@ -621,10 +621,6 @@ export async function prepareAnthropic(
         // the pre-injection core is captured here so the record sees this
         // turn's messages regardless of the serve swap.
         const laneCoreForRecord = egressMessages;
-        rebuiltMessages = coreToAnthropic(egressMessages, anthropicCacheMarks ?? clientCacheControls);
-        if (sysNotes.length > 0) {
-            rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, sysNotes.map((text) => ({ role: "user" as const, content: text })));
-        }
 
         systemOut = injectSystem(parsed, opts, prompts, loopConfig, surface, visibilityMarkers, laneDecisions.compressSurfaceOff, laneDecisions.mcpDialect, detectGenerationBoundary(session, processedMessages, log));
         // #8312 (the table-as-input-domain flip): RECORD the kernel's output
@@ -636,13 +632,19 @@ export async function prepareAnthropic(
         // turns (never armed, no latch) resolve pre-kernel too (so a damaged
         // mirror logs "turn not recorded" here as well), record against the
         // resolved base, and keep their default outbound — no swap.
+        // #9174 owner ruling 2026-12-24: ④ write-table → ⑤ read-table → ③
+        // render. The outbound CONSUMES the table read; an authoritative turn
+        // whose rebuild is null throws inside serveFromLedger (#9160 exit
+        // control). sysNotes are ephemeral tails riding ONLY the ledger-free
+        // render — an authoritative turn serves the ledger bytes verbatim
+        // (preserves the pre-#9174 overwrite semantics exactly).
+        let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
         if (egressPlaneGateOn() && !anthropicTitleGen) {
             const st = getStore().egressOpLogStore();
             if (st) {
                 // #9174: WRITE half — book this turn's rows into the flow table
-                // (recordEgressLaneTurn). READ half — serveFromLedger replays them
-                // back and renders the lane's wire shape. Write and read are separate.
-                const recorded = recordEgressLaneTurn({
+                // (recordEgressLaneTurn).
+                recorded = recordEgressLaneTurn({
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
@@ -651,8 +653,13 @@ export async function prepareAnthropic(
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });
                 egressRecordOk = recorded !== null;
-                serveFromLedger(recorded, egressSwapApplied, (rebuilt) => { rebuiltMessages = coreToAnthropic(rebuilt, anthropicCacheMarks ?? clientCacheControls); });
             }
+        }
+        // ⑤ read-table → ③ render the source of truth.
+        const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
+        rebuiltMessages = coreToAnthropic(serveSource ?? egressMessages, anthropicCacheMarks ?? clientCacheControls);
+        if (serveSource === null && sysNotes.length > 0) {
+            rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, sysNotes.map((text) => ({ role: "user" as const, content: text })));
         }
         // #1637: stamp the steady body's system. NOTE: parsed.system stays the
         // #1085 frozen CLIENT head (injectSystem's in-place view) — the round-2

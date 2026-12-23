@@ -25,6 +25,7 @@ import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING 
 import { recordConflict, dshNativeCompactionWitness } from "../conflict-watch.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { type EgressViewRow } from "../storage/egress-state.js";
+import { EgressInvariantFaultError } from "../storage/egress-record.js";
 import {
     anthropicToCore, coreToAnthropic,
     openaiToCore, coreToOpenai,
@@ -157,20 +158,33 @@ export function recordEgressLaneTurn(args: {
 }
 
 /** READ half (form A): replay the booked rows back into core and hand the lane
- *  its wire-shape render via onRebuilt. Only an authoritative turn (swap applied)
- *  serves from the log; a non-authoritative turn keeps the kernel output it
- *  already rendered.
+ *  the SOURCE OF TRUTH to render (owner ruling 2026-12-24: ④ write-table →
+ *  ⑤ read-table → ③ render — the render CONSUMES the table read, it never
+ *  precedes it). Returns the rebuilt core for an authoritative turn (swap
+ *  applied), or null when the turn is not authoritative — the lane then renders
+ *  its own kernel output (the ledger-free fallback openai's #9160 note calls a
+ *  "provably ledger-free" turn).
  *
- *  A null rebuild here is NOT a typed fault: it preserves these three lanes'
- *  long-standing behavior — the kernel output is served beside the ledger and
- *  onRebuilt is simply skipped. (The openai leg fails loudly on this exact case
- *  with EgressInvariantFaultError; aligning these lanes to that is a behavior
- *  change that belongs in its own PR, not a silent refactor.) */
-export function serveFromLedger(recorded: EgressViewRow[] | null, egressSwapApplied: boolean, onRebuilt: (rebuilt: BiliMessage[]) => void): void {
+ *  An authoritative turn whose rebuild returns null is a LOUD fault (#9160
+ *  exit-control hole): the ledger and the outbound would desync, so this throws
+ *  EgressInvariantFaultError (loud 500, rule 0) rather than silently serving the
+ *  kernel output beside the ledger. Gated on egressArmed && swap — the same
+ *  authoritative gate the openai leg uses (prepare-openai.ts serveOpenaiOutbound
+ *  null branch). */
+export function serveFromLedger(
+    recorded: EgressViewRow[] | null,
+    egressSwapApplied: boolean,
+    egressArmed: boolean,
+): BiliMessage[] | null {
     if (recorded !== null && egressSwapApplied) {
         const rebuilt = rebuildCoreFromLog(recorded);
-        if (rebuilt !== null) onRebuilt(rebuilt);
+        if (rebuilt === null && egressArmed) {
+            throw new EgressInvariantFaultError(
+                "egress-serve rebuild returned null on an authoritative turn (log gap or out-of-scope row) — refusing to serve kernel output beside the ledger");
+        }
+        return rebuilt;
     }
+    return null;
 }
 
 // ---------------------------------------------------------------------------

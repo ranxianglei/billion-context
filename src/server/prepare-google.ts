@@ -393,7 +393,6 @@ export async function prepareGoogle(
         // system is assembled below, so the recorded system row is the
         // lane's OUTBOUND system.
         const laneCoreForRecord = egressMessages;
-        rebuiltContents = coreToGoogle(egressMessages, { model });
 
         // ONLY the static compress prompt joins the client's system text — the
         // system instruction is the prefix-cache anchor and must stay
@@ -429,14 +428,19 @@ export async function prepareGoogle(
         // then serve this turn's outbound from the recorded rows. The swap
         // itself moved pre-kernel (the seam above); record-only and
         // bootstrap turns keep their default outbound bytes (no regression).
+        // #9174 owner ruling 2026-12-24: ④ write-table → ⑤ read-table → ③
+        // render. The outbound CONSUMES the table read (serveFromLedger's
+        // return); a ledger-free turn renders the kernel output. An
+        // authoritative turn whose rebuild is null throws inside
+        // serveFromLedger (#9160 exit control) — no silent fallback.
+        let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
                 // #9174: WRITE half — book this turn's rows into the flow table
                 // (recordEgressLaneTurn: the #7574 recordCore gate, the #9004 carrier
-                // backfill, the #8970 defer). READ half — serveFromLedger replays them
-                // back and renders the lane's wire shape. Write and read are separate.
-                const recorded = recordEgressLaneTurn({
+                // backfill, the #8970 defer).
+                recorded = recordEgressLaneTurn({
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
@@ -445,9 +449,10 @@ export async function prepareGoogle(
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });
                 egressRecordOk = recorded !== null;
-                serveFromLedger(recorded, egressSwapApplied, (rebuilt) => { rebuiltContents = coreToGoogle(rebuilt, { model }); });
             }
         }
+        // ⑤ read-table → ③ render the source of truth.
+        rebuiltContents = coreToGoogle(serveFromLedger(recorded, egressSwapApplied, egressArmed) ?? egressMessages, { model });
         if (injectTools) {
             toolsOut = injectGoogleTool(parsed.tools, [...(absorbActive ? [absorbTools.google] : []), ...(rulesActive ? [RULE_TOOL_GOOGLE] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).google] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []), ...(blockOpsActive ? blockOps.google : [])], surface?.toolPrompts, ccrEnabled(session), externalSummaryEnabled(config));
         }
