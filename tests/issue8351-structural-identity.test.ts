@@ -7,15 +7,7 @@ import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import {
-    egressAppendTurn,
-    egressFork,
-    egressFlowWalkBackPaged,
-    egressMaterializeStatePaged,
-    egressStateAtPaged,
-    egressStateRead,
-    type EgressViewRow,
-} from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressFork, egressStateRead, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { egressPointFork } from "../src/storage/egress-block.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { biliStructKeys, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
@@ -30,15 +22,8 @@ function open() {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAtPaged(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => (db.prepare("SELECT COALESCE(MAX(rid), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid, seq) => {
-            const removed = db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?").run(sid, seq);
-            egressMaterializeStatePaged(db, sid, egressStateAtPaged(db, sid, seq), Date.now());
-            return Number(removed.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBackPaged(db, sid),
     };
     return { db, store, dir };
 }
