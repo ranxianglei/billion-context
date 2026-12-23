@@ -507,8 +507,9 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  / state.num / state.ref, flow.log_seq) and the old payload keys (num,
  *  ref) are GONE with no compatibility layer (owner ruling): the tables
  *  never shipped, a dev DB in the old shape is dropped and recreated below
- *  (the same one-step never-shipped rule), and the state rebuilds from the
- *  flow on demand. The state PK covers (session_id, rid); the msgid index
+ *  (the same one-step never-shipped rule), and the state is materialized
+ *  from the flow on every write (a serving read never rebuilds it). The
+ *  state PK covers (session_id, rid); the msgid index
  *  stays (the pin channel keys on it). The flow index serves +U targeting
  *  and -D endpoint resolution.
  *  Probe-first, no version bump (the tables never shipped). */
@@ -572,6 +573,7 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     PRIMARY KEY (session_id, op_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_egress_state_msgid ON egress_state (session_id, msgid);
+CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_type ON egress_flow (session_id, type);
@@ -662,8 +664,7 @@ CREATE TABLE IF NOT EXISTS egress_block_state (
  *  the legacy projection, neither of which exists for an egress-on session).
  *  Append-only like egress_flow: rows are NEVER deleted (the session-scope
  *  sweep only), op_seq dense per session, payload = the exact arguments the
- *  in-memory ledger consumed. REBUILD BY REPLAY (same discipline as
- *  egressStateAt): rows are replayed through recordCacheSample /
+ *  in-memory ledger consumed. REBUILD BY REPLAY: rows are replayed through recordCacheSample /
  *  recordCacheFolds in order; replay must reproduce the ledger field-for-
  *  field (golden-tested) — a failed replay is session-level damage on the
  *  existing ladder, never a fuzzy merge. The MATIALIZED summary is a
@@ -850,6 +851,15 @@ export function migrateSchema(db: {
             db.exec("DROP INDEX IF EXISTS idx_egress_state_msgid");
             db.exec(EGRESS_STATE_DDL);
         });
+    }
+    // #9127 (streaming rewrite): the paged serving read walks egress_state in
+    // pos order (keyset: WHERE session_id = ? AND pos > ? ORDER BY pos LIMIT
+    // ?) — the pos index turns each page into an index range scan. PROBE-
+    // FIRST (the ccr discipline): a db that already carries the new-shape
+    // tables never re-runs EGRESS_STATE_DDL, so the index needs its own
+    // idempotent step here; a fresh db gets it from the DDL above.
+    if (egressCols.length > 0) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos)");
     }
     // #7577: the block lifecycle log — own probe (same discipline, no bump).
     // Usage event stream (owner ruling 2026-11-27): third table of the

@@ -21,17 +21,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import {
-    egressBlockAppend,
-    egressBlockView,
-    egressBlockReplay,
-    egressPointFork,
-    diffBlockSet,
-    EgressBlockCorruptError,
-    type EgressBlockOp,
-    type EgressBlockSnapshot,
-} from "../src/storage/egress-block.ts";
-import { egressAppendTurn, egressStateView, egressStateAt } from "../src/storage/egress-state.ts";
+import { egressBlockAppend, egressBlockView, egressBlockReplayPaged, egressPointFork, diffBlockSet, EgressBlockCorruptError, type EgressBlockOp, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
+import { egressAppendTurn, egressStateView } from "../src/storage/egress-state.ts";
 import type { CompressionBlock } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -86,11 +77,11 @@ test("replay determinism: I/U op sequence → same block set", () => {
         assert.equal(view.get("b1")!.supersedesBlockId, "b2");
         assert.equal(view.get("b2")!.active, true);
         // replay at op_seq 2 (after first append: b1@1, b2@2)
-        const r1 = egressBlockReplay(H.db, S, 2);
+        const r1 = egressBlockReplayPaged(H.db, S, 2);
         assert.equal(r1.blocks.size, 2);
         assert.equal(r1.blocks.get("b1")!.active, true);
         // replay at op_seq 3 (after second append: b1 U@3)
-        const r2 = egressBlockReplay(H.db, S, 3);
+        const r2 = egressBlockReplayPaged(H.db, S, 3);
         assert.equal(r2.blocks.size, 2);
         assert.equal(r2.blocks.get("b1")!.active, false);
     } finally { close(H); }
@@ -117,9 +108,9 @@ test("reap = terminal D row with the full final snapshot; the state row is physi
         const rows = H.db.prepare("SELECT row_type FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq").all(S) as { row_type: string }[];
         assert.deepEqual(rows.map((r) => r.row_type), ["I", "I", "D"]);
         // replay sees the block only before the D
-        const before = egressBlockReplay(H.db, S, 2);
+        const before = egressBlockReplayPaged(H.db, S, 2);
         assert.equal(before.blocks.has("b1"), true);
-        const atD = egressBlockReplay(H.db, S, 3);
+        const atD = egressBlockReplayPaged(H.db, S, 3);
         assert.equal(atD.blocks.has("b1"), false);
         assert.equal(atD.blocks.get("b2")!.active, true);
         // the D row's payload carries the terminal snapshot
@@ -262,8 +253,6 @@ test("interleave regression (the review-critical bug): flow stays DENSE when mes
         // truncated the just-written row every turn, the log froze).
         const view = egressStateView(H.db, S);
         assert.deepEqual(view.map((r) => r.msgid), ["m00001", "m00002", "m00003"]);
-        const at2 = egressStateAt(H.db, S, 2);
-        assert.deepEqual(at2.map((r) => r.msgid), ["m00001", "m00002"]);
         // the flow table itself is dense: 1,2,3 — the block rows never
         // consumed a flow number
         const seqs = (H.db.prepare("SELECT op_seq FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(S) as { op_seq: number }[]).map((r) => r.op_seq);
@@ -293,7 +282,7 @@ test("corrupt: a gap in the block table's OWN op_seq is reported (density)", () 
         // append-only, so its own sequence is always dense; a gap means a
         // missing row)
         H.db.prepare("DELETE FROM egress_block_flow WHERE session_id = ? AND op_seq = 2").run(S);
-        assert.throws(() => egressBlockReplay(H.db, S, 3), EgressBlockCorruptError);
+        assert.throws(() => egressBlockReplayPaged(H.db, S, 3), EgressBlockCorruptError);
     } finally { close(H); }
 });
 
@@ -305,7 +294,7 @@ test("kstate sidecar: bounded residual snapshot at row-write time", () => {
         egressBlockAppend(H.db, S, [
             { type: "I", blockId: "b1", snapshot: snap() },
         ], kstate, 1_000);
-        const r = egressBlockReplay(H.db, S, 1);
+        const r = egressBlockReplayPaged(H.db, S, 1);
         assert.equal(r.kstate, kstate);
     } finally { close(H); }
 });

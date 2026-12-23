@@ -25,13 +25,7 @@ import type { BiliMessage } from "acp-kernel/wire";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
-import {
-    EgressConcurrentWriteError,
-    EgressStateCorruptError,
-    diffEgressView,
-    egressRebuildState,
-    type EgressViewRow,
-} from "../src/storage/egress-state.ts";
+import { EgressConcurrentWriteError, EgressStateCorruptError, diffEgressView, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { EGRESS_SYSTEM_MSGID, buildEgressViewRows, recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -56,10 +50,7 @@ function open(): Harness {
     const ops: EgressOpLogStore = {
         egressAppendTurn: (s, o, baseSeq, nowMs) => store.egressAppendTurn(s, o, baseSeq, nowMs),
         egressStateView: (s) => store.egressStateView(s),
-        egressStateViewAt: (s, x) => store.egressStateViewAt(s, x),
         egressStateMaxSeq: (s) => store.egressStateMaxSeq(s),
-        egressFlowWalkBack: (s) => store.egressFlowWalkBack(s),
-        egressStateTruncateAfter: (s, x) => store.egressStateTruncateAfter(s, x),
     };
     return { store, ops, db, dir };
 }
@@ -189,42 +180,6 @@ test("the materialized state is healed by a full-history replay; a state row the
     }
 });
 
-test("the rebuild replays the flow row for row and leaves nothing of the old state", () => {
-    const H = open();
-    try {
-        const S = "s-rebuild";
-        const view = recordEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2")], systemText: "sys", nowMs: 1 });
-        H.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(S);
-        H.db.prepare("INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'req', 'user', 0, 0, 'x', 9)")
-            .run(S);
-        const rebuilt = egressRebuildState(H.db, S);
-        const stripOp = (xs: Array<Record<string, unknown>>) => xs.map(({ opSeq: _o, ...r }) => r);
-        assert.deepEqual(stripOp(rebuilt as unknown as Array<Record<string, unknown>>), stripOp(view as unknown as Array<Record<string, unknown>>), "the view comes back from the flow");
-        assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?").get(S) as { c: number }).c, view.length, "the state is the replay, row for row");
-        assert.deepEqual(ids(H.store.egressStateView(S)), ids(view), "and the read serves it");
-    } finally {
-        close(H);
-    }
-});
-
-test("truncation removes the flow span and re-materializes the state; the operator's reset removes the whole log", () => {
-    const H = open();
-    try {
-        const S = "s-truncate";
-        recordEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2"), M("c", "3")], systemText: "sys", nowMs: 1 });
-        const max = H.store.egressStateMaxSeq(S);
-        assert.equal(max, 4, "system + 3 messages");
-        const removed = H.store.egressStateTruncateAfter(S, max - 1);
-        assert.equal(removed, 1, "one flow row past the point; the state is re-materialized from the replay, not row-deleted");
-        assert.deepEqual(shape(H, S), { state: [SYS, "a", "b"], flow: ["I", "I", "I"] });
-        H.store.deleteEgressOps(S);
-        assert.deepEqual(shape(H, S), { state: [], flow: [] });
-        assert.equal(H.store.egressStateMaxSeq(S), 0);
-    } finally {
-        close(H);
-    }
-});
-
 test("recovery walks back only on a real corruption — any other error is passed on and deletes nothing", () => {
     const busy = new Error("SQLITE_BUSY: database is locked");
     let reads = 0;
@@ -232,10 +187,7 @@ test("recovery walks back only on a real corruption — any other error is passe
     const fake: EgressOpLogStore = {
         egressAppendTurn: () => { throw new Error("not used"); },
         egressStateView: () => { reads++; throw busy; },
-        egressStateViewAt: () => { throw new Error("must not be reached"); },
         egressStateMaxSeq: () => 40,
-        egressFlowWalkBack: () => { throw new Error("must not be reached"); },
-        egressStateTruncateAfter: () => { truncations++; return 0; },
     };
     assert.throws(() => recoverEgressBase(fake, "s-busy"), (e: unknown) => e === busy, "the error is passed on unchanged");
     assert.equal(reads, 1, "no walk-back was attempted");
@@ -251,17 +203,7 @@ test("recovery walks back only on a real corruption — any other error is passe
     const fake2: EgressOpLogStore = {
         egressAppendTurn: () => { throw new Error("not used"); },
         egressStateView: () => { corruptReads++; throw corrupt; },
-        egressStateViewAt: (_sid, seq) => {
-            if (seq >= 40) throw corrupt;
-            return healthy;
-        },
         egressStateMaxSeq: () => 40,
-        egressFlowWalkBack: (sid) => {
-            walkCalls++;
-            assert.equal(sid, "s-broken");
-            return { seq: 39, view: healthy };
-        },
-        egressStateTruncateAfter: (sid, seq) => { truncations++; assert.equal(sid, "s-broken"); assert.equal(seq, 39); return 2; },
     };
     const out = recoverEgressBase(fake2, "s-broken");
     assert.equal(corruptReads, 1);

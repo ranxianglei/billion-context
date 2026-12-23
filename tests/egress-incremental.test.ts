@@ -25,7 +25,7 @@ import {
     type IncrProbeHit,
 } from "../src/server/egress-incremental.ts";
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
-import { egressAppendTurn, egressFlowWalkBack, egressStateAt, egressStateRead } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
@@ -720,10 +720,7 @@ function open(): Harness {
     const store = {
         egressAppendTurn: (sid: string, ops: Parameters<typeof egressAppendTurn>[2], baseSeq: number, nowMs: number) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid: string) => egressStateRead(db, sid),
-        egressStateViewAt: (sid: string, seq: number) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid: string) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid: string, seq: number) => Number(db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq).changes),
-        egressFlowWalkBack: (sid: string) => egressFlowWalkBack(db, sid),
     } satisfies EgressOpLogStore;
     return { db, store, dir };
 }

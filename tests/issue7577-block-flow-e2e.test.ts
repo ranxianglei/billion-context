@@ -54,8 +54,8 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { createSession } from "../src/session.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
-import { egressStateView, egressStateAt } from "../src/storage/egress-state.ts";
-import { egressBlockReplay } from "../src/storage/egress-block.ts";
+import { egressStateView } from "../src/storage/egress-state.ts";
+import { egressBlockReplayPaged } from "../src/storage/egress-block.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
 
@@ -198,8 +198,6 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         const view3 = egressStateView(dbv, sid);
         assert.equal(view3.length, 52, "the post-fold view is readable (the original bug froze here)");
         assert.deepEqual(VIEW_KEY(view3), VIEW_KEY(row3), "view equals the recorded turn-3 rows");
-        const midSeq = seqs[Math.floor(seqs.length / 2)]!;
-        assert.ok(egressStateAt(dbv, sid, midSeq).length > 0, "point-in-time reads work inside the log");
 
         // 3. the block row's dual-clock fields, on the raw rows
         const ptrRow = dbv.prepare(`SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ?`).get(sid) as { op_seq: number; flow_op_seq: number };
@@ -220,7 +218,7 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.deepEqual(VIEW_KEY(view4), VIEW_KEY(row3), "post-restart view is byte-equal (replay works over the interleaved log)");
         const tsStamps = db2.egressTsStamps(sid);
         assert.ok(tsStamps && Object.keys(tsStamps).length >= 52, "tsStamps derive from the log after the trim");
-        const replayed = egressBlockReplay(dbv, sid, (dbv.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx);
+        const replayed = egressBlockReplayPaged(dbv, sid, (dbv.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx);
         assert.equal(replayed.blocks.size, 1, "block table replays to the live set");
         assert.equal(replayed.blocks.get(blk.blockId)?.active, true);
 

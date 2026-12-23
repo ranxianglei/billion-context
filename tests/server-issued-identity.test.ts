@@ -36,7 +36,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
-import { rebuildEgressKstateOverlay, egressBlockReplay, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
+import { rebuildEgressKstateOverlay, egressBlockReplayPaged, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
 import { stampEgressRids, stampFlowNumbers, recordEgressReply } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
@@ -173,7 +173,7 @@ test("6: a server restart preserves every rid and seeds the citation space from 
     const db = dbOf(st2);
     const blk = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?").get(sid) as { mx: number };
     const replay = Number(blk.mx) > 0
-        ? egressBlockReplay(db, sid, Number(blk.mx))
+        ? egressBlockReplayPaged(db, sid, Number(blk.mx))
         : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
     const overlay = rebuildEgressKstateOverlay(replay, st2.egressStateView(sid)) as {
         messageRefs?: { byRaw: Record<string, string>; byRef: Record<string, string> };
