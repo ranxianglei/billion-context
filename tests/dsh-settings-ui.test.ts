@@ -2077,7 +2077,122 @@ test("#4432: an abandoned mount's clock is drained after its test — a failing 
     assert.ok(!liveMounts.has(m), "the drain deregistered the abandoned mount");
 });
 
-test("#4254: shell.overlay upstream-unavailable pill polls /__bili/upstreams, renders per-host rows, auto-dismisses when healthy", async () => {
+test("#5701: shell.overlay upstream health is a one-shot host-style toast, not a persistent banner", async () => {
+    const ORIGIN = "http://127.0.0.1:8787";
+    const intervals: Array<{ id: number; delay: number; fn: () => void }> = [];
+    let nextIntervalId = 1;
+    const fakeSetInterval = ((fn: () => void, delay?: number): unknown => {
+        const id = nextIntervalId++;
+        intervals.push({ id, delay: delay ?? 0, fn });
+        return id;
+    }) as unknown as typeof setInterval;
+    const fakeClearInterval = ((id: unknown): void => {
+        const i = intervals.findIndex((p) => p.id === id);
+        if (i >= 0) intervals.splice(i, 1);
+    }) as unknown as typeof clearInterval;
+    // A controllable sandbox clock: BiliToast schedules a 6s hold and a 7s
+    // teardown; the test fires them instead of waiting.
+    type FakeTimer = { id: number; delay: number; fn: () => void; cleared: boolean };
+    const timers: FakeTimer[] = [];
+    let nextTimerId = 1;
+    const fakeSetTimeout = ((fn: () => void, delay?: number): unknown => {
+        const id = nextTimerId++;
+        timers.push({ id, delay: delay ?? 0, fn, cleared: false });
+        return id;
+    }) as unknown as typeof setTimeout;
+    const fakeClearTimeout = ((id: unknown): void => {
+        const timer = timers.find((t) => t.id === id);
+        if (timer !== undefined) timer.cleared = true;
+    }) as unknown as typeof clearTimeout;
+    const activeTimers = (delay: number): FakeTimer[] => timers.filter((t) => t.delay === delay && !t.cleared);
+    const textOf = (node: unknown): string => {
+        const out: string[] = [];
+        collectText(node, out);
+        return out.join(" ");
+    };
+    let upstreams: unknown = [{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 9 }];
+    const mountOverlay = async (): Promise<Awaited<ReturnType<typeof mountClient>>> =>
+        mountClient({
+            __BILI__: { origin: ORIGIN },
+            fetch: async (url: string) => {
+                const u = String(url);
+                if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
+                if (u.endsWith("/__bili/upstreams")) return { ok: true, json: async () => ({ upstreams }) };
+                throw new Error(`unexpected fetch: ${u}`);
+            },
+            setTimeout: fakeSetTimeout,
+            clearTimeout: fakeClearTimeout,
+            setInterval: fakeSetInterval,
+            clearInterval: fakeClearInterval,
+        }, "shell.overlay");
+
+    const m = await mountOverlay();
+    m.resetHooks();
+    assert.equal(m.component(), null, "first paint is empty until the health report resolves");
+    await tick();
+    let tree = m.component() as ElementNode;
+    // #5701: the old translucent literal-color banner let host text bleed
+    // through and had no dismiss. The notice is now the host Toast shape:
+    // fixed top-center, opaque theme background, shadow, non-interactive.
+    assert.equal(tree.props?.role, "alert", "toast carries the alert role");
+    const style = tree.props?.style as Record<string, unknown>;
+    assert.equal(style.position, "fixed");
+    assert.equal(style.top, 40);
+    assert.equal(style.left, "50%");
+    assert.equal(style.pointerEvents, "none");
+    assert.equal(style.background, "var(--dsw-alias-toast-bg)", "theme background token, not a literal rgba");
+    assert.equal(style.color, "var(--dsw-alias-toast-label)", "theme label token");
+    assert.equal(style.boxShadow, "var(--dsw-shadow-lv3)");
+    assert.equal(style.borderRadius, "var(--dsw-radius-lg)");
+    assert.ok(!JSON.stringify(style).includes("rgba(217,63,11"), "no hard-coded bili red survives");
+    let txt = textOf(tree);
+    assert.ok(txt.includes("127.0.0.1:7864"), "toast shows the forwarded host:port");
+    assert.ok(txt.includes("connect-refused"), "toast shows the failure kind");
+    assert.ok(txt.includes("ECONNREFUSED"), "toast shows the errno code");
+    assert.ok(txt.includes("×9"), "toast shows the consecutive-failure tally");
+    assert.ok(txt.includes("1 个上游不可用"), "singular header for one upstream");
+    assert.equal(intervals.length, 1, "one poll loop while mounted");
+    assert.equal(intervals[0].delay, 10000, "poll cadence is 10s");
+    assert.equal(activeTimers(6000).length, 1, "one 6s hold timer for the visible toast");
+    assert.equal(activeTimers(7000).length, 1, "one 7s teardown timer");
+
+    // Same report on the next poll is not a state change: no second toast.
+    intervals[0].fn();
+    await tick();
+    m.component();
+    assert.equal(activeTimers(6000).length, 1, "unchanged health reuses the same toast");
+
+    // A changed failure set replaces the toast (new sequence, fresh hold).
+    upstreams = [{ host: "10.0.0.5:9000", kind: "connect-timeout", count: 2 }];
+    intervals[0].fn();
+    await tick();
+    tree = m.component() as ElementNode;
+    txt = textOf(tree);
+    assert.ok(txt.includes("10.0.0.5:9000"), "new host appears in the replacement toast");
+    assert.ok(!txt.includes("127.0.0.1:7864"), "the old failure set is gone, not stacked");
+    assert.equal(activeTimers(6000).length, 1, "the superseded hold timer was cleared");
+
+    // Hold elapses: the toast fades (opacity 0) and then unmounts.
+    activeTimers(6000)[0].fn();
+    tree = m.component() as ElementNode;
+    assert.equal((tree.props?.style as Record<string, unknown>).opacity, 0, "hold ends in a fade-out");
+    activeTimers(7000)[0].fn();
+    assert.equal(m.component(), null, "teardown removes the toast");
+
+    // Recovery: an empty report after a failure raises the success toast.
+    upstreams = [];
+    intervals[0].fn();
+    await tick();
+    tree = m.component() as ElementNode;
+    txt = textOf(tree);
+    assert.ok(txt.includes("上游已恢复"), "healthy transition announces recovery");
+    assert.ok(JSON.stringify(tree).includes("--dsw-alias-state-success-primary"), "recovery uses the success icon color");
+
+    m.runCleanups();
+    assert.deepEqual(intervals, [], "unmount cancels the poll loop");
+});
+
+test("#4254: the upstream toast keeps defensive parsing — malformed rows never throw", async () => {
     const ORIGIN = "http://127.0.0.1:8787";
     const intervals: Array<{ id: number; delay: number; fn: () => void }> = [];
     let nextId = 1;
@@ -2095,94 +2210,41 @@ test("#4254: shell.overlay upstream-unavailable pill polls /__bili/upstreams, re
         collectText(node, out);
         return out.join(" ");
     };
-    const mountOverlay = async (upstreams: unknown): Promise<Awaited<ReturnType<typeof mountClient>>> =>
-        mountClient({
-            __BILI__: { origin: ORIGIN },
-            fetch: async (url: string) => {
-                const u = String(url);
-                if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
-                if (u.endsWith("/__bili/upstreams")) return { ok: true, json: async () => ({ upstreams }) };
-                throw new Error(`unexpected fetch: ${u}`);
-            },
-            setTimeout,
-            clearTimeout,
-            setInterval: fakeSetInterval,
-            clearInterval: fakeClearInterval,
-        }, "shell.overlay");
-
-    // Populated: one unreachable upstream with an OPEN circuit (retry ETA present).
-    const m = await mountOverlay([{ host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 9, firstSeen: 0, lastSeen: 0, circuit: { state: "open", nextProbeInMs: 60000 } }]);
+    const m = await mountClient({
+        __BILI__: { origin: ORIGIN },
+        fetch: async (url: string) => {
+            const u = String(url);
+            if (u.endsWith("/bili/origin")) return { ok: true, json: async () => ({ origin: ORIGIN }) };
+            if (u.endsWith("/__bili/upstreams")) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        upstreams: [
+                            { host: "192.168.1.20:8080", kind: "connect-refused", code: "ECONNREFUSED", count: 2 },
+                            "not-an-object",
+                            { kind: "no-host-entry" },
+                            { host: "", code: 42 },
+                        ],
+                    }),
+                };
+            }
+            throw new Error(`unexpected fetch: ${u}`);
+        },
+        setTimeout,
+        clearTimeout,
+        setInterval: fakeSetInterval,
+        clearInterval: fakeClearInterval,
+    }, "shell.overlay");
     m.resetHooks();
     m.component();
-    assert.equal(m.component(), null, "first paint is empty until the health report resolves");
     await tick();
-    const txt = textOf(m.component());
-    assert.ok(txt.includes("127.0.0.1:7864"), "row shows the forwarded host:port");
-    assert.ok(txt.includes("connect-refused"), "row shows the failure kind");
-    assert.ok(txt.includes("ECONNREFUSED"), "row shows the errno code");
-    assert.ok(txt.includes("×9"), "row shows the consecutive-failure tally");
-    assert.ok(txt.includes("约 60s 后重试"), "open circuit surfaces the retry ETA (zh)");
-    assert.ok(txt.includes("1 个上游不可用"), "singular header for one upstream");
-    assert.equal(intervals.length, 1, "one poll loop while mounted");
-    assert.equal(intervals[0].delay, 10000, "poll cadence is 10s");
+    const tree = m.component() as ElementNode;
+    const txt = textOf(tree);
+    assert.ok(txt.includes("192.168.1.20:8080"), "well-formed entry still renders");
+    assert.ok(txt.includes("×2"), "the survivor keeps its tally");
+    assert.ok(!txt.includes("no-host-entry") && !txt.includes("not-an-object"), "malformed entries are dropped");
+    assert.ok(txt.includes("1 个上游不可用"), "header counts only surviving rows");
     m.runCleanups();
-    assert.deepEqual(intervals, [], "unmount cancels the poll loop");
-
-    // Healthy: empty report ⇒ the banner dismisses (renders null).
-    const h = await mountOverlay([]);
-    h.resetHooks();
-    h.component();
-    await tick();
-    assert.equal(h.component(), null, "no unreachable upstreams ⇒ no banner");
-    h.runCleanups();
-
-    // Multiple: header pluralizes, one row per host, and only the OPEN-circuit
-    // host carries a retry ETA (an alert-only host has circuit:null).
-    const mm = await mountOverlay([
-        { host: "127.0.0.1:7864", kind: "connect-refused", code: "ECONNREFUSED", count: 3, circuit: { state: "open", nextProbeInMs: 30000 } },
-        { host: "10.0.0.5:9000", kind: "connect-timeout", count: 2, circuit: null },
-    ]);
-    mm.resetHooks();
-    mm.component();
-    await tick();
-    const mt = textOf(mm.component());
-    assert.ok(mt.includes("2 个上游不可用"), "plural header for two upstreams");
-    assert.ok(mt.includes("127.0.0.1:7864") && mt.includes("10.0.0.5:9000"), "one row per unreachable host");
-    assert.ok(mt.includes("connect-timeout") && mt.includes("×2"), "alert-only host still lists kind + tally");
-    assert.ok(mt.includes("约 30s 后重试"), "open-circuit host surfaces its own retry ETA");
-    assert.ok(!mt.includes("×2 · 约"), "alert-only (circuit-null) host carries no retry ETA");
-    mm.runCleanups();
-
-    // #6026: nextProbeInMs 0 means fail-fast already lifted (probe-eligible, and probes are
-    // request-driven — bili never auto-retries), so the row must NOT render a fake
-    // "约 1s 后重试" countdown; host/kind/tally stay visible.
-    const z = await mountOverlay([{ host: "desktop-dp:18200", kind: "connect-timeout", code: "UND_ERR_CONNECT_TIMEOUT", count: 3, circuit: { state: "open", nextProbeInMs: 0 } }]);
-    z.resetHooks();
-    z.component();
-    await tick();
-    const zt = textOf(z.component());
-    assert.ok(zt.includes("desktop-dp:18200"), "probe-eligible host still renders");
-    assert.ok(zt.includes("connect-timeout") && zt.includes("×3"), "kind + tally stay");
-    assert.ok(!/重试|retry/i.test(zt), "no retry-countdown wording for nextProbeInMs 0 (#6026)");
-    z.runCleanups();
-
-    // Defensive parse: malformed entries degrade to fewer rows and never throw —
-    // only the well-formed host survives into the banner.
-    const g = await mountOverlay([
-        { host: "192.168.1.20:8080", kind: "connect-refused", code: "ECONNREFUSED", count: 2 },
-        "not-an-object",
-        { kind: "no-host-entry" },
-        { host: "", code: 42 },
-    ]);
-    g.resetHooks();
-    g.component();
-    await tick();
-    const gt = textOf(g.component());
-    assert.ok(gt.includes("192.168.1.20:8080"), "well-formed entry still renders");
-    assert.ok(gt.includes("×2"), "the survivor keeps its tally");
-    assert.ok(!gt.includes("no-host-entry") && !gt.includes("not-an-object"), "malformed entries are dropped");
-    assert.ok(gt.includes("1 个上游不可用"), "header counts only surviving rows");
-    g.runCleanups();
 });
 
 
