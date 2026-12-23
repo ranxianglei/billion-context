@@ -27,6 +27,8 @@ import {
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { egressAppendTurn, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { stampEgressRids } from "../src/server/egress-lane-io.ts";
+import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import * as fs from "node:fs";
@@ -881,6 +883,58 @@ test("repro(#9136): re-recording the assembled core (seed echo) armed trips the 
                 incrementalResend: true,
             });
         }, /full-duplicate write to existing ledger row/, "the seed echo must trip the assertion");
+    } finally {
+        close(H);
+    }
+});
+
+test("#9136 fix: the incremental arm records ONLY the tail — no seed echo, order preserved (#9119 stays green)", () => {
+    const H = open();
+    try {
+        const S = "sess-9136-tail-only";
+        const lastResRid = recordTurn1(H, S);
+        const pad = "x".repeat(INCR_MIN_BODY_BYTES);
+        const body = openaiBody([
+            { role: "system", content: "SYS" },
+            { role: "user", content: "hello" },
+            { role: "assistant", content: resContent(lastResRid, "world") },
+            { role: "user", content: pad },
+            { role: "user", content: "third" },
+        ]);
+        const result = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+        assert.ok(result !== null, "the anchored re-send must arm the incremental arm");
+        const v = assembleIncrementalView({ hit: result.hit, st: H.store, sessionId: S, log: LOG() });
+        // The lane stamps the assembled core before the kernel (prepare-openai's
+        // stampEgressRids): seed rows bind their booked rids, tail rows mint fresh
+        // ones above the frontier. ledgerSeq is then the stable per-row identity
+        // the record leg cuts on — selecting by rid, NOT by position, so a kernel
+        // pipeline drop/reorder of already-stamped seed rows cannot shift the cut.
+        const stamped = stampEgressRids(H.store, S, v.core as BiliMessage[], undefined, { incrementalResend: true });
+        // Record the FULL stamped core with incrementalResend: the record leg must
+        // extract the tail (ledgerSeq > anchor) and book ONLY it — the seed echo is
+        // gone, so the armed #9119 assertion stays green (contrast the repro above,
+        // which records the UNSTAMPED core and still trips it).
+        const view = recordEgressTurn({
+            store: H.store,
+            sessionId: S,
+            prev: H.store.egressStateView(S),
+            conversation: stamped as BiliMessage[],
+            systemText: "SYS",
+            nowMs: 2000,
+            armed: true,
+            incrementalResend: true,
+        });
+        assert.ok(view !== undefined, "the tail-only record must not trip the #9119 assertion");
+        // Order preserved: the tail appends AFTER the seed, never before it. A
+        // tail-only record that lost its `after` anchor would interleave the tail
+        // ahead of the seed (the silent order corruption #9136 must not introduce).
+        const nonSystem = H.store.egressStateView(S).filter((r) => r.type !== "system");
+        assert.deepEqual(nonSystem.map((r) => r.rid), [1, 2, 3, 4], "ledger order preserved: tail booked after the seed");
+        assert.deepEqual(nonSystem.map((r) => r.direction), ["req", "res", "req", "req"], "hello(req) world(res) seed then pad(req) third(req) tail");
+        // The next incremental resend rebuilds the seed from this ledger IN ORDER —
+        // a corrupted order here would assemble a wrong/duplicated seed next turn.
+        const rebuilt = rebuildCoreFromLog(H.store.egressStateView(S)) ?? [];
+        assert.equal(rebuilt.length, 4, "the ledger reads back as an ordered 4-message conversation");
     } finally {
         close(H);
     }

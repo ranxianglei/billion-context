@@ -2328,29 +2328,6 @@ async function handleRequest(
             }
         }
         const sessionId = anonAffinity ? anonAffinity.sessionId : conversation;
-        // #9136: incremental mode (egress plane ON) requires the client to anchor
-        // its resend on the last server rid. An anchor-less body here — the probe
-        // located no anchor — on a session that already carries ledger history is
-        // a FULL REPLAY, not a newly created message (a new message never carries
-        // a rid). Re-parsing and re-recording the whole conversation would re-write
-        // accepted (frozen) rids and trip the #9119 full-duplicate assertion. Cut it
-        // at the root (no entry-point pruning, no fallback): refuse the replay.
-        // Cold start (empty ledger) still falls through to the legacy full
-        // parse to bootstrap the session — that is the one legal anchor-less body.
-        // The emptiness signal is the MATERIALIZED VIEW (egress_state), read via
-        // egressStateHasRows — a cheap index probe with NO state/flow integrity
-        // check. A damaged ledger (corrupt flow payload / emptied state) must
-        // reach the lane's own damaged-log handling (loud 500 "unreadable"), not
-        // be pre-empted here by a replay refusal: egressStateView would THROW
-        // EgressStateCorruptError on such a session before the lane gets a turn,
-        // so we must not use it as the gate's emptiness probe.
-        if (incrHit === undefined && egressPlaneGateOn() && !sideRequestLike && !countTokens
-            && !responsesCompact && !(protocol === "responses" && isResponsesServerToolSingleShot(parsed))) {
-            const ledgerStore = getStore()?.egressOpLogStore();
-            if (ledgerStore && ledgerStore.egressStateHasRows(sessionId)) {
-                throw new IncrementalResendError(`full resend on a booked ledger (no anchor) — incremental mode requires anchoring the resend on the last server rid; refusing the replay rather than re-parsing/re-recording the whole conversation (#9136)`);
-            }
-        }
         // Tag every downstream log line of THIS request with the session id
         // ([sess=<id>] via AsyncLocalStorage — zero call-site changes across the
         // codebase): the web log view and plain grep can now pull process-level
@@ -3067,6 +3044,33 @@ async function handleRequest(
             degraded: pluginLaneDegraded(session),
             compressionProxy,
         });
+        // #9136: incremental mode (egress plane ON) requires the client to anchor
+        // its resend on the last server rid. An anchor-less body — the probe
+        // located no anchor — on a session that already carries ledger history is
+        // a FULL REPLAY, not a newly created message (a new message never carries
+        // a rid). Re-parsing and re-recording the whole conversation would re-write
+        // accepted (frozen) rids and trip the #9119 full-duplicate assertion. Cut it
+        // at the root (no entry-point pruning, no fallback): refuse the replay.
+        // This gate sits right after internalFallback is resolved so the internal
+        // lanes — whose payload is NOT the session's echoed conversation (#9006) and
+        // which stay UNARMED — are exempt: refusing their full-parse payload as a
+        // "replay" would be wrong. Cold start (empty ledger) still falls through to
+        // the legacy full parse to bootstrap the session — the one legal anchor-less
+        // body. The emptiness signal is the MATERIALIZED VIEW (egress_state), read
+        // via egressStateHasRows — a cheap index probe with NO state/flow integrity
+        // check. A damaged ledger (corrupt flow payload / emptied state) must reach
+        // the lane's own damaged-log handling (loud 500 "unreadable"), not be
+        // pre-empted here by a replay refusal: egressStateView would THROW
+        // EgressStateCorruptError on such a session before the lane gets a turn, so
+        // we must not use it as the gate's emptiness probe.
+        if (incrHit === undefined && egressPlaneGateOn() && !internalFallback && !sideRequestLike
+            && !countTokens && !responsesCompact
+            && !(protocol === "responses" && isResponsesServerToolSingleShot(parsed))) {
+            const ledgerStore = getStore()?.egressOpLogStore();
+            if (ledgerStore && ledgerStore.egressStateHasRows(sessionId)) {
+                throw new IncrementalResendError(`full resend on a booked ledger (no anchor) — incremental mode requires anchoring the resend on the last server rid; refusing the replay rather than re-parsing/re-recording the whole conversation (#9136)`);
+            }
+        }
         // [#1097/#1271] Stamp the resolved CCR policy. acp_retrieve needs a tool
         // channel that can round-trip the full original, so CCR arms only where
         // that channel exists and is resolvable: proxy mode always (the proxy

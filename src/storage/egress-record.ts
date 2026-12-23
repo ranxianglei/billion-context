@@ -1198,7 +1198,33 @@ export function recordEgressTurn(args: {
     // retired with the pin mechanism — it protected the dual-identity system
     // (client msgid pinned onto rows vs server rid). Row identity is the rid
     // alone now; buildEgressViewRows demotes hash ids to the "" sentinel.
-    const next = buildEgressViewRows(conversation, systemText);
+    // #9136: the incremental-resend arm (#8966) re-sends the WHOLE assembled core —
+    // seed (already booked) + tail (new). Re-recording the seed is the #9119
+    // full-duplicate fault. Record ONLY the tail. The anchor is the seed's last
+    // booked row (the ledger frontier); every stamped row carries its rid in
+    // `ledgerSeq`, so the tail is exactly the rows ABOVE the anchor. Selecting by
+    // rid — NOT by position — is what makes this safe: the kernel pipeline
+    // (prune/filter/stripKernelSummaries/reasoning-drop) can drop or reorder
+    // already-stamped seed rows and shift any positional slice, silently losing
+    // tail rows. A row with no ledgerSeq is kept: it is fresh or kernel-inserted
+    // (every booked seed row is stamped on ingress), and were one ever a seed row
+    // the #9119 assertion below still catches it loudly.
+    let recordConversation = conversation;
+    let incrementalAnchorRid: number | undefined;
+    if (args.incrementalResend === true && prev.length > 0) {
+        for (let i = prev.length - 1; i >= 0; i--) {
+            const r = prev[i]!;
+            if (r.msgid !== EGRESS_SYSTEM_MSGID && typeof r.rid === "number" && r.rid >= 1) {
+                incrementalAnchorRid = r.rid;
+                break;
+            }
+        }
+        if (incrementalAnchorRid !== undefined) {
+            const anchor = incrementalAnchorRid;
+            recordConversation = conversation.filter((m) => m.ledgerSeq === undefined || m.ledgerSeq > anchor);
+        }
+    }
+    const next = buildEgressViewRows(recordConversation, systemText);
     // #9121 (owner directive 2026-12-22): the flow table stores REAL HISTORY
     // ONLY. The Responses ordering repair's turn separators (acp_turn_sep_*)
     // are OUTBOUND-ONLY markers (src/turn-separator.ts: "exclude them
@@ -1288,7 +1314,7 @@ export function recordEgressTurn(args: {
     const matchCutoffRid = (args.fold === true || args.incrementalResend === true) ? undefined : (store.getEgressBaseRid?.(sessionId) ?? undefined);
     const ops = useDiff
         ? diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor, matchCutoffRid })
-        : upsertEgressRows(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { matchCutoffRid });
+        : upsertEgressRows(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { matchCutoffRid, incrementalAnchorRid });
     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
     // anchor guard. A declared chain turn whose record diff would rewrite or
     // retire existing rows fails HERE — atomically, before any write, nothing

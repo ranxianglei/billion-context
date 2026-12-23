@@ -734,7 +734,7 @@ export function upsertEgressRows(
     prev: EgressViewRow[],
     next: EgressViewRow[],
     ridHighWater = 0,
-    opts?: { matchCutoffRid?: number },
+    opts?: { matchCutoffRid?: number; incrementalAnchorRid?: number },
 ): EgressOp[] {
     // Rid allocation over prev (identical frontier walk to diffEgressView):
     // prev rows keep their rids; the counter ends above every number ever
@@ -775,7 +775,16 @@ export function upsertEgressRows(
     }
     const consumed = new Set<number>();
     const ops: EgressOp[] = [];
-    let last: number | null = null;
+    // #9136: the incremental-resend arm records ONLY the tail (the seed rows are
+    // already booked). This function derives each new row's `after` purely from
+    // within `next`: for a FULL conversation the system sentinel (0) is the correct
+    // start, but a TAIL-ONLY `next` carries no seed prefix, so the first tail row
+    // would get after=0 and replay would splice the tail BEFORE the seed — silent
+    // order corruption that cascades into duplicated seeds on the next resend. When
+    // the caller supplies the anchor (the seed's last booked row rid), seed the
+    // `after` chain with it instead of the system sentinel.
+    const incrAnchor = opts?.incrementalAnchorRid;
+    let last: number | null = incrAnchor ?? null;
     // #9014: the #8841 fork cutoff row's view position (undefined when the
     // cutoff row is not in prev — retired — and the numeric compare is the
     // fallback inside the bind guard).
@@ -797,7 +806,9 @@ export function upsertEgressRows(
                 if (r.role !== undefined) ins.role = r.role;
                 ops.push(ins);
             }
-            last = 0;
+            // #9136: an incremental tail anchors on the seed's last booked row,
+            // not the system sentinel — re-point the chain at the anchor.
+            last = incrAnchor !== undefined ? incrAnchor : 0;
             continue;
         }
         // #9004: a rendered summary CARRIER (type "acp_summary") carries its own
