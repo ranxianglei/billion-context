@@ -663,8 +663,7 @@ CREATE TABLE IF NOT EXISTS egress_block_state (
  *  the legacy projection, neither of which exists for an egress-on session).
  *  Append-only like egress_flow: rows are NEVER deleted (the session-scope
  *  sweep only), op_seq dense per session, payload = the exact arguments the
- *  in-memory ledger consumed. REBUILD BY REPLAY (same discipline as
- *  egressStateAt): rows are replayed through recordCacheSample /
+ *  in-memory ledger consumed. REBUILD BY REPLAY: rows are replayed through recordCacheSample /
  *  recordCacheFolds in order; replay must reproduce the ledger field-for-
  *  field (golden-tested) — a failed replay is session-level damage on the
  *  existing ladder, never a fuzzy merge. The MATIALIZED summary is a

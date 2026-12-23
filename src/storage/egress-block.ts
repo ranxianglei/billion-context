@@ -28,7 +28,7 @@
  * design was rejected because it broke egress_flow's density invariant: a
  * fold's block rows were written AFTER the same turn's message rows, so the
  * next message append started two op_seqs past the last flow row and
- * applyOps' `op_seq === prevSeq + 1` check threw on every subsequent read).
+ * the flow density check (`op_seq === prevSeq + 1`) threw on every subsequent read).
  *   - The block tables number THEMSELVES: egress_block_flow.op_seq is dense
  *     within its own table (1,2,3,…), issued from MAX(egress_block_flow)+1.
  *     What the block table does internally (compress, transform, renumber)
