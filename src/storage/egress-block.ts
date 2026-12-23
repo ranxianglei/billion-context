@@ -814,8 +814,9 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
  *  (session_id, op_seq): session_id equality, op_seq DESC, IS NOT NULL
  *  filter, LIMIT 1). Every production write path stamps the residual
  *  (serializeKstateResidual / serializeKstateResidualFromKstateJson always
- *  return a JSON string), so in practice this reads exactly one row; the
- *  query streams at most the session's rows and holds one either way.
+ *  return a JSON string), so in practice this reads exactly one row. The
+ *  worst case — trailing NULL stamps — is a backward scan through the
+ *  session's flow rows (bounded by the session; holds one row either way).
  *  Why the flow and not the materialized table: a D row physically DELETES
  *  its state row (#7773), so a session whose last block op is a reap
  *  carries its residual ONLY here — and the flow keeps every row forever,
@@ -947,10 +948,10 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         // AT wm, which the materialized table (the CURRENT live set only)
         // cannot answer — a block born after wm must be excluded, one updated
         // after wm must show its pre-wm snapshot, one reaped after wm must be
-        // present. Its streaming/paged rewrite is #9133's egressBlockReplayPaged;
-        // until that lands this stays a hard fault (#9130 ruling: no escape
-        // hatches — in practice the message-side egressStateAt above throws
-        // first anyway).
+        // present. Its streaming/paged rewrite is pending in #9133 (no such
+        // function exists yet); until that lands this stays a hard fault
+        // (#9130 ruling: no escape hatches — in practice the message-side
+        // egressStateAt above throws first anyway).
         throw new EgressFullTableLoadError(toSessionId, `egressPointFork block-state materialization (egress_block_flow prefix replay up to block op_seq ${blockX})`);
     });
 }

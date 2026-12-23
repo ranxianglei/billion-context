@@ -294,6 +294,11 @@ test("corrupt: the read path catches a missing flow twin and a state pos gap", (
         // the direct read fails loud (the twin check), never serves a
         // state row the ledger cannot vouch for.
         H.db.prepare("DELETE FROM egress_block_flow WHERE session_id = ? AND op_seq = 2").run(S);
+        // NOTE: the twin check only fires on a COLD read — the verification
+        // read inside egressBlockAppendBody runs BEFORE the write, so the
+        // cache lags the tampering by exactly this one batch. A future
+        // post-write view read would warm the cache and mask flow-only
+        // corruption (this test would then fail loudly — by design).
         assert.throws(() => egressBlockView(H.db, S), EgressBlockCorruptError);
     } finally { close(H); }
     // a gap in the state table's OWN pos sequence (dense by construction)
