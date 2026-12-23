@@ -51,13 +51,17 @@ test("#9174: inbound anthropic → outbound openai composes through the shared k
     // The kernel middle ran and produced a turn.
     assert.ok(Array.isArray(turn.messages), "kernel middle produced turn.messages");
     assert.ok(turn.messages.length > 0, "kernel middle kept the conversation");
-    // Outbound is rendered in OPENAI shape: a messages ARRAY (the anthropic wire
-    // body is an object with .messages — the two are not interchangeable), each
-    // element carrying a role. This is the in≠out proof: A=anthropic in, B=openai out.
+    // Outbound is rendered in OPENAI shape: a messages ARRAY where each element
+    // carries a role AND a STRING content. This is the in≠out proof: A=anthropic
+    // in, B=openai out. The string-content assertion is the real discriminator —
+    // coreToAnthropic also returns an array of {role, content}, but its content is
+    // a BLOCK ARRAY (pinned by the anthropic→anthropic test below). So if the
+    // outbound adapter wrongly rendered anthropic, content would be an array and
+    // `typeof m.content === "string"` would fail here.
     assert.ok(Array.isArray(outbound), "openai outbound is a messages array");
     for (const m of outbound as Array<Record<string, unknown>>) {
         assert.equal(typeof m.role, "string", "each openai message has a role");
-        assert.ok("content" in m, "each openai message has content");
+        assert.equal(typeof m.content, "string", "openai content is a string (not anthropic's block array)");
     }
 });
 

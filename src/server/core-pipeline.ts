@@ -87,9 +87,16 @@ export function makeEgressDeferHandler(args: {
  *  ledger (#9004: the carrier binds by rid, not msgid), and — only on an
  *  authoritative turn (armed + swap applied) — the outbound is rebuilt from the
  *  log and handed to onRebuilt so the lane renders ITS wire shape from the
- *  rebuilt core. A null rebuild on an authoritative turn is a ledger/outbound
- *  desync and is NOT swallowed here: recordEgressTurnSafely rethrows the typed
- *  faults and the lane's catch ladder surfaces them loudly.
+ *  rebuilt core.
+ *
+ *  A null rebuild here is NOT a typed fault: it preserves these three lanes'
+ *  long-standing behavior — the kernel output is served beside the ledger and
+ *  onRebuilt is simply skipped. This extraction deliberately does not change
+ *  that. (The openai leg fails loudly on this exact case with
+ *  EgressInvariantFaultError; aligning these lanes to that is a behavior change
+ *  that belongs in its own PR, not a silent refactor.) Typed faults raised by
+ *  the record itself ARE rethrown by recordEgressTurnSafely and surface through
+ *  the lane's catch ladder.
  *
  *  Returns whether the turn was recorded (recorded !== null), which the lane
  *  stores as egressRecordOk for the ack gate. */
@@ -153,7 +160,14 @@ export type CrossWireProtocol = "anthropic" | "openai" | "google" | "responses";
 
 /** LAYER 1 — inbound adapter: wire(A) → core messages. One per protocol; a thin
  *  call over the kernel's pure XToCore primitive (the conversion itself lives in
- *  the kernel, untouched). This is the inbound half the lanes used to fuse. */
+ *  the kernel, untouched). This is the inbound half the lanes used to fuse.
+ *
+ *  WARNING — system content is NOT carried. Each XToCore returns a side field for
+ *  the wire's system prompt (anthropic system + cacheControls, openai systemText,
+ *  google systemInstruction, responses systemParts); this returns only .msgs and
+ *  drops all of it. Harmless for the lean composition below (its test bodies carry
+ *  no system), but a PRODUCTION wiring MUST thread the system through or throw
+ *  loudly — silently dropping it is exactly a rule-0 degradation. */
 export function inboundToCore(
     protocol: CrossWireProtocol,
     body: unknown,
@@ -188,7 +202,9 @@ export function coreToWire(
  *  same-protocol lane runs; only the two adapters differ.
  *
  *  The middle here is the lean, deterministic path (egressArmed=false → a plain
- *  processTurn: no egress authority, no swap, no record). The full production
+ *  processTurn: no egress authority, no swap, no record). It also does NOT carry
+ *  any protocol's system prompt (see inboundToCore's warning) — wiring this into a
+ *  live request path requires threading system through first. The full production
  *  middle layers egress authority, the record seam (recordEgressLaneTurn above),
  *  nudge injection and each protocol's bookkeeping ON TOP of this same kernel
  *  call — the lane-specific bookkeeping is deliberately NOT folded into a single
