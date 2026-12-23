@@ -168,7 +168,7 @@ export type CrossWireProtocol = "anthropic" | "openai" | "google" | "responses";
  *  drops all of it. Harmless for the lean composition below (its test bodies carry
  *  no system), but a PRODUCTION wiring MUST thread the system through or throw
  *  loudly — silently dropping it is exactly a rule-0 degradation. */
-export function inboundToCore(
+function inboundToCore(
     protocol: CrossWireProtocol,
     body: unknown,
     opts: { egressPlaneOn?: boolean } = {},
@@ -183,7 +183,7 @@ export function inboundToCore(
 
 /** LAYER 3 — outbound adapter: core messages → wire(B). One per protocol; a thin
  *  call over the kernel's pure coreToX primitive. */
-export function coreToWire(
+function coreToWire(
     protocol: CrossWireProtocol,
     messages: BiliMessage[],
     opts: { model?: string } = {},

@@ -340,7 +340,7 @@ export function nudgeOn(i: NudgeGateInputs): boolean {
  * it runs exactly ONCE here — the ternary mirrors the adapters'
  * `shouldInject || emergencyNudgeArmed(...)` short-circuit (same call count,
  * same first-seen arm, #8193). */
-export interface NudgeDecisionArgs {
+interface NudgeDecisionArgs {
     /** turn.nudge — the kernel nudge plan for this turn (undefined = none). */
     readonly nudge: NudgeDecision | undefined;
     /** opts.compress.injectNudge — the config-level master switch. */
@@ -363,7 +363,7 @@ export interface NudgeDecisionArgs {
     readonly growthFoldingHealthTarget?: number | undefined;
 }
 
-export interface NudgeDecisionResult {
+interface NudgeDecisionResult {
     readonly decideTier1Arm: boolean;
     readonly decideFallbackOverride: boolean;
     readonly emergencyPressureHeld: boolean;
