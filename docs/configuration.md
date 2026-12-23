@@ -524,7 +524,7 @@ Top-level keys that control how the proxy listens and behaves globally.
 - **Type:** `string`
 - **Default:** XDG state path (`~/.local/state/billion-context/bili.log`)
 - **Status:** ACTIVE
-- **Description:** Location of the proxy's tee log (file + stderr). Set `"off"` to disable file logging entirely (stderr only). Auto-rotates at 10 MB into `bili.log.old`. Overridden by `ACP_LOG_FILE` when set (an empty value resolves back to the default path, not off).
+- **Description:** Location of the proxy's tee log (file + stderr). Set `"off"` to disable file logging entirely (stderr only). Auto-rotates at 10 MB; older lines are sealed into `bili.log.archive/` next to the file. Overridden by `ACP_LOG_FILE` when set (an empty value resolves back to the default path, not off).
 
 **Log locations & cleanup.** There are two log files:
 
@@ -780,6 +780,7 @@ Top-level keys that control how the proxy listens and behaves globally.
 - **Default:** `true`
 - **Status:** ACTIVE
 - **Description:** Periodic npm-registry version check (every `update.checkIntervalMs`, default 3 min; the first check per process ignores throttle). Detects newer builds on the configured `updateTag` channel; whether the running process actually swaps depends on `autoRestartOnUpdate` (self-restart) or the advisory lane (forced install). Disabled by `ACP_AUTO_UPDATE=0`. Independent of `advisoryCheck`: installs with auto-update off still escape known-broken version ranges via the advisory watcher. Since #3619 a discovered upgrade is not applied immediately — automatic upgrades are staggered inside a random delay window (built-in 15 min – 48 h, remote policy adjustable; see [`update`](#update) below), so a bad release can be caught mid-rollout instead of after the whole fleet has moved.
+- **See also:** [Controlled updates (no unattended installs)](#controlled-updates-no-unattended-installs).
 
 ### `autoRestartOnUpdate`
 
@@ -801,6 +802,7 @@ Top-level keys that control how the proxy listens and behaves globally.
 - **Default:** `true`
 - **Status:** ACTIVE
 - **Description:** Critical-defect advisory watcher (#1481): polls the companion package `billion-context-advisories` (CI-published from `advisories/`) and force-installs the pinned `target` version — which may be a ROLLBACK — when the running version falls inside a declared broken range. Runs independently of `autoUpdate`, so installs with auto-update off still get force-updated out of known-broken versions. Fail-open: an unreachable or malformed source only warns and never blocks model traffic. Disabled by `BILI_ADVISORY_CHECK=0`.
+- **See also:** [Controlled updates (no unattended installs)](#controlled-updates-no-unattended-installs).
 
 ### `advisoryUrl`
 
@@ -2303,6 +2305,65 @@ The layers deliberately overlap on connect-class failures rather than one yieldi
 
 Correlating the two logs while debugging: each bili transport replay logs `[<session>] [acp-proxy] upstream <kind> (pre-response network failure): <error>; retrying in <ms>ms (attempt n/m)` (warn level, `bili.log`); pi emits `auto_retry_start` / `auto_retry_end` events per turn retry (status lines in the interactive TUI). Match them by session id + timestamp window — there is no shared correlation id between the layers.
 
+## Controlled updates (no unattended installs)
+
+For machines where software must change only when someone decides it should: locked-down workstations, fleets under change control, pinned CI images. By default bili checks npm every few minutes and installs newer versions itself, force-installs a fix when a release is known to be broken, and downloads a SQLite engine when Node lacks one. Three existing keys turn these **unattended** installs off; a person can still install on purpose (see [What still installs when you ask](#what-still-installs-when-you-ask)). This section covers installs only, not how the proxy handles traffic.
+
+### Turning unattended installs off
+
+```json
+{
+  "autoUpdate": false,
+  "advisoryCheck": false,
+  "storage": { "sqliteAutoDownload": false }
+}
+```
+
+| Key | Stops | Env twin |
+|-----|-------|----------|
+| [`autoUpdate`](#autoupdate) | the background version check and install (the remote rollout policy is fetched only after a newer version is found, so not at all unless someone runs a check or an update) | `ACP_AUTO_UPDATE` |
+| [`advisoryCheck`](#advisorycheck) | the critical-defect advisory watcher, which force-installs a fix or rollback | `BILI_ADVISORY_CHECK` |
+| `storage.sqliteAutoDownload` | the SQLite engine download (see its row in the [Parameter Reference](#parameter-reference)) | `BILI_SQLITE_AUTO_DOWNLOAD` |
+
+- **Config file.** `~/.config/billion-context/billion-context.json` (macOS/Linux), `%USERPROFILE%\.config\billion-context\billion-context.json` (Windows); see [Config File Locations](#config-file-locations). `XDG_CONFIG_HOME` moves the directory; `BILI_CONFIG_FILE` or `-c`/`--config` select another file (a bare name means `<config dir>/<name>.json`). Files do not inherit: every file you run with needs these keys. If it already has a `storage` object, add the key there, not a second one.
+- **Silent fallbacks.** A file that does not parse logs `[acp-config] failed to parse <path>` and runs on the defaults; a missing file is replaced by an empty template on the next start (`[acp-config] created empty config at <path>`), also the defaults. Keys in a file the proxy does not read have no effect. The values must be JSON booleans (`false`, not the string `"false"`): a string is ignored and the default (on) applies. Confirm with the startup line below.
+- **The environment wins whenever set.** `ACP_AUTO_UPDATE` and `BILI_ADVISORY_CHECK` disable only on exactly `0`; any other value (`false`, an exported empty string, `1`) re-enables the feature over a file `false`. `BILI_SQLITE_AUTO_DOWNLOAD` takes `1`/`true`/`0`/`false` (case-insensitive) and falls through to the file on anything else. Unset these variables or set them to `0` everywhere the proxy's environment comes from: shell profiles, launch scripts, service manager units, Windows user and system variables, a client's own env settings (e.g. Claude Code's `env` setting, an MCP server's `env` block), the host application's environment.
+- **Per-run flag, `bili start` only.** `bili start --no-auto-update` (bare `bili --no-auto-update` is the same, since `start` is the default) turns `autoUpdate` off for that process whatever the environment says. Launcher lanes (`bili claude`, `bili codex`, ...) do not pass it to the proxy they spawn: use the config file or `ACP_AUTO_UPDATE=0`. It never covers `advisoryCheck` or the SQLite switch.
+- **Leave at defaults.** Keep `autoRestartOnUpdate` at `false` (with it on, an install that lands while the proxy runs, such as a web-panel install or an advisory repair, can restart the proxy) and leave `update.registry` alone (it changes where installs come from, not whether they happen; see [`update`](#update)).
+- **No hot reload.** A proxy keeps the values it resolved at start: restart every running proxy after editing the file. There is no `bili stop`; `bili doctor` lists registered proxies with pid and port. Launcher-lane and Claude-lane proxies are session-owned and stop with their sessions; a `bili start` run by hand or by a service outlives every session and ignores config edits until you stop it. A new launcher session can attach to an already running proxy (its own lane, or a hand-started `bili start`) and then runs with that proxy's old values: close those sessions or stop that proxy first. In plugin mode the proxy runs inside the host: restart the host.
+- **Covered starts.** `bili start` and every launcher lane (it spawns `bili start` with the launching process's environment) read the file. Inline lanes (`pi.inline`, on by default, and opt-in `opencode.inline`) run no proxy process and start neither updater nor advisory watcher, but do run the SQLite bootstrap, so only the SQLite key matters there.
+- **Host-managed copies.** bili does not overwrite an install directory a host owns (e.g. pi, dsh, OpenCode's plugin manager, kimi, omp); it is refreshed through the host's own channel. (bili's own dsh desktop profile copy and OpenCode cache copy update in place, so these keys cover them directly.) With `autoUpdate` on, bili's periodic check drives that channel itself (for an unpinned pi entry, `pi update --extension npm:billion-context`); turning the keys off stops bili doing that, but the host can still update the copy on its own. To pin, set the version in the host's configuration (for pi, `npm:billion-context@<version>`, which bili leaves alone) and do not re-run `bili plugin install pi`, which rewrites a pinned entry to the unpinned `npm:billion-context`. `bili doctor` shows which host owns the global install.
+
+### What you give up with advisoryCheck off
+
+The advisory channel is the project's emergency brake: when a released version is known to be broken, it moves affected installs to a fixed (sometimes older) version, even with `autoUpdate: false`. The watcher checks every 3 minutes by default (`update.checkIntervalMs`). A local pin (`bili pin`, or the pin that `bili install <ref>` sets; `bili unpin` releases it) does not hold it back: the advisory code never reads the pin, and a successful advisory install releases it. Like other installs it refuses a source checkout and a host-owned install directory (logging how to update by hand) and refreshes dsh profile bundles after a successful install. With `advisoryCheck: false` you opt out: if you run a broken version, nothing will move you off it, and you own that job. Plain `bili doctor` (without `--fix`) evaluates the advisory feed read-only against the installed version, prints an `advisory` line and installs nothing, even with `advisoryCheck: false`, so run it on your own schedule. The feed is the npm package `billion-context-advisories` (published from the repository's `advisories/` directory); read it with the release notes, then upgrade or roll back by hand with `bili update <version>`. Turn the check off only if you have that process.
+
+### Verify it took effect
+
+1. **Startup line.** Every proxy start logs `[update] effective settings (this process, until restart): autoUpdate=false advisoryCheck=false ...`, and both must read `false`. The log is `~/.local/state/billion-context/bili.log` (Windows `%USERPROFILE%\.local\state\billion-context\bili.log`), moved by [`logFile`](#logfile), `ACP_LOG_FILE` or `XDG_STATE_HOME`; older lines are sealed into `bili.log.archive/` next to it, so search there too after a long run. Launcher-spawned proxies mute stderr, so this file is where to look. With `logFile` set to `"off"` no `bili.log` is written and the line goes to stderr only: the terminal for a foreground `bili start`, `<temp dir>/bili-proxy-<port>.log` for a launcher-spawned proxy.
+   - macOS/Linux: `grep 'effective settings' <log file> | tail -n 3`, then `grep -r 'effective settings' <log file>.archive/` for older generations (subdirectories `<stamp>-<pid>-<n>/bili.log`).
+   - PowerShell: `Select-String -Path '<log file>' -Pattern 'effective settings' | Select-Object -Last 3`
+2. **Environment.** In the environment that launches the proxy, not only your interactive shell, this must print nothing, or only `=0` values (`=false` also counts for the SQLite variable):
+   - macOS/Linux: `env | grep -E '^(ACP_AUTO_UPDATE|BILI_ADVISORY_CHECK|BILI_SQLITE_AUTO_DOWNLOAD)='`
+   - PowerShell: `Get-ChildItem Env: | Where-Object { $_.Name -in 'ACP_AUTO_UPDATE','BILI_ADVISORY_CHECK','BILI_SQLITE_AUTO_DOWNLOAD' }`
+3. **Status endpoint.** `curl -s http://127.0.0.1:<port>/__bili/status` (PowerShell: `Invoke-RestMethod http://127.0.0.1:<port>/__bili/status`), with the port from `bili doctor` (8787 for a plain `bili start` unless `port`/`ACP_PORT` is set):
+   - `lastInstall` has `version`, `source`, `at` (epoch milliseconds) and an optional `from` (the version it replaced), and keeps only the latest record. It is shared by every proxy of this user account, not per proxy. A `source` of `auto-update` or `advisory:<id>` with an `at` newer than your change means something installed unattended. `manual`, `manual-web` and `manual-cli` are people; `bili install <ref>` writes no record.
+   - `storage.bootstrap` is the SQLite check: `not-needed`, `cache-hit`, `disabled`, `cooldown`, `unsupported-node` and `unsupported-platform` mean nothing was downloaded; `downloaded` or `failed` means a download ran; `null` means the bootstrap has not run. Nothing is downloaded when unified storage is off (`storage.unified: "legacy"`), when Node provides built-in `node:sqlite` (22.13+ or 23.4+; 22.5-22.12 and 23.0-23.3 only with Node's experimental SQLite option), or when the host provides `better-sqlite3`. Node 20 and 22.0-22.12 otherwise fetch an ABI-specific prebuild. Every download is a pinned artifact checked against a pinned sha512 before use. A copy already in the cache is still used when the switch is false.
+
+### What still installs when you ask
+
+These attended actions ignore `autoUpdate: false` on purpose:
+
+- `bili update` and `bili update <version>`; a successful install also releases a local `bili pin`.
+- `bili install <ref>` (builds and installs from a git branch, tag or pull request).
+- `bili plugin update`, which runs the same global check as `bili update` and refreshes plugin lanes, and `bili plugin install <agent>`, which writes or drives that host's own plugin entry.
+- The install button in the web panel's Updates tab (its **Check now** only reports; it never installs).
+
+### What stays on
+
+- The remote Announcements feed and the models.dev catalog fetch stay on: data only, they never install anything. An off switch for them is tracked in [#6307](https://github.com/ranxianglei/billion-context/issues/6307), which also lists the other outbound requests; this list is not exhaustive.
+- `releaseNotesCheck` is a separate data fetch that never installs; set `"releaseNotesCheck": false` if you want it off too.
+
 ## CLI Reference
 
 Full command surface (`bili --help` prints an abridged version). Precedence everywhere: **CLI flag > env var > config file > built-in default**.
@@ -2555,7 +2616,7 @@ Launcher-mode matrix:
 - **codex direct mode**: the LLM traffic does **not** go through the proxy, so compression is not applied — only the bili MCP tool calls do. For full compression use the default MITM mode (unset `BILI_LAUNCHER_DIRECT`).
 - **claude direct mode**: `ANTHROPIC_BASE_URL` is overridden to the proxy; a pre-configured relay is bypassed unless `BILI_CLAUDE_UPSTREAM=<relay>` is set. OAuth-subscription traffic requires the default MITM mode.
 
-`--mitm-domain <domain>` (repeatable) adds extra domains to the MITM whitelist beyond what auto-discovery finds — useful for hosts the client fetches at runtime rather than from its config file. The launcher picks a free port automatically if the default is taken; `--passthrough` / `--debug` / `--no-auto-update` work like plain `bili`.
+`--mitm-domain <domain>` (repeatable) adds extra domains to the MITM whitelist beyond what auto-discovery finds — useful for hosts the client fetches at runtime rather than from its config file. The launcher picks a free port automatically if the default is taken; `--passthrough` / `--debug` work like plain `bili`. `--no-auto-update` is not forwarded to the proxy a launcher spawns: use `"autoUpdate": false` or `ACP_AUTO_UPDATE=0` (see [Controlled updates](#controlled-updates-no-unattended-installs)).
 
 ---
 
