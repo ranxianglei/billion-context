@@ -470,6 +470,61 @@ test("repair (no --from): a corrupt WITHOUT ROWID table is reported as loss, not
     }
 });
 
+test("repair (no --from): FK orphans (readable child, lost content parent) are counted as lost, not an abort", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = join(dir, "index.db");
+        const { db } = openSqliteDatabase(dbPath);
+        migrateSchema(db);
+        const now = Date.now();
+        db.prepare("INSERT INTO sessions (session_id, protocol, status, created_at, updated_at, meta_json, stats_json) VALUES (?, ?, 'active', ?, ?, '{}', ?)").run("s-orphan", "openai", now, now, "{}");
+        const insContent = db.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES (?, ?, 1, 'sha256', ?)");
+        const insMsg = db.prepare("INSERT INTO messages (session_id, seq, msg_id, role, content_hash) VALUES (?, ?, ?, 'user', ?)");
+        const insMedia = db.prepare("INSERT INTO message_media (session_id, seq, media_hash) VALUES (?, ?, ?)");
+        for (let i = 0; i < 40; i++) {
+            const b = Buffer.from(`orphan-test content ${i} — padding padding padding`);
+            insContent.run(`hash-orphan-${i}`, b.length, b);
+            insMsg.run("s-orphan", i, `m-orphan-${i}`, `hash-orphan-${i}`);
+        }
+        for (let i = 0; i < 3; i++) insMedia.run("s-orphan", i, `hash-orphan-${i}`);
+        db.close();
+
+        // Corrupt the content btree root page: the content table becomes
+        // unreadable (skipped), so every messages / message_media row is an
+        // FK orphan (its content parent is gone) while the child rows
+        // themselves are fully readable. Before the fix this aborted the
+        // WHOLE salvage with "FOREIGN KEY constraint failed"; after the fix
+        // the orphans are counted as lost and the salvage completes.
+        const ro = openSqliteDatabase(dbPath);
+        const root = ro.db.prepare("SELECT rootpage FROM sqlite_master WHERE name = 'content'").get() as { rootpage: number };
+        const ps = ro.db.prepare("PRAGMA page_size").get() as { page_size: number };
+        ro.db.close();
+        const buf = readFileSync(dbPath);
+        const off = (root.rootpage - 1) * ps.page_size;
+        for (let i = 0; i < ps.page_size; i++) buf[off + i] ^= 0xff;
+        writeFileSync(dbPath, buf);
+        assert.equal(quickCheckVerdict(dbPath).ok, false, "precondition: the corrupt index must fail quick_check");
+
+        const r = await runStorageRepairCommand({ dir, json: true });
+        assert.ok(!/salvage aborted mid-run/.test(r.text), `FK orphans must not abort the whole salvage (got: ${r.text.slice(0, 200)})`);
+        const data = JSON.parse(r.text) as {
+            mode: string;
+            tables: Array<{ table: string; salvaged: number; lost: number; note?: string }>;
+        };
+        assert.equal(data.mode, "salvage", "a completed salvage, not an abort");
+        const content = data.tables.find((t) => t.table === "content");
+        assert.ok(content && content.salvaged === 0, `the corrupt content table salvages nothing (${JSON.stringify(content)})`);
+        const msgs = data.tables.find((t) => t.table === "messages");
+        assert.ok(msgs && msgs.salvaged === 0 && msgs.lost === 40, `every messages row is an FK orphan — counted as lost, not an abort (${JSON.stringify(msgs)})`);
+        const media = data.tables.find((t) => t.table === "message_media");
+        assert.ok(media && media.salvaged === 0 && media.lost === 3, `WITHOUT ROWID orphans counted as lost, not a skipped table (${JSON.stringify(media)})`);
+        assert.equal(media.note, undefined, "a processed (lossy) WITHOUT ROWID table must not carry a skipped note");
+        assert.equal(quickCheckVerdict(dbPath).ok, true, "the salvaged db self-verifies before it counts");
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("repair (no --from): a duplicate cell pointer in a rowid table de-dups instead of aborting the run", { skip: SKIP_NO_ENGINE }, async () => {
     const dir = tmpDir();
     try {
@@ -547,6 +602,72 @@ test("repair (no --from): a duplicate primary key in a WITHOUT ROWID table keeps
             const rows = (ro.db.prepare("SELECT namespace, key FROM kv_store").all() as Array<{ namespace: string; key: string }>)
                 .map((x) => ({ namespace: x.namespace, key: x.key }));
             assert.deepEqual(rows, [{ namespace: "lane:1", key: "cursor" }], "the dup key landed once, the destroyed-pointer key is the gap");
+        } finally {
+            ro.db.close();
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("repair (no --from): a corrupt overflow cell loses only its own row; the rest salvages via point reads", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    try {
+        const dbPath = buildSeedDb(dir);
+        // Add a kv row whose value_json overflows to dedicated pages, then
+        // corrupt exactly those pages: the full scan (all columns) dies on
+        // the broken overflow chain, but the primary-key scan (small inline
+        // columns) still reads every key. The salvage must fall back to
+        // per-key point reads — the healthy rows land, the corrupt row is
+        // honestly lost (not a skipped table, not a silent null).
+        const { db } = openSqliteDatabase(dbPath);
+        const pagesBefore = (db.prepare("PRAGMA page_count").get() as { page_count: number }).page_count;
+        const ps = (db.prepare("PRAGMA page_size").get() as { page_size: number }).page_size;
+        const payload = "x".repeat(100 * 1024);
+        db.prepare("INSERT INTO kv_store (namespace, key, value_json, updated_at) VALUES (?, ?, ?, ?)").run("lane:2", "big", JSON.stringify({ payload }), Date.now());
+        const pagesAfter = (db.prepare("PRAGMA page_count").get() as { page_count: number }).page_count;
+        db.close();
+        assert.ok(pagesAfter > pagesBefore, `the wide kv row must overflow to new pages (before=${pagesBefore}, after=${pagesAfter})`);
+        const buf = readFileSync(dbPath);
+        for (let p = pagesBefore + 1; p <= pagesAfter; p++) {
+            const off = (p - 1) * ps;
+            buf.writeUInt32BE(0xffffffff, off);
+            for (let i = 4; i < ps; i += 97) buf[off + i] ^= 0xff;
+        }
+        writeFileSync(dbPath, buf);
+        assert.equal(quickCheckVerdict(dbPath).ok, false, "precondition: the corrupt index must fail quick_check");
+        const r = await runStorageRepairCommand({ dir, json: true });
+        const data = JSON.parse(r.text) as {
+            mode: string;
+            skippedTables: string[];
+            tables: Array<{ table: string; total: number | null; salvaged: number; lost: number; dups: number; nulls: number; note?: string }>;
+        };
+        assert.equal(data.mode, "salvage");
+        const kv = data.tables.find((t) => t.table === "kv_store");
+        assert.ok(kv, "kv_store in the per-table report");
+        // Full scan fails (overflow corrupt) -> PK-only scan + point reads:
+        // the two small rows land, the wide row's columns all fail to read so
+        // it is honestly lost. No dup, no null on the survivors.
+        assert.equal(kv.total, 3, JSON.stringify(kv));
+        assert.equal(kv.salvaged, 2, JSON.stringify(kv));
+        assert.equal(kv.lost, 1, JSON.stringify(kv));
+        assert.equal(kv.dups, 0, JSON.stringify(kv));
+        assert.equal(kv.nulls, 0, JSON.stringify(kv));
+        assert.ok(!kv.note, `a point-read-salvaged table is not "unreadable (corrupt)": ${kv.note}`);
+        assert.ok(!data.skippedTables.includes("kv_store"), "kv_store is processed (lossy), not skipped");
+        const sessions = data.tables.find((t) => t.table === "sessions");
+        assert.ok(sessions && sessions.salvaged === 3, "rowid tables unaffected");
+        const content = data.tables.find((t) => t.table === "content");
+        assert.ok(content && content.salvaged === 21, "the intact content table (its own overflow untouched) still salvages fully");
+        assert.equal(quickCheckVerdict(dbPath).ok, true, "the salvaged db self-verifies before it counts");
+        const ro = openSqliteDatabase(dbPath);
+        try {
+            const rows = (ro.db.prepare("SELECT namespace, key FROM kv_store ORDER BY namespace, key").all() as Array<{ namespace: string; key: string }>)
+                .map((x) => ({ namespace: x.namespace, key: x.key }));
+            assert.deepEqual(rows, [
+                { namespace: "lane:1", key: "cursor" },
+                { namespace: "lane:1", key: "state" },
+            ], "the two healthy rows survive; the corrupt-overflow row is the honest loss");
         } finally {
             ro.db.close();
         }
