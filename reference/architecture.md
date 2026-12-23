@@ -19,7 +19,7 @@ billion-context/
 │   │   ├── chain-artifacts.ts    #   Allocation-free byte pre-filter for chain artifacts (#1421)
 │   │   ├── codex-catalog-cache.ts #   Same-credential, bounded offline model metadata for Codex discovery
 │   │   ├── context-window.ts     #   Context-window resolution (launcher model channel, beta headers)
-│   │   ├── core-pipeline.ts      #   The ONE shared middle layer of the request pipeline (#9174): the record seam (deferred-booking handler + record leg) lifted out of the four wire lanes into one copy, plus the cross-protocol composition that runs inbound(A) through the shared kernel turn to outbound(B) so the two ends can speak different protocols
+│   │   ├── core-pipeline.ts      #   The ONE shared middle layer of the request pipeline (#9174): runCorePipeline — the protocol-agnostic orchestration (kernel pass, snapshot, absorb, title, nudge decision, archive, reap) all four lanes run through via per-lane hooks — plus the record seam (deferred-booking handler + record leg) and the cross-protocol composition that runs inbound(A) through the shared kernel turn to outbound(B) so the two ends can speak different protocols
 │   │   ├── dsh-compaction-guard.ts #   Rejects dsh whole-prefix compaction replays (#1729)
 │   │   ├── egress-lane-io.ts     #   Egress plane record/serve seam for the non-OpenAI lanes: serve rebuilds the recorded core view from the flow tables, record appends the turn's outbound core as sparse ops (#7398 ruling 7439-4)
 │   │   ├── egress-pending.ts     #   #8970 deferred req booking: buffers a turn computed egress batch in memory and flushes it to the flow at res-done (save()); identical in-flight resends are rejected, restart drops the buffer
@@ -47,7 +47,7 @@ billion-context/
 │   │   ├── fastpath-scan.ts      #   Zero-decode structural span scan of chat-completions bodies (#5403)
 │   │   ├── egress-anchor.ts      #   Egress wire anchor: <bili-anchor rid="N"> minted after the reply's LAST booked ledger row (any content type); recognised-only fork marker for the incremental probe — never enters the flow table / ledger / kernel (#9036)
 │   │   ├── egress-incremental.ts #   Egress-plane incremental resend for the anonymous proxy lane: rid anchor (the echoed res ACP tag) decodes only the turn tail, prefix seed rebuilt from the op-log ledger — all four wire protocols (#8966)
-│   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417)
+│   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417), and the one shared nudge decision (computeNudgeDecision) the four lanes funnel into (#9174)
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
 │   │   ├── snapshot-render.ts    #   Snapshot render: outbound prefix from server transcript (#3756) + egress stable-prefix cache splice/cut (#5874 v2)
 │   │   ├── thread-tracking.ts    #   Anthropic Threads previous_message_id repair (#2701)

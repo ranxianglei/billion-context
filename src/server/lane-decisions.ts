@@ -331,9 +331,9 @@ export function nudgeOn(i: NudgeGateInputs): boolean {
  *   - `compactionTrigger` — responses only (#2155/#2432 family); others false.
  *   - `growthFoldingHealthTarget` — responses codex-intercept health window;
  *     others undefined (windowless growth folding).
- * The logging tail (recordNudgeObservation + diagNudge) stays in the adapters
- * (it needs the session-scoped log / diagNudge plumbing); this returns the
- * decision values. `emergencyPressureHeld` is returned because adapters branch
+ * The logging tail (recordNudgeObservation + diagNudge) runs inside the shared
+ * runCorePipeline middle (it needs the session-scoped log / diagNudge plumbing);
+ * this returns the decision values. `emergencyPressureHeld` is returned because adapters branch
  * on it right after the call (the #3461 self-heal-credit path).
  *
  * emergencyNudgeArmed ARMS its gate on first sight (metadata side effect), so

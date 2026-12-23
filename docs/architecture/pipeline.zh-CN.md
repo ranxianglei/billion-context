@@ -12,7 +12,7 @@
 ## 基本原理
 
 - **一条管道、四种 wire。** Anthropic、OpenAI chat-completions、Responses、Google 各有 `prepare-*` 与 `stream-*` 适配器，中段共享。任何改动必须同时推理两种压缩模式（AGENTS.md §6）——单模式正确可能弄坏另一个（#377）。
-- **唯一的共享中段。** 四条车道的协议无关部分收口进共享模块、不再四份拷贝（#9174，三层拆分）：nudge 决策（`src/server/lane-decisions.ts`，`computeNudgeDecision`）、记录缝（`src/server/core-pipeline.ts`，`recordEgressLaneTurn` + `makeEgressDeferHandler`）、以及 wire↔core 转换 + 内核回合。由此入站适配器 → 共享内核中段 → 出站适配器，入站与出站因此可以不同。各 wire 真正不同的簿记（cache marks、reasoning drop、历史改写检测）仍留在车道里。
+- **唯一的共享中段。** 四条车道的协议无关编排统一收口进 `runCorePipeline`（`src/server/core-pipeline.ts`）、不再四份拷贝（#9174，三层拆分）：内核 pass、快照、absorb、标题、唯一的 nudge 决策（`src/server/lane-decisions.ts`，`computeNudgeDecision`）、archive、reap——以及 reasoning drop、历史改写检测、native-compaction 检测作为每车道钩子。记录缝（`recordEgressLaneTurn` + `makeEgressDeferHandler`）与 wire↔core 转换同样共享。由此入站适配器 → 共享内核中段 → 出站适配器，入站与出站因此可以不同。留在车道里的是协议专属部分：wire 渲染与 system/tools/nudge 注入，以及真正 wire 专属的簿记（anthropic cache marks、responses 排序修复、responses wire 级图像重缩放）。
 - **唯一的可折叠定义。** 一个区间能否折叠由内核 `projectUnit` 判定、apply 侧逐字节一致地执行（KDD #12，#3236）——推荐与执行永不分歧。
 - **该精确处逐字节。** tool-call 参数是用户意图，只转发不过滤（#1039）；thinking 族块签名验证、永不改写（#1960）——散文过滤器只作用于文本通道。
 

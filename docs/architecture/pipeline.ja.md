@@ -12,7 +12,7 @@
 ## 原則
 
 - **1つのパイプライン、4つのワイヤー。** Anthropic、OpenAI chat-completions、Responses、Google それぞれに `prepare-*` と `stream-*` アダプタが用意され、中間部分は共有されます。変更は両方の圧縮モード（AGENTS.md §6）で論理的に検討する必要があります — 1つのモードで正しくても、もう1つのモードを壊す可能性があります (#377)。
-- **1つの共有ミドル。** 4つのレーンのプロトコル非依存部分は、4つのコピーではなく共有モジュールに収束しました（#9174、3層分割）：ナッジ判定（`src/server/lane-decisions.ts`、`computeNudgeDecision`）、レコードシーム（`src/server/core-pipeline.ts`、`recordEgressLaneTurn` + `makeEgressDeferHandler`）、および wire↔core 変換 + カーネルターン。これにより受信アダプタ → 共有カーネルミドル → 送信アダプタの構造となり、受信と送信を異ならせることができます。ワイヤーごとに本当に異なるレーン固有の記録処理（キャッシュマーク、reasoning ドロップ、履歴書き換え検出）はレーンに残します。
+- **1つの共有ミドル。** 4つのレーンのプロトコル非依存オーケストレーションは、4つのコピーではなく `runCorePipeline`（`src/server/core-pipeline.ts`）に収束しました（#9174、3層分割）：カーネルパス、スナップショット、absorb、タイトル、1つのナッジ判定（`src/server/lane-decisions.ts`、`computeNudgeDecision`）、archive、reap——plus reasoning ドロップ、履歴書き換え検出、native-compaction 検出をレーンごとのフックとして。レコードシーム（`recordEgressLaneTurn` + `makeEgressDeferHandler`）と wire↔core 変換も共有です。これにより受信アダプタ → 共有カーネルミドル → 送信アダプタの構造となり、受信と送信を異ならせることができます。レーンに残るのはプロトコル固有部分です：wire レンダリングと system/tools/nudge 注入、ならびに本当にワイヤー固有の記録処理（anthropic キャッシュマーク、responses 順序修復、responses ワイヤーレベルの画像リスケール）。
 - **1つのフォールダビリティ定義。** レンジがフォールダブル（折りたたみ可能）かどうかは、カーネルの `projectUnit` によって決定され、バイト単位で同一に適用されます (KDD #12, #3236) — 推奨と適用は決して不一致になりません。
 - **重要な箇所ではバイト単位で正確に。** ツールコールの引数はユーザーの意図であり、バイト単位で正確に転送され、決してフィルタリングされません (#1039)。思考系ブロックは署名検証され、決して書き換えられません (#1960) — 散文フィルタはテキストチャネル専用です。
 

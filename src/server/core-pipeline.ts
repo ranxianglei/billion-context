@@ -11,7 +11,7 @@
 // What stays in the lanes (deliberately):
 //   - the wire→core parse and the core→wire render (inbound/outbound),
 //   - the openai record leg, which is a DIFFERENT shape (recordEgressTurn
-//     direct + rebuildOutboundFromLog + egressServedFromLog + an inner
+//     direct + serveOpenaiOutbound + egressServedFromLog + an inner
 //     try/catch) — it reuses makeEgressDeferHandler but keeps its own body,
 //   - the fault ladder (per-lane: the typed-fault sets genuinely differ by
 //     what each lane can reach, and the F-C re-decode tail is protocol-specific).
@@ -455,6 +455,11 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
 //    outbound could never differ. The split makes A ≠ B expressible: the middle
 //    below is the same code path every same-protocol lane runs; only the two
 //    adapters around it change.
+//
+//    TEST-ONLY (composition-level proof): these symbols back
+//    tests/issue9174-cross-protocol.test.ts. The production request path still
+//    routes a single protocol (handle.ts); wiring in≠out end-to-end is future
+//    work and must thread the system prompt first (see inboundToCore's warning).
 // ---------------------------------------------------------------------------
 
 /** The four wire protocols a lane can speak, inbound or outbound. */
