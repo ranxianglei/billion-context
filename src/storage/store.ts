@@ -49,8 +49,6 @@ import {
     egressBlockKstateSource,
     egressBlockView,
     egressPointFork,
-    serializeKstateResidual,
-    serializeKstateResidualFromKstateJson,
     type EgressBlockOp,
     type EgressBlockSnapshot,
 } from "./egress-block.js";
@@ -2401,8 +2399,15 @@ export class UnifiedStore {
                     }
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
-                        const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson);
-                        this.egressBlockAppendOps(s.sessionId, blockOps, kstateResidual, Date.now());
+                        // #9151: the block-table sidecar is PURE HISTORY — no
+                        // kernel state rides it, so it is always "{}". The
+                        // bounded constants ride session_ext, written by the fold
+                        // path (egress-record.ts computeFoldBlockPlan) where the
+                        // in-memory state is available; this ingest twin holds
+                        // only the SessionRow, whose kstate column the ingest
+                        // gate has already emptied to "{}" for egress-on
+                        // sessions — so there is nothing to extract here.
+                        this.egressBlockAppendOps(s.sessionId, blockOps, "{}", Date.now());
                     }
                 }
             }
