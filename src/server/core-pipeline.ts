@@ -18,7 +18,11 @@
 
 import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
-import { syncCarrierRidsFromLedger, type Session } from "../session.js";
+import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, type Session } from "../session.js";
+import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
+import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
+import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
+import { recordConflict } from "../conflict-watch.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { type EgressViewRow } from "../storage/egress-state.js";
 import {
@@ -149,6 +153,87 @@ export function serveFromLedger(recorded: EgressViewRow[] | null, egressSwapAppl
         const rebuilt = rebuildCoreFromLog(recorded);
         if (rebuilt !== null) onRebuilt(rebuilt);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Native-compaction detection — the dsh (#2432) and codex (#2372/#4521)
+//     "the client compacted its own history under us" detectors, extracted
+//     ONCE. Before this the openai lane carried the dsh block + the codex block
+//     and the anthropic lane carried a near-identical dsh block (byte-identical
+//     except openai threads the #2621 novelty ref-map). Detection is a pure
+//     signal→rebase step: it never touches the kernel turn, so it is
+//     lane-independent. The two lanes differ only in the signals they opt into,
+//     which are parameters here, not copies.
+// ---------------------------------------------------------------------------
+
+/** Detect a client-side native compaction (dsh #2432, or codex #2372/#4521 on
+ *  the openai wire) and rebase the ACP compression state onto the compacted
+ *  history so this turn's processTurn seeds fresh refs instead of poisoning
+ *  fold anchors (the #2432 death spiral). Returns which detectors fired.
+ *
+ *  @param knownRefsBefore #2621: the pre-turn ref map. The dsh/codex framing
+ *    match also demands NOVELTY — a freshly-landed checkpoint is a NEW id, while
+ *    every historical quote/replay of the marker string hits an old id. openai
+ *    threads it; the other lanes pass undefined (no novelty requirement) and the
+ *    detector skips the novelty check (knownIds===undefined).
+ *  @param checkCodex openai opts the codex detector in; the other lanes pass
+ *    false (codex never transits their wire).
+ *  @param codexHost isCodexHost(req.headers), computed by the caller; only read
+ *    when checkCodex. */
+export function detectAndRebaseNativeCompaction(args: {
+    session: Session;
+    msgs: BiliMessage[];
+    knownRefsBefore: ReadonlySet<string> | undefined;
+    log: LaneLog;
+    sessionId: string;
+    titleGen: boolean;
+    compactsClientSide: boolean;
+    checkCodex: boolean;
+    codexHost: boolean;
+}): { dshRebased: boolean; codexRebased: boolean } {
+    const { session, msgs, knownRefsBefore, log, sessionId, titleGen, compactsClientSide, checkCodex, codexHost } = args;
+    let dshRebased = false;
+    if (!titleGen && compactsClientSide && session.state.blocks.some((b) => b.active)) {
+        const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
+        const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
+        // #2621: pass the pre-turn ref map so the framing match also demands
+        // NOVELTY — a freshly-landed checkpoint is a NEW id, while every
+        // historical quote/replay of the marker string hits an old id.
+        if (dshGap && (carriesDshLocalCompactionSummary(msgs, knownRefsBefore) || carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore))) {
+            const missing = dshGap.expected - dshGap.matched;
+            if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
+                // #3733: a checkpoint carrying our <bili-snapshot v1 …/> tag is one
+                // WE authored (answered locally at the #1729 guard) — same rebase
+                // as a foreign one, but recorded + logged as the intended event.
+                const authored = carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore);
+                if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
+                recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
+                log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
+                markNativeCompactionBoundary(session);
+                dshRebased = reconcileNativeCompactionBoundary(session);
+            }
+        }
+    }
+    let codexRebased = false;
+    // #4521: codex's local auto-compaction lands on THIS wire too — a codex
+    // configured for chat completions never transits /v1/responses, so the #2372
+    // detector there cannot see it. Same signature+rebase as the responses lane
+    // (#2372). Runs after the dsh block so a profile matching both keeps the dsh
+    // precedence the responses lane has (dshHit wins there).
+    if (checkCodex && codexHost && !dshRebased && !titleGen && session.state.blocks.some((b) => b.active)) {
+        const coveredBeforeCodexCompact = coveredRealHistoryIds(session.state.blocks);
+        const codexGap = foldCoverage(coveredBeforeCodexCompact, msgs.map((m) => m.id));
+        if (codexGap && carriesCodexLocalCompactionSummary(msgs)) {
+            const missing = codexGap.expected - codexGap.matched;
+            if (missing >= CODEX_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= codexGap.expected) {
+                recordConflict(session, "native-compaction", `codex local auto-compaction: ${missing}/${codexGap.expected} covered id(s) replaced by the compacted history; rebasing ACP state (#2372)`);
+                log("warn", `[${sessionId}] codex local auto-compaction detected (${codexGap.matched}/${codexGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372/#4521)`);
+                markNativeCompactionBoundary(session);
+                codexRebased = reconcileNativeCompactionBoundary(session);
+            }
+        }
+    }
+    return { dshRebased, codexRebased };
 }
 
 // ---------------------------------------------------------------------------
