@@ -3,6 +3,7 @@ import { SummaryCredentialStore } from "./external-summary-credentials.js";
 import { createSummaryHttpCandidate } from "./external-summary-http.js";
 import { parseExternalSummarySettings, SUMMARY_CONCURRENCY_DEFAULT, type ExternalSummarySettings } from "./external-summary-settings.js";
 import { ExternalSummaryExecutor, type ExternalSummaryBatchResult, type SummaryCandidate, type SummaryWork } from "./external-summary.js";
+import { isQuarantined, quarantineKeyFor } from "./external-summary-quarantine.js";
 import { log as loggerLog } from "./logger.js";
 
 // One shared queue across all sessions and all compression entry points; its
@@ -40,6 +41,14 @@ export class ConfiguredSummaryPlan {
         const proxyUrl = env.BILI_UPSTREAM_PROXY?.trim() || undefined;
         const fingerprint = createHash("sha256").update(JSON.stringify({ settings: this.settings, proxyUrl }));
         this.candidates = this.settings.targets.map((target) => {
+            // #8080: a target inside its quarantine cooldown (a deterministic
+            // upstream 4xx from a previous batch) is skipped — its candidate
+            // throws a bare "quarantined" error that the executor records
+            // without a warn line, so the batch moves on to the next target
+            // instead of re-sending the dead one on every compress.
+            if (isQuarantined(quarantineKeyFor(target.model, target.url))) {
+                return { async summarize(): Promise<string> { throw new Error("External summary candidate quarantined"); } };
+            }
             try {
                 const key = target.apiKey !== undefined ? target.apiKey : store.resolve(target.credentialRef ?? "", env);
                 fingerprint.update(JSON.stringify(key ?? null));
