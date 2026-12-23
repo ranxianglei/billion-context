@@ -15,8 +15,8 @@
  * own row. Pinned here:
  *   1. the flow stays DENSE (op_seq strictly +1) across the interleaving —
  *      applied on the raw rows, not just "the view did not throw";
- *   2. egressStateView/egressStateAt never throw after the fold — at the
- *      original freeze point (turn 3) and after a full RESTART;
+ *   2. egressStateView never throws after the fold — at the original freeze
+ *      point (turn 3) and after a full RESTART;
  *   3. the block row carries the flow_op_seq pointer (== the fold's own
  *      compaction-base point) and its snapshot is self-contained: one/full
  *      keep the covered ORIGINALS while the SUMMARY text lives in the flow
@@ -24,8 +24,8 @@
  *      multi-interval coverage proof (coveredRanges, recorded at fold time —
  *      #9120), so the D-retirement of its covered rows in the same turn
  *      changes nothing about its coverage;
- *   4. after restart: the view is byte-equal, tsStamps derive, and the block
- *      table replays to the live block set;
+ *   4. after restart: the view is byte-equal, tsStamps derive, and the
+ *      MATERIALIZED block table reads to the live block set (#9143);
  *   5. fork-to-now copies all four tables (row counts + byte-equal views);
  *      the flow is append-only (7773: no compaction base rows — the fold's
  *      D batch is the only record of the fold), so a point fork BELOW the
@@ -55,7 +55,7 @@ import { createSession } from "../src/session.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";
-import { egressBlockReplayPaged } from "../src/storage/egress-block.ts";
+import { egressBlockView } from "../src/storage/egress-block.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
 
@@ -218,9 +218,10 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.deepEqual(VIEW_KEY(view4), VIEW_KEY(row3), "post-restart view is byte-equal (replay works over the interleaved log)");
         const tsStamps = db2.egressTsStamps(sid);
         assert.ok(tsStamps && Object.keys(tsStamps).length >= 52, "tsStamps derive from the log after the trim");
-        const replayed = egressBlockReplayPaged(dbv, sid, (dbv.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx);
-        assert.equal(replayed.blocks.size, 1, "block table replays to the live set");
-        assert.equal(replayed.blocks.get(blk.blockId)?.active, true);
+        // #9143: the live set is a DIRECT read of the materialized table.
+        const live = egressBlockView(dbv, sid);
+        assert.equal(live.size, 1, "the materialized table reads to the live set");
+        assert.equal(live.get(blk.blockId)?.active, true);
 
         // ---------------- fork-to-now: all four tables ---------------------
         const parentMax = db2.egressStateMaxSeq(sid);

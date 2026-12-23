@@ -3,12 +3,16 @@
  * live view (7773: the B base row is retired; reap = a D row carrying the
  * terminal snapshot; the state row is physically deleted).
  * Tests pin the CONTRACT:
- *   - replay determinism: same op sequence → same block set, always;
+ *   - materialized-view determinism: the live view is a DIRECT read
+ *     (ORDER BY pos) — same op sequence → same block set, always (#9143:
+ *     the load path reads the materialized table, never the ledger);
  *   - the three row types (I born, U state-change, D terminal with a full
  *     final snapshot) and their payload shapes;
  *   - point fork: 4-table copy preserves op_seq/rid, child inherits
  *     parent number space;
- *   - kstate sidecar: bounded residual snapshot at row-write time;
+ *   - kstate sidecar: bounded residual snapshot at row-write time, read
+ *     back with ONE bounded flow point query — a D-tail session's residual
+ *     exists only in the flow (#9143);
  *   - reap semantics: terminal D row (snapshot reaped=true) + physical state
  *     delete, instead of an UPDATE or an UPDATE-with-reaped-flag;
  *   - diffBlockSet: I for new, U for changed, D for live→gone.
@@ -21,7 +25,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressBlockAppend, egressBlockView, egressBlockReplayPaged, egressPointFork, diffBlockSet, EgressBlockCorruptError, type EgressBlockOp, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
+import {
+    egressBlockAppend,
+    egressBlockView,
+    egressBlockKstateResidual,
+    egressBlockKstateSource,
+    egressPointFork,
+    diffBlockSet,
+    EgressBlockCorruptError,
+    type EgressBlockOp,
+    type EgressBlockSnapshot,
+} from "../src/storage/egress-block.ts";
 import { egressAppendTurn, egressStateView } from "../src/storage/egress-state.ts";
 import type { CompressionBlock } from "acp-kernel";
 
@@ -60,7 +74,7 @@ const snap = (over: Partial<EgressBlockSnapshot> = {}): EgressBlockSnapshot => (
     ...over,
 });
 
-test("replay determinism: I/U op sequence → same block set", () => {
+test("materialized view: I/U op sequence → same block set, deterministic", () => {
     const H = open();
     try {
         const S = "sess-1";
@@ -68,22 +82,20 @@ test("replay determinism: I/U op sequence → same block set", () => {
             { type: "I", blockId: "b1", snapshot: snap() },
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2, coveredRanges: [{ start: 6, end: 10 }] }) },
         ], null, 1_000);
+        // #9143: the live view is a DIRECT read of the materialized table —
+        // no replay anywhere on the load path.
+        const v1 = egressBlockView(H.db, S);
+        assert.equal(v1.size, 2);
+        assert.equal(v1.get("b1")!.active, true);
         egressBlockAppend(H.db, S, [
             { type: "U", blockId: "b1", snapshot: snap({ active: false, supersedesBlockId: "b2" }) },
         ], null, 2_000);
-        const view = egressBlockView(H.db, S);
-        assert.equal(view.size, 2);
-        assert.equal(view.get("b1")!.active, false);
-        assert.equal(view.get("b1")!.supersedesBlockId, "b2");
-        assert.equal(view.get("b2")!.active, true);
-        // replay at op_seq 2 (after first append: b1@1, b2@2)
-        const r1 = egressBlockReplayPaged(H.db, S, 2);
-        assert.equal(r1.blocks.size, 2);
-        assert.equal(r1.blocks.get("b1")!.active, true);
-        // replay at op_seq 3 (after second append: b1 U@3)
-        const r2 = egressBlockReplayPaged(H.db, S, 3);
-        assert.equal(r2.blocks.size, 2);
-        assert.equal(r2.blocks.get("b1")!.active, false);
+        // the U edited the state row IN PLACE — the next direct read sees it
+        const v2 = egressBlockView(H.db, S);
+        assert.equal(v2.size, 2);
+        assert.equal(v2.get("b1")!.active, false);
+        assert.equal(v2.get("b1")!.supersedesBlockId, "b2");
+        assert.equal(v2.get("b2")!.active, true);
     } finally { close(H); }
 });
 
@@ -95,10 +107,12 @@ test("reap = terminal D row with the full final snapshot; the state row is physi
             { type: "I", blockId: "b1", snapshot: snap() },
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
         ], null, 1_000);
-        // reap b1: the D row carries the terminal snapshot (reaped=true)
+        // reap b1: the D row carries the terminal snapshot (reaped=true);
+        // the batch ALSO stamps a residual (#9143: the D physically deletes
+        // the state row, so the D batch is the residual's LAST home)
         egressBlockAppend(H.db, S, [
             { type: "D", blockId: "b1", snapshot: snap({ reaped: true, active: false }) },
-        ], null, 2_000);
+        ], JSON.stringify({ stats: { reaps: 1 } }), 2_000);
         // the live view loses the block — it is deleted, not flagged
         const after = egressBlockView(H.db, S);
         assert.equal(after.size, 1);
@@ -107,12 +121,10 @@ test("reap = terminal D row with the full final snapshot; the state row is physi
         // the flow keeps both rows (append-only): I@1, I@2, D@3
         const rows = H.db.prepare("SELECT row_type FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq").all(S) as { row_type: string }[];
         assert.deepEqual(rows.map((r) => r.row_type), ["I", "I", "D"]);
-        // replay sees the block only before the D
-        const before = egressBlockReplayPaged(H.db, S, 2);
-        assert.equal(before.blocks.has("b1"), true);
-        const atD = egressBlockReplayPaged(H.db, S, 3);
-        assert.equal(atD.blocks.has("b1"), false);
-        assert.equal(atD.blocks.get("b2")!.active, true);
+        // #9143 boundary: b1's state row is physically gone, yet the residual
+        // stamped by the D batch is still reachable — ONE bounded point query
+        // on the flow (the materialized table cannot answer a D-tail session)
+        assert.equal(egressBlockKstateResidual(H.db, S), JSON.stringify({ stats: { reaps: 1 } }));
         // the D row's payload carries the terminal snapshot
         const dRow = H.db.prepare("SELECT block_id, payload FROM egress_block_flow WHERE session_id = ? AND row_type = 'D'").get(S) as { block_id: string; payload: string };
         const parsed = JSON.parse(dRow.payload);
@@ -145,21 +157,24 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         // pointer sanity: I row → 1, U row → 2
         const ptrs = H.db.prepare("SELECT row_type, flow_op_seq FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq").all(P) as { row_type: string; flow_op_seq: number }[];
         assert.deepEqual(ptrs.map((r) => [r.row_type, r.flow_op_seq]), [["I", 1], ["U", 2]]);
-        // fork at FLOW watermark 1 → only the I row is in scope (flow_op_seq <= 1)
-        egressPointFork(H.db, P, "child", 1);
-        const childView = egressBlockView(H.db, "child");
-        assert.equal(childView.size, 1);
-        assert.equal(childView.get("b1")!.active, true);
-        // fork-to-now at FLOW watermark 2 (parent's flow MAX) → includes the U
+        // #9133 (owner ruling): a TRUE point fork (wm < flow high water) is an
+        // explicit error - the state-materialization replay it needed was removed
+        // (a fork is a pure insert...select, no in-JS materialization). Only
+        // fork-to-now is supported.
+        assert.throws(
+            () => egressPointFork(H.db, P, "child", 1),
+            /true point fork/,
+            "true point fork (wm=1 < flow high water=2) must be rejected",
+        );
+        // fork-to-now at FLOW watermark 2 (parent's flow MAX) -> includes the U
         egressPointFork(H.db, P, "child2", 2);
         assert.equal(egressBlockView(H.db, "child2").get("b1")!.active, false);
-        // the child's block clock is ITS OWN: it inherited block op 1, so the
-        // next append numbers op 2 in the child's space (independent of the
-        // parent's block clock position)
-        egressBlockAppend(H.db, "child", [
+        // the child's block clock is ITS OWN: after a fork-to-now it appends
+        // independently of the parent's block clock position.
+        egressBlockAppend(H.db, "child2", [
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
         ], null, 3_000);
-        assert.equal(egressBlockView(H.db, "child").size, 2);
+        assert.equal(egressBlockView(H.db, "child2").size, 2);
     } finally { close(H); }
 });
 
@@ -205,10 +220,9 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         assert.equal(childMax, parentMax + 1);
         assert.equal(egressBlockView(H.db, C).get("blk_1")!.active, true);
 
-        // a TRUE point fork (wm < flow high water) replays: tables truncated
-        // at the FLOW watermark; block rows align via flow_op_seq. Use a
-        // separate non-folded parent so the watermark lands before the fold
-        // and the flow rows 1,2 are still the fork's source.
+        // #9133 (owner ruling): a TRUE point fork (wm < flow high water) is an
+        // explicit error - the state-materialization replay it needed was removed.
+        // Only fork-to-now (pure insert...select) is supported.
         const P2 = "parent-a2";
         egressAppendTurn(H.db, P2, [
             { type: "I", rid: 1, msgid: "m00001", after: null, tokens: 3, typeTag: "text", bytes: "hello" },
@@ -216,13 +230,15 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         egressAppendTurn(H.db, P2, [
             { type: "I", rid: 2, msgid: "m00002", after: 1, tokens: 4, typeTag: "text", bytes: "there" },
         ], 2_000, { baseSeq: 1 });
-        // blk_1's flow_op_seq pointer is 2 — it "exists at flow point 2"
+        // blk_1's flow_op_seq pointer is 2 - it "exists at flow point 2"
         egressBlockAppend(H.db, P2, [{ type: "I", blockId: "blk_1", snapshot: snap() }], null, 3_000);
-        const C2 = "child-a-point";
-        egressPointFork(H.db, P2, C2, 1); // at flow point 1, before the block's flow point
-        assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(C2) as { c: number }).c, 1);
-        assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_block_flow WHERE session_id = ?").get(C2) as { c: number }).c, 0, "the block's flow point is 2, past wm=1");
-        // at flow point 2 the block IS in scope
+        // a TRUE point fork (wm=1 < flow high water=2) must be rejected ...
+        assert.throws(
+            () => egressPointFork(H.db, P2, "child-a-point", 1),
+            /true point fork/,
+            "true point fork (wm=1 < flow high water=2) must be rejected",
+        );
+        // ... while fork-to-now at the high water still copies the block row.
         const C3 = "child-a-point2";
         egressPointFork(H.db, P2, C3, 2);
         assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_block_flow WHERE session_id = ?").get(C3) as { c: number }).c, 1);
@@ -264,26 +280,41 @@ test("interleave regression (the review-critical bug): flow stays DENSE when mes
     } finally { close(H); }
 });
 
-test("corrupt: a gap in the block table's OWN op_seq is reported (density)", () => {
+test("corrupt: the read path catches a missing flow twin and a state pos gap", () => {
+    // #9143: the load reads the MATERIALIZED table, so the corruption the
+    // read path must catch lives in the state table and in the state↔flow
+    // link — not in a replayed flow prefix.
     const H = open();
     try {
-        const S = "sess-block-density";
-        egressBlockAppend(H.db, S, [
-            { type: "I", blockId: "b1", snapshot: snap() },
-        ], null, 1_000);
-        egressBlockAppend(H.db, S, [
-            { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
-        ], null, 2_000);
-        egressBlockAppend(H.db, S, [
-            { type: "I", blockId: "b3", snapshot: snap({ tier: 3 }) },
-        ], null, 3_000);
-        // delete the MIDDLE block row (op 2) → a gap inside the replay
-        // window (rows 1,3) that must be reported (the block flow is
-        // append-only, so its own sequence is always dense; a gap means a
-        // missing row)
+        const S = "sess-block-twin";
+        for (const [blockId, tier] of [["b1", 1], ["b2", 2], ["b3", 3]] as const) {
+            egressBlockAppend(H.db, S, [
+                { type: "I", blockId, snapshot: snap({ tier }) },
+            ], null, 1_000 * tier);
+        }
+        // delete b2's I row in the flow → its state row has NO I twin:
+        // the direct read fails loud (the twin check), never serves a
+        // state row the ledger cannot vouch for.
         H.db.prepare("DELETE FROM egress_block_flow WHERE session_id = ? AND op_seq = 2").run(S);
-        assert.throws(() => egressBlockReplayPaged(H.db, S, 3), EgressBlockCorruptError);
+        // NOTE: the twin check only fires on a COLD read — the verification
+        // read inside egressBlockAppendBody runs BEFORE the write, so the
+        // cache lags the tampering by exactly this one batch. A future
+        // post-write view read would warm the cache and mask flow-only
+        // corruption (this test would then fail loudly — by design).
+        assert.throws(() => egressBlockView(H.db, S), EgressBlockCorruptError);
     } finally { close(H); }
+    // a gap in the state table's OWN pos sequence (dense by construction)
+    const H2 = open();
+    try {
+        const S = "sess-block-pos";
+        for (const [blockId, tier] of [["b1", 1], ["b2", 2], ["b3", 3]] as const) {
+            egressBlockAppend(H2.db, S, [
+                { type: "I", blockId, snapshot: snap({ tier }) },
+            ], null, 1_000 * tier);
+        }
+        H2.db.prepare("DELETE FROM egress_block_state WHERE session_id = ? AND pos = 1").run(S);
+        assert.throws(() => egressBlockView(H2.db, S), EgressBlockCorruptError);
+    } finally { close(H2); }
 });
 
 test("kstate sidecar: bounded residual snapshot at row-write time", () => {
@@ -294,8 +325,73 @@ test("kstate sidecar: bounded residual snapshot at row-write time", () => {
         egressBlockAppend(H.db, S, [
             { type: "I", blockId: "b1", snapshot: snap() },
         ], kstate, 1_000);
-        const r = egressBlockReplayPaged(H.db, S, 1);
-        assert.equal(r.kstate, kstate);
+        // #9143: the residual comes back with ONE bounded point query on
+        // the flow (PK (session_id, op_seq), IS NOT NULL, ORDER BY op_seq
+        // DESC, LIMIT 1) — not a ledger replay.
+        assert.equal(egressBlockKstateResidual(H.db, S), kstate);
+    } finally { close(H); }
+});
+
+test("#9143 residual point query: a D-tail session (every block reaped) still carries its residual", () => {
+    // The issue's boundary: the materialized table physically deletes a D
+    // row's state row, so when a session's LAST block op is a reap, the
+    // residual exists ONLY in the append-only flow. The bounded point query
+    // is the one read that still answers it.
+    const H = open();
+    try {
+        const S = "sess-dtail";
+        const k1 = JSON.stringify({ stats: { requests: 1 } });
+        const k2 = JSON.stringify({ stats: { requests: 2 }, nextRuleId: 7 });
+        egressBlockAppend(H.db, S, [
+            { type: "I", blockId: "b1", snapshot: snap() },
+            { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
+        ], k1, 1_000);
+        // reap BOTH blocks — the D rows delete the state rows, so the
+        // materialized table ends EMPTY …
+        egressBlockAppend(H.db, S, [
+            { type: "D", blockId: "b1", snapshot: snap({ reaped: true, active: false }) },
+            { type: "D", blockId: "b2", snapshot: snap({ tier: 2, reaped: true, active: false }) },
+        ], k2, 2_000);
+        assert.equal(egressBlockView(H.db, S).size, 0, "the materialized table is empty");
+        // … but the D batch's residual is still reachable (last non-null
+        // wins), and the load source assembles both reads.
+        assert.equal(egressBlockKstateResidual(H.db, S), k2);
+        const source = egressBlockKstateSource(H.db, S);
+        assert.equal(source.blocks.size, 0);
+        assert.equal(source.kstate, k2);
+    } finally { close(H); }
+});
+
+test("#9143 residual point query: last non-null wins; null stamps are skipped", () => {
+    const H = open();
+    try {
+        const S = "sess-nulls";
+        const k1 = JSON.stringify({ stats: { requests: 1 } });
+        // a null stamp (frozen legacy legs and test fixtures write null) —
+        // the point query skips it and returns the PREVIOUS non-null
+        // sidecar, exactly like the old replay's "last non-null wins".
+        egressBlockAppend(H.db, S, [
+            { type: "I", blockId: "b1", snapshot: snap() },
+        ], k1, 1_000);
+        egressBlockAppend(H.db, S, [
+            { type: "U", blockId: "b1", snapshot: snap({ active: false }) },
+        ], null, 2_000);
+        assert.equal(egressBlockKstateResidual(H.db, S), k1);
+        // a later non-null stamp wins again
+        const k2 = JSON.stringify({ stats: { requests: 2 } });
+        egressBlockAppend(H.db, S, [
+            { type: "U", blockId: "b1", snapshot: snap({ active: true }) },
+        ], k2, 3_000);
+        assert.equal(egressBlockKstateResidual(H.db, S), k2);
+    } finally { close(H); }
+});
+
+test("#9143 load source: an empty session reads as { empty blocks, null residual }", () => {
+    const H = open();
+    try {
+        const source = egressBlockKstateSource(H.db, "sess-never-written");
+        assert.equal(source.blocks.size, 0);
+        assert.equal(source.kstate, null);
     } finally { close(H); }
 });
 

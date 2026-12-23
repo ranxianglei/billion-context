@@ -627,10 +627,11 @@ test("#7658 T9: the egress BLOCK LEDGER is written on the egress record path (th
         for (const r of cov as Array<{ start: unknown; end: unknown }>) {
             assert(typeof r.start === "number" && typeof r.end === "number" && r.start >= 1 && r.end >= r.start, `every covered range is a sane rid interval: ${JSON.stringify(r)}`);
         }
-        // Replay reconstructs the block set from the ledger alone.
-        const rep = h.store.egressOpLogStore()!.egressBlockReplay("p9", Number(stateRows[0]!["op_seq"]));
-        assert(rep.blocks.has("b1"), "replay returns b1");
-        assert(typeof rep.kstate === "string" && rep.kstate.length > 0, "replay returns the sidecar");
+        // #9143: the load source — materialized blocks + bounded residual
+        // point query (no ledger replay).
+        const rep = h.store.egressOpLogStore()!.egressBlockKstateSource("p9");
+        assert(rep.blocks.has("b1"), "the materialized view returns b1");
+        assert(typeof rep.kstate === "string" && rep.kstate.length > 0, "the residual point query returns the sidecar");
     } finally {
         await h.close(h.store);
     }
