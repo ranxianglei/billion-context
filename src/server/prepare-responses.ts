@@ -50,9 +50,8 @@ import type {ConversationIdentity} from "../session-id.js";
 import {pckKeyAbated} from "../pck-probe.js";
 import {reconcilePluginFoldCallIds} from "../plugin.js";
 import {logRawStripCounts, markerArtifactCount, stripRawStage} from "../marker/engine.js";
-import {egressPlaneGateOn, imageRescaleMaxDim, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone} from "../knobs.js";
+import {egressPlaneGateOn, keepResponseId as knobKeepResponseId, noCompressPrompt as knobNoCompressPrompt, noInjectTool as knobNoInjectTool, renderNone as knobRenderNone} from "../knobs.js";
 import {SessionStore, getStore} from "../persist.js";
-import {applyImageRescaleItems} from "../image-rescale.js";
 import {clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, modelVisibleTools} from "./budget.js";
 import {FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool} from "./inject.js";
 import {computeNudgeDecision, resolveLaneDecisions, surfaceOffDetail} from "./lane-decisions.js";
@@ -767,10 +766,8 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
         }
         rebuiltInput = patchResponsesInput(projection, laneCore);
         if (Array.isArray(rebuiltInput)) rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
-        // #3400: the Responses steady path rebuilds items from the RAW parsed
-        // input (patchOriginalItem), so BiliMessage-level modifications never
-        // reach it — rescale at item level instead. Outbound copies only.
-        if (Array.isArray(rebuiltInput)) rebuiltInput = (await applyImageRescaleItems(rebuiltInput as unknown[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) })) as ResponseInputItem[];
+        // #9176: item-level image rescale removed from the host egress path (the
+        // kernel is its planned home); rebuilt input passes through as-is.
         // Fallback path: when the echo did NOT come back this turn (client
         // dropped it / restarted), the history-borne handoff is absent and the
         // forge-time captured summaries are re-injected into the developer
