@@ -26,6 +26,7 @@ import { tryIncrementalPin } from "../snapshot/stage0.js";
 import { recordConflict } from "../conflict-watch.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
+import { isV1ContextSummary } from "../v1internal.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, RULE_TOOL_GOOGLE, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
@@ -320,6 +321,22 @@ export async function prepareGoogle(
                         egTailFrom = swap.egTailFrom;
                     }
                 }
+            }
+        }
+        // Antigravity can land just [summary, request], below #1001's rewrite
+        // threshold. Rebase BEFORE rendering: a repeated tool call can reuse a
+        // covered id and lose the signed leader of a parallel batch. The same
+        // frame persists on normal resends, so also require loss of a majority
+        // of active coverage. No changes to calls, signatures or id generation.
+        if (!isTitleGen && !pluginMode && isV1ContextSummary(req.url ?? "", msgs[0])) {
+            const covered = coveredRealHistoryIds(session.state.blocks);
+            const gap = covered.size ? foldCoverage(covered, msgs.map((m) => m.id)) : null;
+            if (gap && gap.matched * 2 < gap.expected) {
+                const detail = `Antigravity native compaction: ${gap.matched}/${gap.expected} covered id(s) retained; rebasing ACP state`;
+                recordConflict(session, "native-compaction", detail);
+                log("warn", `[${sessionId}] ${detail}`);
+                markNativeCompactionBoundary(session);
+                reconcileNativeCompactionBoundary(session);
             }
         }
         // #3756 snapshot render: the outbound prefix renders from the unified
