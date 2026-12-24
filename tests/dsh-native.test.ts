@@ -189,7 +189,6 @@ test("planNativeDsh: BILI_DSH_INLINE opts into the in-process lane (#3278 parity
     assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "   " }), { mode: "spawn" });
 });
 
-
 test("shouldBootstrapNativeDsh: spawn-gated by env shape", () => {
     assert.equal(shouldBootstrapNativeDsh({}), true);
     assert.equal(shouldBootstrapNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), false);
