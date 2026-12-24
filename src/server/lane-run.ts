@@ -20,7 +20,7 @@ import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { maybeSnapshotView } from "./snapshot-render.js";
+import { identitySig, maybeSnapshotView, setWsCommitTailSig } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
 import { coveredRealHistoryIds, markDirty, type Session, type PendingRetrieval } from "../session.js";
@@ -44,7 +44,10 @@ import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
-import { CONVERTERS } from "./lane-converters.js";
+import { CONVERTERS, resolvePromptCacheKey } from "./lane-converters.js";
+import { effectivePromptCacheRouting } from "../config.js";
+import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
+import { pckKeyAbated } from "../pck-probe.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
@@ -146,6 +149,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             clientSystem = outcome.outbound;
         }
         originalMessages = msgs;
+        if (inbound === "responses" && originalMessages.length > 0) {
+            const lastOrig = originalMessages[originalMessages.length - 1];
+            if (lastOrig) setWsCommitTailSig(req, identitySig(lastOrig));
+        }
         // #6525/#4491/#8804: msgid pin — egress-off plugin lanes only (shared).
         if (!egressPlaneGateOn() && pluginMode && incomingMsgIds !== undefined && featureEnabled("pluginLaneServerHistory")) {
             const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
@@ -312,7 +319,43 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
     const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], systemNotes: sysNotes, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState });
-    delete (rebuilt as Record<string, unknown>).prompt_cache_key;
+    const rebuiltRec = rebuilt as Record<string, unknown>;
+    if (outbound === "openai") {
+        const pckDecision = resolveRelayAffinityPck(
+            conversationHeaderSource(req.headers)?.name,
+            (parsed as { prompt_cache_key?: unknown }).prompt_cache_key,
+            a.billingUpstream,
+            upstreamOrigin,
+            effectivePromptCacheRouting(opts.promptCache),
+            sessionId,
+            modelIdOf(parsed),
+        );
+        if (pckDecision === "stamp") {
+            rebuiltRec.prompt_cache_key = sessionId;
+        } else if (pckDecision === "drop") {
+            delete rebuiltRec.prompt_cache_key;
+        }
+        if (stream && rebuiltRec.stream_options === undefined) {
+            rebuiltRec.stream_options = { include_usage: true };
+        }
+    } else if (outbound === "responses") {
+        delete rebuiltRec.prompt_cache_retention;
+        const promptCacheKey = resolvePromptCacheKey(
+            typeof rebuiltRec.prompt_cache_key === "string" ? rebuiltRec.prompt_cache_key : undefined,
+            a.identity ?? { value: sessionId, source: "generated", clientProvided: false },
+            effectivePromptCacheRouting(opts.promptCache),
+            upstreamOrigin,
+            sessionId,
+        );
+        if (promptCacheKey && !rebuiltRec.prompt_cache_key) {
+            rebuiltRec.prompt_cache_key = promptCacheKey;
+        }
+        if (pckKeyAbated(a.billingUpstream, upstreamOrigin, modelIdOf(parsed))) {
+            delete rebuiltRec.prompt_cache_key;
+        }
+    } else {
+        delete rebuiltRec.prompt_cache_key;
+    }
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {
