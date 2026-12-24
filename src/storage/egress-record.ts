@@ -1069,7 +1069,16 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         // serve-from-log rebuild. The kernel's own renderTags policy
         // ("text-plus-tool-result") never tags tool-call cores either. These
         // rows are exempt from owner assertion #1 — called out in the #8856 PR.
-        if (rec.contentType === "tool-call") continue;
+        if (rec.contentType === "tool-call") {
+            // #9276: the exemption is about TAGGING only — the res id rewrite
+            // to r<rid> (owner directive 2026-12-19: "a res row's identity is
+            // the server rid, never a content hash") must still PERSIST here.
+            // Dropping it left the recorded row with its h_ id, so every echo
+            // of the row re-minted a fresh rid at ingress (spent, never
+            // recorded → permanent rid holes, #9276). Text stays byte-identical.
+            if (resIdRewritten) op.bytes = JSON.stringify(rec);
+            continue;
+        }
         const text = typeof rec.text === "string" ? rec.text : "";
         const leading = LEADING_ACP_TAG_RE.exec(text);
         // Already canonical: same rid and the right direction. A req tag without

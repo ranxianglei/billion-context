@@ -843,7 +843,13 @@ export function upsertEgressRows(
             // onto a post-fork-point occurrence (the parent's tail is not
             // the child's lineage).
             const pd = existing.direction;
-            const dirOk = pd === undefined || r.direction === undefined || pd === r.direction;
+            // #9276: a bind keyed by the server-issued r<rid> IS the row's
+            // identity (#9013) — the derived direction (an untagged row
+            // defaults to "req"; res tool-call rows are never tagged, #8856)
+            // is a recording hint, not evidence, and must never reject the
+            // row's explicit rid claim. Mirrors ingressEgressRows.
+            const bindById = r.rid !== undefined;
+            const dirOk = bindById || pd === undefined || r.direction === undefined || pd === r.direction;
             // #9014: the #8841 fork cutoff is evaluated BY VIEW POSITION, not by
             // numeric rid. egress_base_rid (the tail) deliberately skips
             // higher-numbered mid-view rows — fold carriers, re-inserted rows —

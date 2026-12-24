@@ -1025,7 +1025,18 @@ export function ingressEgressRows(
             // directions (#8841), never bind a post-fork occurrence (#8841).
             // A rejected bind falls through to a fresh number.
             const pd = existing.direction;
-            const dirOk = pd === undefined || row.direction === undefined || pd === row.direction;
+            // #9276: a bind keyed by the server-issued r<rid> IS the row's
+            // identity (#9013) — the row explicitly claims the ledger rid. The
+            // direction DERIVED from its bytes (an untagged row defaults to
+            // "req") is a recording hint, not evidence; it must never reject
+            // that claim (res tool-call rows are never tagged — #8856 — so
+            // their echo always derives "req"). A genuinely fresh row never
+            // carries a prev rid; a forged or drifted r<rid> still meets
+            // reconcile's content-confirm and the armed U-gate. A declaredRid-
+            // only bind (tag without r<rid> id) stays strict — the tag declares
+            // its own dir.
+            const bindById = row.rid !== undefined;
+            const dirOk = bindById || pd === undefined || row.direction === undefined || pd === row.direction;
             // #9014: fork cutoff BY VIEW POSITION (see `cutPos` above) — a
             // mid-view row at or before the tail binds even when its rid is above
             // the tail's; the numeric compare is the retired-cutoff fallback.
