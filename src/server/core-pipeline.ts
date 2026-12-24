@@ -281,7 +281,7 @@ export function detectAndRebaseNativeCompaction(args: {
 //                archive -> reap orphans -> retrieval notes -> image rescale
 //
 // Lane branches that are the same work under a different gate are parameters
-// (reasoningBlank, snapshotTarget, detectRewrite, compactForm, retrievals,
+// (snapshotTarget, detectRewrite, compactForm, retrievals,
 // imageRescale); genuinely protocol-owned steps (cache marks, responses
 // ordering repair, the record seam, outbound rendering) stay in the adapters.
 // ---------------------------------------------------------------------------
@@ -314,10 +314,6 @@ interface RunCorePipelineInputs {
     readonly modelForDiag: string | undefined;
     readonly pluginMode: boolean;
     // Lane hooks - protocol-agnostic steps that vary only by gate / omission.
-    /** #9176: kernel reasoning-blank gate (replaces the host #651 drop plan).
-     *  Injected into the kernel Config; the reasoning-blank node blanks the
-     *  oversized reasoning runs on closed rounds (text -> ""). Undefined = dormant. */
-    readonly reasoningBlank?: { enabled?: boolean; threshold?: number; tail?: boolean };
     readonly snapshotTarget?: CoreMessage[];
     readonly lastMessagesFolded?: boolean;
     readonly detectRewrite?: { readonly shouldRun: boolean; readonly dshWitness: boolean };
@@ -364,7 +360,10 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
     const { turn, egIncremental } = egressKernelPass({
         core, renderMsgs, egTailFrom, egressArmed, egressSwapApplied,
         snapshotRenderTailStart: session.metadata["snapshotRenderTailStart"],
-        state: session.state, config: inp.reasoningBlank !== undefined ? { ...loopConfig, reasoningBlank: inp.reasoningBlank } : loopConfig, tokenCount, tokenCountSource,
+        // #9176: reasoning reclamation rides the fold (plugin.ts), NOT this
+        // per-turn pass — the incremental arm runs every turn and blanking there
+        // was the review MAJOR-1. Config stays plain loopConfig.
+        state: session.state, config: loopConfig, tokenCount, tokenCountSource,
         renderTags: renderStrategy, contentStore: contentStoreOf(session),
     });
     session.state = turn.state;

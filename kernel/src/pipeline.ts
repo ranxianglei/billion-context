@@ -42,6 +42,9 @@ export interface NodeEffects {
    *  pre-transform-snapshot node so the view-latch node can replay latched
    *  bytes for messages the transform nodes dropped or rewrote. */
   preTransformMessages?: CoreMessage[];
+  /** #9176: refs (mNNNNN) of reasoning messages the reasoning-blank node blanked
+   *  this turn (processTurn / processTurnIncremental echo these onto the result). */
+  reasoningBlankRefs?: string[];
   readonly [key: string]: unknown;
 }
 

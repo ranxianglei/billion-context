@@ -12,4 +12,5 @@ declare module "react" {
     // host composer seat can be hidden only while that tab is mounted.
     export function useLayoutEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void;
     export function useRef<T>(initial: T): { current: T };
+    export function useSyncExternalStore<T>(subscribe: (onStoreChange: () => void) => () => void, getSnapshot: () => T): T;
 }

@@ -1129,6 +1129,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       nudge: result.effects.nudge,
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
+      reasoningBlankRefs: result.effects.reasoningBlankRefs,
       contentStore: ccrEffect?.store ?? contentStore,
     };
   }
@@ -1200,6 +1201,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       nudge: result.effects.nudge,
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
+      reasoningBlankRefs: result.effects.reasoningBlankRefs,
       contentStore: ccrEffect?.store ?? contentStore,
     };
   }
@@ -1587,8 +1589,8 @@ function blankCompressReasoning(
   isCompressTool: (name: string) => boolean,
   threshold: number,
   tailScope: boolean,
-): CoreMessage[] {
-  if (messages.length === 0) return messages;
+): { messages: CoreMessage[]; blankedIds: Set<string> } {
+  if (messages.length === 0) return { messages, blankedIds: new Set() };
   try {
     const last = messages.length - 1;
     const ids = new Set<string>();
@@ -1641,11 +1643,11 @@ function blankCompressReasoning(
         harvest(i);
       }
     }
-    if (ids.size === 0) return messages;
-    return messages.map((m) => (ids.has(m.id) ? { ...m, text: "" } : m));
+    if (ids.size === 0) return { messages, blankedIds: ids };
+    return { messages: messages.map((m) => (ids.has(m.id) ? { ...m, text: "" } : m)), blankedIds: ids };
   } catch {
     // fail-safe: return the input unchanged rather than corrupt the view
-    return messages;
+    return { messages, blankedIds: new Set() };
   }
 }
 
@@ -1659,7 +1661,19 @@ const reasoningBlankNode: PipelineNode = {
         ? Math.floor(cfg.threshold)
         : 2048;
     const isCompress = ctx.config.isCompressTool ?? ((n: string) => n === "compress");
-    return { ...io, messages: blankCompressReasoning(io.messages, isCompress, threshold, cfg.tail === true) };
+    const blanked = blankCompressReasoning(io.messages, isCompress, threshold, cfg.tail === true);
+    // #9176: declare WHICH reasoning messages were blanked (as refs) so the
+    // host fold booking can map them to rids and exempt the resulting frozen-row
+    // U ops from the armed U-gate — they are the reclaim, not drift.
+    const refs: string[] = [];
+    if (blanked.blankedIds.size > 0) {
+      const byRaw = io.state.messageRefs.byRaw;
+      for (const id of blanked.blankedIds) {
+        const ref = byRaw[id];
+        if (typeof ref === "string") refs.push(ref);
+      }
+    }
+    return { ...io, messages: blanked.messages, effects: { ...io.effects, reasoningBlankRefs: refs } };
   },
 };
 

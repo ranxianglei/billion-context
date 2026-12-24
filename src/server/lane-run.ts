@@ -195,6 +195,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const kopts = inA.kernelOptions?.({ dshRebased, isCompactionTrigger, model, resolvedModel: a.resolvedModel, parsed, reasoning: a.reasoning, renderMsgs, session, upstreamOrigin, isTitleGen });
         // #9176 reasoning blanking — protocol-agnostic (config-gated kernel twin of host #651).
         const reasoningBlank = a.reasoning ? computeReasoningBlankConfig(renderMsgs, a.reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed))) : undefined;
+        // #9176: stash the resolved config on the session so the fold booking
+        // (plugin.ts) can enable reasoning-blank AT COMPRESS time — reclamation
+        // rides the fold, not the per-turn pass (runCorePipeline no longer takes it).
+        session.metadata.reasoningBlank = reasoningBlank;
         // #9174: protocol-agnostic middle — the kernel pass.
         const pipeline = await runCorePipeline({
             session, log, sessionId, core, config, loopConfig,
@@ -203,7 +207,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
             laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
             decide, modelForDiag: kopts?.modelForDiag ?? model, pluginMode,
-            reasoningBlank,
             compactForm: kopts?.compactForm, compactionTrigger: kopts?.compactionTrigger,
             detectRewrite: kopts?.detectRewrite ?? { shouldRun: true, dshWitness: false },
             retrievals: kopts?.retrievals,

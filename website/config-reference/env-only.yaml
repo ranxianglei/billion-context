@@ -426,6 +426,24 @@ entries:
     desc_en: "Host posture: marks a dsh-native plugin process."
     desc_zh: "宿主姿态：标记 dsh 原生插件进程。"
     desc_ja: "Host posture: dsh ネイティブプラグインプロセスであることを示します。"
+  - key: BILI_DSH_INLINE
+    type: boolean-ish
+    default: "off"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Host posture: dsh inline lane (#3278 parity with pi) — the dsh native plugin runs the compression pipeline IN-PROCESS (inline engine, no spawned proxy process, no loopback HTTP hop between host and bili). OPT-IN: off unless this env or \"dsh\": {\"inline\": true} explicitly enables it (env > file). An explicit inline request outranks an announced BILLION_CONTEXT_PROXY attach target; an explicit 0/false/no/off keeps the attach/spawn ladder, and the kill-switches (BILI_NATIVE_DSH=0 / BILLION_CONTEXT_PLUGIN=0) still win. In this mode the browser-facing admin surface is the engine's loopback web listener (published once it boots); security.adminRelay stays opt-in (fail-closed) as in every other mode. Next host start."
+    desc_zh: "宿主姿态：dsh 内联车道（与 pi 的 #3278 对齐）——dsh 原生插件让压缩管线在本进程内运行（inline 引擎：不派生代理进程，宿主与 bili 之间没有回环 HTTP 跳）。需手动开启：仅当本环境变量或 \"dsh\": {\"inline\": true} 显式开启才启用（env > 文件）。显式要求内联时优先于 BILLION_CONTEXT_PROXY 宣告的 attach 目标；显式 0/false/no/off 保持 attach/spawn 阶梯，kill-switch（BILI_NATIVE_DSH=0 / BILLION_CONTEXT_PLUGIN=0）仍然优先。该模式下浏览器侧的管理面是引擎的仅回环 web 监听（启动后发布）；security.adminRelay 仍按原样 opt-in（fail-closed）。下次宿主启动生效。"
+    desc_ja: "ホスト姿勢: dsh インラインレーン (#3278 の pi との同等機能) — dsh ネイティブプラグインは圧縮パイプラインをプロセス内で実行します (インラインエンジン: プロキシプロセスを spawn せず、ホストと bili の間にループバック HTTP ホップもありません)。オプトイン: この環境変数または \"dsh\": {\"inline\": true} が明示的に有効化されない限りデフォルト off（env > file）。明示的なインライン要求はアナウンスされた BILLION_CONTEXT_PROXY アタッチターゲットより優先されます。明示的な 0/false/no/off は従来のアタッチ/spawn ラダーを維持し、kill-switch (BILI_NATIVE_DSH=0 / BILLION_CONTEXT_PLUGIN=0) が引き続き優先されます。このモードではブラウザ向け管理サーフェスはエンジンのループバック専用 web リスナー (起動後に公開) です。security.adminRelay は他モード同様オプトイン (フェイルクローズド) のままです。次回のホスト起動で有効。"
+  - key: BILI_DSH_NATIVE_COMPACTION
+    type: boolean-ish
+    default: "off"
+    kind: env-only
+    audience: internal
+    group: envonly
+    desc_en: "Host posture: dsh native /compact restoration — when ON (truthy), the dsh native plugin mounts the host compaction command (command-compact) and routes a manual /compact summary through the engine, bypassing the #1729 wire guard for that one call; the automatic compaction listener stays suppressed (auto: false). OPT-IN: off unless this env is truthy; an explicit 0/false/no/off keeps the historical behavior (/compact refused on the bili-owned lane). Next host start."
+    desc_zh: "宿主姿态：dsh 原生 /compact 恢复——开启（真值）时，dsh 原生插件挂载宿主压缩命令（command-compact）并把手动 /compact 摘要经由引擎路由，对该次调用绕过 #1729 wire guard；自动压缩监听仍被抑制（auto: false）。需手动开启：仅当本环境变量为真值时启用；显式 0/false/no/off 保持历史行为（bili 拥有车道上 /compact 被拒绝）。下次宿主启动生效。"
+    desc_ja: "ホスト姿勢: dsh ネイティブ /compact 復元 — オンのとき (truthy)、dsh ネイティブプラグインはホスト圧縮コマンド (command-compact) をマウントし、手動 /compact のサマリーをエンジン経由でルーティングして、その呼び出しについて #1729 wire guard をバイパスします。自動圧縮リスナーは抑制されたまま (auto: false)。オプトイン: この環境変数が truthy のときのみ有効。明示的な 0/false/no/off は従来の挙動 (bili 所有レーンでの /compact 拒否) を維持します。次回のホスト起動で有効。"
   - key: BILI_NATIVE_KIMI
     type: boolean-ish
     default: "off"
