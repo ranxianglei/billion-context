@@ -111,8 +111,10 @@ function revalidate(sessionId: string, entry: GateEntry | undefined, now: number
     inflight.add(sessionId);
     const gen = generation;
     void fetchGateEnabled(sessionId).then((remote) => {
-        inflight.delete(sessionId);
+        // Check the generation first: a reset already cleared the inflight set,
+        // and deleting here would drop a NEWER fetch's marker for the same sid.
         if (gen !== generation) return; // reset superseded this fetch
+        inflight.delete(sessionId);
         if (remote !== undefined) {
             cache.set(sessionId, { enabled: remote, at: Date.now(), failed: false });
         } else {

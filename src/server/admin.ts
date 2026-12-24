@@ -1076,7 +1076,10 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // surface (register.base), so every lane (inline/spawn/attach) reaches
     // the same store. 503 on a store error: the plugin fails open, which IS
     // the historical behavior.
-    if (req.url === "/__bili/plugin/session-gate" && req.method === "GET") {
+    // The plugin GETs with ?sessionId=... always attached, so match on the
+    // path only (req.url carries the query) — same discipline as the snapshot
+    // route above (split("?")[0]). A bare === match would 404 every real read.
+    if (req.url?.split("?")[0] === "/__bili/plugin/session-gate" && req.method === "GET") {
         const sessionId = new URL(req.url, "http://127.0.0.1").searchParams.get("sessionId") ?? "";
         if (!validGateSessionId(sessionId)) {
             res.writeHead(400, { "content-type": "application/json" });
@@ -1090,7 +1093,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             : { ok: false, error: result.error }));
         return;
     }
-    if (req.url === "/__bili/plugin/session-gate" && req.method === "POST") {
+    if (req.url?.split("?")[0] === "/__bili/plugin/session-gate" && req.method === "POST") {
         try {
             const body = await readBody(req);
             let payload: unknown;
