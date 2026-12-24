@@ -263,29 +263,8 @@ test("mergeForgedSummaries: append active, skip inactive, dedup, accumulate acro
 // ---------------------------------------------------------------------------
 
 import {
-    hasCompactionPrompt,
     buildPromptForgeBody,
-    CODEX_COMPACT_PROMPT_ANCHOR,
 } from "../src/codex-compact.ts";
-
-const PROMPT_TEXT = `${CODEX_COMPACT_PROMPT_ANCHOR} Create a handoff summary for another LLM that will resume the task.`;
-
-test("hasCompactionPrompt: last user message opening with the built-in template (#3008)", () => {
-    const user = (text: string) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
-    assert.equal(hasCompactionPrompt([user("hi"), user(PROMPT_TEXT)]), true, "template as last user message");
-    assert.equal(hasCompactionPrompt([user(PROMPT_TEXT)]), true, "string content form");
-    assert.equal(hasCompactionPrompt([user("hi")]), false, "ordinary last user message");
-    assert.equal(hasCompactionPrompt([user(PROMPT_TEXT), { type: "message", role: "assistant", content: "x" }]), false, "assistant after the template disqualifies");
-    assert.equal(hasCompactionPrompt([user("hi"), user(`Before you start: ${PROMPT_TEXT}`)]), false, "anchor must open the message, not appear mid-text");
-    assert.equal(hasCompactionPrompt([user(PROMPT_TEXT), user("hi")]), false, "mid-history template (not last) is not the compaction turn");
-    assert.equal(hasCompactionPrompt([{ type: "compaction_trigger" }]), false, "trigger form is not the prompt form");
-    assert.equal(hasCompactionPrompt([]), false);
-    assert.equal(hasCompactionPrompt("a string"), false);
-    assert.equal(hasCompactionPrompt([{ type: "message", role: "user", content: [{ type: "input_text", text: "  " + PROMPT_TEXT }] }]), true, "leading whitespace tolerated");
-    // A user-overridden compact_prompt (config.compact_prompt in codex) no
-    // longer matches the built-in anchor → falls back to passthrough.
-    assert.equal(hasCompactionPrompt([user("My own custom compaction instructions.")]), false, "overridden template falls out of detection");
-});
 
 test("buildPromptForgeBody: one assistant message codex adopts as its summary (#3008)", () => {
     const summary = "MAIN-SUMMARY-SETUP-CONTEXT-FOLDED";
