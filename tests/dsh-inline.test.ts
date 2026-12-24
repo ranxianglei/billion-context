@@ -487,6 +487,54 @@ test("inline engine (real boot): a dsh-lane model request rides the real in-proc
             assert.equal(ordinaryEgress.authorization, "Bearer ordinary-credential");
             assert.equal(ordinaryEgress["x-session-id"], "host-owned-session");
             for (const key of Object.keys(ordinaryEgress)) assert.equal(key.startsWith("x-bili-"), false, `${key} leaked through ordinary inline egress`);
+
+            // #9273: a LOOPBACK upstream is a local trust domain — the inline
+            // transport must FORWARD the plugin-lane stamps (x-bili-plugin,
+            // x-bili-plugin-conversation) and a host x-session-id, not strip them.
+            // This pins the pi-codex-ws lanes whose conversation grouping died
+            // when e865be9ab stripped x-bili-* toward every upstream.
+            let loopbackEgress: Record<string, string> = {};
+            const loopbackResponse = await withEnv({ BILI_ROLLOUT_EGRESS_PLANE: "0" }, () => engine.dispatch(`${ie.INLINE_ORIGIN}/bili/http://127.0.0.1:1/v1/chat/completions`, {
+                method: "POST",
+                headers: {
+                    "content-type": "application/json",
+                    authorization: "Bearer loopback-credential",
+                    "x-bili-plugin": "pi",
+                    "x-bili-plugin-conversation": "conv-loopback-inline",
+                },
+                body: JSON.stringify({ model: "main-auto", messages: [{ role: "user", content: "hi" }] }),
+            }, async (_input, init) => {
+                loopbackEgress = Object.fromEntries(new Headers(init?.headers).entries());
+                return marvisRawFetch(_input, init);
+            }));
+            assert.equal(loopbackResponse.status, 200, await loopbackResponse.text());
+            assert.equal(loopbackEgress["x-bili-plugin"], "pi", "loopback upstream must keep the plugin stamp");
+            assert.equal(loopbackEgress["x-bili-plugin-conversation"], "conv-loopback-inline", "loopback upstream must keep the conversation grouping key");
+            // The pipeline derives x-session-id from the plugin conversation header
+            // (sticky routing), so loopback egress carries it rather than a
+            // request-supplied value; the point is that nothing is STRIPPED here.
+            assert.equal(loopbackEgress["x-session-id"], "conv-loopback-inline", "loopback egress keeps the conversation-derived session id");
+
+            // #9273 review F1 negative pin: a hostname that merely STARTS with
+            // "127." (127.0.0.1.evil.com) is EXTERNAL, not loopback. The strip
+            // must still apply — a raw startsWith("127.") predicate (util.ts
+            // isLoopbackAddress) would misclassify it and leak the stamps outward
+            // (the #544 class). Asserted directly against the predicate because
+            // dispatching to an unresolvable 127.* hostname trips the pipeline's
+            // tunnel-destination DNS lookup (502 tunnel_destination_denied) before
+            // the egress transport runs, so a dispatch-level pin cannot observe the
+            // strip; the predicate IS the classification that decides it.
+            assert.equal(ie.isLoopbackUpstreamHost("127.0.0.1.evil.com"), false, "127.* hostname is EXTERNAL — must not classify as loopback");
+            assert.equal(ie.isLoopbackUpstreamHost("127.evil.com"), false, "127.evil.com is EXTERNAL");
+            // loopback forms the predicate must still accept (the #9273 fix)
+            assert.equal(ie.isLoopbackUpstreamHost("127.0.0.1"), true);
+            assert.equal(ie.isLoopbackUpstreamHost("localhost"), true);
+            assert.equal(ie.isLoopbackUpstreamHost("::1"), true);
+            assert.equal(ie.isLoopbackUpstreamHost("[::1]"), true);
+            assert.equal(ie.isLoopbackUpstreamHost("::ffff:7f00:1"), true, "dual-stack IPv4-mapped loopback (WHATWG hex form)");
+            // ordinary external hosts stay external (Marvis / xiaohuanxiong pins)
+            assert.equal(ie.isLoopbackUpstreamHost("yybadaccess.3g.qq.com"), false);
+            assert.equal(ie.isLoopbackUpstreamHost("evil.com"), false);
         });
     } finally {
         ni._resetForTest();
