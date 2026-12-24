@@ -36,7 +36,7 @@ import * as path from "node:path";
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-incr-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const LOG = (): ((level: string, msg: string) => void) => () => {};
 type Proto = "openai" | "anthropic" | "google" | "responses";

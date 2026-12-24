@@ -23,7 +23,7 @@ process.env.BILI_CONFIG_FILE = path.join(
 );
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "shadow";
 // Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
 // any self-generated h_ id fails the egress_flow write). This suite exercises
 // persisted tail / messages-table dual-write (#401/#2960), not the egress plane — pin it OFF.
@@ -254,7 +254,7 @@ test("#2960 ⑤ full mode: the table holds the raw tail even when the envelope t
             assert.notEqual(loaded!.lastMessagesFolded, true, "raw tail restores unfolded (export re-prunes)");
         });
     } finally {
-        process.env.BILI_STORAGE_UNIFIED = prevMode ?? "legacy";
+        process.env.BILI_STORAGE_UNIFIED = prevMode ?? "shadow";
         rmrf(dir);
     }
 });
@@ -262,7 +262,7 @@ test("#2960 ⑤ full mode: the table holds the raw tail even when the envelope t
 test("#2960 ⑤ convergeToDisk: a tailless disk record never clears the in-memory tail", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "bili-tail-r5c-"));
     const prevMode = process.env.BILI_STORAGE_UNIFIED;
-    process.env.BILI_STORAGE_UNIFIED = "legacy";
+    process.env.BILI_STORAGE_UNIFIED = "full";
     try {
         const s = makeSession("r5-converge");
         s.lastMessages = [
@@ -284,7 +284,7 @@ test("#2960 ⑤ convergeToDisk: a tailless disk record never clears the in-memor
         assert.equal(s.lastMessages?.length, 2, "tailed disk record converges normally");
         store.closeQuietly();
     } finally {
-        process.env.BILI_STORAGE_UNIFIED = prevMode ?? "legacy";
+        process.env.BILI_STORAGE_UNIFIED = prevMode ?? "shadow";
         rmrf(dir);
     }
 });

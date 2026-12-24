@@ -41,7 +41,7 @@ process.env.BILI_CONFIG_FILE = path.join(
 );
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline (per-test legs override it).
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "shadow";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 
@@ -83,14 +83,18 @@ function loadCase(name: string): Session {
     // decode itself dispatches on magic, so the reader codec is safe).
     const prevZstd = process.env.BILI_PERSIST_ZSTD;
     if (name === "zstd") process.env.BILI_PERSIST_ZSTD = "1";
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-corpus-" + name + "-"));
+    const caseDir = path.join(tmp, name);
+    fs.cpSync(path.join(CORPUS_ROOT, name), caseDir, { recursive: true });
     try {
-        const store = new SessionStore({ dir: path.join(CORPUS_ROOT, name), debounceMs: 1, enabled: true });
+        const store = new SessionStore({ dir: caseDir, debounceMs: 1, enabled: true });
         const loaded = store.loadSync(meta.id, { protocol: meta.protocol, upstreamOrigin: "http://127.0.0.1:8199" });
         assert.ok(loaded, `${name}: loadSync returned null`);
         return loaded;
     } finally {
         if (prevZstd === undefined) delete process.env.BILI_PERSIST_ZSTD;
         else process.env.BILI_PERSIST_ZSTD = prevZstd;
+        fs.rmSync(tmp, { recursive: true, force: true });
     }
 }
 
@@ -175,11 +179,15 @@ test("storage corpus: twinfile — namespaced wins with meta, flat fallback with
     const viaMeta = loadCase("twinfile");
     assert.equal(viaMeta.stats.requests, notes.namespacedRequests, "with protocol meta the namespaced v2 record must win");
 
-    const store = new SessionStore({ dir: path.join(CORPUS_ROOT, "twinfile"), debounceMs: 1, enabled: true });
+    const tmpFlat = fs.mkdtempSync(path.join(os.tmpdir(), "bili-corpus-twinfile-flat-"));
+    const flatDir = path.join(tmpFlat, "twinfile");
+    fs.cpSync(path.join(CORPUS_ROOT, "twinfile"), flatDir, { recursive: true });
+    const store = new SessionStore({ dir: flatDir, debounceMs: 1, enabled: true });
     const viaFlat = store.loadSync("corpus-twin");
     assert.ok(viaFlat, "flat legacy twin must remain loadable through the kernel flat-name fallback");
     assert.equal(viaFlat.stats.requests, notes.flatTwinRequests, "without meta the STALE flat v1 twin is what the fallback finds");
     assert.equal(sessionDigest(viaFlat), notes.flatFallbackDigest, "flat fallback digest must match the pinned value");
+    fs.rmSync(tmpFlat, { recursive: true, force: true });
 });
 
 test("storage corpus: zstd-framed twin loads to the IDENTICAL digest as plain JSON", () => {

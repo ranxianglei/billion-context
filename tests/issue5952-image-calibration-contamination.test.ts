@@ -7,7 +7,7 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 // #2129: the measurement-state round-trip pins the legacy storage layer;
 // the unified default hangs these bare-store tests.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 import { createCore, createInitialState, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
 import { noteCalibrationPair, settleOverflowCalibration, settleUsageReport, withCacheCapture } from "../src/cache-ledger.ts";

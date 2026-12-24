@@ -30,7 +30,7 @@ import { EGRESS_SYSTEM_MSGID, buildEgressViewRows, recordEgressTurn, recoverEgre
 
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_CONFIG_FILE = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "bili-7574-egress-hermetic-")), "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const M = (id: string, text: string, role: "user" | "assistant" = "user") => ({ id, role, contentType: "text" as const, text });
 

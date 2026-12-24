@@ -12,7 +12,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
 
 // #8843: CI runs every test file under tests/preload-storage-baseline.mjs, which
-// pins BILI_STORAGE_UNIFIED to "legacy" — there egressOpLogStore() is null, so
+// pins a storage baseline — with no egress plane armed there, egressOpLogStore() is null, so
 // stampEgressRids no-ops and the codec's h_ ids reach the ARMED kernel
 // (prepareCountTokens arms egressPlaneOn), tripping the refs.ts:125 tripwire →
 // passthrough → no prune. This suite tests prepareCountTokens' prune behavior

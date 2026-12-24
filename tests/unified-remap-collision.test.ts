@@ -11,7 +11,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 const sha256Hex = (s: string): string => createHash("sha256").update(s).digest("hex");
 
 process.env.BILI_PERSIST_ZSTD = "0";
-process.env.BILI_STORAGE_UNIFIED = "legacy"; // hermetic tier baseline; tests drive UnifiedStore directly
+process.env.BILI_STORAGE_UNIFIED = "full"; // hermetic tier baseline; tests drive UnifiedStore directly
 process.env.BILI_CONFIG_FILE = path.join(mkdtempSync(path.join(tmpdir(), "bili-4793-cfg-")), "no-config.json");
 
 /**

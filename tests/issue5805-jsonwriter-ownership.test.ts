@@ -102,7 +102,7 @@ await withFullWriterOff("issue5805: a foreign envelope write still forces the ex
         // longer exists in the index-only lane, so the stat comparison is the
         // only proof the file was untouched.
         const prevMode = process.env.BILI_STORAGE_UNIFIED;
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         try {
             const sibling = new SessionStore({ dir: siblingDir, debounceMs: 1, enabled: true, log: () => {} });
             try {
@@ -149,7 +149,7 @@ await withFullWriterOff("issue5805: a same-size foreign rewrite landing sub-ms l
         // and skip. NOTE: fs.utimesSync interprets NUMBER args as SECONDS —
         // pass M0/1000, not M0.
         const prevMode = process.env.BILI_STORAGE_UNIFIED;
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         let sibling: SessionStore | undefined;
         try {
             sibling = new SessionStore({ dir: siblingDir, debounceMs: 1, enabled: true, log: () => {} });

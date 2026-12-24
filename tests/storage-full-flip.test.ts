@@ -151,7 +151,8 @@ test("#3818 ① absent everywhere resolves to full (default flip)", () => {
     assert.equal(resolveStorageMode({}, undefined), "full");
     assert.equal(resolveStorageMode({}, ""), "full", "empty file value is absence, not a spelling");
     // Explicit tiers keep their meaning — the flip only moves the DEFAULT.
-    assert.equal(resolveStorageMode({ BILI_STORAGE_UNIFIED: "legacy" }, "full"), "legacy", "escape hatch intact");
+    // The retired legacy spelling refuses (#9272) — there is no escape hatch anymore.
+    assert.throws(() => resolveStorageMode({ BILI_STORAGE_UNIFIED: "legacy" }, "full"), /#9272/, "retired legacy refuses");
     assert.equal(resolveStorageMode({ BILI_STORAGE_UNIFIED: "shadow" }), "shadow", "explicit shadow still reachable");
 });
 

@@ -9,7 +9,7 @@
  * Resolution order (owner-approved): builtin bun:sqlite (available ONLY when the
  * runtime IS bun, where node:sqlite does not exist) -> builtin node:sqlite ->
  * host-provided better-sqlite3 -> cached self-downloaded prebuilt -> (this module
- * downloads the prebuilt when none of the above exists) -> none = legacy-only
+ * downloads the prebuilt when none of the above exists) -> none = JSON-only degraded (no unified store)
  * (#2825 contract). This module owns ONLY the download/cache step; driver.ts owns
  * resolution order and opening.
  *
@@ -28,9 +28,9 @@
  * `lib/database.js` accepts an injected `nativeBinding`, so the two halves
  * compose without `bindings`, `prebuild-install` or any install script — the
  * #2833 contract holds: pinned artifacts, sha512 verified on every download,
- * no host build approval. Downgrading such users to legacy JSON storage would
- * be the wrong answer: legacy is scheduled for removal, so "low Node" must
- * stay on the unified lane with a lower artifact, not fall off it.
+ * no host build approval. Downgrading such users to JSON-only storage would
+ * be the wrong answer: the JSON-only lane is retired (#9272), so "low Node"
+ * must stay on the unified lane with a lower artifact, not fall off it.
  *
  * A spec is eligible only when its Node floor AND (when it has one) its
  * prebuild ABI match the running Node. When nothing is eligible the bootstrap
@@ -42,7 +42,7 @@
  *
  * Failure policy: every path is fail-safe — offline, integrity mismatch,
  * unsupported platform, disk errors all degrade to "no self-downloaded
- * engine" (legacy-only where nothing else exists), log once, and arm a 6h
+ * engine" (no engine where nothing else exists), log once, and arm a 6h
  * retry cooldown so a permanently-offline machine never re-attempts per boot.
  */
 
@@ -56,7 +56,7 @@ import { log as loggerLog } from "../logger.js";
 import { cacheDir } from "../paths.js";
 
 import { isBunRuntime, probeBuiltinSqlite, probeBunSqlite, probeHostBetterSqlite3, registerSelfDownloadedBetterSqlite3, type BetterSqlite3Ctor } from "./driver.js";
-import { fileStorageAutoDownload, fileStorageUnified, resolveStorageMode, resolveSqliteAutoDownload, updateRegistryBase } from "../knobs.js";
+import { fileStorageAutoDownload, resolveSqliteAutoDownload, updateRegistryBase } from "../knobs.js";
 import { normalizeRegistryBase } from "../update.js";
 import { proxyDispatcher } from "../upstream-proxy.js";
 
@@ -138,7 +138,7 @@ const SUPPORTED_TARGETS = [
 // Whole-download budget for the engine artifacts (v13: one ~11 MB tarball;
 // v12: ~2.6 MB of JS plus a ~1 MB prebuild). Must cover a multi-MB registry
 // fetch over a non-trivial network (corporate proxy / slow link); 10 s locked
-// Node<=21 machines into a 6 h legacy-only cooldown after one slow boot
+// Node<=21 machines into a 6 h degraded cooldown after one slow boot
 // (#3338). Aligned with the updater's own tarball budget (src/update.ts).
 export const BOOTSTRAP_TIMEOUT_MS = 60_000;
 export const COOLDOWN_MS = 6 * 60 * 60 * 1000;
@@ -344,9 +344,6 @@ export function ensureSqliteEngine(opts: EnsureSqliteEngineOptions = {}): Promis
 
 async function runBootstrap(opts: EnsureSqliteEngineOptions): Promise<BootstrapOutcome> {
     const env = opts.env ?? process.env;
-    if (resolveStorageMode(env, fileStorageUnified()) === "legacy") {
-        return { status: "not-needed", detail: "unified storage disabled" };
-    }
     // Under bun the builtin engine is bun:sqlite (driver.ts step 0): node:sqlite
     // does not exist there, and a better-sqlite3 N-API prebuild cannot be loaded
     // by bun at all ("Could not load the default exports from better-sqlite3" —
@@ -364,14 +361,14 @@ async function runBootstrap(opts: EnsureSqliteEngineOptions): Promise<BootstrapO
     const spec = specOverride ?? pinnedSpecForThisNode();
     if (!spec) {
         const detail = unsupportedNodeDetail();
-        loggerLog("warn", `[storage] sqlite engine self-bootstrap: skipped — ${detail}; staying on legacy storage${nodeSqliteUpgradeHint()}`);
+        loggerLog("warn", `[storage] sqlite engine self-bootstrap: skipped — ${detail}; running WITHOUT the unified store (JSON-only degraded)${nodeSqliteUpgradeHint()}`);
         return { status: "unsupported-node", detail };
     }
     const unusable = specUnusableReason(spec);
     if (unusable) {
         // Never register a binding outside the range it declares: the load
         // faults uncatchably, so a probe cannot save us — only refusing can.
-        loggerLog("warn", `[storage] sqlite engine self-bootstrap: skipped — ${unusable}; a self-downloaded engine would crash this process on load, staying on legacy storage${nodeSqliteUpgradeHint()}`);
+        loggerLog("warn", `[storage] sqlite engine self-bootstrap: skipped — ${unusable}; a self-downloaded engine would crash this process on load, running WITHOUT the unified store (JSON-only degraded)${nodeSqliteUpgradeHint()}`);
         return { status: "unsupported-node", detail: unusable };
     }
     const target = platformOverride ?? platformTargetKey();
@@ -384,7 +381,7 @@ async function runBootstrap(opts: EnsureSqliteEngineOptions): Promise<BootstrapO
             // that cannot load is worthless in place — remove it and fall
             // through to ONE pinned re-download (sha512 keeps the retry
             // safe); the old keep-warn-never-retry stance left a #2833
-            // user permanently stuck on legacy with only a log line.
+            // user permanently stuck without the unified store with only a log line.
             loggerLog("warn", `[storage] sqlite engine self-bootstrap: cached copy present but unloadable — removed, retrying one pinned download`);
             await fsp.rm(dest, { recursive: true, force: true }).catch(() => {
                 // best-effort cleanup; the pinned download re-verifies anyway

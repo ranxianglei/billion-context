@@ -87,7 +87,7 @@ process.env.BILI_CONFIG_FILE = path.join(
 );
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 // ci:full branch (egress family default 100): scope this suite off the egress
 // PLANE — but note what the plane ON actually breaks here (measured 2026-11-25
 // after the renumber): with the plane on, BOTH legs record to the op log, and
@@ -341,7 +341,7 @@ test("storage engine: rollback contract — explicit legacy mode serves the iden
         storeFull.closeQuietly();
         const digestFull = viewDigest(toLegacyLike(viaFull));
 
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         const store2 = new SessionStore({ dir, debounceMs: 1, enabled: true });
         const legacy = store2.loadSync("corpus-folded", { protocol: "anthropic", upstreamOrigin: "http://127.0.0.1:8199" });
         store2.closeQuietly();

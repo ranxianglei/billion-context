@@ -42,7 +42,7 @@ process.env.BILI_CONFIG_FILE = path.join(
     mkdtempSync(path.join(tmpdir(), "bili-bc-4788-hermetic-")),
     "no-config.json",
 );
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 // Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
 // `messages`); this resident-minimal routing suite exercises the legacy path,
 // so pin the plane OFF.
@@ -262,7 +262,7 @@ test("(d) envelope-frozen routing is unchanged AND gets equivalent drops", async
         assert.equal((s.blockContents.get("bx")?.full.text as string | undefined)?.includes("frozen-era content bx"), true, "narrow read serves the freshest copy from the index");
         assert.equal(s.blockContents.size, 21, "all entries resident again after reconstruction");
     } finally {
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         store.closeQuietly();
         rmrf(dir);
     }

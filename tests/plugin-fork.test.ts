@@ -911,7 +911,7 @@ test("HTTP storage failures: broken dir refuses to start; corrupt index serves f
 
 
 
-for (const storageMode of ["legacy", "full"] as const) {
+for (const storageMode of ["shadow", "full"] as const) {
     test(`HTTP fork revision and originals survive a new proxy process (${storageMode})`, { timeout: 60_000 }, async () => {
         const previousMode = process.env.BILI_STORAGE_UNIFIED;
         process.env.BILI_STORAGE_UNIFIED = storageMode;

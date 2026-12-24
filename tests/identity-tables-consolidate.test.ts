@@ -48,7 +48,7 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-identity-consolidate-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const OLD_SESSIONS_DDL = `CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,

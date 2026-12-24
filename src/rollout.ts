@@ -349,8 +349,8 @@ const idCache = new Map<string, string>();
 
 // #5753: the identity rides the UNIFIED storage (kv_store namespace "rollout",
 // key "install-id") under the #5548 carrier rules: kv primary once hydrated,
-// legacy file kept as pre-hydration fallback + sole carrier on legacy-only
-// instances + fresh-install BOOTSTRAP. The bootstrap matters: two lane copies
+// legacy file kept as pre-hydration fallback + sole carrier on instances
+// without a unified store + fresh-install BOOTSTRAP. The bootstrap matters: two lane copies
 // racing on a brand-new install must converge on ONE id (the historical wx
 // create-file race is the tie-breaker), so generation still creates the file
 // exactly once per install lifetime; every later read/write goes to kv.

@@ -7,7 +7,7 @@ import { join } from "node:path";
 process.env.NODE_ENV = "test";
 // Pin the envelope → buildSession() legacy reload path — the exact cold-load
 // route where the dropped field lived (#5303).
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 import { createInitialState } from "acp-kernel";
 import { SessionStore } from "../src/persist.ts";

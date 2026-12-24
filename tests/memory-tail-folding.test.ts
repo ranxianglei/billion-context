@@ -18,7 +18,7 @@ process.env.BILI_CONFIG_FILE = path.join(
     mkdtempSync(path.join(tmpdir(), "bili-fold-hermetic-")),
     "no-config.json",
 );
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_PERSIST_TAIL_TOKENS = "600";
 
 function makeSession(id: string): Session {
