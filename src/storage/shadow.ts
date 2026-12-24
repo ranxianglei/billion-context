@@ -1012,7 +1012,10 @@ export class UnifiedShadow {
                     // KDD #25 (owner ruling 2026-11-26): folded into egressPlane —
                     // ONE switch; the former egressKstateRebuild gate was removed.
                     try {
-                        Object.assign(view.state, rebuildEgressKstateOverlay(store.egressBlockView(id), store.egressStateView(id)));
+                        const prevNextBlockId = typeof view.state.nextBlockId === "number" && Number.isSafeInteger(view.state.nextBlockId) ? view.state.nextBlockId : 1;
+                        const prevNextRunId = typeof view.state.nextRunId === "number" && Number.isSafeInteger(view.state.nextRunId) ? view.state.nextRunId : 1;
+                        const overlay = rebuildEgressKstateOverlay(store.egressBlockView(id), store.egressStateView(id));
+                        Object.assign(view.state, overlay);
                         // #9151: the bounded CONSTANTS ride session_ext (the
                         // block sidecar is pure history now — the overlay above
                         // cleared the retired growth sets). Read them back and
@@ -1025,6 +1028,12 @@ export class UnifiedShadow {
                         // continues on the builder-loaded column / defaults.
                         const constants = parseKstateConstants(store.getSessionExt(id, KSTATE_CONSTANTS_KEY));
                         if (Object.keys(constants).length > 0) Object.assign(view.state, constants);
+                        const overlayNextBlockId = typeof overlay["nextBlockId"] === "number" && Number.isSafeInteger(overlay["nextBlockId"]) ? overlay["nextBlockId"] : 0;
+                        const overlayNextRunId = typeof overlay["nextRunId"] === "number" && Number.isSafeInteger(overlay["nextRunId"]) ? overlay["nextRunId"] : 0;
+                        const finalNextBlockId = typeof view.state.nextBlockId === "number" && Number.isSafeInteger(view.state.nextBlockId) ? view.state.nextBlockId : 1;
+                        const finalNextRunId = typeof view.state.nextRunId === "number" && Number.isSafeInteger(view.state.nextRunId) ? view.state.nextRunId : 1;
+                        view.state.nextBlockId = Math.max(prevNextBlockId, overlayNextBlockId, finalNextBlockId);
+                        view.state.nextRunId = Math.max(prevNextRunId, overlayNextRunId, finalNextRunId);
                     } catch (err) {
                         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
                         if (err instanceof EgressFullTableLoadError) throw err;

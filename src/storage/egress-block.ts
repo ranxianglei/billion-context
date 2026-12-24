@@ -72,17 +72,32 @@ import { egressUsageForkCopy } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
 import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kernel";
 
-/** #9151: the small, bounded CONSTANTS that survive an egress-on restart.
- *  They ride the `session_ext` KV store (one row per session) instead of the
- *  block-table sidecar, so the block tables stay pure history. refLedgerAligned
- *  is here (not retired) per review M2: it is a one-shot boolean latch that
- *  kernel contract #4797 (refs.ts) requires to survive — clearing it re-arms
- *  restampRefsToLedger on every restart. */
+/** #9151 / #9098: the small, bounded CONSTANTS that survive an egress-on
+ *  restart. They ride the `session_ext` KV store (one row per session) instead
+ *  of the block-table sidecar, so the block tables stay pure history.
+ *  refLedgerAligned is here (not retired) per review M2: it is a one-shot
+ *  boolean latch that kernel contract #4797 (refs.ts) requires to survive —
+ *  clearing it re-arms restampRefsToLedger on every restart. nextBlockId and
+ *  nextRunId (#9098) are bounded scalar monotonic counters — keeping them here
+ *  prevents block/run id reuse after cold load even when all blocks were
+ *  previously decompressed or reaped while sessions.next_block_id stayed frozen. */
 export const KSTATE_CONSTANTS_KEY = "kstate:constants";
 export const KSTATE_SESSION_CONSTANTS = [
-    "nudge", "stats", "terminalStreak", "nextRuleId", "timestampsHighWaterRefSeq",
-    "refLedgerAligned",
+    "nudge", "stats", "terminalStreak", "nextRuleId", "nextBlockId", "nextRunId",
+    "timestampsHighWaterRefSeq", "refLedgerAligned",
 ] as const;
+
+const BLOCK_ID_NUM_RE = /^b(\d+)$/;
+const RUN_ID_NUM_RE = /^r(\d+)$/;
+const SUMMARY_BLOCK_ID_NUM_RE = /^acp_summary_b(\d+)$/;
+
+function parsePositivePrefixedNum(value: unknown, re: RegExp): number {
+    if (typeof value !== "string") return 0;
+    const m = re.exec(value);
+    if (m === null) return 0;
+    const n = Number(m[1]);
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+}
 
 /** #9151: the retired sets dropped from egress-on persistence. On an egress-on
  *  session these are either force-disabled features (absorbed, rules) or
@@ -151,6 +166,7 @@ export function extractKstateConstants(kstateJson: string): Record<string, unkno
     const kstate = parsed as Record<string, unknown>;
     const constants: Record<string, unknown> = {};
     for (const field of KSTATE_SESSION_CONSTANTS) {
+        if (field === "nextBlockId" || field === "nextRunId") continue; // not in sessions.kstate_json (dedicated columns)
         const value = kstate[field];
         if (value !== undefined) constants[field] = value;
     }
@@ -323,8 +339,20 @@ export function rebuildEgressKstateOverlay(
     for (const field of KSTATE_RETIRED_FIELDS) {
         out[field] = undefined;
     }
+    let maxBlockNum = 0;
+    let maxRunNum = 0;
     if (blocks.size > 0) {
         out["blocks"] = [...blocks.entries()].map(([blockId, s]) => {
+            maxBlockNum = Math.max(
+                maxBlockNum,
+                parsePositivePrefixedNum(blockId, BLOCK_ID_NUM_RE),
+                parsePositivePrefixedNum(s.block?.blockId, BLOCK_ID_NUM_RE),
+            );
+            maxRunNum = Math.max(
+                maxRunNum,
+                parsePositivePrefixedNum(s.runId, RUN_ID_NUM_RE),
+                parsePositivePrefixedNum(s.block?.runId, RUN_ID_NUM_RE),
+            );
             // #8312 (B2, owner-approved): new rows carry the kernel
             // CompressionBlock VERBATIM — the rebuild is the identity map, so
             // no behavioral field drifts across a restart. compressCallId
@@ -371,6 +399,7 @@ export function rebuildEgressKstateOverlay(
     // number is its server-issued rid from the start and there is no echo-minted
     // identity left to wait for. See the per-row note below.
     for (const row of view) {
+        maxBlockNum = Math.max(maxBlockNum, parsePositivePrefixedNum(row.msgid, SUMMARY_BLOCK_ID_NUM_RE));
         // 2026-11-28 (discussions/7903): the model-visible ref IS "m" + rid,
         // derived here and never stored; the system row stays outside the
         // citation space (it is the session's standing preamble, not a
@@ -457,6 +486,12 @@ export function rebuildEgressKstateOverlay(
             if (!(idKey in tsStamps)) tsStamps[idKey] = row.ts;
             if (row.partNum !== undefined) tsStamps[wireId] = row.ts;
         }
+    }
+    if (maxBlockNum > 0) {
+        out["nextBlockId"] = maxBlockNum + 1;
+    }
+    if (maxRunNum > 0) {
+        out["nextRunId"] = maxRunNum + 1;
     }
     if (Object.keys(byRaw).length > 0) out["messageRefs"] = { byRaw, byRef };
     if (Object.keys(tsStamps).length > 0) out["tsStamps"] = tsStamps;
