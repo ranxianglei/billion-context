@@ -87,7 +87,7 @@ test("a split→single volatile-part reshape records instead of faulting (#8908:
     const head = message("ea1a7f92", "assistant", "text", "THINKING-BODY");
     const sibling = message("ea1a7f92#p1", "assistant", "text", "TITLE: GATE-MARK-1\nTITLE: GATE-MARK-2");
     try {
-        const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, head, sibling], log: quiet, armed: true });
+        const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, head, sibling], log: quiet, armed: true, incrActive: false });
         assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null, "bootstrap records the split element");
 
         // Turn 2: the host re-sends the older turn WITHOUT the reasoning part
@@ -99,7 +99,7 @@ test("a split→single volatile-part reshape records instead of faulting (#8908:
         // fresh. The contract that matters — and the original dsh bug — is that
         // the turn RECORDS instead of throwing egress_identity.
         const single = message("ea1a7f92", "assistant", "text", "TITLE: GATE-MARK-1\nTITLE: GATE-MARK-2");
-        const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, single], log: quiet, armed: true });
+        const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, single], log: quiet, armed: true, incrActive: true });
         assert.ok(recordOutcome(H.store, sessionId, next) !== null,
             "the reshape turn records instead of throwing egress_identity");
 

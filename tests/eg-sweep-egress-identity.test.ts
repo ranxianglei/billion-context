@@ -512,7 +512,21 @@ test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress 
                 assert.ok(flow.n >= 3, "the op log holds the bootstrap rows (eg tables write first, as before)");
             } finally { db.close(); }
         }
-        await turn(h.base, "p1", HISTORY.slice(0, 5));
+        // #9289 refactor: the legacy pinned lane's warm resend carries no rid
+        // anchor, and the pairing/passthrough reconciliation is gone — the
+        // incremental arm is the ONLY warm-turn reconciliation. A warm turn against a
+        // non-empty ledger with no anchor fails LOUD (rule 0); it is never silently
+        // full-parsed. Pin that contract, then verify the fresh-DB invariants still
+        // hold off the cold bootstrap plus the loud failure.
+        const warmMessages = HISTORY.slice(0, 5);
+        const warmRes = await fetch(h.base, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "p1" },
+            body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages: warmMessages, biliMsgIds: warmMessages.map((_, i) => `p1-id-${i}`) }),
+        });
+        assert.equal(warmRes.status, 500, `the warm anchor-less resend fails loud (rule 0), got ${warmRes.status}`);
+        assert.equal(warmRes.headers.get("x-bili-egress"), "incremental");
+        assert.match(await warmRes.text(), /egress_incremental_failed/);
         await settle(h.store, "p1");
         // --- the full fresh-DB invariant (acceptance criterion 1)
         const db = readOnlyDb(join(h.dir, "sessions", "index.db"));
@@ -534,10 +548,12 @@ test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress 
                 }
             }
             // session_ext: pf:state (the K1 exemption) + usage:stats (the
-            // bounded usage-stats materialization) — both small
+            // bounded usage-stats materialization) + egress:lastAnchorRid (the
+            // #9076 incremental-resend anchor the server persisted on the reply
+            // that booked it) — all small, bounded keys.
             const ext = db.prepare("SELECT key, value_json FROM session_ext WHERE session_id = 'p1'").all() as { key: string; value_json: string }[];
             for (const row of ext) {
-                assert.ok(["pf:state", "usage:stats"].includes(row.key), `unexpected session_ext key ${row.key} for the egress-on session`);
+                assert.ok(["pf:state", "usage:stats", "egress:lastAnchorRid"].includes(row.key), `unexpected session_ext key ${row.key} for the egress-on session`);
                 assert.ok(row.value_json.length <= 2048, `session_ext ${row.key} = ${row.value_json.length} chars must stay bounded`);
             }
             // the sessions row survived the turns (per-turn upsert, one row)
@@ -724,7 +740,7 @@ test("C5: a latched record-only turn still refreshes the identity row (title lan
         // identity row lands (the lane derives the title AFTER the resolve
         // call, so the first row carries title=null).
         const s1 = makeSession(sid, { protocol: "openai", label: sid, title: null, hostTitle: null, upstreamOrigin: "http://127.0.0.1:1" });
-        const r1 = resolveEgressAuthority({ session: s1, st: store, sessionId: sid, core: [], log: noop, armed: true });
+        const r1 = resolveEgressAuthority({ session: s1, st: store, sessionId: sid, core: [], log: noop, armed: true, incrActive: false });
         assert.equal(r1.bootstrapping, true, "turn 1 bootstraps the empty flow");
         assert.equal(s1.metadata["egressAuthority"], true, "the latch is claimed on the armed turn");
         let row = db.prepare(`SELECT title, metadata_json FROM sessions WHERE session_id = ?`).get(sid) as { title: string | null; metadata_json: string };
@@ -738,7 +754,7 @@ test("C5: a latched record-only turn still refreshes the identity row (title lan
         // turn-1-derived value).
         const s2 = makeSession(sid, { protocol: "openai", label: sid, title: "what is 2+2", hostTitle: null, upstreamOrigin: "http://127.0.0.1:1" });
         s2.metadata["egressAuthority"] = true;
-        const r2 = resolveEgressAuthority({ session: s2, st: store, sessionId: sid, core: [], log: noop, armed: false });
+        const r2 = resolveEgressAuthority({ session: s2, st: store, sessionId: sid, core: [], log: noop, armed: false, incrActive: false });
         assert.equal(r2.bootstrapping, false, "turn 2 is not a bootstrap");
         const row2 = db.prepare(`SELECT title, meta_json FROM sessions WHERE session_id = ?`).get(sid) as { title: string | null; meta_json: string };
         assert.equal(row2.title, "what is 2+2", "the latched record-only turn refreshed the title (armed-only upsert left it NULL forever)");
@@ -757,7 +773,7 @@ test("C5b: a NON-latched record-only turn does not create the row (plain proxy p
         const sid = "c5b-s1";
         const noop = (_l: string, _m: string) => {};
         const s = makeSession(sid, { protocol: "openai", label: sid, title: null, hostTitle: null, upstreamOrigin: null });
-        resolveEgressAuthority({ session: s, st: store, sessionId: sid, core: [], log: noop, armed: false });
+        resolveEgressAuthority({ session: s, st: store, sessionId: sid, core: [], log: noop, armed: false, incrActive: false });
         const n = Number((db.prepare(`SELECT COUNT(*) AS n FROM sessions WHERE session_id = ?`).get(sid) as { n: number }).n);
         assert.equal(n, 0, "no identity row for a record-only session that never armed");
     } finally {

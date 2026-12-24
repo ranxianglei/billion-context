@@ -18,8 +18,9 @@
  *     row is rejected BY RID (the error names the rid, not a msgid), while the
  *     system row's U (rid 0) passes the same armed gate.
  *
- * The #8841 guards (direction, fork cutoff) and the #8351 structural pairing
- * (now only biliStructKeys on the wire side) are pinned by their own suites.
+ * The #8841 guards (direction, fork cutoff) are pinned by their own suites.
+ * (#9289: the #8351 structural pairing — biliStructKeys — is gone; identity
+ * is rid-based end to end, so there is no separate structural suite left.)
  */
 import * as assert from "node:assert/strict";
 import * as fs from "node:fs";

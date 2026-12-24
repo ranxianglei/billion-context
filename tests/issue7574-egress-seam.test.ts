@@ -98,7 +98,7 @@ test("an authority session with an unreadable log fails at once, is remembered, 
 
     // 1. the log cannot be read anywhere: the turn fails (ruling 7439-5 kept)
     assert.throws(
-        () => resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: true }),
+        () => resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: true, incrActive: true }),
         (e: unknown) => e instanceof EgressAuthorityRejectError && /no healthy op-log point/.test(e.message),
     );
     assert.equal(session.metadata["egressFlowUnreadable"], true, "the session is latched");
@@ -108,14 +108,14 @@ test("an authority session with an unreadable log fails at once, is remembered, 
     const readsAfterFailure = st.reads;
 
     // 2. the next request fails again WITHOUT touching the log
-    assert.throws(() => resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: true }), EgressAuthorityRejectError);
+    assert.throws(() => resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: true, incrActive: true }), EgressAuthorityRejectError);
     assert.equal(st.reads, readsAfterFailure, "no read");
     assert.equal(st.walks, walksAfterFailure, "no walk-back");
 
     // 3. the operator resets the log: the latch clears and the session bootstraps again
     st.unreadable = false;
-    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: true });
-    assert.deepEqual(out, { base: [], baseSeq: 0, bootstrapping: true, swappedCore: null, recordCore: CORE });
+    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: true, incrActive: true });
+    assert.deepEqual(out, { base: [], baseSeq: 0, bootstrapping: true, recordCore: CORE });
     assert.equal(session.metadata["egressFlowUnreadable"], undefined, "latch cleared");
     assert.ok(lines.some((l) => l.includes("op log was reset")), `the reset is logged (log: ${lines.slice(-3).join(" | ")})`);
     recordOutcome(st, "s", out, log);
@@ -129,8 +129,8 @@ test("a session that is not on the log keeps working when the log is unreadable"
     const session = { metadata: {} } as Session;
     const lines: string[] = [];
     const log = (_lvl: string, m: string) => { lines.push(m); };
-    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: false });
-    assert.deepEqual(out, { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null });
+    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: false, incrActive: false });
+    assert.deepEqual(out, { base: [], baseSeq: 0, bootstrapping: false, recordCore: null });
     assert.equal(session.metadata["egressFlowUnreadable"], undefined, "a record-only session is never latched");
     assert.equal(st.reads, 1, "the damaged log is opened exactly once — enough to know it cannot be used");
     assert.equal(st.scans, 0, "no per-point scans");
@@ -145,9 +145,8 @@ test("a healthy log + a session that is not on it: the turn is recorded, the out
     const quiet = () => undefined;
     // the operator reset the log while the session was not loaded: no rows, no latch to clear
     session.metadata["egressFlowUnreadable"] = true;
-    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: false });
+    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: false, incrActive: false });
     assert.equal(session.metadata["egressFlowUnreadable"], undefined, "a latch without a log is stale");
-    assert.equal(out.swappedCore, null, "no swap — the client's bytes stay the lane's input");
     assert.deepEqual(out.recordCore, CORE, "but the turn is recorded");
     recordOutcome(st, "s", out, quiet);
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
@@ -157,13 +156,11 @@ test("another request on the same session recorded first: this turn throws loudl
     const st = new MemStore();
     const session = { metadata: {} } as Session;
     const quiet = () => undefined;
-    recordOutcome(st, "s", resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true }), quiet);
+    recordOutcome(st, "s", resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true, incrActive: false }), quiet);
     // turn 2 started from turn 1's view, but another request wrote in between
     st.race = true;
     const next = [...CORE, M("d", "4")];
-    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: next, log: quiet, armed: true });
-    assert.deepEqual(out.swappedCore?.map((m) => m.id), ["a", "b", "c", "d"], "the three known rows come from the log, the new one from the client");
-    assert.equal(out.swappedCore?.[3], next[3], "the new message is the client's object, untouched");
+    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: next, log: quiet, armed: true, incrActive: true });
     // rule 0 (2026-12-22): losing the record race is now a LOUD failure —
     // recordEgressTurnSafely rethrows EgressConcurrentWriteError instead of
     // warn-and-skip (return null). The old "served, not recorded, not failed"
@@ -221,7 +218,7 @@ test("the record ladder forwards reanchor: an armed create turn retires divergin
     const session = { metadata: {} } as Session;
     const quiet = () => undefined;
     // turn 1: the authority records [a, b, c].
-    const out1 = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true });
+    const out1 = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true, incrActive: false });
     recordOutcome(st, "s", out1, quiet);
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
     // turn 2: the client re-anchors (create) with a structurally diverged
@@ -233,12 +230,22 @@ test("the record ladder forwards reanchor: an armed create turn retires divergin
     // design — "client-trimmed/diverged history is no longer actively
     // intercepted".) The reanchor passthrough is still what makes a create
     // converge.
-    const diverged = resolveEgressAuthority({ session, st, sessionId: "s", core: [M("a", "1"), M("c", "3")], log: quiet, armed: true });
-    recordOutcome(st, "s", diverged, quiet, { armed: true });
+    // turn 2 — incremental architecture: the RECORDED conversation is the
+    // ledger-seeded view (the kernel echoes the seed with its server identity),
+    // never the client's raw resend. A diverging create retires "b": the
+    // surviving rows a, c carry their ledger identity, so the rid-bound upsert
+    // sees them as already present (no-op) and only the reanchor diff retires
+    // the missing row. (#9289: the pairing/passthrough that used to fabricate
+    // this view out of the client's raw resend is gone.)
+    const warm = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true, incrActive: true });
+    const seedAC = warm.base
+        .filter((r) => r.msgid === "a" || r.msgid === "c")
+        .map((r) => JSON.parse(r.bytes) as BiliMessage);
+    recordEgressTurnSafely(st, "s", { prev: warm.base, baseSeq: warm.baseSeq, conversation: seedAC, systemText: "sys", log: quiet, armed: true });
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"],
-        "without the reanchor exemption a diverging create is a no-op upsert — no D, no fault, the diverging row persists");
+        "without the reanchor exemption the surviving rows are a no-op upsert — no D, no fault, the diverging row persists");
     // With the passthrough: the create turn converges — the diverging row
     // retires by diff, the flow advances, the session serves the new view.
-    recordOutcome(st, "s", diverged, quiet, { armed: true, reanchor: true });
+    recordEgressTurnSafely(st, "s", { prev: warm.base, baseSeq: warm.baseSeq, conversation: seedAC, systemText: "sys", log: quiet, armed: true, reanchor: true });
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "c"], "the diverging row retired (create = the client's fresh truth)");
 });

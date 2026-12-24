@@ -6,16 +6,17 @@
 // calls resolveEgressAuthority + a record step below.
 //
 // Ruling 7439-5: for egress-on sessions the server flow is the SOLE
-// content authority. The client's resend is — after turn 1 — an
-// identity/order channel (the probe) and the byte source for NEW
-// messages only.
+// content authority. After turn 1 the client's resend is not a byte source
+// for existing rows: the anchor-based incremental arm (egress-incremental.ts)
+// seeds the ledger view and decodes only the fresh tail. A warm resend that
+// carries no rid anchor is a forbidden reconciliation (#9289, rule 0) and
+// fails loud instead of being silently re-paired.
 //
 // #8312 (the table-as-input-domain flip): ALL FOUR LANES now resolve
 // PRE-kernel — the kernel's INPUT is the flow's bytes for existing rows
-// plus the client's fresh tail (the swap below), and the kernel's OUTPUT
-// is what gets recorded. Anthropic/Responses/Google used to sit
-// post-kernel (the kernel ate client bytes and the swap only shaped the
-// outbound); that asymmetry is gone.
+// plus the client's fresh tail, and the kernel's OUTPUT is what gets
+// recorded. Anthropic/Responses/Google used to sit post-kernel (the kernel
+// ate client bytes); that asymmetry is gone.
 //
 // Two phases:
 //   1. resolveEgressAuthority — pre-kernel in every lane. Sets the
@@ -24,20 +25,24 @@
 //      there is NO healthy flow point, and classifies the turn:
 //        bootstrapping — empty flow (turn-1 cold start): client bytes are
 //                        the content source EXACTLY ONCE;
-//        swapped       — existing rows carry flow bytes, fresh rows stay
-//                        client bytes;
-//        legacy        — probe failed (client did not echo the server
-//                        conversation) or the view did not rebuild: the
-//                        flow is NOT advanced this turn, client bytes
-//                        ride outbound, re-attempt next turn.
+//        loud-fail     — warm (non-empty) ledger + NO incremental arm
+//                        (#9289, rule 0): a full resend with no rid anchor
+//                        is a forbidden reconciliation, so throw
+//                        IncrementalResendError (500) instead of silently
+//                        passing it through as fresh rows;
+//        record-only   — unarmed turn: the client's core is recorded for
+//                        the log but never served from the table.
+//      A warm turn WITH the incremental arm (incrActive) returns the
+//      ledger-seeded base for the record diff; the kernel takes the
+//      incremental pass (egTailFrom = seedCount).
 //   2. record — recordEgressTurnSafely for the four lanes (records the
 //      kernel's OUTPUT, returns the stamped view for serve-from-log;
 //      ORDER MATTERS: record BEFORE any serve-from-log — the served view
 //      must contain THIS turn's row; serving before recording hands back
 //      last turn's view and the flow freezes on a zero-op diff, review
-//      7439-deviations P1-1). Legacy turns differ in the record: legacy
-//      skips the record entirely (never advance the flow with untrusted
-//      bytes).
+//      7439-deviations P1-1). A record-only turn records the client's
+//      core; an unreadable-log record-only turn returns null (the flow is
+//      never advanced with untrusted bytes).
 //
 // The system row lives INSIDE the recorded view (type "system") but is
 // excluded from the served core — each lane builds its own system block
@@ -50,10 +55,11 @@
 // egressPlane:false to disable) and each lane's arming condition are owned by
 // the caller.
 
-import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, egressEchoContentEq, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, egressEchoContentEq, buildEgressViewRows, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
+import { EGRESS_H_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
+import { IncrementalResendError } from "./egress-incremental.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
@@ -71,74 +77,11 @@ import type { Session } from "../session.js";
 
 type LaneLog = (level: string, msg: string) => void;
 
-/** Ruling 7439-5 identity/order channel + divergence sampler.
- *
- * Part 1 ORDER: every client id that exists in the server view must appear
- * in server-view order (append-only + client-side folding contract; a
- * reorder means the client is not echoing the server's conversation → the
- * turn degrades to legacy). Part 2 DIVERGENCE: up to 8 sampled rows compare
- * contentType + text length + (short, ≤32KB) exact text. A mismatch does NOT
- * fail the probe — the swap below always serves the table's bytes at every
- * paired slot (ruling 7439-5), so a divergence here is only an early heads-up
- * that the client's resend differs from the served view (server-side drift: a
- * tampered or lagging view). The sampler logs the heads-up; the swap's
- * table-wins behavior is the authoritative one. */
-export function egressAuthorityProbe(
-    base: readonly BiliMessage[],
-    client: readonly BiliMessage[],
-    sessionId: string,
-    log: (level: string, msg: string) => void,
-): boolean {
-    // id -> every base index carrying it, in order. A server-issued identity lane
-    // (#8514/#8716) records tool results and idless conversations with the
-    // placeholder id "" — several rows legitimately share one id, so a single
-    // first-index map cannot key them (opencodeeg 2026-12-15).
-    const basePositions = new Map<string, number[]>();
-    base.forEach((m, i) => {
-        const positions = basePositions.get(m.id);
-        if (positions) positions.push(i);
-        else basePositions.set(m.id, [i]);
-    });
-    // Part 1 ORDER: all client ids that exist in the server view must appear in
-    // server-view order (append-only + client-side fold contract; reordering
-    // means the client is not echoing the server's conversation → that turn
-    // degrades to legacy). Match the Nth client row of an id against the Nth base
-    // row of that id (occurrence-aware, like the #8351 structural pass below): a
-    // first-wins index collapses every "" row onto the FIRST base index, so an
-    // in-order echo of two "" rows matches the same index twice and reads as a
-    // reorder (i <= cursor) — the probe fails and the flow freezes forever. A
-    // client row beyond the base's occurrence count for that id is fresh content,
-    // not an echo, and passes through unchecked.
-    const nextOccurrence = new Map<string, number>();
-    let cursor = -1;
-    for (const c of client) {
-        const positions = basePositions.get(c.id);
-        if (!positions) continue;
-        const occurrence = nextOccurrence.get(c.id) ?? 0;
-        if (occurrence >= positions.length) continue;
-        const i = positions[occurrence];
-        if (i <= cursor) return false;
-        nextOccurrence.set(c.id, occurrence + 1);
-        cursor = i;
-    }
-    let diverged = 0;
-    const step = Math.max(1, Math.floor(client.length / 8));
-    for (let i = 0; i < client.length; i += step) {
-        const c = client[i];
-        const positions = basePositions.get(c.id);
-        if (!positions) continue;
-        const b = base[positions[0]];
-        const ct = typeof c.text === "string" ? c.text : "";
-        const bt = typeof b.text === "string" ? b.text : "";
-        if (c.contentType !== b.contentType || ct.length !== bt.length || (ct.length <= 32768 && ct !== bt)) diverged++;
-        if (diverged >= 4) break;
-    }
-    if (diverged > 0) {
-        log("warn", `[${sessionId}] egress-authority divergence: ${diverged} sampled row(s) differ client-vs-server — the served bytes follow the TABLE (ruling 7439-5); a plugin client's resend is the host echoing the server's conversation, so a divergent slot is server-side drift (a tampered or lagging view), not a client edit`);
-    }
-    return true;
-}
-
+/** The outcome of resolveEgressAuthority — this turn's flow point plus the
+ *  turn's classification. (#9289: the structural-key pairing / occurrence
+ *  cursor / divergence-sampler machinery is gone; a warm turn is reconciled
+ *  ONLY by the anchor-based incremental arm, and a warm resend with no
+ *  anchor fails loud rather than being silently paired.) */
 export interface EgressAuthorityOutcome {
     /** This turn's flow point (possibly empty = bootstrap) — passed to
      * the lane's record call as the diff `prev`. */
@@ -149,21 +92,9 @@ export interface EgressAuthorityOutcome {
     /** Empty flow (turn-1 cold start): client bytes are the content source
      * exactly once. */
     bootstrapping: boolean;
-    /** Flow-swapped core the lane must serve, or null = the lane keeps its
-     * own core. */
-    swappedCore: BiliMessage[] | null;
-    /** The core the lane's record call writes this turn, or null = the flow is
-     * NOT advanced (legacy turn, or a record-only turn whose log is
-     * unreadable). */
+    /** The core the lane's record call writes this turn, or null = the flow
+     *  is NOT advanced (a record-only turn whose log is unreadable). */
     recordCore: BiliMessage[] | null;
-    /** #9160: index into `swappedCore` where the client's fresh (unpaired)
-     * rows begin — the seed is [0, tailFrom), everything after is this
-     * turn's tail. Only set on the swap outcome, and only when the
-     * unpaired rows form a contiguous suffix (append-only steady state);
-     * -1 = interleaved (the arrival-order pairing misaligned, #8966) or
-     * nothing fresh — the lane must stay on the full pass. Absent on every
-     * non-swap outcome. */
-    tailFrom?: number;
 }
 
 /** The ONE arming rule of the authority seam — the plane is on for this
@@ -192,65 +123,6 @@ export interface EgressAuthorityOutcome {
  *  when the log exists). */
 export function egressAuthorityArmed(input: { sideRequest: boolean; internalFallback: boolean }): boolean {
     return egressPlaneGateOn() && !input.sideRequest && !input.internalFallback;
-}
-
-/** #8781 (owner task — server-issued row identity): the structural element a
- *  core id contributes to the swap-pairing key. The kernel content hash (h_)
- *  and the server-issued row id (r<rid>) BOTH demote to the "" sentinel, the
- *  same demotion buildEgressViewRows applies to their msgid. The legacy #8781
- *  flow placeholder (`acp_flow`) demotes too (server-side, not a client
- *  identity); the post-#8949 codec "" birth handle needs no arm — it IS "".
- *  The swap pairs the flow's rebuilt base (bytes.id = r<rid>, or legacy h_)
- *  against the client's fresh cores (codec-minted "" on the egress plane, h_
- *  off it); keying all of these on "" (instead of on a volatile id that drifts
- *  with the derivation) makes the pairing survive the rewrite. #9013: the
- *  diff-side pairing (egressStructKeys, keyed on row.msgid) is RETIRED — the
- *  diff binds by rid alone and THIS is the only structural pairing left, for
- *  serving fresh client bytes onto rebuilt ledger rows. A client/host id keys
- *  on itself, untouched. */
-function structElementOf(id: string): string {
-    const element = elementOfCore(id).element;
-    return EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element) || FLOW_PLACEHOLDER_RE.test(element)
-        ? ""
-        : element;
-}
-
-/** #8351: structural identity key for a WIRE message (BiliMessage). Positional
- *  wire ids (`m2#p1`) are a display detail: dropping a volatile reasoning part
- *  re-numbers its siblings and made the old id map bind a text row to a tool
- *  row. Tool rows use their unique toolCallId; non-tool rows use the element,
- *  whether it is currently split into parts, and its contentType. Rows in one
- *  group pair by arrival order, preferring a byte-identical row in the diff.
- *  A removed reasoning part therefore leaves every text and tool key unchanged,
- *  while a single row becoming parts changes shape and remains D+I as required
- *  by #8098-13. Split means an explicit `#pN` marker, not merely multiple rows
- *  colliding on one element id. */
-export function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
-    const elements = new Map<string, BiliMessage[]>();
-    for (const message of msgs) {
-        const element = structElementOf(message.id);
-        const existing = elements.get(element);
-        if (existing) existing.push(message);
-        else elements.set(element, [message]);
-    }
-    const shapeByElement = new Map<string, string>();
-    for (const [element, messages] of elements) {
-        shapeByElement.set(element, messages.some((message) => elementOfCore(message.id).ordinal > 0) ? "split" : "single");
-    }
-    return msgs.map((message) => {
-        const element = structElementOf(message.id);
-        const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
-            ? message.toolCallId
-            : null;
-        // #8351 family split: a call and its result are TWO messages — the
-        // toolCallId ties them, the role keeps them apart. The retired
-        // egressStructKeys carried the same guarantee (the diff side now
-        // pairs by rid alone, #9013).
-        if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
-        const contentType = message.contentType ?? "text";
-        const shape = shapeByElement.get(element) ?? "single";
-        return `${element}\u0000${shape}\u0000ct:${contentType}`;
-    });
 }
 
 /** The side-request signal the seam understands on every wire: an output
@@ -331,7 +203,7 @@ function buildEgressIdentityInput(session: Session): EgressIdentityInput {
 }
 
 /** The single authority decision (ruling 7439-5): latch, recover,
- * hard-fail, classify (bootstrap / swapped / legacy). Lane-neutral —
+ * hard-fail, classify (bootstrap / loud-fail / record-only — #9289). Lane-neutral —
  * OpenAI feeds the result as kernel input, the post-kernel lanes as the
  * outbound core. Throws EgressAuthorityRejectError when an ARMED turn has
  * no healthy flow point (never degrade to client bytes); latches
@@ -350,8 +222,16 @@ export function resolveEgressAuthority(args: {
     core: BiliMessage[];
     log: LaneLog;
     armed: boolean;
+    /** #9289: whether this turn came through the incremental arm (the client
+     * echoed a rid anchor; the core is already reconciled = ledger seed + fresh
+     * tail). true → a warm turn needs no byte-swap here — the incremental
+     * assembly IS the reconciliation. false → a full body with no anchor:
+     * against an EMPTY ledger this is the cold-start bootstrap (handled above);
+     * against a NON-empty ledger it is a protocol violation and fails loud
+     * (rule 0 — the pairing/passthrough reconstruction is removed). */
+    incrActive: boolean;
 }): EgressAuthorityOutcome {
-    const { session, st, sessionId, core, log, armed } = args;
+    const { session, st, sessionId, core, log, armed, incrActive } = args;
     // #7574: a session latched as unreadable stays failed until an operator
     // resets its log (admin route). Retrying the 17 replay scans on every
     // request would add seconds to each attempt and still end here.
@@ -371,14 +251,14 @@ export function resolveEgressAuthority(args: {
         } else {
             log("warn", `[${sessionId}] egress: session is latched egressFlowUnreadable — turn not recorded (the log is not this session's authority); reset the log to record again`);
         }
-        if (!wasReset) return { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null };
+        if (!wasReset) return { base: [], baseSeq: 0, bootstrapping: false, recordCore: null };
         // wasReset: fall through — the (now empty) log bootstraps from this turn.
     }
     const base0 = recoverEgressBase(st, sessionId);
     if (base0 === null) {
         if (!armed) {
             log("error", `[${sessionId}] egress: the op log is damaged — turn not recorded (the log is not this session's authority; POST /__bili/egress/reset { sessionId } drops it)`);
-            return { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null };
+            return { base: [], baseSeq: 0, bootstrapping: false, recordCore: null };
         }
         log("error", `[${sessionId}] egress-authority: no healthy flow point — refusing to run on client bytes (ruling 7439-5); latching egressFlowUnreadable, session-level recovery required`);
         session.metadata["egressFlowUnreadable"] = true;
@@ -421,7 +301,7 @@ export function resolveEgressAuthority(args: {
     if (!armed) {
         // Record-only turn: the lane's own core is written as-is and served
         // as-is.
-        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: core };
+        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, recordCore: core };
     }
     if (base0.view.length === 0) {
         // Turn-1 cold start (ruling 7439-5): the client bytes are the
@@ -429,105 +309,31 @@ export function resolveEgressAuthority(args: {
         // the flow; from turn 2 this branch never runs again for a
         // healthy session.
         log("info", `[${sessionId}] egress-authority: bootstrap — empty flow, client bytes recorded once (turn 1 of the op-log)`);
-        return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core };
+        return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, recordCore: core };
     }
-    // #8841: the swap base must NOT contain capture-time reply rows (direction
-    // "res"). They are server-generated, never echoed by the client, and share
-    // the text structural key with real conversation rows (role is not part of
-    // biliStructKeys) — so arrival-order pairing stole a fresh client row onto a
-    // capture occurrence and the client message vanished from the flow. Filter
-    // them out of the REBUILD source only; the returned `base` (auth.base = the
-    // record diff's `prev`) stays the full view so capture rows are still retired
-    // / preserved by the diff.
-    //
-    // #8841 (mid-history fork): also cap the swap base at the fork point
-    // (egress_base_rid). A fork child inherits the parent's WHOLE flow, but its
-    // branch diverges at the fork point — rows beyond it are the PARENT's
-    // continuation, never the child's lineage. Without the cap, arrival-order
-    // pairing over-pairs the child's fresh tail onto a parent row past the fork
-    // (the child's new message was replaced by the parent's: T2 child conv showed
-    // the parent's u5 where the child's message-6 belonged). For a normal session
-    // egress_base_rid == the last recorded row (buildAck sets it to currentBaseRid
-    // each turn), so the cap is a no-op; it only bites a diverged child whose
-    // seeded base rid sits behind the inherited flow's max rid. The returned
-    // `base` (the record diff's prev) stays the FULL view so the parent rows past
-    // the fork are still retired by the diff (one D-run), never copied into the
-    // child's swap identity.
-    const forkPointRid = st.getEgressBaseRid?.(sessionId) ?? null;
-    const swapBaseView = base0.view.filter((r) => {
-        if (r.direction === "res") return false;
-        if (forkPointRid !== null && forkPointRid > 0 && (r.rid ?? 0) > forkPointRid) return false;
-        return true;
-    });
-    const base = rebuildCoreFromLog(swapBaseView) ?? [];
-    if (base.length === 0 || !egressAuthorityProbe(base, core, sessionId, log)) {
-        // 2026-12-22 (rule 0 — owner ruling "eg mode: failure is failure";
-        // "a3 不要回退，eg 模式不能回退到其他模式"): in eg mode a probe failure
-        // (client echo reordered OR the view failed to rebuild) is a LOUD fault —
-        // the turn fails, the flow is NOT advanced, and we NEVER fall back to
-        // legacy client bytes. The non-eg best-effort degrade below (serve client
-        // bytes, re-attempt next turn) is retained ONLY outside eg mode. NO
-        // egressFlowUnreadable latch here: a probe failure is a per-turn
-        // divergence (the flow itself is healthy and a later conforming turn can
-        // still swap), unlike the "no healthy flow point" case above, which is
-        // whole-flow-unreadable and latches for an operator reset.
-        if (egressPlaneGateOn()) {
-            log("error", `[${sessionId}] egress-authority: probe/rebuild failed — flow NOT advanced; eg mode refuses the legacy fallback (turn fails; a later turn re-attempts if the client echo converges)`);
-            throw new EgressAuthorityRejectError(`egress-authority: session ${sessionId} conversation flow failed the probe (reordered echo or unrebuildable view) — eg mode refuses to fall back to legacy bytes`);
-        }
-        if (base.length > 0) {
-            log("warn", `[${sessionId}] egress-authority: probe failed — flow NOT advanced this turn; legacy bytes served (re-attempts next turn)`);
-        }
-        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: null };
+    // #9289 (rule 0): the pairing / passthrough reconciliation is REMOVED.
+    // The incremental arm (tryAssembleIncrView) is the SOLE warm-turn
+    // reconciliation: the client echoes the server-issued rid anchor, the seed
+    // comes from the ledger, and only the delta tail is decoded. There is no
+    // arrival-order pairing and no "unmatched row → passthrough" fallback any
+    // more. A full body with NO anchor against a NON-EMPTY ledger is a protocol
+    // violation — a well-behaved incremental client always carries the anchor —
+    // so it fails LOUD instead of silently reconstructing a view by pairing.
+    // (That pairing path was the #9289 leak: after a fold, the client's resend
+    // of retired rows had no live row to pair against, fell into passthrough,
+    // and re-entered the wire with fresh refs.) Cold start (empty ledger)
+    // bootstraps above; a warm turn WITH an anchor is assembled upstream
+    // (incrActive) and needs no byte-swap here.
+    if (!incrActive) {
+        log("error", `[${sessionId}] egress-authority: full conversation with no rid anchor but the op log is non-empty (${base0.view.length} row(s)) — refusing to reconstruct a view by pairing (rule 0); the client must send an anchored incremental body`);
+        throw new IncrementalResendError(`egress-authority: session ${sessionId} sent a full conversation with no rid anchor while the op log is non-empty — the incremental arm is the only warm-turn reconciliation (rule 0, no pairing/passthrough fallback)`);
     }
-    // #8351: match on STRUCTURAL identity, not the positional wire id. Key both
-    // sides on toolCallId / element shape + contentType and serve the op-log
-    // bytes by that; an unmatched client row keeps its bytes. The diff below uses
-    // the same identity definition in egress-state.ts.
-    // Rows in one group share a key (a split element's head + #pN siblings are
-    // the same structural identity) — pair them by ARRIVAL ORDER within the
-    // group, not first-wins: first-wins collapsed every sibling onto the
-    // group's first base row, so the record view carried the same wire id at
-    // ordinal 0 twice (part structure lost) and the next append turn died on
-    // the egress identity check — a bricked session (gate 2026-12-07,
-    // dsh-anthropic: every append 400'd on a two-text-part element).
-    const baseKeys = biliStructKeys(base);
-    const coreKeys = biliStructKeys(core);
-    const baseByKey = new Map<string, BiliMessage[]>();
-    for (let i = 0; i < base.length; i++) {
-        const k = baseKeys[i];
-        const group = baseByKey.get(k);
-        if (group) group.push(base[i]);
-        else baseByKey.set(k, [base[i]]);
-    }
-    const baseCursor = new Map<string, number>();
-    const swapped: BiliMessage[] = [];
-    // #9160: track where the client's fresh (unpaired) rows begin. Steady
-    // state is append-only — paired (seed) rows first, fresh rows after. A
-    // paired row AFTER the first fresh row means the arrival-order pairing
-    // misaligned (#8966): no clean seed/tail boundary — report tailFrom -1
-    // so the lane stays on the full pass instead of guessing.
-    let tailFrom = -1;
-    let tailInterleaved = false;
-    for (let i = 0; i < core.length; i++) {
-        const c = core[i]!;
-        const k = coreKeys[i]!;
-        const group = baseByKey.get(k);
-        if (!group) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
-        const occ = baseCursor.get(k) ?? 0;
-        if (occ >= group.length) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
-        if (tailFrom >= 0) tailInterleaved = true;
-        baseCursor.set(k, occ + 1);
-        const b = group[occ]!;
-        // Ruling 7439-5: the served bytes follow the TABLE at every paired
-        // slot. The divergence sampler above (egressAuthorityProbe) already
-        // warned if the client's resend differs — a plugin client's resend is
-        // the host echoing the server's conversation, so a divergent slot is
-        // server-side drift (a tampered or lagging view), not a client edit.
-        swapped.push(b);
-    }
-    log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
-    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, tailFrom: tailInterleaved ? -1 : tailFrom };
+    // Incremental warm turn: the core is ALREADY reconciled upstream (seed =
+    // ledger bytes, tail = fresh client bytes; tryAssembleIncrView). The op log
+    // stays the content authority and this turn records from the kernel output.
+    // Nothing to pair or byte-swap — hand the lane the base for the record diff
+    // and let it take the incremental kernel pass (egTailFrom = seedCount).
+    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, recordCore: core };
 }
 
 /** #8921 (source-based): map the kernel's OWN emergency-truncation latch to the
@@ -564,39 +370,6 @@ export function egressIncrementalPassEligible(args: {
 }): boolean {
     return args.egressArmed && args.egressSwapApplied && args.egTailFrom >= 0
         && args.snapshotRenderTailStart === undefined;
-}
-
-/** #9160 follow-up: consume a resolveEgressAuthority outcome into the lane's
- *  swap state and derive the incremental tail boundary. ONE function shared by
- *  all four prepare lanes — the openai lane grew the inline version first
- *  (#9160) and anthropic/google/responses were still full-pass; this is the
- *  shared shape so the boundary derivation cannot drift between lanes.
- *
- *  - swappedCore === null: no swap happened (bootstrap / probe-fail legacy /
- *    non-armed). Nothing consumed; boundary -1 (full pass).
- *  - incrActive (#8966): the core is ALREADY authoritative — the incremental
- *    assembly (seed = ledger bytes, tail = fresh client bytes) replaced it
- *    upstream, so there is nothing to byte-swap. The boundary is the seed
- *    prefix length (incrSeedCount).
- *  - otherwise: byte-replace the client core with the ledger-paired core
- *    (table-wins, ruling 7439-5); the fresh rows are the contiguous unpaired
- *    suffix the swap reported (tailFrom), -1 when the swap found them
- *    interleaved (no contiguous suffix).
- *
- *  The lane assigns originalMessages = the returned msgs in BOTH consumed
- *  branches (the pre-swap core in the incr branch, the swapped core
- *  otherwise) and sets egressSwapApplied — identical to the pre-refactor
- *  inline blocks. */
-export function egressSwapConsume(args: {
-    swappedCore: BiliMessage[] | null;
-    tailFrom: number | undefined;
-    incrActive: boolean;
-    incrSeedCount: number;
-    msgs: BiliMessage[];
-}): { consumed: boolean; msgs: BiliMessage[]; egTailFrom: number } {
-    if (args.swappedCore === null) return { consumed: false, msgs: args.msgs, egTailFrom: -1 };
-    if (args.incrActive) return { consumed: true, msgs: args.msgs, egTailFrom: args.incrSeedCount };
-    return { consumed: true, msgs: args.swappedCore, egTailFrom: args.tailFrom ?? -1 };
 }
 
 /** #9160: run the kernel for one turn — the incremental tail pass when the

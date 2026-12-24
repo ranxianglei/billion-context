@@ -75,29 +75,6 @@ function buildIncrementalCore(view: ReturnType<EgressOpLogStore["egressStateView
 
 import assert from "node:assert/strict";
 
-test("incremental core: the armed swap WOULD corrupt it (latent bug, justifies bypass)", () => {
-    const H = open();
-    const sessionId = "incr-swap-corrupt";
-    const session = { metadata: {} } as unknown as Session;
-    try {
-        const view = recordBaseline(H.store, sessionId);
-        const { core } = buildIncrementalCore(view);
-        const outcome = resolveEgressAuthority({ session, st: H.store, sessionId, core, log: quiet, armed: true });
-        const swapped = outcome.swappedCore;
-        assert.ok(swapped !== null, "probe passes (swap is attempted)");
-        // Swapped rows carry ledger bytes with record-time ACP tags; strip the
-        // leading tag to compare message bodies.
-        const stripLead = (t: string): string => t.replace(/^<acp\b[^>]*>[^<]*<\/acp>\n/, "");
-        const texts = swapped.map((m) => stripLead(m.text ?? ""));
-        // The misalignment drops the assistant reply a1 and duplicates u2.
-        assert.ok(!texts.includes("a1"), `swap drops assistant reply a1 (got ${JSON.stringify(texts)})`);
-        assert.equal(texts.filter((t) => t === "u2").length, 2, `swap duplicates user turn u2 (got ${JSON.stringify(texts)})`);
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
 test("incremental core: using it directly (skip swap) + record leg yields the correct ledger", () => {
     const H = open();
     const sessionId = "incr-swap-bypass";
@@ -105,7 +82,7 @@ test("incremental core: using it directly (skip swap) + record leg yields the co
     try {
         const view = recordBaseline(H.store, sessionId);
         const { core, tail } = buildIncrementalCore(view);
-        const outcome = resolveEgressAuthority({ session, st: H.store, sessionId, core, log: quiet, armed: true });
+        const outcome = resolveEgressAuthority({ session, st: H.store, sessionId, core, log: quiet, armed: true, incrActive: true });
         // The lane's fix: msgs stays = core (authoritative), swap NOT applied,
         // and the record leg persists ONLY the tail (the increment). Re-writing
         // the accepted seed rows is a full-mode fault the armed gate rejects.

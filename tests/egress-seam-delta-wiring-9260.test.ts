@@ -29,6 +29,7 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 
 const quiet = () => {};
 // The record step in the shape the LANES use it: the production seam itself.
@@ -80,7 +81,7 @@ test("the record seam lands a delta, not a full view: an armed resend of an acce
     const user = message("m1", "user", "text", "hello");
     try {
         // Bootstrap: record the conversation once (the system row + the user row).
-        const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user], log: quiet, armed: true });
+        const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user], log: quiet, armed: true, incrActive: false });
         assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null, "bootstrap records the conversation");
         const opsAfterBootstrap = readFlow(H.db, sessionId).length;
 
@@ -89,14 +90,29 @@ test("the record seam lands a delta, not a full view: an armed resend of an acce
         // survivor that re-declares its rid) PLUS a fresh tail. A VIEW-mode
         // record faults here; the delta seam lands the tail and nothing else.
         const fresh = message("m2", "assistant", "text", "world");
-        const resend = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, fresh], log: quiet, armed: true });
-        assert.ok(resend.swappedCore !== null, "the armed resend swaps in the ledger bytes");
-        const survivor = resend.swappedCore.find((m) => m.id === "m1");
-        assert.ok(survivor && /<acp\b/.test(String(survivor.text)),
-            "the survivor re-declares its record-time acp tag — the exact #9260 full-view shape");
+        // #9289 refactor: the armed warm turn no longer swaps (pairing removed);
+        // the incremental arm is the warm-turn reconciliation. The RECORD seam
+        // still lands a delta (the assertion below), which is what this test pins.
+        const resend = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, fresh], log: quiet, armed: true, incrActive: true });
 
+        // #9289 refactor: the armed warm turn no longer swaps (pairing removed); the
+        // incremental arm is the warm-turn reconciliation, and the RECORD seam lands
+        // the conversation that arm produced — the ledger-seeded survivor (rebuilt off
+        // the ledger, so it re-declares its record-time rid via the acp tag) plus the
+        // fresh tail. recordCore is now the raw client core (no server identity), so
+        // the seam is driven directly off the ledger here — exactly how the production
+        // incremental arm feeds it.
+        const ledgerSeed = rebuildCoreFromLog(resend.base) ?? [];
         assert.doesNotThrow(
-            () => recordOutcome(H.store, sessionId, resend),
+            () =>
+                recordEgressTurnSafely(H.store, sessionId, {
+                    prev: resend.base,
+                    baseSeq: resend.baseSeq,
+                    conversation: [...ledgerSeed, fresh],
+                    systemText: "sys",
+                    log: quiet,
+                    armed: true,
+                }),
             "an armed full-view resend does not trip the full-duplicate assertion — the seam lands the delta",
         );
 

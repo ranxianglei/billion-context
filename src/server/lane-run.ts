@@ -47,7 +47,7 @@ import { CONVERTERS, resolvePromptCacheKey } from "./lane-converters.js";
 import { effectivePromptCacheRouting } from "../config.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
-import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
@@ -181,10 +181,16 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback });
             const st = getStore().egressOpLogStore();
             if (st) {
-                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
-                if (egressArmed && egressAuth.swappedCore !== null) {
-                    const swap = egressSwapConsume({ swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom, incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1, msgs });
-                    if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; }
+                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed, incrActive: incrView !== undefined });
+                if (egressArmed && incrView !== undefined) {
+                    // #9289: the incremental arm is the SOLE warm-turn
+                    // reconciliation (pairing/passthrough removed). The core is
+                    // already reconciled upstream (seed = ledger bytes, tail =
+                    // fresh client bytes); egTailFrom = seedCount selects the
+                    // incremental kernel pass — the seed prefix is
+                    // ledger-authoritative, only the fresh tail is processed.
+                    egressSwapApplied = true;
+                    egTailFrom = incrView.seedCount;
                 }
             }
         }

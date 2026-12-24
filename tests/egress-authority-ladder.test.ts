@@ -5,10 +5,11 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { EgressAuthorityRejectError } from "../src/storage/egress-record.ts";
-import { egressAuthorityProbe, egressIncrementalPassEligible, egressSwapConsume, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
+import { egressIncrementalPassEligible, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import { IncrementalResendError } from "../src/server/egress-incremental.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 
@@ -112,29 +113,6 @@ const quiet = () => {};
 // tests pin the same contract through the production call itself: the
 // outcome's recordCore IS the conversation, an empty base means undefined
 // prev, recordCore null means the lane skips the record entirely.
-function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome) {
-    if (outcome.recordCore === null) return null;
-    return recordEgressTurnSafely(store, sessionId, {
-        prev: outcome.base.length > 0 ? outcome.base : undefined,
-        baseSeq: outcome.baseSeq,
-        conversation: outcome.recordCore,
-        systemText: "sys",
-        log: quiet,
-    });
-}
-
-
-test("egressAuthorityProbe: identity + order + sampled-byte rows (#3617 both directions)", () => {
-    const base = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")];
-    // unchanged client resend => pass
-    assert.equal(egressAuthorityProbe(base, [base[0], base[1], base[2], M("m4", "delta")], S, quiet), true, "identical rows + fresh tail pass");
-    // reordered client row => fail (legacy this turn)
-    assert.equal(egressAuthorityProbe(base, [base[1], base[0], base[2]], S, quiet), false, "reorder fails the probe");
-    // byte divergence under a stable msgid => STILL passes (server bytes win; divergence is logged, not fatal)
-    assert.equal(egressAuthorityProbe(base, [base[0], M("m2", "tampered beta"), base[2]], S, quiet), true, "divergence is non-fatal (ruling 7439-5: server wins)");
-    // pure fresh tail (empty base ids in client) => pass
-    assert.equal(egressAuthorityProbe(base, [M("m9", "fresh")], S, quiet), true, "all-fresh client rows pass");
-});
 
 // Server-issued identity lanes (#8514/#8716, opencodeeg 2026-12-15): tool results
 // and idless conversations are recorded with the placeholder id "" — it is NOT a
@@ -144,222 +122,33 @@ test("egressAuthorityProbe: identity + order + sampled-byte rows (#3617 both dir
 // acp_flow placeholder and the #8953 bytes-id rejection are retired together —
 // an identity-less row is a birth, never a fault). The fixtures carry the
 // production "" id directly; the probe's duplicate-id semantics are unchanged.
-const toolMsg = (id: string, text: string): BiliMessage => ({ id, role: "tool", contentType: "tool-result", text });
-
-test("egressAuthorityProbe: duplicate server-issued ids echoed in order pass (#opencodeeg flow-freeze)", () => {
-    const base = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")];
-    // A first-wins id index collapses both "" rows onto the FIRST base index, so
-    // the second "" client row matches the same index it already passed => i<=cursor
-    // => "reorder" => the probe fails and the flow freezes forever (opencodeeg:
-    // stuck at 7 rows, no ack, client re-creates every turn). An in-order echo of
-    // duplicate ids MUST pass.
-    assert.equal(egressAuthorityProbe(base, [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")], S, quiet), true, "in-order echo of duplicate ids passes");
-    // duplicate ids plus a fresh tail still pass
-    assert.equal(egressAuthorityProbe(base, [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), M("m9", "fresh")], S, quiet), true, "duplicate ids + fresh tail pass");
-    // a genuinely reordered unique-id echo still fails (the guard is not weakened)
-    assert.equal(egressAuthorityProbe([M("m1", "a"), M("m2", "b"), M("m3", "c")], [M("m2", "b"), M("m1", "a"), M("m3", "c")], S, quiet), false, "unique-id reorder still fails");
-});
 
 // #8728 review follow-up: the fresh-passthrough branch (occurrence >= the base
 // occurrence count) was only exercised above with a UNIQUE fresh id — m9 exits
 // at the id-absent check and never reaches the occurrence-count branch. The
 // opencodeeg shape that matters is a "" row beyond the base count: a new tool
 // result on a session that already recorded idless rows.
-test("egressAuthorityProbe: three duplicate '' rows echo in order; a 4th '' beyond the base count is fresh content (#opencodeeg)", () => {
-    const base = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), toolMsg("", "toolC")];
-    // in-order echo of ALL THREE "" rows: occurrences 0,1,2 each match a DISTINCT
-    // base index (first-wins collapsed rows 2-3 onto the first "" index => reorder
-    // => the flow-freeze this PR fixes).
-    assert.equal(egressAuthorityProbe(base, [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), toolMsg("", "toolC")], S, quiet), true, "in-order echo of three duplicate ids passes");
-    // the 4th "" row is a NEW tool result: occurrence 3 >= positions.length =>
-    // fresh passthrough, not an echo — it must NOT read as a reorder.
-    assert.equal(egressAuthorityProbe(base, [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), toolMsg("", "toolC"), toolMsg("", "toolD")], S, quiet), true, "a '' row beyond the base occurrence count passes as fresh content");
-    // the duplicate echo, a fresh "" row, and a unique fresh tail together: both
-    // passthrough branches (id-absent and occurrence-exhausted) in one turn.
-    assert.equal(egressAuthorityProbe(base, [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), toolMsg("", "toolC"), toolMsg("", "toolD"), M("m9", "fresh")], S, quiet), true, "duplicate echo + fresh '' row + unique fresh tail pass");
-});
-
 // #8728 review follow-up (negative direction, #3617 both directions): the
 // occurrence counter must not become a pass-always loophole. A "" row that moved
 // EARLIER than its base position — relative to a unique row the server ordered
 // after it — is a real reorder and must still fail.
-test("egressAuthorityProbe: reordering duplicate ids against a unique row still fails (#3617 both directions)", () => {
-    // base order: toolA(""), m1, toolB(""). The client puts m1 AFTER both "" rows:
-    // the 2nd "" consumes base index 2, then m1's base index 1 <= cursor => fail.
-    const base = [toolMsg("", "toolA"), M("m1", "alpha"), toolMsg("", "toolB")];
-    assert.equal(egressAuthorityProbe(base, [toolMsg("", "toolA"), toolMsg("", "toolB"), M("m1", "alpha")], S, quiet), false, "a '' row pair reordered around a unique row fails");
-    // mirror shape: base m1, toolA(""), toolB("") — the client leads with "" rows.
-    const base2 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")];
-    assert.equal(egressAuthorityProbe(base2, [toolMsg("", "toolA"), M("m1", "alpha"), toolMsg("", "toolB")], S, quiet), false, "leading '' rows ahead of their base position fail");
-    // the fresh-passthrough branch is not a reorder loophole either: a "" row
-    // INSERTED before the echo order consumes occurrence 0, so the following m1
-    // lands behind the cursor => strict fail (append-only echo contract).
-    assert.equal(egressAuthorityProbe(base2, [toolMsg("", "fresh0"), M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")], S, quiet), false, "a '' row inserted ahead of the echo order fails (fresh0 consumes occurrence 0)");
-    // positive control: the same base echoed in order passes (the counter is not
-    // over-strict — duplicate ids alone never fail the probe).
-    assert.equal(egressAuthorityProbe(base, [toolMsg("", "toolA"), M("m1", "alpha"), toolMsg("", "toolB")], S, quiet), true, "in-order echo of the same base passes");
-});
-
-test("egress-lane-io: a flow with duplicate server-issued ids keeps advancing (#opencodeeg flow-freeze)", () => {
-    const H = open();
-    const session = { metadata: {} } as unknown as Session;
-    try {
-        // turn 1 (bootstrap): a conversation whose two tool results carry the
-        // server-issued placeholder id "".
-        const c1 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")];
-        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
-        assert.equal(a1.bootstrapping, true);
-        recordOutcome(H.store, S, a1);
-        // turn 2: the client echoes the two "" tool rows IN ORDER and adds one new
-        // message. The probe must pass, the seam must swap, and the flow must keep
-        // appending. Pre-fix the probe misread the in-order echo as a reorder,
-        // swappedCore stayed null, and the flow froze at the bootstrap rows forever.
-        const c2 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), M("m2", "beta")];
-        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
-        assert.ok(a2.swappedCore !== null, "an in-order echo of duplicate server-issued ids swaps");
-        assert.ok(recordOutcome(H.store, S, a2) !== null, "turn 2 records");
-        assert.ok(a2.swappedCore!.some((m) => m.id === "m2"), "the served core contains this turn's new message");
-        const rows = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
-        assert.ok(rows.n > 4, `the flow advanced past the bootstrap rows (rows: ${rows.n})`);
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
 // #8728 review follow-up (seam level): the opencodeeg steady state is a session
 // that KEEPS ACCUMULATING idless tool results — turn 2's core carries a "" row
 // beyond the recorded occurrence count (the probe's fresh-passthrough branch),
 // and one echoed row differs from the log (the client edited its text). The seam
 // must swap, serve the op-log bytes for the echoed rows, keep the new row's
 // client bytes (no base counterpart in the structural pass), and advance the flow.
-test("egress-lane-io: a NEW '' row beyond the recorded count swaps; echoed '' rows serve the op-log bytes (#opencodeeg)", () => {
-    const H = open();
-    const session = { metadata: {} } as unknown as Session;
-    try {
-        // turn 1 (bootstrap): two idless tool results recorded under "".
-        const c1 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB")];
-        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
-        assert.equal(a1.bootstrapping, true);
-        recordOutcome(H.store, S, a1);
-        const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
-        // turn 2: echo both "" rows IN ORDER and append a THIRD idless tool
-        // result — one occurrence beyond the base count.
-        const c2 = [M("m1", "alpha"), toolMsg("", "toolA"), toolMsg("", "toolB"), toolMsg("", "toolC")];
-        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
-        assert.equal(a2.bootstrapping, false, "a non-empty flow is never bootstrap again");
-        assert.ok(a2.swappedCore !== null, "an echo plus one fresh '' row swaps");
-        assert.ok(recordOutcome(H.store, S, a2) !== null, "turn 2 records");
-        assert.ok(a2.swappedCore!.some((m) => m.text === "toolC"), "the new '' row keeps its client bytes (no base counterpart to swap onto)");
-        // #8856: the op-log bytes carry the record-time citation tag — the
-        // echoed row serves the tagged ledger bytes (toolB = rid 3,
-        // contentType tool-result → classifyType "tool", "toolB" → 2 tokens).
-        assert.ok(a2.swappedCore!.some((m) => m.text === `<acp dir="req" tokens="2" type="tool">m00003</acp>\ntoolB`), "the echoed '' row serves the op-log bytes");
-        const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
-        assert.ok(rowsAfter.n > rowsBefore.n, `the flow advanced past the bootstrap rows (before: ${rowsBefore.n}, after: ${rowsAfter.n})`);
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
-test("egress-lane-io: authority seam records first, then serves the written view (#7439-4, P1-1 regression)", () => {
-    const H = open();
-    const session = { metadata: {} } as unknown as Session;
-    try {
-        const c1 = [M("m1", "alpha"), M("m2", "beta")];
-        // turn 1 (bootstrap): empty flow → client bytes are recorded once
-        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
-        assert.equal(a1.bootstrapping, true, "row-less session is the turn-1 bootstrap");
-        assert.equal(a1.swappedCore, null);
-        assert.ok(recordOutcome(H.store, S, a1) !== null, "a bootstrap turn records the client core");
-        assert.deepEqual(a1.recordCore!.map((m) => m.id), ["m1", "m2"], "core rows only — the system row stays out");
-        assert.equal(a1.recordCore![0].text, "alpha");
-        assert.equal(session.metadata["egressAuthority"], true, "the KDD#23 latch is set on the first armed turn");
-        const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
-        // turn 2 (swapped): unchanged echo + ONE new message — the served
-        // core must already contain this turn's message (record-first), and
-        // the flow must keep appending (pre-fix serve-before-record dropped
-        // it and froze the flow on a zero-op diff)
-        const c2 = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")];
-        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
-        assert.equal(a2.bootstrapping, false, "a non-empty flow is never bootstrap again");
-        assert.ok(a2.swappedCore !== null, "a healthy flow with a passing probe swaps");
-        assert.ok(recordOutcome(H.store, S, a2) !== null, "turn 2 records");
-        assert.deepEqual(a2.swappedCore!.map((m) => m.id), ["m1", "m2", "m3"], "the served core contains THIS turn's new message");
-        const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
-        assert.ok(rowsAfter.n > rowsBefore.n, `the flow keeps appending — it is not frozen (before: ${rowsBefore.n}, after: ${rowsAfter.n})`);
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
 // The legacy fallback (serve client bytes, re-attempt next turn) is NON-eg only.
 // rule 0 / owner ruling "eg mode: failure is failure" ("a3 不要回退，eg 模式不能
 // 回退到其他模式") reversed this for eg mode — the eg-side hard-fail is pinned in
 // the next test. The gate is read per-call (knobs.ts egressPlaneGateOn), so each
 // test pins BILI_ROLLOUT_EGRESS_PLANE explicitly and restores it.
-test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (NON-eg path, #3617 both directions)", () => {
-    const savedGate = process.env.BILI_ROLLOUT_EGRESS_PLANE;
-    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0"; // the legacy degrade lives OUTSIDE eg mode
-    const H = open();
-    const session = { metadata: {} } as unknown as Session;
-    try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 });
-        const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
-        void view;
-        // reordered client rows → probe fails → legacy: no swap, no record
-        const a = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m2", "beta"), M("m1", "alpha")], log: quiet, armed: true });
-        assert.equal(a.bootstrapping, false);
-        assert.equal(a.swappedCore, null, "probe failure keeps the client core");
-        assert.equal(a.recordCore, null, "legacy — nothing to record from the seam");
-        const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
-        assert.equal(rowsAfter.n, rowsBefore.n, "the flow did NOT advance on untrusted bytes");
-        // ...and the re-attempt with a well-formed echo DOES swap (gate opens again)
-        const ok = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")], log: quiet, armed: true });
-        assert.ok(ok.swappedCore !== null, "a conforming next turn swaps again");
-    } finally {
-        if (savedGate === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedGate;
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
 // rule 0 / A3: in EG mode the same probe failure is a LOUD fault — the turn
 // fails, the flow is NOT advanced, and we never serve legacy client bytes. No
 // egressFlowUnreadable latch (a probe failure is per-turn; the flow is healthy),
 // so a conforming re-attempt still swaps. Deleting the eg-gate throw in
 // resolveEgressAuthority's probe-fail branch fails this test (it would degrade
 // instead of throwing).
-test("egress-lane-io: probe failure in EG mode is a LOUD fault — no legacy fallback (rule 0 / A3)", () => {
-    const savedGate = process.env.BILI_ROLLOUT_EGRESS_PLANE;
-    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1"; // eg mode: failure is failure
-    const H = open();
-    const session = { metadata: {} } as unknown as Session;
-    try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 });
-        const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
-        void view;
-        // reordered client rows → probe fails → eg mode REFUSES the legacy fallback
-        assert.throws(
-            () => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m2", "beta"), M("m1", "alpha")], log: quiet, armed: true }),
-            EgressAuthorityRejectError,
-            "eg mode never degrades to legacy bytes on a probe failure",
-        );
-        const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
-        assert.equal(rowsAfter.n, rowsBefore.n, "the flow did NOT advance on the failed turn");
-        assert.equal(session.metadata["egressFlowUnreadable"], undefined, "a probe failure is per-turn — NO operator-reset latch (the flow itself is healthy)");
-        // ...and a conforming re-attempt still swaps (the failure was per-turn, not a latch)
-        const ok = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")], log: quiet, armed: true });
-        assert.ok(ok.swappedCore !== null, "a conforming next turn still swaps — no latch was set");
-    } finally {
-        if (savedGate === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedGate;
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
 test("egress-lane-io: no healthy point → hard fail + egressFlowUnreadable latch (ruling 7439-5)", () => {
     const H = open();
     const session = { metadata: {} } as unknown as Session;
@@ -368,12 +157,12 @@ test("egress-lane-io: no healthy point → hard fail + egressFlowUnreadable latc
         void view;
         H.db.prepare(`UPDATE egress_flow SET payload = ? WHERE session_id = ? AND row_type != 'D'`).run('{"x":1}', S);
         H.db.prepare(`DELETE FROM egress_state WHERE session_id = ?`).run(S);
-        assert.throws(() => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha")], log: quiet, armed: true }), EgressAuthorityRejectError, "unreadable flow never degrades to client bytes");
+        assert.throws(() => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha")], log: quiet, armed: true, incrActive: true }), EgressAuthorityRejectError, "unreadable flow never degrades to client bytes");
         assert.equal(session.metadata["egressFlowUnreadable"], true, "the operator-recovery latch is set");
         // #7574: a retry of the latched session fails at once — no replay
         // pass is repeated on every request.
         H.db.prepare(`UPDATE egress_flow SET payload = ? WHERE session_id = ? AND row_type != 'D'`).run('{"x":2}', S);
-        assert.throws(() => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha")], log: quiet, armed: true }), EgressAuthorityRejectError, "a latched session keeps failing until an operator resets the log");
+        assert.throws(() => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha")], log: quiet, armed: true, incrActive: true }), EgressAuthorityRejectError, "a latched session keeps failing until an operator resets the log");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
@@ -386,55 +175,6 @@ test("egress-lane-io: no healthy point → hard fail + egressFlowUnreadable latc
 // not pair with a ledger row. A contiguous suffix reports that index; a pure
 // echo (nothing fresh) and an interleaved insert (no contiguous suffix) report
 // -1, keeping the full pass.
-test("egress-lane-io: the swap reports a contiguous fresh-tail boundary (#9160)", () => {
-    const H = open();
-    const session = { metadata: {} } as unknown as Session;
-    try {
-        // turn 1 (bootstrap): the bootstrap branch carries no boundary.
-        const c1 = [M("m1", "alpha"), M("m2", "beta")];
-        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
-        assert.equal(a1.bootstrapping, true);
-        assert.equal(a1.tailFrom, undefined, "the bootstrap branch carries no boundary");
-        recordOutcome(H.store, S, a1);
-        // turn 2: echo both rows and append a fresh tail — a contiguous suffix.
-        const c2 = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma"), M("m4", "delta")];
-        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
-        assert.ok(a2.swappedCore !== null, "the echo plus a fresh tail swaps");
-        assert.equal(a2.tailFrom, 2, "the boundary is the first unpaired index");
-        recordOutcome(H.store, S, a2);
-        // turn 3: a pure echo — nothing fresh, the full pass stays.
-        const c3 = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma"), M("m4", "delta")];
-        const a3 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c3, log: quiet, armed: true });
-        assert.ok(a3.swappedCore !== null);
-        assert.equal(a3.tailFrom, -1, "a pure echo has no fresh tail");
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
-test("egress-lane-io: an interleaved insert has no contiguous suffix — boundary -1 (#9160)", () => {
-    const H = open();
-    const session = { metadata: {} } as unknown as Session;
-    try {
-        // turn 1 (bootstrap): a user row and a tool row — two structural groups.
-        const c1 = [M("u1", "alpha"), toolMsg("", "toolA")];
-        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
-        assert.equal(a1.bootstrapping, true);
-        recordOutcome(H.store, S, a1);
-        // turn 2: echo u1, INSERT a fresh user row BEFORE the echoed tool row —
-        // the user group exhausts (the insert is unpaired) but the tool group
-        // still pairs after it: no contiguous suffix, the full pass stays.
-        const c2 = [M("u1", "alpha"), M("u2", "beta"), toolMsg("", "toolA")];
-        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
-        assert.ok(a2.swappedCore !== null, "the interleaved echo still swaps (paired slots serve the log bytes)");
-        assert.equal(a2.tailFrom, -1, "a paired row after the first unpaired row means no contiguous suffix");
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
 // #9160: the incremental-pass gate. Every conjunct is load-bearing — the
 // positive direction proves an armed+swapped+contiguous turn is eligible, the
 // negative directions prove each single conjunct flipping it off keeps the full
@@ -456,26 +196,57 @@ test("egress-lane-io: the incremental-pass gate — every conjunct load-bearing,
 // #9160 follow-up: the shared swap-consumption + splice helpers that all four
 // lanes now route through. The swap has three outcomes (no swap / incremental
 // core / full byte-swap); the splice reattaches the untouched ledger seed.
-test("egressSwapConsume: all three branches (#9160)", () => {
-    const seed = M("u1", "seed-1");
-    const tail = M("u2", "tail-2");
-    // (a) no swapped core (null) → not consumed, tail boundary -1.
-    const noSwap = egressSwapConsume({ swappedCore: null, tailFrom: 1, incrActive: false, incrSeedCount: 1, msgs: [seed, tail] });
-    assert.equal(noSwap.consumed, false);
-    assert.equal(noSwap.egTailFrom, -1);
-    assert.equal(noSwap.msgs.length, 2, "msgs echoed unchanged when there is no swap");
-    // (b) incremental core active → msgs kept as-is, boundary = seedCount.
-    const incr = egressSwapConsume({ swappedCore: [seed, tail], tailFrom: undefined, incrActive: true, incrSeedCount: 1, msgs: [seed, tail] });
-    assert.equal(incr.consumed, true);
-    assert.equal(incr.egTailFrom, 1, "the seed prefix length is the tail boundary");
-    assert.equal(incr.msgs.length, 2, "the core is already authoritative — no byte replacement");
-    // (c) full byte-swap → msgs replaced by swappedCore, boundary = tailFrom.
-    const swapped = egressSwapConsume({ swappedCore: [tail], tailFrom: 1, incrActive: false, incrSeedCount: -1, msgs: [seed, tail] });
-    assert.equal(swapped.consumed, true);
-    assert.equal(swapped.egTailFrom, 1);
-    assert.equal(swapped.msgs.length, 1, "the core replaces the bytes on a full swap");
-    assert.equal(swapped.msgs[0].id, "u2", "swappedCore is the consumed core");
-    // tailFrom undefined on a byte-swap degrades to -1 (full pass).
-    const noBoundary = egressSwapConsume({ swappedCore: [tail], tailFrom: undefined, incrActive: false, incrSeedCount: -1, msgs: [seed, tail] });
-    assert.equal(noBoundary.egTailFrom, -1);
+
+// #9289: the incremental arm is the ONLY warm-turn reconciliation. A warm turn WITH
+// the incremental arm (the client echoed a rid anchor) serves the ledger-seeded core;
+// a warm turn WITHOUT it (a full resend carrying no anchor, against a non-empty ledger)
+// is a loud rule-0 failure. The pairing/passthrough fallback that re-admitted folded
+// content as fresh rows is gone.
+test("egress-lane-io: warm turn WITH the incremental arm serves the ledger-seeded core (no swap, #9289)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 });
+        const core = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")];
+        const out = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: core as unknown as BiliMessage[], log: quiet, armed: true, incrActive: true });
+        assert.equal(out.bootstrapping, false, "a non-empty flow is never bootstrap");
+        assert.ok(out.base.length > 0, "the ledger view is returned as base");
+        assert.equal(out.recordCore, core, "the incremental core passes through for recording (recordCore is a null-gate only)");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+test("egress-lane-io: warm turn WITHOUT the incremental arm (full resend, non-empty ledger) fails LOUD — no pairing/passthrough fallback (#9289, rule 0)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 });
+        const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
+        assert.throws(
+            () => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha"), M("m2", "beta")] as unknown as BiliMessage[], log: quiet, armed: true, incrActive: false }),
+            IncrementalResendError,
+            "a full resend with no rid anchor against a non-empty ledger is a loud rule-0 failure",
+        );
+        const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
+        assert.equal(rowsAfter.n, rowsBefore.n, "the failed turn does not advance the flow");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+test("egress-lane-io: cold start (empty ledger) boots — the client core is recorded once (#9289)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        const core = [M("m1", "alpha"), M("m2", "beta")];
+        const out = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: core as unknown as BiliMessage[], log: quiet, armed: true, incrActive: false });
+        assert.equal(out.bootstrapping, true, "an empty ledger is the turn-1 bootstrap");
+        assert.equal(out.recordCore, core, "the client core is recorded on bootstrap");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
 });

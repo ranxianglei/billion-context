@@ -10,7 +10,6 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressFork, egressStateRead, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { egressPointFork } from "../src/storage/egress-block.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
-import { biliStructKeys, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 
 const quiet = () => {};
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
@@ -67,30 +66,6 @@ function readFlow(db: Db, sessionId: string) {
 // leading tag off to compare the semantic content, and pin that the tag
 // declares the row's OWN ledger rid (the owner's assertion, applied to the
 // served bytes).
-function splitLeadingTag(text: string): { ref: string | null; rest: string } {
-    const m = /^\x3cacp\b[^>]*>([^\x3c]*)\x3c\/acp>\n?/.exec(text);
-    return m ? { ref: m[1], rest: text.slice(m[0].length) } : { ref: null, rest: text };
-}
-
-function callRow(rows: EgressViewRow[]) {
-    return rows.find((row) => {
-        try {
-            const value = JSON.parse(row.bytes) as { role?: string; contentType?: string; toolCallId?: string };
-            return value.role === "assistant" && value.contentType === "tool-call" && value.toolCallId === "call_c2";
-        } catch {
-            return false;
-        }
-    });
-}
-
-function deletesCovering(rows: ReturnType<typeof readFlow>, rid: number) {
-    return rows.filter((row) => {
-        if (row.row_type !== "D") return false;
-        const range = JSON.parse(row.payload) as { start: number; end: number };
-        return rid >= range.start && rid <= range.end;
-    });
-}
-
 function recordTurn(store: EgressOpLogStore, sessionId: string, conversation: BiliMessage[], systemText = "sys") {
     return recordEgressTurn({
         store,
@@ -108,108 +83,14 @@ function recordTurn(store: EgressOpLogStore, sessionId: string, conversation: Bi
 // tests pin the same contract through the production call itself: the
 // outcome's recordCore IS the conversation, an empty base means undefined
 // prev, recordCore null means the lane skips the record entirely.
-function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean } = {}) {
-    if (outcome.recordCore === null) return null;
-    return recordEgressTurnSafely(store, sessionId, {
-        prev: outcome.base.length > 0 ? outcome.base : undefined,
-        baseSeq: outcome.baseSeq,
-        conversation: outcome.recordCore,
-        systemText: "sys",
-        log: quiet,
-        armed: true,
-        ...flags,
-    });
-}
-
-
-test("#8351 order A: a renumbered compress call keeps its own ledger row", () => {
-    const H = open();
-    const sessionId = "issue8351-a";
-    const session = { metadata: {} } as unknown as Session;
-    const t = incidentTurns();
-    try {
-        const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [t.user, t.reasoning, t.text, t.call, t.receipt], log: quiet, armed: true });
-        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null);
-
-        const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [t.user, t.renumberedText, t.renumberedCall, t.receipt], log: quiet, armed: true });
-        assert.ok(next.swappedCore !== null);
-        const servedCall = next.swappedCore.find((message) => message.toolCallId === "call_c2" && message.role === "assistant");
-        assert.ok(servedCall, "the compress call survives the swap");
-        const servedTag = splitLeadingTag(servedCall.text ?? "");
-        assert.equal(servedTag.rest, "CALL", "the call is not replaced by the adjacent text row");
-        assert.equal(servedCall.id, "m2#p2", "the served call keeps its original ledger part identity");
-        assert.ok(recordOutcome(H.store, sessionId, next) !== null);
-
-        const rows = readState(H.db, sessionId);
-        const storedCall = callRow(rows);
-        assert.ok(storedCall, "the compress call remains in the materialized ledger");
-        assert.equal(typeof storedCall.rid, "number");
-        assert.equal(servedTag.ref, null, "#8856 exemption: the tool-call row's text IS its wire arguments (kernel wire parsers emit `arguments: m.text`) — never tagged; every OTHER row type carries a tag declaring its own rid");
-        assert.deepEqual(deletesCovering(readFlow(H.db, sessionId), storedCall.rid!), [], "no D op retires the compress call");
-        assert.equal(rows.filter((row) => row.role === "tool").length, 1, "the receipt remains paired with its call");
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
-
-test("#8351 order B: trimming reasoning then renumbering does not orphan the receipt", () => {
-    const H = open();
-    const sessionId = "issue8351-b";
-    const session = { metadata: {} } as unknown as Session;
-    const t = incidentTurns();
-    try {
-        const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [t.user, t.reasoning, t.text, t.call, t.receipt], log: quiet, armed: true });
-        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null);
-
-        const trimmed = resolveEgressAuthority({ session, st: H.store, sessionId, core: [t.user, t.text, t.call, t.receipt], log: quiet, armed: true });
-        assert.ok(recordOutcome(H.store, sessionId, trimmed) !== null);
-
-        const renumbered = resolveEgressAuthority({ session, st: H.store, sessionId, core: [t.user, t.renumberedText, t.renumberedCall, t.receipt], log: quiet, armed: true });
-        assert.ok(renumbered.swappedCore !== null);
-        const servedCall = renumbered.swappedCore.find((message) => message.toolCallId === "call_c2" && message.role === "assistant");
-        assert.ok(servedCall);
-        const servedTag = splitLeadingTag(servedCall.text ?? "");
-        assert.equal(servedTag.rest, "CALL");
-        assert.ok(recordOutcome(H.store, sessionId, renumbered) !== null);
-
-        const rows = readState(H.db, sessionId);
-        const storedCall = callRow(rows);
-        assert.ok(storedCall, "the compress call survives both transitions");
-        assert.equal(typeof storedCall.rid, "number");
-        assert.equal(servedTag.ref, null, "#8856 exemption: the tool-call row's text IS its wire arguments (kernel wire parsers emit `arguments: m.text`) — never tagged; every OTHER row type carries a tag declaring its own rid");
-        assert.deepEqual(deletesCovering(readFlow(H.db, sessionId), storedCall.rid!), [], "the call rid is never deleted");
-        assert.equal(rows.filter((row) => row.role === "tool").length, 1);
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
 
 // #9013: the ledger-side pairing (egressStructKeys, keyed on row.msgid) is
-// RETIRED — the diff binds by rid alone. The #8351 structural-identity
-// guarantee now lives entirely in the swap layer's biliStructKeys (the only
-// structural pairing left), so this test pins it there, on wire messages.
-test("#8351 structural keys ignore part ordinals but preserve single-vs-split shape", () => {
-    const before = [
-        message("m2", "assistant", "reasoning", "THINKING"),
-        message("m2#p1", "assistant", "text", "TEXT"),
-        message("m2#p2", "assistant", "tool-call", "CALL", { toolCallId: "call_c2" }),
-    ];
-    const after = [
-        message("m2", "assistant", "text", "TEXT"),
-        message("m2#p1", "assistant", "tool-call", "CALL", { toolCallId: "call_c2" }),
-    ];
-    const beforeKeys = biliStructKeys(before);
-    const afterKeys = biliStructKeys(after);
-    assert.equal(afterKeys[0], beforeKeys[1], "text identity does not depend on the removed reasoning part");
-    assert.equal(afterKeys[1], beforeKeys[2], "tool identity does not depend on the removed reasoning part");
-
-    const single = biliStructKeys([message("m2", "assistant", "text", "TEXT")]);
-    const split = biliStructKeys([message("m2", "assistant", "text", "TEXT"), message("m2#p1", "assistant", "text", "TEXT")]);
-    assert.notEqual(single[0], split[0], "a one-row element becoming parts remains a structural change");
-});
-
+// RETIRED — the diff binds by rid alone.
+// #9289: the swap layer's structural pairing (biliStructKeys) is gone too —
+// resolveEgressAuthority no longer reconciles a client resend at all (the
+// anchor-based incremental arm is the sole warm-turn reconciliation; rule 0).
+// There is no structural pairing left anywhere; identity is rid-based end to
+// end. The tests below pin the flow-type column (I/U/D) the diff side owns.
 test("#8351 flow type is populated for I, U and single-type D", () => {
     const H = open();
     const sessionId = "issue8351-types";

@@ -503,10 +503,14 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
  */
 // #9013 (2026-12-21): egressStructKeys — the msgid-keyed STRUCTURAL pairing
 // identity — is RETIRED. The diff side pairs by rid alone (the rid IS the
-// identity); the swap layer's biliStructKeys (src/server/egress-lane-io.ts)
-// is the only structural pairing left, for serving fresh client bytes onto
-// rebuilt ledger rows. Its #8351 guarantees (toolCallId family split,
-// single-vs-split shape) live on there.
+// identity).
+// #9289 (2026-12-24): the swap layer's structural pairing (biliStructKeys,
+// src/server/egress-lane-io.ts) is GONE too — resolveEgressAuthority no
+// longer pairs/reconciles a client resend at all (the anchor-based
+// incremental arm is the sole warm-turn reconciliation; rule 0 forbids the
+// pairing fallback). Identity is rid-based end to end. The #8351 guarantees
+// (toolCallId family split, single-vs-split shape) had no surviving home
+// after that removal — there is no structural pairing left anywhere.
 
 export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
@@ -542,10 +546,9 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // declared rid and masked a missing identity. A row binds only by the rid
     // its tag declares (the binding pass below); a row that declares no rid
     // does not bind — it enters fresh (I) and its prev counterpart retires (D).
-    // #9013: egressStructKeys is RETIRED — the diff side pairs by rid alone;
-    // the swap layer's biliStructKeys (egress-lane-io.ts) is the only
-    // structural pairing left, for serving fresh client bytes onto rebuilt
-    // ledger rows.
+    // #9013: egressStructKeys is RETIRED — the diff side pairs by rid alone.
+    // #9289: the swap layer's biliStructKeys is gone too — identity is
+    // rid-based end to end (see the #9013/#9289 note above diffEgressView).
     //
     // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
     // that declares NO row identities (no next row carries a rid tag) retires
