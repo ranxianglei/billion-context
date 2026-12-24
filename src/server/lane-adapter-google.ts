@@ -49,7 +49,8 @@ function appendGoogleNudge(contents: GoogleContent[], text: string, model?: stri
 export const googleLaneAdapter: WireLaneAdapter = {
     protocol: "google",
     dialect: "function",
-    clampPath: "generationConfig.maxOutputTokens",
+    // google never clamped its outgoing output budget (no clampOutgoingOutput call
+    // in the original prepare-google) — no clampOutput hook.
     imageReserveWire: "google",
 
     renderStrategy() {

@@ -16,7 +16,6 @@
 
 import type http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts, RenderStrategy } from "acp-kernel";
-import type { OutputBudgetField } from "./budget.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
 import type { RawStripCounts } from "../marker/engine.js";
@@ -37,8 +36,12 @@ export interface WireLaneAdapter {
      *  responses also honors the compaction-trigger passthrough — each lane
      *  computes its own. */
     renderStrategy(): RenderStrategy;
-    /** dotted path clampOutgoingOutput writes the output ceiling to. */
-    readonly clampPath: OutputBudgetField;
+    /** Output-budget clamp for the rebuilt body, when the lane clamps at all.
+     *  google and anthropic do NOT clamp their outgoing body (byte-stable
+     *  passthrough — their originals never called clampOutgoingOutput); openai
+     *  (dynamic max_completion_tokens|max_tokens) and responses (max_output_tokens)
+     *  do. Absent → runLane skips the clamp entirely. */
+    clampOutput?(a: ClampOutputCtx): void;
     /** imageReserveFor's wire argument. */
     readonly imageReserveWire: string;
     /** ACP-tag dialect token ("function" for google; the other lanes differ). */
@@ -264,6 +267,27 @@ export interface LanePreparedExtra {
     msgidModeHeaders?: Record<string, string>;
 }
 
+/** Context for the optional per-lane output-budget clamp (clampOutput hook). */
+export interface ClampOutputCtx {
+    rebuilt: Record<string, unknown>;
+    req: http.IncomingMessage;
+    parsed: unknown;
+    opts: ProxyOptions;
+    config: Config;
+    session: Session;
+    /** lane-specific system text the clamp prices (openaiSystemText / responses systemParts join / outboundSystem). */
+    systemText: string;
+    toolsOut: unknown;
+    processedMessages: CoreMessage[];
+    nativeWindow: number;
+    upstreamOrigin: string | undefined;
+    /** openai/responses billing upstream (billingUpstream ?? upstreamOrigin); absent for google/anthropic. */
+    billingUpstream?: string;
+    model: string | undefined;
+    sessionId: string;
+    log: (level: string, msg: string) => void;
+}
+
 /** The arguments every prepare-<wire> entry point receives (identical across lanes). */
 export interface LaneArgs {
     parsed: unknown;
@@ -281,6 +305,8 @@ export interface LaneArgs {
     stream: boolean;
     visibilityMarkers: boolean;
     upstreamOrigin: string;
+    /** openai/responses billing upstream (billingUpstream ?? upstreamOrigin); absent for google/anthropic. */
+    billingUpstream?: string;
     req: http.IncomingMessage;
     decide?: DecideConfig;
     isReprepare: boolean;

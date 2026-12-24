@@ -8,8 +8,7 @@ import type { ProxyOptions } from "../config.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
-import { currentCalibrationFactor } from "../util.js";
-import { effectiveTokenCount, imageReserveFor, resolveKnownOutputCeiling, runNudgeDecision } from "../server.js";
+import { effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
@@ -28,7 +27,7 @@ import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generatio
 import { reconcileSystemAnchor } from "../system-anchor.js";
 import { logRawStripCounts, markerArtifactCount } from "../marker/engine.js";
 import { egressPlaneGateOn } from "../knobs.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
+import { countSystemAndToolsTokens } from "./budget.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
@@ -441,7 +440,11 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     const rebuilt = adapter.buildBody({ parsed, contents, tools: toolsOut, system: systemOut });
     // #9114: strip the proxy-injected session-id carrier the real upstream doesn't know.
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
-    clampOutgoingOutput(rebuilt, adapter.clampPath, { systemText: clientSystem, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, adapter.imageReserveWire as "anthropic" | "openai" | "responses" | "google", rebuilt, opts, upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed, opts.routes, upstreamOrigin, opts.sessionHeader, model) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+    // Output-budget clamp is per-lane: google/anthropic never clamped their outgoing
+    // body, openai/responses do (with lane-specific budget fields + billing upstream).
+    if (adapter.clampOutput) {
+        adapter.clampOutput({ rebuilt: rebuilt as Record<string, unknown>, req, parsed, opts, config, session, systemText: outboundSystem ?? clientSystem, toolsOut, processedMessages, nativeWindow, upstreamOrigin, billingUpstream: a.billingUpstream, model, sessionId, log });
+    }
     // #532 / #1933 F1 + #2407: billed-caliber stats (title-gen side requests skip).
     if (adapter.recordStats) {
         adapter.recordStats({ sessionId, processedMessages, originalMessages, systemOut, outboundSystem, toolsOut, rebuilt, opts, upstreamOrigin, isTitleGen, incomingMsgIds, session, model });
