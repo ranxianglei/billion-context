@@ -196,6 +196,14 @@ test("#9214 bootstrap sequence: create bootstraps the ledger, a delta-only conti
         // pass a length-only check. The T2 delta is the single user "next question".
         assert.ok(t2msgs.some((m) => JSON.stringify(m).includes("next question")),
             `T2 outbound must carry the client's delta message; got ${JSON.stringify(t2msgs)}`);
+        // #9214: the message-threads API fixes `system` AND `tools` at thread
+        // creation — a continue must NOT carry either (upstream rejects with
+        // thread_unsupported_request: system / : tools). Pin the strip so a
+        // regression is caught in CI without a real stateful upstream.
+        assert.ok(!("system" in t2),
+            `T2 continue must not carry system (fixed at create); keys=${JSON.stringify(Object.keys(t2))}`);
+        assert.ok(!("tools" in t2),
+            `T2 continue must not carry tools (fixed at create); keys=${JSON.stringify(Object.keys(t2))}`);
     } finally {
         await h.close();
     }

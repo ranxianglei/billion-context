@@ -302,9 +302,19 @@ const anthropicAdapter: WireLaneAdapter = {
         // continue + the recorded tail) comes from the orchestrator; a non-threads
         // turn leaves the client's own `thread` field (if any) in `...src`.
         if (threads !== undefined) {
-            body.thread = threads.mode === "continue"
-                ? { type: "continue", previous_message_id: threads.previousMessageId }
-                : { type: "create" };
+            if (threads.mode === "continue") {
+                body.thread = { type: "continue", previous_message_id: threads.previousMessageId };
+                // #9214: the Anthropic message-threads API fixes `system` AND `tools`
+                // at thread creation — a continue carries ONLY the delta messages
+                // (upstream rejects a continue carrying either with
+                // `thread_unsupported_request: system` / `: tools`). The thread already
+                // holds the system + tool surface from its create turn, so strip bili's
+                // assembled system and injected tools from a continue.
+                delete body.system;
+                delete body.tools;
+            } else {
+                body.thread = { type: "create" };
+            }
         }
         return body;
     },
