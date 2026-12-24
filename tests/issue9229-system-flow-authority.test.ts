@@ -22,7 +22,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";
 import { recordEgressTurnSafely } from "../src/server/egress-lane-io.ts";
-import { readSystemFromLedger } from "../src/server/core-pipeline.ts";
+import { readSystemFromLedger, seedClientSystemFromFlow } from "../src/server/core-pipeline.ts";
 import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
 
@@ -100,11 +100,26 @@ test("#9229 rid 0 is never retired: a no-system turn leaves the prior head (guar
     });
     // Next turn the client sends NO system (systemText empty). The rid-0 row is
     // a positional carrier that is never retired, so the view still carries
-    // HEAD_A. readSystemFromLedger alone WOULD return it; the lane-run
-    // clientSystem guard is what stops the stale head reaching the render.
+    // HEAD_A. readSystemFromLedger alone WOULD return it; the
+    // seedClientSystemFromFlow guard is what stops the stale head reaching the
+    // render (the lane calls clientSystem = seedClientSystemFromFlow(read, cs)).
     const recorded = recordEgressTurnSafely(store, "s4", {
         prev: undefined, baseSeq: 0, conversation: [msg("u2", "user", "q2")], systemText: "", log: quiet, armed: true,
     });
     assert.equal(systemRow(recorded)?.bytes, "HEAD_A", "stale head persists in the table (rid 0 never retired)");
-    assert.equal(readSystemFromLedger(recorded), "HEAD_A", "read leg alone returns the stale head — the caller must guard on clientSystem");
+    const staleHead = readSystemFromLedger(recorded);
+    assert.equal(staleHead, "HEAD_A", "read leg alone returns the stale head");
+    assert.equal(seedClientSystemFromFlow(staleHead, ""), "", "guard blocks resurrection: an empty client head wins over the stale table head");
+});
+
+test("#9229 seedClientSystemFromFlow: the table is authority only when this turn booked a head", () => {
+    // Table head + client head → the table wins (flow table is the sole authority).
+    assert.equal(seedClientSystemFromFlow("TABLE_HEAD", "CLIENT_HEAD"), "TABLE_HEAD");
+    // Stale table head + EMPTY client head (client dropped its system) → the
+    // guard blocks resurrection; the render must not see the stale carry-over.
+    assert.equal(seedClientSystemFromFlow("STALE_TABLE_HEAD", ""), "");
+    // No table read (title-gen / egress plane off / no system row) → keep client.
+    assert.equal(seedClientSystemFromFlow(null, "CLIENT_HEAD"), "CLIENT_HEAD");
+    // No table read + empty client → empty.
+    assert.equal(seedClientSystemFromFlow(null, ""), "");
 });

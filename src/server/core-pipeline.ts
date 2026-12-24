@@ -199,6 +199,21 @@ export function readSystemFromLedger(recorded: EgressViewRow[] | null): string |
     return row.bytes;
 }
 
+/** #9229 READ-leg seeding decision — which system head the outbound render uses.
+ *  The flow table is the SOLE AUTHORITY, but only when THIS turn booked a head:
+ *  the rid-0 system row is a positional carrier that is NEVER retired
+ *  (upsertEgressRows emits no D for it), so when the client drops its system the
+ *  row still holds the previous turn's text. Returning the table head only for a
+ *  non-empty client head keeps a stale carry-over from reaching the wire (and
+ *  desyncing the compress-loop re-request, which reads this same clientSystem
+ *  value). Extracted as a pure function so the guard is unit-pinnable: the
+ *  lane-level e2e cannot reach it, because an egress-incremental turn that drops
+ *  the system 500s on a frozen-rid rewrite before the render ever runs. */
+export function seedClientSystemFromFlow(flowSystem: string | null, clientSystem: string): string {
+    if (flowSystem !== null && clientSystem !== "") return flowSystem;
+    return clientSystem;
+}
+
 // ---------------------------------------------------------------------------
 // 2b. Native-compaction detection — the dsh (#2432) and codex (#2372/#4521)
 //     "the client compacted its own history under us" detectors, extracted

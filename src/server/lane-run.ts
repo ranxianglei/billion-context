@@ -48,7 +48,7 @@ import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSw
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
-import { makeEgressDeferHandler, readSystemFromLedger, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
+import { makeEgressDeferHandler, readSystemFromLedger, recordEgressLaneTurn, seedClientSystemFromFlow, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
@@ -256,15 +256,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
 
         // #9229 READ leg: the flow table is the SOLE AUTHORITY for the outbound
         // system — read the system row back and render from it, not the client
-        // bytes the lane happens to hold. The rid-0 system row is a positional
-        // carrier that is NEVER retired (upsertEgressRows emits no D for it), so
-        // when the client drops its system this turn the row still holds the
-        // previous turn's text. Trust the table only when THIS turn booked a head
-        // (clientSystem non-empty); otherwise resurrecting the carry-over would
-        // put a stale system on the wire AND desync the compress-loop re-request,
-        // which reads this same clientSystem value (one turn, two systems).
-        const flowSystem = readSystemFromLedger(recorded);
-        if (flowSystem !== null && clientSystem !== "") clientSystem = flowSystem;
+        // bytes the lane happens to hold. The guard against resurrecting a stale
+        // rid-0 carry-over lives in seedClientSystemFromFlow (unit-pinned; the
+        // lane e2e cannot reach it — a system-dropping turn 500s on frozen-rid).
+        clientSystem = seedClientSystemFromFlow(readSystemFromLedger(recorded), clientSystem);
 
         // System assembly — protocol-agnostic shared sysParts spine.
         sysParts = [];
