@@ -68,6 +68,7 @@ import { isSeparatorCoreShaped, separatorCoreProvenance } from "./server/respons
 // truncation latch, not on this byte-shape proof — see storage/egress-record.ts.)
 import { RENDER_TAG_RE, TRUNCATION_LINE_RE, isTruncatedTwinText } from "./truncation-twin.js";
 const CHAIN_TAG_PREFIX = "\x3cbili-chain ";
+const RESCALE_NOTE_RE = /\n?\[bili\] image downscaled [^\n]*/g;
 const SUMMARY_MARKER = "[Compressed conversation section]";
 // #4401: plugin-lane folds (KDD#7/#1567) ride their summary in the client's own
 // re-sent compress pair — while that pair rides, stripKernelSummaries removes
@@ -177,7 +178,7 @@ function normText(m: CoreMessage): string {
   // #1634, dead ref-close #2862 …) so an echo shape one side legitimately
   // removed can never read as a mid-history rewrite. RENDER_TAG_RE stays as
   // a belt for the kernel's canonical render form.
-  return normalizeEchoArtifacts((m.text ?? "").replace(RENDER_TAG_RE, "")).trim();
+  return normalizeEchoArtifacts((m.text ?? "").replace(RENDER_TAG_RE, "").replace(RESCALE_NOTE_RE, "")).trim();
 }
 
 function isReasoning(m: CoreMessage): boolean {
@@ -557,6 +558,14 @@ export function judgeInboundOutbound(
     return -1;
   };
   const coveredIds = opts.coveredIds;
+  let coveredToolCallIds: Set<string> | undefined;
+  if (coveredIds && coveredIds.size > 0) {
+    for (const m of entry) {
+      if (m.toolCallId && coveredIds.has(m.id)) {
+        (coveredToolCallIds ??= new Set()).add(m.toolCallId);
+      }
+    }
+  }
   const violations: Violation[] = [];
   let matched = 0;
   let total = 0;
@@ -679,7 +688,7 @@ export function judgeInboundOutbound(
         // drop. Gated on `folded`: no carrier in the exit means the fold left no
         // evidence at all, and that anomaly must stay red. Consumes nothing on the
         // exit side (j stays put — the cell has no outbound twin to resume after).
-        if (folded && coveredIds?.has(e.id)) {
+        if (folded && (coveredIds?.has(e.id) || (e.toolCallId !== undefined && coveredToolCallIds?.has(e.toolCallId)))) {
           covered++;
           continue;
         }
