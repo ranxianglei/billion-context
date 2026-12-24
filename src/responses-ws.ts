@@ -663,7 +663,7 @@ function errorFrame(code: string, message: string, status = 400): string {
     return JSON.stringify({ type: "error", status, error: { type: "invalid_request_error", code, message } });
 }
 
-class ResponsesWsResponse extends http.ServerResponse {
+export class ResponsesWsResponse extends http.ServerResponse {
     private ended = false;
     private sent = false;
     private buffer = "";
@@ -760,8 +760,10 @@ class ResponsesWsResponse extends http.ServerResponse {
             }
         }
         this.ended = true;
+        this.buffer = "";
         this.emit("finish");
         if (!this.destroyed) this.emit("close");
+        this.removeAllListeners();
         const cb = typeof chunk === "function" ? chunk : typeof encoding === "function" ? encoding : callback;
         if (typeof cb === "function") cb();
         return this;
