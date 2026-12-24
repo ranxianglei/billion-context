@@ -16,8 +16,8 @@
  *      fields (model/system/systemInstruction/…) are unchanged.
  *   P2 idempotence + input non-mutation — two builds deep-equal; the input
  *      core array and its messages are untouched.
- *   P3 notes stability — appending notes only appends elements at the tail
- *      (prefix from the no-notes build survives elementwise).
+ *   P3 growth stability — every adjacent growth pair keeps the earlier
+ *      payload an elementwise prefix of the later (drop-last carve-out).
  *   P4 round-trip sanity — a follow-up user message after a tool round keeps
  *      the earlier tool call/result elements verbatim (non-vacuity for
  *      tool-bearing shapes; guards against future "smart" merges).
@@ -183,7 +183,6 @@ describe("verif: adapter wire stability (buildRequest append/idempotence)", () =
         assertDropLastPrefix(payloadOf(built[a]), payloadOf(built[a + 1]), `${name} grow ${a + 1}->${a + 2}`);
       }
     });
-
   }
 
   it("all: P4 non-vacuity — payload is non-empty and tool rounds survive verbatim", () => {

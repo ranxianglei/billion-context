@@ -2263,6 +2263,14 @@ export type Prepared = {
      *  openai hoist (0.0.37). The fold space no longer carries it, so every
      *  rebuilt payload and compress-loop round must re-inject it. */
     openaiSystemText?: string;
+    /** #9229: the flow table's system row text booked for this turn — the
+     *  assembled outbound system, rendered AS-IS to the wire. When defined,
+     *  the compress-loop round-2 rebuild renders THIS text instead of
+     *  re-assembling the head, so the main request and every fold round emit
+     *  byte-identical system elements (#6922 seam parity). Undefined = no
+     *  booked row (egress off / title-gen / record gate) => round-2 keeps the
+     *  legacy assembly. */
+    flowSystem?: string;
     /** The route's resolved model — read off the body on most wires, off the
      *  URL path where the body carries none (Gemini, and Anthropic-on-Vertex
      *  whose `publishers/anthropic/models/<model>:rawPredict` path is the only

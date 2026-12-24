@@ -193,7 +193,7 @@ function openaiCachedTokens(u: Record<string, unknown>): number | null {
     return null;
 }
 
-export function createOpenaiAdapter(requestBody: Record<string, unknown>, clientSystem?: string, absorbName?: string, errorShape: "protocol" | "completion" = "protocol"): CompressLoopAdapter {
+export function createOpenaiAdapter(requestBody: Record<string, unknown>, clientSystem?: string, absorbName?: string, errorShape: "protocol" | "completion" = "protocol", flowSystem?: string): CompressLoopAdapter {
     const model = (requestBody.model as string) ?? "unknown";
     // OpenAI clients opt into the trailing usage frame with
     // stream_options.include_usage. bili forces the upstream option on for its
@@ -288,7 +288,12 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             // mid system/developer cores re-emit verbatim (rawOpenaiMessage
             // sidecar) and must match the prepare lane byte-for-byte.
             const messages = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(coreMessages, (m) => isRenderedSummaryMessage(m))));
-            const withSys = injectOpenaiSystem(messages, [clientSystem, systemPrompt].filter((p): p is string => typeof p === "string" && p.length > 0));
+            // #9229: flow-table authority — when the lane booked a system row,
+            // round-2 renders that exact text (byte-identical to the steady
+            // wire's head — #6922 seam parity); legacy assembly otherwise.
+            const withSys = injectOpenaiSystem(messages, flowSystem !== undefined
+                ? [flowSystem]
+                : [clientSystem, systemPrompt].filter((p): p is string => typeof p === "string" && p.length > 0));
             return { ...body, messages: withSys };
         },
 

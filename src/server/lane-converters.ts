@@ -301,12 +301,13 @@ const anthropicAdapter: WireLaneAdapter = {
         // outbound is a replayable-asset violation worth one warn per episode.
         warnAnthropicThinkingPairs((src.messages ?? []) as unknown[], messages, a.log, a.session.id);
         // #9229: flow-table authority — when the booked view carries the system
-        // row, its text IS the outbound head, rendered as-is and shaped like
-        // the client's original system (an array head stays an array, carrying
-        // the first block's cache_control). Without a booked row the legacy
-        // path applies: the client's head rides byte-exact (an array stays an
-        // array — never flattened, never mutated); bili's parts append as a
-        // trailing block.
+        // row, its text IS the outbound head, rendered as-is. The table holds
+        // ONE flat string, so a client array head collapses to a single text
+        // block carrying the FIRST client cache_control (later blocks'
+        // breakpoints are not preserved — inherent to "render what the table
+        // says"). Without a booked row the legacy path applies: the client's
+        // head rides byte-exact (an array stays an array — never flattened,
+        // never mutated); bili's parts append as a trailing block.
         let system: AnthropicRequestBody["system"];
         if (a.flowSystem !== undefined) {
             system = buildSystem(a.flowSystem, src.system);

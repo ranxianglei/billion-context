@@ -1,5 +1,5 @@
 import type { CoreMessage } from "acp-kernel";
-import { coreToAnthropic, type AnthropicRequestBody } from "acp-kernel/wire";
+import { buildSystem, coreToAnthropic, type AnthropicRequestBody } from "acp-kernel/wire";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
 import { appendSystemText, declaredInclusiveFromUsage, lastIterationContext } from "../util.js";
 import { stampAnthropicSystemCacheControl } from "./cache-control.js";
@@ -131,7 +131,7 @@ function buildTextDeltaEvent(index: number, text: string): Buffer {
     );
 }
 
-export function createAnthropicAdapter(requestBody: Record<string, unknown>, originalSystem?: AnthropicRequestBody["system"], errorShape: "protocol" | "completion" = "protocol", cacheMarks?: Map<string, { type: "ephemeral" }>, clientCacheControls?: Map<string, unknown>, absorbArmed?: boolean): CompressLoopAdapter {
+export function createAnthropicAdapter(requestBody: Record<string, unknown>, originalSystem?: AnthropicRequestBody["system"], errorShape: "protocol" | "completion" = "protocol", cacheMarks?: Map<string, { type: "ephemeral" }>, clientCacheControls?: Map<string, unknown>, absorbArmed?: boolean, flowSystem?: string): CompressLoopAdapter {
     const model = (requestBody.model as string) ?? undefined;
     let messageId: string | undefined;
     let stopSequence: string | null = null;
@@ -275,9 +275,15 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             // can leave adjacent effort directives in — collapse like the
             // steady egress or the rebuild 400s where the main request passed.
             const messages = dedupeAdjacentOutputConfig(coreToAnthropic(coreMessages, cacheMarks ?? clientCacheControls));
-            // #1876: same append-not-merge rebuild as the steady path's
+            // #9229: flow-table authority — when the lane booked a system row,
+            // round-2 renders that exact text shaped like the client's original
+            // system (the same buildSystem the steady toWire uses), so main and
+            // fold round emit byte-identical system elements (#6922 F2 seam).
+            // Legacy (#1876): same append-not-merge rebuild as the steady path's
             // injectSystem — both must emit byte-identical system (F2 seam).
-            const system = originalSystem !== undefined ? appendSystemText(systemPrompt, originalSystem) : systemPrompt;
+            const system = flowSystem !== undefined
+                ? buildSystem(flowSystem, originalSystem)
+                : originalSystem !== undefined ? appendSystemText(systemPrompt, originalSystem) : systemPrompt;
             const stamped = cacheMarks ? stampAnthropicSystemCacheControl(system) : system;
             return { ...body, system: stamped, messages };
         },

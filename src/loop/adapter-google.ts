@@ -467,6 +467,7 @@ export function createGoogleAdapter(
     clientSystem?: string,
     absorbName?: string,
     model?: string,
+    flowSystem?: string,
 ): CompressLoopAdapter {
     // Gemini carries the model in the URL path, not the body, so the server
     // hands it in; the body lookup only covers hand-built requests.
@@ -503,9 +504,14 @@ export function createGoogleAdapter(
             delete rebuilt.model;
             delete rebuilt.stream;
             delete rebuilt.max_tokens;
-            const parts = [clientSystem, systemPrompt]
-                .filter((p): p is string => typeof p === "string" && p.length > 0)
-                .map((text) => ({ text }));
+            // #9229: flow-table authority — a booked system row renders as the
+            // single systemInstruction part the steady wire sent (byte-identical
+            // head across main and fold round, #6922 seam parity).
+            const parts = flowSystem !== undefined
+                ? [{ text: flowSystem }]
+                : [clientSystem, systemPrompt]
+                    .filter((p): p is string => typeof p === "string" && p.length > 0)
+                    .map((text) => ({ text }));
             if (parts.length > 0) rebuilt.systemInstruction = { parts };
             return rebuilt;
         },

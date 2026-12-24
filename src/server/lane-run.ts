@@ -257,18 +257,23 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
 
         // #8312 POST-KERNEL RECORD + SERVE-FROM-LOG. #9174 ruling: ④write → ⑤read → ③render.
         let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
+        const bookedSystem = outboundSystem ?? clientSystem;
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: outboundSystem ?? clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
+                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: bookedSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
                 egressRecordOk = recorded !== null;
             }
         }
         // #9229 flow-authority READ: the booked view's system row IS this
         // turn's outbound system head — the table is the authority (owner
-        // ruling: "flow 表是啥渲染啥"); undefined (no booked row) keeps the
-        // legacy assembly.
-        flowSystem = recorded !== null ? readFlowSystem(recorded) : undefined;
+        // ruling: "flow 表是啥渲染啥"). Trust it ONLY when this turn's write
+        // actually booked a system row: buildEgressViewRows pushes the rid-0
+        // row iff systemText is non-empty, and the diff never retires it —
+        // an empty bookedSystem would leave a STALE prior-turn row in the
+        // replay, and rendering that would resurrect a system the client
+        // dropped. undefined (no booked row) keeps the legacy assembly.
+        flowSystem = recorded !== null && bookedSystem.length > 0 ? readFlowSystem(recorded) : undefined;
         // #9214: a fold re-anchor forces CREATE; defer the flag clear to the
         // res-done commit (the pending handle carries the intent so a failed
         // forward leaves the flag set and the retry re-CREATEs the thread). No
@@ -372,6 +377,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         judgeBaseline,
         protocol: outbound,
         egressPendingHandle: preparedEgressHandle,
+        flowSystem,
         responseExtraHeaders: responseHeaders,
         stream,
         compressInjected: injectTools,

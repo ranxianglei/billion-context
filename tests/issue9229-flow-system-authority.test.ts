@@ -22,6 +22,10 @@
  *   4. recordEgressTurn integration: the table carries the CURRENT outbound
  *      system across turns — SYS-A then a changed SYS-B overwrites rid 0 and
  *      readFlowSystem follows the table (the authority, not the client head).
+ *   5. legacy fallback for openai (parts join) and responses (section join) —
+ *      the pre-#9229 assembly is byte-identical on every wire.
+ *   6. the deferred (#8970) PROJECTED view carries this turn's system row —
+ *      the flow read consumes it exactly like a stamped view.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -161,6 +165,26 @@ test("#9229 legacy fallback: anthropic re-stitches client head + bili parts; goo
     assert.deepEqual(gOut["systemInstruction"], { parts: [{ text: "LEGACY-HEAD" }, { text: "EXTRA-PART" }] });
 });
 
+test("#9229 legacy fallback: openai rides all parts as one system message; responses joins them as sections", () => {
+    const body = { model: "m", messages: [{ role: "user", content: "q" }] };
+    const core = CONVERTERS.openai.toCore(body as never, { egressPlaneOn: false }).msgs;
+    const out = CONVERTERS.openai.toWire(wireArgs({
+        core, parsed: body, clientSystem: "LEGACY-HEAD", systemParts: ["LEGACY-HEAD", "EXTRA-PART"],
+    }));
+    const messages = out["messages"] as Array<{ role: string; content: unknown }>;
+    assert.equal(messages[0]["role"], "system");
+    assert.equal(messages[0]["content"], "LEGACY-HEAD\n\nEXTRA-PART", "the parts join is unchanged");
+
+    const rBody = { model: "m", input: [{ type: "message", role: "user", content: "q" }] };
+    const rCore = CONVERTERS.responses.toCore(rBody as never, { egressPlaneOn: false }).msgs;
+    const rOut = CONVERTERS.responses.toWire(wireArgs({
+        core: rCore, parsed: rBody, clientSystem: "LEGACY-HEAD", systemParts: ["LEGACY-HEAD", "EXTRA-PART"],
+    }));
+    const input = rOut["input"] as Array<{ type: string; role: string; content: unknown }>;
+    assert.equal(input[0]["role"], "developer");
+    assert.equal(input[0]["content"], "LEGACY-HEAD\n\n---\n\nEXTRA-PART", "the section join is unchanged");
+});
+
 // ---------------------------------------------------------------------------
 // 4. recordEgressTurn integration — the table follows the CURRENT outbound system
 // ---------------------------------------------------------------------------
@@ -186,4 +210,20 @@ test("#9229 recordEgressTurn integration: SYS-A then a changed SYS-B — rid 0 i
 
     const view3 = recordEgressTurn({ store: st, sessionId: "sess-9229-no-system", prev: undefined, conversation: [M("m1", "q1")], systemText: "", nowMs: 1000 });
     assert.equal(readFlowSystem(view3), undefined, "no system text → no system row → legacy render");
+});
+
+test("#9229 deferred (#8970) booking: the PROJECTED view carries this turn's system row — the flow read consumes it like a stamped view", { timeout: 60_000 }, () => {
+    const store = new SessionStore({ dir: path.join(dir, "s2"), enabled: true, debounceMs: 15 });
+    _setStoreForTest(store);
+    const st = store.egressOpLogStore()!;
+    assert.ok(st, "unified egress op-log store present");
+    let captured: EgressViewRow[] | undefined;
+    const returned = recordEgressTurn({
+        store: st, sessionId: "sess-9229-deferred", prev: undefined,
+        conversation: [M("m1", "q1")], systemText: "DEFERRED-SYS", nowMs: 1000,
+        deferTo: (batch) => { captured = batch.projected; },
+    });
+    assert.ok(captured !== undefined, "the defer handler received the batch");
+    assert.equal(returned, captured, "the PROJECTED view is returned in place of the stamped view");
+    assert.equal(readFlowSystem(returned), "DEFERRED-SYS", "the projection carries this turn's system row");
 });
