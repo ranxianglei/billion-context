@@ -115,7 +115,7 @@ export function serializeKstateConstants(state: CompressionState): Record<string
  *  from the block log ("还原历史上的一个状态"). The cold rebuild does NOT
  *  read it (constants come from `session_ext`, retired fields stay cleared) —
  *  it is pure history for future inspection / restore tooling. */
-export const KSTATE_RESIDUAL_FIELDS: readonly string[] = [
+const KSTATE_RESIDUAL_FIELDS: readonly string[] = [
     ...KSTATE_SESSION_CONSTANTS,
     ...KSTATE_RETIRED_FIELDS,
 ];

@@ -58,11 +58,14 @@ import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, requestInstanceShutdown } fr
 import { isVersionNewer } from "../update.js";
 import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
-import { adminRelayEnabled, resolveResignSettings } from "../config.js";
+import { adminRelayEnabled, loadConfigFile, resolveResignSettings } from "../config.js";
 import { decodeRequestBody } from "../content-encoding.js";
 import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
+import { INLINE_ORIGIN } from "./inline-origin.js";
+import { installInlineTransport } from "./pi-inline.js";
+import { getInlineEngine } from "./inline-engine-ref.js";
 import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, withTimeout, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
@@ -214,9 +217,19 @@ export function shouldBootstrapNativeDsh(env: NodeJS.ProcessEnv): boolean {
  *  probe first (#983), stamp plugin headers, rewrite raw model URLs like
  *  spawn mode, and fall back to spawning when the attach target is dead
  *  (at startup, #983, or at runtime, #1130). */
-export function planNativeDsh(env: NodeJS.ProcessEnv): { mode: "off" | "attach" | "spawn"; attachOrigin?: string } {
+export function planNativeDsh(env: NodeJS.ProcessEnv, fileInline: boolean | undefined = undefined): { mode: "off" | "attach" | "spawn" | "inline"; attachOrigin?: string } {
     if (env.BILLION_CONTEXT_PLUGIN === "0" || env.BILI_NATIVE_DSH === "0") return { mode: "off" };
     if (env.BILI_PROVIDER_REWRITES !== undefined) return { mode: "off" };
+    // #3278 parity with the pi lane: BILI_DSH_INLINE=1 runs the compression
+    // pipeline IN-PROCESS (inline engine, no proxy process). Same two-layer
+    // resolution as planNativePi/planNativeOpencode: env > config file
+    // (dsh.inline) > default (spawn/attach). An explicit 0/false in either
+    // layer keeps today's attach/spawn ladder; an ANNOUNCED attach target
+    // still outranks the DEFAULT posture, but not an explicit inline choice.
+    const inlineEnv = env.BILI_DSH_INLINE?.trim().toLowerCase();
+    const inlineOff = inlineEnv === "0" || inlineEnv === "false" || inlineEnv === "no" || inlineEnv === "off";
+    const inlineOn = inlineEnv !== undefined && inlineEnv.length > 0 && !inlineOff;
+    if (!inlineOff && (inlineOn || fileInline === true)) return { mode: "inline" };
     const attachOrigin = nativeAttachOrigin(env) ?? proxyEnvOrigin(env);
     if (attachOrigin !== undefined) return { mode: "attach", attachOrigin };
     return { mode: "spawn" };
@@ -246,6 +259,16 @@ type RegisterState = {
 };
 
 const register: RegisterState = { base: undefined, toolsReady: false, dead: false, retryAt: 0, pending: undefined, failStreak: 0, lastRegistrationError: undefined, giveUpSeq: 0 };
+
+// #3278 parity: inline mode binds a pseudo-origin no browser can dial, so the
+// web entry must serve the admin surface itself (relay-shaped snapshot)
+// regardless of security.adminRelay — otherwise the client is handed an
+// unreachable origin. Reset by every activation, set by the inline arm.
+let inlineModeActive = false;
+
+function relaySurfaceActive(): boolean {
+    return inlineModeActive || adminRelayEnabled();
+}
 
 // #3616: generation of the origin plane. Each non-off apply() (and each test
 // reset) establishes a new world; an in-flight verify/spawn flight from an
@@ -344,7 +367,7 @@ async function relayAdminRequest(req: unknown, res: RelayRes): Promise<void> {
     };
     // Fail-closed presentation first: while the gate is off the route answers
     // 404 regardless of proxy state (no state disclosure).
-    if (!adminRelayEnabled()) {
+    if (!relaySurfaceActive()) {
         fail(404, "admin relay disabled");
         return;
     }
@@ -2147,8 +2170,11 @@ async function maybeRecallBeforeSend(ctx: PluginContext, url: string, init: Requ
 }
 
 export async function apply(ctx: PluginContext): Promise<void> {
-    const plan = planNativeDsh(process.env);
+    const plan = planNativeDsh(process.env, loadConfigFile().dsh?.inline);
     if (plan.mode === "off") return;
+    // A fresh activation decides the relay face from scratch (inline may have
+    // been switched off by an env change between lifecycles).
+    inlineModeActive = false;
     // #3616: a fresh activation is a fresh origin world — in-flight recoveries
     // from the previous world are superseded here (their late landings must not
     // write this world's register/state). Off-mode arms nothing and bumps
@@ -2212,7 +2238,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // readCtxTabFace() only needs contextTab/contextTabLabel. Mirrors the
         // /bili/origin route expression below so snapshot ≡ route at any instant.
         const origin = currentOrigin();
-        table.push({ kind: "global", name: "__BILI__", value: withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }) });
+        table.push({ kind: "global", name: "__BILI__", value: withCtxTabFace(origin !== undefined && relaySurfaceActive() ? { origin: null, relay: true } : { origin: origin ?? null }) });
     });
 
     // #2604: follow the host session name (dsh-session-title service). Every
@@ -2249,7 +2275,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             // response URL itself; the loopback origin is useless (and leaky)
             // to a remote browser. #4237: same Context-tab face flags as the
             // snapshot row.
-            const body = JSON.stringify(withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }));
+            const body = JSON.stringify(withCtxTabFace(origin !== undefined && relaySurfaceActive() ? { origin: null, relay: true } : { origin: origin ?? null }));
             res.writeHead(200, { "content-type": "application/json" });
             res.end(body);
         },
@@ -2372,6 +2398,29 @@ export async function apply(ctx: PluginContext): Promise<void> {
         } else {
             state.ready = Promise.resolve(undefined);
         }
+    } else if (plan.mode === "inline") {
+        // #3278 parity with the pi lane: the pseudo-origin is frozen
+        // SYNCHRONOUSLY so readyOrigin() short-circuits per request and no
+        // health probe can target a host that never listens; the fetch link
+        // installed here routes that traffic into the in-process engine. No
+        // proxy process exists, no respawn can ever fire, and tools/acp/panel
+        // calls ride the same in-process pipeline (their absolute INLINE_ORIGIN
+        // URLs are served by the chain link, never by a socket).
+        state.attach = false;
+        inlineModeActive = true;
+        installInlineTransport();
+        state.origin = INLINE_ORIGIN;
+        register.base = INLINE_ORIGIN;
+        state.ready = Promise.resolve(INLINE_ORIGIN);
+        state.respawn = () => Promise.resolve(INLINE_ORIGIN);
+        state.onGiveUp = () => {};
+        // Codex Responses WS lane (#3278 follow-up): the pseudo-origin is never
+        // dialable, so the WS wrapper rewrites to the engine's loopback bridge
+        // instead; a failed bridge settles undefined and that lane degrades
+        // DIRECT while HTTP compression keeps running in-process.
+        state.wsOrigin = (async () => (await getInlineEngine()).wsOrigin)().catch(() => undefined);
+        markNativeHost(process.env, "dsh");
+        persistClientEvent("bili-native-dsh: inline mode — compression runs in-process, no proxy server will be started");
     } else if (process.env.NODE_TEST_CONTEXT === undefined) {
         markNativeHost(process.env, "dsh");
         const start = singleFlight(bootstrap);
