@@ -50,8 +50,7 @@ import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../p
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
-import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
-import { resetThreadTailTracking } from "./thread-tracking.js";
+import { threadsBetaToDecline } from "./threads-lane.js";
 import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
@@ -4022,38 +4021,6 @@ async function handleRequest(
                 // during it are served before the (possibly multi-round)
                 // compression pass starts.
                 await yieldToEventLoop();
-                // [#2926] anthropic Threads lane: prepare mirrored the turn and
-                // may have armed a reforge (mirror estimate crossed the window
-                // on a continue, rollout flag on). Execute it now — one summary
-                // side-call on the client's auth, then swap the continue for a
-                // fresh create. Runs inside the same session lock so no
-                // interleaved turn can race the mirror. Fail-open: on failure
-                // `body` keeps the original continue and the forward proceeds.
-                if (prepared.threadsReforge !== undefined) {
-                    const route0 = route;
-                    // #3569: the side-call must hit the SAME endpoint as the
-                    // main forward — full URL incl. path/query plus the same
-                    // proxy decision. The bare origin 404s on real providers,
-                    // so the fold never completed.
-                    const reforgeTarget = buildForwardTarget(req, opts, route0);
-                    const outcome = await executeThreadsReforge(
-                        prepared.threadsReforge,
-                        session,
-                        req,
-                        reforgeTarget.upstreamUrl,
-                        reforgeTarget.proxyUrl,
-                        parsed as { model?: unknown; stream?: unknown; max_tokens?: unknown; temperature?: unknown; top_p?: unknown; messages?: unknown },
-                        prepared.anthropicBillingBlock,
-                        log,
-                    );
-                    if (outcome.ok && outcome.body !== undefined) {
-                        prepared.body = outcome.body;
-                        // The old thread is dead: no id in it can ever be a
-                        // useful retarget again (#2701 tail tracking).
-                        resetThreadTailTracking(session);
-                    }
-                    prepared.threadsReforge = undefined;
-                }
                 // #2607: prepare just assigned numeric refs to this turn's new
                 // messages (archivable media folds by default) — archive their
                 // pixels before preflight or the model can fold them away.
