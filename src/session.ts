@@ -1669,6 +1669,7 @@ export function acquireInFlight(session: Session): void {
 export function releaseInFlight(session: Session): void {
     if (session.inFlight > 0) session.inFlight--;
     residentWeights.delete(session);
+    if (session.inFlight === 0) getStore().onInFlightReleased(session);
     // Active sessions are pinned. Once a request finishes, discharge its
     // growth before admitting more historical sessions into the cache.
     while (residentBytes() > MAX_RESIDENT_BYTES && evictOldest()) { /* bounded cache */ }
@@ -1835,8 +1836,10 @@ export function findSessionByCanonicalId(canonicalId: string): Session | undefin
 export function snapshotMessages(session: Session, messages: CoreMessage[]): void {
     if (messages.length > 0) {
         session.lastMessages = messages;
+        const wasFolded = session.lastMessagesFolded === true;
         session.lastMessagesFolded = false;
         delete session.metadata.handoffResponse;
+        if (wasFolded) getStore().onRawTailRestored(session);
     }
 }
 
