@@ -31,7 +31,7 @@ function presetDefinition(plugins: unknown[]): { id: string; name?: string; desc
     return { id: "preset-runtime-x", name: "runtime x", description: "desc", order: 7, plugins };
 }
 
-test("#7190: active verdict — flat and group-nested automatic compaction is disabled, siblings and metadata untouched", () => {
+test("#7190: active verdict — flat and group-nested compaction rows get disabled, siblings and metadata untouched", () => {
     try {
         _resetDshCompactionVerdictForTest();
         _resetDshCompactionGateTelemetryForTest();
@@ -43,11 +43,11 @@ test("#7190: active verdict — flat and group-nested automatic compaction is di
         ]);
         const out = disableRuntimePresetCompaction(def) as typeof def;
         assert.equal((out.plugins[0] as { disabled?: boolean }).disabled, undefined);
-        const inner = (out.plugins[0] as { config: Array<{ name?: string; config?: unknown; disabled?: boolean }> }).config;
-        assert.deepEqual(inner[0].config, { auto: false });
+        const inner = (out.plugins[0] as { config: Array<{ name?: string; disabled?: boolean }> }).config;
+        assert.equal(inner[0].disabled, true);
         assert.equal(inner[1].disabled, undefined);
         assert.equal(inner[1].name, OTHER);
-        assert.equal((out.plugins[1] as { disabled?: boolean }).disabled, undefined);
+        assert.equal((out.plugins[1] as { disabled?: boolean }).disabled, true);
         assert.equal((out.plugins[2] as { disabled?: boolean }).disabled, undefined);
         assert.equal(out.id, "preset-runtime-x");
         assert.equal(out.name, "runtime x");
@@ -127,7 +127,7 @@ test("#7190: install wraps register() and is idempotent — no double-wrap on re
         const withoutCompaction = presetDefinition([{ name: OTHER }]);
         void registry.register?.(withCompaction);
         void registry.register?.(withoutCompaction);
-        assert.deepEqual(((seen[0] as typeof withCompaction).plugins[0] as { config?: unknown }).config, { auto: false });
+        assert.equal(((seen[0] as typeof withCompaction).plugins[0] as { disabled?: boolean }).disabled, true);
         assert.equal(seen[1], withoutCompaction, "the untouched definition keeps its identity");
     } finally {
         _resetDshCompactionVerdictForTest();
@@ -287,9 +287,9 @@ test("#7190: telemetry — runtime entries dedup on max rows; the coverage text 
         declareDshCompactionActive();
         // rewrite twice under one id with different row counts (max wins), and a second id
         disableRuntimePresetCompaction(presetDefinition([{ name: BASIC }]));
-        const bigger = { id: "preset-runtime-x", plugins: [{ name: BASIC }, { group: true, config: [{ name: BASIC }] }] };
+        const bigger = { id: "preset-runtime-x", plugins: [{ name: BASIC }, { group: true, config: [{ name: COMPACT }] }] };
         disableRuntimePresetCompaction(bigger);
-        disableRuntimePresetCompaction({ id: "preset-runtime-y", plugins: [{ name: BASIC }] });
+        disableRuntimePresetCompaction({ id: "preset-runtime-y", plugins: [{ name: COMPACT }] });
         const telemetry = dshCompactionGateTelemetry();
         assert.equal(telemetry?.runtimeWrapped, undefined, "the pure function does not claim the wrap itself");
         assert.deepEqual(telemetry?.runtime, [

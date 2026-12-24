@@ -41,18 +41,19 @@ test("#4147: custom preset entries nesting compaction rows are rewritten (group 
         const cfg = {
             plugins: [
                 { name: "@deepseek-ai/dsh-other" },
-                { group: true, config: [{ name: "@deepseek-ai/dsh-compaction-basic", config: { auto: true, maxTokens: 1234 } }] },
+                { group: true, config: [{ name: "@deepseek-ai/dsh-compaction-basic", config: { auto: true } }] },
                 { name: "@deepseek-ai/dsh-command-compact" },
             ],
         };
         const out = mw.call(null, { entry: { options: { name: "preset-general" } } }, () => cfg) as { plugins: Array<Record<string, unknown>> };
         assert.equal(out.plugins[0].disabled, undefined, "unrelated sibling row untouched");
         const group = out.plugins[1] as { config: Array<Record<string, unknown>> };
-        assert.deepEqual(group.config[0].config, { auto: false, maxTokens: 1234 });
-        assert.equal(out.plugins[2].disabled, undefined, "native command remains available");
+        assert.equal(group.config[0].disabled, true, "nested group row disabled");
+        assert.deepEqual(group.config[0].config, { auto: true }, "row config preserved verbatim");
+        assert.equal(out.plugins[2].disabled, true, "top-level command-compact row disabled");
         const t = dshCompactionGateTelemetry();
         assert.ok(t, "telemetry recorded");
-        assert.deepEqual(t!.covered, [{ entry: "preset-general", rows: 1 }]);
+        assert.deepEqual(t!.covered, [{ entry: "preset-general", rows: 2 }]);
         assert.equal(t!.sawFactoryPreset, false, "a custom preset is not the factory entry");
     } finally {
         _resetDshCompactionVerdictForTest();
@@ -101,7 +102,7 @@ test("#3962: telemetry dedups per entry, keeps the max row count, flags the fact
         const mw = middleware();
         const one = { plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] };
         mw.call(null, { entry: { options: { name: "preset-general" } } }, () => one);
-        const two = { plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }, { name: "@deepseek-ai/dsh-compaction-basic" }] };
+        const two = { plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }, { name: "@deepseek-ai/dsh-command-compact" }] };
         mw.call(null, { entry: { options: { name: "preset-general" } } }, () => two);
         const factory = { plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] };
         mw.call(null, { entry: { options: { name: "@deepseek-ai/dsh-agent-preset" } } }, () => factory);
