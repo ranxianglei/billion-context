@@ -46,6 +46,9 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js
 import { resolveLaneDecisions } from "./lane-decisions.js";
 import { CONVERTERS } from "./lane-converters.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { isThreadsBody, ledgerPureAppend } from "./threads-lane.js";
+import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { readThreadTail } from "./thread-tracking.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
@@ -116,6 +119,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let cacheMarks: CacheMarksOutcome | undefined;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    // [#9214] anthropic Threads relay rendering. A threads-continue carries only
+    // the turn's delta; the ledger (egress_flow) is the full history. We assemble
+    // base+delta so the kernel sees the whole view and the record leg is a pure
+    // append, then tell upstream whether this turn CONTINUES the thread (pure
+    // append → send only the delta) or RE-ANCHORS it (fold/edit/bootstrap → send
+    // the whole view as a fresh create). threadsBaseLen/threadsDelta are set in
+    // the authority seam; threadsOutbound is decided after the record leg.
+    const threadsMode = isThreadsBody(parsedIn);
+    let threadsBaseLen = -1;
+    let threadsDelta: BiliMessage[] | null = null;
+    let threadsOutbound: { thread: { type: "create" } | { type: "continue"; previous_message_id: string }; core: BiliMessage[] | null } | undefined;
     try {
         // #8966 egress-plane incremental-resend arm (rid-anchored).
         let incrView: IncrAssembledView | undefined;
@@ -167,7 +181,22 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             const st = getStore().egressOpLogStore();
             if (st) {
                 egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
-                if (egressArmed && egressAuth.swappedCore !== null) {
+                if (threadsMode) {
+                    // [#9214] threads relay: a continue carries only the turn's delta;
+                    // the ledger is the full history. Assemble the base ahead of the
+                    // delta so the kernel's view is whole and the record leg sees a pure
+                    // append. Bootstrap (the create itself) has no base — the client's
+                    // full history is the source, exactly once.
+                    if (!egressAuth.bootstrapping && egressAuth.base.length > 0) {
+                        const baseCore = rebuildCoreFromLog(egressAuth.base);
+                        if (baseCore !== null && baseCore.length > 0) {
+                            threadsDelta = msgs as BiliMessage[];
+                            msgs = [...baseCore, ...msgs];
+                            originalMessages = msgs;
+                            threadsBaseLen = baseCore.length;
+                        }
+                    }
+                } else if (egressArmed && egressAuth.swappedCore !== null) {
                     const swap = egressSwapConsume({ swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom, incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1, msgs });
                     if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; }
                 }
@@ -256,6 +285,30 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (egIncremental && serveSource !== null) processedMessages = serveSource;
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
 
+        // [#9214] threads relay: CONTINUE (pure append → send only this turn's
+        // delta, upstream keeps the thread) vs CREATE (fold / content edit /
+        // bootstrap → re-anchor with the whole view). The ledger is the authority:
+        // the pre-turn base must still be the exact head of the post-turn view, and
+        // upstream must have a live tail to continue from. CONSERVATIVE DEFAULT: any
+        // doubt (no base, no record, base not the exact head, no live tail) → CREATE,
+        // which re-anchors upstream to bili's whole ledger and is always safe.
+        // NOTE(review): a fold is written by the separate compress-time writer
+        // (plugin.ts recordEgressTurn fold:true, prev:undefined), not this per-turn
+        // record leg. VERIFY e2e that a folded turn's `recorded` reflects the base
+        // retirement so the turn right after a fold re-anchors (CREATE) rather than
+        // continuing a stale upstream thread; if not, gate CONTINUE on a fold probe.
+        if (threadsMode) {
+            const tailRef = readThreadTail(session)?.tail;
+            const baseView = egressAuth?.base ?? [];
+            const reAnchor = threadsBaseLen < 0 || recorded === null || !ledgerPureAppend(baseView, recorded) || tailRef === undefined;
+            if (reAnchor) {
+                threadsOutbound = { thread: { type: "create" }, core: null };
+            } else {
+                const tail = processedMessages.length > threadsBaseLen ? processedMessages.slice(threadsBaseLen) : threadsDelta;
+                threadsOutbound = { thread: { type: "continue", previous_message_id: tailRef }, core: (tail ?? []) as BiliMessage[] };
+            }
+        }
+
         // Tools — outbound-protocol-specific construction.
         if (injectTools) {
             toolsOut = outA.buildTools({ tools: parsed.tools, session, absorbBlock: absorbBlock as { toolName?: string } | undefined, absorbActive, rulesActive, ccrOn: ccrEnabled(session), imageRescaleArmed: imageRescaleToolArmed(session), blockOpsActive, toolPrompts: surface?.toolPrompts, externalOn: externalSummaryEnabled(config) });
@@ -311,8 +364,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], systemNotes: sysNotes, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState });
+    const threadsCore = threadsOutbound?.core ?? ((processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[]);
+    const rebuilt = outA.toWire({ core: threadsCore as BiliMessage[], systemNotes: sysNotes, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState });
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
+    if (threadsOutbound) (rebuilt as Record<string, unknown>).thread = threadsOutbound.thread;
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {

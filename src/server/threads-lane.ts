@@ -15,6 +15,8 @@
 // Thread tail bookkeeping (recordThreadTail/readThreadTail/resetThreadTailTracking)
 // lives in thread-tracking.ts and is unchanged.
 
+import type { EgressViewRow } from "../storage/egress-state.js";
+
 /** Does this request body carry an anthropic Threads `thread` field? */
 export function isThreadsBody(parsed: unknown): boolean {
     const thread = (parsed as { thread?: unknown } | null)?.thread;
@@ -33,4 +35,22 @@ export function threadsBetaToDecline(parsed: unknown, betaHeader: string | strin
     if (!biliToolsDeclared || !isThreadsBody(parsed)) return undefined;
     const raw = Array.isArray(betaHeader) ? betaHeader.join(",") : betaHeader ?? "";
     return raw.split(",").map((s) => s.trim()).find((s) => s.startsWith("message-threads-"));
+}
+
+/** [#9214] Is the post-turn ledger a PURE APPEND of the pre-turn ledger?
+ *  Every pre-turn message row (the rid-0 system sentinel excluded) survives at
+ *  the head of the post-turn view with the same rid AND the same bytes; only
+ *  brand-new rows follow. This is the structural form of the "all-I → continue"
+ *  rule: a fold (a D-run retires rows) or a content edit (a U changes bytes)
+ *  breaks the prefix and forces a create re-anchor, because upstream's thread
+ *  no longer matches what bili is about to send. */
+export function ledgerPureAppend(base: readonly EgressViewRow[], next: readonly EgressViewRow[]): boolean {
+    const baseMsgs = base.filter((r) => r.rid !== 0 && r.rid !== undefined);
+    const nextMsgs = next.filter((r) => r.rid !== 0 && r.rid !== undefined);
+    if (nextMsgs.length < baseMsgs.length) return false;
+    for (let i = 0; i < baseMsgs.length; i++) {
+        if (baseMsgs[i].rid !== nextMsgs[i].rid) return false;
+        if (baseMsgs[i].bytes !== nextMsgs[i].bytes) return false;
+    }
+    return true;
 }
