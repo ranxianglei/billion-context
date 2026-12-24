@@ -1889,6 +1889,19 @@ const nudgeNode: PipelineNode = {
 
 const emergencyTruncateNode: PipelineNode = {
   name: "emergency-truncate",
+  // #9235 (owner ruling 2026-12-24): the egress plane never emergency-truncates.
+  // Clips rewrite mid-history bytes — a prefix-cache breaker the #3939 latch
+  // could only stabilize, never undo — and reclaim on this plane is fold's
+  // job (boundary-preserving, ledger-sanctioned). True overflow surfaces
+  // upstream and the host force-refolds (overflowRefold). Non-egress planes
+  // keep the node unchanged. Two levers, one ruling: egressPlaneOn (the main
+  // lane + the fold booking — which also arm the assignRefs tripwires) and
+  // emergencyTruncateDisabled (node-only — for plane feeds not stamped at
+  // source, where arming would #9029-throw: the round-2 re-render).
+  enabled:
+    (_io, ctx) =>
+      ctx.config.egressPlaneOn !== true &&
+      ctx.config.emergencyTruncateDisabled !== true,
   run(io, ctx) {
     const usage =
       ctx.config.modelContextLimit > 0

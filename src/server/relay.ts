@@ -2744,7 +2744,13 @@ async function forwardCapturedInner(
             // rebuild exactly like the steady prepare* paths (hybrid lane on
             // text protocol — it is a function tool there).
             const blockOpsActive = effectiveBlockOpsEnabled(prepared.pluginMode === true, config, opts.compress.blockOps) && opts.compress.injectTool;
-            const loopConfig = ccrLoopConfig(prepared.session, { ...config, absorb: absorbActive ? absorbBlock : undefined, reasoningBlank: prepared.reasoningBlank });
+            // #9235: the round-2 re-render is a plane feed too — but it CANNOT arm
+            // egressPlaneOn: prepared.originalMessages may carry pre-upgrade log
+            // rows without ledgerSeq stamps, and arming would 500 the re-request on
+            // them via the #9029 tripwire. emergencyTruncateDisabled gates the
+            // truncate node ALONE (no clip, no latch replay) without the tripwires;
+            // egMode is the same session-level signal the absorb guard above uses.
+            const loopConfig = ccrLoopConfig(prepared.session, { ...config, absorb: absorbActive ? absorbBlock : undefined, reasoningBlank: prepared.reasoningBlank, emergencyTruncateDisabled: egMode ? true : undefined });
             // Cache-seam: the compress<->absorb join must be byte-identical to
             // the steady prepare* paths. The Responses wire joins its system
             // sections with the "---" divider (see joinResponsesSystemSections,
