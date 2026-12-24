@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
+import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, reasoningBlankRidsFromRefs } from "./server/egress-lane-io.js";
 import { renderAnchorTag } from "./server/egress-anchor.js";
@@ -2947,6 +2948,12 @@ export async function handlePluginTool(
                     // kernel stamps it as ledgerSeq on every re-render — the record
                     // leg then binds the carrier by rid, retiring its msgid lookup.
                     syncCarrierRidsFromLedger(session, foldView);
+                    // #9214: a threads session's ledger was just re-anchored by the
+                    // fold — stamp the re-anchor flag so the next threads-continue
+                    // re-CREATEs (re-uploads the folded view) instead of CONTINUEing a
+                    // stale upstream thread. The relay clears it at the CREATE's
+                    // res-done (handoff-response.ts); a failed forward leaves it set.
+                    getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
                     // #9076: the compress fold retires the ledger row the client's
                     // incremental anchor points at, and the receipt below is the next
                     // thing the client sees — so mint a fresh anchor ON the receipt and
