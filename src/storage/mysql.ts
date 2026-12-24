@@ -41,6 +41,7 @@ import { join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sha256Hex, rewriteArchiveLog, validateExtKey, serializeExtValue, assertKvValueSize } from "./store.js";
 import { egressPlaneGateOn } from "../knobs.js";
+import { trimCacheLedgerLinesInMetadataJson } from "../cache-ledger.js";
 import { identityOfStoredContent } from "./identity.js";
 import type { MessageContentStore } from "acp-kernel";
 import type { StorageBackend, StorageReadView } from "./backend.js";
@@ -2078,6 +2079,13 @@ export class MysqlBackend implements StorageBackend {
             await c.query("DELETE FROM state_fields WHERE session_id = ?", [sessionId]);
             await c.query("DELETE FROM session_ext WHERE session_id = ?", [sessionId]);
             await c.query("UPDATE sessions SET status = 'archived' WHERE session_id = ?", [sessionId]);
+            // #8347: keep cold rows bounded — the archive line above already
+            // captured the FULL row, so trimming the archived row's
+            // cacheLedger.lines is lossless for restore (sqlite twin).
+            const trimmedMeta = trimCacheLedgerLinesInMetadataJson(row.metadataJson);
+            if (trimmedMeta !== null) {
+                await c.query("UPDATE sessions SET metadata_json = ? WHERE session_id = ?", [trimmedMeta, sessionId]);
+            }
             for (const hash of rel) await this.releaseContent(c, hash);
             // #4796 follow-up: scoped collection (see collectZeroRefIn) —
             // the reported count is what THIS archive collected.
