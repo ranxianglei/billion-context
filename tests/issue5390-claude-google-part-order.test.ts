@@ -37,7 +37,6 @@ async function startHarness(fakeUrl: string): Promise<Harness> {
         modelContextLimit: 1_000_000,
         kernelConfig: defaultConfig(1_000_000),
         compress: { injectTool: true, injectNudge: true },
-        stableSystemAnchor: true,
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
         log: false,
@@ -82,7 +81,7 @@ test("#5390 claude-via-google: a user turn carrying a tool response forwards too
     try {
         h = await startHarness(fake.url);
         assert.equal(await sendTurn(h, "issue5392-claude", TURN_1_CONTENTS), 200, "turn 1 baseline completes");
-        // No system instruction ⇒ no anchor notes; tiny session ⇒ nudge idle.
+        // No system instruction ⇒ empty head; tiny session ⇒ nudge idle.
         // Nothing appends — the forwarded shape is the pure rebuild of the
         // client's own [functionResponse, text] order, which a Claude-behind-
         // Google backend REQUIRES (tool_result-first). Pre-fix bili reordered
@@ -134,7 +133,6 @@ test("#5390 claude-via-google: the SAME turn on a non-Claude target still normal
             modelContextLimit: 1_000_000,
             kernelConfig: defaultConfig(1_000_000),
             compress: { injectTool: true, injectNudge: true },
-            stableSystemAnchor: true,
             promptCache: { routing: "auto" },
             sessionHeader: "x-acp-session",
             log: false,

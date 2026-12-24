@@ -569,10 +569,10 @@ function noteCreditedMiss(sessionId: string, decision: string, log: (level: stri
 /**
  * Call ONCE per EVALUATED turn (scan succeeded), AFTER the pipeline ran.
  * `legacyCores` must be this turn's canonical cores over the REAL bytes
- * (originalMessages) and `rawSystemText`/`turnStripCounts` the pre-anchor,
- * full-body values captured by the caller (openaiToCore output BEFORE
- * reconcileSystemAnchor mutates it; the full-body stripRawStage result for
- * legacy turns, or the hit's combined ledger) — together they are the next
+ * (originalMessages) and `rawSystemText`/`turnStripCounts` the full-body
+ * values captured by the caller (the openaiToCore output; the full-body
+ * stripRawStage result for legacy turns, or the hit's combined ledger) —
+ * together they are the next
  * turn's seed truth on both hit (view reuse) and miss (reseed) outcomes.
  * Returns extra success-response headers (the x-bili-pf-seq stamp for client
  * convergence; empty when the breaker holds the lane or nothing was measurable).

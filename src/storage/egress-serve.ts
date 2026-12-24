@@ -26,7 +26,7 @@
  */
 
 import { type BiliMessage } from "acp-kernel/wire";
-import type { EgressViewRow } from "./egress-state.js";
+import { type EgressViewRow } from "./egress-state.js";
 
 const CORE_ROLES = ["system", "developer", "user", "assistant", "tool"] as const;
 
@@ -52,6 +52,22 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
         msgs.push(m as BiliMessage);
     }
     return msgs;
+}
+
+/** #9229 flow-authority READ: the flow table's system row IS the outbound
+ *  system prompt — the table is the authority (owner ruling: "flow 表是啥
+ *  渲染啥"). Matched on the #9013 sentinel — the system row IS rid 0 (the
+ *  U-gate exemptions key on the same sentinel, and op validation only lets
+ *  the system row carry rid 0). The row's bytes ARE the system text
+ *  (EgressViewRow.bytes);
+ *  rebuildCoreFromLog skips system rows because the CORE rebuild is
+ *  message-only, and this is the companion read the wire lanes use for the
+ *  system head. Returns the booked text, or undefined when the view carries
+ *  no system row (empty system / title-gen / record gate off) — the caller
+ *  then renders its legacy assembly. */
+export function readFlowSystem(view: readonly EgressViewRow[]): string | undefined {
+    const row = view.find((r) => r.rid === 0);
+    return row === undefined ? undefined : row.bytes;
 }
 
 /** One materialized core message for a historian reader (export/handoff):

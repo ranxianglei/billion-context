@@ -109,7 +109,6 @@ import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
 import { tcpConnectable } from "./liveness.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { clientCacheControlsFromSidecars } from "./loop/cache-control.js";
-import { reconcileSystemAnchor } from "./system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "./strict-echo.js";
 export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput };
 import { sanitizeResponsesInputIds, dropWhitespaceResponsesMessages, normalizeResponsesMessageItems } from "./loop/adapter-responses.js";
@@ -2265,6 +2264,14 @@ export type Prepared = {
      *  openai hoist (0.0.37). The fold space no longer carries it, so every
      *  rebuilt payload and compress-loop round must re-inject it. */
     openaiSystemText?: string;
+    /** #9229: the flow table's system row text booked for this turn — the
+     *  assembled outbound system, rendered AS-IS to the wire. When defined,
+     *  the compress-loop round-2 rebuild renders THIS text instead of
+     *  re-assembling the head, so the main request and every fold round emit
+     *  byte-identical system elements (#6922 seam parity). Undefined = no
+     *  booked row (egress off / title-gen / record gate) => round-2 keeps the
+     *  legacy assembly. */
+    flowSystem?: string;
     /** The route's resolved model — read off the body on most wires, off the
      *  URL path where the body carries none (Gemini, and Anthropic-on-Vertex
      *  whose `publishers/anthropic/models/<model>:rawPredict` path is the only
@@ -2276,10 +2283,6 @@ export type Prepared = {
      *  rebuild `systemInstruction` and to synthesize chunks on every compress
      *  loop round. */
     google?: { system?: string; model?: string };
-    /** #1085: stable-system-anchor update notes for this turn — re-injected
-     *  as trailing user messages so compress-loop rounds see the same
-     *  updated-instructions context the main request did. */
-    systemNotes?: string[];
     nudge?: NudgeDecision;
     /** #3004: post-gate delivery fact for this round's armed nudge — what
      * ACTUALLY reached the payload, not the pre-gate intent. The model-decided

@@ -1246,13 +1246,6 @@ export type ProxyOptions = {
      *  chainContentDetection (inbound body-detection is also default OFF); the
      *  x-bili-hop passthrough is unaffected either way. */
     chainEgressStamp?: boolean;
-    /** #1085: freeze the client's head-system text into a per-session sticky
-     *  anchor and append detected changes to the conversation as trailing
-     *  notes, keeping the forwarded prefix byte-stable for the provider's
-     *  prefix cache when instruction files (AGENTS.md & co.) change mid-
-     *  session. Default OFF; enable with env BILI_STABLE_SYSTEM_ANCHOR=1 or
-     *  `stableSystemAnchor: true` in the config file (env wins). */
-     stableSystemAnchor?: boolean;
  };
 
 /** #2028/#3651/#3723: dsh client-lane settings namespace. The former
@@ -1744,6 +1737,13 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         loggerLog("warn", "[acp-config] env BILI_ALLOW_DSH_COMPACTION was removed (#3651, superseding #2028) — ignored; dsh native compaction is now refused unconditionally by the wire guard");
     }
 
+    // #9229: BILI_STABLE_SYSTEM_ANCHOR no longer exists — surface a stale value
+    // once instead of silently ignoring it (§7.3 honest output).
+    if (env.BILI_STABLE_SYSTEM_ANCHOR !== undefined && !removedStableSystemAnchorEnvWarned) {
+        removedStableSystemAnchorEnvWarned = true;
+        loggerLog("warn", "[acp-config] env BILI_STABLE_SYSTEM_ANCHOR was removed (#9229) — ignored; the flow table's system row is now the sole outbound system render authority");
+    }
+
     // --- Source 2: env vars (highest priority) ---
     const port = parseInt(env.ACP_PORT ?? env.PORT ?? `${fileConfig.port ?? 8787}`, 10);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -1899,7 +1899,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         resumeInheritance: (env.BILI_RESUME_INHERITANCE ?? (fileConfig.resumeInheritance === false ? "0" : "1")) !== "0",
         chainContentDetection: (env.BILI_CHAIN_CONTENT ?? (fileConfig.chainContentDetection === true ? "1" : "0")) !== "0",
         chainEgressStamp: (env.BILI_CHAIN_STAMP ?? (fileConfig.chainEgressStamp === true ? "1" : "0")) !== "0",
-        stableSystemAnchor: (env.BILI_STABLE_SYSTEM_ANCHOR ?? (fileConfig.stableSystemAnchor === true ? "1" : "0")) !== "0",
         // #6003 phase 2: file-only (not one of the six env categories); parsed +
         // validated here so a malformed entry warns once at boot instead of at
         // first request. Absent → [] → every call site short-circuits (no-op).
@@ -2173,9 +2172,6 @@ type FileConfig = {
      *  BILI_CHAIN_STAMP=1 wins over the file). Independent of
      *  chainContentDetection. */
     chainEgressStamp?: boolean;
-    /** Set `true` to enable the sticky head-system anchor (#1085, default
-     *  OFF; env BILI_STABLE_SYSTEM_ANCHOR wins). */
-    stableSystemAnchor?: boolean;
     /** dsh client-lane settings — see {@link DshFileSettings}. The former
      *  `allowDshCompaction` escape hatch was removed (#3651); the one live key
      *  is `authoredCompaction` (#3723/#3901). Leftover removed keys stay
@@ -2630,7 +2626,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "upstreamProxy", "upstreamProxyMode",
     "logFile", "compress", "promptCache", "mitm", "maskHosts",
     "subagentSplit", "personaSplit", "forkAdoption", "affinitySimhash", "resumeInheritance",
-    "chainContentDetection", "chainEgressStamp", "stableSystemAnchor",
+    "chainContentDetection", "chainEgressStamp",
     "rollout",
     "dsh",
     "compat", "imageBilling", "imageTokenCap", "claude", "native", "resign",
@@ -2676,13 +2672,14 @@ const COMPRESS_SETTING_FIELDS = new Set([
 const seenUnknownTopLevelKeySignatures = new Set<string>();
 
 export function warnUnknownTopLevelKeys(obj: Record<string, unknown>): void {
-    // #3651: the removed top-level allowDshCompaction key gets its own deprecation
-    // note (warnRemovedDshAllowKey) — exclude it here so it isn't named twice.
+    // #3651/#9229: the removed top-level keys (allowDshCompaction,
+    // stableSystemAnchor) get their own deprecation notes — exclude them here
+    // so they aren't named twice.
     // #6132: the experimental fold-point relocation keys were REMOVED entirely
     // (v1 #5471 + unreleased v2 #5949) — they parse nowhere and are inert at
     // every level. Named here (not in the generic unknown-key warning) with
     // the removal reason, like allowDshCompaction (#3651).
-    const unknown = Object.keys(obj).filter((key) => !KNOWN_TOP_LEVEL_KEYS.has(key) && key !== "allowDshCompaction" && !(INERT_REMOVED_COMPRESS_KEYS as readonly string[]).includes(key));
+    const unknown = Object.keys(obj).filter((key) => !KNOWN_TOP_LEVEL_KEYS.has(key) && key !== "allowDshCompaction" && key !== "stableSystemAnchor" && !(INERT_REMOVED_COMPRESS_KEYS as readonly string[]).includes(key));
     if (unknown.length === 0) return;
     const signature = [...unknown].sort().join("\u0000");
     if (seenUnknownTopLevelKeySignatures.has(signature)) return;
@@ -2753,6 +2750,7 @@ export function loadConfigFile(): FileConfig {
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             const obj = parsed as Record<string, unknown>;
             warnRemovedDshAllowKey(obj);
+            warnRemovedStableSystemAnchor(obj);
             warnUnknownTopLevelKeys(obj);
             warnInertResignPassthrough(obj);
             warnInertStripImages(obj);
@@ -2825,6 +2823,21 @@ function warnRemovedDshAllowKey(obj: Record<string, unknown>): void {
     if (sig === "" || sig === removedDshAllowKeySignature) return;
     removedDshAllowKeySignature = sig;
     loggerLog("warn", `[acp-config] ${hits.join(", ")} was removed (#3651, superseding #2028) — value(s) ignored: dsh native compaction is now refused unconditionally by the wire guard on every lane. Delete it from your config to silence this.`);
+}
+
+// #9229: the stable-system anchor wire patch is GONE — the flow table's
+// system row is the sole outbound render authority (「flow 表是啥渲染啥」).
+// Old top-level keys are IGNORED (never relocated or rewritten, §7.3) and
+// named once per process, like the #3651 removal.
+let removedStableSystemAnchorWarned = false;
+let removedStableSystemAnchorEnvWarned = false;
+function warnRemovedStableSystemAnchor(obj: Record<string, unknown>): void {
+    if (removedStableSystemAnchorWarned) return;
+    if (!Object.prototype.hasOwnProperty.call(obj, "stableSystemAnchor")) return;
+    const v = obj.stableSystemAnchor;
+    if (v === null || v === undefined) return;
+    removedStableSystemAnchorWarned = true;
+    loggerLog("warn", `[acp-config] top-level "stableSystemAnchor" was removed (#9229) — value ignored: the flow table's system row is now the sole outbound system render authority; the stable-system-anchor wire patch no longer exists. Delete it from your config to silence this.`);
 }
 /** File shape of ONE scheme's `resign` block (see FileConfig.resign). */
 interface ResignFileSettings {

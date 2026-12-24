@@ -137,7 +137,6 @@ billion-context/
 │   ├── chain-checkpoint.ts       # Chain-checkpoint digest match / stale verdict split (#1421)
 │   ├── store.ts                  # Content retrieval store (CCR) + per-request policy stamping
 │   ├── rules-feature.ts          # Model-owned session rules opt-in (#1399)
-│   ├── system-anchor.ts          # Stable system anchor fingerprint (volatile-head guard)
 │   ├── subagent-sessions.ts      # opencode sub-agent dispatch session keying (#1702)
 │   ├── tool-pair-order.ts        # Responses tool pair-order repair for strict backends (#766)
 │   ├── tool-ring.ts              # Zero-injection session identity witness ring (#1685)

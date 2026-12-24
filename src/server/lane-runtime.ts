@@ -78,11 +78,12 @@ export interface CacheMarksOutcome {
  *  the lane only places it (google merges the trailing user turn, the rest append). */
 export interface ToWireArgs {
     core: BiliMessage[];
-    /** System anchor notes (#1876): the anchor-rewritten outbound system head
-     *  produced this turn — the lane places them (anthropic: user messages
-     *  before the trailing run; openai/responses: trailing user messages;
-     *  google: merged into the trailing user turn). */
-    systemNotes: string[];
+    /** #9229 flow-authority: the flow table's system row as booked this turn
+     *  (the outbound system text). Defined ⇒ the lane renders it as the whole
+     *  system head — the table is the authority, nothing is re-stitched.
+     *  Undefined ⇒ no booked system row (egress off / title-gen / record
+     *  gate): the lane renders its legacy client-head assembly. */
+    flowSystem?: string;
     /** #1637/#6861: cache-control mark outcome (anthropic only). Undefined
      *  when the lane manages no marks or the kernel pass failed (the body
      *  forwards unchanged — no marks, no stamping). */
@@ -176,7 +177,6 @@ export interface LanePreparedExtra {
     compressInjected: boolean;
     pluginMode: boolean;
     laneDecisions: LaneDecisions;
-    systemNotes: string[];
     renderStrategy: RenderStrategy;
     clientSystem: string;
     model: string | undefined;

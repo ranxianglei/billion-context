@@ -362,18 +362,6 @@ entries:
     desc_ja: "送信時にモデル可視の <bili-chain/> チェックポイントキャリアを発行します（オフ：モデルはこれを幻覚入力として扱い、トークンを消費します）。"
     site_en: "<code>chainEgressStamp</code> — model-visible stamp on egress messages (off; burns tokens)."
     site_zh: "<code>chainEgressStamp</code> —— 在出口消息上打模型可见的标记（默认关；消耗 token）。"
-  - key: stableSystemAnchor
-    type: boolean
-    default: "false"
-    env: BILI_STABLE_SYSTEM_ANCHOR
-    group: behavior
-    id: tt.anchor
-    site_group: beh
-    desc_en: "Best-effort wire-layer prefix-cache anchor: re-sends the first-seen head system bytes even when the client changes them (plain-proxy lanes only)."
-    desc_zh: "线路层尽力而为的前缀缓存锚点：客户端改动头部 system 时仍重发首次见到的字节（仅纯代理通道）。"
-    desc_ja: "ベストエフォートのワイヤーレイヤープレフィックスキャッシュアンカー：クライアントが変更した場合でも、最初に確認されたヘッドシステムバイトを再送信します（プレーンプロキシレーンのみ）。"
-    site_en: "<code>stableSystemAnchor</code> — best-effort wire-layer prefix-cache anchor (off; plain-proxy lanes)."
-    site_zh: "<code>stableSystemAnchor</code> —— 线路层尽力而为的前缀缓存锚点（默认关；纯代理通道）。"
   - key: compat
     type: "{ roles?, dropFields?, streamErrorShape?, noCacheControl?, keepResponseId? }"
     default: "{} (disabled)"

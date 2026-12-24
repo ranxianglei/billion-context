@@ -105,7 +105,7 @@ async function drainAnthropic(first: string, attempts: string[], id: string, err
             ctx,
             ANTHROPIC_BODY,
             { url: "http://mock", headers: {} },
-            createAnthropicAdapter(ANTHROPIC_BODY, undefined, undefined, errorShape),
+            createAnthropicAdapter(ANTHROPIC_BODY, undefined, errorShape),
             buildCompressSystemPrompt(),
         )) {
             chunks.push(c);
