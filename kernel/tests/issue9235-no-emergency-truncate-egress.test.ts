@@ -57,9 +57,8 @@ test("pin: egress plane ON — a 96% turn clips nothing and latches nothing", ()
     tokenCount: 96_000,
     renderTags: "none",
   });
-  // The plane renders the rid acp tag onto stamped rows (standard #9160
-  // rendering); what must NOT happen is a clip: the full body survives and no
-  // truncation marker appears.
+  // renderTags is "none" here — nothing is re-rendered; what must NOT happen
+  // is a clip: the full body survives and no truncation marker appears.
   const body2 = t1.messages.find((m) => m.id === "raw-big")!.text!;
   assert.ok(body2.includes(BIG), "the egress plane never clips message bytes");
   assert.ok(!body2.includes("[truncated for context space]"), "no truncation marker on the plane");
