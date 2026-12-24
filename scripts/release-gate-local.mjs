@@ -63,6 +63,9 @@
 //   GATE_TURN_TIMEOUT_MS  default 300000
 //   GATE_VERDACCIO        default http://127.0.0.1:4873
 //   GATE_VERDACCIO_NPMRC  path to an .npmrc with a publish token (Lane U)
+//   GATE_PRIMARY_KEY      default "gate-local" — bearer for the primary model
+//                         endpoint (keyed public APIs; local keyless sglang
+//                         ignores it). Feeds BILI_GATE_KEY + the inference probe.
 //   GATE_SMALL_WINDOW     bili-side route window the session is shrunk to
 //                         mid-run, default 16384 (corpus is read at
 //                         GATE_BIG_WINDOW first — see Lane A comment in main())
@@ -141,7 +144,12 @@ async function probeHttp(url, ms = 5000) {
   const t = setTimeout(() => ac.abort(), ms);
   try {
     const res = await fetch(url, { signal: ac.signal });
-    return { ok: res.ok, why: res.ok ? "" : `HTTP ${res.status}` };
+    // Reachability, not health: ANY HTTP response proves the endpoint is up —
+    // keyed public APIs answer 401 (some gateways 404) on /v1/models without
+    // a bearer, and that must not read as "service down". Only network
+    // errors/timeouts mean down; real inference capability is proven by
+    // inferenceProbe below (which carries the GATE_PRIMARY_KEY bearer).
+    return { ok: res.status > 0, why: res.ok ? "" : `HTTP ${res.status}` };
   } catch (e) {
     const aborted = e?.name === "AbortError" || e?.cause?.name === "AbortError";
     const code = e?.code || e?.cause?.code || e?.cause?.errors?.[0]?.code || "";
@@ -208,7 +216,7 @@ const G = {
   bigWindow: Number(env("GATE_BIG_WINDOW", 262144)),
   corpusTokens: Number(env("GATE_CORPUS_TOKENS", 9000)),
   keep: !!arg("keep"),
-  skip: String(arg("skip", "")).split(",").filter(Boolean),
+  skip: String(arg("skip", "")).split(",").map((s) => s.trim()).filter(Boolean),
   withUpdate: !!arg("with-update"),
   // Egress op-log plane validation (ruling 7439; the retired #5874 snapBase
   // v2 plane's successor — `storage.snapBase` left the config surface in
@@ -222,6 +230,15 @@ const G = {
   // survives the model switch). Off = byte-identical to the old gate.
   turnAligned: process.argv.includes("--turn-aligned"),
 };
+
+// --skip tokens are validated here, not at consumption sites: a typo'd token
+// ("bb") would silently match nothing and run the lane the operator meant to
+// skip — the same silent-skip family this script's preflight now refuses.
+for (const tok of G.skip) {
+  if (!["a", "b", "u"].includes(tok)) {
+    throw new Error(`invalid --skip token "${tok}" — expected a|b|u (comma-separated); an unvalidated token would silently gate nothing`);
+  }
+}
 
 const results = [];
 let proxyChild = null;
@@ -245,7 +262,7 @@ async function inferenceProbe(baseUrl, model, budgetMs) {
     const timer = setTimeout(() => ac.abort(), budgetMs);
     const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", authorization: `Bearer ${env("GATE_PRIMARY_KEY", "gate-local")}` },
       body: JSON.stringify({ model: single, messages: [{ role: "user", content: "Reply with the single word OK." }], max_tokens: 8, temperature: 0 }),
       signal: ac.signal,
     });
@@ -253,14 +270,12 @@ async function inferenceProbe(baseUrl, model, budgetMs) {
     const body = await res.text();
     if (!res.ok) {
       const why = `HTTP ${res.status} after ${Date.now() - t}ms (body: ${body.slice(0, 200)})`;
-      warn(`inference probe failed: ${why}`);
       return { ok: false, why };
     }
     log(`inference probe ok: model=${single} ${Date.now() - t}ms`);
     return { ok: true, why: "" };
   } catch (e) {
     const why = `${e?.message ?? e} after ${Date.now() - t}ms`;
-    warn(`inference probe FAILED: ${why}`);
     return { ok: false, why };
   }
 }
@@ -388,15 +403,23 @@ async function main() {
   const relayOk = rl.ok;
   const verdaccioOk = vd.ok;
   log(`lanes available: dsh=${dshOk} sglang=${sglangOk} relay=${relayOk} verdaccio=${verdaccioOk}`);
+  const probeNotes = [
+    sg.ok && sg.why ? `sglang returned ${sg.why}` : "",
+    rl.ok && rl.why ? `relay returned ${rl.why}` : "",
+    vd.ok && vd.why ? `verdaccio returned ${vd.why}` : "",
+  ].filter(Boolean);
+  if (probeNotes.length) log(`probe notes: ${probeNotes.join("; ")} (endpoint alive — keyed gateways answer 401 without a bearer)`);
   // Dead prerequisites are ENVIRONMENT failures, never silent skips: a lane
   // runs only when its prerequisites are alive, or the operator explicitly
   // passed --skip. A stale GATE_* default (e.g. a retired port) fails loudly
   // here with the exact URL and reason, instead of half-running a gate that
   // would otherwise read as a full pass.
-  if (!dshOk) throw new Error(`Lane A prerequisite missing: dsh CLI not runnable (${G.dshBin} --help failed). Install dsh or point GATE_DSH_BIN at it.`);
+  if (!dshOk) throw new Error(`Lane A prerequisite missing: dsh CLI not runnable (${G.dshBin} --help failed). Install dsh or point GATE_DSH_BIN at it — dsh hosts the proxy for every lane, so --skip does not bypass this.`);
   if (!sglangOk) throw new Error(`Lane A prerequisite missing: model endpoint ${G.sglangUrl}/v1/models unreachable (${sg.why}). The GATE_SGLANG_URL default may be stale — check the live model service, then set GATE_SGLANG_URL (and GATE_SGLANG_MODEL to an id it serves) before gating.`);
   if (!relayOk && !G.skip.includes("b")) throw new Error(`Lane B prerequisite missing: relay ${G.relayUrl} unreachable (${rl.why}). Start the relay, set GATE_RELAY_URL, or pass --skip b explicitly to gate without Lane B.`);
   if (!verdaccioOk && G.withUpdate && !G.skip.includes("u")) throw new Error(`Lane U prerequisite missing: verdaccio ${G.verdaccio} unreachable (${vd.why}). --with-update was requested — start verdaccio, set GATE_VERDACCIO, or pass --skip u explicitly.`);
+  const npmrcMissing = !G.verdaccioNpmrc ? "GATE_VERDACCIO_NPMRC is not set" : `${G.verdaccioNpmrc} not found`;
+  if (G.withUpdate && !G.skip.includes("u") && (!G.verdaccioNpmrc || !fs.existsSync(G.verdaccioNpmrc))) throw new Error(`Lane U prerequisite missing: ${npmrcMissing} — --with-update publishes the candidate through the registry under test; point GATE_VERDACCIO_NPMRC at an .npmrc with a publish token for that registry (or pass --skip u explicitly).`);
 
   // Liveness alone lies (#5904 forensics): /v1/models returns 200 while the
   // scheduler is drowning in runaway generations or the GPU is degraded —
@@ -407,7 +430,7 @@ async function main() {
   // 12-minute run; a probe miss is an ENVIRONMENT failure, not a product red.
   const probeBudget = Number(env("GATE_PREFLIGHT_BUDGET_MS", 30000)) || 30000;
   const probe = await inferenceProbe(G.sglangUrl, G.sglangModel, probeBudget);
-  if (!probe.ok) throw new Error(`model endpoint is alive (/v1/models ok) but a trivial completion failed within ${probeBudget}ms: ${probe.why}. The environment is degraded — or GATE_SGLANG_MODEL (${G.sglangModel}) does not match an id this endpoint serves. Fix it before gating; do NOT read this as a product regression.`);
+  if (!probe.ok) throw new Error(`model endpoint is alive (/v1/models ok) but a trivial completion failed (budget ${probeBudget}ms): ${probe.why}. The environment is degraded — or GATE_SGLANG_MODEL (${G.sglangModel}) does not match an id this endpoint serves. Fix it before gating; do NOT read this as a product regression.`);
 
   // ---- 1. hermetic environment --------------------------------------------
   for (const d of ["dsh-home/profiles", "work", "sessions", "xdg/state", "xdg/cache", "xdg/data"]) {
@@ -451,7 +474,7 @@ async function main() {
     ACP_LOG_FILE: "",
     BILI_PROVIDER_REWRITES: "",
     PI_PROVIDER: "",
-    BILI_GATE_KEY: "gate-local",
+    BILI_GATE_KEY: env("GATE_PRIMARY_KEY", "gate-local"),
     ZHIPUAI_GATE_KEY: G.relayKey,
     // #5904: bound phase-1 (request sent → first response byte) of the proxy's
     // upstream summary calls. The incident wedge — sglang accepting the request
@@ -842,7 +865,7 @@ async function main() {
         record("B", "forked fold recalls BOTH generations (S07 from parent block + S40 from new fold)", has(recallFinal, CODEWORDS[6]) && has(recallFinal, CODEWORDS[39]), `final="${recallFinal.trim().slice(0, 90)}"`);
       }
     } else if (!relayOk && G.skip.includes("b")) {
-      log(`\n-- Lane B: SKIPPED (relay ${G.relayUrl} unreachable; --skip b given explicitly)`);
+      log(`\n-- Lane B: SKIPPED (relay ${G.relayUrl} unreachable; --skip b)`);
     }
 
     // ================= Lane E: retired (#8994) =============================
@@ -855,7 +878,7 @@ async function main() {
 
     // ================= Lane U: update-lane probe ============================
     if (G.withUpdate && G.skip.includes("u") && !verdaccioOk) {
-      log(`\n-- Lane U: SKIPPED (verdaccio ${G.verdaccio} unreachable; --skip u given explicitly)`);
+      log(`\n-- Lane U: SKIPPED (verdaccio ${G.verdaccio} unreachable; --skip u)`);
     }
     if (G.withUpdate && !G.skip.includes("u")) {
       // Preflight fails fast on a dead registry unless --skip u was given,
@@ -881,7 +904,7 @@ async function main() {
             }
           }
         } else {
-          warn("GATE_VERDACCIO_NPMRC missing — skipping publish (assuming the version is already on the registry)");
+          throw new Error("GATE_VERDACCIO_NPMRC is not set or its file is missing — Lane U cannot publish the candidate; refusing to assume the version is already on the registry (preflight rejects this unless --skip u)");
         }
         const managedRe = /managed by dsh.*skipping in-place self-update/;
         const vEsc = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

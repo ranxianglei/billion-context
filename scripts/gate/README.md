@@ -106,11 +106,13 @@ every `/gate-tools/*` lane script is byte-identical to this working tree
 
 ## Image notes
 
-- **Keyed-API shims**: `patch-gate.mjs` guards-patches
-  `scripts/release-gate-local.mjs` inside the container so the primary lane
-  can carry a bearer key and probes treat any HTTP response as "up" (401/404
-  from keyed gateways must not abort the lane). If the repo script drifts from
-  the patcher's guarded patterns the build step fails loudly.
+- **Keyed-API support**: current `scripts/release-gate-local.mjs` carries it
+  natively (`GATE_PRIMARY_KEY` bearer + reachability probes that treat any
+  HTTP response — 401/404 included — as "endpoint alive"), so
+  `patch-gate.mjs` detects the native wiring and applies nothing. For older
+  revisions it guards-patches the shims in instead; every patch is strict —
+  pattern missing AND replacement missing means the script drifted and the
+  build step fails loudly, never runs half-shimmed.
 - **verdaccio runs inside the container** (Lanes U/I/X): zero host
   dependencies, ephemeral storage per run, internal port that cannot collide
   with any host registry.
