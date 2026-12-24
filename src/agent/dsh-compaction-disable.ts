@@ -45,10 +45,28 @@
 // call: the #7062 refusal storm, the #7178 model-switch dead-end, and the
 // #7169 landed-checkpoint rebase clobber are all that engine firing.
 
-/** DSH backend whose automatic listener would compete with ACP. */
+/** The two dsh packages whose backends must not instantiate while bili owns the lane. */
 const DSH_COMPACTION_BASIC_PACKAGE = "@deepseek-ai/dsh-compaction-basic";
+const DSH_COMMAND_COMPACT_PACKAGE = "@deepseek-ai/dsh-command-compact";
 /** The agent-preset entry whose resolved config carries the plugin rows. */
 const DSH_AGENT_PRESET_PACKAGE = "@deepseek-ai/dsh-agent-preset";
+
+/**
+ * The owner-gated switch for dsh's NATIVE manual compaction (split out of
+ * #8957 at the owner's direction, 2026-12-24). Default OFF = the historical
+ * lane behavior: command-compact stands down (both patch carriers + this
+ * overlay) and every compaction-shaped call is refused by the wire guard
+ * (#1729). Truthy — anything but an explicit 0/false/no/off — restores the
+ * native `/compact` command and lets the host's explicit manual summarize call
+ * reach the provider through the guard. Read at every policy decision
+ * (carriers, overlay, plugin bypass), never cached, so a host restart picks up
+ * the new value everywhere.
+ */
+export function nativeCompactionEnabled(env: Record<string, string | undefined> = process.env): boolean {
+    const v = env.BILI_DSH_NATIVE_COMPACTION?.trim().toLowerCase();
+    if (v === undefined || v.length === 0) return false;
+    return !(v === "0" || v === "false" || v === "no" || v === "off");
+}
 /** Gate service name referenced by the preset `inject:` entries in
  *  dsh.bundle.patch.yml and the launcher overlay patch. A preset cannot
  *  register until this service is provided, so the middleware below is
@@ -198,34 +216,45 @@ export function compactionCoverageText(telemetry: DshCompactionGateTelemetry | n
 
 type PresetRow = { name?: unknown; group?: unknown; config?: unknown };
 
-/** Count compaction-basic rows the overlay would configure
- *  (recursing through group rows with the SAME shape gate as
- *  disableBasicCompaction, so telemetry counts never drift from what the
- *  rewrite actually did). Zero = nothing to rewrite here. */
-function countCompactionRows(rows: readonly unknown[]): number {
+/** Count the compaction rows the overlay would rewrite (recursing through
+ *  group rows with the SAME shape gate as disableBasicCompaction, so telemetry
+ *  counts never drift from what the rewrite actually did). Zero = nothing to
+ *  rewrite here. With the native-compaction switch OFF the walk stands BOTH
+ *  packages down (#7154), so both count; ON, only the automatic basic backend
+ *  is rewritten. */
+function countCompactionRows(rows: readonly unknown[], native: boolean = nativeCompactionEnabled()): number {
     let n = 0;
     for (const row of rows) {
         if (row === null || typeof row !== "object") continue;
         const r = row as PresetRow;
-        if (r.name === DSH_COMPACTION_BASIC_PACKAGE) n += 1;
-        else if (r.group && Array.isArray(r.config)) n += countCompactionRows(r.config);
+        if (r.name === DSH_COMPACTION_BASIC_PACKAGE || (!native && r.name === DSH_COMMAND_COMPACT_PACKAGE)) n += 1;
+        else if (r.group && Array.isArray(r.config)) n += countCompactionRows(r.config, native);
     }
     return n;
 }
 
-/** Suppress automatic compaction while preserving the backend required by
- *  the native manual command. Preserve existing per-preset configuration. */
-export function disableBasicCompaction(rows: readonly unknown[]): unknown[] {
+/** Stand dsh's compaction down per the native-compaction switch.
+ *  OFF (default, #7154): mark BOTH the automatic backend and the manual command
+ *  disabled — on a lane bili owns the command can only fail (#1729), and an
+ *  explicit profile disable is never overridden.
+ *  ON (#8957): suppress ONLY the automatic listener (config.auto false,
+ *  preserving per-preset configuration and passing invalid shapes through for
+ *  host validation) and leave the manual command's backend mounted. Pure: returns
+ *  detached copies and never mutates the input rows. */
+export function disableBasicCompaction(rows: readonly unknown[], native: boolean = nativeCompactionEnabled()): unknown[] {
     return rows.map((row) => {
         if (row === null || typeof row !== "object") return row;
         const r = row as PresetRow & Record<string, unknown>;
+        if (!native && (r.name === DSH_COMPACTION_BASIC_PACKAGE || r.name === DSH_COMMAND_COMPACT_PACKAGE)) {
+            return { ...r, disabled: true };
+        }
         if (r.name === DSH_COMPACTION_BASIC_PACKAGE) {
             const config = r.config;
             if (config !== undefined && (config === null || typeof config !== "object" || Array.isArray(config))) return row;
             return { ...r, config: { ...config, auto: false } };
         }
         if (r.group && Array.isArray(r.config)) {
-            return { ...r, config: disableBasicCompaction(r.config) };
+            return { ...r, config: disableBasicCompaction(r.config, native) };
         }
         return row;
     });

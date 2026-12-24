@@ -4,15 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BILI_COMPACTION_DISABLE_SERVICE, compactionDisablePatchRows, declareDshCompactionActive, detectCompactionOverlayGap, disableBasicCompaction, registerCompactionDisable, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
+import { BILI_COMPACTION_DISABLE_SERVICE, compactionDisablePatchRows, declareDshCompactionActive, detectCompactionOverlayGap, disableBasicCompaction, nativeCompactionEnabled, registerCompactionDisable, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
 import { writeDshAcpPatch } from "../src/launcher.ts";
 
-// #3354: the DSH basic-compaction policy overlay (deshark42/
+// #3354: the vendored dsh basic-compaction disable overlay (deshark42/
 // dsh-compaction-basic-disable, MIT) — pure-function behavior, registration
 // degradation, and the two patch carriers' agreement on the preset gate rows.
-// The native /compact backend must remain mounted for the explicit user
-// command; ACP owns automatic compaction only. See the manual-summary
-// integration regression in dsh-llm-stream-attribution.test.ts.
 // The apply-level wiring is covered in tests/dsh-native.test.ts.
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -22,10 +19,10 @@ const PRESET_ROWS = compactionDisablePatchRows();
 // bili-native does not run.
 const GATE_INSERT = `- insert:\n    - id: bili-native\n      name: billion-context\n    - id: bili-compaction-gate\n      name: billion-context/dsh-compaction-gate\n`;
 
-test("#3354 disableBasicCompaction: disables only automatic basic compaction at every depth", () => {
+test("#3354 disableBasicCompaction: marks both compaction rows at any depth", () => {
     const rows = [
-        { name: "@deepseek-ai/dsh-compaction-basic", config: { auto: true, maxTokens: 1234 } },
-        { name: "@deepseek-ai/dsh-command-compact", config: { example: "keep-me" } },
+        { name: "@deepseek-ai/dsh-compaction-basic", config: { auto: true } },
+        { name: "@deepseek-ai/dsh-command-compact" },
         { name: "@deepseek-ai/dsh-other" },
         {
             id: "compaction",
@@ -39,22 +36,15 @@ test("#3354 disableBasicCompaction: disables only automatic basic compaction at 
         },
     ];
     const out = disableBasicCompaction(rows) as Array<Record<string, unknown>>;
-    // Turning off the backend itself would break the native manual command.
-    assert.equal(out[0].disabled, undefined);
-    assert.deepEqual(out[0].config, { auto: false, maxTokens: 1234 });
-    assert.equal(out[1].disabled, undefined);
-    assert.deepEqual(out[1], rows[1], "manual command row and its configuration must survive");
-    assert.deepEqual(out[2], rows[2], "unrelated sibling is untouched");
+    assert.equal(out[0].disabled, true);
+    assert.equal(out[1].disabled, true);
+    assert.equal(out[2].disabled, undefined);
     const group = out[3] as Record<string, unknown>;
     assert.equal(group.group, true);
     const inner = group.config as Array<Record<string, unknown>>;
-    assert.equal(inner[0].disabled, undefined);
-    assert.deepEqual(inner[0].config, { auto: false });
-    assert.equal(inner[1].disabled, undefined);
-    assert.deepEqual(inner[1], { name: "@deepseek-ai/dsh-command-compact" });
-    const nested = (inner[2].config as Array<Record<string, unknown>>)[0];
-    assert.equal(nested.disabled, undefined);
-    assert.deepEqual(nested.config, { auto: false });
+    assert.equal(inner[0].disabled, true);
+    assert.equal(inner[1].disabled, true);
+    assert.equal((inner[2].config as Array<Record<string, unknown>>)[0].disabled, true);
 });
 
 test("#3354 disableBasicCompaction: pure — input untouched, output detached", () => {
@@ -67,15 +57,10 @@ test("#3354 disableBasicCompaction: pure — input untouched, output detached", 
     assert.notEqual(out, input);
     assert.notEqual(out[0], row);
     assert.notEqual(out[1], group);
-    assert.deepEqual(out[0].config, { auto: false });
-    assert.notEqual(out[0].config, row.config, "the rewritten configuration is detached");
-    // mutating the rewritten row/config must not leak back into the input
-    out[0].x = 1;
-    (out[0].config as Record<string, unknown>).auto = true;
-    (out[0].config as Record<string, unknown>).extra = 1;
+    assert.deepEqual((out[0] as Record<string, unknown>).config, { auto: true });
+    // mutating the output must not leak back into the input
+    (out[0] as Record<string, unknown>).x = 1;
     assert.equal(row.x, undefined);
-    assert.deepEqual(row.config, { auto: true });
-    assert.equal(JSON.stringify(input), snapshot);
 });
 
 test("#3354 disableBasicCompaction: degenerate inputs pass through", () => {
@@ -83,19 +68,9 @@ test("#3354 disableBasicCompaction: degenerate inputs pass through", () => {
     const mixed: unknown[] = [null, 42, "s", { name: "other" }, { group: true, config: { not: "an array" } }];
     const out = disableBasicCompaction(mixed) as Array<unknown>;
     assert.deepEqual(out, mixed);
-    // An explicit profile disable stays disabled: the overlay must never
-    // override a user's choice to turn the backend or command off.
-    const explicit = [
-        { name: "@deepseek-ai/dsh-compaction-basic", disabled: true },
-        { name: "@deepseek-ai/dsh-command-compact", disabled: true },
-    ];
-    const done = disableBasicCompaction(explicit) as Array<Record<string, unknown>>;
+    // an already-disabled row stays disabled (idempotent overlay)
+    const done = disableBasicCompaction([{ name: "@deepseek-ai/dsh-compaction-basic", disabled: true }]) as Array<Record<string, unknown>>;
     assert.equal(done[0].disabled, true);
-    assert.deepEqual(done[0].config, { auto: false });
-    assert.deepEqual(done[1], explicit[1]);
-    assert.deepEqual(disableBasicCompaction(done), done, "automatic-off overlay is idempotent");
-    const invalid = [null, 42, "not an object", []].map(config => ({ name: "@deepseek-ai/dsh-compaction-basic", config }));
-    assert.deepEqual(disableBasicCompaction(invalid), invalid, "invalid config shapes pass through for host validation");
 });
 
 test("#3354 registerCompactionDisable: degrades per layer without throwing", () => {
@@ -149,21 +124,15 @@ test("#3354 registerCompactionDisable: transform honors the entry predicate and 
         const presetFiber = { entry: { options: { name: "@deepseek-ai/dsh-agent-preset" } } };
         const out = mw?.call(null, presetFiber, () => cfg) as { plugins?: Array<Record<string, unknown>>; isolate?: Record<string, unknown> };
         assert.deepEqual(out.isolate, { compaction: true });
-        assert.equal(out.plugins?.[0]?.disabled, undefined);
-        assert.deepEqual(out.plugins?.[0]?.config, { auto: false });
-        assert.equal(out.plugins?.[1]?.disabled, undefined);
-        assert.deepEqual(out.plugins?.[1], plugins[1], "the manual command must remain available");
-        assert.deepEqual(out.plugins?.[2], plugins[2]);
-        assert.deepEqual(plugins[0].config, { auto: true }, "middleware must not mutate the resolved source config");
+        assert.equal(out.plugins?.[0]?.disabled, true);
+        assert.equal(out.plugins?.[1]?.disabled, true);
+        assert.equal(out.plugins?.[2]?.disabled, undefined);
         // #4147: the match is STRUCTURAL — a non-agent-preset entry nesting
         // compaction rows is rewritten too (custom presets), while an entry
         // whose plugins carry none keeps its resolved config object identity.
         const custom: Record<string, unknown> = { plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] };
         const customOut = mw?.call(null, { entry: { options: { name: "preset-general" } } }, () => custom) as { plugins?: Array<Record<string, unknown>> };
-        assert.equal(customOut.plugins?.[0]?.disabled, undefined);
-        assert.deepEqual(customOut.plugins?.[0]?.config, { auto: false });
-        const manualOnly = { plugins: [{ name: "@deepseek-ai/dsh-command-compact" }] };
-        assert.equal(mw?.call(null, presetFiber, () => manualOnly), manualOnly, "a command-only tree does not require a policy rewrite");
+        assert.equal(customOut.plugins?.[0]?.disabled, true);
         const untouched: Record<string, unknown> = { plugins: [{ name: "@deepseek-ai/dsh-other" }] };
         assert.equal(mw?.call(null, { entry: { options: { name: "other-entry" } } }, () => untouched), untouched);
         assert.equal(mw?.call(undefined, null, () => untouched), untouched);
@@ -183,8 +152,6 @@ test("#3354 patch carriers agree: root bundle yml and launcher overlay carry the
     }
     assert.ok(bundle.includes(PRESET_ROWS), "bundle yml must carry the gate rows contiguously");
     assert.ok(bundle.includes(GATE_INSERT), "bundle yml must mount the always-on gate entry (#3662)");
-    assert.ok(bundle.includes("- id: compaction-basic\n  config:\n    auto: false\n"));
-    assert.doesNotMatch(bundle, /- id: command-compact\b/, "bundle must not disable or remount native /compact");
 
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-cd-patch-"));
     try {
@@ -195,10 +162,81 @@ test("#3354 patch carriers agree: root bundle yml and launcher overlay carry the
         assert.ok(overlay.includes(GATE_INSERT), "launcher overlay must mount the same gate entry (#3662)");
         // the overlay still stands down the host plane and keeps the #2605 retries
         assert.ok(overlay.includes("- id: compaction-basic\n  config:\n    auto: false\n"));
-        assert.doesNotMatch(overlay, /- id: command-compact\b/, "launcher must not disable or remount native /compact");
         assert.match(overlay, /retryableCodes: \[EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE\]/);
     } finally {
         fs.rmSync(home, { recursive: true, force: true });
         fs.rmSync(`${home}-bili`, { recursive: true, force: true });
+    }
+});
+
+// ——— BILI_DSH_NATIVE_COMPACTION (owner-gated native /compact, split from #8957) ———
+// Default OFF keeps the historical lane: both compaction rows stand down and
+// the native manual command is unmounted. Turning the switch ON mounts the
+// command's backend (only the AUTOMATIC listener is suppressed) so the host's
+// explicit /compact summarize call can reach the provider through the guard.
+
+const NATIVE_AUTO_OFF_ROW = "- id: compaction-basic\n  config:\n    auto: false\n";
+const NATIVE_COMPACT_ROW = "- id: command-compact\n  disabled: true\n";
+
+test("nativeCompactionEnabled: default OFF, explicit off-words OFF, anything else ON", () => {
+    assert.equal(nativeCompactionEnabled({}), false, "unset is OFF");
+    assert.equal(nativeCompactionEnabled({ BILI_DSH_NATIVE_COMPACTION: "" }), false, "empty is OFF");
+    assert.equal(nativeCompactionEnabled({ BILI_DSH_NATIVE_COMPACTION: "  " }), false, "blank is OFF");
+    for (const off of ["0", "false", "no", "off", "FALSE", "Off", " 0 "]) {
+        assert.equal(nativeCompactionEnabled({ BILI_DSH_NATIVE_COMPACTION: off }), false, JSON.stringify(off) + " is OFF");
+    }
+    for (const on of ["1", "true", "yes", "on", "TRUE", "On", "compact", " 1 "]) {
+        assert.equal(nativeCompactionEnabled({ BILI_DSH_NATIVE_COMPACTION: on }), true, JSON.stringify(on) + " is ON");
+    }
+});
+
+test("native-compaction ON: disableBasicCompaction mounts the command, suppresses only the automatic listener", () => {
+    const rows = [
+        { name: "@deepseek-ai/dsh-compaction-basic", config: { auto: true, maxTokens: 1234 } },
+        { name: "@deepseek-ai/dsh-command-compact", config: { example: "keep-me" } },
+        { name: "@deepseek-ai/dsh-other" },
+        { group: true, config: [
+            { name: "@deepseek-ai/dsh-compaction-basic" },
+            { name: "@deepseek-ai/dsh-command-compact" },
+        ] },
+    ];
+    // Explicit ON (native=true) — the #8957 contract.
+    const on = disableBasicCompaction(rows, true) as Array<Record<string, unknown>>;
+    assert.equal(on[0].disabled, undefined, "automatic backend stays mounted (only auto is suppressed)");
+    assert.deepEqual(on[0].config, { auto: false, maxTokens: 1234 }, "auto flipped false, sibling config preserved");
+    assert.deepEqual(on[1], rows[1], "the manual command row and its config survive verbatim");
+    assert.deepEqual(on[2], rows[2], "unrelated sibling untouched");
+    const inner = (on[3] as Record<string, unknown>).config as Array<Record<string, unknown>>;
+    assert.deepEqual(inner[0].config, { auto: false });
+    assert.deepEqual(inner[1], { name: "@deepseek-ai/dsh-command-compact" });
+    // Default (no native arg) with the env ON must equal the explicit ON path.
+    const saved = process.env.BILI_DSH_NATIVE_COMPACTION;
+    process.env.BILI_DSH_NATIVE_COMPACTION = "1";
+    try {
+        assert.deepEqual(disableBasicCompaction(rows), on, "env ON equals explicit ON");
+    } finally {
+        if (saved === undefined) delete process.env.BILI_DSH_NATIVE_COMPACTION;
+        else process.env.BILI_DSH_NATIVE_COMPACTION = saved;
+    }
+});
+
+test("native-compaction ON: the launcher overlay drops the command-compact row (static bundle stays env-blind)", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-native-cc-"));
+    const saved = process.env.BILI_DSH_NATIVE_COMPACTION;
+    try {
+        process.env.BILI_DSH_NATIVE_COMPACTION = "1";
+        const file = writeDshAcpPatch(home, "billion-context");
+        assert.ok(file, "overlay patch must be written");
+        const overlay = fs.readFileSync(file!, "utf8").replaceAll("\r\n", "\n");
+        assert.doesNotMatch(overlay, /- id: command-compact\b/, "env ON drops the command-compact row from the launcher overlay");
+        assert.ok(overlay.includes(NATIVE_AUTO_OFF_ROW), "the auto:false row stays (automatic compaction still suppressed)");
+        // The static bundle is env-blind: it always keeps the command down.
+        const bundle = fs.readFileSync(path.join(TESTS_DIR, "..", "dsh.bundle.patch.yml"), "utf8").replaceAll("\r\n", "\n");
+        assert.ok(bundle.includes(NATIVE_COMPACT_ROW), "static bundle keeps command-compact disabled regardless of env");
+    } finally {
+        if (saved === undefined) delete process.env.BILI_DSH_NATIVE_COMPACTION;
+        else process.env.BILI_DSH_NATIVE_COMPACTION = saved;
+        fs.rmSync(home, { recursive: true, force: true });
+        fs.rmSync(home + "-bili", { recursive: true, force: true });
     }
 });

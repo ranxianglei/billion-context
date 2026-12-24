@@ -77,7 +77,7 @@ import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWi
 import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
-import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
+import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap, nativeCompactionEnabled } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
@@ -2798,6 +2798,11 @@ export async function apply(ctx: PluginContext): Promise<void> {
         persistClientEvent(`bili-native-dsh: session ${sid} is NOT enabled for million-context — model traffic goes DIRECT (uncompressed)`);
     };
     state.isNativeDshCompaction = () => {
+        // BILI_DSH_NATIVE_COMPACTION (default OFF): with the switch off the
+        // native manual /compact is not mounted at all (both patch carriers
+        // stand command-compact down) and the wire guards stay authoritative —
+        // every compaction-shaped call is refused exactly as on master.
+        if (!nativeCompactionEnabled()) return false;
         const scoped = dispatchScope.getStore();
         return scoped?.purpose === "compaction"
             && (manualCompactions.has(scoped.sid) || !gateAllowsSession(scoped.sid));

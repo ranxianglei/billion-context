@@ -35,7 +35,7 @@ import {
     type PluginContext,
     type ForkChildVerdict,
 } from "../src/agent/dsh-native.ts";
-import { _resetSessionGateCacheForTest, writeSessionGate } from "../src/agent/dsh-session-gate.ts";
+import { _resetSessionGateForTest, configureSessionGate, readSessionGateRemote } from "../src/agent/dsh-session-gate.ts";
 import { installNativeFetchIntercept, _resetForTest as resetFetchIntercept } from "../src/agent/native-intercept.ts";
 import { __resetConversationRecallForTests } from "../src/agent/conversation-recall.ts";
 import { installNativeWebSocketIntercept, _resetForTest as resetWsIntercept } from "../src/agent/native-ws-intercept.ts";
@@ -409,19 +409,31 @@ test("agentless compaction dispatch (sessionId, no initiator) is attributed", as
 });
 
 test("DSH manual compact reaches the provider once, isolated from ACP sessions", async () => {
-    const stateHome = mkdtempSync(join(tmpdir(), "dsh-compact-gate-"));
     const anchor = globalThis.fetch;
-    const saved = process.env.XDG_STATE_HOME;
-    process.env.XDG_STATE_HOME = stateHome;
-    _resetSessionGateCacheForTest();
+    const savedNative = process.env.BILI_DSH_NATIVE_COMPACTION;
+    // The native /compact bypass is owner-gated (BILI_DSH_NATIVE_COMPACTION);
+    // this test exercises the ON path, so it must turn the switch on.
+    process.env.BILI_DSH_NATIVE_COMPACTION = "1";
+    _resetSessionGateForTest();
     try {
-        writeSessionGate("enabled", true);
-        writeSessionGate("other-enabled", true);
-        // Open-default contract: a session rides the compressed lane unless it
-        // is explicitly excluded — the opted-out scenario must say so.
-        writeSessionGate("opted-out", false);
         await withSetup(async (handle, proxy) => {
             installNativeFetchIntercept(_nativeStateForTest());
+            // The gate is server-backed (SQLite via the admin route). Stub the
+            // backend so the test controls per-session opt-out without a real
+            // store, then pre-warm the cache to remove first-sight fail-open.
+            // Open-default contract: a session rides the compressed lane unless
+            // it is explicitly excluded — only "opted-out" says so.
+            configureSessionGate({
+                getBase: () => proxy.origin,
+                fetchImpl: async (input) => {
+                    const sid = new URL(String(input)).searchParams.get("sessionId") ?? "";
+                    const enabled = sid !== "opted-out";
+                    return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: sid, enabled }) } as unknown as Response;
+                },
+            });
+            await readSessionGateRemote("enabled");
+            await readSessionGateRemote("other-enabled");
+            await readSessionGateRemote("opted-out");
             const { createServer } = await import("node:http");
             const sent: Array<{ body: string; privateHeader: string | undefined }> = [];
             const provider = createServer(async (req, res) => {
@@ -477,10 +489,9 @@ test("DSH manual compact reaches the provider once, isolated from ACP sessions",
         });
     } finally {
         resetFetchIntercept({ anchor });
-        if (saved === undefined) delete process.env.XDG_STATE_HOME;
-        else process.env.XDG_STATE_HOME = saved;
-        _resetSessionGateCacheForTest();
-        rmSync(stateHome, { recursive: true, force: true });
+        if (savedNative === undefined) delete process.env.BILI_DSH_NATIVE_COMPACTION;
+        else process.env.BILI_DSH_NATIVE_COMPACTION = savedNative;
+        _resetSessionGateForTest();
     }
 });
 

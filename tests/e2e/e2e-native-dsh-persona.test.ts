@@ -345,10 +345,6 @@ function buildRig(tag: string, withAutoReview: boolean): Rig {
     const xdg = { config: path.join(root, "config"), cache: path.join(root, "cache"), state: path.join(root, "state"), data: path.join(root, "data") };
     const cwd = path.join(root, "cwd");
     for (const d of [home, tmp, dshHome, cwd, ...Object.values(xdg)]) fs.mkdirSync(d, { recursive: true });
-    const gateDir = path.join(xdg.state, "billion-context");
-    fs.mkdirSync(gateDir, { recursive: true });
-    fs.writeFileSync(path.join(gateDir, "dsh-session-gate.json"), JSON.stringify({ version: 1, mode: "all", enabled: [] }));
-
     const reqLog = path.join(outDir, "oracle.jsonl");
 
     const profileDir = path.join(dshHome, "profiles", "headless");

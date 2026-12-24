@@ -272,10 +272,6 @@ async function startCtx(): Promise<Ctx> {
   ])
     fs.mkdirSync(d, { recursive: true });
 
-  const gateDir = path.join(ctx.xdg.state, "billion-context");
-  fs.mkdirSync(gateDir, { recursive: true });
-  fs.writeFileSync(path.join(gateDir, "dsh-session-gate.json"), JSON.stringify({ version: 1, mode: "all", enabled: [] }));
-
   await assertPortDead(ctx.fakePort); // #1689: prove still free right before the child binds it
   const fake = spawn(process.execPath, [FAKE_UPSTREAM], {
     env: {

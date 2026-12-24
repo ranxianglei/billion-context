@@ -446,6 +446,7 @@
 | `BILI_NATIVE_CLAUDE` | boolean-ish | off | — | Host posture: claude ネイティブプラグインプロセスであることを示します。 |
 | `BILI_NATIVE_DSH` | boolean-ish | off | — | Host posture: dsh ネイティブプラグインプロセスであることを示します。 |
 | `BILI_DSH_INLINE` | boolean-ish | off | — | ホスト姿勢: dsh インラインレーン (#3278 の pi との同等機能) — dsh ネイティブプラグインは圧縮パイプラインをプロセス内で実行します (インラインエンジン: プロキシプロセスを spawn せず、ホストと bili の間にループバック HTTP ホップもありません)。オプトイン: この環境変数または "dsh": {"inline": true} が明示的に有効化されない限りデフォルト off（env > file）。明示的なインライン要求はアナウンスされた BILLION_CONTEXT_PROXY アタッチターゲットより優先されます。明示的な 0/false/no/off は従来のアタッチ/spawn ラダーを維持し、kill-switch (BILI_NATIVE_DSH=0 / BILLION_CONTEXT_PLUGIN=0) が引き続き優先されます。このモードではブラウザ向け管理サーフェスはエンジンのループバック専用 web リスナー (起動後に公開) です。security.adminRelay は他モード同様オプトイン (フェイルクローズド) のままです。次回のホスト起動で有効。 |
+| `BILI_DSH_NATIVE_COMPACTION` | boolean-ish | off | — | ホスト姿勢: dsh ネイティブ /compact 復元 — オンのとき (truthy)、dsh ネイティブプラグインはホスト圧縮コマンド (command-compact) をマウントし、手動 /compact のサマリーをエンジン経由でルーティングして、その呼び出しについて #1729 wire guard をバイパスします。自動圧縮リスナーは抑制されたまま (auto: false)。オプトイン: この環境変数が truthy のときのみ有効。明示的な 0/false/no/off は従来の挙動 (bili 所有レーンでの /compact 拒否) を維持します。次回のホスト起動で有効。 |
 | `BILI_NATIVE_KIMI` | boolean-ish | off | — | Host posture: kimi ネイティブプラグインプロセスであることを示します。 |
 | `BILI_NATIVE_OMP` | boolean-ish | off | — | Host posture: omp ネイティブプラグインプロセスであることを示します。 |
 | `BILI_NATIVE_OPENCODE` | boolean-ish | off | — | Host posture: opencode ネイティブプラグインプロセスであることを示します。 |

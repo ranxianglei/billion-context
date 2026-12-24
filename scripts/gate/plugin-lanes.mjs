@@ -1438,15 +1438,6 @@ async function dshProfileSetup(ctx, { api, baseURL, withBili }) {
     fs.cpSync(ctx.cand, path.join(profile, "node_modules", "billion-context"), { recursive: true });
     deps["billion-context"] = ctx.candV;
     bundles.push("billion-context");
-    // This isolated lane explicitly exercises the plugin with compression on.
-    // Preserve any gate file already supplied by a caller reusing the lane.
-    const gateDir = path.join(ctx.xdgState, "billion-context");
-    fs.mkdirSync(gateDir, { recursive: true });
-    try {
-      fs.writeFileSync(path.join(gateDir, "dsh-session-gate.json"), JSON.stringify({ version: 1, mode: "all", enabled: [] }), { flag: "wx" });
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-    }
   }
   const pkg = {
     name: withBili ? "dsh-profile-plugin-gate" : "dsh-profile-proxy-gate", private: true,
