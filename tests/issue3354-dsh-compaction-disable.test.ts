@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BILI_COMPACTION_DISABLE_SERVICE, compactionDisablePatchRows, declareDshCompactionActive, detectCompactionOverlayGap, disableBasicCompaction, registerCompactionDisable, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
+import { BILI_COMPACTION_DISABLE_SERVICE, compactionDisablePatchRows, declareDshCompactionActive, detectCompactionOverlayGap, disableBasicCompaction, dshCompactionGateTelemetry, registerCompactionDisable, _resetDshCompactionGateTelemetryForTest, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
 import { writeDshAcpPatch } from "../src/launcher.ts";
 
 // #3354: the vendored dsh basic-compaction disable overlay (deshark42/
@@ -45,6 +45,66 @@ test("#3354 disableBasicCompaction: marks both compaction rows at any depth", ()
     assert.equal(inner[0].disabled, true);
     assert.equal(inner[1].disabled, true);
     assert.equal((inner[2].config as Array<Record<string, unknown>>)[0].disabled, true);
+});
+
+test("#3354 disableBasicCompaction: marks dsh-claude-preset/compaction at any depth only", () => {
+    const custom: Record<string, unknown> = { name: "dsh-claude-preset/compaction", config: { auto: true } };
+    const sibling = { name: "dsh-claude-preset/tool-result-pruner" };
+    const lookalike = { name: "dsh-claude-preset/compaction-helper" };
+    const rows = [
+        custom,
+        sibling,
+        lookalike,
+        { group: true, config: [custom, sibling] },
+    ];
+    const snapshot = JSON.stringify(rows);
+    const out = disableBasicCompaction(rows) as Array<Record<string, unknown>>;
+    assert.equal(out[0].disabled, true);
+    assert.deepEqual(out[0].config, { auto: true });
+    assert.equal(out[1], sibling);
+    assert.equal(out[2], lookalike);
+    const nested = (out[3].config as Array<Record<string, unknown>>);
+    assert.equal(nested[0].disabled, true);
+    assert.equal(nested[1], sibling);
+    assert.equal(JSON.stringify(rows), snapshot);
+    assert.equal(custom.disabled, undefined);
+});
+
+test("#3354 registerCompactionDisable: telemetry counts dsh-claude-preset/compaction rows", () => {
+    type Mw = (fiber: unknown, next: () => unknown) => unknown;
+    let mw: Mw | undefined;
+    _resetDshCompactionVerdictForTest();
+    _resetDshCompactionGateTelemetryForTest();
+    declareDshCompactionActive();
+    try {
+        registerCompactionDisable({
+            on: (_event, listener) => { mw = listener as Mw; },
+            reflect: { provide: () => {} },
+        });
+        const plugins = [
+            { name: "dsh-claude-preset/compaction", config: { auto: true } },
+            { name: "@deepseek-ai/dsh-compaction-basic" },
+            { name: "dsh-claude-preset/tool-result-pruner" },
+            { name: "dsh-claude-preset/compaction-helper" },
+            { group: true, config: [{ name: "dsh-claude-preset/compaction" }] },
+        ];
+        const cfg = { plugins };
+        const out = mw?.call(null, { entry: { options: { name: "@deepseek-ai/dsh-agent-preset" } } }, () => cfg) as { plugins: Array<Record<string, unknown>> };
+        assert.equal(out.plugins[0].disabled, true);
+        assert.equal(out.plugins[1].disabled, true);
+        assert.equal(out.plugins[2].disabled, undefined);
+        assert.equal(out.plugins[3].disabled, undefined);
+        assert.equal((out.plugins[4].config as Array<Record<string, unknown>>)[0].disabled, true);
+        assert.deepEqual(dshCompactionGateTelemetry(), {
+            covered: [{ entry: "@deepseek-ai/dsh-agent-preset", rows: 3 }],
+            sawFactoryPreset: true,
+        });
+        _resetDshCompactionVerdictForTest();
+        assert.equal(mw?.call(null, { entry: { options: { name: "@deepseek-ai/dsh-agent-preset" } } }, () => cfg), cfg);
+    } finally {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
+    }
 });
 
 test("#3354 disableBasicCompaction: pure — input untouched, output detached", () => {

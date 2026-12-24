@@ -48,6 +48,15 @@
 /** The two dsh packages whose backends must not instantiate while bili owns the lane. */
 const DSH_COMPACTION_BASIC_PACKAGE = "@deepseek-ai/dsh-compaction-basic";
 const DSH_COMMAND_COMPACT_PACKAGE = "@deepseek-ai/dsh-command-compact";
+/** Third-party preset alias that mounts its own native compactor instead of the
+ *  stock rows. It drives the same host compaction lane and lands checkpoints
+ *  outside bili's knowledge, so it must stand down under the same verdict. */
+const DSH_CLAUDE_PRESET_COMPACTION_PACKAGE = "dsh-claude-preset/compaction";
+const DSH_COMPACTION_PACKAGES: ReadonlySet<unknown> = new Set([
+    DSH_COMPACTION_BASIC_PACKAGE,
+    DSH_COMMAND_COMPACT_PACKAGE,
+    DSH_CLAUDE_PRESET_COMPACTION_PACKAGE,
+]);
 /** The agent-preset entry whose resolved config carries the plugin rows. */
 const DSH_AGENT_PRESET_PACKAGE = "@deepseek-ai/dsh-agent-preset";
 /** Gate service name referenced by the preset `inject:` entries in
@@ -208,7 +217,7 @@ function countCompactionRows(rows: readonly unknown[]): number {
     for (const row of rows) {
         if (row === null || typeof row !== "object") continue;
         const r = row as PresetRow;
-        if (r.name === DSH_COMPACTION_BASIC_PACKAGE || r.name === DSH_COMMAND_COMPACT_PACKAGE) n += 1;
+        if (typeof r.name === "string" && DSH_COMPACTION_PACKAGES.has(r.name)) n += 1;
         else if (r.group && Array.isArray(r.config)) n += countCompactionRows(r.config);
     }
     return n;
@@ -221,7 +230,7 @@ export function disableBasicCompaction(rows: readonly unknown[]): unknown[] {
     return rows.map((row) => {
         if (row === null || typeof row !== "object") return row;
         const r = row as PresetRow & Record<string, unknown>;
-        if (r.name === DSH_COMPACTION_BASIC_PACKAGE || r.name === DSH_COMMAND_COMPACT_PACKAGE) {
+        if (typeof r.name === "string" && DSH_COMPACTION_PACKAGES.has(r.name)) {
             return { ...r, disabled: true };
         }
         if (r.group && Array.isArray(r.config)) {
