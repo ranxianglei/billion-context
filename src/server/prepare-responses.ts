@@ -23,7 +23,7 @@ import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs, wirePinGroups } from "../msgid-pin.js";
-import { extractResponsesWireIds } from "../identity-codex.js";
+import { extractResponsesWireIds, strippedBiliMessageIds } from "../identity-codex.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed, pluginLaneDegraded } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
@@ -180,7 +180,19 @@ export async function prepareResponses(
     if (typedItems > 0) {
         log("info", `[${sessionId}] stamped type:"message" on ${typedItems} type-less input item(s) before projection (omp wire form)`);
     }
+    const preSanitizeIds: [object, string][] = [];
+    if (Array.isArray(parsed.input)) {
+        for (const item of parsed.input) {
+            if (item !== null && typeof item === "object") {
+                const rawId = (item as { id?: unknown }).id;
+                if (typeof rawId === "string" && rawId.length > 0) preSanitizeIds.push([item, rawId]);
+            }
+        }
+    }
     sanitizeResponsesInputIds(parsed.input);
+    for (const [item, origId] of preSanitizeIds) {
+        if ((item as { id?: unknown }).id === undefined) strippedBiliMessageIds.set(item, origId);
+    }
 
     const preDropLen = Array.isArray(parsed.input) ? parsed.input.length : -1;
     const droppedEmptyIdx = dropWhitespaceResponsesMessageIndices(parsed.input);
@@ -205,6 +217,18 @@ export async function prepareResponses(
 
     let markerCounts = stripRawStage(parsed, "responses");
     logRawStripCounts(markerCounts, log, sessionId);
+
+    const postStripLen = Array.isArray(parsed.input) ? parsed.input.length : -1;
+    const postStripEmptyIdx = dropWhitespaceResponsesMessageIndices(parsed.input);
+    if (postStripEmptyIdx.length > 0) {
+        if (Array.isArray(parsed.input)) {
+            for (let i = postStripEmptyIdx.length - 1; i >= 0; i--) parsed.input.splice(postStripEmptyIdx[i], 1);
+        }
+        log("info", `[${sessionId}] dropped ${postStripEmptyIdx.length} post-strip empty message item(s) before projection`);
+        if (Array.isArray(incomingMsgIds) && incomingMsgIds.length === postStripLen) {
+            incomingMsgIds = shrinkParallelMsgIds(incomingMsgIds, postStripEmptyIdx);
+        }
+    }
 
     // #8970 「不收」: while a turn's res is not done its req rows are pending
     // (deferred booking). A resend of the SAME request (same conversation
@@ -346,6 +370,10 @@ export async function prepareResponses(
                 // F-B (reviewer A2): re-strip the re-decoded full body (the initial
                 // stripRawStage ran on the null-marker synth, a no-op).
                 markerCounts = stripRawStage(parsed, "responses");
+                const fbEmptyIdx = dropWhitespaceResponsesMessageIndices(parsed.input);
+                if (fbEmptyIdx.length > 0 && Array.isArray(parsed.input)) {
+                    for (let i = fbEmptyIdx.length - 1; i >= 0; i--) parsed.input.splice(fbEmptyIdx[i], 1);
+                }
             } else {
                 try {
                     const { prefix } = rebuildAppendPrefix(sessionId, incrHit.anchorRid);
@@ -420,6 +448,17 @@ export async function prepareResponses(
                 incomingMsgIds = wireIds;
                 wireNative = true;
                 log("info", `[${sessionId}] responses wire-native: lifted ${wireIds.length} stable input[].id(s) — host identity, not content-hash`);
+            } else if (Array.isArray(parsed.input)) {
+                let any_wire_id = false;
+                for (const item of parsed.input) {
+                    if (item !== null && typeof item === "object" && typeof (item as { id?: unknown }).id === "string" && (item as { id: string }).id.length > 0) {
+                        any_wire_id = true;
+                        break;
+                    }
+                }
+                if (any_wire_id) {
+                    log("warn", `[${sessionId}] responses wire-native: degraded to content-hash despite wire ids present (input=${parsed.input.length}, msgs=${msgs.length})`);
+                }
             }
         }
         // #6181 2×2: stamp the M2 seqs carrier onto the converted array

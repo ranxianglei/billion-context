@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { CompressionBlock } from "acp-kernel";
 import { evidenceInputBaseline, type Session } from "./session.js";
 import { codexCompactMode as knobCodexCompactMode } from "./knobs.js";
+import { strippedBiliMessageIds } from "./identity-codex.js";
 
 // #3686: the x-bili-plugin marker name is read DIRECTLY here instead of via
 // plugin.js — plugin.ts reaches this module's top-level constants through
@@ -212,11 +213,19 @@ export function replaceBiliCompactionItems<T>(input: T[]): { items: T[]; replace
             dropped++;
             continue;
         }
-        items.push({
+        const replacement = {
             type: "message",
             role: "user",
             content: [{ type: "input_text", text: `${CODEX_FORGED_HANDOFF_HEADER}\n${summary}` }],
-        } as T);
+        };
+        const origId = typeof (item as { id?: unknown } | null)?.id === "string"
+            ? (item as { id: string }).id
+            : "";
+        const stableId = origId.length > 0
+            ? origId
+            : `bili-compact-${createHash("sha256").update(summary).digest("hex").slice(0, 16)}`;
+        strippedBiliMessageIds.set(replacement, stableId);
+        items.push(replacement as T);
         replaced++;
     }
     return { items, replaced, dropped };

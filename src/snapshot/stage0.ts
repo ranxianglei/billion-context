@@ -168,7 +168,7 @@ export function runStage0(opts: Stage0Input): Stage0Result {
     // only ever emits the per-core length, so a declared length that
     // matches the group count (not the core count) IS the wire form.
     const wireG = (() => {
-        const g = wirePinGroups(msgs);
+        const g = wirePinGroups(msgs, wireNative ? { allowSparse: true } : undefined);
         if (g === null) return null;
         // #8732: a RUN (adjacent equal ids — the responses lane's fan-out
         // signal) needs the wire grouping even when no single element is
