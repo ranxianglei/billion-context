@@ -217,6 +217,7 @@ export function createCommandcodeAdapter(
                         // verbatim — same as openai's raw finish chunk.
                         yield { kind: "meta", chunk: lineBuf(line) } as ParsedStreamEvent;
                     }
+                    return;
                 } else if (type === "error") {
                     const message = typeof ev.message === "string" ? ev.message
                         : typeof ev.error === "string" ? ev.error
