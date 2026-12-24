@@ -4235,6 +4235,8 @@ export async function preflightCompressIfNeeded(
     log: (level: string, msg: string) => void,
     instanceId: string,
     v1Meta?: Record<string, unknown>,
+    isOverflowRefold = false,
+    compactionTakeover = false,
 ): Promise<Prepared | PreflightFailFast> {
     const session = prepared.session;
     // #9103: an egress-ledger session skips the preflight fold gate entirely.
@@ -4343,7 +4345,7 @@ export async function preflightCompressIfNeeded(
         ? Math.min(Math.max(Math.max(AUTO_FOLD_TARGET_MIN, Math.min((config as ResolvedKernelConfig).externalSummary?.autoFoldTargetTokens ?? (overflowTarget > 0 ? Math.round(overflowTarget / 2) : 0), overflowTarget)), measuredFloor ?? 0), overflowTarget)
         : undefined;
     const growthArmed = autoFoldOn && autoFoldTarget !== undefined && autoFoldTarget > 0 && autoFoldTarget < overflowTarget; // narrowing form of growthFoldingArmed(config, overflowTarget, measuredFloor) — keep in sync (PR #2581 review)
-    const compressionTarget = growthArmed ? autoFoldTarget : overflowTarget;
+    const baseCompressionTarget = growthArmed ? autoFoldTarget : overflowTarget;
     // A fresh session (id rotated, e.g. after a model switch) has
     // lastInputTokens = 0 while still carrying a full raw history; size the
     // trigger on the real post-fold payload too. outboundPayloadBreakdown is the
@@ -4468,20 +4470,15 @@ export async function preflightCompressIfNeeded(
     const textChannel = unknownBaseline
         ? estimateCoreMessagesUpper(prepared.processedMessages) + overheadEstimate
         : calibratedText;
+    const compressionTarget = compactionTakeover
+        ? Math.max(1, Math.min(baseCompressionTarget, Math.floor(Math.max(textChannel, 2) * 0.5)))
+        : baseCompressionTarget;
     const textBudget = Math.max(0, compressionTarget - imageTokens);
     const decisionTrigger = Math.max(Math.max(0, baselineFloor - imageTokens), textChannel);
-    // [#3444] expected-benefit gate for growth folds: once the payload sits at
-    // the (possibly floor-raised) target, every further request re-crosses it
-    // with only marginal new content — folding that burns a full external-
-    // summary round trip to save less than its fixed cost. Require the text
-    // channel to exceed the budget by at least AUTO_FOLD_MIN_BENEFIT_TOKENS
-    // before arming; below that the payload fits the window by definition and
-    // forwards as-is until enough material accrues. Classic overflow preflight
-    // is untouched (its bar is the window itself — there, firing is mandatory).
-    // Image-dominant payloads keep the original unconditional arm: images are
-    // not foldable, so their overage is not "expected benefit" at all.
     const growthWorthIt = !growthArmed || imageTokens >= compressionTarget || decisionTrigger - textBudget >= AUTO_FOLD_MIN_BENEFIT_TOKENS;
-    const triggerFires = wireMeter !== undefined || growthWorthIt && (imageTokens >= compressionTarget || decisionTrigger >= textBudget);
+    const triggerFires = compactionTakeover
+        ? (textChannel > 0 || imageTokens > 0)
+        : (wireMeter !== undefined || growthWorthIt && (imageTokens >= compressionTarget || decisionTrigger >= textBudget));
     // #2283 sub-defect 2: pair upstream billing with the same-payload local estimate on
     // EVERY request (not only when preflight triggers) — the offline data source for the
     // chars/4 deviation distribution behind the #2273 RC2 calibration decision.
@@ -4549,7 +4546,18 @@ export async function preflightCompressIfNeeded(
     const epochReplaced = epochConfirmPending(session);
     const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
-    if (compressionCommitted || preflightSpent) {
+    // Codex takeover invariant (#321): on Codex hosts with `BILI_CODEX_COMPACT=intercept`
+    // or `takeover`, letting outbound usage climb past `overflowTarget` (90% of window)
+    // causes Codex CLI to fire its own irreversible client-side `auto-compact`. Keep
+    // `bili`'s preflight compression armed whenever `!preflightSpent` so `bili` always
+    // folds into reversible SQLite blocks BEFORE Codex's native compaction threshold
+    // can ever be reached.
+    const codexProactiveTakeover =
+        prepared.protocol === "responses" &&
+        codexHealthBarApplies(req.headers) &&
+        !preflightSpent;
+    const bypassOneShotForRefold = isOverflowRefold || compactionTakeover;
+    if (!bypassOneShotForRefold && !codexProactiveTakeover && (compressionCommitted || preflightSpent)) {
         // dsh restart continuation (kill→respawn): the one-shot gate must not strand a
         // session whose payload provably overflows the effective window. A
         // kill→respawn restart can leave compressionCount>0 (the fold shot
@@ -4584,6 +4592,14 @@ export async function preflightCompressIfNeeded(
             }
             return prepared;
         }
+    }
+    if ((bypassOneShotForRefold || codexProactiveTakeover) && (compressionCommitted || preflightSpent)) {
+        const why = compactionTakeover
+            ? "Codex compaction takeover fold"
+            : isOverflowRefold
+                ? "#1195 overflow refold"
+                : "Codex proactive takeover (preventing native auto-compact)";
+        log("info", `[${session.id}] ${why} bypassing one-shot preflight gate (${compressionCommitted ? `${session.state.stats?.compressionCount} committed fold(s)` : "prior preflight abort"}, limit=${limit})`);
     }
     // #3846: an earlier local 413 for THIS origin+model at an equal or wider
     // window is independent evidence the payload cannot fit here — the
@@ -4629,7 +4645,7 @@ export async function preflightCompressIfNeeded(
         upstreamEndpoint: route?.rewrittenUrl,
         knownKeys: Object.keys(opts.routes),
     });
-    const probeForEvidence = !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
+    const probeForEvidence = !isOverflowRefold && !compactionTakeover && !growthArmed && !unknownBaseline && session.stats.lastInputTokens > 0 && baselineFloor <= 0 && prepared.processedMessages.length > 0;
     if (probeForEvidence && !wireMeter) {
         // #2490: mathematically-doomed probe guard. The forward-once below bets
         // one request on "the estimator might be wrong about size"; that bet has
@@ -4693,7 +4709,7 @@ export async function preflightCompressIfNeeded(
     // the char-count bound (tokenCount) is the TRIGGER arm only. Judging fit on
     // it made a fresh session whose real size fits the window read as over-window
     // and fail-fast on the early no-compressible-ranges path below (#3146).
-    const payloadFitsWindow = calibratedPayload < limit && !wireMeter;
+    const payloadFitsWindow = !compactionTakeover && calibratedPayload < limit && !wireMeter;
     // #496 forward-once-then-learn: the default image cost (base64/4) matches byte
     // relays (#488) but overestimates pixel-tile upstreams (a 400KB JPEG ≈ 1.6K real
     // tokens, not ~133K), so an image-dominated payload can clear the window on ESTIMATE
@@ -4868,7 +4884,7 @@ export async function preflightCompressIfNeeded(
         session,
         config,
         compressionTarget,
-        compressReason: growthArmed ? "growth" : "overflow",
+        compressReason: compactionTakeover || growthArmed ? "growth" : "overflow",
         prompts: prepared.prompts ?? defaultPrompts,
         surface: prepared.surface,
         protocol: prepared.protocol,

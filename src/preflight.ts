@@ -1466,8 +1466,16 @@ async function summarizeRange(deps: PreflightDeps, content: string, startRef: st
     // explicit cascade FALSE (streamSummaryOff) opts the request out of SSE
     // summaries entirely — all learn paths stay disarmed and a stale learned
     // flag is ignored.
-    let stream = !deps.streamSummaryOff && (deps.session.metadata.preflightStreamSummary === true || deps.forceStreamSummary === true);
-    let includeMaxOutputTokens = !(deps.protocol === "responses" && hasLearnedNoMaxOutputTokens(deps));
+    // ChatGPT-login Codex backend endpoints (`/backend-api/codex/...`, whether
+    // direct on chatgpt.com or behind a local relay like 127.0.0.1:3425) always
+    // require `stream: true` (#626) and always reject `max_output_tokens` (#663).
+    // Pre-selecting both avoids burning two doomed 150KB+ HTTP round-trips on
+    // every cold session's first preflight summary call.
+    const codexBackendPath = (() => {
+        try { return new URL(deps.url).pathname.includes("/backend-api/codex/"); } catch { return false; }
+    })();
+    let stream = !deps.streamSummaryOff && (deps.session.metadata.preflightStreamSummary === true || deps.forceStreamSummary === true || codexBackendPath);
+    let includeMaxOutputTokens = !(deps.protocol === "responses" && (hasLearnedNoMaxOutputTokens(deps) || codexBackendPath));
     for (;;) {
         try {
             return await requestSummary(deps, system, content, stream, includeMaxOutputTokens);
