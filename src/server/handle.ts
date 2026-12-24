@@ -33,6 +33,7 @@ import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
+import { bodiesEqual, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeJsonToBuffer } from "../large-json.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -667,7 +668,7 @@ async function handleRequest(
             if ((zedPath === "/completions" || (route?.rewrittenUrl !== undefined && urlPath === "/completions")) && zedPath !== "/completions/compact") {
                 let probe: Record<string, unknown> | undefined;
                 try {
-                    const raw: unknown = JSON.parse(bodyBuffer.toString("utf8"));
+                    const raw: unknown = parseJsonBuffer(bodyBuffer);
                     if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
                         const r = raw as Record<string, unknown>;
                         if (typeof r.provider === "string" && (ZED_PROVIDERS as readonly string[]).includes(r.provider)
@@ -969,12 +970,26 @@ async function handleRequest(
                 // already ran and returned null (deterministic), so the legacy
                 // re-probe would also return null — skip it, parse directly.
                 await ensureBodyBuffer();
-                bodyText = bodyBuffer.toString("utf8");
-                try {
-                    parsed = JSON.parse(bodyText);
-                } catch {
-                    parsed = null;
+                if (bodyBuffer.length > SAFE_WHOLE_STRING_BYTES) {
+                    try {
+                        parsed = parseJsonBuffer(bodyBuffer);
+                    } catch {
+                        parsed = null;
+                    }
+                } else {
+                    bodyText = bodyBuffer.toString("utf8");
+                    try {
+                        parsed = JSON.parse(bodyText);
+                    } catch {
+                        parsed = null;
+                    }
                 }
+            }
+        } else if (bodyBuffer.length > SAFE_WHOLE_STRING_BYTES) {
+            try {
+                parsed = parseJsonBuffer(bodyBuffer);
+            } catch {
+                parsed = null;
             }
         } else {
         bodyText = bodyBuffer.toString("utf8");
@@ -3435,7 +3450,7 @@ async function handleRequest(
             // demotedSide branch builds sideBody from parsed (JSON.stringify) and
             // must NOT materialize a discarded body (Reviewer A B1 class 9).
             if (!demotedSide) await ensureBodyBuffer(); // #8966: streamed body must be real bytes on the auxiliary wire
-            let sideBody = scrubAnthropicPck(protocol, demotedSide ? Buffer.from(JSON.stringify(parsed)) : bodyBuffer, log);
+            let sideBody = scrubAnthropicPck(protocol, demotedSide ? serializeJsonToBuffer(parsed) : bodyBuffer, log);
             const sideInput = (parsed as ResponsesRequestBody).input;
             if (protocol === "responses" && Array.isArray(sideInput)) {
                 const { items, replaced, dropped } = replaceBiliCompactionItems(sideInput);
@@ -3948,7 +3963,7 @@ async function handleRequest(
                         parsed: laneParsed, req, opts, core, config: reqConfig, prompts: reqPrompts, surface: reqSurface, log, session,
                         pluginMode, internalFallback, nativeWindow: laneNativeWindow, model: laneModel, stream: laneStream,
                         visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
-                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
+                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel, identity: bodyIdentity,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
@@ -3993,10 +4008,10 @@ async function handleRequest(
                     // runPrepare may have mutated parsed before failing to forge.
                     // Normalize the original wire input only: fc_bili_* records
                     // are local summaries, not valid upstream compaction items.
-                    const original = JSON.parse(bodyBuffer.toString("utf8")) as ResponsesRequestBody;
+                    const original = parseJsonBuffer(bodyBuffer) as ResponsesRequestBody;
                     const { items, replaced, dropped } = replaceBiliCompactionItems(Array.isArray(original.input) ? original.input : []);
                     const normalized = replaced + dropped > 0;
-                    const forwardBody = normalized ? Buffer.from(JSON.stringify({ ...original, input: items })) : bodyBuffer;
+                    const forwardBody = normalized ? serializeJsonToBuffer({ ...original, input: items }) : bodyBuffer;
                     const why = mode !== "intercept" ? "BILI_CODEX_COMPACT=pass" : !gatePre ? "gate preconditions not met" : "transform/forge failed";
                     log("info", `[${session.id}] codex compaction_trigger request not intercepted (${why}) — forwarding ${normalized ? `with bili summaries normalized (replaced=${replaced}, dropped=${dropped})` : "verbatim"} (no preflight, no rebuild, no window clamp)`);
                     return { body: forwardBody, prepared: null };
@@ -4383,7 +4398,7 @@ async function handleRequest(
                           // — the client eats the original overflow 400 and the
                           // first message that needs folding can never ship.
                           const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow, true));
-                          if (!next || String(next.body) === String(pendingForward.body)) return null;
+                          if (!next || bodiesEqual(next.body, pendingForward.body)) return null;
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;
                           return next;

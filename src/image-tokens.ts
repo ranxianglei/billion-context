@@ -27,6 +27,7 @@
 //            route (or BILI_IMAGE_BILLING=bytes).
 
 import { responsesToolImageParts } from "./responses-tool-output.js";
+import { parseJsonBuffer, SAFE_WHOLE_STRING_BYTES } from "./large-json.js";
 
 export const REMOTE_IMAGE_TOKENS = 4096;
 
@@ -386,6 +387,13 @@ export function bodyHasImagesProbe(protocol: "anthropic" | "openai" | "responses
 }
 
 export function imageTokensInRawBody(protocol: "anthropic" | "openai" | "responses" | "google", raw: string | Buffer, billing: ResolvedImageBilling = "bytes", configuredCap?: number): number {
+    if (Buffer.isBuffer(raw) && raw.length > SAFE_WHOLE_STRING_BYTES) {
+        try {
+            return imageTokensInParsedBody(protocol, parseJsonBuffer(raw), billing, configuredCap);
+        } catch {
+            return 0;
+        }
+    }
     const s = typeof raw === "string" ? raw : raw.toString("utf8");
     if (!bodyHasImagesProbe(protocol, s)) return 0;
     try {
@@ -487,6 +495,13 @@ export function countImagesInParsedBody(protocol: "anthropic" | "openai" | "resp
 }
 
 export function countImagesInRawBody(protocol: "anthropic" | "openai" | "responses" | "google", raw: string | Buffer): number {
+    if (Buffer.isBuffer(raw) && raw.length > SAFE_WHOLE_STRING_BYTES) {
+        try {
+            return countImagesInParsedBody(protocol, parseJsonBuffer(raw));
+        } catch {
+            return 0;
+        }
+    }
     const s = typeof raw === "string" ? raw : raw.toString("utf8");
     if (!bodyHasImagesProbe(protocol, s)) return 0;
     try {

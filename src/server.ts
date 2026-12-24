@@ -12,6 +12,7 @@ import type { ProxyOptions, ResignSettings } from "./config.js";
 export type { ProxyOptions } from "./config.js";
 import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
+import { parseJsonBuffer, serializeJsonToBuffer } from "./large-json.js";
 import { withExitDeadline } from "./exit-deadline.js";
 import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
@@ -3328,7 +3329,7 @@ export function scrubAnthropicPck(protocol: WireProtocol | null, bodyBuffer: Buf
     if (protocol !== "anthropic" || bodyBuffer.length === 0) return bodyBuffer;
     let parsed: unknown;
     try {
-        parsed = JSON.parse(bodyBuffer.toString("utf8"));
+        parsed = parseJsonBuffer(bodyBuffer);
     } catch {
         return bodyBuffer;
     }
@@ -3337,7 +3338,7 @@ export function scrubAnthropicPck(protocol: WireProtocol | null, bodyBuffer: Buf
     if (!Object.prototype.hasOwnProperty.call(p, "prompt_cache_key")) return bodyBuffer;
     delete p.prompt_cache_key;
     log("debug", `stripped prompt_cache_key from verbatim anthropic forward (#1403)`);
-    return Buffer.from(JSON.stringify(p), "utf8");
+    return serializeJsonToBuffer(p);
 }
 
 // #6539: protocol-neutral egress scrub for the bili-owned msgid transport
@@ -3354,7 +3355,7 @@ export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: s
     if (bodyBuffer.length === 0) return bodyBuffer;
     let parsed: unknown;
     try {
-        parsed = JSON.parse(bodyBuffer.toString("utf8"));
+        parsed = parseJsonBuffer(bodyBuffer);
     } catch {
         return bodyBuffer;
     }
@@ -3366,7 +3367,7 @@ export function scrubMsgIdFields(bodyBuffer: Buffer, log: (level: string, msg: s
     if (hasIds) delete p[MSG_IDS_BODY_FIELD];
     if (hasSeqs) delete p[MSG_SEQS_BODY_FIELD];
     log("debug", "stripped biliMsgIds/biliLedgerSeqs from verbatim forward (#6539)");
-    return Buffer.from(JSON.stringify(p), "utf8");
+    return serializeJsonToBuffer(p);
 }
 
 // #8994 envelope retirement (review F1): x_bili_env / x_bili_system are
@@ -3381,7 +3382,7 @@ export function scrubBiliEnvelopeFields(bodyBuffer: Buffer, log: (level: string,
     if (bodyBuffer.length === 0) return bodyBuffer;
     let parsed: unknown;
     try {
-        parsed = JSON.parse(bodyBuffer.toString("utf8"));
+        parsed = parseJsonBuffer(bodyBuffer);
     } catch {
         return bodyBuffer;
     }
@@ -3393,7 +3394,7 @@ export function scrubBiliEnvelopeFields(bodyBuffer: Buffer, log: (level: string,
     if (hasEnv) delete p["x_bili_env"];
     if (hasSys) delete p["x_bili_system"];
     log("debug", "stripped x_bili_env/x_bili_system from verbatim forward (envelope retired #8994 — internal fields never reach the upstream, #6539/#1757)");
-    return Buffer.from(JSON.stringify(p), "utf8");
+    return serializeJsonToBuffer(p);
 }
 
 // #1757: protocol-neutral companion to scrubAnthropicPck for opt-in
@@ -3407,7 +3408,7 @@ export function scrubCompatDrop(bodyBuffer: Buffer, dropPaths: readonly string[]
     if (dropPaths.length === 0 || bodyBuffer.length === 0) return bodyBuffer;
     let parsed: unknown;
     try {
-        parsed = JSON.parse(bodyBuffer.toString("utf8"));
+        parsed = parseJsonBuffer(bodyBuffer);
     } catch {
         return bodyBuffer;
     }
@@ -3415,7 +3416,7 @@ export function scrubCompatDrop(bodyBuffer: Buffer, dropPaths: readonly string[]
     const dropped = dropCompatFieldsJson(parsed as Record<string, unknown>, dropPaths);
     if (dropped === 0) return bodyBuffer;
     log("info", `stripped ${dropped} field(s) per compat.dropFields (${dropPaths.join(", ")}) from verbatim forward (#1757)`);
-    return Buffer.from(JSON.stringify(parsed), "utf8");
+    return serializeJsonToBuffer(parsed);
 }
 
 export function isCountTokensRequest(method: string, urlPath: string, hasBody: boolean): boolean {
@@ -3945,11 +3946,11 @@ export function outboundPayloadBreakdown(
     reqUrl: string,
 ): { textEstimate: number; overheadEstimate: number; imageTokens: number; payloadEstimate: number; armEstimate: number } {
     const billingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(reqUrl) ? reqUrl : opts.upstream);
-    // Image token estimate caliber: the token estimate must judge what the wire
-    // will actually carry. The projection re-parses, so hand it a STRING view
-    // (parsedBody may be the already-parsed object; body may arrive as a Buffer).
-    const imageBodyStr = prepared.parsedBody !== undefined ? JSON.stringify(prepared.parsedBody) : (typeof prepared.body === "string" ? prepared.body : prepared.body.toString("utf8"));
-    const imageTokens = imageReserveFor(prepared.session, prepared.protocol, imageBodyStr, opts, billingUpstream);
+    // Image token estimate caliber: imageReserveFor accepts parsed objects directly
+    // (avoiding a monolithic JSON.stringify -> JSON.parse round-trip that crashes
+    // past V8's 0x1fffffe8 string limit on oversize bodies).
+    const imageBody = prepared.parsedBody !== undefined ? prepared.parsedBody : prepared.body;
+    const imageTokens = imageReserveFor(prepared.session, prepared.protocol, imageBody, opts, billingUpstream);
     // #1498-F2: a kernel-transform failure leaves processedMessages empty while
     // the outbound IS the raw client body — measure that view instead of arming
     // at wire overhead only (the mirror of localInputEstimate's fallback).

@@ -44,13 +44,17 @@ import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
-import { CONVERTERS } from "./lane-converters.js";
+import { CONVERTERS, resolvePromptCacheKey } from "./lane-converters.js";
+import { effectivePromptCacheRouting } from "../config.js";
+import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
+import { pckKeyAbated } from "../pck-probe.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
+import { parseJsonBuffer, safeJsonKey, serializeJsonToBuffer } from "../large-json.js";
 import type { Prepared } from "../server.js";
 import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
 
@@ -89,7 +93,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
     let markerCounts = stripRawStage(parsed, inbound);
     logRawStripCounts(markerCounts, log, sessionId);
-    const egressTailKey = JSON.stringify(parsed[convField] ?? null);
+    const egressTailKey = safeJsonKey(parsed[convField] ?? null);
     if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
     }
@@ -122,7 +126,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (incrHit !== undefined) {
             incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
-                parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
+                parsed = parseJsonBuffer(await incrHit.body.materialize()) as Record<string, unknown>;
                 markerCounts = stripRawStage(parsed, inbound);
                 contents = inboundConversation(parsed);
             } else {
@@ -303,7 +307,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (egressPlaneGateOn()) throw err;
         log("warn", "[" + sessionId + "] kernel transform failed, forwarding unchanged: " + String(err));
         if (incrHit !== undefined && contents.length === 0) {
-            const reb = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
+            const reb = parseJsonBuffer(await incrHit.body.materialize()) as Record<string, unknown>;
             stripRawStage(reb, inbound);
             contents = inboundConversation(reb);
         }
@@ -312,7 +316,43 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
     const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], systemNotes: sysNotes, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState });
-    delete (rebuilt as Record<string, unknown>).prompt_cache_key;
+    const rebuiltRec = rebuilt as Record<string, unknown>;
+    if (outbound === "openai") {
+        const pckDecision = resolveRelayAffinityPck(
+            conversationHeaderSource(req.headers)?.name,
+            (parsed as { prompt_cache_key?: unknown }).prompt_cache_key,
+            a.billingUpstream,
+            upstreamOrigin,
+            effectivePromptCacheRouting(opts.promptCache),
+            sessionId,
+            modelIdOf(parsed),
+        );
+        if (pckDecision === "stamp") {
+            rebuiltRec.prompt_cache_key = sessionId;
+        } else if (pckDecision === "drop") {
+            delete rebuiltRec.prompt_cache_key;
+        }
+        if (stream && rebuiltRec.stream_options === undefined) {
+            rebuiltRec.stream_options = { include_usage: true };
+        }
+    } else if (outbound === "responses") {
+        delete rebuiltRec.prompt_cache_retention;
+        const promptCacheKey = resolvePromptCacheKey(
+            typeof rebuiltRec.prompt_cache_key === "string" ? rebuiltRec.prompt_cache_key : undefined,
+            a.identity ?? { value: sessionId, source: "generated", clientProvided: false },
+            effectivePromptCacheRouting(opts.promptCache),
+            upstreamOrigin,
+            sessionId,
+        );
+        if (promptCacheKey && !rebuiltRec.prompt_cache_key) {
+            rebuiltRec.prompt_cache_key = promptCacheKey;
+        }
+        if (pckKeyAbated(a.billingUpstream, upstreamOrigin, modelIdOf(parsed))) {
+            delete rebuiltRec.prompt_cache_key;
+        }
+    } else {
+        delete rebuiltRec.prompt_cache_key;
+    }
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {
@@ -338,7 +378,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
     const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, systemNotes: sysNotes, renderStrategy, clientSystem, model, parsed, attachedRetrievals: undefined, attachedRetrievalNoteIds: undefined, reasoningBlank: undefined, cacheMarks };
     return {
-        body: JSON.stringify(rebuilt),
+        body: serializeJsonToBuffer(rebuilt),
         parsedBody: rebuilt,
         session,
  processedMessages,

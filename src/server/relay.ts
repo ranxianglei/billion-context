@@ -80,7 +80,9 @@ import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
+import { parseJsonBodySafe, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES } from "../large-json.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+
 import { prependAcpTagToWire, appendAnchorToWire } from "./acp-tag-wire.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
@@ -874,9 +876,11 @@ async function forwardCapturedInner(
     // they get the same dumps/ structured view as the string lane; non-JSON
     // payloads still fall out of the parse below (unchanged behavior).
     if (opts.debug || bodyDumpEnabled()) {
-        const wireText = typeof wireBody === "string" ? wireBody : wireBody.toString("utf8");
+        const wireText = typeof wireBody === "string"
+            ? wireBody
+            : (wireBody.length <= SAFE_WHOLE_STRING_BYTES ? wireBody.toString("utf8") : undefined);
         try {
-            const parsed = JSON.parse(wireText);
+            const parsed = (prepared?.parsedBody ?? parseJsonBodySafe(wireBody)) as Record<string, unknown> & { tools?: Record<string, unknown>[]; messages?: Record<string, string>[]; stream?: boolean };
             if (opts.debug) {
                 const toolNames = (parsed.tools ?? []).map((t: Record<string, unknown>) => {
                     const fn = t.function as { name?: string } | undefined;
@@ -885,7 +889,7 @@ async function forwardCapturedInner(
                 });
                 log("info", `[debug] tools=[${toolNames.join(",")}] msgs=${parsed.messages?.length ?? 0} stream=${parsed.stream ?? false} system_len=${JSON.stringify(parsed.messages?.find((m: Record<string, string>) => m.role === "system")?.content ?? "").length}`);
             }
-            if (bodyDumpEnabled() && knobDumpReqAllowed()) {
+            if (bodyDumpEnabled() && knobDumpReqAllowed() && wireText !== undefined) {
                 const dumpDir = dumpsDir();
                 try { fs.mkdirSync(dumpDir, { recursive: true }); } catch { /* best-effort */ }
                 const sid = prepared?.session.id ?? "unknown";
@@ -1040,8 +1044,7 @@ async function forwardCapturedInner(
     const wireBytes = typeof wireBody === "string" ? Buffer.byteLength(wireBody) : wireBody.byteLength;
     if (opts.debug || wireBytes >= 1024 * 1024) {
         try {
-            const wireText = typeof wireBody === "string" ? wireBody : wireBody.toString("utf8");
-            const sizes = formatForwardFieldSizes(JSON.parse(wireText));
+            const sizes = formatForwardFieldSizes(prepared?.parsedBody ?? parseJsonBodySafe(wireBody));
             if (sizes) log("info", `[${prepared?.session.id ?? "passthrough"}] [forward] field sizes: ${sizes}`);
         } catch { /* non-JSON bodies keep the existing behavior */ }
     }
@@ -1226,13 +1229,16 @@ async function forwardCapturedInner(
     // not clobber the slot.
     const mainSend = prepared !== null && prepared.session !== undefined && !prepared.sidePassthrough && req.method !== "GET" && req.method !== "HEAD";
     if (mainSend && prepared?.session) {
-        const sentBody = typeof wireBody === "string" ? wireBody : wireBody.toString("utf8");
+        const wireTooLargeForStr = typeof wireBody !== "string" && wireBody.length > SAFE_WHOLE_STRING_BYTES;
+        const sentBody = typeof wireBody === "string" ? wireBody : (wireTooLargeForStr ? "" : wireBody.toString("utf8"));
         // #2078: ONE parse of the outbound body for the whole seam block — the
         // estimate's projection, its wire-overhead term, and the image reserve
         // each used to re-parse this same string independently.
         let sentParsed: Record<string, unknown> | null;
         try {
-            const p = JSON.parse(sentBody);
+            const p = wireTooLargeForStr
+                ? (prepared.parsedBody ?? parseJsonBuffer(wireBody as Buffer))
+                : JSON.parse(sentBody);
             sentParsed = p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : null;
         } catch {
             sentParsed = null;
@@ -1729,8 +1735,8 @@ async function forwardCapturedInner(
         let reqModel: string | undefined;
         let rawBody: string | undefined;
         try {
-            rawBody = typeof prepared!.body === "string" ? prepared!.body : prepared!.body.toString("utf8");
-            const parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+            const parsedBody = (prepared!.parsedBody ?? parseJsonBodySafe(prepared!.body)) as Record<string, unknown>;
+            rawBody = typeof prepared!.body === "string" ? prepared!.body : (prepared!.body.length <= SAFE_WHOLE_STRING_BYTES ? prepared!.body.toString("utf8") : undefined);
             reqModel = typeof parsedBody.model === "string" ? parsedBody.model : undefined;
         } catch {
             reqModel = undefined;
@@ -2296,7 +2302,9 @@ async function forwardCapturedInner(
         // tool-call-shaped span the user asked to output verbatim sits in the
         // request, so an identical span in the response is an echo, not a
         // model-invented emission.
-        const wireBodyText = typeof wireBody === "string" ? wireBody : wireBody.toString("utf8");
+        const wireBodyText = typeof wireBody === "string"
+            ? wireBody
+            : (wireBody.length <= SAFE_WHOLE_STRING_BYTES ? wireBody.toString("utf8") : "");
         // #3456: prime the phantom-attachment ledger with every attachment
         // identifier this request ships — the response-side scan treats
         // anything seen in requests as known (see src/phantom-attachment.ts).
@@ -2455,8 +2463,7 @@ async function forwardCapturedInner(
         if (sse) {
             let reqModel: string | undefined;
             try {
-                const wb = typeof wireBody === "string" ? wireBody : wireBody.toString("utf8");
-                const parsed = JSON.parse(wb) as Record<string, unknown>;
+                const parsed = (prepared.parsedBody ?? parseJsonBodySafe(wireBody)) as Record<string, unknown>;
                 if (typeof parsed.model === "string") reqModel = parsed.model;
             } catch { /* non-JSON body: guard stays off */ }
             const rg = resolveCompress(opts.routes, upstreamUrl, reqModel, opts.compress).reasoningGuard;
@@ -2726,7 +2733,7 @@ async function forwardCapturedInner(
         // emitStreamError sends a protocol-appropriate error + finish so the
         // client ends cleanly instead of seeing a bare truncated stream.
         try {
-            const parsedReq = JSON.parse(typeof body === "string" ? body : body.toString("utf8"));
+            const parsedReq = parseJsonBodySafe(body) as Record<string, unknown>;
             const reqHeaders = buildForwardHeaders(headers);
             const textProtocol = prepared.protocol === "responses" && !!prepared.responsesTextProtocol;
             // Same absorb gate as prepare*: the section only exists where the
@@ -2954,7 +2961,7 @@ async function forwardCapturedInner(
             try {
                 let json = JSON.parse(text) as Record<string, unknown>;
                 if (prepared.protocol === "responses" && prepared.responsesTextProtocol) {
-                    const requestBody = JSON.parse(typeof body === "string" ? body : body.toString("utf8")) as Record<string, unknown>;
+                    const requestBody = parseJsonBodySafe(body) as Record<string, unknown>;
                     const requestHeaders = buildForwardHeaders(headers);
                     const visibilityMarkers = resolveCompress(opts.routes, route?.rewrittenUrl, (requestBody as { model?: string }).model, opts.compress).visibilityMarkers ?? true;
                     json = await compressLoopResponsesJson(
@@ -2970,7 +2977,7 @@ async function forwardCapturedInner(
                 // model never saw the fold result. Terminal/mixed rounds fall
                 // through to the one-shot rewriter below.
                 if (prepared.protocol === "anthropic") {
-                    const requestBody = JSON.parse(typeof body === "string" ? body : body.toString("utf8")) as Record<string, unknown>;
+                    const requestBody = parseJsonBodySafe(body) as Record<string, unknown>;
                     // #6003 phase 2: one header object shared by both the re-sign
                     // and the egress pipeline — a plugin-set header must land on
                     // the exact object the signature will cover.

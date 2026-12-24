@@ -21,6 +21,7 @@ billion-context/
 │   │   ├── context-window.ts     #   Context-window resolution (launcher model channel, beta headers)
 │   │   ├── core-pipeline.ts      #   The ONE shared middle layer of the request pipeline (#9174): runCorePipeline — the protocol-agnostic orchestration (kernel pass, snapshot, absorb, title, nudge decision, archive, reap) all four lanes run through via per-lane hooks — plus the record seam (deferred-booking handler + record leg) and the cross-protocol composition that runs inbound(A) through the shared kernel turn to outbound(B) so the two ends can speak different protocols
 │   │   ├── dsh-compaction-guard.ts #   Rejects dsh whole-prefix compaction replays (#1729)
+│   │   ├── dsh-session-gate-store.ts #   Per-session million-context gate persistence in UnifiedStore (#9180)
 │   │   ├── egress-lane-io.ts     #   Egress plane record/serve seam for the non-OpenAI lanes: serve rebuilds the recorded core view from the flow tables, record appends the turn's outbound core as sparse ops (#7398 ruling 7439-4)
 │   │   ├── egress-pending.ts     #   #8970 deferred req booking: buffers a turn computed egress batch in memory and flushes it to the flow at res-done (save()); identical in-flight resends are rejected, restart drops the buffer
 │   │   ├── envelope.ts           #   Egress ack facilities (#8994 retired the x_bili_env envelope): ack header + fault union, current-base / append-prefix / tail-restamp helpers; the x_bili_env create/append parse + anchor/replay fence are gone
@@ -29,10 +30,10 @@ billion-context/
 │   │   ├── headers.ts            #   Client-provided id sanitization for dump filenames (#286)
 │   │   ├── inject.ts             #   Per-wire tool-injection wrappers + FORCE_TEXT_PROTOCOL switch (#1440)
 │   │   ├── observability.ts      #   Body dumps (dumps/req-*.json, raw/*), unrecognized-path stats
-│   │   ├── prepare-anthropic.ts  #   Anthropic request preparation (fold → rebuild → system/nudge injection) (#1440)
-│   │   ├── prepare-google.ts     #   Gemini request preparation incl. :countTokens twin (#1440)
-│   │   ├── prepare-openai.ts     #   OpenAI chat request preparation (#1440)
-│   │   ├── prepare-responses.ts  #   Responses request preparation + codex compact/prompt-cache helpers (#1440)
+│   │   ├── lane-config.ts        #   Shared per-lane absorb and block-ops configuration helpers (#9175)
+│   │   ├── lane-converters.ts    #   Unified 4-protocol wire-to-core and core-to-wire converter registry (#9175)
+│   │   ├── lane-run.ts           #   Single protocol-agnostic lane orchestration spine runLane (#9175)
+│   │   ├── lane-runtime.ts       #   Shared WireLaneAdapter, LaneArgs, and cache-marks runtime types (#9175)
 │   │   ├── protocol-guard.ts     #   Egress-plane protocol guard: strict request-header allowlist — plugin-lane requests under egress must speak only the egress incremental protocol headers; non-allowlisted headers 400 (#8551)
 │   │   ├── relay.ts             #   Upstream relay zone: forward() + fake-completion recovery (#1440 P2 cut 4)
 │   │   ├── rejection-diagnostics.ts #   Bounded terminal-cause diagnostic for a relayed upstream rejection: one nested attempts[].details.error.message, scrubbed + bounded, appended to the relay log line (#4452)
@@ -162,7 +163,6 @@ billion-context/
 │   ├── snapshot/                 # Stage-0 snapshot identity plane: world match, envelope codec, decision glue (#6181/#5874)
 │   │   ├── identity.ts           #   matchWorld verdicts (echo/probe/scatter/issue/diverge/resync) + canon parse (#5874)
 │   │   ├── plane.ts              #   Stage-0 decision glue: R3 identity check, 400 fault breaker, lane decide (#6181)
-│   │   ├── stage0.ts             #   Lane-agnostic stage-0 entry: pin + R3 + stage-0 decision + assembly, shared by the openai and responses lanes (#6181)
 │   │   └── types.ts              #   Shared stage-0 types (type-only, kernel-public-types only) (#6181)
 │   ├── storage/                  # Unified storage layer (schema, SQLite engine ladder, backends) (#2671)
 │   │   ├── backend.ts            #   Storage backend contract: sqlite + mysql operation seam (#3931)
@@ -318,6 +318,7 @@ billion-context/
 │   ├── install-ref.ts            # bili install <ref>: source build from a git ref (branch/tag/PR) + auto-pin (#7806)
 │   ├── invariant-judge.ts        # Outbound-invariant judge: did bili rewrite client history this request (#3842)
 │   ├── lane-credentials.ts       # Per-lane upstream credential override (apiKeyEnv/credentialRef) (#2336)
+│   ├── large-json.ts             # Single-pass SIMD Buffer JSON parser and chunked serializer for >512 MiB payloads
 │   ├── listen-policy.ts          # EADDRINUSE decision table: same-port wait, twin exit, newer adoption (#3044)
 │   ├── liveness.ts               # Three-state alive/busy/dead liveness probing (#3654)
 │   ├── mitm-domains.ts           # Default MITM domain list + subdomain matcher (cycle-free leaf)
@@ -337,7 +338,6 @@ billion-context/
 │   ├── private-host.ts           # Private-upstream host detection shared by launcher + trust gates (#2984)
 │   ├── proxy-tool-result.ts      # Machine-readable business outcome for proxy tools (#1875)
 │   ├── remote-notices.ts         # Remote announcement feed watcher: fail-open polling, last-known-good snapshot (#5548)
-│   ├── request-membership.ts     # Settle-side membership probe: is this usage report ours (#4805)
 │   ├── resolver-wedge.ts         # Persistent local DNS resolver wedge detector + alarm (#5221)
 │   ├── responses-tool-output.ts  # Responses tool-output image parts: projection + patch helpers
 │   ├── rollout.ts                # Feature rollout: per-install uuid, basis-point buckets, nested cohorts (#3062)
