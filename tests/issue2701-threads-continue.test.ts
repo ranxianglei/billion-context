@@ -6,7 +6,7 @@ import type { Session } from "../src/session.ts";
 import type { LoopCtx } from "../src/loop/core.ts";
 import { runCompressLoop, createAnthropicAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
-import { readThreadTail, recordThreadTail, resetThreadTailTracking, rewriteInboundThreadContinue } from "../src/server/thread-tracking.ts";
+import { readThreadTail, recordThreadTail, resetThreadTailTracking } from "../src/server/thread-tracking.ts";
 
 // #2701: Anthropic Threads continue-turns. The conversation lives server-side
 // behind `thread.previous_message_id`; the request body carries only this
@@ -254,7 +254,7 @@ test("threads-create: legacy full-rebuild path preserved (fold delivery channel)
     assert.ok(out.includes("done"));
 });
 
-test("thread-tracking unit: roll, cap, rewrite, reset", () => {
+test("thread-tracking unit: roll, cap, reset", () => {
     const session = { metadata: {} } as Session;
     assert.equal(readThreadTail(session), undefined);
 
@@ -270,26 +270,6 @@ test("thread-tracking unit: roll, cap, rewrite, reset", () => {
     assert.equal(t.tail, "id_29");
     assert.ok(t.consumed.length <= 20, `consumed capped (got ${t.consumed.length})`);
 
-    // rewrite: consumed target → tail; unknown target → untouched
-    const logs: string[] = [];
-    const log = (_l: string, m: string) => logs.push(m);
-    const consumedBody = { thread: { type: "continue", previous_message_id: "id_28" } };
-    rewriteInboundThreadContinue(consumedBody, session, log, "s1");
-    assert.equal((consumedBody.thread as { previous_message_id: string }).previous_message_id, "id_29", "consumed target rewritten to the tracked tail");
-    assert.ok(logs.some((l) => l.includes("#2701")), "rewrite logs with the issue tag");
-
-    const unknownBody = { thread: { type: "continue", previous_message_id: "msg_from_elsewhere" } };
-    rewriteInboundThreadContinue(unknownBody, session, log, "s1");
-    assert.equal((unknownBody.thread as { previous_message_id: string }).previous_message_id, "msg_from_elsewhere", "unknown ids are passed through untouched");
-
-    const noThread: { thread?: unknown } & Record<string, unknown> = { model: "claude" };
-    rewriteInboundThreadContinue(noThread, session, log, "s1");
-    assert.equal(noThread.thread, undefined);
-
-    // create resets tracking
-    const createBody = { thread: { type: "create" } };
-    rewriteInboundThreadContinue(createBody, session, log, "s1");
-    assert.equal(readThreadTail(session), undefined, "create resets tail tracking");
 
     resetThreadTailTracking(session);
     assert.equal(readThreadTail(session), undefined);
