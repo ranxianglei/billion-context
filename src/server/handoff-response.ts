@@ -35,7 +35,7 @@ export type HandoffReply = ReturnType<typeof createHandoffReply>;
  * content types. Callers skip nulls: an under-count can only shift a cluster
  * SUFFIX for an identical repeated identity, never mint a wrong bare id.
  */
-function baseIdOfCore(m: BiliMessage): string | null {
+export function baseIdOfCore(m: BiliMessage): string | null {
     const text = m.text ?? "";
     // #9271: on the egress plane the codec mints NO id — rows are born "" and
     // the record leg issues the server-issued r<rid> (KDD #28). baseIdOfCore
@@ -876,9 +876,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // / no store / empty view → captureRid === null). Running it anyway
             // double-records: on a folded re-render the ledger seed below already
             // contains the capture orphan, so the reply is counted twice and
-            // mints a `_1` duplicate id that slips past recordEgressReply's
-            // idempotency guard (it compares bytes.id, and `base_1` !== `base`),
-            // appending a second identical reply row. Gate on captureRid === null.
+            // appended a second time as an identical row. (PRE-#9271 this note
+            // claimed the duplicate "slips past recordEgressReply's idempotency
+            // guard (it compares bytes.id, and `base_1` !== `base`)" — the guard
+            // now compares CONTENT via egressEchoContentEq (#9271), so an
+            // identical re-render WOULD be caught there; the gate stays because
+            // the capture pass already owns the row.) Gate on captureRid === null.
             // #8970: a deferred turn whose flush failed (or whose pending was
             // lost) must NOT fall through to recordEgressReply -- a res row
             // never books without its req batch.

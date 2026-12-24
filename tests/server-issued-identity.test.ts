@@ -38,9 +38,13 @@
  *     ordering separators are outbound-only);
  *  12. an h_ row identity is a hard fault, fail-closed (#8953 point-1);
  *  13. "" birth + the issued r<rid> wire shape binds back onto the born row
- *      (the identity chain completes; #8949 birth, #8953 binding);
+ *      (the identity chain completes; #8949 birth, #8953 binding) — and the
+ *      "" strip never makes content optional (drift lands as a U, not a
+ *      silent absorption);
  *  14. deriveCanonicalMessageId mints "" under egressPlaneOn (#8949) — the
- *     plumbing baseIdOfCore now passes (#9271 fix A).
+ *     plumbing baseIdOfCore now passes (#9271 fix A);
+ *  15. baseIdOfCore itself mints "" for all four core kinds on the plane —
+ *     the fix-A regression pin (revert handoff-response.ts → this goes red).
  */
 
 import { test } from "node:test";
@@ -56,6 +60,7 @@ import { rebuildEgressKstateOverlay, egressBlockView } from "../src/storage/egre
 import { stampEgressRids, stampFlowNumbers, recordEgressReply } from "../src/server/egress-lane-io.ts";
 import { deriveCanonicalMessageId } from "acp-kernel/wire";
 import type { BiliMessage } from "acp-kernel/wire";
+import { baseIdOfCore } from "../src/server/handoff-response.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-server-issued-"));
@@ -436,6 +441,14 @@ test("13: rows born with \"\" (KDD #28) take dense rids, and the issued r<rid> w
     assert.equal(flowCount(dbOf(st), sid), before, "the issued shape binds onto the born rows — nothing re-recorded");
     assert.deepEqual(view.map((r) => r.rid), [0, 1, 2], "rids preserved");
     assert.ok(!view.some((r) => r.bytes!.includes("h_")), "no content-hash id anywhere");
+    // The negative direction (#9271 review): the "" strip never makes content
+    // optional. A born-"" row whose content DIFFERS from its r<rid> echo is
+    // NOT absorbed — the drift converges to a U on the same rid (test 3's
+    // shape), never a silent zero-op absorption.
+    const beforeDrift = flowCount(dbOf(st), sid);
+    const drifted = turn(st, sid, [M("r1", "hello"), M("r2", "a DIFFERENT answer", "assistant")]);
+    assert.ok(flowCount(dbOf(st), sid) > beforeDrift, "content drift is not absorbed by the \"\" strip — it lands as a U");
+    assert.ok(drifted.find((r) => r.rid === 2)!.bytes!.includes("a DIFFERENT answer"), "the drifted bytes converge onto the same rid");
 });
 
 test("14: deriveCanonicalMessageId mints no id under egressPlaneOn (#8949) — baseIdOfCore now passes the plane flag (#9271 fix A)", { timeout: 60_000 }, () => {
@@ -444,4 +457,23 @@ test("14: deriveCanonicalMessageId mints no id under egressPlaneOn (#8949) — b
     const off = deriveCanonicalMessageId("user", "text", "hello");
     assert.match(off, /^h_[0-9a-f]{16}$/, "off-plane: content-addressed fingerprint, unchanged");
     assert.equal(deriveCanonicalMessageId("user", "text", "hello", { egressPlaneOn: false }), off, "explicit false is the same off-plane bytes");
+});
+
+test("15: baseIdOfCore mints NO content-hash id on the plane — the #9271 fix-A regression pin (revert handoff-response.ts and this goes red)", { timeout: 60_000 }, () => {
+    // The reply-fallback leg derives reply ids through baseIdOfCore →
+    // ClusterCounter. PRE-#9271 it derived the off-plane h_ fingerprint even
+    // on the plane, leaking h_ into the recorded reply bytes (the identity-
+    // chain break this issue fixes). On-plane every core kind must mint ""
+    // (KDD #28) — the record leg issues the server-issued r<rid>. Tests 8/10
+    // hand-build "" replies and bypass this function, so without this pin a
+    // refactor dropping the plane argument would ship silently green.
+    const cores: BiliMessage[] = [
+        { role: "user", contentType: "text", text: "hello" } as BiliMessage,
+        { role: "assistant", contentType: "reasoning", text: "thinking" } as BiliMessage,
+        { role: "assistant", contentType: "tool-call", text: '{"command":"ls"}', toolName: "bash" } as BiliMessage,
+        { role: "tool", contentType: "tool-result", text: "out", toolName: "bash" } as BiliMessage,
+    ];
+    for (const m of cores) {
+        assert.equal(baseIdOfCore(m), "", `on-plane base id for ${m.contentType} must be "" (the record leg issues r<rid>), got ${JSON.stringify(baseIdOfCore(m))}`);
+    }
 });
