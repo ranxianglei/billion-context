@@ -641,13 +641,21 @@ export function ccrRetrievalTtlMs(): number {
     return Number.isFinite(v) && v >= 0 ? v : 10 * 60 * 1000;
 }
 
-export type CodexCompactMode = "intercept" | "pass";
+export type CodexCompactMode = "intercept" | "takeover" | "pass";
 
 /** BILI_CODEX_COMPACT > codexCompact > "intercept". Read per-request so the kill-switch flips without a restart. */
 export function codexCompactMode(): CodexCompactMode {
+    const parse = (raw: unknown): CodexCompactMode | undefined => {
+        if (typeof raw !== "string") return undefined;
+        const norm = raw.trim().toLowerCase();
+        if (norm === "pass") return "pass";
+        if (norm === "takeover") return "takeover";
+        if (norm === "intercept") return "intercept";
+        return undefined;
+    };
     const envRaw = process.env.BILI_CODEX_COMPACT;
-    if (envRaw !== undefined) return envRaw.trim().toLowerCase() === "pass" ? "pass" : "intercept";
-    return loadConfigFile().codexCompact === "pass" ? "pass" : "intercept";
+    if (envRaw !== undefined) return parse(envRaw) ?? "intercept";
+    return parse(loadConfigFile().codexCompact) ?? "intercept";
 }
 
 /** BILI_DSH_AUTHORED_COMPACTION — #3733 bili-authored dsh client compaction.

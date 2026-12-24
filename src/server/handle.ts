@@ -32,7 +32,7 @@ import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient
 import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
-import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
+import { codexCompactGatePre, codexCompactIntercepts, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -3948,7 +3948,7 @@ async function handleRequest(
                         parsed: laneParsed, req, opts, core, config: reqConfig, prompts: reqPrompts, surface: reqSurface, log, session,
                         pluginMode, internalFallback, nativeWindow: laneNativeWindow, model: laneModel, stream: laneStream,
                         visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
-                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
+                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel, identity: bodyIdentity,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
@@ -3982,17 +3982,54 @@ async function handleRequest(
                     !responsesCompact &&
                     isCodexHost(req.headers) &&
                     hasCompactionTrigger((parsed as ResponsesRequestBody).input);
+                const isCodexCompactPrompt =
+                    protocol === "responses" &&
+                    !responsesCompact &&
+                    !isCodexCompactTrigger &&
+                    isCodexHost(req.headers) &&
+                    hasCompactionPrompt((parsed as ResponsesRequestBody).input);
                 if (isCodexCompactTrigger) {
                     const mode = codexCompactMode();
                     const gatePre = codexCompactGatePre(session, reqConfig.modelContextLimit);
-                    if (mode === "intercept" && gatePre) prepared = await runPrepare();
+                    if ((mode === "intercept" && gatePre) || mode === "takeover") {
+                        prepared = await runPrepare();
+                        if (mode === "takeover" && prepared && !prepared.codexForge) {
+                            const catchup = await preflightCompressIfNeeded(
+                                prepared,
+                                runPrepare,
+                                req,
+                                bodyBuffer,
+                                res,
+                                opts,
+                                core,
+                                reqConfig,
+                                nativeWindow,
+                                requestModel,
+                                resolvedNativeWindow,
+                                windowShrinkReason,
+                                route,
+                                affinity,
+                                anonAffinity !== null,
+                                log,
+                                instanceId,
+                                v1Meta,
+                                true,
+                                true,
+                            );
+                            if (!isPreflightFailFast(catchup)) {
+                                prepared = catchup;
+                            }
+                        }
+                    }
                     if (prepared) memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
                     if (prepared?.codexForge) {
+                        prepared.resetAfterSuccess = undefined;
                         return { body: prepared.body, prepared };
                     }
                     // runPrepare may have mutated parsed before failing to forge.
                     // Normalize the original wire input only: fc_bili_* records
                     // are local summaries, not valid upstream compaction items.
+                    await ensureBodyBuffer();
                     const original = JSON.parse(bodyBuffer.toString("utf8")) as ResponsesRequestBody;
                     const { items, replaced, dropped } = replaceBiliCompactionItems(Array.isArray(original.input) ? original.input : []);
                     const normalized = replaced + dropped > 0;
@@ -4145,7 +4182,18 @@ async function handleRequest(
                 // A locally-served codex compaction forge never reaches an
                 // upstream: preflight would burn summarization rounds for a
                 // reply that is already forged (#3008 prompt form).
-                if (!countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane) {
+                const compactModeNow = codexCompactMode();
+                const needsStaleCompactCatchup =
+                    isCodexCompactPrompt &&
+                    !prepared.codexForge &&
+                    codexCompactIntercepts(compactModeNow) &&
+                    isCodexHost(req.headers);
+                const needsStrictCompactTakeover =
+                    compactModeNow === "takeover" &&
+                    !prepared.codexForge &&
+                    isCodexHost(req.headers) &&
+                    (isCodexCompactPrompt || responsesCompact);
+                if (!countTokens && (!responsesCompact || needsStrictCompactTakeover) && !prepared.codexForge && !prepared.threadsLane) {
                     const outcome = await preflightCompressIfNeeded(
                         prepared,
                         runPrepare,
@@ -4168,6 +4216,8 @@ async function handleRequest(
                         log,
                         instanceId,
                         v1Meta,
+                        isReprepare === true || needsStaleCompactCatchup || needsStrictCompactTakeover,
+                        needsStrictCompactTakeover,
                     );
                     if (isPreflightFailFast(outcome)) {
                         // #301: the payload still overflows the window and
@@ -4231,6 +4281,9 @@ async function handleRequest(
                         return null;
                     }
                     prepared = outcome;
+                    if (prepared.codexForge) {
+                        prepared.resetAfterSuccess = undefined;
+                    }
                 }
                 // #1266: capture the CLIENT's raw incoming wire AFTER session
                 // binding so the filename carries the session id — INCOMING↔REQ
