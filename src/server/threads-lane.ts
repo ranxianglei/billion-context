@@ -17,6 +17,14 @@
 
 import type { EgressViewRow } from "../storage/egress-state.js";
 
+// [#9214] session_ext key — the out-of-band compress fold writer (plugin.ts) stamps
+// this true when it retires ledger rows mid-turn. The threads relay decision (lane-run)
+// reads it to force a CREATE re-anchor on the next turn: a fold absorbed into the base
+// would otherwise read as a pure append and CONTINUE a stale upstream thread (permanent
+// divergence). Cleared once a CREATE re-anchors upstream to the folded ledger. It lives
+// in session_ext (not session.metadata) because the folding turn never reaches save().
+export const THREADS_REANCHOR_KEY = "threads:reanchorPending";
+
 /** Does this request body carry an anthropic Threads `thread` field? */
 export function isThreadsBody(parsed: unknown): boolean {
     const thread = (parsed as { thread?: unknown } | null)?.thread;

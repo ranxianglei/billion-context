@@ -46,7 +46,7 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js
 import { resolveLaneDecisions } from "./lane-decisions.js";
 import { CONVERTERS } from "./lane-converters.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { isThreadsBody, ledgerPureAppend } from "./threads-lane.js";
+import { isThreadsBody, ledgerPureAppend, THREADS_REANCHOR_KEY } from "./threads-lane.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { readThreadTail } from "./thread-tracking.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
@@ -181,15 +181,23 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             const st = getStore().egressOpLogStore();
             if (st) {
                 egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
-                if (threadsMode) {
+                if (threadsMode && incrView === undefined) {
                     // [#9214] threads relay: a continue carries only the turn's delta;
                     // the ledger is the full history. Assemble the base ahead of the
                     // delta so the kernel's view is whole and the record leg sees a pure
                     // append. Bootstrap (the create itself) has no base — the client's
-                    // full history is the source, exactly once.
+                    // full history is the source, exactly once. The incrView guard keeps
+                    // this off the ACP incremental-resend path (which already assembles a
+                    // full view — prepending the ledger base again would duplicate it).
                     if (!egressAuth.bootstrapping && egressAuth.base.length > 0) {
                         const baseCore = rebuildCoreFromLog(egressAuth.base);
-                        if (baseCore !== null && baseCore.length > 0) {
+                        if (baseCore === null) {
+                            // rule 0: a corrupt ledger on a continue turn must fail loud.
+                            // Falling through to CREATE + delta-only would silently
+                            // truncate the client's entire upstream thread history.
+                            throw new EgressStateCorruptError(sessionId, "threads relay: ledger base is unrebuildable on a continue turn — refusing a delta-only create that would truncate the upstream thread");
+                        }
+                        if (baseCore.length > 0) {
                             threadsDelta = msgs as BiliMessage[];
                             msgs = [...baseCore, ...msgs];
                             originalMessages = msgs;
@@ -292,17 +300,25 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // upstream must have a live tail to continue from. CONSERVATIVE DEFAULT: any
         // doubt (no base, no record, base not the exact head, no live tail) → CREATE,
         // which re-anchors upstream to bili's whole ledger and is always safe.
-        // NOTE(review): a fold is written by the separate compress-time writer
-        // (plugin.ts recordEgressTurn fold:true, prev:undefined), not this per-turn
-        // record leg. VERIFY e2e that a folded turn's `recorded` reflects the base
-        // retirement so the turn right after a fold re-anchors (CREATE) rather than
-        // continuing a stale upstream thread; if not, gate CONTINUE on a fold probe.
-        if (threadsMode) {
+        // [#9214] fold guard: an out-of-band compress fold (plugin.ts writer) is already
+        // absorbed into `base` by the time we read it, so ledgerPureAppend would read TRUE
+        // over a folded base and CONTINUE a stale upstream thread (permanent divergence).
+        // The fold writer stamps THREADS_REANCHOR_KEY in session_ext (it runs mid-turn and
+        // never reaches save()); a pending flag forces CREATE (the re-anchor delivers the
+        // folded view to upstream) and is cleared here.
+        //
+        // Gated on egressAuth !== null: when the egress plane is OFF (or no store) there is
+        // no ledger to re-anchor to — leave threadsOutbound undefined so toWire's `...src`
+        // keeps the client's own thread field (verbatim passthrough, the base behavior).
+        // Emitting CREATE + delta-only there would truncate the client's upstream thread.
+        if (threadsMode && egressAuth !== null && incrView === undefined) {
             const tailRef = readThreadTail(session)?.tail;
-            const baseView = egressAuth?.base ?? [];
-            const reAnchor = threadsBaseLen < 0 || recorded === null || !ledgerPureAppend(baseView, recorded) || tailRef === undefined;
+            const baseView = egressAuth.base;
+            const foldPending = getStore()?.getSessionExt(sessionId, THREADS_REANCHOR_KEY) === true;
+            const reAnchor = threadsBaseLen < 0 || recorded === null || !ledgerPureAppend(baseView, recorded) || tailRef === undefined || foldPending;
             if (reAnchor) {
                 threadsOutbound = { thread: { type: "create" }, core: null };
+                if (foldPending) getStore()?.setSessionExt(sessionId, THREADS_REANCHOR_KEY, false);
             } else {
                 const tail = processedMessages.length > threadsBaseLen ? processedMessages.slice(threadsBaseLen) : threadsDelta;
                 threadsOutbound = { thread: { type: "continue", previous_message_id: tailRef }, core: (tail ?? []) as BiliMessage[] };
@@ -405,6 +421,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         stream,
         compressInjected: injectTools,
         pluginMode,
+        // [#9214] live threads-relay flag: handle.ts uses it to skip preflight
+        // compression on threads turns (the relay owns the context; a preflight
+        // fold would be an out-of-band retire the fold guard must catch).
+        threadsLane: threadsMode,
         mcpDialectNote: laneDecisions.mcpDialect,
         nudge,
         nudgeOutcome,

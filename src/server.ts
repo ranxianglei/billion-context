@@ -2362,10 +2362,11 @@ export type Prepared = {
      *  without contacting upstream — zero egress, zero billing for the lane. */
     autoModeForge?: { variant: "severity" | "block"; body: string; contentType: string };
     /** [#9214] threads mode flag: set when this turn's request body carries an
-     *  anthropic Threads `thread` field. The relay-rendering lane uses it to
-     *  route the turn (tail-append record + thread-field rendering from the
-     *  ledger) and to skip preflight — a delta-only continue says nothing about
-     *  the real thread size, and the ledger is the budget truth. */
+     *  anthropic Threads `thread` field. Consumed in handle.ts to skip preflight
+     *  compression on threads turns — the relay lane (runLane) owns the context
+     *  (base+delta assembled from the ledger), so a preflight fold here would be an
+     *  out-of-band retire; a delta-only continue also says nothing about the real
+     *  thread size, and the ledger is the budget truth. */
     threadsLane?: boolean;
 };
 

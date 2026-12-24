@@ -2032,7 +2032,15 @@ export async function* runCompressLoop(
         // server/thread-tracking.ts). In `finally` on purpose: an id whose
         // stream later died mid-parse was still consumed upstream, and this
         // runs on every exit shape including throws.
-        if (threadContinue) {
+        // [#9214] Record the thread tail on EVERY threads turn (create or continue),
+        // not just continue turns. The relay lane (lane-run) decides create/continue
+        // per turn from the ledger; a CREATE turn's response id is the tail the NEXT
+        // continue must reference. Gating on threadContinue (which reflects the rebuilt
+        // body's thread field) deadlocked the loop: a create decision recorded no tail,
+        // so the next turn's tailRef was undefined → create again, forever — the
+        // CONTINUE branch never ran and every turn re-uploaded full history.
+        const threadKind = (requestBody.thread as { type?: unknown } | undefined)?.type;
+        if (threadKind === "create" || threadKind === "continue") {
             for (const id of adapter.threadResponseIds?.() ?? []) {
                 recordThreadTail(ctx.session, id);
             }

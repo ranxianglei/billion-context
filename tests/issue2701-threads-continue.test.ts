@@ -254,6 +254,26 @@ test("threads-create: legacy full-rebuild path preserved (fold delivery channel)
     assert.ok(out.includes("done"));
 });
 
+test("threads-create records the response tail — the relay lane's next continue depends on it (#9214)", async () => {
+    const ctx = makeCtx("t9214-create-tail");
+    ctx.messages.push({ id: "orig_1", role: "user", contentType: "text", text: "hello" });
+    const body = {
+        ...clientContinueBody(),
+        thread: { type: "create" },
+        messages: [{ role: "user", content: "hello" }],
+    };
+    // Single round, no tool call: the response carries one message_start id.
+    const round1 = messageStart("msg_c1") + textBlock(0, "hi") + messageDelta("end_turn") + messageStop;
+    await drain(round1, ctx, body, (async () => new Response("", { status: 200 })) as typeof fetch);
+    // #9214 CRITICAL 1 regression net: a CREATE turn MUST record its response id
+    // as the thread tail. The recording used to be gated on threadContinue (the
+    // rebuilt body's thread field), so a create decision recorded nothing — and
+    // the relay lane's next continue found tailRef===undefined and re-anchored
+    // to CREATE again, forever (the CONTINUE branch was dead code). A create
+    // turn's response id IS the next continue's target.
+    assert.equal(readThreadTail(ctx.session)?.tail, "msg_c1", "create turn records the response id as the tail");
+});
+
 test("thread-tracking unit: roll, cap, reset", () => {
     const session = { metadata: {} } as Session;
     assert.equal(readThreadTail(session), undefined);

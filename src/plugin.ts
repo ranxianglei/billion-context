@@ -13,6 +13,7 @@ import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, reasoningBlankRidsFromRefs } from "./server/egress-lane-io.js";
 import { renderAnchorTag } from "./server/egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
+import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
@@ -2947,6 +2948,15 @@ export async function handlePluginTool(
                     // kernel stamps it as ledgerSeq on every re-render — the record
                     // leg then binds the carrier by rid, retiring its msgid lookup.
                     syncCarrierRidsFromLedger(session, foldView);
+                    // [#9214] threads relay fold guard: this out-of-band fold retires
+                    // ledger rows the upstream thread has not seen. Stamp the re-anchor
+                    // flag (session_ext — this turn never reaches save()) so the next
+                    // threads turn forces a CREATE instead of continuing a stale thread.
+                    try {
+                        getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+                    } catch (flagErr) {
+                        deps.log("error", `[${session.id}] [plugin] threads reanchor flag suppressed: ext write failed (${String(flagErr)})`);
+                    }
                     // #9076: the compress fold retires the ledger row the client's
                     // incremental anchor points at, and the receipt below is the next
                     // thing the client sees — so mint a fresh anchor ON the receipt and

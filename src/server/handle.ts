@@ -4093,7 +4093,7 @@ async function handleRequest(
                     requireNudge: preparedCs?.requireNudge === true,
                     requireRecommendation: preparedCs?.requireRecommendation === true,
                     postComPressTail: preparedCs?.postComPressTail === true,
-                    modelRound: !countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane,
+                    modelRound: !countTokens && !responsesCompact && !prepared.codexForge,
                 });
                 // #6522: an ACTUAL injection re-opens the uncovered-history note
                 // latch (postCompressTail, src/stream.ts). A fresh nudge is a new
