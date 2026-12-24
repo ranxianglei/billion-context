@@ -319,6 +319,11 @@ function assertEgressOpsInvariants(
      *  emergency-truncation latch declared it clipped this session. A non-system
      *  U on one of those rids is server-side rendering, not client drift. */
     truncatedRids?: ReadonlySet<number>,
+    /** #9176 (source-based): the set of ledger rids the KERNEL's reasoning
+     *  blank node declared it blanked in this compress (fold). A non-system U
+     *  on one of those rids is the kernel's own reclaim (blanking an already-
+     *  booked reasoning row), not client drift. */
+    reasoningBlankRids?: ReadonlySet<number>,
 ): void {
     // Ruling 2026-12-18 (egress rid-only): a U row is an ERROR on armed lanes —
     // accepted rows are frozen; the only legitimate U is the system row (rid 0,
@@ -358,9 +363,14 @@ function assertEgressOpsInvariants(
                 // #9013 audit: the id field alone changed on a rid-bound row —
                 // a re-identification (fork re-render), not content drift.
                 loggerLog("info", `[egress] #9013 id-remint U exempted (id field only, rid-bound): session=${sessionId} rid=${op.rid} bytes=${op.bytes.length}`);
+            } else if (isReasoningBlankU(op, reasoningBlankRids)) {
+                // #9176 audit: the fold's reasoning reclaim — the kernel blanked
+                // an already-booked reasoning row (text -> "") and declared the
+                // rid; server-side rendering by provenance, never by bytes.
+                loggerLog("info", `[egress] #9176 reasoning-blank U exempted (fold reclaim provenance): session=${sessionId} rid=${op.rid} bytes=${op.bytes.length}`);
             } else {
                 throw new EgressInvariantFaultError(
-                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U is the system row (sentinel rid 0)`,
+                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U are the system row (sentinel rid 0), kernel truncation, id remint, tag-only, and reasoning reclaim`,
                 );
             }
         }
@@ -380,14 +390,20 @@ function assertEgressOpsInvariants(
 // rid is a full-mode fault. The armed U-gate above only inspects ops, so an
 // identical-bytes re-write (no U) slips past it; this closes that hole. Only the
 // system row is exempt — no other fallbacks (owner: 先红后修).
-function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[]): void {
+function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[], reasoningBlankRids?: ReadonlySet<number>): void {
     const rids = new Set<number>();
     for (const row of prev) if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid >= 1) rids.add(row.rid);
     for (const row of next) {
         if (row.msgid === EGRESS_SYSTEM_MSGID) continue;
         const hit = row.declaredRid !== undefined && rids.has(row.declaredRid) ? row.declaredRid
             : row.rid !== undefined && rids.has(row.rid) ? row.rid : undefined;
-        if (hit !== undefined) throw new EgressInvariantFaultError(`full-duplicate write to existing ledger row rid ${hit} — egress is incremental by default; re-writing an accepted (frozen) rid is a full-mode fault`);
+        if (hit !== undefined) {
+            // #9176: the fold-time reasoning reclaim re-writes a reasoning row the
+            // kernel DECLARED it blanked (reasoningBlankRids). That U is reclaim
+            // provenance, not a full-mode rewrite — exempt exactly those rids.
+            if (reasoningBlankRids !== undefined && reasoningBlankRids.has(hit)) continue;
+            throw new EgressInvariantFaultError(`full-duplicate write to existing ledger row rid ${hit} — egress is incremental by default; re-writing an accepted (frozen) rid is a full-mode fault`);
+        }
     }
 }
 
@@ -864,6 +880,18 @@ function isKernelTruncationU(op: EgressOp, truncatedRids: ReadonlySet<number> | 
     return truncatedRids.has(op.rid);
 }
 
+// #9176: PROVENANCE check for the fold's reasoning reclaim — mirrors
+// isKernelTruncationU. The kernel's reasoning-blank node declares the refs it
+// blanked; the host maps them to rids (m<rid> on the egress plane) and passes
+// them down as reasoningBlankRids. A non-system U on a declared rid is the
+// kernel's own blanking of an already-booked reasoning row, never client drift.
+// Fail-closed: a rid the kernel never declared stays a fault.
+function isReasoningBlankU(op: EgressOp, reasoningBlankRids: ReadonlySet<number> | undefined): boolean {
+    if (op.type !== "U") return false;
+    if (reasoningBlankRids === undefined || op.rid === undefined) return false;
+    return reasoningBlankRids.has(op.rid);
+}
+
 // #8856: a U op whose bytes differ from its ledger row ONLY in the
 // citation-tag layer is server-metadata asymmetry, not client content
 // drift — the ledger row was stamped at record time (#8759), the client
@@ -1164,6 +1192,13 @@ export function recordEgressTurn(args: {
      *  said it clipped this row), never by inspecting the bytes. Fail-closed:
      *  a rid the kernel never declared stays a fault. */
     truncatedRids?: ReadonlySet<number>;
+    /** #9176: the set of ledger rids the KERNEL's reasoning-blank node declared
+     *  it blanked in this compress (fold). The fold booking maps the kernel's
+     *  declared refs (m<rid> on the egress plane) to rids and passes them in; a
+     *  non-system U on one of those rids is exempt from the armed U-gate by
+     *  PROVENANCE (the kernel blanked it), never by inspecting the bytes.
+     *  Fail-closed: a rid the kernel never declared stays a fault. */
+    reasoningBlankRids?: ReadonlySet<number>;
     /** #8970 (deferred req booking — the issue's final rule: book the req
      *  only at res done): when present (and the turn is not a compress fold),
      *  the append does NOT run at prepare time. The fully-computed batch
@@ -1328,7 +1363,7 @@ export function recordEgressTurn(args: {
     if (
         args.chainDeclared === true
         && args.reanchor !== true
-        && ops.some((op) => op.type === "D" || (op.type === "U" && op.rid !== 0 && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isTagOnlyU(op, prev) && !isKernelTruncationU(op, args.truncatedRids)))
+        && ops.some((op) => op.type === "D" || (op.type === "U" && op.rid !== 0 && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isTagOnlyU(op, prev) && !isKernelTruncationU(op, args.truncatedRids) && !isReasoningBlankU(op, args.reasoningBlankRids)))
     ) {
         throw new EgressChainAnchorError(
             `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,
@@ -1367,9 +1402,9 @@ export function recordEgressTurn(args: {
         // D-gate it fed was retired in #8908 (the parameter was already dead
         // in the gate body), and the gate's system-U exemption now keys on
         // the sentinel rid 0 instead of the msgid constant.
-        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids);
+        assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
         // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
-        assertNoFullDuplicateWrites(prev, next);
+        assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is

@@ -60,13 +60,17 @@ function recordBaseline(store: EgressOpLogStore, sessionId: string) {
     return store.egressStateView(sessionId);
 }
 
-/** Build the incremental core the lane would: seed = ledger rows 0..a2, tail = u3. */
-function buildIncrementalCore(view: ReturnType<EgressOpLogStore["egressStateView"]>): BiliMessage[] {
+/** Build the incremental core the lane would: seed = ledger rows 0..a2, tail = u3.
+ *  Returns the full core (what the kernel processes against the seed) AND the
+ *  tail alone — the record leg persists only the increment (#9174: egress is
+ *  incremental by default, each turn records only its delta). */
+function buildIncrementalCore(view: ReturnType<EgressOpLogStore["egressStateView"]>): { core: BiliMessage[]; tail: BiliMessage[] } {
     const a2Idx = view.findIndex((r) => r.direction === "res" && r.rid === 4);
     assert.ok(a2Idx >= 0, "a2 res row (rid 4) present in ledger");
     const seed = rebuildCoreFromLog(view.slice(0, a2Idx + 1)) ?? [];
     assert.ok(seed.length > 0, "seed rebuilt from ledger");
-    return [...seed, msg("acp_flow_4", "user", "u3")];
+    const tail: BiliMessage[] = [msg("acp_flow_4", "user", "u3")];
+    return { core: [...seed, ...tail], tail };
 }
 
 import assert from "node:assert/strict";
@@ -77,7 +81,7 @@ test("incremental core: the armed swap WOULD corrupt it (latent bug, justifies b
     const session = { metadata: {} } as unknown as Session;
     try {
         const view = recordBaseline(H.store, sessionId);
-        const core = buildIncrementalCore(view);
+        const { core } = buildIncrementalCore(view);
         const outcome = resolveEgressAuthority({ session, st: H.store, sessionId, core, log: quiet, armed: true });
         const swapped = outcome.swappedCore;
         assert.ok(swapped !== null, "probe passes (swap is attempted)");
@@ -100,19 +104,20 @@ test("incremental core: using it directly (skip swap) + record leg yields the co
     const session = { metadata: {} } as unknown as Session;
     try {
         const view = recordBaseline(H.store, sessionId);
-        const core = buildIncrementalCore(view);
+        const { core, tail } = buildIncrementalCore(view);
         const outcome = resolveEgressAuthority({ session, st: H.store, sessionId, core, log: quiet, armed: true });
         // The lane's fix: msgs stays = core (authoritative), swap NOT applied,
-        // but egressSwapApplied is marked so the record leg still runs.
+        // and the record leg persists ONLY the tail (the increment). Re-writing
+        // the accepted seed rows is a full-mode fault the armed gate rejects.
         const recorded = recordEgressTurnSafely(H.store, sessionId, {
             prev: outcome.base,
             baseSeq: outcome.baseSeq,
-            conversation: core,
+            conversation: tail,
             systemText: "sys",
             log: quiet,
             armed: true,
         });
-        assert.ok(recorded !== null, "record leg ran on the incremental core");
+        assert.ok(recorded !== null, "record leg ran on the incremental tail");
         const finalView = H.store.egressStateView(sessionId);
         const nonSystem = finalView.filter((r) => r.type !== "system");
         // Ledger bytes carry record-time ACP citation tags

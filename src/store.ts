@@ -55,6 +55,8 @@ export function effectiveCcr(session: Session | undefined): CcrSettings | undefi
 }
 
 export function ccrEnabled(session: Session | undefined): boolean {
+    // (#9176) CCR is force-off while the egress plane is armed for this session.
+    if (session?.metadata["egressAuthority"] === true) return false;
     return effectiveCcr(session)?.enabled === true;
 }
 

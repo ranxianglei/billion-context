@@ -1,0 +1,208 @@
+// src/server/lane-runtime.ts — the shared request-pipeline contract (#9174 item-4).
+//
+// ONE spine (lane-run.ts runLane) for all four wire lanes. A lane adapter is
+// TWO conversions plus minimal metadata:
+//   toCore(parsed)            wire -> core   (input conversion)
+//   toWire({core, ...})       core -> wire   (output conversion; produces the
+//                                             COMPLETE body — system/tools/nudge
+//                                             placement is the lane's own)
+// Everything protocol-agnostic — the kernel pass, egress authority, system-prompt
+// assembly, the nudge decision, clamping, stats, the error ladder, the ack —
+// runs ONCE in runLane. The four prepare-<wire>.ts files collapse to thin
+// shells over runLane.
+
+import type http from "node:http";
+import type { CompressionCore, Config, CoreMessage, PackSurface, Prompts, RenderStrategy, ToolPrompts } from "acp-kernel";
+import type { BiliMessage } from "acp-kernel/wire";
+import type { ProxyOptions } from "../config.js";
+import type { PendingRetrieval, Session } from "../session.js";
+import type { Prepared } from "../server.js";
+import type { DecideConfig } from "../nudge-decide.js";
+import type { IncrProbeHit } from "./egress-incremental.js";
+import type { WireProtocol } from "../util.js";
+import type { CompressReasoningConfig } from "../reasoning-drop.js";
+import type { LaneDecisions } from "./lane-decisions.js";
+import type { OutputBudgetField } from "./budget.js";
+
+/** Per-request inputs to runLane. */
+export interface LaneArgs {
+    parsed: unknown;
+    req: http.IncomingMessage;
+    opts: ProxyOptions;
+    core: CompressionCore;
+    config: Config;
+    prompts: Prompts;
+    surface: PackSurface | undefined;
+    log: (level: string, msg: string) => void;
+    session: Session;
+    pluginMode: boolean;
+    internalFallback: boolean;
+    nativeWindow: number;
+    model: string | undefined;
+    stream: boolean;
+    visibilityMarkers: boolean;
+    upstreamOrigin: string;
+    billingUpstream?: string;
+    decide?: DecideConfig;
+    isReprepare: boolean;
+    incrHit?: IncrProbeHit;
+    reasoning?: CompressReasoningConfig;
+    resolvedModel?: string;
+}
+
+/** #1637/#6861: protocol-specific cache-control mark computation. Only the
+ *  anthropic wire carries cache_control breakpoints; the other lanes leave
+ *  computeCacheMarks undefined. `marks` = bili's cumulative breakpoints;
+ *  `clientControls` = the client's own harvested map (pinned in proxy mode).
+ *  marks === undefined ⇒ client-managed: the client's controls win, bili
+ *  adds no breakpoints (WC-010's combined budget). */
+export interface CacheMarksArgs {
+    /** the exact core toWire will render (marks are keyed by message id). */
+    core: BiliMessage[];
+    parsed: Record<string, unknown>;
+    session: Session;
+    pluginMode: boolean;
+}
+export interface CacheMarksOutcome {
+    marks: Map<string, { type: "ephemeral" }> | undefined;
+    clientControls: Map<string, unknown>;
+}
+
+/** Everything toWire (the output conversion) needs to produce the COMPLETE wire
+ *  body. The nudge text is the protocol-agnostic decision runLane already made;
+ *  the lane only places it (google merges the trailing user turn, the rest append). */
+export interface ToWireArgs {
+    core: BiliMessage[];
+    /** System anchor notes (#1876): the anchor-rewritten outbound system head
+     *  produced this turn — the lane places them (anthropic: user messages
+     *  before the trailing run; openai/responses: trailing user messages;
+     *  google: merged into the trailing user turn). */
+    systemNotes: string[];
+    /** #1637/#6861: cache-control mark outcome (anthropic only). Undefined
+     *  when the lane manages no marks or the kernel pass failed (the body
+     *  forwards unchanged — no marks, no stamping). */
+    cacheMarks?: CacheMarksOutcome;
+    nudgeText: string | undefined;
+    model: string | undefined;
+    clientSystem: string;
+    systemParts: string[];
+    tools: unknown;
+    parsed: Record<string, unknown>;
+    session: Session;
+    stream: boolean;
+    opts: ProxyOptions;
+    config: Config;
+    upstreamOrigin: string;
+    log: (level: string, msg: string) => void;
+    /**
+     * Protocol-specific state produced by `toCore` and handed back to
+     * `toWire` (the responses lane carries its full projection + original
+     * messages here for the wire rebuild + ordering repair). Opaque to the
+     * orchestrator; the other lanes leave it undefined.
+     */
+    laneState?: unknown;
+}
+
+/** Protocol-specific tool construction (the tool OBJECTS differ per wire). */
+export interface BuildToolsArgs {
+    tools: unknown;
+    session: Session;
+    absorbBlock: { toolName?: string } | undefined;
+    absorbActive: boolean;
+    rulesActive: boolean;
+    ccrOn: boolean;
+    imageRescaleArmed: boolean;
+    blockOpsActive: boolean;
+    toolPrompts: ToolPrompts | undefined;
+    externalOn: boolean;
+}
+
+/** The nudge-decide side request body (protocol-specific shape). */
+export interface DecideSideBodyArgs {
+    parsed: Record<string, unknown>;
+    core: BiliMessage[];
+    tools: unknown;
+    systemText: string;
+    promptText: string;
+    maxTokens: number;
+}
+
+/** Protocol-specific kernel-pass options the shared spine cannot guess. */
+export interface KernelOptionsArgs {
+    dshRebased: boolean;
+    isCompactionTrigger: boolean;
+    model: string | undefined;
+    resolvedModel: string | undefined;
+    parsed: Record<string, unknown>;
+    reasoning: CompressReasoningConfig | undefined;
+    renderMsgs: BiliMessage[];
+    session: Session;
+    upstreamOrigin: string;
+    isTitleGen: boolean;
+}
+export interface KernelOptions {
+    detectRewrite?: { shouldRun: boolean; dshWitness: boolean };
+    retrievals?: boolean;
+    modelForDiag?: string;
+    compactForm?: "trigger" | "prompt";
+    compactionTrigger?: boolean;
+    foldWarnSuppressed?: boolean;
+    reasoningBlank?: { enabled: boolean; threshold: number; tail: boolean };
+}
+
+/** Extra Prepared fields a lane contributes (relay.ts reads these per wire). */
+export interface LanePreparedExtra {
+    sessionId: string;
+    processedMessages: CoreMessage[];
+    originalMessages: CoreMessage[];
+    judgeBaseline: readonly CoreMessage[] | undefined;
+    stream: boolean;
+    compressInjected: boolean;
+    pluginMode: boolean;
+    laneDecisions: LaneDecisions;
+    systemNotes: string[];
+    renderStrategy: RenderStrategy;
+    clientSystem: string;
+    model: string | undefined;
+    parsed: Record<string, unknown>;
+    attachedRetrievals: PendingRetrieval[] | undefined;
+    attachedRetrievalNoteIds: string[] | undefined;
+    reasoningBlank: { enabled: boolean; threshold: number; tail: boolean } | undefined;
+    /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
+     *  round-2 compress-loop rebuild (anthropic only). */
+    cacheMarks?: CacheMarksOutcome;
+}
+
+/** The wire adapter: TWO conversions (toCore in, toWire out) + minimal metadata.
+ *  No orchestration lives here — that is runLane's single job. */
+export interface WireLaneAdapter {
+    readonly protocol: WireProtocol;
+    /** prompt dialect for buildAcpTagsOnlyPrompt / buildBlockOpsSystemPrompt. */
+    readonly dialect: "function" | "hybrid";
+    readonly imageReserveWire: WireProtocol;
+    /** the wire's conversation field — runLane derives the inbound conversation,
+     *  the message count, and the egress tail key from it. */
+    readonly conversationField: "messages" | "contents" | "input";
+    /** renderTags strategy handed to the kernel. */
+    renderStrategy(a: { isCompactionTrigger: boolean }): RenderStrategy;
+    /** responses-only: whether this request is a compaction trigger. */
+    compactionTrigger?(parsed: unknown): boolean;
+    /** title-gen detection (defaults to max_tokens<=200 when omitted). */
+    isTitleGen?(parsed: unknown): boolean;
+    /** whether tool injection gates on !isTitleGen (defaults true). */
+    readonly gateToolInjectOnTitleGen?: boolean;
+    /** output-budget clamp field (omitted = the lane never clamps, e.g. anthropic). */
+    clampPath?(parsed: unknown): OutputBudgetField | undefined;
+    /** protocol-specific kernel-pass options. */
+    kernelOptions?(a: KernelOptionsArgs): KernelOptions;
+    /** cache-control marks (anthropic only — the wire with cache_control
+     *  breakpoints; the other lanes leave it undefined). */
+    computeCacheMarks?(a: CacheMarksArgs): CacheMarksOutcome;
+    // — the two conversions —
+    toCore(parsed: unknown, opts: { egressPlaneOn: boolean }): { msgs: BiliMessage[]; systemText: string; laneState?: unknown };
+    toWire(a: ToWireArgs): Record<string, unknown>;
+    // — protocol-specific construction (not orchestration) —
+    buildTools(a: BuildToolsArgs): unknown[] | undefined;
+    buildDecideSideBody?(a: DecideSideBodyArgs): Record<string, unknown>;
+    buildPreparedExtra(a: LanePreparedExtra): Partial<Prepared>;
+}

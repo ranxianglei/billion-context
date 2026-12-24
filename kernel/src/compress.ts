@@ -1129,6 +1129,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       nudge: result.effects.nudge,
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
+      reasoningBlankRefs: result.effects.reasoningBlankRefs,
       contentStore: ccrEffect?.store ?? contentStore,
     };
   }
@@ -1200,6 +1201,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       nudge: result.effects.nudge,
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
+      reasoningBlankRefs: result.effects.reasoningBlankRefs,
       contentStore: ccrEffect?.store ?? contentStore,
     };
   }
@@ -1285,6 +1287,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       ccrStoreNode,
       ...(phase === "incremental" ? [] : [absorbHideNode, absorbPromptNode]),
       filterNode,
+      reasoningBlankNode,
       hideCompressCallsNode,
       viewLatchNode,
       createRecommendNode(warn),
@@ -1570,6 +1573,107 @@ const filterNode: PipelineNode = {
   run(io, ctx) {
     const applied = applyMessageFilters(io.messages, ctx.config.messageFilters);
     return { ...io, messages: applied.messages };
+  },
+};
+
+// #9176: kernel-side twin of the host's #651 reasoning-drop pass
+// (src/reasoning-drop.ts dropCompressReasoningIds). Blanks (text -> "") the
+// oversized reasoning runs attached to CLOSED rounds -- the compress tool call
+// in the base scope, any closed round with `tail` -- so the reclaim rides with
+// the kernel output instead of a host post-pass. Unlike the host pass (which
+// removes the messages), this keeps them in the view with empty text. Pure,
+// idempotent, fail-safe (any error returns the input unchanged). Detection must
+// run BEFORE hide-compress-calls strips the compress anchors (#3222).
+function blankCompressReasoning(
+  messages: CoreMessage[],
+  isCompressTool: (name: string) => boolean,
+  threshold: number,
+  tailScope: boolean,
+): { messages: CoreMessage[]; blankedIds: Set<string> } {
+  if (messages.length === 0) return { messages, blankedIds: new Set() };
+  try {
+    const last = messages.length - 1;
+    const ids = new Set<string>();
+    const resultAt = new Map<string, number>();
+    for (let i = 0; i <= last; i++) {
+      const m = messages[i]!;
+      if (m.contentType === "tool-result" && typeof m.toolCallId === "string" && !resultAt.has(m.toolCallId)) {
+        resultAt.set(m.toolCallId, i);
+      }
+    }
+    // Contiguous reasoning run ending at k-1: the assistant text cores a turn
+    // emits between its reasoning and its closing core (openai wire order
+    // reasoning -> text -> tool_calls) are stepped over first; any other core
+    // ends the turn. null when there is no such run.
+    const runBefore = (i: number): number[] | null => {
+      let k = i;
+      while (k > 0 && messages[k - 1]!.contentType === "text" && messages[k - 1]!.role === "assistant") k--;
+      if (k === 0 || messages[k - 1]!.contentType !== "reasoning") return null;
+      const idx: number[] = [];
+      let j = k - 1;
+      while (j >= 0 && messages[j]!.contentType === "reasoning") { idx.push(j); j--; }
+      return idx;
+    };
+    const harvest = (i: number): void => {
+      const idx = runBefore(i);
+      if (idx === null) return;
+      let total = 0;
+      for (const k of idx) total += (messages[k]!.text ?? "").length;
+      if (total > threshold) for (const k of idx) ids.add(messages[k]!.id);
+    };
+    for (let i = 0; i <= last; i++) {
+      const m = messages[i]!;
+      if (m.contentType !== "tool-call" || typeof m.toolName !== "string" || !isCompressTool(m.toolName)) continue;
+      const ri = typeof m.toolCallId === "string" ? resultAt.get(m.toolCallId) : undefined;
+      if (ri === undefined || ri <= i || ri >= last) continue;
+      harvest(i);
+    }
+    // (#7144) tail scope: any closed round, not only compress turns.
+    if (tailScope) {
+      for (let i = 0; i <= last; i++) {
+        const m = messages[i]!;
+        if (m.contentType === "tool-call") {
+          const ri = typeof m.toolCallId === "string" ? resultAt.get(m.toolCallId) : undefined;
+          if (ri === undefined || ri <= i || ri >= last) continue;
+        } else if (m.contentType === "text") {
+          if (i >= last) continue;
+        } else {
+          continue;
+        }
+        harvest(i);
+      }
+    }
+    if (ids.size === 0) return { messages, blankedIds: ids };
+    return { messages: messages.map((m) => (ids.has(m.id) ? { ...m, text: "" } : m)), blankedIds: ids };
+  } catch {
+    // fail-safe: return the input unchanged rather than corrupt the view
+    return { messages, blankedIds: new Set() };
+  }
+}
+
+const reasoningBlankNode: PipelineNode = {
+  name: "reasoning-blank",
+  enabled: (_io, ctx) => ctx.config.reasoningBlank?.enabled === true,
+  run(io, ctx) {
+    const cfg = ctx.config.reasoningBlank!;
+    const threshold =
+      typeof cfg.threshold === "number" && Number.isFinite(cfg.threshold) && cfg.threshold >= 0
+        ? Math.floor(cfg.threshold)
+        : 2048;
+    const isCompress = ctx.config.isCompressTool ?? ((n: string) => n === "compress");
+    const blanked = blankCompressReasoning(io.messages, isCompress, threshold, cfg.tail === true);
+    // #9176: declare WHICH reasoning messages were blanked (as refs) so the
+    // host fold booking can map them to rids and exempt the resulting frozen-row
+    // U ops from the armed U-gate — they are the reclaim, not drift.
+    const refs: string[] = [];
+    if (blanked.blankedIds.size > 0) {
+      const byRaw = io.state.messageRefs.byRaw;
+      for (const id of blanked.blankedIds) {
+        const ref = byRaw[id];
+        if (typeof ref === "string") refs.push(ref);
+      }
+    }
+    return { ...io, messages: blanked.messages, effects: { ...io.effects, reasoningBlankRefs: refs } };
   },
 };
 

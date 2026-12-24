@@ -26,8 +26,8 @@ import {
 } from "../compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
 import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
-import { ccrEnabled, drainPendingRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
-import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
+import { ccrEnabled, drainPendingRetrievals, executeRetrieve, retrieveToolName } from "../store.js";
+import { executeReadOriginalImage } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
 import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
@@ -41,7 +41,7 @@ import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
+import { bodyDumpEnabled as knobBodyDumpEnabled } from "../knobs.js";
 import { dumpsDir } from "../paths.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
 import { log as loggerLog } from "../logger.js";
@@ -824,21 +824,14 @@ export async function* runCompressLoop(
     // continue from) — callers fall back to the legacy rebuild for that case
     // only, which is safe pre-start because the client's target is then
     // unconsumed.
-    // #3400: every loop re-request re-encodes from core messages that may
-    // still carry full-size originals (the post-compress refreshFolded view is
-    // rebuilt from prepared.originalMessages), so each encode goes through the
-    // shared egress rescale pass. Outbound copies only — coreMessages keeps
-    // holding what it held. Already-shrunken images hit the hash cache and
-    // pass through byte-identical (deterministic encoder), so repeated calls
-    // never perturb the upstream prefix cache.
-    const rescaleForEncode = async (messages: CoreMessage[]): Promise<BiliMessage[]> =>
-        applyImageRescalePass(messages as BiliMessage[], { session: ctx.session, sessionId: ctx.session.id, log: (lvl, msg) => ctx.log(`[${lvl}] ${msg}`), maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(ctx.session) });
+    // #9176: image rescale removed from the host egress path (the kernel is its
+    // planned home); loop re-request bodies pass through with original bytes.
     const buildThreadBody = async (extra: CoreMessage[]): Promise<Record<string, unknown> | undefined> => {
         const tail = threadCurrentTail();
         if (tail === undefined) return undefined;
         threadInFlightLen = threadDelta.length;
         threadTailAtSend = tail;
-        const messages = coreToAnthropic(await rescaleForEncode([...threadUnsent(), ...extra]), undefined);
+        const messages = coreToAnthropic([...threadUnsent(), ...extra] as BiliMessage[], undefined);
         return withStrictEchoRepair({
             ...requestBody,
             thread: { ...(requestBody.thread as Record<string, unknown>), previous_message_id: tail },
@@ -850,7 +843,7 @@ export async function* runCompressLoop(
             const body = await buildThreadBody(extra);
             if (body !== undefined) return body;
         }
-        return withStrictEchoRepair(adapter.buildRequest(await rescaleForEncode([...coreMessages, ...extra]), systemPrompt, requestBody));
+        return withStrictEchoRepair(adapter.buildRequest([...coreMessages, ...extra] as BiliMessage[], systemPrompt, requestBody));
     };
     // The blind truncation retry re-sends roundBody byte-identical — on a
     // threads turn that re-continues the body's target. Allowed only while

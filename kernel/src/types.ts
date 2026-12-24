@@ -594,6 +594,16 @@ export interface Config {
    *  it (billion-context#2970). Unset = bare-name only (byte-identical to
    *  before). Must be pure and cheap: runs once per message per pass. */
   isCompressTool?: (toolName: string) => boolean;
+  /** #9176: reasoning-blank — the kernel-side twin of the host's #651
+   *  reasoning-drop. When `enabled`, blank (text -> "") the reasoning runs
+   *  attached to CLOSED `compress` turns (and, with `tail`, any closed round),
+   *  so the reclaim rides with the kernel output instead of a host post-pass.
+   *  A round is closed on round evidence: the compress tool-result arrived and
+   *  at least one message exists after it. Blanked messages stay in the view
+   *  (empty text) — unlike the host's drop, which removed them. The host gates
+   *  `enabled` per-request (strict-echo + signed-thinking are host-side signals
+   *  the kernel codec does not fully carry). Unset = pass dormant. */
+  reasoningBlank?: { enabled?: boolean; threshold?: number; tail?: boolean };
   /** Host-declared message-level hard protection (billion-context#2419):
    *  when set, ANY message for which the predicate returns true is excluded
    *  from compression exactly like a protectedTools hit — BLOCKED ref in
@@ -883,6 +893,11 @@ export interface ProcessTurnResult {
   /** Set when emergency truncation ran at/above its threshold but reclaimed
    *  nothing — hosts should warn-log this (it was silent before, #300). */
   truncationSkipped?: string;
+  /** #9176: refs (mNNNNN) of reasoning messages the reasoning-blank node blanked
+   *  this turn. The host fold booking maps these to rids and hands them to
+   *  recordEgressTurn so the frozen-row U ops the blanking produces are exempted
+   *  from the armed U-gate. Undefined when the node was disabled or blanked none. */
+  reasoningBlankRefs?: string[];
   /** Per-session content store after this turn (pass back as input.contentStore
    *  next turn and persist via the host's own mechanism). Always present;
    *  empty until CCR stores something. */

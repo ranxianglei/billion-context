@@ -614,9 +614,9 @@ export function egressSwapConsume(args: {
  *  view (the stage-1 piggyback — no persistence).
  *
  *  NOTE: this returns the RAW kernel result. The seed is NOT spliced back
- *  here — the lane mutates turn.messages (applyAbsorbView,
- *  attachSubagentSessions) between the kernel call and the splice point, so
- *  the lane calls egressSpliceKernelView AFTER those mutations. */
+ *  here — on the incremental pass the kernel output IS the tail and the
+ *  ledger is the only full view (#9176). The lane mutates turn.messages
+ *  (applyAbsorbView, attachSubagentSessions) after this call. */
 export function egressKernelPass(args: {
     core: CompressionCore;
     renderMsgs: BiliMessage[];
@@ -654,26 +654,28 @@ export function egressKernelPass(args: {
     return { turn, egIncremental };
 }
 
-/** #9160: splice the untouched ledger seed back in front of the kernel's tail
- *  output so every downstream consumer (reasoning plan, image rescale, record
- *  diff, relay re-request rebuild) keeps seeing the FULL view — byte-identical
- *  to what the full pass would have produced. No-op (returns turnMessages
- *  unchanged) when the turn was not the incremental pass. The lane calls this
- *  AFTER its turn.messages mutations (applyAbsorbView, attachSubagentSessions),
- *  passing the mutated messages. */
-export function egressSpliceKernelView(
-    renderMsgs: BiliMessage[],
-    egTailFrom: number,
-    egIncremental: boolean,
-    turnMessages: CoreMessage[],
-): CoreMessage[] {
-    return egIncremental ? [...renderMsgs.slice(0, egTailFrom), ...turnMessages] : turnMessages;
-}
-
 export function egressTruncationRids(state: CompressionState | undefined): ReadonlySet<number> {
     const rids = new Set<number>();
     for (const clip of state?.emergencyTruncateLatch ?? []) {
         const idx = refToIndex(clip.ref);
+        if (idx !== null) rids.add(idx);
+    }
+    return rids;
+}
+
+/**
+ * #9176: map the refs the KERNEL's reasoning-blank node declared it blanked in a
+ * fold to ledger rids. The fold booking's processTurn re-renders the full ledger
+ * view and blanks the closed-compress-round reasoning it can finally see (the
+ * cross-boundary rounds the incremental arm never sees). refToIndex gives the rid
+ * (m<ledgerSeq> = m<rid> on the egress plane); the armed U-gate then exempts a U
+ * on those rids — the fold blanking an already-booked reasoning row is server-side
+ * reclaim by provenance, never client drift. Mirrors egressTruncationRids.
+ */
+export function reasoningBlankRidsFromRefs(refs: readonly string[] | undefined): ReadonlySet<number> {
+    const rids = new Set<number>();
+    for (const ref of refs ?? []) {
+        const idx = refToIndex(ref);
         if (idx !== null) rids.add(idx);
     }
     return rids;

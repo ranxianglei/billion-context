@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
-import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
+import { dropCompressReasoningIds, resolveReasoningDrop, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
 export type { ProxyOptions } from "./config.js";
 import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
@@ -48,15 +48,11 @@ import {
     conversationSignalResponses,
 } from "acp-kernel/wire";
 import { responsesToCoreWithToolImages as responsesToCore, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "./responses-tool-output.js";
-import { prepareAnthropic } from "./server/prepare-anthropic.js";
-import { prepareOpenai } from "./server/prepare-openai.js";
-import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google.js";
-import { prepareResponses, prepareResponsesCompact } from "./server/prepare-responses.js";
 import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
 import { stampEgressRids } from "./server/egress-lane-io.js";
 import { type EgressPendingTurn } from "./server/egress-pending.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
-export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, shouldInjectPromptCacheKey } from "./server/prepare-responses.js";
+export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, shouldInjectPromptCacheKey } from "./server/lane-converters.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
 import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
 import type { SeparatorManifest } from "./server/responses-ordering.js";
@@ -112,7 +108,7 @@ import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInf
 import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
 import { tcpConnectable } from "./liveness.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
-import { computeAnthropicMessageMarks, stampAnthropicSystemCacheControl, anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars } from "./loop/cache-control.js";
+import { clientCacheControlsFromSidecars } from "./loop/cache-control.js";
 import { reconcileSystemAnchor } from "./system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "./strict-echo.js";
 export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput };
@@ -2318,13 +2314,13 @@ export type Prepared = {
      *  strategy so the re-request renders tags exactly like the request that
      *  produced it. */
     renderTags?: RenderStrategy;
-    /** [#1592] The exact reasoning-drop closure this wire's steady path applied
+    /** #9176: the kernel reasoning-blank gate this wire's steady path computed
      *  (prepareAnthropic/prepareOpenai/prepareResponses capture theirs; google
-     *  serializes thinking itself and leaves it unset). refreshFolded must
-     *  apply the SAME drop the steady path used, or the folded re-request and
-     *  the next client turn render one history with two shapes (mid-history
-     *  byte-prefix break on every fold). */
-    dropReasoning?: (msgs: BiliMessage[]) => BiliMessage[];
+     *  serializes thinking itself and leaves it unset). refreshFolded injects
+     *  the SAME fragment into its round-2 kernel config, so the folded re-request
+     *  and the next client turn render one history with one shape (the kernel
+     *  blanks the reasoning; no host closure needed). */
+    reasoningBlank?: { enabled: boolean; threshold: number; tail: boolean };
      /** Effective compression prompts for this request (three-level cascade,
       *  defaults to the kernel's defaultPrompts). Carried so the compress loop
       *  in forward() rebuilds the SAME system prompt the request was prepared
@@ -2669,6 +2665,24 @@ function hasSignedThinkingBlock(m: BiliMessage): boolean {
     if (m.contentType === "reasoning") return typeof m.thinkingSignature === "string" && m.thinkingSignature.length > 0;
     const raw = m.rawAnthropicBlock as { type?: unknown } | undefined;
     return raw?.type === "redacted_thinking";
+}
+
+/** #9176: kernel-side reasoning-blank gate. The kernel's reasoning-blank node
+ *  (the in-kernel twin of this host's #651 drop pass) blanks the oversized
+ *  reasoning runs on closed rounds (text -> ""). The host computes the
+ *  per-request GATE here because the strict-echo and signed-thinking signals
+ *  are host-side (the kernel CoreMessage does not carry rawAnthropicBlock).
+ *  Returns the Config fragment the lane injects into the kernel Config; an
+ *  `enabled: false` leaves the kernel node dormant (strict-echo / signed
+ *  thinking / kill-switch). */
+export function computeReasoningBlankConfig(
+    msgs: BiliMessage[],
+    reasoning: CompressReasoningConfig | undefined,
+    strictEcho: boolean,
+): { enabled: boolean; threshold: number; tail: boolean } {
+    const resolved = resolveReasoningDrop(reasoning);
+    const enabled = resolved.drop !== false && !strictEcho && !msgs.some(hasSignedThinkingBlock);
+    return { enabled, threshold: resolved.threshold, tail: resolved.tail };
 }
 
 /** [#3222] Compute #651's drop set BEFORE core.processTurn runs: the kernel's
@@ -3440,7 +3454,9 @@ export function prepareCountTokens(
         // the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
-        const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
+        // #9176: no host-side strip — count what the main lane actually forwards (it no longer strips),
+        // so the returned count matches the forwarded bytes.
+        const stripped = turn.messages as BiliMessage[];
         const rebuiltMessages = coreToAnthropic(stripped, clientCacheControlsFromSidecars(stripped));
         log("info", `[${sessionId}] count_tokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);
         const rebuilt: AnthropicRequestBody = { ...parsed, messages: rebuiltMessages };
