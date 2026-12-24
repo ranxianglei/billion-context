@@ -213,6 +213,16 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                             egTailFrom = baseCore.length;
                         }
                     }
+                    // [#9214] M2: a continue with no assembled base would render a
+                    // delta-only CREATE that orphans the client's entire upstream
+                    // thread — the client believes a thread exists, the ledger does
+                    // not (lost, egress/reset, or the plane enabled mid-session).
+                    // The assembly's unrebuildable-base refusal above guards the
+                    // CORRUPT case; this guards the EMPTY case. Fail loud (rule 0).
+                    // A legitimate bootstrap is a client CREATE, never a continue.
+                    if ((parsedIn as { thread?: { type?: string } }).thread?.type === "continue" && threadsBaseLen < 0) {
+                        throw new EgressStateCorruptError(sessionId, "threads relay: client continue against a ledger with no base — refusing a delta-only create that would truncate the upstream thread (ledger lost? egress/reset called? egress plane enabled mid-session?)");
+                    }
                 } else if (egressArmed && egressAuth.swappedCore !== null) {
                     const swap = egressSwapConsume({ swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom, incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1, msgs });
                     if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; }
@@ -327,7 +337,18 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             const reAnchor = threadsBaseLen < 0 || recorded === null || !ledgerPureAppend(baseView, recorded) || tailRef === undefined || foldPending;
             if (reAnchor) {
                 threadsOutbound = { thread: { type: "create" }, core: null };
-                if (foldPending) getStore()?.setSessionExt(sessionId, THREADS_REANCHOR_KEY, false);
+                if (foldPending) {
+                    // [#9214] M1: do NOT clear the re-anchor flag here. This turn's
+                    // ledger batch is deferred and only commits at res-done; clearing
+                    // now would drop the guard if the forward fails, and the retry
+                    // would CONTINUE a stale upstream thread (silent divergence).
+                    // Carry the intent on the pending handle — save()/finalizeStream
+                    // clear it when the batch actually lands. A failed forward leaves
+                    // the flag set, so the retry re-CREATEs (self-healing). Fallback:
+                    // no handle (turn not recorded) → clear now (prior behavior).
+                    if (preparedEgressHandle !== undefined) preparedEgressHandle.threadsReanchorClear = true;
+                    else getStore()?.setSessionExt(sessionId, THREADS_REANCHOR_KEY, false);
+                }
             } else {
                 const tail = processedMessages.length > threadsBaseLen ? processedMessages.slice(threadsBaseLen) : threadsDelta;
                 threadsOutbound = { thread: { type: "continue", previous_message_id: tailRef }, core: (tail ?? []) as BiliMessage[] };

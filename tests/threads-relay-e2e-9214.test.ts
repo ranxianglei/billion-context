@@ -64,16 +64,21 @@ interface Harness {
     upstreamPort: number;
     forwarded: Record<string, unknown>[];
     store: InstanceType<typeof SessionStore>;
+    /** [#9214] M1 test: mode="destroy" makes the upstream reset the connection
+     *  (the forward fails) instead of replying 200. */
+    upstreamFail: { mode: "ok" | "destroy" };
     close(): Promise<void>;
 }
 
 async function startHarness(): Promise<Harness> {
     const forwarded: Record<string, unknown>[] = [];
+    const upstreamFail: { mode: "ok" | "destroy" } = { mode: "ok" };
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
         req.on("end", () => {
             forwarded.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+            if (upstreamFail.mode === "destroy") { res.destroy(); return; }
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
             res.end(anthropicSse("msg_fixture"));
         });
@@ -117,6 +122,7 @@ async function startHarness(): Promise<Harness> {
         upstreamPort,
         forwarded,
         store,
+        upstreamFail,
         close: async () => {
             proxy.close();
             proxy.closeIdleConnections?.();
@@ -245,6 +251,79 @@ test("#9214 fold guard: a pending re-anchor flag (stamped by an out-of-band comp
         // The flag is cleared once it has forced a re-anchor.
         assert.ok(h.store.getSessionExt(sessionId, THREADS_REANCHOR_KEY) !== true,
             "the re-anchor flag is cleared after forcing a CREATE");
+    } finally {
+        await h.close();
+    }
+});
+
+test("#9214 M2: a continue against an empty ledger fails loud instead of a delta-only CREATE that would truncate the upstream thread", async () => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    const h = await startHarness();
+    try {
+        // The FIRST request on a fresh session is a CONTINUE — the client
+        // believes a thread exists, but bili's ledger is empty (lost, an
+        // egress/reset was run, or the plane was enabled mid-session). A
+        // delta-only CREATE here would orphan the client's entire upstream
+        // history; the relay must fail loud (rule 0), not truncate. A legitimate
+        // bootstrap is a client CREATE, never a continue.
+        const r = await post(h, body({ type: "continue", previous_message_id: "msg_somewhere" }, "m2-empty-e2e", [
+            { role: "user", content: "hello" },
+        ]));
+        const rbody = await r.text();
+        assert.ok(r.status >= 400, `continue against an empty ledger must fail loud, got ${r.status}: ${rbody}`);
+        assert.equal(h.forwarded.length, 0,
+            "nothing may be forwarded upstream — a delta-only CREATE would truncate the client's thread");
+    } finally {
+        await h.close();
+    }
+});
+
+test("#9214 M1: a fold re-anchor whose forward fails leaves the flag set, so the retry re-CREATEs instead of CONTINUEing a stale thread", async () => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    const h = await startHarness();
+    try {
+        // T1 — create: bootstrap the ledger and record the response tail.
+        const r1 = await post(h, body({ type: "create" }, "m1-fail-e2e", [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: "hi there" },
+        ]));
+        assert.equal(r1.status, 200, await r1.text());
+
+        // Discover the session + stamp the fold flag (as the compress-fold writer does).
+        let sessionId: string | undefined;
+        for (let i = 0; i < 30 && sessionId === undefined; i++) {
+            const ids = h.store.unifiedListSessionIds();
+            if (ids && ids.length >= 1) sessionId = ids[0]!;
+            else await new Promise((res) => setTimeout(res, 10));
+        }
+        assert.ok(sessionId !== undefined, "the create turn must create a session in the store");
+        h.store.setSessionExt(sessionId, THREADS_REANCHOR_KEY, true);
+
+        // T2 — continue: foldPending forces CREATE, but the forward FAILS (the
+        // upstream resets the connection). The re-anchor never reaches upstream
+        // and the batch never commits at res-done, so the flag MUST stay set —
+        // clearing it at decision time would let the retry CONTINUE a stale
+        // pre-fold upstream thread (permanent silent divergence).
+        h.upstreamFail.mode = "destroy";
+        const r2 = await post(h, body({ type: "continue", previous_message_id: "msg_fixture" }, "m1-fail-e2e", [
+            { role: "user", content: "next question" },
+        ]));
+        await r2.text();
+        assert.equal(h.store.getSessionExt(sessionId, THREADS_REANCHOR_KEY), true,
+            "a failed re-anchor forward must leave the flag set (cleared only when the batch commits at res-done)");
+
+        // T3 — retry: the flag is still set, so this re-CREATEs (not CONTINUE),
+        // and the successful forward clears the flag at res-done.
+        h.upstreamFail.mode = "ok";
+        const r3 = await post(h, body({ type: "continue", previous_message_id: "msg_fixture" }, "m1-fail-e2e", [
+            { role: "user", content: "next question" },
+        ]));
+        assert.equal(r3.status, 200, await r3.text());
+        const thread = h.forwarded[h.forwarded.length - 1]!.thread as { type?: string } | undefined;
+        assert.equal(thread?.type, "create",
+            `the retry must re-CREATE while the flag is set, got ${JSON.stringify(thread)}`);
+        assert.ok(h.store.getSessionExt(sessionId, THREADS_REANCHOR_KEY) !== true,
+            "the successful retry clears the flag at res-done");
     } finally {
         await h.close();
     }

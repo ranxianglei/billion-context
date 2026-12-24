@@ -59,6 +59,12 @@ export type EgressPendingTurn = EgressPendingBatch & {
      *  frontier plus one — this rid. */
     resRid: number | null;
     createdAtMs: number;
+    /** [#9214] M1: set by the threads relay lane when a fold re-anchor CREATE
+     *  is decided. The re-anchor flag (THREADS_REANCHOR_KEY) is cleared when
+     *  this turn's batch is actually committed at res-done (save()/
+     *  finalizeStream), NOT at decision time — so a failed forward leaves the
+     *  flag set and the retry re-CREATEs (self-healing, no stale CONTINUE). */
+    threadsReanchorClear?: boolean;
 };
 
 /** Eviction cap per session: a registered-but-never-settled pending (mid-
