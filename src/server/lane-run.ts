@@ -442,7 +442,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         processedMessages = [];
     }
 
-    const rebuilt = adapter.buildBody({ parsed, contents, tools: toolsOut, system: systemOut });
+    const rebuilt = adapter.buildBody({ parsed, contents, tools: toolsOut, system: systemOut, log, sessionId });
     // #9114: strip the proxy-injected session-id carrier the real upstream doesn't know.
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     // Output-budget clamp is per-lane: anthropic never clamped its outgoing body; google
@@ -477,7 +477,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore, prompts, surface, systemNotes: sysNotes, renderStrategy, clientSystem, model, attachedRetrievals, attachedRetrievalNoteIds, cacheMarks: cacheState?.marks, clientCacheControls: cacheState?.clientCacheControls, reasoningBlank, msgidModeHeaders };
+    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore, prompts, surface, systemNotes: sysNotes, renderStrategy, clientSystem, model, parsed, laneDecisions, attachedRetrievals, attachedRetrievalNoteIds, cacheMarks: cacheState?.marks, clientCacheControls: cacheState?.clientCacheControls, reasoningBlank, msgidModeHeaders };
     return {
         body: JSON.stringify(rebuilt),
         parsedBody: rebuilt,

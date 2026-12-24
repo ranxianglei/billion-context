@@ -67,8 +67,10 @@ export interface WireLaneAdapter {
      *  Used ONLY when assembleSystem is absent (the google lane's systemInstruction assembly).
      *  Lanes with assembleSystem (anthropic/openai/responses) omit this. */
     buildSystem?(a: { sysParts: string[]; clientSystem: string; parsed: Record<string, unknown> }): unknown;
-    /** assemble the outbound request body from the rebuilt conversation + tools + system. */
-    buildBody(a: { parsed: unknown; contents: unknown; tools: unknown; system: unknown }): Record<string, unknown>;
+    /** assemble the outbound request body from the rebuilt conversation + tools + system.
+     *  log/sessionId are for the lane's diagnostic warns (anthropic's trailing-assistant /
+     *  duplicate-output / thinking-pair warnings); lanes that do not warn ignore them. */
+    buildBody(a: { parsed: unknown; contents: unknown; tools: unknown; system: unknown; log: (level: string, msg: string) => void; sessionId: string }): Record<string, unknown>;
     /** the tier-1 nudge-decision side request body (the model is asked whether to compress). */
     buildDecideSideBody(a: { parsed: unknown; contents: unknown; tools: unknown; system: unknown; promptText: string; maxTokens: number }): Record<string, unknown>;
     /** strip echoed ACP panels / marker reports off the inbound body (wire-specific walk). */
@@ -263,6 +265,10 @@ export interface LanePreparedExtra {
     renderStrategy: RenderStrategy;
     clientSystem: string;
     model: string | undefined;
+    /** the parsed wire body (anthropic reads .system for the anthropicSystem passthrough). */
+    parsed: Record<string, unknown>;
+    /** the resolved lane decisions (anthropic reads .billingBlockWanted for the billing block). */
+    laneDecisions: LaneDecisions;
     /** the kernel's attached retrievals (anthropic/openai retrieval surface). */
     attachedRetrievals?: PendingRetrieval[];
     /** the retrieval-note ids attached to the outbound (retrievalNotes hook). */
