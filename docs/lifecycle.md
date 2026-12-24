@@ -185,6 +185,7 @@
 | `BILI_SPAWN_WAIT_MS` / `BILI_SLOW_START_GRACE_MS` | launcher spawn 初始健康等待窗 / LIVE 子进程慢启动宽限；总 spawn 预算 = 两者之和（#4947） |
 | `BILI_PREDECESSOR_DRAIN_GRACE_MS` | spawn 前第二写者闸（#7156）内的有界宽限：前任监听器消失后等待进程真正退出的时长（排空期最终 flush 仍写 index.db）；默认 10s，非法值回落默认（envMillis，#1365） |
 | `BILI_SILENT_DIRECT_MAX_MB` | silent-direct 超大请求守卫上限（MiB，默认 8；非法值回退默认，#5405/#5826） |
+| `BILI_WS_CHECKPOINT_BYTES` | Responses WebSocket 内存历史检查点完整载荷上限（字节，默认 134217728 即 128 MiB；超限轮次仅保留 ~20 KiB 锚点元数据以防超大图像会话常驻 V8 堆） |
 | `BILI_DSH_BIN` / `BILI_PI_BIN` | dsh / pi 可执行文件覆盖 |
 | `BILI_PLUGIN_AGENT` | `--plugin` 目标 agent 选择（默认 claude） |
 | `BILI_LOG_MASK_HOSTS` | 日志主机名掩码（默认开；`=0` 本地调试退出） |

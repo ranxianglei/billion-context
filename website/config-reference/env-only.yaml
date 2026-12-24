@@ -102,6 +102,15 @@ entries:
     desc_zh: "覆盖配置文件路径（路径重定位）。不带 `/` 的纯名字 NAME 选择命名配置 `<configDir>/NAME.json`；名字写错立即报错并列出可用名字，显式路径写错保持历史空配置行为。"
     desc_ja: "設定ファイルのパスを上書きする（パスの再配置）。スラッシュ `/` を含まない名前（NAME）のみは命名設定 `<configDir>/NAME.json` を選択します。名前が誤っている場合は利用可能な名前を列挙して即座にエラーとなり、明示的なパスが誤っている場合は従来の空設定の挙動を維持します。"
   # BILI_SESSIONS_DIR now has a file-key twin (sessions.dir, #7803) — it lives in process.yaml.
+  - key: BILI_WS_CHECKPOINT_BYTES
+    type: integer
+    default: "134217728 (128 MiB)"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Maximum byte budget for retaining full request/response payloads in ResponsesWsHistory checkpoints (default 128 MiB, bounded by the WS receive budget). Oversized turns above this cap commit a lightweight ~20 KiB anchor-only checkpoint so multi-hundred-MiB media replays are never pinned across idle WebSocket connections."
+    desc_zh: "ResponsesWsHistory 检查点保留完整请求/响应载荷的字节上限（默认 128 MiB，且受 WS 接收预算约束）。超过该上限的超大轮次仅提交约 20 KiB 的轻量锚点检查点，避免数百 MiB 图像重放在空闲 WebSocket 连接期间常驻 V8 堆内存。"
+    desc_ja: "ResponsesWsHistory チェックポイントに完全なリクエスト/レスポンスペイロードを保持するための最大バイト予算（デフォルト 128 MiB、WS 受信予算が上限）。この上限を超える特大ターンは約 20 KiB の軽量アンカーのみのチェックポイントを記録し、数百 MiB のメディアリプレイがアイドル状態の WebSocket 接続で V8 ヒープに常駐するのを防ぎます。"
   - key: BILI_ENCRYPTION_KEY
     type: string
     default: "unset"

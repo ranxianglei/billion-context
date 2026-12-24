@@ -245,9 +245,77 @@ class ResponsesWsOutput {
     }
 }
 
+// Default cap for pinning a completed turn in ResponsesWsHistory (128 MiB).
+// High enough to preserve #4804's >100 MiB continuation contract while preventing
+// multi-hundred-MiB media sessions (e.g., 135–556 MiB) from staying pinned in
+// V8 heap across idle WebSocket connections. Overridable via BILI_WS_CHECKPOINT_BYTES.
+const DEFAULT_WS_CHECKPOINT_MAX_BYTES = 128 * 1024 * 1024;
+
+function resolveWsCheckpointLimitBytes(limitBytes: number): number {
+    const raw = process.env.BILI_WS_CHECKPOINT_BYTES;
+    if (raw !== undefined) {
+        const parsed = Number.parseInt(raw, 10);
+        if (Number.isFinite(parsed) && parsed > 0) return Math.min(limitBytes, parsed);
+    }
+    return Math.min(limitBytes, DEFAULT_WS_CHECKPOINT_MAX_BYTES);
+}
+
+/** Symbol attaching an already-parsed WebSocket `response.create` body directly
+ *  onto the synthetic IncomingMessage so `handleRequest` does not have to
+ *  `JSON.stringify` -> `Buffer.from` -> `readBody` -> `.toString("utf8")` ->
+ *  `JSON.parse` multi-hundred-MiB payloads a second time (eliminates 3-4x peak
+ *  V8 heap blowup and V8 512 MiB string-length crash on oversize Codex WS). */
+export const WS_PRE_PARSED_BODY_PROP = Symbol.for("bili.wsPreParsedBody");
+
+export interface WsPreParsedBody {
+    readonly parsed: JsonObject;
+    readonly bytes: number;
+    readonly serialize: () => Buffer;
+}
+
+/** Zero-allocation UTF-8 JSON byte estimator. Walks the JS object graph without
+ *  materializing a monolithic JSON string (which blows V8 heap or throws
+ *  RangeError: Invalid string length past ~512 MiB). */
+export function estimateJsonBytes(value: unknown): number {
+    let total = 0;
+    const stack: unknown[] = [value];
+    while (stack.length > 0) {
+        const cur = stack.pop();
+        if (cur === null || cur === undefined) {
+            total += 4;
+        } else if (typeof cur === "string") {
+            total += Buffer.byteLength(cur, "utf8") + 2;
+        } else if (typeof cur === "number") {
+            total += 8;
+        } else if (typeof cur === "boolean") {
+            total += cur ? 4 : 5;
+        } else if (Array.isArray(cur)) {
+            total += 2 + Math.max(0, cur.length - 1);
+            for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+        } else if (typeof cur === "object") {
+            const entries = Object.entries(cur as Record<string, unknown>);
+            total += 2;
+            for (let i = entries.length - 1; i >= 0; i--) {
+                const [k, v] = entries[i];
+                if (v === undefined) continue;
+                total += Buffer.byteLength(k, "utf8") + 4; // "k":,
+                stack.push(v);
+            }
+        }
+    }
+    return total;
+}
+
 export class ResponsesWsHistory {
     private checkpoint?: Checkpoint;
-    constructor(private readonly limitBytes = limitsReceiveBytes()) {}
+    private readonly checkpointLimitBytes: number;
+    constructor(private readonly limitBytes = limitsReceiveBytes()) {
+        this.checkpointLimitBytes = resolveWsCheckpointLimitBytes(limitBytes);
+    }
+
+    maxCheckpointBytes(): number {
+        return this.checkpointLimitBytes;
+    }
 
     expand(frame: JsonObject): JsonObject {
         const { type: _type, previous_response_id: previous, ...request } = frame;
@@ -304,7 +372,7 @@ export class ResponsesWsHistory {
 
     commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; continuedId?: string; tail?: unknown[] }): void {
         if (!object(response) || response.status !== "completed" || typeof response.id !== "string" || !Array.isArray(response.output)) return;
-        if (Buffer.byteLength(JSON.stringify(request)) + Buffer.byteLength(JSON.stringify(response.output)) > this.limitBytes) {
+        if (estimateJsonBytes(request) + estimateJsonBytes(response.output) > this.checkpointLimitBytes) {
             this.clear();
             return;
         }
@@ -800,7 +868,7 @@ export class ResponsesWsSession implements WsBridgeSession {
             peer.send(errorFrame(code, message, status));
         };
         let body: JsonObject;
-        let wire = "";
+        let approxBytes = 0;
         let anchoredTailSig: string | undefined;
         // #4804: set ONLY on the delta short-circuit — legacy full-replay turns
         // commit flat (their body is already a complete reconstruction; chaining
@@ -849,8 +917,8 @@ export class ResponsesWsSession implements WsBridgeSession {
                 // instead of the fixed 100 MiB cap that killed long sessions pre-dispatch.
                 body = { ...this.history.expand(frame), stream: true };
             }
-            wire = JSON.stringify(body);
-            if (Buffer.byteLength(wire) > this.budget) {
+            approxBytes = estimateJsonBytes(body);
+            if (approxBytes > this.budget) {
                 refuse("request_too_large", `response.create exceeds the ${Math.round(this.budget / (1024 * 1024))} MiB request limit`, 413);
                 return;
             }
@@ -948,7 +1016,22 @@ export class ResponsesWsSession implements WsBridgeSession {
         if (anchoredTailSig !== undefined) {
             Object.defineProperty(req, WS_ANCHORED_REQ_PROP, { value: { tailSig: anchoredTailSig }, enumerable: false });
         }
-        req.push(Buffer.from(wire));
+        const retainForCommit = approxBytes <= this.history.maxCheckpointBytes();
+        const bodyForDispatch = body;
+        let commitBody: JsonObject | undefined = retainForCommit ? bodyForDispatch : undefined;
+        let cachedSerialized: Buffer | undefined;
+        Object.defineProperty(req, WS_PRE_PARSED_BODY_PROP, {
+            value: {
+                parsed: bodyForDispatch,
+                bytes: approxBytes,
+                serialize: () => {
+                    if (cachedSerialized === undefined) cachedSerialized = Buffer.from(JSON.stringify(bodyForDispatch));
+                    return cachedSerialized;
+                },
+            } satisfies WsPreParsedBody,
+            enumerable: false,
+            configurable: true,
+        });
         req.push(null);
         const res = new ResponsesWsResponse(req, peer);
         res.on("error", () => {});
@@ -959,11 +1042,19 @@ export class ResponsesWsSession implements WsBridgeSession {
             try {
                 await this.context.dispatch(req, res);
                 if (res.response) {
-                    this.history.commit(body, res.response, {
-                        tailSig: computeTailSig(body) ?? undefined,
-                        continuedId: deltaContinuation?.id,
-                        tail: deltaContinuation?.tail,
-                    });
+                    if (commitBody !== undefined) {
+                        this.history.commit(commitBody, res.response, {
+                            tailSig: computeTailSig(commitBody) ?? undefined,
+                            continuedId: deltaContinuation?.id,
+                            tail: deltaContinuation?.tail,
+                        });
+                    } else {
+                        // Oversize (>checkpointLimitBytes) turn: never retain the giant
+                        // request object in RAM across idle WS connections; drop stale
+                        // checkpoint so any future previous_response_id cleanly requests
+                        // a full replay instead of expanding against stale history.
+                        this.history.clear();
+                    }
                     if (res.restoredOutputItems > 0) this.context.log("debug", `checkpoint restored ${res.restoredOutputItems} streamed output item(s) absent from terminal output`);
                 }
             } catch (error) {
@@ -981,6 +1072,9 @@ export class ResponsesWsSession implements WsBridgeSession {
                 this.context.log("warn", `exchange failed phase=dispatch terminal=${res.terminal}`);
                 if (!res.writableEnded) res.end();
             } finally {
+                commitBody = undefined;
+                cachedSerialized = undefined;
+                delete (req as unknown as Record<symbol, unknown>)[WS_PRE_PARSED_BODY_PROP];
                 this.active = undefined;
                 this.busy = false;
             }
