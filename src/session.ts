@@ -2341,3 +2341,19 @@ export function _resetSessionsForTest(max?: number, maxBytes?: number): void {
 export function _sessionsSizeForTest(): number {
     return sessions.size;
 }
+
+/** Guard against non-conversational 0-message requests (e.g. `generate: false`
+ *  prefix-cache prewarms carrying only `developer`/`system`/`additional_tools`
+ *  items, or empty `input: []` / `messages: []` probes) wiping active
+ *  compression blocks (`syncBlocks` deactivating every block when `messages`
+ *  is empty) or clobbering `session.lastMessages` with `[]`. */
+export function shouldPreserveStateOnEmptyTurn(
+    renderMsgs: readonly CoreMessage[],
+    originalMsgs: readonly CoreMessage[],
+    session: Session,
+    alreadyRebased: boolean,
+): boolean {
+    if (renderMsgs.length > 0 || originalMsgs.length > 0 || alreadyRebased) return false;
+    if (session.state.blocks.some((b) => b.active)) return true;
+    return Array.isArray(session.lastMessages) && session.lastMessages.length > 0;
+}

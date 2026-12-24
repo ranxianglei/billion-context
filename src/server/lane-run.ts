@@ -23,7 +23,7 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
-import { coveredRealHistoryIds, markDirty, type Session, type PendingRetrieval } from "../session.js";
+import { coveredRealHistoryIds, markDirty, shouldPreserveStateOnEmptyTurn, type Session, type PendingRetrieval } from "../session.js";
 import { getStore } from "../persist.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 import { ABSORB_TOOL_NAME, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
@@ -119,6 +119,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let cacheMarks: CacheMarksOutcome | undefined;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    let emptyTurnPreserved = false;
     try {
         // #8966 egress-plane incremental-resend arm (rid-anchored).
         let incrView: IncrAssembledView | undefined;
@@ -190,7 +191,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
         const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
-        const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: false, codexHost: false });
+        const { dshRebased, codexRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: false, codexHost: false });
         if (pluginMode && !isTitleGen && !isCompactionTrigger) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
@@ -203,6 +204,16 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // (plugin.ts) can enable reasoning-blank AT COMPRESS time — reclamation
         // rides the fold, not the per-turn pass (runCorePipeline no longer takes it).
         session.metadata.reasoningBlank = reasoningBlank;
+        let turn: Awaited<ReturnType<typeof runCorePipeline>>["turn"] | undefined;
+        let egressMessages: BiliMessage[] = [];
+        let egIncremental = false;
+        let willInjectNudge = false;
+        let emergencyPressureHeld = false;
+        emptyTurnPreserved = shouldPreserveStateOnEmptyTurn(renderMsgs, originalMessages, session, dshRebased || codexRebased);
+        if (emptyTurnPreserved) {
+            log("info", `[${sessionId}] zero-message ${inbound} request on active session — preserving ${session.state.blocks.filter((b) => b.active).length} active block(s) and persisted transcript tail (kernel state untouched)`);
+            processedMessages = [];
+        } else {
         // #9174: protocol-agnostic middle — the kernel pass.
         const pipeline = await runCorePipeline({
             session, log, sessionId, core, config, loopConfig,
@@ -216,11 +227,16 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             retrievals: kopts?.retrievals,
             foldWarnSuppressed: kopts?.foldWarnSuppressed ?? isTitleGen,
         });
-        const { turn, egressMessages, egIncremental, willInjectNudge, emergencyPressureHeld } = pipeline;
+        turn = pipeline.turn;
+        egressMessages = pipeline.egressMessages;
+        egIncremental = pipeline.egIncremental;
+        willInjectNudge = pipeline.willInjectNudge;
+        emergencyPressureHeld = pipeline.emergencyPressureHeld;
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
         nudgeStampsBefore = pipeline.nudgeStampsBefore;
+        }
         // #1637/#6861: cache-control marks — protocol-specific (anthropic only).
         // Computed against the FULL stamped inbound view (renderMsgs): the
         // sidecar harvest needs the client's per-message cacheControl, which
@@ -248,7 +264,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
 
         // #8312 POST-KERNEL RECORD + SERVE-FROM-LOG. #9174 ruling: ④write → ⑤read → ③render.
         let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
-        if (!isTitleGen && egressPlaneGateOn()) {
+        if (!emptyTurnPreserved && !isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
                 recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: outboundSystem ?? clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
@@ -265,12 +281,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         }
 
         // Nudge — protocol-agnostic decision; the outbound adapter places the text.
-        if (willInjectNudge && turn.nudge) {
-            const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
+        if (willInjectNudge && turn?.nudge) {
+            const useDecide = decide !== undefined && nudge!.tier === 1 && nudge!.breakdown.emergencyOverride !== 1;
             const render = () => {
-                const rendered = renderNudgeText(turn.nudge!, prompts, surface?.nudgeSections, outbound);
+                const rendered = renderNudgeText(nudge!!, prompts, surface?.nudgeSections, outbound);
                 if (!rendered.text) return undefined;
-                const drained = withFirstSightDrain(rendered.text, turn.nudge!.reason, externalSummaryEnabled(config));
+                const drained = withFirstSightDrain(rendered.text, nudge!!.reason, externalSummaryEnabled(config));
                 return withBreakerRescueSuffix(session, withMarkerIntegrityNote(drained, visibilityMarkers));
             };
             if (useDecide && ladderMode(session.metadata) === "fallback") {
@@ -278,13 +294,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 try { const t = render(); if (t !== undefined) { nudgeText = t; nudgeOutcome = "injected"; } else nudgeOutcome = "skipped"; }
                 catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
             } else if (useDecide) {
-                const ranges = turn.nudge.compressibleRanges ?? [];
+                const ranges = nudge!.compressibleRanges ?? [];
                 const sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens, model });
                 const outcome = sideBody !== undefined ? await runNudgeDecision({ req, opts, protocol: outbound, sideBody, session, log }) : { kind: "failed" as const, detail: "no decide side-body" };
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        const drained = withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config));
+                        const drained = withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), nudge!.reason, externalSummaryEnabled(config));
                         nudgeText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(drained, visibilityMarkers));
                         nudgeOutcome = "injected";
                     } else { nudgeOutcome = "skipped"; log("info", "[" + sessionId + "] [acp-decide] yes but no live range left to target — skipping injection"); }
@@ -367,7 +383,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             + imageReserveFor(session, outA.imageReserveWire, rebuilt, opts, a.billingUpstream ?? upstreamOrigin);
         if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     }
-    getStore().ingestRowsNow(session);
+    if (!emptyTurnPreserved) getStore().ingestRowsNow(session);
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     let responseHeaders: Record<string, string> | undefined;

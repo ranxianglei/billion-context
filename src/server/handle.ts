@@ -1306,10 +1306,11 @@ async function handleRequest(
         // (the compact passthrough base with resetAfterSuccess; chain
         // continuations are parsed by prepareResponses). Relaying them
         // verbatim here would skip all of that.
-        const responsesOwnsShape = protocol === "responses" && (responsesCompact || typeof p?.previous_response_id === "string");
-        if (!responsesOwnsShape && noVendorConversation) {
+        const responsesNoGenPrewarm = protocol === "responses" && !responsesCompact && p?.generate === false;
+        const responsesOwnsShape = protocol === "responses" && !responsesNoGenPrewarm && (responsesCompact || typeof p?.previous_response_id === "string");
+        if ((!responsesOwnsShape && noVendorConversation) || responsesNoGenPrewarm) {
             const relayKey = `${upstreamOrigin}${urlPath}`;
-            if (!nonConversationRelayWarned.has(relayKey)) {
+            if (!responsesNoGenPrewarm && !nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
                 if (nonConversationRelayWarned.size > NON_CONVERSATION_RELAY_WARN_CAP) {
                     nonConversationRelayWarned.delete(nonConversationRelayWarned.values().next().value as string);
