@@ -60,6 +60,7 @@ import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
 import { isResponsesTurnSeparatorId } from "../turn-separator.js";
+import { peekResponseAnchor } from "../resid-stash.js";
 
 // #8908: fork children copy the parent's WHOLE flow (ruling 7439), so the
 // parent tail past the fork point sits in the child's egress state. The normal
@@ -445,6 +446,13 @@ export interface EgressSourceMsg {
      *  structural-key match then keeps it a single row (no spurious U/I).
      *  Stripped from the recorded bytes, never serialized. */
     orphan?: boolean;
+    /** #9293: the upstream response id (resid) to stamp as this row's msgid
+     *  at record time — the responses WS delta relay's tail anchor (the
+     *  ledger-resident counterpart of Claude threads' tail). A recording hint
+     *  like orphan/direction: stripped from the recorded bytes, never
+     *  serialized. Set by the responses capture path only; res rows without it
+     *  keep the "" orphan sentinel. */
+    responseAnchor?: string;
     /** #8774: the row's SOURCE DIRECTION, decided at record time by where
      *  the row came from — never inferred from a diff afterwards: 'req' =
      *  the client sent the row (its request conversation), 'res' = the
@@ -529,9 +537,12 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || m.responseAnchor !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
+        // #9293: responseAnchor is a recording hint (the resid stamped into
+        // this row's msgid); like orphan/direction it never rides into bytes.
+        delete (record as { responseAnchor?: string }).responseAnchor;
         // wireIndex is a volatile wire-element POSITION stamp — the wire codecs
         // re-stamp it on every parse and rebuildAppendPrefix re-renders it
         // contiguously for the outbound wire. It is NOT message content.
@@ -618,7 +629,10 @@ export function buildEgressViewRows(
             // pass to match the echoed row back to this orphan. Non-orphans use
             // the server-issued identity mapping above (#8514): h_ ids demote to
             // "" (the server-issued rid is the identity), host ids pass through.
-            msgid: m.orphan ? "" : msgid,
+            // #9293: a res row carrying a responseAnchor stamps the upstream
+            // response id (resid) as its msgid — the ledger-resident chain tail
+            // for the responses delta relay. Other orphans keep the "" sentinel.
+            msgid: m.orphan ? (m.responseAnchor ?? "") : msgid,
             ...(serverRid !== undefined ? { rid: serverRid } : {}),
             // #9004: the carrier (acp_summary) carries its booked rid as
             // ledgerSeq — the kernel stamps block.carrierRid onto the
@@ -968,9 +982,10 @@ function egressStripLeadingTagText(text: string): string {
 }
 
 /** Echo comparison: content-equal ignoring the tag layer AND the server-managed
- *  id (h_ / acp_flow / r<rid>) — an echoed line re-hashed by the kernel differs
- *  from the ledger row only in that transient fingerprint (a res row's id is
- *  r<rid>; the echo's is whatever the kernel minted). */
+ *  id (h_ / acp_flow / r<rid> / the "" birth marker) — an echoed line re-hashed
+ *  by the kernel differs from the ledger row only in that transient fingerprint
+ *  (a res row's id is r<rid>; the echo's is whatever the kernel minted; a row
+ *  born "" (#8949) before its stamp lands carries the empty marker). */
 export function egressEchoContentEq(a: string, b: string): boolean {
     const normalize = (raw: string): string | undefined => {
         let p: unknown;
@@ -978,7 +993,13 @@ export function egressEchoContentEq(a: string, b: string): boolean {
         if (typeof p !== "object" || p === null || Array.isArray(p)) return undefined;
         const rec = { ...(p as Record<string, unknown>) };
         const id = rec.id;
-        if (typeof id === "string" && (EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
+        // #9271: "" is the #8949 no-id BIRTH marker — a plane row is born
+        // without an id and only the record leg's res-rewrite (or the ingress
+        // stamp) ever gives it a server id, so "" belongs to the same
+        // server-managed id class as h_ / r<rid> / acp_flow and must not count
+        // as content drift: a born "" row has to compare equal to its stamped
+        // r<rid> echo, or the #8908/#8953 absorption never fires.
+        if (typeof id === "string" && (id === "" || EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
         // The kernel re-stamps these volatile sidecar fields per request (the
         // citation renderer mints `ts` at first sight and re-renders wireIndex /
         // ledgerSeq), and none of them is message content — an echoed line that
@@ -1062,7 +1083,16 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         // serve-from-log rebuild. The kernel's own renderTags policy
         // ("text-plus-tool-result") never tags tool-call cores either. These
         // rows are exempt from owner assertion #1 — called out in the #8856 PR.
-        if (rec.contentType === "tool-call") continue;
+        if (rec.contentType === "tool-call") {
+            // #9276: the exemption is about TAGGING only — the res id rewrite
+            // to r<rid> (owner directive 2026-12-19: "a res row's identity is
+            // the server rid, never a content hash") must still PERSIST here.
+            // Dropping it left the recorded row with its h_ id, so every echo
+            // of the row re-minted a fresh rid at ingress (spent, never
+            // recorded → permanent rid holes, #9276). Text stays byte-identical.
+            if (resIdRewritten) op.bytes = JSON.stringify(rec);
+            continue;
+        }
         const text = typeof rec.text === "string" ? rec.text : "";
         const leading = LEADING_ACP_TAG_RE.exec(text);
         // Already canonical: same rid and the right direction. A req tag without
@@ -1135,6 +1165,13 @@ export function recordEgressTurn(args: {
     baseSeq?: number;
     conversation: readonly EgressSourceMsg[];
     systemText: string | undefined;
+    /** #9275: the client's RAW system (A) for this turn — what the system
+     *  row's `sys_in` carries (the sticky copy the pf-lane delta arm and the
+     *  incremental lane read back as the client's system, NOT the assembled
+     *  outbound). Omitted = legacy single-text stamp (`sys_in` = systemText,
+     *  callers that do not hold the split). `""` is a DECLARED no-system:
+     *  `sys_in` is left unwritten, never overwritten with the assembled text. */
+    systemInput?: string;
     nowMs: number;
     refMap?: EgressRefMap;
     /** #7664 (PR-A): when present (the egress-on latch is set), the
@@ -1439,12 +1476,14 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // flow replay (keyed by the I row's msgid = the kernel raw id) instead of
     // persisted as a kstate map.
     for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = nowMs;
-    // Renumber (2026-11-25; corrected 2026-12-24, #9229 review): the system
-    // row's `sys_in` carries the SAME assembled outbound text as its `bytes`
-    // (callers pass the assembled system, not the client's raw head) — the
-    // incremental lane's sticky input stops living in the inc:system ext
-    // column for egress-on sessions.
-    if (systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = systemText;
+    // #9275 (restores the 2026-11-25 renumber's contract): the system row
+    // carries TWO texts — `bytes` = the assembled outbound (client system +
+    // server blocks; what the wire renders), `sys_in` = the client's RAW
+    // system (the sticky copy the pf-lane / incremental-lane consumers read
+    // back). Callers that hold the split pass systemInput; single-text callers
+    // keep stamping the assembled text. A declared "" leaves sys_in unwritten.
+    const sysInText = args.systemInput ?? systemText;
+    if (sysInText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = sysInText;
     // #8970 (deferred req booking): when the caller armed a defer (and this
     // is not a compress fold — the fold's booking must never be rollbackable,
     // the compression already happened), the append does NOT run: the
@@ -1568,11 +1607,13 @@ export function buildFoldDeltaOps(args: {
 
     // U (output order) — emitted ONLY on a real bytes difference
     // (diffEgressView's bytes-equal rule: identical survivors produce no
-    // op at all). diffEgressView's #8841 direction guard can only diverge
-    // here for a LEGACY UNTAGGED res row (no dir tag → rid-bind skipped →
-    // I+D instead of U); every write path stamps a canonical dir tag (#8856),
-    // so a res row in foldSrc always carries dir="res" and the id-resolved
-    // U matches the rid-bind (review B trace).
+    // op at all). This path is direction-safe BY CONSTRUCTION, not by tagging:
+    // updates resolve by row id (resolvePrevRow) and survivors emit no op, so
+    // diffEgressView's #8841 direction guard is never consulted here. (An
+    // earlier revision of this comment claimed "every write path stamps a
+    // canonical dir tag" — false for tool-call res rows, which are exactly
+    // the UNTAGGED res rows (#8856 arguments exemption); the conclusion held
+    // anyway because the delta path never looks at direction. #9276 review B.)
     for (const upd of args.updated) {
         const prevRow = resolvePrevRow(upd.id);
         const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
@@ -1779,7 +1820,12 @@ export function recordEgressGenerationOrphanEx(args: {
     beforeRid?: number;
 }): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);
-    const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
+    // #9293: stamp the upstream response id (resid) — peeked from the per-
+    // session stash the WS transport set when the response was observed — as
+    // this res row's msgid: the ledger-resident chain tail for the responses
+    // delta relay. rid allocation stays diffEgressView's (system-owned).
+    const anchorResid = peekResponseAnchor(args.sessionId);
+    const built = buildEgressViewRows([{ ...args.message, orphan: true, ...(anchorResid !== undefined ? { responseAnchor: anchorResid } : {}) }], undefined);
     const orphanRow = built[0];
     if (orphanRow === undefined) return null;
     // Idempotent: a retry of save() must not duplicate the row. If this exact

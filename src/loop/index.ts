@@ -34,13 +34,14 @@ export function pickAdapter(
     anthropicClientCacheControls?: Map<string, unknown>,
     absorbArmed?: boolean,
     flowSystem?: string,
+    sessionId?: string,
 ): CompressLoopAdapter {
     // #1455: how upstream stream failures are presented to the client —
     // protocol-native error frames (default) or legacy synthesized completion.
     const shape = streamErrorShape ?? "protocol";
     if (protocol === "responses") return createResponsesAdapter(textProtocol, responsesProjection, absorbName, flowSystem);
     if (protocol === "openai") return createOpenaiAdapter(requestBody, openaiSystem, absorbName, shape, flowSystem);
-    if (protocol === "anthropic") return createAnthropicAdapter(requestBody, anthropicSystem, shape, anthropicCacheMarks, anthropicClientCacheControls, absorbArmed, flowSystem);
+    if (protocol === "anthropic") return createAnthropicAdapter(requestBody, anthropicSystem, shape, anthropicCacheMarks, anthropicClientCacheControls, absorbArmed, flowSystem, sessionId);
     if (protocol === "google") return createGoogleAdapter(requestBody, google?.system, absorbName, google?.model, flowSystem);
     throw new Error(`[acp-loop] unknown protocol: ${protocol}`);
 }

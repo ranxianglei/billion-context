@@ -6,9 +6,10 @@
 //   - the persisted re-anchor flag (THREADS_REANCHOR_KEY), stamped by an
 //     out-of-band compress fold → the next continue must re-CREATE (re-upload the
 //     folded view) instead of CONTINUEing a stale upstream thread;
-//   - the recorded upstream tail (readThreadTail), the message_start id of the
-//     last threads response → a continue references it; no tail means we never
-//     saw the thread, so we CREATE rather than continue blind.
+//   - the recorded upstream tail (readResponseAnchor reads it from the LEDGER's
+//     res-row msgid — #9293), the message_start id of the last threads response
+//     → a continue references it; no tail means we never saw the thread, so we
+//     CREATE rather than continue blind.
 // These pin that decision table in isolation; the e2e file
 // (threads-relay-e2e-9214.test.ts) drives the same decisions through the real
 // proxy (bootstrap → CONTINUE, fold guard, plane-off passthrough, M1/M2).
@@ -20,20 +21,30 @@ import { _setStoreForTest } from "../src/persist.ts";
 import type { Session } from "../src/session.ts";
 import type { SessionStore } from "../src/persist.ts";
 
-// A store stub carrying only the one method resolveThreadsRelay reads. getSessionExt
-// returns the pending-fold flag (undefined = no fold pending).
+// #9293: the tail now lives in the LEDGER (res-row msgid), not session.metadata.
+// readResponseAnchor reads it via getStore().egressStateView(sessionId), so the
+// store stub serves a single res row whose msgid is the tail under test.
+let currentLedgerTail: string | undefined;
+
+// A store stub: getSessionExt returns the pending-fold flag (undefined = no fold
+// pending); egressStateView serves the ledger tail for readResponseAnchor.
 function storeWithFoldFlag(foldPending: boolean | undefined): SessionStore {
     return {
         getSessionExt: (_sid: string, _key: string) => foldPending,
         setSessionCommitListener: () => {},
+        egressOpLogStore: () => ({
+            egressStateView: (_sid: string) =>
+                currentLedgerTail === undefined
+                    ? []
+                    : [{ rid: 1, direction: "res", msgid: currentLedgerTail, type: "text", bytes: "{}" }],
+        }),
     } as unknown as SessionStore;
 }
 
-// A session stub carrying only metadata (readThreadTail reads anthropicThreadTail).
+// A session stub; sessionWithTail sets the ledger tail the store stub serves.
 function sessionWithTail(tail: string | undefined): Session {
-    const metadata: Record<string, unknown> = {};
-    if (tail !== undefined) metadata.anthropicThreadTail = { tail, consumed: [] };
-    return { id: "sess-threads-unit", metadata } as unknown as Session;
+    currentLedgerTail = tail;
+    return { id: "sess-threads-unit", metadata: {} } as unknown as Session;
 }
 
 test.beforeEach(() => { _setStoreForTest(storeWithFoldFlag(undefined)); });

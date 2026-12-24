@@ -50,7 +50,7 @@
 // egressPlane:false to disable) and each lane's arming condition are owned by
 // the caller.
 
-import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, egressEchoContentEq, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
@@ -693,6 +693,14 @@ export function reasoningBlankRidsFromRefs(refs: readonly string[] | undefined):
  * catch (named record faults are rethrown there; the generic tail is still a
  * lane fallback pending the batch-2 owner decision). ORDER MATTERS: record
  * BEFORE any serve-from-log — the served view must contain THIS turn's row. */
+// #9275: the ledger's established RAW client system (system row `sys_in`);
+// "" when nothing is established (egress off / no row / no sys_in).
+export function establishedSystemFor(sessionId: string): string {
+    const st = getStore().egressOpLogStore();
+    if (st === null || st === undefined) return "";
+    return st.egressSystemInput?.(sessionId) ?? "";
+}
+
 export function recordEgressTurnSafely(
     st: EgressOpLogStore,
     sessionId: string,
@@ -705,6 +713,9 @@ export function recordEgressTurnSafely(
         /** The kernel's OUTPUT this turn (post-rescale, post-inject). */
         conversation: readonly BiliMessage[];
         systemText: string;
+        /** #9275: the client's RAW system for the system row's `sys_in` (see
+         *  recordEgressTurn systemInput). Omitted = legacy single-text stamp. */
+        systemInput?: string;
         log: LaneLog;
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
@@ -749,6 +760,7 @@ export function recordEgressTurnSafely(
             baseSeq: args.baseSeq,
             conversation: args.conversation,
             systemText: args.systemText,
+            systemInput: args.systemInput,
             nowMs: Date.now(),
             blockLedger: args.blockLedger,
             armed: args.armed,
@@ -1025,7 +1037,18 @@ export function ingressEgressRows(
             // directions (#8841), never bind a post-fork occurrence (#8841).
             // A rejected bind falls through to a fresh number.
             const pd = existing.direction;
-            const dirOk = pd === undefined || row.direction === undefined || pd === row.direction;
+            // #9276: a bind keyed by the server-issued r<rid> IS the row's
+            // identity (#9013) — the row explicitly claims the ledger rid. The
+            // direction DERIVED from its bytes (an untagged row defaults to
+            // "req") is a recording hint, not evidence; it must never reject
+            // that claim (res tool-call rows are never tagged — #8856 — so
+            // their echo always derives "req"). A genuinely fresh row never
+            // carries a prev rid; a forged or drifted r<rid> still meets
+            // reconcile's content-confirm and the armed U-gate. A declaredRid-
+            // only bind (tag without r<rid> id) stays strict — the tag declares
+            // its own dir.
+            const bindById = row.rid !== undefined;
+            const dirOk = bindById || pd === undefined || row.direction === undefined || pd === row.direction;
             // #9014: fork cutoff BY VIEW POSITION (see `cutPos` above) — a
             // mid-view row at or before the tail binds even when its rid is above
             // the tail's; the numeric compare is the retired-cutoff fallback.
@@ -1129,12 +1152,15 @@ export function recordEgressReply(
         // view-based check alone would wrongly record a "" reply onto such a
         // session and collide with the idless sentinel — the exact corruption
         // this skip exists to prevent).
-        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
+        // #9293: res rows are server-issued; their msgid carries the upstream
+        // response id (resid), never a client identity — exclude them from the
+        // host check so a stamped resid can't flip an idless session to host.
+        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && r.direction !== "res" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
             || (st.egressHasHostMsgid?.(sessionId) ?? false);
         if (ledgerIsHost) return false;
         // Idempotency / degenerate-continuation guard (review M3/M1): a reply
         // SEQUENCE identical to the ledger's current tail (same count, same role
-        // + same kernel id at every position) is a re-continuation or a retry —
+        // + same CONTENT at every position) is a re-continuation or a retry —
         // the ledger already holds it, and recording it again would duplicate
         // the rows (an empty-input continuation whose mock/upstream reply
         // matches the previous one). This generalizes the original single-message
@@ -1143,7 +1169,18 @@ export function recordEgressReply(
         // history) would otherwise accumulate duplicates PERMANENTLY — no later
         // request diff can remove them (the client never re-sends the history),
         // and a restart/cold load shows the reply twice to the model. Real
-        // continuations differ in content → differ in kernel id → record.
+        // continuations differ in content → record.
+        // #9271: the comparison is CONTENT, never the id field. The recorded
+        // row's bytes.id is the server-issued r<rid> (the record leg rewrites
+        // it, #8908), while the incoming reply carries the kernel's own id
+        // ("" on the plane since #8949) — the two id spaces never agree, so
+        // the old `tailId !== msg.id` comparison was dead the moment a reply
+        // was recorded and every retry duplicated the tail.
+        // egressEchoContentEq strips the server-managed id class (h_ /
+        // r<rid> / acp_flow / ""), the citation tag layer and the volatile
+        // sidecars, then compares the content JSON. The probe drops exactly
+        // the fields buildEgressViewRows drops from a recorded row, so both
+        // sides reduce to the same content shape.
         {
             const n = replyMessages.length;
             if (view.length >= n) {
@@ -1152,9 +1189,9 @@ export function recordEgressReply(
                     const tail = view[view.length - n + i]!;
                     const msg = replyMessages[i]!;
                     if (tail.msgid === EGRESS_SYSTEM_MSGID || msg.role !== tail.role) { allMatch = false; break; }
-                    let tailId: string | undefined;
-                    try { tailId = (JSON.parse(tail.bytes) as { id?: unknown }).id as string | undefined; } catch { tailId = undefined; }
-                    if (tailId === undefined || tailId !== msg.id) { allMatch = false; break; }
+                    const probe: Record<string, unknown> = { ...(msg as unknown as Record<string, unknown>) };
+                    for (const k of ["id", "ledgerSeq", "orphan", "direction", "cacheControl", "wireIndex"]) delete probe[k];
+                    if (!egressEchoContentEq(tail.bytes ?? "", JSON.stringify(probe))) { allMatch = false; break; }
                 }
                 if (allMatch) return false;
             }

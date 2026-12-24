@@ -3024,11 +3024,18 @@ export class UnifiedStore {
      *  it directly; it was payload-embedded in the old op-copy shape).
      *  The incremental lane's sticky input stops living in the inc:system ext
      *  column for egress-on sessions (reads consult this first; the ext
-     *  write stays for legacy). */
+     *  write stays for legacy).
+     *  #9275: the system row is addressed by its canonical identity — rid 0,
+     *  the sentinel #9013 names ("the system row is the sentinel rid 0 in
+     *  every validation") — NOT by the retired msgid identity. The msgid
+     *  column survives as birth metadata only and must not be an access key
+     *  (#9013: "none of them addresses a log row by it"). rid 0 ⟺ the system
+     *  row, always (messages get rid >= 1; EGRESS_R_ROOT_RE = r[1-9]), so
+     *  this is the same row the msgid query returned — zero behavior change. */
     egressSystemInput(sessionId: string): string | null {
         const row = this.db
             .prepare(
-                "SELECT sys_in FROM egress_state WHERE session_id = ? AND msgid = 'egress-system' LIMIT 1",
+                "SELECT sys_in FROM egress_state WHERE session_id = ? AND rid = 0 LIMIT 1",
             )
             .get(sessionId) as { sys_in?: string | null } | undefined;
         return typeof row?.sys_in === "string" && row.sys_in !== "" ? row.sys_in : null;
@@ -3071,6 +3078,7 @@ export class UnifiedStore {
                 AND msgid IS NOT NULL AND msgid <> '' AND msgid <> 'egress-system'
                 AND msgid NOT GLOB 'acp_summary_*'
                 AND msgid NOT GLOB 'acp_turn_sep_*'
+                AND direction <> 'res'
               LIMIT 1`,
         ).get(sessionId);
         return row !== undefined;

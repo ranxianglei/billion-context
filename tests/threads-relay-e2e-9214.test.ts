@@ -4,7 +4,7 @@
  * The lane-level tests (threads-relay-9214.test.ts) pin the resolveThreadsRelay
  * decision table + isThreadsBody, and issue2701-threads-continue.test.ts pins tail recording on a
  * create turn. Neither drives the full request path, so the runLane decision
- * wiring (readThreadTail → reAnchor → threadsOutbound → toWire thread-field
+ * wiring (readResponseAnchor ledger tail → reAnchor → threadsOutbound → toWire thread-field
  * patch) was untested. These two e2e rows close that gap:
  *
  *   1. bootstrap sequence: T1 create (full history) bootstraps the ledger;
@@ -32,6 +32,17 @@ process.env.XDG_STATE_HOME = join(root, "state");
 process.env.XDG_CACHE_HOME = join(root, "cache");
 process.env.XDG_DATA_HOME = join(root, "data");
 process.env.XDG_CONFIG_HOME = join(root, "config");
+
+// [#9270] This suite drives the threads relay against a LIVE ledger (the rig opens a
+// real SessionStore with enabled:true). The relay — and the egress seam it depends on —
+// is gated on a running sidecar (replicasAvailable), which only exists when the storage
+// mode is NOT legacy. The ambient test baseline pins BILI_STORAGE_UNIFIED=legacy
+// (tests/preload-storage-baseline.mjs), which leaves this suite with no sidecar and the
+// relay silently degrading to verbatim passthrough. Per the baseline's own rule (any
+// suite whose assertions depend on a specific storage mode MUST pin it itself), pin
+// full here so the rig's live store actually opens a sidecar. Same pattern as
+// tests/affinity-unified-store.test.ts.
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const { defaultConfig } = await import("acp-kernel");
 const { startServer } = await import("../src/server.ts");

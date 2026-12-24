@@ -218,7 +218,11 @@ function systemPromptBytes(dbPath, sessionId) {
 }
 
 function systemUCount(dbPath, sessionId) {
-  const rows = dbAll(dbPath, "SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND msgid = 'egress-system'", [sessionId]);
+  // #9013: a U row carries no msgid (identity is the rid); the system row is
+  // sentinel rid 0. The old msgid='egress-system' key could never match a U,
+  // so this always returned 0 and the restart-cycle "no system U rows" check
+  // passed vacuously. Key on rid=0, matching the R7 sysSentinel fix.
+  const rows = dbAll(dbPath, "SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND rid = 0", [sessionId]);
   return rows.length > 0 ? Number(rows[0].n) : 0;
 }
 
