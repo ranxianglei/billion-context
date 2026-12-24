@@ -238,16 +238,54 @@ const GOOGLE_INLINE_DATA_MARKER = new RegExp(`"${jsonAsciiMarker("inlineData")}"
 //   - anthropic source.type "base64": raw base64 payload, NO data: prefix;
 //   - google inlineData parts (top-level AND nested in functionResponse):
 //     raw base64 .data field, NO data: prefix.
+const BUF_DATA_LOWER = Buffer.from("\"data:", "ascii");
+const BUF_DATA_UPPER = Buffer.from("\"DATA:", "ascii");
+const BUF_BASE64_SEP = Buffer.from(";base64,", "ascii");
+const BUF_BASE64_SEP_UPPER = Buffer.from(";BASE64,", "ascii");
+const BUF_ANTHROPIC_B64 = Buffer.from("\"base64\"", "ascii");
+const BUF_GOOGLE_INLINE = Buffer.from("\"inlineData\"", "ascii");
+const BUF_ESC_D_LOWER = Buffer.from("\\u0064", "ascii");
+const BUF_ESC_D_UPPER = Buffer.from("\\u0044", "ascii");
+const BUF_ESC_I_LOWER = Buffer.from("\\u0069", "ascii");
+
 // JSON string characters may use Unicode escapes (RFC 8259 section 7); match the ASCII
 // markers directly without decoding or copying the complete request.
-export function bodyMightCarryImages(bodyText: string, protocol: WireProtocol): boolean {
+export function bodyMightCarryImages(body: string | Buffer, protocol: WireProtocol): boolean {
+    if (Buffer.isBuffer(body)) {
+        // Zero-copy Buffer.includes scan: safe on >256 MiB / >512 MiB bodies
+        // without calling Buffer.toString() (which throws ERR_STRING_TOO_LONG
+        // past V8's 0x1fffffe8 char limit). Over-approximates by design.
+        switch (protocol) {
+            case "anthropic":
+                return (
+                    body.includes(BUF_DATA_LOWER) ||
+                    body.includes(BUF_DATA_UPPER) ||
+                    body.includes(BUF_BASE64_SEP) ||
+                    body.includes(BUF_BASE64_SEP_UPPER) ||
+                    body.includes(BUF_ANTHROPIC_B64) ||
+                    body.includes(BUF_ESC_D_LOWER) ||
+                    body.includes(BUF_ESC_D_UPPER)
+                );
+            case "google":
+                return body.includes(BUF_GOOGLE_INLINE) || body.includes(BUF_ESC_I_LOWER);
+            default:
+                return (
+                    body.includes(BUF_DATA_LOWER) ||
+                    body.includes(BUF_DATA_UPPER) ||
+                    body.includes(BUF_BASE64_SEP) ||
+                    body.includes(BUF_BASE64_SEP_UPPER) ||
+                    body.includes(BUF_ESC_D_LOWER) ||
+                    body.includes(BUF_ESC_D_UPPER)
+                );
+        }
+    }
     switch (protocol) {
         case "anthropic":
-            return IMAGE_DATA_URL_MARKER.test(bodyText) || ANTHROPIC_BASE64_MARKER.test(bodyText);
+            return IMAGE_DATA_URL_MARKER.test(body) || ANTHROPIC_BASE64_MARKER.test(body);
         case "google":
-            return GOOGLE_INLINE_DATA_MARKER.test(bodyText);
+            return GOOGLE_INLINE_DATA_MARKER.test(body);
         default:
-            return IMAGE_DATA_URL_MARKER.test(bodyText);
+            return IMAGE_DATA_URL_MARKER.test(body);
     }
 }
 

@@ -1191,7 +1191,13 @@ async function handleRequest(
     //  (#1995/#2607) can find anything — a provably image-free body skips BOTH
     //  index builds (each one re-converts the full history wire→core). The
     //  predicate over-approximates by design; see bodyMightCarryImages.
-    const bodyMayCarryImages = protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false;
+    const bodyMayCarryImages = protocol !== null
+        ? (bodyBuffer.length > 0
+            ? bodyMightCarryImages(bodyBuffer, protocol)
+            : bodyText !== undefined
+                ? bodyMightCarryImages(bodyText, protocol)
+                : false)
+        : false;
     // #5403/#5418: the plugin full-resend watermark fastpath (prepare-openai) needs
     // the raw body text. #4753 released it unconditionally, which silently disabled
     // the fastpath (its bodyText !== undefined gate could never fire). Keep the text
@@ -3948,7 +3954,7 @@ async function handleRequest(
                         parsed: laneParsed, req, opts, core, config: reqConfig, prompts: reqPrompts, surface: reqSurface, log, session,
                         pluginMode, internalFallback, nativeWindow: laneNativeWindow, model: laneModel, stream: laneStream,
                         visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
-                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
+                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel, identity: bodyIdentity,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
