@@ -142,7 +142,6 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
     // it (the client pairs its next continue off the id it last saw). First-
     // round-only `messageId` cannot express either.
     let threadTailId: string | undefined;
-    const threadResponseIds: string[] = [];
     let clientIndex = 0;
     let messageStartForwarded = false;
     const openBlocks: number[] = [];
@@ -428,7 +427,6 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                     if (typeof msg.id === "string" && !messageId) messageId = msg.id;
                     if (typeof msg.id === "string") {
                         threadTailId = msg.id;
-                        if (!threadResponseIds.includes(msg.id)) threadResponseIds.push(msg.id);
                         // #9293: thread tail now lives in the ledger (res-row msgid),
                         // not session.metadata. Stash the observed response id so the
                         // egress recording path stamps it as the res row's msgid.
@@ -845,9 +843,6 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
         // inbound continue rewriting).
         threadTailId() {
             return threadTailId;
-        },
-        threadResponseIds() {
-            return [...threadResponseIds];
         },
 
         emitError(message) {

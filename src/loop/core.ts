@@ -444,11 +444,6 @@ export interface CompressLoopAdapter {
     // observed on the wire — the thread tail a re-request must continue from.
     // Undefined when the protocol has no server-side thread tail.
     threadTailId?(): string | undefined;
-    // #2701: every response id observed this turn, in order (round 1's id
-    // first, then one per internal round). The relay persists them so an
-    // inbound continue targeting an id the proxy itself consumed can be
-    // rewritten to the current tail.
-    threadResponseIds?(): string[];
 }
 
 export async function executeProxyToolAsync(
