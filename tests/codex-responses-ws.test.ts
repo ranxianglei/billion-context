@@ -111,7 +111,7 @@ async function fixture() {
     const turn = (input: Item[], client: WebSocket = peer): Promise<Item[]> => exchange(frame(input), client);
     const peer = await openPeer();
     peer.on("error", e => console.error("[TEST-CLIENT-ERR]", e.message));
-    return { rows, upstreamConnections, sid, proxyOrigin, upstreamOrigin, proxy, peer, turn, probe, frame, openPeer,
+    return { rows, upstreamConnections, sid, proxyOrigin, upstreamOrigin, proxy, peer, turn, probe, frame, openPeer, exchange,
         logPath: path.join(tmp, "bili.log"),
         setToolArguments: (args: string) => { toolArguments = args; }, get httpRequests() { return httpRequests; }, close: async () => {
         peer.terminate();
@@ -376,6 +376,27 @@ test("codex WS: admission requires the conversation header and the responses pat
         assert.equal(await refused(`${origin}/bili/${f.upstreamOrigin}/v1/responses`, { authorization: "Bearer fake" }), 426);
         // Conversation header present but the path is not a responses endpoint.
         assert.equal(await refused(`${origin}/bili/${f.upstreamOrigin}/v1/chat`, { "session-id": f.sid }), 426);
+    } finally { await f.close(); }
+});
+
+test("codex WS: a late interrupt leaves the next turn and its checkpoint intact (#8590)", { timeout: 30000 }, async () => {
+    const f = await fixture();
+    try {
+        await f.probe();
+        const first = completed(await f.turn([user("before-interrupt")]));
+        f.peer.send(JSON.stringify({ type: "response.interrupt" }));
+        const next = f.frame([user("after-interrupt")], { previous_response_id: first.id });
+        const events = await f.exchange(next, f.peer);
+        assert.equal(completed(events).status, "completed");
+        assert.equal(events[0].type, "response.created");
+        assert.equal(f.rows.length, 3);
+        assert.match(JSON.stringify(f.rows[2].request.input), /before-interrupt/);
+        assert.match(JSON.stringify(f.rows[2].request.input), /after-interrupt/);
+
+        const [error] = await f.exchange(JSON.stringify({ type: "response.unknown" }), f.peer);
+        assert.equal(error.status, 400);
+        assert.equal((error.error as Item).code, "invalid_request");
+        assert.equal(f.rows.length, 3);
     } finally { await f.close(); }
 });
 
