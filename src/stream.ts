@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { collectBlockContent, defaultCountTokens, effectiveMessageChars, effectiveMessageTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -1789,7 +1789,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // inspecting state and lets the original turn continue.
             const minChars = ctx.config.compress.minCompressRange;
             const totalChars = (ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages))
-                .reduce((n, m) => n + (m.text ?? "").length, 0);
+                .reduce((n, m) => n + effectiveMessageChars(m), 0);
             const noViableAnywhere = minChars > 0 && totalChars < minChars
                 ? ` This conversation holds only ${totalChars} char(s) — below the ${minChars}-char minimum, so NO range can succeed yet; do not retry compress or call acp_status/search_context about it — continue answering the user's task.`
                 : "";
@@ -1904,7 +1904,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const viewTokById = new Map<string, number>();
         let viewTokens = 0;
         for (const m of viewMessages) {
-            const t = countMessageTokens(m);
+            const t = effectiveMessageTokens(m);
             viewTokById.set(m.id, t);
             viewTokens += t;
         }
@@ -1914,7 +1914,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // shows the view-factor collapse — V=live vs Vraw=inbound — separating it
         // from the residual chars/4-vs-BPE estimator factor without a second trip.
         let rawViewTokens = 0;
-        for (const m of ctx.compressMessages ?? ctx.messages) rawViewTokens += countMessageTokens(m);
+        for (const m of ctx.compressMessages ?? ctx.messages) rawViewTokens += effectiveMessageTokens(m);
         const shrinkRatio = viewTokens > 0 ? Math.min(1, r.tokensCompressed / viewTokens) : 0;
         const foldPoint = [...ranges].sort((a, b) => refNum(a.startRef) - refNum(b.startRef))[0]?.startRef ?? "unknown";
         ctx.session.lastCompress = { at: Date.now(), shrinkRatio, foldPoint, blocks: r.blocksCreated, tokensCompressed: r.tokensCompressed };

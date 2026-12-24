@@ -5,6 +5,7 @@ import { syncBlocks } from "./sync.js";
 import { advanceSurvival, activeBlocks, blockById } from "./state.js";
 import { allocateBlockId, allocateRunId, createInitialState } from "./state.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
+import { effectiveMessageChars, effectiveMessageTokens } from "./media.js";
 import { validateConfig } from "./config.js";
 import {
   BoundaryNotFoundError,
@@ -611,7 +612,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
         countedRanges++;
         for (const id of resolution.resolved.messageIds) {
           const msg = input.messages.find((m) => m.id === id);
-          totalRangeChars += msg?.text?.length ?? 0;
+          totalRangeChars += msg ? effectiveMessageChars(msg) : 0;
         }
       }
       if (
@@ -2293,7 +2294,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   for (const id of filteredIds) {
     const message = input.messages.find((entry) => entry.id === id);
     compressedTokens += message
-      ? countMessageTokens(message, input.countTokens)
+      ? effectiveMessageTokens(message, input.countTokens)
       : 0;
   }
   for (const consumedId of consumedBlockIds) {

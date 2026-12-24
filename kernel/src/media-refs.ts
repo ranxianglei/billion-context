@@ -34,28 +34,7 @@
  * message; a false negative silently loses the payload.
  */
 import type { CompressionBlock, CoreMessage } from "./types.js";
-
-/** Same wire-sidecar view protected.ts uses — core modules must not import
- *  from src/wire/. */
-interface MediaSidecar {
-  rawOpenaiContent?: unknown;
-  rawOpenaiContentParts?: unknown[];
-  rawAnthropicBlock?: unknown;
-  rawResponsesItem?: unknown;
-  rawGoogleParts?: unknown[];
-}
-
-function asObj(v: unknown): Record<string, unknown> | undefined {
-  return typeof v === "object" && v !== null
-    ? (v as Record<string, unknown>)
-    : undefined;
-}
-
-/** Inline-bytes test mirroring protected.ts / parseDataUrl's shape: only
- *  data: URLs hold recoverable bytes — everything else is a REFERENCE. */
-function isInlineDataUrl(u: unknown): boolean {
-  return typeof u === "string" && /^data:[^;,]+(?:;base64)?,.+$/i.test(u);
-}
+import { extractImageMedia, isInlineDataUrl } from "./media.js";
 
 /** #5865-P2: query-parameter NAMES that mark an HTTP(S) URL as a
  *  pre-signed/expiring handle — the enumerated families:
@@ -98,76 +77,16 @@ function pushRef(refs: string[], ref: unknown): void {
 }
 
 /** Collect every re-access handle (non-data: URL / file id / fileUri) a
- *  message exposes across all five wire sidecar families, in stable
- *  sidecar-then-part order, deduplicated. Empty array = no extractable
- *  handle (the message's media, if any, is byteless-and-refless). */
+ *  message exposes across all wire sidecar families via the unified
+ *  extractImageMedia seam, deduplicated in stable wire order. Empty array =
+ *  no extractable handle (the message's media, if any, is byteless-and-refless). */
 export function extractMediaRefs(message: CoreMessage): string[] {
-  const m = message as CoreMessage & MediaSidecar;
   const refs: string[] = [];
-
-  const roc = asObj(m.rawOpenaiContent);
-  if (roc) {
-    if (roc.type === "image_url") pushRef(refs, asObj(roc.image_url)?.url);
-    else if (roc.type === "file") {
-      pushRef(refs, roc.file_id);
-      pushRef(refs, roc.url);
+  for (const item of extractImageMedia(message)) {
+    if (item.kind === "ref" && item.ref) {
+      pushRef(refs, item.ref);
     }
   }
-  if (Array.isArray(m.rawOpenaiContentParts)) {
-    for (const p of m.rawOpenaiContentParts) {
-      const part = asObj(p);
-      if (!part) continue;
-      if (part.type === "image_url") pushRef(refs, asObj(part.image_url)?.url);
-      else if (part.type === "file") {
-        pushRef(refs, part.file_id);
-        pushRef(refs, part.url);
-      }
-    }
-  }
-
-  const ab = asObj(m.rawAnthropicBlock);
-  if (ab) {
-    if (ab.type === "image") {
-      const source = asObj(ab.source);
-      if (source?.type === "url") pushRef(refs, source.url);
-    } else if (ab.type === "tool_result" && Array.isArray(ab.content)) {
-      for (const b of ab.content) {
-        const blk = asObj(b);
-        if (blk?.type !== "image") continue;
-        const source = asObj(blk.source);
-        if (source?.type === "url") pushRef(refs, source.url);
-      }
-    }
-  }
-
-  const item = asObj(m.rawResponsesItem);
-  if (item) {
-    const parts: Record<string, unknown>[] = [];
-    if (item.type === "input_image") parts.push(item);
-    for (const key of ["content", "output"] as const) {
-      const arr = item[key];
-      if (Array.isArray(arr))
-        for (const p of arr) {
-          const o = asObj(p);
-          if (o?.type === "input_image") parts.push(o);
-        }
-    }
-    for (const p of parts) pushRef(refs, p.image_url);
-  }
-
-  if (Array.isArray(m.rawGoogleParts)) {
-    const walk = (parts: unknown[]): void => {
-      for (const p of parts) {
-        const part = asObj(p);
-        if (!part) continue;
-        pushRef(refs, asObj(part.fileData)?.fileUri);
-        const fr = asObj(part.functionResponse);
-        if (fr && Array.isArray(fr.parts)) walk(fr.parts);
-      }
-    };
-    walk(m.rawGoogleParts);
-  }
-
   return [...new Set(refs)];
 }
 

@@ -35,6 +35,7 @@ import {
 } from "./protected.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
 import { classifyTurnMessages } from "./turn-anchors.js";
+import { effectiveMessageChars, effectiveMessageTokens } from "./media.js";
 import { computeIntegrityWithdrawals } from "./turn-integrity.js";
 import { evaluateRefold } from "./refold.js";
 import { segmentGroups } from "./segment.js";
@@ -486,8 +487,8 @@ export function buildCompressibleRanges(
       ref,
       gapBefore: skipSinceCompressible,
       gapHard: hardGapSinceCompressible,
-      tokens: countMessageTokens(msg, countTokens),
-      chars: (msg.text ?? "").length,
+      tokens: effectiveMessageTokens(msg, countTokens),
+      chars: effectiveMessageChars(msg),
       isTool: isToolMessage(msg),
       isUser: msg.role === "user",
       index: msgIndex,
