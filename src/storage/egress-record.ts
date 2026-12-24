@@ -1069,7 +1069,16 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         // serve-from-log rebuild. The kernel's own renderTags policy
         // ("text-plus-tool-result") never tags tool-call cores either. These
         // rows are exempt from owner assertion #1 — called out in the #8856 PR.
-        if (rec.contentType === "tool-call") continue;
+        if (rec.contentType === "tool-call") {
+            // #9276: the exemption is about TAGGING only — the res id rewrite
+            // to r<rid> (owner directive 2026-12-19: "a res row's identity is
+            // the server rid, never a content hash") must still PERSIST here.
+            // Dropping it left the recorded row with its h_ id, so every echo
+            // of the row re-minted a fresh rid at ingress (spent, never
+            // recorded → permanent rid holes, #9276). Text stays byte-identical.
+            if (resIdRewritten) op.bytes = JSON.stringify(rec);
+            continue;
+        }
         const text = typeof rec.text === "string" ? rec.text : "";
         const leading = LEADING_ACP_TAG_RE.exec(text);
         // Already canonical: same rid and the right direction. A req tag without
@@ -1575,11 +1584,13 @@ export function buildFoldDeltaOps(args: {
 
     // U (output order) — emitted ONLY on a real bytes difference
     // (diffEgressView's bytes-equal rule: identical survivors produce no
-    // op at all). diffEgressView's #8841 direction guard can only diverge
-    // here for a LEGACY UNTAGGED res row (no dir tag → rid-bind skipped →
-    // I+D instead of U); every write path stamps a canonical dir tag (#8856),
-    // so a res row in foldSrc always carries dir="res" and the id-resolved
-    // U matches the rid-bind (review B trace).
+    // op at all). This path is direction-safe BY CONSTRUCTION, not by tagging:
+    // updates resolve by row id (resolvePrevRow) and survivors emit no op, so
+    // diffEgressView's #8841 direction guard is never consulted here. (An
+    // earlier revision of this comment claimed "every write path stamps a
+    // canonical dir tag" — false for tool-call res rows, which are exactly
+    // the UNTAGGED res rows (#8856 arguments exemption); the conclusion held
+    // anyway because the delta path never looks at direction. #9276 review B.)
     for (const upd of args.updated) {
         const prevRow = resolvePrevRow(upd.id);
         const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
