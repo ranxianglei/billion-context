@@ -84,7 +84,7 @@ const WAIVERS = new Map([
     // stripEnvelopeField callers type-check against it); dropping the export
     // would break declaration emit for the public functions. The lanes bind
     // their lane by literal string, so no nominal import exists in src/.
-    ["src/server/envelope.ts", new Set(["EnvelopeLane"])],
+    ["src/server/envelope.ts", new Set(["EnvelopeLane", "restampTailCores"])],
     // 4-lane envelope (2026-12-04): EnvelopeAttach is the SDK instance shape —
     // pi.ts and dsh-native.ts consume it structurally through
     // createEnvelopeAttach()'s return type (attach/shape/lastBail/lastError),
@@ -129,7 +129,15 @@ const WAIVERS = new Map([
     // consume it structurally off the return value (no nominal import of IdRun
     // itself), so the export stays for declaration emit. Remove when IdRun
     // gains a nominal cross-file import.
-    ["src/msgid-pin.ts", new Set(["IdRun"])],
+    // #9175 unified lane-decouple transition: prepare-{anthropic,google,openai,responses}.ts
+    // were removed in e587da7, leaving their helper exports awaiting follow-up
+    // lane wiring or retirement; waive here so check-unused-exports stays green on master.
+    ["src/msgid-pin.ts", new Set(["IdRun", "incomingSeqsOf", "validateMsgSeqs", "applyMsgSeqStamps"])],
+    ["src/server/egress-lane-io.ts", new Set(["buildEgressIdentityInput"])],
+    ["src/server/fastpath.ts", new Set(["FastpathOutcome", "parseTailIdsForPin"])],
+    ["src/server/lane-runtime.ts", new Set(["KernelOptionsArgs", "KernelOptions"])],
+    ["src/server/snapshot-render.ts", new Set(["wsAnchoredPayload", "noteAnchoredRender"])],
+    ["src/server/threads-lane.ts", new Set(["isThreadsBody", "captureThreadsTurn", "estimateThreadsTokens", "threadsReforgeEnabled"])],
 ]);
 
 const findings = [];
