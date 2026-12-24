@@ -4,7 +4,7 @@ import type { CompressionState, CoreMessage } from "./types.js";
 
 // deriveMessageId mints "h_" + 16 lowercase hex, optionally with a within-pass
 // cluster suffix "_<n>" and/or a sub-id projection "#<tail>". These are the only
-// ids that collide across turns; reserved ids (acp_summary_*, retrieved_*, host
+// ids that collide across turns; reserved ids (acp_summary_*, host
 // ids) never do and are left untouched.
 const CONTENT_HASH_ROOT = /^h_([0-9a-f]{16})(?:_\d+)?(?:#.*)?$/;
 
