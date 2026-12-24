@@ -16,7 +16,7 @@
 //   - the fault ladder (per-lane: the typed-fault sets genuinely differ by
 //     what each lane can reach, and the F-C re-decode tail is protocol-specific).
 
-import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
 import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type PendingRetrieval, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -36,8 +36,8 @@ import {
 } from "acp-kernel/wire";
 import { viableRanges } from "acp-kernel";
 import type { CompressionCore, Config, CoreMessage, RenderStrategy, ProcessTurnResult, NudgeDecision } from "acp-kernel";
-import { reapOrphansLogged, diagNudge, diagTagSummary, deriveTitle, isAutoInjectedNotification, stripKernelSummaries, applyReasoningDrop } from "../server.js";
-import { adoptContentStore, ccrEnabled, contentStoreOf, imageRescaleToolArmed, pruneExpiredRetrievals, reconcileReloadedRetrievals, snapshotPendingRetrievals } from "../store.js";
+import { reapOrphansLogged, diagNudge, diagTagSummary, deriveTitle, isAutoInjectedNotification, applyReasoningDrop } from "../server.js";
+import { adoptContentStore, contentStoreOf } from "../store.js";
 import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { storeEffectiveRules } from "../rules-feature.js";
@@ -48,8 +48,6 @@ import { isSubagentPrompt } from "../session-title.js";
 import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { SessionStore } from "../persist.js";
-import { applyImageRescalePass } from "../image-rescale.js";
-import { imageRescaleMaxDim } from "../knobs.js";
 import { computeNudgeDecision, surfaceOffDetail, type LaneDecisions } from "./lane-decisions.js";
 import type { DecideConfig } from "../nudge-decide.js";
 import type { FoldReconcileResult } from "../fold-reconcile.js";
@@ -411,9 +409,11 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
     if (caLine) log("info", caLine);
     log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, modelForDiag, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, injectTool)));
 
-    // --- splice + strip + reasoning drop ---
-    const kernelView = egressSpliceKernelView(renderMsgs, egTailFrom, egIncremental, turn.messages);
-    let processedMessages = stripKernelSummaries(kernelView, turn.state);
+    // (#9176: no host-side splice/strip) The kernel output IS the recorded view
+    // (the tail on the incremental pass); the ledger is the only full view.
+    // Downstream consumers that need the full history get it from the served-view
+    // restore each lane does after serveFromLedger.
+    let processedMessages = turn.messages;
     if (inp.reasoningPlan !== undefined) processedMessages = applyReasoningDrop(processedMessages, inp.reasoningPlan, log, sessionId);
 
     // --- rewrite detection (#1001; responses skips) ---
@@ -440,19 +440,14 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
     // --- reap orphans ---
     reapOrphansLogged(session, msgs, log, sessionId);
 
-    // --- retrieval notes (#1271/#1343; openai/anthropic only) ---
-    let attachedRetrievals: PendingRetrieval[] = [];
-    if (inp.retrievals === true && pluginMode && ccrEnabled(session)) {
-        reconcileReloadedRetrievals(session);
-        pruneExpiredRetrievals(session);
-        attachedRetrievals = snapshotPendingRetrievals(session);
-        if (attachedRetrievals.length > 0) processedMessages = [...processedMessages, ...attachedRetrievals.map((i) => i.injection)];
-    }
+    // (#9176) CCR retrieval injection removed. CCR is force-off while the egress
+    // plane is armed (ccrEnabled gates on the authority latch), so nothing is
+    // queued to attach on the eg-on path; attachedRetrievals stays empty for the
+    // lanes' mark/drop compat.
+    const attachedRetrievals: PendingRetrieval[] = [];
 
-    // --- image rescale (#3400; responses skips) ---
-    const egressMessages = inp.imageRescale !== false
-        ? await applyImageRescalePass(processedMessages as BiliMessage[], { session, sessionId, log, maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(session) })
-        : processedMessages;
+    // (#9176) image rescale removed — the record leg writes the kernel view as-is.
+    const egressMessages = processedMessages;
 
     return { turn, egIncremental, nudge, processedMessages, egressMessages, snapFlush, attachedRetrievals, willInjectNudge, decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, nudgeStampsBefore };
 }
