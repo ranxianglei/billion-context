@@ -103,6 +103,8 @@ export interface CompressionCore {
   /** #9160: incremental entry — see ProcessTurnIncrementalInput. */
   processTurnIncremental(input: ProcessTurnIncrementalInput): ProcessTurnResult;
   applyCompression(input: ApplyCompressionInput): ApplyCompressionResult;
+  /** #9232: the fold booking's product — delta declarations, not a view. */
+  computeFoldDelta(input: FoldDeltaInput): FoldDeltaResult;
   defaultNodes(): PipelineNode[];
   decompress(
     blockId: string,
@@ -160,6 +162,52 @@ export interface ProcessTurnInput {
    * the same class execute will — advertised and applied can't diverge.
    * Omit when `messages` already IS that class. */
   applyView?: CoreMessage[];
+}
+
+/** #9232: the fold-booking product. computeFoldDelta runs the SAME
+ *  pipeline the old fold re-render ran, then diffs its output against its
+ *  input in ID space. The product is the DELTA — the view itself never
+ *  crosses this boundary (owner ruling 2026-12-24: 从根源断绝全量产出).
+ *  The host maps the declarations onto ledger ops (D-runs / I / U) and
+ *  lands them through the gated append chain; the armed full-duplicate
+ *  assertion keeps guarding every VIEW-producing path. */
+export interface FoldDeltaInsertion {
+  /** id of the output message immediately BEFORE this insertion in the
+   *  output view; `null` = first output row. The host resolves it to the
+   *  anchor rid (a survivor's ledger rid, an earlier insertion's fresh
+   *  rid, or the system row's sentinel 0). */
+  afterId: string | null;
+  message: CoreMessage;
+}
+export interface FoldDeltaUpdate {
+  /** A message that SURVIVED the fold, by input id. Bytes may or may not
+   *  have changed — the host emits U only on a real bytes difference
+   *  (diffEgressView's bytes-equal rule). */
+  id: string;
+  message: CoreMessage;
+}
+export interface FoldDeltaInput {
+  messages: CoreMessage[];
+  state: CompressionState;
+  config: Config;
+  tokenCount: number;
+  /** Render strategy for the internal pass; defaults to "none" — the fold
+   *  booking never re-renders acp tags (tags are ingress stamps). */
+  renderTags?: RenderStrategy;
+}
+export interface FoldDeltaResult {
+  /** Post-fold state — the same mutation surface the old re-render
+   *  committed (viewLatches, lastPassIds, nudge stamps, survival
+   *  advance, ...). */
+  state: CompressionState;
+  /** Input ids that disappeared from the output view (folded, hidden or
+   *  retired), in input order. */
+  deletedIds: string[];
+  /** New output rows (summary carriers, absorb prompts), in output order. */
+  inserted: FoldDeltaInsertion[];
+  /** Surviving output rows, in output order. */
+  updated: FoldDeltaUpdate[];
+  reasoningBlankRefs?: string[];
 }
 
 /** #9160: the incremental pass input. `messages` is the FRESH TAIL only —
@@ -1231,6 +1279,50 @@ export function createCore(ports: Ports = {}): CompressionCore {
     };
   }
 
+  /** #9232: the fold booking runs the FULL all-phase pipeline (the exact
+   *  node list the old re-render ran — processTurn with renderTags "none")
+   *  and then diffs its output against its input IN ID SPACE. The delta IS
+   *  the product: deleted ids become retire ops, insertions/survivors
+   *  become I/U ops. The full view is never produced — that is the
+   *  structural fix for #9232: the armed full-duplicate assertion inspects
+   *  a full VIEW, and a fold that re-renders one can never satisfy it, so
+   *  the fold stops producing views and the host lands the declared delta
+   *  through the gated append chain instead (the assertion itself is
+   *  untouched — it keeps guarding every view-producing path). */
+  function computeFoldDelta(input: FoldDeltaInput): FoldDeltaResult {
+    const result = processTurn({
+      messages: input.messages,
+      state: input.state,
+      config: input.config,
+      tokenCount: input.tokenCount,
+      renderTags: input.renderTags ?? "none",
+    });
+    const inputIdSet = new Set(input.messages.map((m) => m.id));
+    const outputIdSet = new Set(result.messages.map((m) => m.id));
+    const deletedIds: string[] = [];
+    for (const id of inputIdSet) {
+      if (!outputIdSet.has(id)) deletedIds.push(id);
+    }
+    const inserted: FoldDeltaInsertion[] = [];
+    const updated: FoldDeltaUpdate[] = [];
+    let prevOutId: string | null = null;
+    for (const m of result.messages) {
+      if (inputIdSet.has(m.id)) {
+        updated.push({ id: m.id, message: m });
+      } else {
+        inserted.push({ afterId: prevOutId, message: m });
+      }
+      prevOutId = m.id;
+    }
+    return {
+      state: result.state,
+      deletedIds,
+      inserted,
+      updated,
+      reasoningBlankRefs: result.reasoningBlankRefs,
+    };
+  }
+
   function defaultNodes(): PipelineNode[] {
     return buildNodes("all");
   }
@@ -1274,6 +1366,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     processTurn,
     processTurnIncremental,
     applyCompression,
+    computeFoldDelta,
     defaultNodes,
     decompress,
     search,

@@ -59,7 +59,7 @@ export const THREADS_REANCHOR_KEY = "threads:reanchorPending";
 // later, at the res-done commit, by whoever owns the pending batch.
 // ---------------------------------------------------------------------------
 
-export interface ThreadsRelayDecision {
+interface ThreadsRelayDecision {
     /** What `thread` field to render upstream. */
     mode: "create" | "continue";
     /** For a continue: the upstream message id to reference (the recorded tail). */
