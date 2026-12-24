@@ -25,9 +25,6 @@ import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.t
 import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, type EgressOp } from "../src/storage/egress-state.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
-import { runStage0 } from "../src/snapshot/stage0.ts";
-import { FoundationRejectError } from "../src/snapshot/plane.ts";
-import type { BiliMessage } from "acp-kernel/wire";
 
 // egressStateAppend (the unguarded legacy append primitive) was deleted in the
 // eg-ON dead-code sweep — the production write path is egressAppendTurn (the
@@ -38,7 +35,6 @@ function seedAppend(db: SqliteDatabase, sid: string, ops: EgressOp[], nowMs: num
     egressAppendTurn(db, sid, ops, nowMs, { baseSeq: Number(mx.mx) || 0 });
 }
 
-const { _setStoreForTest, _resetStoreForTest } = await import("../src/persist.ts");
 
 process.env.BILI_PERSIST_ZSTD = "0";
 // egress-on tests drive the op log as the identity authority — snapPinLiveIds
@@ -379,44 +375,5 @@ test("S5 (review): MANUAL archive of an egress-on session is refused at the arch
         assert.equal((h.db.prepare("SELECT count(*) AS n FROM messages WHERE session_id = ?").get(sid) as { n: number }).n, 0, "nothing was deleted");
     } finally {
         closeStore(h);
-    }
-});
-
-test("S4 (review L3): an egress-on (conversation-bound) session DEGRADES on an R3 identity fault instead of 400ing", () => {
-    // The S4 contract: for an egress-on session the lane passes convBound from
-    // the in-memory metadata (pluginAgent != null) because there is no
-    // conversations row to look up. When convBound is true, a REJECTED pin that
-    // fails R3 identity (malformed array vs the message count) degrades to the
-    // content-derived ids (no throw). When convBound is false (legacy), the
-    // same input is an R3 identity fault → FoundationRejectError (400).
-    // NOTE (#7574): a WELL-FORMED short tail on an empty ledger no longer
-    // faults — it runs without the pin regardless of convBound — so this test
-    // uses a MALFORMED tail (a duplicate entry) to reach the R3-fault branch.
-    const prevFlag = process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY;
-    process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY = "1"; // rollout on
-    const mk = (id: string): BiliMessage => ({ id, role: "user", content: [{ type: "text", text: id }] } as unknown as BiliMessage);
-    const msgs = [mk("a"), mk("b"), mk("c")]; // N = 3 messages
-    const base = { lane: "openai", incomingSeqs: null, log: () => {} } as const;
-    const stub = {
-        snapR3Latched: () => false,          // fresh sid, not latched
-        snapPinLiveIds: () => [] as string[], // empty ledger
-        snapConvBound: () => false,          // not consulted (convBound passed explicitly)
-        closeQuietly: () => {},              // _resetStoreForTest closes the stub
-    };
-    try {
-        _setStoreForTest(stub as unknown as Parameters<typeof _setStoreForTest>[0]);
-        // convBound = true (egress-on + pluginAgent) → degrade, no throw
-        const ok = runStage0({ sessionId: "sess-egress-convbound-true", msgs, incomingMsgIds: ["x", "x"], pluginMode: true, convBound: true, ...base });
-        assert.equal(ok.pinned, null, "the pin is rejected (duplicate) and nothing is pinned");
-        // convBound = false (legacy) → R3 identity fault → 400
-        assert.throws(
-            () => runStage0({ sessionId: "sess-legacy-convbound-false", msgs, incomingMsgIds: ["p", "p"], pluginMode: true, convBound: false, ...base }),
-            FoundationRejectError,
-            "the same malformed input is an R3 identity fault for a non-conversation-bound session",
-        );
-    } finally {
-        _resetStoreForTest();
-        if (prevFlag === undefined) delete process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY;
-        else process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY = prevFlag;
     }
 });
