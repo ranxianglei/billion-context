@@ -24,7 +24,6 @@ import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
 import { recordConflict, dshNativeCompactionWitness } from "../conflict-watch.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { getStore } from "../persist.js";
 import { type EgressViewRow } from "../storage/egress-state.js";
 import { EgressInvariantFaultError } from "../storage/egress-record.js";
 import {
@@ -159,19 +158,6 @@ export function recordEgressLaneTurn(args: {
     });
     if (recorded !== null) syncCarrierRidsFromLedger(session, recorded);
     return recorded;
-}
-
-/** #9275 READ-side counterpart of the record seam's `systemInput`: the
- *  client's established RAW system (A) from the ledger's system row (`sys_in`
- *  — what recordEgressLaneTurn persists). A multi-turn client declares its
- *  system once and stops re-sending it; the lane re-injects this so the
- *  outbound keeps the full system prompt every turn. Returns "" when nothing
- *  is established (egress off / no system row / no `sys_in`) — the caller's
- *  assembly then proceeds without a client head, exactly as before. */
-export function establishedSystemFor(sessionId: string): string {
-    const st = getStore().egressOpLogStore();
-    if (st === null || st === undefined) return "";
-    return st.egressSystemInput?.(sessionId) ?? "";
 }
 
 /** READ half (form A): replay the booked rows back into core and hand the lane

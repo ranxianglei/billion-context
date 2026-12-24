@@ -46,7 +46,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { readFlowSystem } from "../src/storage/egress-serve.ts";
 import { EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";
-import { establishedSystemFor } from "../src/server/core-pipeline.ts";
+import { establishedSystemFor } from "../src/server/egress-lane-io.ts";
 import { CONVERTERS } from "../src/server/lane-converters.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import type { Session } from "../src/session.ts";

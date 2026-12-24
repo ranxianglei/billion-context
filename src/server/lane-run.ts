@@ -47,11 +47,11 @@ import { CONVERTERS, resolvePromptCacheKey } from "./lane-converters.js";
 import { effectivePromptCacheRouting } from "../config.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
-import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
-import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline, establishedSystemFor } from "./core-pipeline.js";
+import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
@@ -157,12 +157,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             : inA.toCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = coreOut.msgs;
         clientSystem = coreOut.systemText;
-        // #9275: multi-turn clients declare the system ONCE and stop re-sending
-        // it (the ledger's system row carries the client's RAW system in
-        // `sys_in` exactly for this) — re-inject the established system so the
-        // outbound keeps the full system prompt every turn. A client that DOES
-        // send a system wins outright (its own truth; `sys_in` is rewritten
-        // this turn).
+        // #9275: re-inject the ledger's established RAW system when this turn
+        // omits it (declare-once clients). A client that sends a system wins
+        // outright. On an unrecordable fault turn (recordCore null) the wire
+        // still keeps the system; nothing is booked and `sys_in` stays sticky.
         if (!clientSystem && !isTitleGen && egressPlaneGateOn()) clientSystem = establishedSystemFor(sessionId);
         // protocol-specific state (responses carries its projection here); the
         // other lanes leave it undefined.
