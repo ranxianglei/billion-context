@@ -244,6 +244,10 @@ async function runGc(store: SessionStore, days: number | undefined, vacuum: "ful
     data.indexDbAfter = dbAfter;
     if (json) return { code: 0, text: `${JSON.stringify(data, null, 2)}\n` };
     text += `\nexecuted:\n  archived sessions:    ${result.archived}\n  content rows deleted: ${result.contentRowsDeleted}`;
+    if (result.failed.length > 0) {
+        text += `\n  failed sessions:      ${result.failed.length}`;
+        for (const f of result.failed) text += `\n    ${f.sessionId}: ${f.error}`;
+    }
     if (dbBefore !== undefined && dbAfter !== undefined) text += `\n  index.db size:        ${formatBytes(dbBefore)} -> ${formatBytes(dbAfter)}`;
     return { code: 0, text: `${text}\n` };
 }

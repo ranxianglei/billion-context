@@ -464,3 +464,51 @@ for (const lane of lanes) {
         });
     }
 }
+
+for (const lane of lanes) {
+    test(`${lane.name}: #8597 fork-shared body reclaimed when both owners retire, one-sided rewind restores both refs`, async () => {
+        const dir = scratch();
+        const backend = await lane.open(dir);
+        const run = `${process.pid}-${Date.now()}`;
+        const A = `sess-8597-a-${run}`;
+        const B = `sess-8597-b-${run}`;
+        const tag = `fork-shared-gc-${lane.name}-${run}`;
+        const body = `${tag}-body `.repeat(3);
+        const alpha = mkMsg("m-alpha", body);
+        const archiveDir = path.join(dir, "archive");
+        try {
+            await backend.ingestSession(planIngest(mkSession(A, [alpha])), undefined, { completeLog: true });
+            const alphaSeq = (await backend.getMessages(A))[0]!.seq;
+            assert.ok(await backend.cloneSessionRows(A, B, alphaSeq), "fork clone ok");
+            assert.equal(await backend.contentRefCountOfBody(body), 2, "fork rows share one counted body");
+
+            // Retire the shared row on BOTH sides → the retired-only pass may
+            // reclaim the body.
+            await backend.ingestSession(planIngest(mkSession(A, [mkMsg("m-tail-a", `tail-a-${tag}`)])), undefined, { completeLog: true });
+            await backend.ingestSession(planIngest(mkSession(B, [mkMsg("m-tail-b", `tail-b-${tag}`)])), undefined, { completeLog: true });
+            assert.equal(await backend.contentRefCountOfBody(body), 2, "both retired rows still count the shared body");
+            const gc = await backend.gc({ archiveAfterDays: 0, archiveDir });
+            assert.ok(gc.contentRowsDeleted >= 1, "the retired-only shared body is reclaimed");
+            assert.equal(await backend.contentRefCountOfBody(body), 0, "body gone before the rewind");
+
+            // Rewind only A: its row owns one ref and B's retired row owns the
+            // other, so the re-created body must start at 2 — not 1.
+            await backend.ingestSession(planIngest(mkSession(A, [alpha])), undefined, { completeLog: true });
+            const liveA = await backend.getMessages(A);
+            assert.equal(liveA.length, 1, "rewind restored A's row");
+            assert.equal(liveA[0]!.content.includes(body), true, "A's live row reads its body back");
+            assert.equal(await backend.contentRefCountOfBody(body), 2, "re-created body counts BOTH owners (live A + retired B)");
+            const sibling = (await backend.getMessages(B, { includeRetired: true })).find((m) => m.msgId === "m-alpha");
+            assert.equal(sibling?.content.includes(body), true, "the still-retired sibling keeps a readable body");
+
+            // A live owner protects the body from the next sweep.
+            await backend.gc({ archiveAfterDays: 0, archiveDir });
+            assert.equal(await backend.contentRefCountOfBody(body), 2, "a live owner protects the shared body");
+        } finally {
+            await backend.deleteSession(A);
+            await backend.deleteSession(B);
+            await backend.close();
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+}
