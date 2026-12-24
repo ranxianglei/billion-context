@@ -162,6 +162,24 @@ Two lanes, same plugin (#941):
     freezes the roster until re-copied after a dsh preset update. The plugin
      logs a one-time `[dsh-client]` note naming both paths at boot in such
      profiles.
+   - **dsh-TUI support (#1551/#1552):** dsh-TUI (ccch1mneyyy/dsh-TUI)
+     registers its own presets at runtime through `agentPresets.register`
+     (`standard` / `ptc` / `minimal` / `cordis` / `liangshen`), and the
+     running `compaction-basic` lives in each preset's own realm where an
+     id-targeted cordis patch cannot reach it. Both bili patch carriers (the
+     bundle patch and the launcher overlay) ship guarded
+     `@deepseek-harness-tui/dsh-tui/preset-patch` rows: they are enabled only
+     when the loader has a live `@deepseek-harness-tui/dsh-tui` entry and that
+     package's `preset-patch` export resolves (provided since 0.16.0), and
+     they replace the five TUI presets' `compaction-basic` config with
+     `auto: false`. On non-TUI profiles the guard evaluates to
+     `disabled: true` (older TUI without the export included), so the
+     TUI-only module (absent there) is never imported. `/btw` is attributed
+     correctly by dsh-TUI 0.16.0+'s seeded
+     branch identity (#1552); runtime-registered presets are additionally
+     covered by the #7190 `register()` wrap. TUI renders neither the web
+     settings page nor the Context tab, while host-side tools, `/acp`, and
+     proxy compression keep working.
    - **Disabling vs removing the plugin (#3662):** pre-#3662, disabling
      `bili-native` (dsh plugin manager, or `disabled: true` in any patch
      layer) removed the ONLY provider of the gate service while the preset
@@ -1178,4 +1196,3 @@ returns `[Block … not found]`, new refs restart from m00001).
   eliminates kernel-version drift between agent and proxy; it does not rely
   on the plugin API being unable to mutate context (that capability varies
   by 2.x build).
-

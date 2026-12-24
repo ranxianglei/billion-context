@@ -48,6 +48,145 @@
   inject: [biliBasicCompactionPolicy]
 - id: preset-cordis
   inject: [biliBasicCompactionPolicy]
+# #1551/#1552: dsh-TUI registers its bundled presets at runtime from
+# dsh-web-app preset declarations; the running compaction-basic rows live in
+# each preset's realm, out of reach of an id-targeted patch. TUI's
+# preset-patch seam replaces a row's config before mount; these guarded rows
+# stand auto-compaction down for every TUI preset. On web/desktop/headless
+# profiles the guard stays true (disabled) and the TUI-only module is never
+# imported. Keep in sync with dshTuiPresetPatchRows() in
+# src/agent/dsh-compaction-disable.ts and the launcher overlay.
+- insert:
+    - id: bili-tui-preset-standard
+      name: '@deepseek-harness-tui/dsh-tui/preset-patch'
+      disabled: !!js >-
+        (() => {
+          try {
+            let tui = false
+            for (const entry of ctx.loader.entries()) {
+              if (entry.options.name === '@deepseek-harness-tui/dsh-tui' && !entry.disabled) {
+                tui = true
+                break
+              }
+            }
+            if (!tui) return true
+            const require = process.getBuiltinModule('node:module').createRequire(ctx.baseUrl || process.cwd() + '/')
+            const pkgPath = require.resolve('@deepseek-harness-tui/dsh-tui/package.json')
+            const pkg = JSON.parse(process.getBuiltinModule('node:fs').readFileSync(pkgPath, 'utf8'))
+            if (!pkg.exports || !pkg.exports['./preset-patch']) return true
+            return false
+          } catch {}
+          return true
+        })()
+      config:
+        preset: standard
+        config:
+          compaction-basic:
+            auto: false
+    - id: bili-tui-preset-ptc
+      name: '@deepseek-harness-tui/dsh-tui/preset-patch'
+      disabled: !!js >-
+        (() => {
+          try {
+            let tui = false
+            for (const entry of ctx.loader.entries()) {
+              if (entry.options.name === '@deepseek-harness-tui/dsh-tui' && !entry.disabled) {
+                tui = true
+                break
+              }
+            }
+            if (!tui) return true
+            const require = process.getBuiltinModule('node:module').createRequire(ctx.baseUrl || process.cwd() + '/')
+            const pkgPath = require.resolve('@deepseek-harness-tui/dsh-tui/package.json')
+            const pkg = JSON.parse(process.getBuiltinModule('node:fs').readFileSync(pkgPath, 'utf8'))
+            if (!pkg.exports || !pkg.exports['./preset-patch']) return true
+            return false
+          } catch {}
+          return true
+        })()
+      config:
+        preset: ptc
+        config:
+          compaction-basic:
+            auto: false
+    - id: bili-tui-preset-minimal
+      name: '@deepseek-harness-tui/dsh-tui/preset-patch'
+      disabled: !!js >-
+        (() => {
+          try {
+            let tui = false
+            for (const entry of ctx.loader.entries()) {
+              if (entry.options.name === '@deepseek-harness-tui/dsh-tui' && !entry.disabled) {
+                tui = true
+                break
+              }
+            }
+            if (!tui) return true
+            const require = process.getBuiltinModule('node:module').createRequire(ctx.baseUrl || process.cwd() + '/')
+            const pkgPath = require.resolve('@deepseek-harness-tui/dsh-tui/package.json')
+            const pkg = JSON.parse(process.getBuiltinModule('node:fs').readFileSync(pkgPath, 'utf8'))
+            if (!pkg.exports || !pkg.exports['./preset-patch']) return true
+            return false
+          } catch {}
+          return true
+        })()
+      config:
+        preset: minimal
+        config:
+          compaction-basic:
+            auto: false
+    - id: bili-tui-preset-cordis
+      name: '@deepseek-harness-tui/dsh-tui/preset-patch'
+      disabled: !!js >-
+        (() => {
+          try {
+            let tui = false
+            for (const entry of ctx.loader.entries()) {
+              if (entry.options.name === '@deepseek-harness-tui/dsh-tui' && !entry.disabled) {
+                tui = true
+                break
+              }
+            }
+            if (!tui) return true
+            const require = process.getBuiltinModule('node:module').createRequire(ctx.baseUrl || process.cwd() + '/')
+            const pkgPath = require.resolve('@deepseek-harness-tui/dsh-tui/package.json')
+            const pkg = JSON.parse(process.getBuiltinModule('node:fs').readFileSync(pkgPath, 'utf8'))
+            if (!pkg.exports || !pkg.exports['./preset-patch']) return true
+            return false
+          } catch {}
+          return true
+        })()
+      config:
+        preset: cordis
+        config:
+          compaction-basic:
+            auto: false
+    - id: bili-tui-preset-liangshen
+      name: '@deepseek-harness-tui/dsh-tui/preset-patch'
+      disabled: !!js >-
+        (() => {
+          try {
+            let tui = false
+            for (const entry of ctx.loader.entries()) {
+              if (entry.options.name === '@deepseek-harness-tui/dsh-tui' && !entry.disabled) {
+                tui = true
+                break
+              }
+            }
+            if (!tui) return true
+            const require = process.getBuiltinModule('node:module').createRequire(ctx.baseUrl || process.cwd() + '/')
+            const pkgPath = require.resolve('@deepseek-harness-tui/dsh-tui/package.json')
+            const pkg = JSON.parse(process.getBuiltinModule('node:fs').readFileSync(pkgPath, 'utf8'))
+            if (!pkg.exports || !pkg.exports['./preset-patch']) return true
+            return false
+          } catch {}
+          return true
+        })()
+      config:
+        preset: liangshen
+        config:
+          compaction-basic:
+            auto: false
 # #2605: DSH's default retry whitelist omits MALFORMED_RESPONSE, so one
 # sampling flake that breaks a tool-call argument JSON kills the whole turn
 # unretried. A patch replaces the targeted row's WHOLE config (no deep
