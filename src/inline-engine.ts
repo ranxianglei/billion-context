@@ -22,6 +22,7 @@ import type { FetchOptions } from "./fetch-util.js";
 import { log as loggerLog, muteStderrLeg } from "./logger.js";
 import { buildProxyFailureResponse, isExpectedFailFast } from "./upstream-fail.js";
 import { isEgressRecordingFault } from "./storage/egress-record.js";
+import { isLoopbackAddress } from "./util.js";
 
 /** Pseudo-origin of the inline lane. Never DNS-resolved: any request reaching
  *  this host is served in-process by installInlineTransport before egress.
@@ -283,10 +284,18 @@ function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
         // BEFORE driving the pipeline so no commit can outrun us.
         const committed = new Promise<void>((resolveCommit) => res.onCommitted(resolveCommit));
         const transport = (url: string, options: FetchOptions): Promise<Response> => {
-            // The pseudo-request's x-bili-* metadata is the DSH→engine control
-            // plane. rawFetch is the final host→upstream boundary: none of that
-            // metadata belongs there. Likewise remove bili's synthesized
-            // x-session-id, but preserve one the host itself supplied.
+            // #9273: the x-bili-* strip is the DSH→engine control-plane guard at
+            // the host→upstream boundary — but ONLY toward real EXTERNAL upstreams.
+            // A loopback upstream is a local trust domain (the e2e mock, a local
+            // relay), and the pi/plugin lane stamps x-bili-plugin +
+            // x-bili-plugin-conversation on every request precisely so the upstream
+            // can group a conversation; stripping them there removed the grouping
+            // key and reddened the pi-codex-ws lanes. This mirrors the WS path
+            // (finalizeResponsesWsUpstreamHeaders), which forwards x-bili-* to every
+            // non-Azure host. Likewise x-session-id: drop bili's synthesized value,
+            // preserve a host-supplied one — at the external boundary only.
+            const upstreamHost = new URL(url).hostname.replace(/^\[(.*)\]$/, "$1");
+            if (isLoopbackAddress(upstreamHost)) return (rawFetch ?? globalThis.fetch)(url, options as RequestInit);
             const headers = new Headers(options.headers);
             for (const key of [...headers.keys()]) if (key.startsWith("x-bili-")) headers.delete(key);
             const hostSessionId = Object.entries(req.headers).find(([key]) => key.toLowerCase() === "x-session-id")?.[1];
