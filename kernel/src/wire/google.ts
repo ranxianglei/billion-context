@@ -7,6 +7,7 @@ import {
   imageMediaFingerprint,
 } from "./identity.js";
 import type { BiliMessage } from "./bili-message.js";
+import { firstInlineImage } from "../media.js";
 
 // Gemini native wire (`generativelanguage.googleapis.com`, /v1beta/models/<m>:
 // generateContent|streamGenerateContent|countTokens). Two properties of this
@@ -238,8 +239,6 @@ export function googleToCore(body: GoogleRequestBody, opts: { egressPlaneOn?: bo
           contentType: "text",
           text: CANONICAL_IMAGE_TEXT,
           imagePart: true,
-          imageMediaType: inline.mimeType,
-          imageBase64: inline.data,
           rawGoogleParts: [part],
         });
         continue;
@@ -543,11 +542,12 @@ function contentParts(m: BiliMessage): GooglePart[] {
             },
           ]
         : [];
-    // The image sidecars are separate from the raw parts, so an image
-    // survives even a core that lost its raw array (rebased/persisted).
-    if (m.imageBase64 && m.imageMediaType)
+    // Cross-lane image: rebuild natively from any lane's inline media sidecar
+    // (or legacy imageBase64), never dropping to "[image]".
+    const inlineImg = firstInlineImage(m);
+    if (inlineImg)
       parts.push({
-        inlineData: { mimeType: m.imageMediaType, data: m.imageBase64 },
+        inlineData: { mimeType: inlineImg.mediaType, data: inlineImg.base64 },
       });
     return parts;
   }

@@ -113,6 +113,10 @@ export interface BiliMessage extends CoreMessage {
   /** The base64 data of an image (without the data: prefix). Lets the
    *  reverse conversion rebuild the full image payload. */
   imageBase64?: string;
+  /** Responses wire: minimal envelope metadata (id/status/phase) preserved
+   *  from a split user message item so coreToResponses can rebuild the item
+   *  without duplicating the entire rawResponsesItem (O(K^2) media bloat). */
+  rawResponsesEnvelope?: { id?: string; status?: string; phase?: string };
   /** Responses wire: the exact source input_image part of this image core
    *  message, bound at parse. Renderers re-emit it verbatim instead of
    *  consuming a shared cursor across one raw message's parts — cursor
@@ -140,7 +144,7 @@ export function toCoreMessages(msgs: BiliMessage[]): CoreMessage[] {
 export function parseDataUrl(
   url: string,
 ): { mediaType: string; base64: string } | undefined {
-  const m = /^data:([^;,]+)(?:;base64)?,(.+)$/i.exec(url);
+  const m = /^data:([^;,]+)(?:;[^;,]*)*?(?:;base64)?,([\s\S]+)$/i.exec(url);
   if (!m) return undefined;
-  return { mediaType: m[1]!, base64: m[2]! };
+  return { mediaType: m[1]!.trim(), base64: m[2]! };
 }

@@ -318,6 +318,20 @@ export {
   listSearchAlgorithms,
 } from "./search.js";
 export {
+  extractImageMedia,
+  firstInlineImage,
+  estimateMessageMediaMass,
+  effectiveMessageTokens,
+  effectiveMessageChars,
+  isPlainTextMidHistorySystemItem,
+  isInlineDataUrl,
+  parseInlineDataUrl,
+  decodedBase64Bytes,
+  type ImageMediaItem,
+  type ImageMediaSource,
+  type MessageMediaMass,
+} from "./media.js";
+export {
   collectLatestProtected,
   collectProtectedToolCallIds,
   hasMediaPayload,

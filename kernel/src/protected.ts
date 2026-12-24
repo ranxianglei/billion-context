@@ -1,6 +1,10 @@
 import type { Config, CoreMessage } from "./types.js";
 import { SUMMARY_HEADER } from "./prune.js";
-import { hasRefRecoverableMediaPayload } from "./media-refs.js";
+import {
+  extractImageMedia,
+  isPlainTextMidHistorySystemItem,
+} from "./media.js";
+import { hasRefRecoverableMediaPayload, looksEphemeralSignedUrl } from "./media-refs.js";
 
 /** Tools that are ALWAYS protected, regardless of user config. These are ACP's
  *  own metadata tools whose records must remain in context: compress calls
@@ -546,6 +550,7 @@ export function isMessageLatestProtected(
  *  import from src/wire/. */
 interface MediaSidecar {
   imageBase64?: string;
+  rawResponseImagePart?: unknown;
   rawOpenaiContent?: unknown;
   rawOpenaiContentParts?: unknown[];
   rawAnthropicBlock?: unknown;
@@ -556,44 +561,7 @@ interface MediaSidecar {
 }
 
 export function hasMediaPayload(msg: CoreMessage): boolean {
-  const m = msg as CoreMessage & MediaSidecar;
-  if (typeof m.imageBase64 === "string" && m.imageBase64.length > 0)
-    return true;
-  if (m.rawOpenaiContent != null) return true;
-  if (
-    Array.isArray(m.rawOpenaiContentParts) &&
-    m.rawOpenaiContentParts.length > 0
-  )
-    return true;
-  const ab = m.rawAnthropicBlock;
-  if (isObjWith(ab, "type", "image")) return true;
-  // A structured tool_result sidecar is media only when its content array
-  // holds non-text blocks (images); text-only structured results carry no
-  // bytes outside msg.text.
-  if (isObjWith(ab, "type", "tool_result")) {
-    const content = (ab as { content?: unknown }).content;
-    if (Array.isArray(content))
-      return content.some((p) => !isObjWith(p, "type", "text"));
-  }
-  // #3410: unknown top-level block types (in the wild: document/PDF) ride the
-  // sidecar with their full payload — media like image, not text.
-  const abType = asObj(ab)?.type;
-  if (
-    typeof abType === "string" &&
-    abType !== "image" &&
-    abType !== "tool_result" &&
-    abType !== "redacted_thinking"
-  )
-    return true;
-  const item = m.rawResponsesItem;
-  if (isObjWith(item, "type", "input_image")) return true;
-  if (item && typeof item === "object") {
-    const content = (item as { content?: unknown }).content;
-    if (Array.isArray(content)) {
-      return content.some((p) => isObjWith(p, "type", "input_image"));
-    }
-  }
-  return false;
+  return extractImageMedia(msg).length > 0;
 }
 
 /** True when msg carries state that CANNOT survive folding:
@@ -613,203 +581,43 @@ export function hasMediaPayload(msg: CoreMessage): boolean {
  *  apply time) and decompress restores the original message losslessly.
  *  Unknown opaque shapes deliberately keep pinning until their semantics
  *  are established. Archivable inline media (base64 / data-URL images,
- *  spilled to disk at arrival) folds like text as before (#2607): the
- *  data-URL test mirrors the host archive channel (image-restore.ts
- *  messageImageBytes) exactly, so "recoverable here" ⇔ "bytes actually
- *  spilled there". */
+ *  spilled to disk at arrival) folds like text as before (#2607). */
 export function hasUnrecoverableMediaPayload(msg: CoreMessage): boolean {
   const m = msg as CoreMessage & MediaSidecar;
 
-  // A verbatim anthropic system message carrying control-plane state (Pi's
-  // tool_addition deltas, message-level output_config): folding it would
-  // silently un-declare the tools it adds — never fold. Plain-text ones
-  // (Claude Code's environment note) fold like any text message.
+  // Mid-history system/developer messages: control-plane items stay pinned;
+  // plain-text items (including Codex developer provenance envelopes) fold.
   if (m.rawAnthropicMessage != null)
-    return !isPlainTextSystemMessage(m.rawAnthropicMessage);
+    return !isPlainTextMidHistorySystemItem(m.rawAnthropicMessage, "anthropic");
 
-  // #4166 (openai wire, mirror of #3992): a verbatim openai mid-history
-  // system message carrying structured parts (DSH tool_addition-style
-  // blocks) folds into a summary ONLY as flattened text — the block bytes
-  // are unrecoverable, so never fold. Plain-text ones fold like any text
-  // message. isPlainTextSystemMessage is wire-generic: role/content keys +
-  // string-or-all-text-parts content.
   if (m.rawOpenaiMessage != null)
-    return !isPlainTextSystemMessage(m.rawOpenaiMessage);
+    return !isPlainTextMidHistorySystemItem(m.rawOpenaiMessage, "openai");
 
-  // #4166 (responses wire): same rule for client mid-history
-  // system/developer items riding rawResponsesItem. Role-guarded: user
-  // cores also carry rawResponsesItem (their byte-fidelity sidecar) and
-  // must NOT become unfoldable by this branch.
   if (m.role === "system" && m.rawResponsesItem != null)
-    return !isPlainTextResponsesSystemItem(m.rawResponsesItem);
+    return !isPlainTextMidHistorySystemItem(m.rawResponsesItem, "responses");
 
-  const roc = m.rawOpenaiContent;
-  if (roc != null) {
-    const part = asObj(roc);
-    const url =
-      part?.type === "image_url" ? asObj(part.image_url)?.url : undefined;
-    // #5620: a remote URL / file ref IS the payload's re-access handle —
-    // foldable, the ref rides the stored summary (media-refs.ts). Only
-    // byteless-AND-refless opaque parts still pin.
-    if (!isInlineDataUrl(url)) return !hasRefRecoverableMediaPayload(msg);
-  }
-
-  if (Array.isArray(m.rawOpenaiContentParts)) {
-    for (const p of m.rawOpenaiContentParts) {
-      const part = asObj(p);
-      const url =
-        part?.type === "image_url" ? asObj(part.image_url)?.url : undefined;
-      if (!isInlineDataUrl(url)) return !hasRefRecoverableMediaPayload(msg);
-    }
-  }
-
-  const ab = asObj(m.rawAnthropicBlock);
-  if (ab) {
-    if (ab.type === "image" && !anthropicSourceArchivable(asObj(ab.source)))
+  const items = extractImageMedia(msg);
+  if (items.length === 0) return false;
+  for (const item of items) {
+    if (item.kind === "inline") continue;
+    if (item.kind === "ref") {
+      if (item.ref && !looksEphemeralSignedUrl(item.ref)) continue;
       return !hasRefRecoverableMediaPayload(msg);
-    if (ab.type === "tool_result") {
-      const content = ab.content;
-      if (Array.isArray(content)) {
-        for (const b of content) {
-          const blk = asObj(b);
-          if (!blk || blk.type === "text") continue;
-          if (blk.type === "image") {
-            if (!anthropicSourceArchivable(asObj(blk.source)))
-              return !hasRefRecoverableMediaPayload(msg);
-            continue;
-          }
-          return true;
-        }
-      }
     }
-    // #3410: unknown top-level block types (document/PDF ...) — the host
-    // archives no such payload to disk, so folding destroys it permanently.
-    if (
-      typeof ab.type === "string" &&
-      ab.type !== "image" &&
-      ab.type !== "tool_result" &&
-      ab.type !== "redacted_thinking"
-    )
+    // Opaque non-text media with no inline bytes and no durable handle:
+    // keep pinned unless another recoverable handle backs it (#5620).
+    if (item.source === "anthropic-block" || item.source === "anthropic-tool-result") {
       return true;
-    // redacted_thinking shares this field — ignored, parity with hasMediaPayload
-  }
-
-  const item = asObj(m.rawResponsesItem);
-  if (item) {
-    const parts: unknown[] = [];
-    if (item.type === "input_image") parts.push(item);
-    for (const key of ["content", "output"] as const) {
-      const arr = item[key];
-      if (Array.isArray(arr))
-        for (const p of arr) if (asObj(p)?.type === "input_image") parts.push(p);
     }
-    for (const p of parts) {
-      if (!isInlineDataUrl(asObj(p)?.image_url))
-        return !hasRefRecoverableMediaPayload(msg);
-    }
+    return !hasRefRecoverableMediaPayload(msg);
   }
-
-  // Google: inlineData carries bytes (archived); fileData URI refs and
-  // videoMetadata references do not. Unknown part types fold as today —
-  // pinning them would over-block future benign shapes.
-  if (Array.isArray(m.rawGoogleParts)) {
-    for (const p of m.rawGoogleParts) {
-      const part = asObj(p);
-      if (!part) continue;
-      if (part.fileData != null || part.videoMetadata != null)
-        return !hasRefRecoverableMediaPayload(msg);
-      const fr = asObj(part.functionResponse);
-      if (fr && Array.isArray(fr.parts)) {
-        for (const np of fr.parts) {
-          const sub = asObj(np);
-          if (sub && (sub.fileData != null || sub.videoMetadata != null))
-            return !hasRefRecoverableMediaPayload(msg);
-        }
-      }
-    }
-  }
-
   return false;
 }
 
-function anthropicSourceArchivable(
-  source: Record<string, unknown> | undefined,
-): boolean {
-  if (!source) return false;
-  if (source.type === "base64") return typeof source.data === "string";
-  // A data: URL in the url source still carries its bytes inline.
-  if (source.type === "url") return isInlineDataUrl(source.url);
-  return false;
-}
-
-/** A mid-conversation anthropic `role:"system"` message whose whole payload
- *  is text (blocks may carry cache_control) — nothing a fold would lose. */
+/** A mid-conversation anthropic/openai `role:"system"` message whose whole
+ *  payload is text (blocks may carry cache_control) — nothing a fold would lose. */
 export function isPlainTextSystemMessage(raw: unknown): boolean {
-  const m = asObj(raw);
-  if (!m || Object.keys(m).some((k) => k !== "role" && k !== "content"))
-    return false;
-  if (typeof m.content === "string") return true;
-  return (
-    Array.isArray(m.content) &&
-    m.content.length > 0 &&
-    m.content.every((b) => {
-      const o = asObj(b);
-      return (
-        o?.type === "text" &&
-        Object.keys(o).every(
-          (k) => k === "type" || k === "text" || k === "cache_control",
-        )
-      );
-    })
-  );
-}
-
-/** #4166: plain-text responses system/developer item — content is a
- *  string or an all-text parts array (input_text/output_text), so its bytes
- *  live entirely in `text` and folding loses nothing structural. */
-function isPlainTextResponsesSystemItem(raw: unknown): boolean {
-  const m = asObj(raw);
-  if (
-    !m ||
-    Object.keys(m).some(
-      (k) => k !== "type" && k !== "role" && k !== "content",
-    )
-  )
-    return false;
-  if (typeof m.content === "string") return true;
-  return (
-    Array.isArray(m.content) &&
-    m.content.length > 0 &&
-    m.content.every((b) => {
-      const o = asObj(b);
-      return (
-        o != null &&
-        (o.type === "input_text" || o.type === "output_text") &&
-        typeof o.text === "string" &&
-        Object.keys(o).every((k) => k === "type" || k === "text")
-      );
-    })
-  );
-}
-
-function asObj(v: unknown): Record<string, unknown> | undefined {
-  return typeof v === "object" && v !== null
-    ? (v as Record<string, unknown>)
-    : undefined;
-}
-
-/** Inline-bytes test mirroring parseDataUrl's shape (kernel core must not
- *  import from src/wire/): only these URLs hold recoverable bytes. */
-function isInlineDataUrl(u: unknown): boolean {
-  return typeof u === "string" && /^data:[^;,]+(?:;base64)?,.+$/i.test(u);
-}
-
-function isObjWith(v: unknown, key: string, value: unknown): boolean {
-  return (
-    typeof v === "object" &&
-    v !== null &&
-    (v as Record<string, unknown>)[key] === value
-  );
+  return isPlainTextMidHistorySystemItem(raw, "anthropic");
 }
 
 /** #9160 (issue stage 1): the protection sets assign-refs needs, pre-computed

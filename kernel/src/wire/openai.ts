@@ -9,6 +9,7 @@ import {
 import { hashId } from "./util.js";
 import { ClusterCounter } from "./message-id.js";
 import { parseDataUrl, type BiliMessage } from "./bili-message.js";
+import { firstInlineImage } from "../media.js";
 
 /** #3751: ordered image fingerprints for a legacy plural-sidecar part list —
  *  data-URL images hash their base64 payload, URL images hash the URL,
@@ -196,12 +197,6 @@ export function openaiToCore(body: OpenAIRequestBody, opts: { egressPlaneOn?: bo
               text: CANONICAL_IMAGE_TEXT,
               imagePart: true,
               rawOpenaiContent: part,
-              ...(parsed
-                ? {
-                    imageMediaType: parsed.mediaType,
-                    imageBase64: parsed.base64,
-                  }
-                : {}),
             });
             continue;
           }
@@ -390,16 +385,19 @@ export function coreToOpenai(messages: BiliMessage[]): OpenAIMessage[] {
           parts.push({ type: "text", text: m.text });
         parts.push(m.rawOpenaiContent as OpenAIContentPart);
         plain = false;
-      } else if (m.imageBase64 && m.imageMediaType) {
-        parts.push({
-          type: "image_url",
-          image_url: {
-            url: `data:${m.imageMediaType};base64,${m.imageBase64}`,
-          },
-        });
-        plain = false;
       } else {
-        parts.push({ type: "text", text: m.text ?? "" });
+        const inlineImg = firstInlineImage(m);
+        if (inlineImg) {
+          parts.push({
+            type: "image_url",
+            image_url: {
+              url: `data:${inlineImg.mediaType};base64,${inlineImg.base64}`,
+            },
+          });
+          plain = false;
+        } else {
+          parts.push({ type: "text", text: m.text ?? "" });
+        }
       }
     }
     if (plain && userRun.length === 1) {

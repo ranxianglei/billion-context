@@ -11,6 +11,17 @@ import {
 import type { ConversationIdentity } from "./util.js";
 import { hashId } from "./util.js";
 import { parseDataUrl, type BiliMessage } from "./bili-message.js";
+import { firstInlineImage } from "../media.js";
+
+function extractResponsesEnvelope(
+  item: ResponseInputMessage,
+): { id?: string; status?: string; phase?: string } | undefined {
+  const env: { id?: string; status?: string; phase?: string } = {};
+  if (typeof item.id === "string") env.id = item.id;
+  if (typeof item.status === "string") env.status = item.status;
+  if (typeof item.phase === "string") env.phase = item.phase;
+  return Object.keys(env).length > 0 ? env : undefined;
+}
 
 export type ResponseContentPart =
   | { type: "input_text"; text: string; [key: string]: unknown }
@@ -361,6 +372,7 @@ export function responsesToCore(
                   part.type === "input_image"),
             );
           if (splittable) {
+            const envelope = extractResponsesEnvelope(message);
             for (const rawPart of message.content) {
               const part =
                 typeof rawPart === "object" && rawPart !== null
@@ -382,6 +394,7 @@ export function responsesToCore(
                   role: "user",
                   contentType: "text",
                   text: part.text,
+                  ...(envelope ? { rawResponsesEnvelope: envelope } : {}),
                 });
               } else if (
                 part.type === "input_image" &&
@@ -399,24 +412,22 @@ export function responsesToCore(
                     ),
                   },
                 );
+                // 1x media invariant: split image core stores ONLY its own
+                // `rawResponseImagePart` + tiny `rawResponsesEnvelope` — NEVER
+                // the full parent `rawResponsesItem` (which caused O(K^2) media
+                // bloat) and NEVER a duplicate `imageBase64` copy.
                 msgs.push({
                   id: clusters.next(base),
                   role: "user",
                   contentType: "text",
                   text: CANONICAL_IMAGE_TEXT,
                   imagePart: true,
-                  rawResponsesItem: item,
+                  ...(envelope ? { rawResponsesEnvelope: envelope } : {}),
                   rawResponseImagePart: {
                     ...(part as object),
                     type: "input_image",
                     image_url: part.image_url,
                   } as { type: "input_image"; image_url: string; [key: string]: unknown },
-                  ...(image
-                    ? {
-                        imageMediaType: image.mediaType,
-                        imageBase64: image.base64,
-                      }
-                    : {}),
                 });
               }
             }
@@ -488,24 +499,12 @@ export function responsesToCore(
                 mediaFingerprint,
               }),
             );
-            const imageUrl = Array.isArray(message.content)
-              ? message.content.find(
-                  (part) =>
-                    part.type === "input_image" &&
-                    typeof part.image_url === "string",
-                )?.image_url
-              : undefined;
-            const image =
-              typeof imageUrl === "string" ? parseDataUrl(imageUrl) : undefined;
             msgs.push({
               id: coreId,
               role,
               contentType: "text",
               text: displayText,
               rawResponsesItem: item,
-              ...(image
-                ? { imageMediaType: image.mediaType, imageBase64: image.base64 }
-                : {}),
             });
           }
         }
@@ -868,8 +867,22 @@ export function coreToResponses(
     if (run.length === 0) return;
     if (run.length === 1) {
       const message = run[0]!;
-      const raw = (message as BiliMessage)
-        .rawResponsesItem as ResponseInputItem | undefined;
+      const bili = message as BiliMessage;
+      const isImageCore =
+        bili.imagePart === true || bili.text === CANONICAL_IMAGE_TEXT;
+      // Check per-core `rawResponseImagePart` FIRST so a single surviving split
+      // image core NEVER resurrects folded sibling images from a legacy parent
+      // `rawResponsesItem` (O(K^2) + sibling-resurrection fix).
+      if (isImageCore && bili.rawResponseImagePart) {
+        out.push({
+          ...(bili.rawResponsesEnvelope ?? {}),
+          type: "message",
+          role: "user",
+          content: [bili.rawResponseImagePart],
+        });
+        return;
+      }
+      const raw = bili.rawResponsesItem as ResponseInputItem | undefined;
       const rawMessage =
         raw?.type === "message" ? (raw as ResponseInputMessage) : undefined;
       if (
@@ -880,12 +893,7 @@ export function coreToResponses(
         ) === (message.text ?? "")
       )
         out.push(rawMessage);
-      else if (
-        ((message as BiliMessage).imagePart ||
-          (message as BiliMessage).text === CANONICAL_IMAGE_TEXT) &&
-        rawMessage &&
-        Array.isArray(rawMessage.content)
-      )
+      else if (isImageCore && rawMessage && Array.isArray(rawMessage.content))
         out.push({
           type: "message",
           role: "user",
@@ -893,30 +901,29 @@ export function coreToResponses(
             (part) => part.type === "input_image",
           ),
         });
-      else if (
-        ((message as BiliMessage).imagePart ||
-          (message as BiliMessage).text === CANONICAL_IMAGE_TEXT) &&
-        (message as BiliMessage).imageBase64 &&
-        (message as BiliMessage).imageMediaType
-      )
-        // Cross-lane image: no foreign raw item — rebuild the input_image
-        // part from the media sidecars (never the "[image]" text).
-        out.push({
-          type: "message",
-          role: "user",
-          content: [
-            {
-              type: "input_image",
-              image_url: `data:${(message as BiliMessage).imageMediaType};base64,${(message as BiliMessage).imageBase64}`,
-            },
-          ],
-        });
-      else
-        out.push({
-          type: "message",
-          role: "user",
-          content: message.text ?? "",
-        });
+      else {
+        const inlineImg = isImageCore ? firstInlineImage(message) : undefined;
+        if (inlineImg) {
+          // Cross-lane image: rebuild the input_image part natively from any
+          // lane's inline media sidecar (never the "[image]" text).
+          out.push({
+            type: "message",
+            role: "user",
+            content: [
+              {
+                type: "input_image",
+                image_url: `data:${inlineImg.mediaType};base64,${inlineImg.base64}`,
+              },
+            ],
+          });
+        } else {
+          out.push({
+            type: "message",
+            role: "user",
+            content: message.text ?? "",
+          });
+        }
+      }
       return;
     }
     const rawCarrier = run.find(
@@ -961,6 +968,9 @@ export function coreToResponses(
       rawMessage && Array.isArray(rawMessage.content)
         ? rawMessage.content.filter((part) => part.type === "input_image")
         : [];
+    const envelope = run.find(
+      (m) => (m as BiliMessage).rawResponsesEnvelope !== undefined,
+    ) as BiliMessage | undefined;
     let img = 0;
     const parts: ResponseContentPart[] = [];
     for (const message of run) {
@@ -968,34 +978,36 @@ export function coreToResponses(
       // Image-ness is structural (parse-time flag), never text equality:
       // render/ref-tag injection rewrites the marker, and image parts have
       // no text slot to carry a tag.
-      if (bili.imagePart && bili.rawResponsesItem) {
-        // #7824: per-message binding (exact source part) instead of a shared
-        // cursor across the FIRST carrier's parts — images from a later
-        // raw item in the run were unreachable and SILENTLY DROPPED.
-        // Legacy cores keep the cursor; a missing source is a throw, never
-        // a silent drop.
-        const part = bili.rawResponseImagePart ?? imageParts[img++];
+      if (bili.imagePart && bili.rawResponseImagePart) {
+        parts.push(bili.rawResponseImagePart);
+      } else if (bili.imagePart && bili.rawResponsesItem) {
+        // Legacy persisted split cores carrying parent rawResponsesItem.
+        const part = imageParts[img++];
         if (!part)
           throw new Error(
             "coreToResponses: image core without a source part — refusing to drop content (#7824)",
           );
         parts.push(part);
-      } else if (
-        bili.imagePart &&
-        bili.imageBase64 &&
-        bili.imageMediaType
-      ) {
-        // Cross-lane image: no foreign raw item — rebuild the input_image
-        // part from the media sidecars (never the "[image]" text).
-        parts.push({
-          type: "input_image",
-          image_url: `data:${bili.imageMediaType};base64,${bili.imageBase64}`,
-        });
+      } else if (bili.imagePart) {
+        const inlineImg = firstInlineImage(message);
+        if (inlineImg) {
+          // Cross-lane image: rebuild the input_image part from any lane's
+          // inline media sidecar (never the "[image]" text).
+          parts.push({
+            type: "input_image",
+            image_url: `data:${inlineImg.mediaType};base64,${inlineImg.base64}`,
+          });
+        } else {
+          throw new Error(
+            "coreToResponses: image core without a source part — refusing to drop content (#7824)",
+          );
+        }
       } else if (bili.text) {
         parts.push({ type: "input_text", text: bili.text });
       }
     }
     out.push({
+      ...(envelope?.rawResponsesEnvelope ?? {}),
       type: "message",
       role: "user",
       content: parts.length > 0 ? parts : "",
@@ -1004,6 +1016,20 @@ export function coreToResponses(
   let userRun: CoreMessage[] = [];
   for (const message of messages) {
     if (message.role === "user") {
+      // #7824: separate user wire items (distinct defined wireIndex) must NOT
+      // coalesce into one wire message; cores without wireIndex (kernel-
+      // rendered / hand-built) stay grouped cleanly in the active run.
+      const prev = userRun[userRun.length - 1] as BiliMessage | undefined;
+      const cur = message as BiliMessage;
+      if (
+        prev &&
+        prev.wireIndex !== undefined &&
+        cur.wireIndex !== undefined &&
+        prev.wireIndex !== cur.wireIndex
+      ) {
+        flushUserRun(userRun);
+        userRun = [];
+      }
       userRun.push(message);
       continue;
     }

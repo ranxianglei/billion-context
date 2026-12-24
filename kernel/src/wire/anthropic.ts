@@ -9,6 +9,7 @@ import {
 import { hashId } from "./util.js";
 import { ClusterCounter } from "./message-id.js";
 import { isPlainTextSystemMessage } from "../protected.js";
+import { firstInlineImage } from "../media.js";
 
 export type AnthropicTextBlock = {
   type: "text";
@@ -245,15 +246,6 @@ export function anthropicToCore(body: AnthropicRequestBody, opts: { egressPlaneO
             !Array.isArray(b.source)
               ? (b.source as { type?: unknown; media_type?: unknown; data?: unknown; url?: unknown })
               : undefined;
-          const mediaSidecar =
-            source?.type === "base64" &&
-            typeof source.media_type === "string" &&
-            typeof source.data === "string"
-              ? {
-                  imageMediaType: source.media_type,
-                  imageBase64: source.data,
-                }
-              : {};
           const base = cid(m.role, "text", CANONICAL_IMAGE_TEXT, {
             // #3751: payload-addressed ids — base64 source hashes its bytes,
             // URL source degrades to the URL string, unknown shapes keep the
@@ -272,7 +264,6 @@ export function anthropicToCore(body: AnthropicRequestBody, opts: { egressPlaneO
             text: CANONICAL_IMAGE_TEXT,
             imagePart: true,
             rawAnthropicBlock: b,
-            ...mediaSidecar,
           });
           break;
         }
@@ -671,14 +662,15 @@ export function coreToAnthropic(
           break;
         }
         // Cross-lane image: no foreign raw block to reuse — rebuild the
-        // native block from the media sidecars (never the "[image]" text).
-        if (m.imageBase64 && m.imageMediaType) {
+        // native block from any lane's inline media sidecar (never "[image]").
+        const inlineImg = firstInlineImage(m);
+        if (inlineImg) {
           current.blocks.push({
             type: "image",
             source: {
               type: "base64",
-              media_type: m.imageMediaType,
-              data: m.imageBase64,
+              media_type: inlineImg.mediaType,
+              data: inlineImg.base64,
             },
             ...cc(m.id),
           });
