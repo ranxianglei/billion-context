@@ -87,6 +87,18 @@ export function elementOfCore(id: string): { element: string; ordinal: number } 
     const element = base.startsWith(SIBMARK) ? b64uDecode(base.slice(SIBMARK.length)) : base;
     return { element, ordinal };
 }
+/** The element root a split element's head and its `#pN` / `-rsN` siblings
+ *  share. Cross-wire-shape pinning needs it: the SAME assistant message is
+ *  recorded as two cores on the responses wire (reasoning item → derived
+ *  `<id>-rsN`, message item → `<id>`) and re-declared as ONE wire element on
+ *  the chat wire (`<id>` covering both cores) after a host model switch. A
+ *  later create re-pin must reuse the ledger's established core ids; minting
+ *  `<id>` onto the reasoning core instead 400s the #8098 identity gate on
+ *  every subsequent request (field repro 2026-12-16: responses → chat switch,
+ *  aborted turn, DSH re-sent create). */
+export function pinElementRoot(id: string): string {
+    return id.replace(/#p\d+$/, "").replace(/-rs\d+$/, "");
+}
 
 type MsgIdValidation = { ok: true; ids: string[] } | { ok: false; reason: string };
 
@@ -312,7 +324,9 @@ export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmp
  *  every run is a singleton and this is byte-identical to the per-group pos
  *  pin — every other lane validates without runs, so their ids never carry
  *  adjacent repeats past this function. */
-export function applyWireMsgIdPin(msgs: BiliMessage[], groups: WirePinGroups, ids: string[]): BiliMessage[] {
+export type LedgerCoreIds = (elementId: string, coreCount: number) => string[] | null;
+
+export function applyWireMsgIdPin(msgs: BiliMessage[], groups: WirePinGroups, ids: string[], ledgerCores?: LedgerCoreIds): BiliMessage[] {
     const coreCount: number[] = [];
     for (let j = 0; j < ids.length; j++) coreCount.push(groups.groups.get(groups.min + j)?.length ?? 0);
     // Ordinal base per group position: 0 at the run's first group, then the
@@ -329,12 +343,34 @@ export function applyWireMsgIdPin(msgs: BiliMessage[], groups: WirePinGroups, id
         }
         j = end + 1;
     }
+    // Ledger identity wins (see LedgerCoreIds): a group whose element already
+    // has a core sequence in the ledger reuses those EXACT ids instead of
+    // re-minting `<element>#pN`. Cross-wire-shape convergence depends on it —
+    // the responses wire minted `<id>-rsN` for the reasoning core, and the
+    // chat wire's one-id-per-element re-pin would otherwise hand `<id>` (the
+    // message core's id) to the reasoning core (#8098 400 loop).
+    const reused = new Map<number, string[]>();
+    if (ledgerCores !== undefined) {
+        for (let gp = 0; gp < ids.length; gp++) {
+            const eid = ids[gp]!;
+            const n = coreCount[gp] ?? 0;
+            if (eid === "" || n === 0) continue;
+            let got: string[] | null;
+            try {
+                got = ledgerCores(eid, n);
+            } catch {
+                got = null; // resolver is advisory: a throw must not break the pin
+            }
+            if (got !== null && got.length === n) reused.set(gp, got);
+        }
+    }
     return msgs.map((m, i) => {
         const w = m.wireIndex as number;
         const g = groups.groups.get(w)!;
         const pos = g.indexOf(i);
         const gp = w - groups.min;
-        return { ...m, id: renderCoreId(ids[gp]!, (base[gp] ?? 0) + pos) };
+        const keep = reused.get(gp);
+        return { ...m, id: keep !== undefined ? keep[pos]! : renderCoreId(ids[gp]!, (base[gp] ?? 0) + pos) };
     });
 }
 

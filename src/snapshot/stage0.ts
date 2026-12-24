@@ -37,7 +37,7 @@
 import type { BiliMessage } from "acp-kernel/wire";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
-import { applyMsgIdPin, applyWireMsgIdPin, hasIdRuns, renderCoreId, SIBMARK, elementOfCore, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
+import { applyMsgIdPin, applyWireMsgIdPin, hasIdRuns, pinElementRoot, renderCoreId, SIBMARK, elementOfCore, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups, type LedgerCoreIds } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { checkR3Identity, FoundationRejectError, r3FaultTracker } from "./plane.js";
 import { EgressFullTableLoadError } from "../storage/egress-state.js";
@@ -245,8 +245,14 @@ export function runStage0(opts: Stage0Input): Stage0Result {
                 ? validateWireMsgIds(declaredIds, wireG!, true, { runs: lane === "responses" })
                 : validateMsgIds(declaredIds, msgs.length, true);
             if (v.ok) {
+                // Cross-wire-shape convergence (#8098, field repro 2026-12-16):
+                // the same assistant message reads as two cores on the responses
+                // wire (`<id>-rsN` + `<id>`) and as ONE element on the chat wire
+                // (`<id>`), so a create re-pin after a host model switch must
+                // reuse the ledger's core ids — minting `<id>` onto the reasoning
+                // core 400s the identity gate on every later request.
                 pinned = wireHit
-                    ? applyWireMsgIdPin(msgs, wireG!, v.ids)
+                    ? applyWireMsgIdPin(msgs, wireG!, v.ids, ledgerCoreIdsOf(sessionId))
                     : applyMsgIdPin(msgs, v.ids);
             } else if (armed) {
                 // #7064 D2: conversation-bound sids never take the R3 fault
@@ -631,4 +637,36 @@ export function tryIncrementalPin(
         }
     }
     return out;
+}
+
+/** Cross-wire-shape pin input: the ledger's established core ids grouped by
+ *  element root, so a re-pin reuses them instead of minting new ones. Returns
+ *  undefined when the ledger is empty/unreadable — the pin then behaves
+ *  exactly as before. Advisory only: it never rejects, and a sequence whose
+ *  length does not match the group's core count is ignored (a different wire
+ *  shape mints, as it always did). */
+function ledgerCoreIdsOf(sessionId: string): LedgerCoreIds | undefined {
+    let live: string[];
+    try {
+        live = getStore()?.snapPinLiveIds(sessionId) ?? [];
+    } catch {
+        return undefined;
+    }
+    if (live.length === 0) return undefined;
+    const byRoot = new Map<string, string[]>();
+    for (const id of live) {
+        if (id === "") continue;
+        const root = pinElementRoot(id);
+        const seq = byRoot.get(root);
+        if (seq !== undefined) seq.push(id);
+        else byRoot.set(root, [id]);
+    }
+    return (elementId, coreCount) => {
+        const seq = byRoot.get(pinElementRoot(elementId));
+        if (seq === undefined || seq.length !== coreCount) return null;
+        // Only the element's OWN family may be reused: the sequence must
+        // actually contain the declared element id (chat: `<id>` is the head
+        // core of the family; a responses item id names its own single core).
+        return seq.includes(elementId) ? seq : null;
+    };
 }
