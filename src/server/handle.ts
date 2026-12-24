@@ -33,6 +33,7 @@ import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
+import { WS_PRE_PARSED_BODY_PROP, type WsPreParsedBody } from "../responses-ws.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -469,22 +470,26 @@ async function handleRequest(
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
     const passthroughMark = headerValue(req, BILI_PASSTHROUGH_HEADER) === "1";
-    // ensureBodyBuffer — materialize the streamed off-heap Buffer into bodyBuffer
-    // for the non-armed / relay / debug paths. Idempotent.
+    const wsPreParsed = (req as unknown as Record<symbol, unknown>)[WS_PRE_PARSED_BODY_PROP] as WsPreParsedBody | undefined;
+    // ensureBodyBuffer — materialize the streamed off-heap Buffer or pre-parsed
+    // WebSocket body into bodyBuffer for the non-armed / relay / debug paths. Idempotent.
     const ensureBodyBuffer = async (): Promise<void> => {
-        if (!streamed) return;
-        bodyBuffer = await streamed.body.materialize();
-        streamed.dispose();
-        streamed = undefined;
-        streamScan = undefined;
+        if (streamed) {
+            bodyBuffer = await streamed.body.materialize();
+            streamed.dispose();
+            streamed = undefined;
+            streamScan = undefined;
+            return;
+        }
+        if (bodyBuffer.length === 0 && wsPreParsed !== undefined) {
+            bodyBuffer = wsPreParsed.serialize();
+        }
     };
-    // #8966: decoded body length — streamed => decompressed size, legacy =>
-    // bodyBuffer.length. On the streamed path bodyBuffer is an EMPTY placeholder,
-    // so every "is there a body" gate in protocol resolution must consult this
-    // instead of bodyBuffer.length. (Reviewer A #1: otherwise bodyBuffer.length===0
-    // forces protocol=null for every streamed request, the incremental arm never
-    // fires, and the whole body re-materializes — direction 4 defeated.)
-    const bodySizeOf = (): number => (streamed ? streamed.decompressedBytes : bodyBuffer.length);
+    // #8966: decoded body length — streamed => decompressed size, wsPreParsed =>
+    // estimated wire bytes, legacy => bodyBuffer.length. On streamed/pre-parsed
+    // paths bodyBuffer is an EMPTY placeholder, so every "is there a body" gate
+    // in protocol resolution must consult this instead of bodyBuffer.length.
+    const bodySizeOf = (): number => (streamed ? streamed.decompressedBytes : wsPreParsed !== undefined && bodyBuffer.length === 0 ? wsPreParsed.bytes : bodyBuffer.length);
     try {
         const url = req.url ?? "";
         urlPath = url.split("?", 2)[0];
@@ -549,7 +554,10 @@ async function handleRequest(
         // it to 400/413/503 — the #619 verbatim-relay anomaly path is gone. An unknown
         // wire protocol (streamProtocol===null) is NOT streamed: the incremental arm
         // could not run anyway, so the legacy full-buffer path handles it.
-        if (streamCandidate && streamProtocol !== null) {
+        if (wsPreParsed !== undefined) {
+            bodyBuffer = Buffer.alloc(0);
+            inboundBytes = wsPreParsed.bytes;
+        } else if (streamCandidate && streamProtocol !== null) {
             streamed = await streamReadBody(streamProtocol, req, { decodingSignal, admission });
             bodyBuffer = Buffer.alloc(0); // placeholder; materialized on demand
             inboundBytes = streamed.rawBytes;
@@ -834,6 +842,7 @@ async function handleRequest(
             logRequestCost(log, "passthrough", null, inboundBytes, reqT0);
             return;
         }
+        await ensureBodyBuffer();
         log("debug", `passthrough: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — unattributed in-process caller (#1117), relaying verbatim`);
         await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
@@ -845,9 +854,9 @@ async function handleRequest(
     // hop-marker branch so chained-bili relays get the identical local refusal
     // one stage earlier; sub-threshold bodies and unknown-wire requests fall
     // through untouched (see tryAnswerEarlyHold).
-    // #8966: decoded body length (streamed => decompressed size; legacy =>
-    // bodyBuffer). The raw wire size stays in inboundBytes.
-    const bodyLen = streamed ? streamed.decompressedBytes : bodyBuffer.length;
+    // #8966: decoded body length (streamed => decompressed size; wsPreParsed =>
+    // estimated wire bytes; legacy => bodyBuffer). The raw wire size stays in inboundBytes.
+    const bodyLen = bodySizeOf();
     if (tryAnswerEarlyHold({
         method: req.method,
         upstreamUrl: forwardUpstreamUrl(req, opts, route),
@@ -871,6 +880,9 @@ async function handleRequest(
                     } catch { /* non-string model => undefined, as scanRequestModel */ }
                 }
                 return undefined;
+            }
+            if (wsPreParsed !== undefined) {
+                return typeof wsPreParsed.parsed.model === "string" && wsPreParsed.parsed.model.length > 0 ? wsPreParsed.parsed.model : undefined;
             }
             return requestModelFromBody(bodyBuffer, req);
         }),
@@ -926,6 +938,7 @@ async function handleRequest(
     }
     const bypass = bypassOverride === "on" || (bypassOverride === "auto" && headerBypass);
     if (bypass) {
+        await ensureBodyBuffer();
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
         await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
@@ -946,7 +959,9 @@ async function handleRequest(
     // re-sent conversation. Undefined => legacy full parse.
     let incrHit: IncrProbeHit | undefined;
     if (protocol && bodyLen > 0) {
-        if (streamed) {
+        if (wsPreParsed !== undefined) {
+            parsed = wsPreParsed.parsed;
+        } else if (streamed) {
             // #8966 direction 1/4: the streaming arm. scanStreamed ran after
             // protocol resolution; run the shared probe core over that scan. The
             // gate excludes pf/plugin/count-tokens/responses-compact requests, so
@@ -3950,6 +3965,7 @@ async function handleRequest(
                         visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
                         reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel, identity: bodyIdentity,
                     });
+
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
@@ -3993,6 +4009,7 @@ async function handleRequest(
                     // runPrepare may have mutated parsed before failing to forge.
                     // Normalize the original wire input only: fc_bili_* records
                     // are local summaries, not valid upstream compaction items.
+                    await ensureBodyBuffer();
                     const original = JSON.parse(bodyBuffer.toString("utf8")) as ResponsesRequestBody;
                     const { items, replaced, dropped } = replaceBiliCompactionItems(Array.isArray(original.input) ? original.input : []);
                     const normalized = replaced + dropped > 0;
