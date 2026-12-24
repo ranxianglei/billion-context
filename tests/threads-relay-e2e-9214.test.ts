@@ -37,6 +37,7 @@ const { defaultConfig } = await import("acp-kernel");
 const { startServer } = await import("../src/server.ts");
 type ProxyOptions = import("../src/config.ts").ProxyOptions;
 const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+const { THREADS_REANCHOR_KEY } = await import("../src/server/threads-lane.ts");
 const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
 const { _resetSessionsForTest } = await import("../src/session.ts");
 
@@ -62,6 +63,7 @@ interface Harness {
     proxyPort: number;
     upstreamPort: number;
     forwarded: Record<string, unknown>[];
+    store: InstanceType<typeof SessionStore>;
     close(): Promise<void>;
 }
 
@@ -85,7 +87,8 @@ async function startHarness(): Promise<Harness> {
     // without a running sidecar (replicasAvailable), and the egress seam — the
     // whole relay — is gated on it. {enabled:false} would silently fall back to
     // verbatim passthrough and the relay path would never run.
-    _setStoreForTest(new SessionStore({ dir: join(root, "sessions-" + Math.random().toString(36).slice(2, 10)), enabled: true, debounceMs: 5 }));
+    const store = new SessionStore({ dir: join(root, "sessions-" + Math.random().toString(36).slice(2, 10)), enabled: true, debounceMs: 5 });
+    _setStoreForTest(store);
     setRegistryForTest({});
     const routes: ProxyOptions["routes"] = {
         [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-test": { context: 100_000 } } },
@@ -113,6 +116,7 @@ async function startHarness(): Promise<Harness> {
         proxyPort,
         upstreamPort,
         forwarded,
+        store,
         close: async () => {
             proxy.close();
             proxy.closeIdleConnections?.();
@@ -196,6 +200,51 @@ test("#9214 plane off: a continue passes the client's own thread field through v
         const thread = h.forwarded[0]!.thread as { type?: string; previous_message_id?: string } | undefined;
         assert.deepEqual(thread, clientThread,
             "plane off leaves the client's thread field intact (verbatim passthrough) — never CREATE + delta-only");
+    } finally {
+        await h.close();
+    }
+});
+
+test("#9214 fold guard: a pending re-anchor flag (stamped by an out-of-band compress fold) forces CREATE on the next continue", async () => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    const h = await startHarness();
+    try {
+        // T1 — create: bootstrap the ledger and record the response tail.
+        const r1 = await post(h, body({ type: "create" }, "fold-e2e", [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: "hi there" },
+        ]));
+        assert.equal(r1.status, 200, await r1.text());
+        assert.equal(h.forwarded.length, 1);
+
+        // Discover the session the lane just created, then stamp the re-anchor
+        // flag exactly as the plugin's compress-fold writer does (plugin.ts: the
+        // fold runs mid-turn and never reaches save(), so it persists the flag
+        // in session_ext, not session.metadata).
+        let sessionId: string | undefined;
+        for (let i = 0; i < 30 && sessionId === undefined; i++) {
+            const ids = h.store.unifiedListSessionIds();
+            if (ids && ids.length >= 1) sessionId = ids[0]!;
+            else await new Promise((res) => setTimeout(res, 10));
+        }
+        assert.ok(sessionId !== undefined, "the create turn must create a session in the store");
+        h.store.setSessionExt(sessionId, THREADS_REANCHOR_KEY, true);
+
+        // T2 — continue: without the flag this would be a CONTINUE (pure append
+        // over T1's ledger + a live tail). The pending fold flag must force
+        // CREATE so the folded view is re-anchored to upstream.
+        const r2 = await post(h, body({ type: "continue", previous_message_id: "msg_fixture" }, "fold-e2e", [
+            { role: "user", content: "next question" },
+        ]));
+        const r2body = await r2.text();
+        assert.equal(r2.status, 200, r2body);
+        assert.equal(h.forwarded.length, 2);
+        const thread = h.forwarded[1]!.thread as { type?: string } | undefined;
+        assert.equal(thread?.type, "create",
+            `a pending fold flag must force CREATE (re-anchor the folded view), got ${JSON.stringify(thread)}`);
+        // The flag is cleared once it has forced a re-anchor.
+        assert.ok(h.store.getSessionExt(sessionId, THREADS_REANCHOR_KEY) !== true,
+            "the re-anchor flag is cleared after forcing a CREATE");
     } finally {
         await h.close();
     }
