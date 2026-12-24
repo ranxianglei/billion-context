@@ -3,7 +3,8 @@ import http from "node:http";
 import type { ResponsesRequestBody } from "acp-kernel/wire";
 import { WebSocket as UpstreamWebSocket, type Dispatcher } from "undici";
 import WebSocket from "ws";
-import { fetchWithTimeout, type FetchOptions } from "./fetch-util.js";
+import { fetchWithTimeout, hasInternalSideCallHeader, stripInternalSideCallHeader, type FetchOptions } from "./fetch-util.js";
+import { inspectContextOverflow } from "./util.js";
 import { limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
@@ -451,6 +452,20 @@ export class ResponsesWsUpstream {
     }
 
     async fetch(url: string, options: FetchOptions, rotateRetry = true): Promise<Response> {
+        // Internal side-calls (e.g. preflight self-summarization during #1195
+        // overflow refold) must NEVER contend for the main conversation's single
+        // WS slot (`this.active`) or overwrite its delta checkpoint (`this.history`).
+        // Route them directly over HTTP with the internal marker stripped.
+        if (hasInternalSideCallHeader(options.headers)) {
+            const { response, clearTimer } = await fetchWithTimeout(
+                url,
+                { ...options, headers: stripInternalSideCallHeader(options.headers) },
+                undefined,
+                options.signal ?? undefined,
+                true,
+            );
+            return releaseUpstreamWatchdog(response, clearTimer);
+        }
         const bodyText = bodyToText(options.body);
         if (options.method !== "POST" || !new URL(url).pathname.endsWith("/responses") || bodyText === undefined) throw new Error("Unsupported request in Responses WebSocket transport");
         const parsed: unknown = JSON.parse(bodyText);
@@ -495,7 +510,29 @@ export class ResponsesWsUpstream {
             let retryFull = request.previous_response_id !== undefined;
             let receivedEvents = 0;
             let send = 0;
+            // Buffer ONLY zero-output lifecycle preamble frames (`response.created`,
+            // `response.in_progress`) until either the first real output/terminal
+            // event arrives or a pre-output `response.failed` context-overflow arrives.
+            // Without this, resolving HTTP 200 SSE on `response.created` blinds
+            // relay.ts's #1195 in-request overflow refold to every WS context overflow.
+            const preamble: Array<{ type: string; raw: string }> = [];
             const encoder = new TextEncoder();
+            const settleStream = (): void => {
+                if (settled) return;
+                settled = true;
+                const readable = new ReadableStream<Uint8Array>({
+                    start: c => { controller = c; },
+                    cancel: () => { fail(new DOMException("Aborted", "AbortError"), "response-cancel"); this.close("response-cancel"); },
+                }, { highWaterMark: this.requestBytes, size: chunk => chunk.byteLength });
+                resolve(new Response(readable, { headers: { "content-type": "text/event-stream" } }));
+                for (const p of preamble) {
+                    const pBlock = `event: ${p.type}\ndata: ${p.raw}\n\n`;
+                    const pDesired = controller?.desiredSize ?? 0;
+                    retained = pDesired > 0 ? this.requestBytes - pDesired : retained + Buffer.byteLength(pBlock);
+                    controller?.enqueue(encoder.encode(pBlock));
+                }
+                preamble.length = 0;
+            };
             // #3701: log the EXACT outbound frame bytes — the upstream gateway judges by
             // bytes, not tokens; the number is the diagnosis anchor for oversized-frame
             // rejections (close 1009).
@@ -616,18 +653,28 @@ export class ResponsesWsUpstream {
                             if (completed) this.history.clear();
                             else this.resetHistory(frame.type);
                             this.history.commit(body, completed);
+                            if (frame.type === "response.failed" && inspectContextOverflow(400, event.data).isOverflow) {
+                                this.log("warn", "upstream overflow phase=non-stream status=400 (surfacing for #1195 refold)");
+                                resolve(new Response(event.data, { status: 400, headers: { "content-type": "application/json", "x-bili-ws-failed-frame": "1" } }));
+                                return;
+                            }
                             resolve(new Response(JSON.stringify(completed ?? frame.response), { headers: { "content-type": "application/json" } }));
                         } else if (frame.type === "error") fail(new Error("Responses WebSocket upstream error"), "upstream-error");
                         return;
                     }
-                    if (!settled) {
-                        settled = true;
-                        const readable = new ReadableStream<Uint8Array>({
-                            start: c => { controller = c; },
-                            cancel: () => { fail(new DOMException("Aborted", "AbortError"), "response-cancel"); this.close("response-cancel"); },
-                        }, { highWaterMark: this.requestBytes, size: chunk => chunk.byteLength });
-                        resolve(new Response(readable, { headers: { "content-type": "text/event-stream" } }));
+                    if (!settled && (frame.type === "response.created" || frame.type === "response.in_progress")) {
+                        preamble.push({ type: frame.type, raw: event.data });
+                        return;
                     }
+                    if (!settled && frame.type === "response.failed" && inspectContextOverflow(400, event.data).isOverflow) {
+                        clean();
+                        this.resetHistory("response.failed");
+                        preamble.length = 0;
+                        this.log("warn", "upstream overflow phase=await-first-output status=400 (surfacing for #1195 refold)");
+                        resolve(new Response(event.data, { status: 400, headers: { "content-type": "application/json", "x-bili-ws-failed-frame": "1" } }));
+                        return;
+                    }
+                    settleStream();
                     const block = `event: ${frame.type}\ndata: ${event.data}\n\n`;
                     const desired = controller?.desiredSize ?? 0;
                     retained = desired > 0 ? this.requestBytes - desired : retained + Buffer.byteLength(block);
@@ -745,6 +792,10 @@ class ResponsesWsResponse extends http.ServerResponse {
             const status = this.statusCode >= 400 ? this.statusCode : 502;
             if (!object(details)) {
                 this.peer.send(errorFrame("incomplete_response", "Responses exchange ended without a terminal event", status));
+            } else if (details.type === "response.failed" && object(details.response)) {
+                // Preserve an unrescued upstream WS `response.failed` frame verbatim
+                // (e.g. when #1195 overflow refold ran and upstream still rejected).
+                this.peer.send(JSON.stringify(details));
             } else {
                 // #4601: the WS-lane error contract is { type, status, error: { code?, message?, headers? } }
                 // (codex parse_wrapped_websocket_error_event) — a string `error` fails that deserialization and
