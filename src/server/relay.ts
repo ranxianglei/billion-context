@@ -2744,7 +2744,7 @@ async function forwardCapturedInner(
             // rebuild exactly like the steady prepare* paths (hybrid lane on
             // text protocol — it is a function tool there).
             const blockOpsActive = effectiveBlockOpsEnabled(prepared.pluginMode === true, config, opts.compress.blockOps) && opts.compress.injectTool;
-            const loopConfig = ccrLoopConfig(prepared.session, { ...config, absorb: absorbActive ? absorbBlock : undefined });
+            const loopConfig = ccrLoopConfig(prepared.session, { ...config, absorb: absorbActive ? absorbBlock : undefined, reasoningBlank: prepared.reasoningBlank });
             // Cache-seam: the compress<->absorb join must be byte-identical to
             // the steady prepare* paths. The Responses wire joins its system
             // sections with the "---" divider (see joinResponsesSystemSections,
@@ -2839,14 +2839,16 @@ async function forwardCapturedInner(
                     const outBase = [...stripKernelSummaries(viewed as BiliMessage[], turn.state), ...(records as BiliMessage[])] as BiliMessage[];
                     const out = outBase;
                     // [#1592] Mirror the steady path's per-wire post-processing EXACTLY:
-                    // the reasoning drop each prepare* applied, and — only on the
-                    // Responses wire — the run-ordering repair (#564). Applying the
-                    // repair on chat/anthropic/google round-2s injected acp_turn_sep_*
-                    // user messages and split assistant runs that the steady paths
-                    // never emit, so the folded re-request and the very next client
-                    // turn rendered one history with two different shapes and the
-                    // byte prefix broke mid-history on every fold.
-                    const dropped = prepared.dropReasoning ? prepared.dropReasoning(out) : out;
+                    // the reasoning blank (#9176: the kernel's reasoning-blank node, fed
+                    // by prepared.reasoningBlank in the loopConfig above) already rode
+                    // with turn.messages, and — only on the Responses wire — the
+                    // run-ordering repair (#564). Applying the repair on
+                    // chat/anthropic/google round-2s injected acp_turn_sep_* user
+                    // messages and split assistant runs that the steady paths never
+                    // emit, so the folded re-request and the very next client turn
+                    // rendered one history with two different shapes and the byte prefix
+                    // broke mid-history on every fold.
+                    const dropped = out;
                     if (prepared.protocol === "responses") {
                         const ordered = repairResponsesAssistantOrdering(dropped, prepared.originalMessages);
                         // #564/#2627: the round-2+ body is built from THIS array, so

@@ -8,7 +8,7 @@ import {captureThreadsTurn, estimateThreadsTokens, isThreadsBody, threadsReforge
 import type {CompressReasoningConfig} from "../reasoning-drop.js";
 import type {ProxyOptions} from "../config.js";
 import {pluginAgentHeader, reconcilePluginFoldCallIds} from "../plugin.js";
-import {applyReasoningDrop, dedupeAdjacentOutputConfig, effectiveTokenCount, imageReserveFor, planReasoningDrop, runNudgeDecision, warnAnthropicThinkingPairs, type Prepared} from "../server.js";
+import {computeReasoningBlankConfig, dedupeAdjacentOutputConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision, warnAnthropicThinkingPairs, type Prepared} from "../server.js";
 import {buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig} from "../nudge-decide.js";
 import {emitNudgeInjected, nudgeDebugMeta} from "../nudge-debug.js";
 import {reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode} from "../fold-reconcile.js";
@@ -41,7 +41,7 @@ import {tryIncrementalPin} from "../snapshot/stage0.js";
 import {collectRequestIds, probeRequestMembership} from "../request-membership.js";
 import {alignIdSet, looksLikeSummaryCarrier} from "../msgid-algebra.js";
 import {currentCalibrationFactor} from "../util.js";
-import {egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressRecordIncrement, type EgressAuthorityOutcome} from "./egress-lane-io.js";
+import {egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome} from "./egress-lane-io.js";
 import {tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit} from "./egress-incremental.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
 import {makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline} from "./core-pipeline.js";
@@ -105,7 +105,7 @@ export async function prepareAnthropic(
     });
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
-    let reasoningPlan = new Set<string>();
+    let reasoningBlank: { enabled: boolean; threshold: number; tail: boolean } | undefined;
 
     if (isAutoModeClassifier(parsed)) {
         log("info", `[${sessionId}] auto-mode classifier passthrough (skipping compress injection)`);
@@ -562,7 +562,7 @@ export async function prepareAnthropic(
         // #3222: BEFORE processTurn — its hide-compress-calls node removes
         // inactive call+result pairs inside, which would strip the anchors
         // this pass needs (the leak applies to the bare name too).
-        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
+        reasoningBlank = computeReasoningBlankConfig(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
         // #9174: the unified protocol-agnostic middle (runCorePipeline) — yield,
         // kernel pass, snapshot, absorb, nudge decision, splice/strip/reasoning-
         // drop, rewrite detection, compaction archive, reap, retrieval notes, and
@@ -574,7 +574,7 @@ export async function prepareAnthropic(
             renderStrategy, knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
             laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
             decide, modelForDiag: resolvedModel ?? parsed.model, pluginMode,
-            reasoningPlan,
+            reasoningBlank,
             detectRewrite: { shouldRun: !dshRebased, dshWitness: true },
             retrievals: true,
         });
@@ -593,27 +593,34 @@ export async function prepareAnthropic(
         // sidecar against the outbound (stamped) ids — the codec's map is keyed
         // by the minted id, which collapses to "" on the egress plane and never
         // matches r<rid>, dropping every client breakpoint.
-        const clientControls = clientCacheControlsFromSidecars(processedMessages as BiliMessage[]);
-        anthropicCacheMarks = clientControls.size > 0 || anthropicToolsCarryCacheControl(parsed.tools)
-            ? undefined
-            : computeAnthropicMessageMarks(processedMessages as { id?: string }[], attachedRetrievals.length, session);
-        // #6861: a client-managed session's moving breakpoints are pinned
-        // cumulatively (same discipline as our own marks) so the outbound
-        // history stays append-stable: without pinning, the client's last-
-        // message breakpoint moves every turn and the old message's bytes
-        // rewrite mid-history on every request. The pinned map is what the
-        // round-2 adapter rebuilds from too (#2499). Proxy mode ONLY: in
-        // plugin mode the host owns the rolling marks (opencode retouch
-        // channel, "no accumulation" contract) — pinning there breaks the
-        // host's latest-only discipline (opencode-rolling-cache-marks).
-        const clientManaged = anthropicCacheMarks === undefined && !pluginMode;
-        if (clientManaged) {
-            const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools));
-            const liveIds = new Set(processedMessages.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0));
-            clientCacheControls = pinClientMessageMarks(clientControls, liveIds, session, messageCap);
-        } else {
-            clientCacheControls = clientControls;
-        }
+        // #9176: marks are computed ONCE per turn, on the view that is actually
+        // SERVED. On the incremental arm that is the rebuilt ledger view (the
+        // serve block below) — computing on the tail alone would retire the
+        // seed's marks every turn (both writers persist to session metadata).
+        const computeMarksOn = (view: CoreMessage[]) => {
+            const clientControls = clientCacheControlsFromSidecars(view as BiliMessage[]);
+            anthropicCacheMarks = clientControls.size > 0 || anthropicToolsCarryCacheControl(parsed.tools)
+                ? undefined
+                : computeAnthropicMessageMarks(view as { id?: string }[], attachedRetrievals.length, session);
+            // #6861: a client-managed session's moving breakpoints are pinned
+            // cumulatively (same discipline as our own marks) so the outbound
+            // history stays append-stable: without pinning, the client's last-
+            // message breakpoint moves every turn and the old message's bytes
+            // rewrite mid-history on every request. The pinned map is what the
+            // round-2 adapter rebuilds from too (#2499). Proxy mode ONLY: in
+            // plugin mode the host owns the rolling marks (opencode retouch
+            // channel, "no accumulation" contract) — pinning there breaks the
+            // host's latest-only discipline (opencode-rolling-cache-marks).
+            const clientManaged = anthropicCacheMarks === undefined && !pluginMode;
+            if (clientManaged) {
+                const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(parsed.system) - countAnthropicToolsCacheControls(parsed.tools));
+                const liveIds = new Set(view.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0));
+                clientCacheControls = pinClientMessageMarks(clientControls, liveIds, session, messageCap);
+            } else {
+                clientCacheControls = clientControls;
+            }
+        };
+        if (!egIncremental) computeMarksOn(processedMessages);
         // #7398 all-lanes (ruling 7439-4): the egress round-trip for this
         // lane runs AFTER injectSystem below — the recorded system row must
         // be the lane's OUTBOUND system, post-injection (a pre-injection
@@ -648,7 +655,7 @@ export async function prepareAnthropic(
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
-                    conversation: withoutTurnSeparators(egressRecordIncrement(laneCoreForRecord, turn.messages, egIncremental)),
+                    conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: extractSystem(systemOut) ?? "",
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });
@@ -657,6 +664,15 @@ export async function prepareAnthropic(
         }
         // ⑤ read-table → ③ render the source of truth.
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
+        // #9176: on the incremental arm the served wire IS the ledger view —
+        // compute the marks on it (once, on the final served view) and restore
+        // processedMessages to the full view so the relay re-request rebuild,
+        // output clamping and local estimates keep the history the tail-only
+        // kernel output no longer carries.
+        if (egIncremental && serveSource !== null) {
+            computeMarksOn(serveSource);
+            processedMessages = serveSource;
+        }
         rebuiltMessages = coreToAnthropic(serveSource ?? egressMessages, anthropicCacheMarks ?? clientCacheControls);
         if (serveSource === null && sysNotes.length > 0) {
             rebuiltMessages = insertBeforeTrailingSystemRun(rebuiltMessages, sysNotes.map((text) => ({ role: "user" as const, content: text })));
@@ -922,7 +938,7 @@ export async function prepareAnthropic(
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) ackHeaders = { ...(ackHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", egressPendingHandle: preparedEgressHandle, responseExtraHeaders: ackHeaders, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, anthropicSystem: parsed.system, anthropicBillingBlock, anthropicCacheMarks, anthropicClientCacheControls: clientCacheControls, systemNotes: sysNotes, protocol: "anthropic", egressPendingHandle: preparedEgressHandle, responseExtraHeaders: ackHeaders, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, renderTags: renderStrategy, reasoningBlank } as Prepared;
 }
 
 export const TRAILING_ASSISTANT_NUDGE = "[bili] Earlier context was compressed above. Continue the task.";

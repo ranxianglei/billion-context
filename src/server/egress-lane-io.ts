@@ -614,9 +614,9 @@ export function egressSwapConsume(args: {
  *  view (the stage-1 piggyback — no persistence).
  *
  *  NOTE: this returns the RAW kernel result. The seed is NOT spliced back
- *  here — the lane mutates turn.messages (applyAbsorbView,
- *  attachSubagentSessions) between the kernel call and the splice point, so
- *  the lane calls egressSpliceKernelView AFTER those mutations. */
+ *  here — on the incremental pass the kernel output IS the tail and the
+ *  ledger is the only full view (#9176). The lane mutates turn.messages
+ *  (applyAbsorbView, attachSubagentSessions) after this call. */
 export function egressKernelPass(args: {
     core: CompressionCore;
     renderMsgs: BiliMessage[];
@@ -652,46 +652,6 @@ export function egressKernelPass(args: {
             renderTags: args.renderTags, contentStore: args.contentStore,
         });
     return { turn, egIncremental };
-}
-
-/** #9160: splice the untouched ledger seed back in front of the kernel's tail
- *  output so every downstream consumer (reasoning plan, image rescale, record
- *  diff, relay re-request rebuild) keeps seeing the FULL view — byte-identical
- *  to what the full pass would have produced. No-op (returns turnMessages
- *  unchanged) when the turn was not the incremental pass. The lane calls this
- *  AFTER its turn.messages mutations (applyAbsorbView, attachSubagentSessions),
- *  passing the mutated messages. */
-export function egressSpliceKernelView(
-    renderMsgs: BiliMessage[],
-    egTailFrom: number,
-    egIncremental: boolean,
-    turnMessages: CoreMessage[],
-): CoreMessage[] {
-    return egIncremental ? [...renderMsgs.slice(0, egTailFrom), ...turnMessages] : turnMessages;
-}
-
-/** #9176 boundary fix: the record leg must cut the POST-transform view at the
- *  kernel tail's REAL position. `egTailFrom` is the seed/tail boundary in the
- *  PRE-transform `renderMsgs`; the downstream transforms applied to the spliced
- *  view (stripKernelSummaries, the #651 reasoning drop, ...) can delete messages
- *  from the SEED region, which shifts the tail left — a stale
- *  `.slice(egTailFrom)` then drops the first tail rows from the record, and the
- *  next turn's seed silently loses recent history. Locate the tail by the message
- *  ids the kernel emitted (`turn.messages`) — those ids survive every transform —
- *  and cut from the first surviving one. A tail fully transformed away yields an
- *  empty increment. When the turn was not the incremental pass the view is the
- *  kernel output itself and is returned untouched. */
-export function egressRecordIncrement<T extends { id?: string }>(
-    view: T[],
-    turnMessages: readonly { id?: string }[],
-    egIncremental: boolean,
-): T[] {
-    if (!egIncremental) return view;
-    const tailIds = new Set<string>();
-    for (const m of turnMessages) if (typeof m.id === "string") tailIds.add(m.id);
-    let from = view.findIndex((m) => typeof m.id === "string" && tailIds.has(m.id));
-    if (from < 0) from = view.length;
-    return view.slice(from);
 }
 
 export function egressTruncationRids(state: CompressionState | undefined): ReadonlySet<number> {

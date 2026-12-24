@@ -10,7 +10,7 @@ import {currentCalibrationFactor, hardenOpenaiAssistantContent, systemToUser} fr
 import {conversationHeaderSource, resolveRelayAffinityPck} from "../session-id.js";
 import {MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER, applyMsgSeqStamps, incomingSeqsOf, validateMsgSeqs} from "../msgid-pin.js";
 import {pluginAgentHeader, reconcilePluginFoldCallIds} from "../plugin.js";
-import {applyReasoningDrop, effectiveTokenCount, imageReserveFor, planReasoningDrop, resolveKnownOutputCeiling, runNudgeDecision, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared} from "../server.js";
+import {computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, resolveKnownOutputCeiling, runNudgeDecision, warnDroppedOpenaiParts, warnReasoningPairs, type Prepared} from "../server.js";
 import {buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig} from "../nudge-decide.js";
 import {emitNudgeInjected, nudgeDebugMeta} from "../nudge-debug.js";
 import {reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode} from "../fold-reconcile.js";
@@ -65,7 +65,7 @@ export function serveOpenaiOutbound(view: readonly EgressViewRow[]): OpenAIMessa
     if (core === null) return null;
     return hardenOpenaiAssistantContent(coreToOpenai(systemToUser(core, (m: BiliMessage) => isRenderedSummaryMessage(m))));
 }
-import {resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume, egressRecordIncrement} from "./egress-lane-io.js";
+import {resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume} from "./egress-lane-io.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
 import {makeEgressDeferHandler, detectAndRebaseNativeCompaction, runCorePipeline} from "./core-pipeline.js";
 import {DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome} from "./fastpath.js";
@@ -172,7 +172,7 @@ export async function prepareOpenai(
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is
     // too late (the kernel hides consumed call+result pairs inside it).
-    let reasoningPlan = new Set<string>();
+    let reasoningBlank: { enabled: boolean; threshold: number; tail: boolean } | undefined;
     let attachedRetrievals: PendingRetrieval[] = [];
     let attachedRetrievalNoteIds: string[] = [];
     let originalMessages: CoreMessage[] = [];
@@ -584,7 +584,7 @@ export async function prepareOpenai(
         // #3222: BEFORE processTurn — its hide-compress-calls node removes
         // inactive call+result pairs inside, which would strip the anchors
         // this pass needs (the leak applies to the bare name too).
-        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
+        reasoningBlank = computeReasoningBlankConfig(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
         // #9174: the unified protocol-agnostic middle (runCorePipeline) — yield,
         // kernel pass, snapshot, absorb, nudge decision, splice/strip/reasoning-
         // drop, rewrite detection, compaction archive, reap, retrieval notes and
@@ -600,7 +600,7 @@ export async function prepareOpenai(
             renderStrategy, knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
             laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
             decide, modelForDiag: parsed.model, pluginMode,
-            reasoningPlan,
+            reasoningBlank,
             snapshotTarget: wpHitPinned ? (s0.pinned ?? originalMessages) : (wpHit?.windowCores ?? originalMessages),
             lastMessagesFolded: wpHit !== undefined ? (wpHitPinned ? false : true) : undefined,
             detectRewrite: { shouldRun: !dshRebased && !codexRebased, dshWitness: true },
@@ -654,7 +654,7 @@ export async function prepareOpenai(
                         baseSeq: egressBaseSeq,
                         // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
                         // through this lane must not re-book them (the record seam would fault).
-                        conversation: withoutTurnSeparators(egressRecordIncrement(egressMessages, turn.messages, egIncremental)),
+                        conversation: withoutTurnSeparators(egressMessages),
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),
@@ -678,6 +678,15 @@ export async function prepareOpenai(
                         rebuiltMessages = elements;
                         egressServedFromLog = true;
                         log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
+                        // #9176: on the incremental arm restore processedMessages to
+                        // the full ledger view (the wire `elements` are the outbound
+                        // render; downstream consumers — clamping, local estimates,
+                        // relay — need the core history the tail-only kernel output
+                        // no longer carries).
+                        if (egIncremental) {
+                            const servedCore = rebuildCoreFromLog(view);
+                            if (servedCore !== null) processedMessages = servedCore;
+                        }
                     } else if (egressArmed && egressSwapApplied) {
                         // #9160 exit control: a NULL rebuild on an authoritative
                         // turn (log gap / out-of-scope row) is the same
@@ -1126,7 +1135,7 @@ export async function prepareOpenai(
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) wpResponseHeaders = { ...(wpResponseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, egressPendingHandle: preparedEgressHandle, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId) } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, attachedRetrievals, attachedRetrievalNoteIds, processedMessages, originalMessages, judgeBaseline, protocol: "openai", stream, egressPendingHandle: preparedEgressHandle, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, openaiSystemText, systemNotes: sysNotes, renderTags: renderStrategy, responseExtraHeaders: wpResponseHeaders, reasoningBlank } as Prepared;
 }
 
 /** Append the ephemeral nudge to a Gemini `contents` array. Gemini is

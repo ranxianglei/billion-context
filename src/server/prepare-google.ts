@@ -33,7 +33,7 @@ import {estimateCoreMessages} from "../preflight.js";
 import {effectiveAbsorbBlock, effectiveBlockOpsEnabled} from "./prepare-responses.js";
 import {injectGoogleTool, injectTool} from "./inject.js";
 import {resolveLaneDecisions} from "./lane-decisions.js";
-import {egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressRecordIncrement, type EgressAuthorityOutcome} from "./egress-lane-io.js";
+import {egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome} from "./egress-lane-io.js";
 import {tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit} from "./egress-incremental.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
 import {makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline} from "./core-pipeline.js";
@@ -444,7 +444,7 @@ export async function prepareGoogle(
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
-                    conversation: withoutTurnSeparators(egressRecordIncrement(laneCoreForRecord, turn.messages, egIncremental)),
+                    conversation: withoutTurnSeparators(laneCoreForRecord),
                     systemText: googleOutboundSystem ?? googleClientSystem,
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });
@@ -452,7 +452,13 @@ export async function prepareGoogle(
             }
         }
         // ⑤ read-table → ③ render the source of truth.
-        rebuiltContents = coreToGoogle(serveFromLedger(recorded, egressSwapApplied, egressArmed) ?? egressMessages, { model });
+        const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
+        // #9176: on the incremental arm the served wire IS the ledger view —
+        // restore processedMessages to the full view so downstream consumers
+        // (relay round-2, clamping, local estimates) keep the history the
+        // tail-only kernel output no longer carries.
+        if (egIncremental && serveSource !== null) processedMessages = serveSource;
+        rebuiltContents = coreToGoogle(serveSource ?? egressMessages, { model });
         if (injectTools) {
             toolsOut = injectGoogleTool(parsed.tools, [...(absorbActive ? [absorbTools.google] : []), ...(rulesActive ? [RULE_TOOL_GOOGLE] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).google] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []), ...(blockOpsActive ? blockOps.google : [])], surface?.toolPrompts, ccrEnabled(session), externalSummaryEnabled(config));
         }

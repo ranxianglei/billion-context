@@ -7,7 +7,7 @@ import type {CompressReasoningConfig} from "../reasoning-drop.js";
 import {resolveAbsorbSettings} from "../compress-settings.js";
 import {effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions} from "../config.js";
 import {currentCalibrationFactor, strippedResponseIdWarning} from "../util.js";
-import {applyReasoningDrop, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageReserveFor, isAutoInjectedNotification, planReasoningDrop, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared} from "../server.js";
+import {computeReasoningBlankConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageReserveFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared} from "../server.js";
 import {isSubagentPrompt} from "../session-title.js";
 import {collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot} from "./responses-ordering.js";
 import {withoutTurnSeparators} from "../turn-separator.js";
@@ -57,7 +57,7 @@ import {clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, d
 import {FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool} from "./inject.js";
 import {computeNudgeDecision, resolveLaneDecisions, surfaceOffDetail} from "./lane-decisions.js";
 import {pluginAgentHeader} from "../plugin.js";
-import {egressAuthorityArmed, egressTinyBudget, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, egressRecordIncrement, type EgressAuthorityOutcome} from "./egress-lane-io.js";
+import {egressAuthorityArmed, egressTinyBudget, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, type EgressAuthorityOutcome} from "./egress-lane-io.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
 import {makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, runCorePipeline} from "./core-pipeline.js";
 import {EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError} from "../storage/egress-record.js";
@@ -93,7 +93,7 @@ export async function prepareResponses(
     // envelope retired (#8994): the turn is an ordinary request body; no envelope to strip.
     // #3222: #651's reasoning-drop plan, computed on the INBOUND history before
     // core.processTurn — see planReasoningDrop for why the post-turn view is too late.
-    let reasoningPlan = new Set<string>();
+    let reasoningBlank: { enabled: boolean; threshold: number; tail: boolean } | undefined;
     if (reconcileNativeCompactionBoundary(session)) {
         log("info", `[${sessionId}] reconciled ACP state after native Responses compact boundary`);
     }
@@ -650,7 +650,7 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
         // #3222: BEFORE processTurn — its hide-compress-calls node removes
         // inactive call+result pairs inside, which would strip the anchors
         // this pass needs (the leak applies to the bare name too).
-        reasoningPlan = planReasoningDrop(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
+        reasoningBlank = computeReasoningBlankConfig(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
         // #4528: processTurn is the largest single synchronous pass over the
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
@@ -684,7 +684,7 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
             growthFoldingHealthTarget: codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined,
             modelForDiag: parsed.model,
             pluginMode,
-            reasoningPlan,
+            reasoningBlank,
             detectRewrite: undefined,
             compactForm,
             foldWarnSuppressed: isCompactionTrigger,
@@ -733,7 +733,7 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: egressIncrActive,
-                    conversation: egressRecordIncrement(coreForRecord, turn.messages, egIncremental),
+                    conversation: coreForRecord,
                     systemText: projection.systemParts.join("\n\n"),
                     chainDeclared: typeof parsed.previous_response_id === "string" && parsed.previous_response_id !== "",
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
@@ -757,6 +757,11 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
                     const reRepaired = repairResponsesAssistantOrdering(withoutTurnSeparators(serveSource), originalMessages);
                     laneCore = reRepaired.messages;
                     separatorSlots = reRepaired.slots;
+                    // #9176: on the incremental arm restore processedMessages to the
+                    // full ledger view (the repaired serve view) so downstream
+                    // consumers keep the history the tail-only kernel output no
+                    // longer carries.
+                    if (egIncremental) processedMessages = laneCore;
                 }
             }
         }
@@ -1158,7 +1163,7 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
         renderTags,
         resetAfterSuccess: isCompactionTrigger,
         codexForge,
-        dropReasoning: (msgs: BiliMessage[]) => applyReasoningDrop(msgs, reasoningPlan, log, sessionId),
+        reasoningBlank,
     };
 }
 

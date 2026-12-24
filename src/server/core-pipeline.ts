@@ -36,7 +36,7 @@ import {
 } from "acp-kernel/wire";
 import { viableRanges } from "acp-kernel";
 import type { CompressionCore, Config, CoreMessage, RenderStrategy, ProcessTurnResult, NudgeDecision } from "acp-kernel";
-import { reapOrphansLogged, diagNudge, diagTagSummary, deriveTitle, isAutoInjectedNotification, applyReasoningDrop } from "../server.js";
+import { reapOrphansLogged, diagNudge, diagTagSummary, deriveTitle, isAutoInjectedNotification } from "../server.js";
 import { adoptContentStore, contentStoreOf } from "../store.js";
 import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
@@ -281,7 +281,7 @@ export function detectAndRebaseNativeCompaction(args: {
 //                archive -> reap orphans -> retrieval notes -> image rescale
 //
 // Lane branches that are the same work under a different gate are parameters
-// (reasoningPlan, snapshotTarget, detectRewrite, compactForm, retrievals,
+// (reasoningBlank, snapshotTarget, detectRewrite, compactForm, retrievals,
 // imageRescale); genuinely protocol-owned steps (cache marks, responses
 // ordering repair, the record seam, outbound rendering) stay in the adapters.
 // ---------------------------------------------------------------------------
@@ -314,7 +314,10 @@ interface RunCorePipelineInputs {
     readonly modelForDiag: string | undefined;
     readonly pluginMode: boolean;
     // Lane hooks - protocol-agnostic steps that vary only by gate / omission.
-    readonly reasoningPlan?: Set<string>;
+    /** #9176: kernel reasoning-blank gate (replaces the host #651 drop plan).
+     *  Injected into the kernel Config; the reasoning-blank node blanks the
+     *  oversized reasoning runs on closed rounds (text -> ""). Undefined = dormant. */
+    readonly reasoningBlank?: { enabled?: boolean; threshold?: number; tail?: boolean };
     readonly snapshotTarget?: CoreMessage[];
     readonly lastMessagesFolded?: boolean;
     readonly detectRewrite?: { readonly shouldRun: boolean; readonly dshWitness: boolean };
@@ -361,7 +364,7 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
     const { turn, egIncremental } = egressKernelPass({
         core, renderMsgs, egTailFrom, egressArmed, egressSwapApplied,
         snapshotRenderTailStart: session.metadata["snapshotRenderTailStart"],
-        state: session.state, config: loopConfig, tokenCount, tokenCountSource,
+        state: session.state, config: inp.reasoningBlank !== undefined ? { ...loopConfig, reasoningBlank: inp.reasoningBlank } : loopConfig, tokenCount, tokenCountSource,
         renderTags: renderStrategy, contentStore: contentStoreOf(session),
     });
     session.state = turn.state;
@@ -409,12 +412,13 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
     if (caLine) log("info", caLine);
     log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, modelForDiag, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, injectTool)));
 
-    // (#9176: no host-side splice/strip) The kernel output IS the recorded view
-    // (the tail on the incremental pass); the ledger is the only full view.
-    // Downstream consumers that need the full history get it from the served-view
-    // restore each lane does after serveFromLedger.
-    let processedMessages = turn.messages;
-    if (inp.reasoningPlan !== undefined) processedMessages = applyReasoningDrop(processedMessages, inp.reasoningPlan, log, sessionId);
+    // (#9176: no host-side splice/strip/reasoning-drop) The kernel output IS the
+    // recorded view (the tail on the incremental pass); the ledger is the only
+    // full view. Reasoning-blank (#651's drop, now the kernel's reasoning-blank
+    // node) rides with the kernel output. Downstream consumers that need the full
+    // history get it from the served-view restore each lane does after
+    // serveFromLedger.
+    const processedMessages = turn.messages;
 
     // --- rewrite detection (#1001; responses skips) ---
     if (inp.detectRewrite !== undefined && inp.detectRewrite.shouldRun) {
