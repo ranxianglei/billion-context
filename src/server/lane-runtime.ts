@@ -140,6 +140,17 @@ export interface WireLaneAdapter {
     /** #3222 reasoning-drop config, computed on the rendered view BEFORE the kernel
      *  pass (anthropic/openai/responses; google omits — it has no reasoning blocks). */
     computeReasoningBlank?(a: { renderMsgs: CoreMessage[]; reasoning: CompressReasoningConfig | undefined; session: Session; upstreamOrigin: string; parsed: Record<string, unknown> }): { enabled: boolean; threshold: number; tail: boolean } | undefined;
+    /** openai/responses watermark fastpath (#5403/#8966): runs right after the
+     *  msgid strip + isTitleGen, BEFORE the inbound-count/contents reads. May swap
+     *  the (materialized) body, override the inbound count, short-circuit with a
+     *  Prepared, or throw (DeltaReanchorError). The returned opaque `state` is
+     *  handed to responseHeaders at the end. google/anthropic omit this. */
+    preprocess?(a: PreprocessCtx): { parsed?: unknown; inboundMessageCount?: number; state?: unknown; earlyReturn?: Prepared } | void;
+    /** the lane's final response headers beyond the egress ack (openai's watermark
+     *  finalize: finalizeWatermarkTurn + the #6785 msgid-mode header). Seeds
+     *  responseExtraHeaders (the egress ack rides over it). google/anthropic omit
+     *  (anthropic's mode header rides the msgidPin hook instead). */
+    responseHeaders?(a: ResponseHeadersCtx): Record<string, string> | undefined;
 }
 
 /** Context for the msgidPin hook. */
@@ -338,4 +349,32 @@ export interface LaneArgs {
     reasoning?: CompressReasoningConfig;
     /** the resolved model id for diagnostics (anthropic passes resolvedModel). */
     resolvedModel?: string;
+    /** openai/responses: the raw request body text. The watermark fastpath
+     *  (#5403/#8966) decodes from here when the deferred-parse gate left the
+     *  conversation array as a null marker. Absent for google/anthropic. */
+    bodyText?: string;
+    /** openai/responses: true when the deferred-parse gate skipped the full
+     *  JSON.parse (the conversation array is a null marker, not yet materialized). */
+    bodyParseDeferred?: boolean;
+}
+
+/** Context for the preprocess hook (openai/responses watermark fastpath). Runs
+ *  after the msgid strip + isTitleGen; may materialize the deferred body. */
+export interface PreprocessCtx {
+    parsed: unknown;
+    req: http.IncomingMessage;
+    opts: ProxyOptions;
+    session: Session;
+    pluginMode: boolean;
+    upstreamOrigin: string;
+    isTitleGen: boolean;
+    bodyText: string | undefined;
+    bodyParseDeferred: boolean;
+}
+
+/** Context for the responseHeaders hook (openai watermark finalize). */
+export interface ResponseHeadersCtx {
+    /** the opaque state the preprocess hook returned (the watermark outcome). */
+    state: unknown;
+    sessionId: string;
 }

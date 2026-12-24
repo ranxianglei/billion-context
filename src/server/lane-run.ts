@@ -57,6 +57,19 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     let incomingMsgSeqs = parsed[MSG_SEQS_BODY_FIELD];
     delete parsed[MSG_IDS_BODY_FIELD];
     delete parsed[MSG_SEQS_BODY_FIELD];
+    // Title-gen detection is per-wire and must precede the watermark preprocess
+    // (openai's fastpath gates on !isTitleGen) and the inbound-count/contents reads.
+    const genMax = (parsed as { generationConfig?: { maxOutputTokens?: number } }).generationConfig?.maxOutputTokens;
+    const maxTokens = typeof genMax === "number" ? genMax : 8192;
+    const isTitleGen = adapter.isTitleGen ? adapter.isTitleGen({ parsed }) : maxTokens <= 200;
+    // openai/responses watermark fastpath (#5403/#8966): may materialize the
+    // deferred body, override the inbound count, short-circuit, or throw
+    // (DeltaReanchorError). Runs after the msgid strip + isTitleGen, before the
+    // inbound-count/contents reads. The opaque state feeds responseHeaders.
+    const prep = adapter.preprocess?.({ parsed, req, opts, session, pluginMode, upstreamOrigin, isTitleGen, bodyText: a.bodyText, bodyParseDeferred: a.bodyParseDeferred ?? false });
+    if (prep !== undefined && prep.earlyReturn !== undefined) return prep.earlyReturn;
+    const preState: unknown = prep?.state;
+    if (prep !== undefined && prep.parsed !== undefined) parsed = prep.parsed as Record<string, unknown>;
     // anthropic's auto-mode classifier / Threads / global-scope passthroughs
     // short-circuit the whole spine. They run AFTER the msgid strip so the
     // byte-forwarded body never carries bili-namespaced fields (matching the
@@ -64,7 +77,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     // passthroughs), and rewriteInboundThreadContinue mutates the stripped body.
     const pre = adapter.preSpine?.(a);
     if (pre !== undefined) return pre;
-    let inboundMessageCount = adapter.inboundMessageCount(parsed);
+    let inboundMessageCount = prep?.inboundMessageCount ?? adapter.inboundMessageCount(parsed);
     let clientSystem = "";
     let sysNotes: string[] = [];
     let outboundSystem: string | undefined;
@@ -92,12 +105,6 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     // #3222: the reasoning-drop config computed on the rendered view (anthropic/openai/responses).
     let reasoningBlank: { enabled: boolean; threshold: number; tail: boolean } | undefined;
 
-    const genMax = (parsed as { generationConfig?: { maxOutputTokens?: number } }).generationConfig?.maxOutputTokens;
-    const maxTokens = typeof genMax === "number" ? genMax : 8192;
-    // Title-gen detection is per-wire: google keys off generationConfig.maxOutputTokens (the
-    // default), openai/anthropic off max_tokens, responses has no title-gen concept. The
-    // adapter supplies its own; the default here is byte-identical to the google original.
-    const isTitleGen = adapter.isTitleGen ? adapter.isTitleGen({ parsed }) : maxTokens <= 200;
     const zedLane = req.headers["x-bili-zed-lane"] !== undefined;
     // google/openai gate tool injection on !isTitleGen; anthropic/responses do not (the tool
     // surface is independent of the title-gen check) — gateToolInjectOnTitleGen defaults true.
@@ -476,6 +483,10 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this ack.
     let responseHeaders: Record<string, string> | undefined = msgidModeHeaders;
+    if (adapter.responseHeaders) {
+        const rh = adapter.responseHeaders({ state: preState, sessionId });
+        if (rh !== undefined) responseHeaders = rh;
+    }
     if (egressArmed && egressRecordOk) {
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { ...(responseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
