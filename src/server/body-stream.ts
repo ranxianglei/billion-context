@@ -1240,8 +1240,22 @@ export interface StreamedBody {
 export async function streamReadBody(
     protocol: WireProtocol,
     req: IncomingMessage,
-    opts: { decodingSignal: AbortSignal; admission: { observe(bytes: number): void } },
+    opts: {
+        decodingSignal: AbortSignal;
+        admission: {
+            observe(bytes: number): void;
+            tryObserve?(bytes: number): boolean;
+            waitAndObserve?(bytes: number, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<void>;
+        };
+    },
 ): Promise<StreamedBody> {
+    const waitObserve = async (bytes: number): Promise<void> => {
+        if (opts.admission.waitAndObserve) {
+            await opts.admission.waitAndObserve(bytes, { signal: opts.decodingSignal });
+        } else {
+            opts.admission.observe(bytes);
+        }
+    };
     const rawHeader = (headerValue(req, "content-encoding") ?? "").trim().toLowerCase();
     const codings = rawHeader.split(",").map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0 && s !== "identity" && s !== "none");
     const decoding = codings.length > 0;
@@ -1315,7 +1329,7 @@ export async function streamReadBody(
         // decompress errors all THROW — no verbatim fallback (永不回退); the caller's
         // catch maps them to 413/503/400.
         await promises.pipeline(req, idSink);
-        opts.admission.observe(decSize); // identity: observe the TOTAL once at EOF (#5794)
+        await waitObserve(decSize); // identity: observe the TOTAL once at EOF (#5794)
     } else if (streamable) {
         // Streaming decompression + fused scan. Decompressed bytes accumulate in an
         // off-heap chunk array (never the V8 heap, never a temp file).
@@ -1335,13 +1349,22 @@ export async function streamReadBody(
                 sha.update(chunk);
                 artifact.feed(chunk);
                 scanDec(chunk, absStart);
-                opts.admission.observe(decSize); // decoding: observe per chunk (cumulative)
-                cb();
+                if (!opts.admission.tryObserve || !opts.admission.waitAndObserve) {
+                    opts.admission.observe(decSize);
+                    cb();
+                } else if (opts.admission.tryObserve(decSize)) {
+                    cb();
+                } else {
+                    opts.admission.waitAndObserve(decSize, { signal: opts.decodingSignal }).then(
+                        () => cb(),
+                        (err: unknown) => cb(err instanceof Error ? err : new Error(String(err))),
+                    );
+                }
             },
         });
         // Cap/busy/abort/decompress errors all THROW — no fallback (永不回退).
         await promises.pipeline(req, rawCount, decoder, decSink);
-        opts.admission.observe(decSize); // EOF total (idempotent)
+        await waitObserve(decSize); // EOF total (idempotent)
     } else {
         // Non-streamable (deflate/zstd/multi-coding): accumulate the compressed
         // bytes off-heap, then decompress WHOLE into an off-heap Buffer.
@@ -1357,10 +1380,15 @@ export async function streamReadBody(
         // Cap/abort errors THROW — no fallback (永不回退).
         await promises.pipeline(req, rawAccum);
         const compressed = Buffer.concat(rawChunks, rawSize);
+        await waitObserve(compressed.byteLength);
         const r = await decodeRequestBody(rawHeader, compressed, decLimit, {
             signal: opts.decodingSignal,
-            onBytes: (bytes) => opts.admission.observe(bytes),
+            onBytes: (bytes) => {
+                if (opts.admission.tryObserve) opts.admission.tryObserve(bytes);
+                else opts.admission.observe(bytes);
+            },
         });
+        await waitObserve(r.body.byteLength);
         finalBuf = r.body;
         sha.update(finalBuf);
         artifact.feed(finalBuf);
