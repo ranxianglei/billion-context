@@ -588,6 +588,15 @@ entries:
     desc_en: "Stall-detection timeout for committed upstream streams (no-byte silence before abort)."
     desc_zh: "已提交上游流的停滞检测超时（无字节静默多久后中止）。"
     desc_ja: "コミット済みアップストリームストリームのストール検出タイムアウト（中断前の無バイト沈黙）。"
+  - key: BILI_STABLE_SYSTEM_ANCHOR
+    type: string
+    default: "(removed in #9229 — ignored)"
+    kind: env-only
+    audience: user
+    group: envonly
+    desc_en: "Stable system anchor — REMOVED in #9229; the flow table's system row is now the sole outbound system-render authority. Setting this env var only emits a one-time boot warning and is ignored (read solely to warn; candidate for full removal)."
+    desc_zh: "稳定系统锚点——已在 #9229 移除；出站系统渲染的唯一权威现在是 flow table 的 system 行。设置该环境变量只会触发一条一次性启动警告并被忽略（仅为告警而读取；整体移除候选）。"
+    desc_ja: "安定システムアンカー — #9229 で削除済み；送信側システムレンダリングの唯一の権威は現在 flow table の system 行。この環境変数を設定しても、起動時の一回限りの警告を出すだけで無視される（警告のためだけに読み取る；完全削除の候補）。"
   - key: BILI_CLIENT_BIN
     type: string
     default: "unset (PATH lookup)"
