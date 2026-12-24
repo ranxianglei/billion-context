@@ -1641,7 +1641,14 @@ export class UnifiedStore {
 
     ingestSession(
         input: IngestSessionInput,
-        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
+        delta?: {
+            trustedSeq: number;
+            boundaryMsgId: string;
+            boundaryHash: string;
+            boundaryIdentity?: string;
+            boundaryProbeIdentity?: string;
+            trustedTailSeqs: number[];
+        },
         opts?: { completeLog?: boolean; envelopeImport?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
@@ -1744,7 +1751,18 @@ export class UnifiedStore {
                 watermark = mapped[mapped.length - 1].abs;
             } else if (delta) {
                 const probe = this.probeIngestBoundary(s.sessionId, delta.trustedSeq);
-                if (!probe || probe.msgId !== delta.boundaryMsgId || probe.contentHash !== delta.boundaryHash) {
+                const expectedBoundaryIdentity = delta.boundaryProbeIdentity ?? delta.boundaryIdentity;
+                const boundaryMatches = probe !== null && probe.msgId === delta.boundaryMsgId && (
+                    probe.contentHash === delta.boundaryHash
+                        ? true
+                        : Boolean(
+                            expectedBoundaryIdentity &&
+                            expectedBoundaryIdentity.length > 0 &&
+                            (probe.identity === expectedBoundaryIdentity || delta.boundaryProbeIdentity !== undefined) &&
+                            this.verifyBoundaryContentIdentity(probe.contentHash, expectedBoundaryIdentity),
+                        )
+                );
+                if (!boundaryMatches) {
                     return false;
                 }
                 // Strictly-append guard: a delta message whose identity
@@ -3337,6 +3355,8 @@ export class UnifiedStore {
             .prepare("SELECT seq, msg_id, identity, content_hash, retired_at, ref FROM messages WHERE session_id = ?")
             .all(s.sessionId) as { seq: number; msg_id: string; identity: string; content_hash: string; retired_at: number | null; ref: string | null }[];
         const seqByIdentity = new Map<string, number>();
+        const liveSeqByMsgId = new Map<string, number[]>();
+        const identityBySeq = new Map<number, string>();
         const hashBySeq = new Map<number, string>();
         const storedRefBySeq = new Map<number, string | null>();
         const retiredSeqs: number[] = [];
@@ -3347,7 +3367,14 @@ export class UnifiedStore {
             // Retired rows still claim their seq (INSERT OR IGNORE would
             // silently drop a re-mint over their PK) and reactivation below
             // clears the tombstone when the identity comes back.
-            if (row.retired_at !== null) retiredSeqs.push(row.seq);
+            if (row.retired_at !== null) {
+                retiredSeqs.push(row.seq);
+            } else {
+                const list = liveSeqByMsgId.get(row.msg_id);
+                if (list) list.push(row.seq);
+                else liveSeqByMsgId.set(row.msg_id, [row.seq]);
+            }
+            identityBySeq.set(row.seq, row.identity);
             seqByIdentity.set(`${row.msg_id}\u0000${row.identity}`, row.seq);
             hashBySeq.set(row.seq, row.content_hash);
             storedRefBySeq.set(row.seq, row.ref);
@@ -3360,7 +3387,9 @@ export class UnifiedStore {
         // when the plan carries no tail (envelope-only imports): the next
         // save runs the full ingest.
         const planToAbs = new Map<number, number>();
-        const repairs: { seq: number; msgId: string; from: string; to: string; content: string }[] = [];
+        const claimedSeqs = new Set<number>();
+        const identityUpdates: { seq: number; identity: string }[] = [];
+        const repairs: { seq: number; msgId: string; from: string; to: string; content: string; identity: string }[] = [];
         // #6947: rows written by the turn-final handoff write-back carry
         // ref=NULL — their ref is minted only when a LATER request re-sends
         // the message. This join hit is the first moment the minted ref can
@@ -3370,24 +3399,37 @@ export class UnifiedStore {
         const messages = input.messages.map((m) => {
             // #3133: plan rows carry the intern-pass hash; only direct
             // callers without a planner pay the sha256 here.
-            const key = `${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`;
+            const ident = m.identity ?? identityOfStoredContent(m.content);
+            const key = `${m.msgId}\u0000${ident}`;
             let abs = seqByIdentity.get(key);
+            if (abs === undefined) {
+                const candidates = liveSeqByMsgId.get(m.msgId);
+                if (candidates) {
+                    const hit = candidates.find((cand) => {
+                        if (claimedSeqs.has(cand)) return false;
+                        const storedHash = hashBySeq.get(cand);
+                        return storedHash !== undefined && this.verifyBoundaryContentIdentity(storedHash, ident);
+                    });
+                    if (hit !== undefined) {
+                        abs = hit;
+                        seqByIdentity.set(key, abs);
+                    }
+                }
+            }
             if (abs === undefined) {
                 abs = nextSeq++;
                 seqByIdentity.set(key, abs);
             } else {
-                // #4390 review: identity match + changed bytes (a wireIndex
-                // re-mint after head truncation, sidecar drift, or external
-                // CAS corruption) — INSERT OR IGNORE would silently keep the
-                // stored generation forever: the parity oracle then drifts on
-                // every sampled save (stale wireIndex vs live view) and the
-                // heal path can never converge. Adopt the fresher bytes at
-                // the SAME seq instead: seq stability (D4-1) is preserved,
-                // the replay matches the authoritative view again, and a
-                // corrupted row heals on the next full ingest.
+                claimedSeqs.add(abs);
                 const fresh = m.contentHash ?? sha256Hex(m.content);
                 const stored = hashBySeq.get(abs);
-                if (stored !== undefined && stored !== fresh) repairs.push({ seq: abs, msgId: m.msgId, from: stored, to: fresh, content: m.content });
+                if (stored !== undefined && stored !== fresh) {
+                    repairs.push({ seq: abs, msgId: m.msgId, from: stored, to: fresh, content: m.content, identity: ident });
+                    hashBySeq.set(abs, fresh);
+                } else if (identityBySeq.get(abs) !== ident) {
+                    identityBySeq.set(abs, ident);
+                    identityUpdates.push({ seq: abs, identity: ident });
+                }
                 // #6947: minted-ref backfill for turn-final write-back rows.
                 // Never "BLOCKED" (a byRaw-only token, #ingest note) and never
                 // over an already-stored ref.
@@ -3398,6 +3440,9 @@ export class UnifiedStore {
             planToAbs.set(m.seq, abs);
             return { ...m, seq: abs };
         });
+        for (const u of identityUpdates) {
+            this.db.prepare("UPDATE messages SET identity = ? WHERE session_id = ? AND seq = ?").run(u.identity, s.sessionId, u.seq);
+        }
         for (const b of refBackfills) {
             // The ref IS NULL re-check inside the statement keeps the update
             // idempotent if two plan rows join the same stored row.
@@ -3447,7 +3492,7 @@ export class UnifiedStore {
                 }
             }
             this.putContent(r.content, r.to);
-            this.db.prepare("UPDATE messages SET content_hash = ? WHERE session_id = ? AND seq = ?").run(r.to, s.sessionId, r.seq);
+            this.db.prepare("UPDATE messages SET content_hash = ?, identity = ? WHERE session_id = ? AND seq = ?").run(r.to, r.identity, s.sessionId, r.seq);
             this.releaseContent(r.from);
         }
         // #4390: a rewound message that comes back reactivates in place —
@@ -3580,16 +3625,27 @@ export class UnifiedStore {
      *  strictly-above discipline as the full path's remap, so appends can
      *  never collide with an existing slot — rows above the watermark,
      *  e.g. a fold's summary, are expected and harmless). */
-    probeIngestBoundary(sessionId: string, seq: number): { msgId: string; contentHash: string; maxSeq: number } | null {
-        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data (the delta path degrades to the full ingest)
+    probeIngestBoundary(sessionId: string, seq: number): { msgId: string; contentHash: string; identity: string; maxSeq: number } | null {
+        if (!this.legacyTablesPresent) return null;
         const row = this.db
-            .prepare("SELECT msg_id, content_hash FROM messages WHERE session_id = ? AND seq = ?")
-            .get(sessionId, seq) as { msg_id: string; content_hash: string } | undefined;
+            .prepare("SELECT msg_id, content_hash, identity FROM messages WHERE session_id = ? AND seq = ?")
+            .get(sessionId, seq) as { msg_id: string; content_hash: string; identity: string | null } | undefined;
         if (!row) return null;
         const max = this.db
             .prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ?")
             .get(sessionId) as { m: number | null };
-        return { msgId: row.msg_id, contentHash: row.content_hash, maxSeq: max.m ?? -1 };
+        return { msgId: row.msg_id, contentHash: row.content_hash, identity: row.identity ?? "", maxSeq: max.m ?? -1 };
+    }
+
+    verifyBoundaryContentIdentity(contentHash: string, expectedIdentity: string): boolean {
+        if (!this.legacyTablesPresent || !contentHash || !expectedIdentity) return false;
+        const row = this.db
+            .prepare("SELECT bytes FROM content WHERE hash = ?")
+            .get(contentHash) as { bytes: Uint8Array } | undefined;
+        if (!row) return false;
+        const buf = Buffer.from(row.bytes);
+        if (sha256Hex(buf) !== contentHash) return false;
+        return identityOfStoredContent(buf.toString("utf8")) === expectedIdentity;
     }
 
     /** #3919: identity-only point read backing the delta path's head probe —
