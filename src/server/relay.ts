@@ -481,9 +481,13 @@ async function forwardCapturedInner(
     // out as standard Google: the body is sent UNWRAPPED (v1Wrap gated off) and
     // the upstream path is rewritten /v1internal:{method} →
     // /v1beta/models/{model}:{method}. Rewriting `upstreamUrl` here — not just at
-    // the fetch site — means every egress site (initial send, role-ladder/PCK/
-    // compress retries, continuation + fake-completion refetch, circuit breaker,
-    // logs) consistently addresses the standard endpoint.
+    // the fetch site — means every egress site INSIDE forwardCapturedInner (initial
+    // send, role-ladder/PCK/compress retries, continuation + fake-completion
+    // refetch, circuit breaker, logs) consistently addresses the standard endpoint.
+    // SCOPE: two egress paths live outside this function and are NOT translated
+    // here — background utility passthrough (handle.ts, prepared=null) and
+    // runNudgeDecision (server.ts); both fail closed and are pre-existing design.
+    // Preflight summaries ARE translated — see the dialect arm on preflightDeps.
     const v1EgressStandard = v1Active && resolveV1EgressDialect(opts.routes, clientUpstreamUrl) === "standard";
     const v1EgressModel = v1Meta !== undefined && typeof v1Meta.model === "string" ? v1Meta.model : undefined;
     const upstreamUrl = v1EgressStandard ? rewriteV1InternalPathToGoogle(clientUpstreamUrl, v1EgressModel) : clientUpstreamUrl;

@@ -278,3 +278,88 @@ test("#9258 C: non-streaming countTokens egresses standard and re-envelopes the 
         upstream.close();
     }
 });
+
+// Review B1: the preflight compression summary is an egress site OUTSIDE
+// forwardCapturedInner. On a standard-egress route it must translate to the
+// /v1beta/models/... endpoint and stay UNENVELOPED, or a long agy session
+// 404s the first time it compresses (modelgo has no /v1internal route).
+test("#9258 D: preflight summary on a standard-egress route translates to /v1beta and stays unwrapped", async () => {
+    const calls: Call[] = [];
+    const summaryReply = "TASK AS OF THIS BLOCK: compressed earlier turns preserving all technical artifacts, file paths, and decisions.";
+    // A standard Google upstream that REJECTS /v1internal: paths with 404 — exactly how
+    // api.modelgo.ai behaves (no /v1internal route; the #9258 404). It serves
+    // /v1beta/models/... with an UNENVELOPED response. Main turns report usage above the
+    // 10K window so the next turn triggers preflight compression.
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            const path = req.url ?? "";
+            calls.push({ path, raw });
+            if (path.startsWith("/v1internal:")) {
+                res.writeHead(404, { "content-type": "application/json" });
+                res.end(JSON.stringify({ error: { code: "unknown_route", message: "no route for POST " + path } }));
+                return;
+            }
+            const parsed = JSON.parse(raw) as Record<string, unknown>;
+            const sysText = JSON.stringify(parsed.systemInstruction ?? "");
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            if (sysText.includes("Write a tier-1 compression summary")) {
+                res.end(sse(gcr(summaryReply)));
+                return;
+            }
+            // Main turn: report usage above the 10_000 window so the next turn triggers preflight.
+            res.end(sse({
+                candidates: [{ index: 0, content: { role: "model", parts: [{ text: "hello from standard google" }] }, finishReason: "STOP" }],
+                usageMetadata: { promptTokenCount: 12_000, candidatesTokenCount: 30, totalTokenCount: 12_030 },
+            }));
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startProxyWith(upstreamPort, "standard");
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    try {
+        const bigContents = () => {
+            const out: { role: string; parts: { text: string }[] }[] = [];
+            for (let i = 0; i < 12; i++) {
+                out.push({ role: i % 2 === 0 ? "user" : "model", parts: [{ text: "Turn " + i + ": " + "detailed payload segment ".repeat(120) }] });
+            }
+            return out;
+        };
+        const reqBody = {
+            ...v1Request({ convId: CONV_ID, tools: true }),
+            request: {
+                contents: bigContents(),
+                systemInstruction: systemInstruction(CONV_ID),
+                generationConfig: { maxOutputTokens: 1024 },
+                sessionId: -3750763034362895579,
+                tools: [],
+            },
+        };
+        // Turn 1 settles the 12_000-token usage baseline (> 10_000 window).
+        const turn1 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", reqBody);
+        assert.equal(turn1.status, 200, "turn 1 must succeed, got HTTP " + turn1.status + ": " + turn1.text.slice(0, 300));
+        // Turn 2 triggers preflight compression on the standard-egress v1internal lane.
+        const turn2 = await drive(proxyPort, upstreamPort, "/v1internal:streamGenerateContent?alt=sse", reqBody);
+        assert.equal(turn2.status, 200, "turn 2 preflight on standard egress must NOT hit the #9258 404, got HTTP " + turn2.status + ": " + turn2.text.slice(0, 400));
+        assert.match(envelopedFrameTexts(ssePayloads(turn2.text)), /hello from standard google/, "turn 2 must complete after the preflight");
+        // The preflight summary call must reach the standard /v1beta/models/... path,
+        // NOT /v1internal: (which 404s on modelgo), and must stay UNENVELOPED.
+        const summaryCalls = calls.filter((c) => c.raw.includes("Write a tier-1 compression summary"));
+        assert.ok(summaryCalls.length >= 1, "expected at least 1 preflight summary call, saw " + summaryCalls.length);
+        for (const sc of summaryCalls) {
+            assert.match(sc.path, /\/v1beta\/models\/gemini-4-argon-high:/, "preflight summary must egress /v1beta/models/..., got " + sc.path);
+            const sumParsed = JSON.parse(sc.raw) as Record<string, unknown>;
+            assert.equal(sumParsed.project, undefined, "standard-egress summary must NOT carry the v1internal envelope (.project)");
+            assert.equal(sumParsed.request, undefined, "standard-egress summary must NOT carry the .request wrapper");
+            assert.ok(Array.isArray(sumParsed.contents), "standard-egress summary must keep top-level contents");
+        }
+    } finally {
+        proxy.close();
+        upstream.close();
+    }
+});
