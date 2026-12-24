@@ -11,6 +11,7 @@ import http from "node:http";
 import { EventEmitter } from "node:events";
 import { Buffer } from "node:buffer";
 import { ensureConfigTemplate, loadOptions } from "./config.js";
+import { configureInlineResidentDefaultCap } from "./knobs.js";
 import { ensureSqliteEngine } from "./storage/engine-bootstrap.js";
 import { recordEngineBootstrap } from "./storage/runtime-status.js";
 import { resolveProxy, resolveProxyDecision } from "./upstream-proxy.js";
@@ -455,6 +456,7 @@ export function _resetInlineEngineForTest(): void {
     enginePromise = undefined;
     failedAt = 0;
     closeWebListener();
+    configureInlineResidentDefaultCap(false);
 }
 
 function closeWebListener(): void {
