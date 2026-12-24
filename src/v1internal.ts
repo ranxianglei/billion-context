@@ -68,6 +68,15 @@ export function wrapV1Internal(inner: Record<string, unknown>, meta: Record<stri
 // is not a `/v1internal:*` endpoint — a standard-Google endpoint cannot be
 // addressed without one, and a silent fallback would ship a request the upstream
 // 404s on (rule 0: fail loud, never paper over).
+//
+// This replaces the WHOLE pathname, so it is exact for origin-root upstreams
+// (api.modelgo.ai, generativelanguage.googleapis.com). Two known limits (both fine
+// for the documented targets, worth a follow-up otherwise): a prefix-mounted gateway
+// (https://gw/proxy/v1internal:…) loses its /proxy prefix; and after the rewrite the
+// in-relay route lookups (resolveCompress / image billing / resign) match the
+// /v1beta/… URL, so a route KEY embedding the /v1internal: path segment stops matching
+// on standard routes — prefer host-level keys (https://api.modelgo.ai), which match
+// before and after the rewrite.
 export function rewriteV1InternalPathToGoogle(url: string, model: string | undefined): string {
     if (model === undefined || model === "") {
         throw new Error('[acp-proxy] v1internalEgress:"standard" requires the request envelope to carry a model — the standard-Google endpoint is addressed as /v1beta/models/{model}:{method}');

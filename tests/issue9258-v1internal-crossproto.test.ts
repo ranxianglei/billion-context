@@ -12,7 +12,7 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
-import { resolveV1EgressDialect } from "../src/config.ts";
+import { resolveV1EgressDialect, parseRouteEntry } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { rewriteV1InternalPathToGoogle } from "../src/v1internal.ts";
@@ -197,6 +197,17 @@ test("#9258 unit: resolveV1EgressDialect defaults to cloudcode and honours the d
         "deepest prefix wins",
     );
     assert.equal(resolveV1EgressDialect({ "https://x.test": { models: {}, v1internalEgress: "standard" } }, undefined), "cloudcode", "no url → cloudcode");
+});
+
+test("#9258 unit: parseRouteEntry accepts cloudcode/standard and rejects anything else loudly", () => {
+    const base = { models: { "m": { context: 128000 } } };
+    assert.equal(parseRouteEntry({ ...base, v1internalEgress: "standard" })?.v1internalEgress, "standard");
+    assert.equal(parseRouteEntry({ ...base, v1internalEgress: "cloudcode" })?.v1internalEgress, "cloudcode");
+    assert.equal(parseRouteEntry(base)?.v1internalEgress, undefined, "absent field stays absent");
+    const bad: Array<[string, unknown]> = [["capitalized", "Standard"], ["abbr", "std"], ["null", null], ["number", 42], ["empty", ""]];
+    for (const [label, value] of bad) {
+        assert.throws(() => parseRouteEntry({ ...base, v1internalEgress: value }), /\[acp-config\] providers\.v1internalEgress/, `malformed v1internalEgress throws (${label})`);
+    }
 });
 
 // ---- e2e: the cross-protocol arm through the real proxy ----
