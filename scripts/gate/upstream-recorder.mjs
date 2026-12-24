@@ -7,7 +7,7 @@
 // internal log caught it), and how context size evolves across turns.
 //
 //   node upstream-recorder.mjs &
-//   env RECORDER_PORT=18099 RECORDER_TARGET=http://127.0.0.1:8199 \
+//   env RECORDER_PORT=18099 RECORDER_TARGET=http://127.0.0.1:8000 \
 //       RECORDER_OUT=/work/plugin-lanes/upstream.jsonl
 //
 // Records one line per request:
@@ -19,7 +19,7 @@ import http from "node:http";
 import { appendFileSync } from "node:fs";
 
 const PORT = Number(process.env.RECORDER_PORT || 18099);
-const TARGET = process.env.RECORDER_TARGET || "http://127.0.0.1:8199";
+const TARGET = process.env.RECORDER_TARGET || "http://127.0.0.1:8000";
 const OUT = process.env.RECORDER_OUT || "/dev/stdout";
 const target = new URL(TARGET);
 // Optional model-based routing for model-switch cells (S2): "m1=url1;m2=url2"
