@@ -1584,11 +1584,13 @@ export function buildFoldDeltaOps(args: {
 
     // U (output order) — emitted ONLY on a real bytes difference
     // (diffEgressView's bytes-equal rule: identical survivors produce no
-    // op at all). diffEgressView's #8841 direction guard can only diverge
-    // here for a LEGACY UNTAGGED res row (no dir tag → rid-bind skipped →
-    // I+D instead of U); every write path stamps a canonical dir tag (#8856),
-    // so a res row in foldSrc always carries dir="res" and the id-resolved
-    // U matches the rid-bind (review B trace).
+    // op at all). This path is direction-safe BY CONSTRUCTION, not by tagging:
+    // updates resolve by row id (resolvePrevRow) and survivors emit no op, so
+    // diffEgressView's #8841 direction guard is never consulted here. (An
+    // earlier revision of this comment claimed "every write path stamps a
+    // canonical dir tag" — false for tool-call res rows, which are exactly
+    // the UNTAGGED res rows (#8856 arguments exemption); the conclusion held
+    // anyway because the delta path never looks at direction. #9276 review B.)
     for (const upd of args.updated) {
         const prevRow = resolvePrevRow(upd.id);
         const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;

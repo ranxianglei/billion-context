@@ -606,6 +606,15 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
             // wedging the ledger); a U carries no msgid now, so there is
             // nothing to contradict.
             // #8841: never bind to an occurrence from a different direction.
+            // #9276: the bindById relaxation (ingressEgressRows / upsertEgressRows)
+            // deliberately does NOT apply here. This guard's only live entries are
+            // reanchor (envelope create — fenced on non-empty ledgers and
+            // force-retired anyway) and fold:true view-diff (no production
+            // caller): the production fold is the id-space delta path
+            // (buildFoldDeltaOps), which resolves updates by row id and never
+            // consults direction. If a future caller revives the view-diff path,
+            // untagged res tool-call rows (derived "req" vs ledger "res") would
+            // churn there — relax at THAT call site, not here.
             const pd = prev[i].direction;
             if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
             // #8841: a fork child never binds a fresh row onto a post-fork-point
