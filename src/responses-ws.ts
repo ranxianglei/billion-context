@@ -9,6 +9,7 @@ import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
+import { stashResponseAnchor, readResponseAnchor } from "./server/responses-thread-anchor.js";
 import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
@@ -174,6 +175,12 @@ function comparable(item: unknown): unknown {
     if (!object(item)) return item;
     const result = { ...item };
     delete result.status;
+    // #9293: `id` (fc_*) is a transport-assigned item identifier, not content. The
+    // server's output items carry it; the client's echo of those items does not. Leaving
+    // it in makes the continuation prefix-proof fail on every turn (#9290), so the delta
+    // could never be proven. Normalize it away: the proof then compares content, matching
+    // the ledger-anchored (threads-style) resid that previous_response_id now carries.
+    delete result.id;
     if (!result.type && typeof result.role === "string") result.type = "message";
     return result;
 }
@@ -286,7 +293,7 @@ export class ResponsesWsHistory {
         return request;
     }
 
-    continuation(request: JsonObject): JsonObject {
+    continuation(request: JsonObject, residOverride?: string): JsonObject {
         const prior = this.checkpoint;
         if (!prior || !Array.isArray(request.input) || !Array.isArray(prior.request.input)) return request;
         const { input: _input, ...fields } = request;
@@ -295,7 +302,9 @@ export class ResponsesWsHistory {
         if (canonical(fields) !== canonical(priorFields)) return request;
         const baseline = [...prior.request.input, ...prior.output];
         if (items.length <= baseline.length || !baseline.every((item, i) => canonical(comparable(item)) === canonical(comparable(items[i])))) return request;
-        return { ...fields, input: items.slice(baseline.length), previous_response_id: prior.id };
+        // #9293: prefer the ledger anchor's resid (persisted source of truth) over the
+        // in-memory checkpoint id; within a process they are the same response id.
+        return { ...fields, input: items.slice(baseline.length), previous_response_id: residOverride ?? prior.id };
     }
 
     current(): Checkpoint | undefined {
@@ -352,11 +361,22 @@ export class ResponsesWsUpstream {
     private history = new ResponsesWsHistory();
     private active?: { fail: (error: Error, reason?: string) => void };
 
-    constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false) {}
+    constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false, private readonly sessionId = "") {}
 
     private resetHistory(reason: string): void {
         this.history.clear();
         this.log("debug", `upstream checkpoint reset reason=${reason}`);
+    }
+
+    // #9293: stash the upstream response id (resid) for the session so the
+    // egress recording path (recordEgressGenerationOrphanEx) stamps it as the
+    // res row's msgid — the ledger-resident chain tail for the responses delta
+    // relay. In-memory conduit only (resid-stash.ts); the persistent record is
+    // the res row's msgid in the ledger, read back by readResponseAnchor.
+    private recordAnchor(completed: unknown): void {
+        if (!this.sessionId || !object(completed)) return;
+        const resid = (completed as { id?: unknown }).id;
+        if (typeof resid === "string" && resid !== "") stashResponseAnchor(this.sessionId, resid);
     }
 
     close(reason = "transport-close"): void {
@@ -482,7 +502,11 @@ export class ResponsesWsUpstream {
             return this.egressHttp(url, options, body, egressTransportFields);
         }
         if (this.active) throw new Error("Responses WebSocket exchange already active");
-        const request = this.history.continuation(body);
+        // #9293: anchor the egress delta on the ledger-persisted response id (resid).
+        // readResponseAnchor returns undefined when no anchor exists yet (first turn /
+        // non-egress session) — continuation() then falls back to the in-memory checkpoint.
+        const anchor = this.sessionId ? readResponseAnchor(this.sessionId) : undefined;
+        const request = this.history.continuation(body, anchor?.resid);
         const connection = this.connectionGeneration;
         const { input: _diagnosticInput, ...settings } = body;
         const settingsHash = cacheDiagnosticHash(canonical({ ...settings, ...egressTransportFields }));
@@ -587,6 +611,10 @@ export class ResponsesWsUpstream {
                         })}`);
                     }
                     const completed = output.observe(frame);
+                    // #9293: capture the upstream response id as soon as it is
+                    // observed so the egress recording path can stamp it onto the
+                    // res row's msgid (the ledger-resident delta chain tail).
+                    this.recordAnchor(completed);
                     if (frame.type === "error" && !settled) {
                         const error = object(frame.error) ? frame.error : {};
                         if (rotateRetry && error.code === "websocket_connection_limit_reached") {
@@ -783,7 +811,14 @@ export class ResponsesWsSession implements WsBridgeSession {
     private busy = false;
 
     constructor(private readonly context: WsBridgeContext) {
-        this.transport = new ResponsesWsUpstream(context.log, undefined, context.instanceId, context.codec.allowStreamFlag === true);
+        // #9293: the conversation id IS the ledger session id. It arrives as the codec's
+        // conversation header on the upgrade request (the same value ws-bridge stamps into
+        // the per-connection log label). Read it here so the transport can persist the
+        // upstream response id (resid) into the egress ledger and anchor the delta on it.
+        const headerName = context.codec.conversationHeader ?? "x-bili-plugin-conversation";
+        const rawSession = context.source.headers[headerName];
+        const sessionId = typeof rawSession === "string" ? rawSession : "";
+        this.transport = new ResponsesWsUpstream(context.log, undefined, context.instanceId, context.codec.allowStreamFlag === true, sessionId);
         context.log("info", "Responses socket connected (ACP request pipeline)");
     }
 

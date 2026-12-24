@@ -27,7 +27,6 @@ import {
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
 import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
 import { executeReadOriginalImage } from "../image-rescale.js";
-import { recordThreadTail } from "../server/thread-tracking.js";
 import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
@@ -2011,24 +2010,11 @@ export async function* runCompressLoop(
             // A recording fault never breaks the response path; foldEarly already
             // logs the loud citation-assertion case itself.
         }
-        // #2701: anthropic Threads — persist every response id observed this
-        // turn (round 1's message_start id first, then one per internal
-        // round) so an inbound continue targeting an id the PROXY itself
-        // consumed gets rewritten to the current tail (see
-        // server/thread-tracking.ts). In `finally` on purpose: an id whose
-        // stream later died mid-parse was still consumed upstream, and this
-        // runs on every exit shape including throws.
-        // #9214: record the tail on BOTH create and continue turns — the relay
-        // lane's next continue references the tail recorded here. Gating on
-        // `threadContinue` alone deadlocked the relay: a CREATE turn never
-        // recorded, so the following CONTINUE had no tail to reference and fell
-        // back to CREATE forever.
-        const threadKind = (requestBody.thread as { type?: unknown } | undefined)?.type;
-        if (threadKind === "create" || threadKind === "continue") {
-            for (const id of adapter.threadResponseIds?.() ?? []) {
-                recordThreadTail(ctx.session, id);
-            }
-        }
+        // #9293: anthropic Threads tail now lives in the LEDGER (res-row msgid).
+        // The adapter stashes each observed response id at message_start
+        // (adapter-anthropic.ts); the egress recording path stamps it as the res
+        // row's msgid; threads-lane resolveThreadsRelay reads the tail back from
+        // the ledger. No session.metadata tail — nothing to persist here.
         if (activeClearTimer) {
             activeClearTimer();
             activeClearTimer = null;
