@@ -20,9 +20,9 @@
  */
 import { getStore } from "../persist.js";
 
-export const SESSION_GATE_EXT_KEY = ["mc", "enabled"].join(":");
+const SESSION_GATE_EXT_KEY = ["mc", "enabled"].join(":");
 
-export type SessionGateFlag =
+type SessionGateFlag =
     | { ok: true; enabled: boolean }
     | { ok: false; error: string };
 
