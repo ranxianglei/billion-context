@@ -31,7 +31,7 @@
  */
 
 import { log as loggerLog } from "../logger.js";
-import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
+import { planIngest, planIngestDelta, planIngestReanchor, explainDeltaMiss, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike, type SnapshotTrust } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, parseKstateConstants, KSTATE_CONSTANTS_KEY } from "./egress-block.ts";
@@ -711,6 +711,7 @@ export class UnifiedShadow {
             // SAME ~3k msgs). Names the path so a spike is attributable
             // (delta fast path vs full fallback) without a profiler.
             const tIngestStart = performance.now();
+            this.deltaNote = this.driftedSessions.has(legacy.id) ? "drift-latched" : "";
             let ingestPath = "delta";
             phase = "ingest-delta";
             // #5677: while drift-latched the sampled digest has PROVEN the
@@ -730,7 +731,9 @@ export class UnifiedShadow {
             if (!deltaApplied) {
                 ingestPath = "full";
                 phase = "plan-ingest";
+                const tFull = performance.now();
                 const plan = planIngest(legacy);
+                this.deltaNote += ` | full plan=${Math.round(performance.now() - tFull)}ms msgs=${plan.messages.length} snap=${legacy.pluginSnapshot?.length ?? 0}`;
                 phase = "ingest-session";
                 // #3285: only a raw-tail plan is the complete log — that is
                 // what lets the full path sweep foreign rows as stale.
@@ -752,7 +755,7 @@ export class UnifiedShadow {
                 // to a checkpoint burst (multi-second tick inside the window)
                 // instead of per-row statement cost — read-only, warn path only.
                 const walSuffix = this.sync.walDiagnosticsSuffix() ?? "";
-                loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms${walSuffix} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (watermark missing/cleared or tail shape changed)`);
+                loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms [${this.deltaNote}]${walSuffix} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (watermark missing/cleared or tail shape changed)`);
             }
             // #3133 sampled verification: ingest integrity is already guarded
             // by the SQLite write path; the read-back digest is a migration
@@ -893,8 +896,12 @@ export class UnifiedShadow {
      *  routes to `false` (→ the caller's full ingest); failures here must
      *  never throw into record(), whose catch counts toward disabling the
      *  shadow — a watermark hiccup is not a storage health problem. */
+    /** Local diagnostic for the slow-ingest line: why the last delta fell back, or what it cost. */
+    private deltaNote = "";
+
     private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean): boolean {
         if (this.sync === null) return false;
+        const miss = (why: string): false => { this.deltaNote = why; return false; };
         try {
             // #3285 (2026-11-21 per-session): prime THIS session's trust
             // before reading the watermark — a foreign-set watermark
@@ -902,12 +909,12 @@ export class UnifiedShadow {
             // stay trusted (idempotent, no second write).
             this.sync.primeIngestTrust(legacy.id);
             const mark = this.sync.ingestWatermark(legacy.id);
-            if (!mark) return false;
+            if (!mark) return miss("no-watermark");
             // The pre-transaction probe is an optimization (skip building a
             // doomed plan); ingestSession re-verifies the boundary inside
             // BEGIN IMMEDIATE, which is the authoritative check.
             const boundary = this.sync.probeIngestBoundary(legacy.id, mark.seq);
-            if (!boundary) return false;
+            if (!boundary) return miss("boundary-row-missing");
             // #3919: the head slot of the trusted prefix rides the same
             // positional assumption as every slot below the boundary — probe
             // its stored identity too so prefix rewrites fail the delta NOW
@@ -917,10 +924,30 @@ export class UnifiedShadow {
             let head: { msgId: string } | undefined;
             if (mark.tailSeqs.length > 1) {
                 const headMsgId = this.sync.headRowMsgId(legacy.id, mark.tailSeqs[0]);
-                if (headMsgId === null) return false;
+                if (headMsgId === null) return miss("head-row-missing");
                 head = { msgId: headMsgId };
             }
-            const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head);
+            // Snapshot-bearing sessions — vouch for the stored
+            // snapshot pointer prefix with the same two probes as the tail.
+            let snapshotTrust: SnapshotTrust | null = null;
+            if (legacy.pluginSnapshot && legacy.pluginSnapshot.length > 0) {
+                const seqs = mark.snapshotSeqs;
+                if (!seqs) return miss("snap-no-pointers");
+                const snapBoundary = this.sync.probeIngestBoundary(legacy.id, seqs[seqs.length - 1]);
+                if (!snapBoundary) return miss("snap-boundary-row-missing");
+                const headMsgId = seqs.length > 1 ? this.sync.headRowMsgId(legacy.id, seqs[0]) : null;
+                if (seqs.length > 1 && headMsgId === null) return miss("snap-head-row-missing");
+                snapshotTrust = { trustedSeqs: seqs, boundary: { msgId: snapBoundary.msgId, contentHash: snapBoundary.contentHash }, headMsgId };
+            }
+            // The primary delta trusts every slot between head and
+            // boundary BY POSITION, which holds only raw→raw. A folded window
+            // replaces messages in place (a 1:1 fold keeps head and boundary
+            // aligned), so any folded side goes to the identity-resolved paths.
+            const incomingFolded = legacy.lastMessagesFolded === true;
+            const positional = !incomingFolded && mark.tailFolded !== true;
+            const t0 = performance.now();
+            const plan = positional ? planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head, snapshotTrust) : null;
+            const planMs = Math.round(performance.now() - t0);
             if (plan) {
                 const applied = this.sync.ingestSession(plan, {
                     trustedSeq: mark.seq,
@@ -928,8 +955,70 @@ export class UnifiedShadow {
                     boundaryHash: boundary.contentHash,
                     trustedTailSeqs: mark.tailSeqs,
                 });
+                this.deltaNote = `${applied ? "" : "store-refused "}+${plan.messages.length} msgs (tail ${legacy.lastMessages?.length ?? 0}/${mark.tailSeqs.length}, snap ${legacy.pluginSnapshot?.length ?? 0}) plan=${planMs}ms store=${Math.round(performance.now() - t0) - planMs}ms`;
                 if (applied) this.stats.deltaIngests++;
                 return applied;
+            }
+            this.deltaNote = positional
+                ? `plan-refused: ${explainDeltaMiss(legacy, mark.tailSeqs.length, boundary, head, hasRawTail, snapshotTrust)}`
+                : `lineage ${mark.tailFolded === true ? "folded" : "raw"}→${incomingFolded ? "folded" : "raw"}`;
+            // A snapshot session alternates folded and raw saves, so
+            // the raw save's stored tail is the folded window and the tail
+            // delta refuses. The raw tail opens with the snapshot (same ids =
+            // same content-derived messages), so anchor at the verified
+            // snapshot pointers instead; rows the folded save interned after
+            // the anchor are reused in-txn (same identity + bytes) or refused.
+            const snap = legacy.pluginSnapshot;
+            const tail = legacy.lastMessages;
+            if (hasRawTail && snapshotTrust && snap && tail && tail.length >= snapshotTrust.trustedSeqs.length) {
+                const sseqs = snapshotTrust.trustedSeqs;
+                const n = sseqs.length;
+                let aligned = true;
+                for (let i = 0; i < n && aligned; i++) aligned = tail[i].id === snap[i].id;
+                if (aligned) {
+                    const t1 = performance.now();
+                    const sp = planIngestDelta(legacy, sseqs[n - 1], sseqs, snapshotTrust.boundary, true, n > 1 && snapshotTrust.headMsgId !== null ? { msgId: snapshotTrust.headMsgId } : undefined, snapshotTrust);
+                    if (sp) {
+                        const applied = this.sync.ingestSession(sp, {
+                            trustedSeq: sseqs[n - 1],
+                            boundaryMsgId: snapshotTrust.boundary.msgId,
+                            boundaryHash: snapshotTrust.boundary.contentHash,
+                            trustedTailSeqs: sseqs,
+                            reuseAfterBoundary: true,
+                        });
+                        this.deltaNote += ` → snapshot-anchored ${applied ? "" : "store-refused "}+${sp.messages.length} msgs ${Math.round(performance.now() - t1)}ms`;
+                        if (applied) this.stats.deltaIngests++;
+                        return applied;
+                    }
+                    this.deltaNote += " → snapshot-anchor plan refused";
+                }
+            }
+            // A raw save on top of a stored folded window anchors at
+            // the raw tail pointers the folded save preserved — the same head and
+            // boundary probes as the raw→raw delta; rows the folded saves
+            // interned after the anchor are reused in-txn or refused.
+            const rseqs = mark.rawTailSeqs;
+            if (hasRawTail && !incomingFolded && rseqs && rseqs.length > 0) {
+                const n = rseqs.length;
+                const rb = this.sync.probeIngestBoundary(legacy.id, rseqs[n - 1]);
+                const rh = n > 1 ? this.sync.headRowMsgId(legacy.id, rseqs[0]) : null;
+                if (rb && (n === 1 || rh !== null)) {
+                    const t2 = performance.now();
+                    const rp = planIngestDelta(legacy, rseqs[n - 1], rseqs, { msgId: rb.msgId, contentHash: rb.contentHash }, true, rh !== null ? { msgId: rh } : undefined, snapshotTrust);
+                    if (rp) {
+                        const applied = this.sync.ingestSession(rp, {
+                            trustedSeq: rseqs[n - 1],
+                            boundaryMsgId: rb.msgId,
+                            boundaryHash: rb.contentHash,
+                            trustedTailSeqs: rseqs,
+                            reuseAfterBoundary: true,
+                        });
+                        this.deltaNote += ` → raw-anchored ${applied ? "" : "store-refused "}+${rp.messages.length} msgs ${Math.round(performance.now() - t2)}ms`;
+                        if (applied) this.stats.deltaIngests++;
+                        return applied;
+                    }
+                    this.deltaNote += " → raw-anchor plan refused";
+                }
             }
             // #7474 window re-anchor: envelope (folded-render) shapes that
             // violate strict-append — the pf-window lane's sliding tail
@@ -938,16 +1027,17 @@ export class UnifiedShadow {
             // gates stay authoritative there); any in-txn doubt returns the
             // caller to the exact full path.
             if (!hasRawTail) {
-                const rp = planIngestReanchor(legacy);
+                const rp = planIngestReanchor(legacy, snapshotTrust);
                 if (rp) {
                     const applied = this.sync.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs });
+                    this.deltaNote += applied ? " → reanchored" : " → reanchor refused";
                     if (applied) this.stats.deltaIngests++;
                     return applied;
                 }
             }
             return false;
-        } catch {
-            return false;
+        } catch (err) {
+            return miss(`threw: ${String(err).slice(0, 120)}`);
         }
     }
 

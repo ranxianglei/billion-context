@@ -511,23 +511,221 @@ test("planner contract (#4182): duplicate-identity tail plans diverge BY DESIGN;
     assert.deepEqual((JSON.parse(delta!.session.tailJson) as { tailSeqs: number[] }).tailSeqs, [0, 1, 2]);
 });
 
-test("watermark: snapshot-bearing sessions stay on the full path", () => {
+test("watermark: snapshot-bearing sessions ride the delta once the stored snapshot prefix is trusted", () => {
     const dir = tmpdir("bili-wm-snapshot-");
     try {
         const { shadow, store } = openShadow(dir);
         try {
-            const snapshot = [msg(0), msg(1)];
-            const tail = [msg(0), msg(1), msg(2)];
+            let snapshot = [msg(0), msg(1)];
+            let tail = [msg(0), msg(1), msg(2)];
             shadow.record(mkLegacy("wm-snap", tail, snapshot));
-            // The full path sets the watermark here too (the fact "seq W backs
-            // the last tail message" holds regardless of snapshot shape), but
-            // it stays INERT: the delta planner refuses snapshot-bearing
-            // sessions, so their saves never ride it.
-            assert.ok(store.ingestWatermark("wm-snap"), "watermark fact is recorded");
-            shadow.record(mkLegacy("wm-snap", [...tail, msg(3)], snapshot));
-            assert.equal(stats(shadow).deltaIngests, 0, "pluginSnapshot present → always full");
-            // The pure planner gate agrees (defense in depth).
-            assert.equal(planIngestDelta(mkLegacy("wm-snap", [...tail, msg(4)], snapshot), 2, [0, 1, 2], { msgId: "h_msg2", contentHash: "x" }, true), null);
+            assert.equal(stats(shadow).deltaIngests, 0, "first save is full");
+            assert.deepEqual(store.ingestWatermark("wm-snap")?.snapshotSeqs, [0, 1], "snapshot pointers are part of the trusted watermark");
+
+            // Pure extension: the snapshot gains msg(2) (already stored, via the
+            // in-txn lookup) and msg(3) (a new tail row, via its placeholder).
+            snapshot = [...snapshot, msg(2), msg(3)];
+            tail = [...tail, msg(3)];
+            ingestSerializations.count = 0;
+            let legacy = mkLegacy("wm-snap", tail, snapshot);
+            shadow.record(legacy);
+            assert.equal(stats(shadow).deltaIngests, 1, "snapshot extension rides the delta");
+            assert.equal(ingestSerializations.count, 5, "tail probe + 1 new + snapshot probe + 2 appended snapshot entries");
+            assertDeltaMatchesFull(store, legacy);
+
+            // A second extension on top of the delta-written pointers.
+            snapshot = [...snapshot, msg(4)];
+            tail = [...tail, msg(4), msg(5)];
+            legacy = mkLegacy("wm-snap", tail, snapshot);
+            shadow.record(legacy);
+            assert.equal(stats(shadow).deltaIngests, 2);
+            assertDeltaMatchesFull(store, legacy);
+
+            // Snapshot entry that is neither a new tail row nor stored → the
+            // in-txn lookup refuses, the exact full path runs (still correct).
+            snapshot = [...snapshot, msg(77)];
+            tail = [...tail, msg(6)];
+            legacy = mkLegacy("wm-snap", tail, snapshot);
+            shadow.record(legacy);
+            assert.equal(stats(shadow).deltaIngests, 2, "unresolvable snapshot entry → full");
+            assertDeltaMatchesFull(store, legacy);
+
+            // Rewritten snapshot head (compression replaced the history) → full.
+            snapshot = [msg(90), ...snapshot.slice(1)];
+            tail = [...tail, msg(7)];
+            legacy = mkLegacy("wm-snap", tail, snapshot);
+            shadow.record(legacy);
+            assert.equal(stats(shadow).deltaIngests, 2, "head rewrite → full");
+            assertDeltaMatchesFull(store, legacy);
+
+            // Shrunk snapshot → full.
+            legacy = mkLegacy("wm-snap", [...tail, msg(8)], snapshot.slice(0, 2));
+            shadow.record(legacy);
+            assert.equal(stats(shadow).deltaIngests, 2, "shrunk snapshot → full");
+            assertDeltaMatchesFull(store, legacy);
+
+            // The pure planner refuses a snapshot session without trust (defense in depth).
+            assert.equal(planIngestDelta(mkLegacy("wm-snap", [...tail, msg(9)], snapshot), 2, [0, 1, 2], { msgId: "h_msg2", contentHash: "x" }, true), null);
+        } finally {
+            shadow.close();
+            store.close();
+        }
+    } finally {
+        rmBestEffort(dir);
+    }
+});
+
+test("watermark: snapshot sessions alternating folded and raw saves stay off the full path", () => {
+    const dir = tmpdir("bili-wm-snap-alt-");
+    try {
+        const { shadow, store } = openShadow(dir);
+        try {
+            const id = "wm-snap-alt";
+            const fold = (k: number): CoreMessage => ({ id: `h_fold${k}`, role: "user", contentType: "text", text: `[fold summary ${k}]` }) as CoreMessage;
+            const range = (a: number, b: number): CoreMessage[] => Array.from({ length: b - a + 1 }, (_, i) => msg(a + i));
+            const folded = (window: CoreMessage[], snap: CoreMessage[]): LegacySessionLike => ({ ...mkLegacy(id, window, snap), lastMessagesFolded: true });
+            const rawSave = (window: CoreMessage[], snap: CoreMessage[], raw: CoreMessage[]): LegacySessionLike => {
+                shadow.record(folded(window, snap), { lastMessages: raw });
+                return mkLegacy(id, raw, snap);
+            };
+
+            // First raw save: the plugin snapshot lags the raw tail by the reply.
+            let legacy = rawSave([fold(0), ...range(3, 4)], range(0, 3), range(0, 4));
+            assert.equal(stats(shadow).deltaIngests, 0, "first save is full");
+
+            // Each turn: folded save (window incl. the new reply), then raw save.
+            let delta = 0;
+            for (const t of [{ f: 1, lo: 3, snapTo: 5, replyTo: 6 }, { f: 2, lo: 5, snapTo: 7, replyTo: 8 }, { f: 2, lo: 6, snapTo: 9, replyTo: 10 }]) {
+                const snap = range(0, t.snapTo);
+                const window = [fold(t.f), ...range(t.lo, t.replyTo)];
+                legacy = folded(window, snap);
+                shadow.record(legacy);
+                assert.equal(stats(shadow).deltaIngests, ++delta, `folded save (fold ${t.f}) re-anchors with snapshot pointers`);
+                assertDeltaMatchesFull(store, legacy);
+
+                legacy = rawSave(window, snap, range(0, t.replyTo));
+                assert.equal(stats(shadow).deltaIngests, ++delta, "raw save anchors at the snapshot pointers and reuses the folded save's rows");
+                assertDeltaMatchesFull(store, legacy);
+            }
+
+            // Raw tail whose head no longer matches the snapshot → exact full path.
+            const snap = range(0, 11);
+            legacy = rawSave([fold(3), ...range(9, 12)], snap, [msg(90), ...range(1, 12)]);
+            assert.equal(stats(shadow).deltaIngests, delta, "misaligned raw tail → full");
+            assertDeltaMatchesFull(store, legacy);
+
+            // Snapshot head rewritten → the folded save refuses to re-anchor.
+            legacy = folded([fold(4), ...range(10, 13)], [msg(91), ...range(1, 12)]);
+            shadow.record(legacy);
+            assert.equal(stats(shadow).deltaIngests, delta, "untrusted snapshot → full");
+            assertDeltaMatchesFull(store, legacy);
+        } finally {
+            shadow.close();
+            store.close();
+        }
+    } finally {
+        rmBestEffort(dir);
+    }
+});
+
+test("watermark: a 1:1 fold never rides the positional delta, in either direction, with or without a snapshot", () => {
+    for (const withSnap of [false, true]) {
+        const dir = tmpdir("bili-wm-fold11-");
+        try {
+            const { shadow, store } = openShadow(dir);
+            try {
+                const id = withSnap ? "f11-snap" : "f11";
+                const S = (a: CoreMessage[]): CoreMessage[] | undefined => (withSnap ? a : undefined);
+                const range = (a: number, b: number): CoreMessage[] => Array.from({ length: b - a + 1 }, (_, i) => msg(a + i));
+                const FOLD = { id: "h_foldA", role: "user", contentType: "text", text: "[summary of m1]" } as CoreMessage;
+                const ids = (a: CoreMessage[] | undefined): string[] => (a ?? []).map((m) => m.id);
+                // raw save, then a folded save whose window keeps head and boundary aligned
+                shadow.record(mkLegacy(id, range(0, 3), S(range(0, 2))), { lastMessages: range(0, 3) });
+                let legacy: LegacySessionLike = { ...mkLegacy(id, [msg(0), FOLD, ...range(2, 4)], S(range(0, 3))), lastMessagesFolded: true };
+                shadow.record(legacy);
+                assert.deepEqual(ids(view(store, id).lastMessages), ids(legacy.lastMessages), `${id}: raw→folded stores the folded window`);
+                assertDeltaMatchesFull(store, legacy);
+                // raw save on top of the stored folded window
+                shadow.record({ ...mkLegacy(id, [msg(0), FOLD, ...range(2, 5)], S(range(0, 4))), lastMessagesFolded: true }, { lastMessages: range(0, 5) });
+                legacy = mkLegacy(id, range(0, 5), S(range(0, 4)));
+                assert.deepEqual(ids(view(store, id).lastMessages), ids(range(0, 5)), `${id}: folded→raw stores the raw tail`);
+                assertDeltaMatchesFull(store, legacy);
+            } finally {
+                shadow.close();
+                store.close();
+            }
+        } finally {
+            rmBestEffort(dir);
+        }
+    }
+});
+
+test("watermark: non-snapshot sessions alternating folded and raw saves anchor at the preserved raw pointers", () => {
+    const dir = tmpdir("bili-wm-raw-alt-");
+    try {
+        const { shadow, store } = openShadow(dir);
+        try {
+            const id = "wm-raw-alt";
+            const fold = (k: number): CoreMessage => ({ id: `h_fold${k}`, role: "user", contentType: "text", text: `[fold summary ${k}]` }) as CoreMessage;
+            const range = (a: number, b: number): CoreMessage[] => Array.from({ length: b - a + 1 }, (_, i) => msg(a + i));
+            const ids = (a: CoreMessage[] | undefined): string[] => (a ?? []).map((m) => m.id);
+            const folded = (window: CoreMessage[]): LegacySessionLike => ({ ...mkLegacy(id, window), lastMessagesFolded: true });
+            const rawSave = (window: CoreMessage[], raw: CoreMessage[]): LegacySessionLike => {
+                shadow.record(folded(window), { lastMessages: raw });
+                return mkLegacy(id, raw);
+            };
+            let legacy = rawSave([fold(0), ...range(3, 4)], range(0, 4));
+            assert.equal(stats(shadow).deltaIngests, 0, "first save is full");
+            let delta = 0;
+            for (const t of [{ f: 1, lo: 3, to: 6 }, { f: 2, lo: 5, to: 8 }, { f: 2, lo: 6, to: 10 }]) {
+                const window = [fold(t.f), ...range(t.lo, t.to)];
+                legacy = folded(window);
+                shadow.record(legacy);
+                assert.equal(stats(shadow).deltaIngests, ++delta, `folded save (fold ${t.f}) re-anchors`);
+                // (no full re-ingest here: it would rewrite tail_json and drop the preserved raw pointers)
+                assert.deepEqual(view(store, id).lastMessages, window);
+                legacy = rawSave(window, range(0, t.to));
+                assert.equal(stats(shadow).deltaIngests, ++delta, "raw save anchors at the preserved raw pointers");
+                assert.deepEqual(ids(view(store, id).lastMessages), ids(range(0, t.to)));
+                assertDeltaMatchesFull(store, legacy);
+            }
+            // Two folded saves in a row carry the raw pointers forward.
+            legacy = folded([fold(3), ...range(9, 11)]);
+            shadow.record(legacy);
+            legacy = folded([fold(3), ...range(9, 12)]);
+            shadow.record(legacy);
+            delta += 2;
+            assert.equal(stats(shadow).deltaIngests, delta);
+            assert.deepEqual(view(store, id).lastMessages, legacy.lastMessages);
+            legacy = rawSave([fold(3), ...range(9, 12)], range(0, 12));
+            assert.equal(stats(shadow).deltaIngests, ++delta, "raw pointers survive consecutive folded saves");
+            assert.deepEqual(ids(view(store, id).lastMessages), ids(range(0, 12)));
+            assertDeltaMatchesFull(store, legacy);
+            // A full raw save sweeps (retires) the fold summary; the next folded
+            // window still shows it — the re-anchor reactivates it in place.
+            legacy = folded([fold(5), ...range(10, 12)]);
+            shadow.record(legacy);
+            delta++;
+            store.clearIngestWatermark(id);
+            legacy = rawSave([fold(5), ...range(10, 12)], range(0, 12));
+            assert.equal(stats(shadow).deltaIngests, delta, "cleared watermark → full raw save (sweeps the fold row)");
+            assert.ok(store.getMessages(id).every((m) => m.msgId !== "h_fold5"), "the sweep retired the fold summary");
+            legacy = folded([fold(5), ...range(10, 13)]);
+            shadow.record(legacy);
+            assert.equal(stats(shadow).deltaIngests, ++delta, "retired fold summary reactivates in the re-anchor");
+            assert.deepEqual(view(store, id).lastMessages, legacy.lastMessages);
+            legacy = rawSave([fold(5), ...range(10, 13)], range(0, 13));
+            assert.equal(stats(shadow).deltaIngests, ++delta, "and the next raw save anchors again");
+            assert.deepEqual(ids(view(store, id).lastMessages), ids(range(0, 13)));
+            assertDeltaMatchesFull(store, legacy);
+            // A rewritten raw head never rides the raw anchor.
+            legacy = folded([fold(4), ...range(11, 13)]);
+            shadow.record(legacy);
+            delta++;
+            legacy = rawSave([fold(4), ...range(11, 13)], [msg(90), ...range(1, 13)]);
+            assert.equal(stats(shadow).deltaIngests, delta, "misaligned raw tail → full");
+            assert.deepEqual(ids(view(store, id).lastMessages), ids([msg(90), ...range(1, 13)]));
+            assertDeltaMatchesFull(store, legacy);
         } finally {
             shadow.close();
             store.close();

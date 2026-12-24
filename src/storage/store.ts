@@ -456,6 +456,15 @@ export interface IngestSessionInput {
      *  keeps only the bounded fields; rows are upserted on change and a row
      *  for a field that becomes undefined is dropped (bounded ≤ 9). */
     stateFields?: Record<string, string>;
+    /** Delta plans of snapshot-bearing sessions (see
+     *  planIngestDelta). The plan's tailJson.pluginSnapshotSeqs is the
+     *  trusted prefix + one entry per appended snapshot message: a delta
+     *  placeholder seq (renumbered with the new rows) or -1, resolved here by
+     *  an indexed identity lookup of `lookups[i]`. */
+    snapshotDelta?: {
+        trustedSeqs: number[];
+        lookups: Map<number, { msgId: string; identity: string; contentHash: string }>;
+    };
 }
 
 /** Extension-namespace guards (#3069): keys/namespaces are non-empty
@@ -1641,7 +1650,7 @@ export class UnifiedStore {
 
     ingestSession(
         input: IngestSessionInput,
-        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
+        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[]; reuseAfterBoundary?: boolean },
         opts?: { completeLog?: boolean; envelopeImport?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
@@ -1684,7 +1693,7 @@ export class UnifiedStore {
                 // came from).
                 const storedTailRow = this.db.prepare("SELECT tail_json FROM sessions WHERE session_id = ?").get(s.sessionId) as { tail_json: string } | undefined;
                 if (!storedTailRow) return false;
-                const tail = JSON.parse(storedTailRow.tail_json) as { tailSeqs?: number[] | null };
+                const tail = JSON.parse(storedTailRow.tail_json) as { tailSeqs?: number[] | null; tailFolded?: boolean; rawTailSeqs?: number[] };
                 const trusted = reanchor.trustedTailSeqs;
                 if (
                     !Array.isArray(tail.tailSeqs) ||
@@ -1699,6 +1708,7 @@ export class UnifiedStore {
                     "SELECT seq, content_hash, retired_at, ref FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?",
                 );
                 const mapped: { m: MessageRow; abs: number }[] = [];
+                const reactivate: number[] = [];
                 let anchored = 0;
                 for (const m of input.messages) {
                     if (!m.contentHash) return false;
@@ -1706,15 +1716,17 @@ export class UnifiedStore {
                         | { seq: number; content_hash: string; retired_at: number | null; ref: string | null }
                         | undefined;
                     if (row) {
-                        // A tombstoned row is the #4390 rewind-redo case —
-                        // the full path reactivates it in place; a pointer
-                        // at a retired seq would drop the row from the view.
-                        if (row.retired_at !== null) return false;
                         // #4793: stable identity + changed bytes is the
                         // repair case — only the full path adopts fresher
                         // bytes at the same seq. Never keep the stale
                         // generation silently.
                         if (row.content_hash !== m.contentHash) return false;
+                        // A tombstone with the same bytes (#4390;
+                        // a full raw save's sweep retires the fold summaries
+                        // the next folded window still shows) reactivates in
+                        // place, as the full path does for a presented row —
+                        // refusing kept alternating sessions on the full path.
+                        if (row.retired_at !== null) reactivate.push(row.seq);
                         // #6947: minted-ref backfill at first join (the
                         // IS NULL re-check keeps it idempotent).
                         if (m.ref !== null && m.ref !== "BLOCKED" && m.refNum !== null && row.ref === null) {
@@ -1740,7 +1752,29 @@ export class UnifiedStore {
                 // is stale for a folded save and would drift the replay header
                 // (#7474 reanchor must be byte-identical to the full path).
                 const planTail = JSON.parse(s.tailJson) as Record<string, unknown>;
-                s.tailJson = JSON.stringify({ ...planTail, tailSeqs: mapped.map((x) => x.abs) });
+                // A snapshot-bearing window (folded save) carries
+                // placeholder snapshot pointers — resolve them in this txn or
+                // refuse; never persist a placeholder.
+                let snapshotSeqs: number[] | undefined;
+                if (input.snapshotDelta) {
+                    const resolved = this.resolveSnapshotPointers(s.sessionId, planTail.pluginSnapshotSeqs, input.snapshotDelta, (v) => mapped[v - 1]?.abs);
+                    if (resolved === null) return false;
+                    snapshotSeqs = resolved;
+                } else if (Array.isArray(planTail.pluginSnapshotSeqs) && planTail.pluginSnapshotSeqs.length > 0) {
+                    return false;
+                }
+                // Past every refusal: reactivate (the insert loop restores media mappings, #4506).
+                for (const seq of reactivate) this.db.prepare("UPDATE messages SET retired_at = NULL WHERE session_id = ? AND seq = ?").run(s.sessionId, seq);
+                // While the stored tail is a folded window, keep the
+                // last raw tail's pointers so the next raw save can anchor there
+                // (raw→raw positional trust) instead of the O(history) full path.
+                const rawTailSeqs = planTail.tailFolded !== true ? undefined : tail.tailFolded === true ? (Array.isArray(tail.rawTailSeqs) ? tail.rawTailSeqs : undefined) : tail.tailSeqs ?? undefined;
+                s.tailJson = JSON.stringify({
+                    ...planTail,
+                    ...(snapshotSeqs !== undefined ? { pluginSnapshotSeqs: snapshotSeqs } : {}),
+                    tailSeqs: mapped.map((x) => x.abs),
+                    ...(rawTailSeqs !== undefined ? { rawTailSeqs } : {}),
+                });
                 watermark = mapped[mapped.length - 1].abs;
             } else if (delta) {
                 const probe = this.probeIngestBoundary(s.sessionId, delta.trustedSeq);
@@ -1754,15 +1788,15 @@ export class UnifiedStore {
                 // at nothing and the read view would drop it. One indexed
                 // probe per NEW message; any hit → full ingest instead.
                 const existingIdentity = this.db.prepare(
-                    "SELECT 1 FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?",
+                    "SELECT seq, content_hash, retired_at, ref FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?",
                 );
-                for (const m of input.messages) {
-                    if (!m.contentHash) return false;
-                    // #4390: join on identity (position-independent). Retired
-                    // rows count as existing — a rewind-redo falls back to the
-                    // full path, which reactivates the tombstone in place.
-                    if (existingIdentity.get(s.sessionId, m.msgId, m.identity ?? identityOfStoredContent(m.content))) return false;
-                }
+                // A snapshot-anchored raw delta (folded saves in
+                // between interned the newest rows) may REUSE a row that was
+                // written after the anchor — same bytes, live, not already in
+                // the trusted prefix, used once. Any other hit → full path.
+                const trustedSet = delta.reuseAfterBoundary === true ? new Set(delta.trustedTailSeqs) : null;
+                const reused = new Set<number>();
+                const refBackfill: { ref: string; refNum: number; seq: number }[] = [];
                 // Placeholder→absolute renumber: the plan emitted
                 // watermark+1.. under the aligned assumption; anchoring at
                 // the CURRENT max(seq)+1 (re-read inside this transaction)
@@ -1770,7 +1804,25 @@ export class UnifiedStore {
                 // identical to the full path's nextSeq discipline, and it
                 // keeps the delta valid even when a fold left rows above
                 // the trusted tip.
-                messages = input.messages.map((m, i) => ({ ...m, seq: probe.maxSeq + 1 + i }));
+                let nextSeq = probe.maxSeq;
+                messages = [];
+                for (const m of input.messages) {
+                    if (!m.contentHash) return false;
+                    // #4390: join on identity (position-independent). Retired
+                    // rows count as existing — a rewind-redo falls back to the
+                    // full path, which reactivates the tombstone in place.
+                    const row = existingIdentity.get(s.sessionId, m.msgId, m.identity ?? identityOfStoredContent(m.content)) as
+                        | { seq: number; content_hash: string; retired_at: number | null; ref: string | null }
+                        | undefined;
+                    if (row) {
+                        if (trustedSet === null || row.seq <= delta.trustedSeq || row.retired_at !== null || row.content_hash !== m.contentHash || trustedSet.has(row.seq) || reused.has(row.seq)) return false;
+                        reused.add(row.seq);
+                        if (m.ref !== null && m.ref !== "BLOCKED" && m.refNum !== null && row.ref === null) refBackfill.push({ ref: m.ref, refNum: m.refNum, seq: row.seq });
+                        messages.push({ ...m, seq: row.seq });
+                    } else {
+                        messages.push({ ...m, seq: ++nextSeq });
+                    }
+                }
                 const tail = JSON.parse(s.tailJson) as { tailSeqs?: number[] | null };
                 // Defense: the plan's tailSeqs prefix must be exactly the
                 // trusted prefix the watermark read produced (same-tick by
@@ -1780,8 +1832,23 @@ export class UnifiedStore {
                     tail.tailSeqs.length === delta.trustedTailSeqs.length + input.messages.length &&
                     delta.trustedTailSeqs.every((v, i) => tail.tailSeqs?.[i] === v);
                 if (!prefixOk) return false;
+                let snapshotSeqs: number[] | undefined;
+                if (input.snapshotDelta) {
+                    // Snapshot-bearing sessions — appended pointers are
+                    // this delta's rows (placeholder → its absolute seq) or live
+                    // rows with the same identity AND bytes; any doubt → full.
+                    const base = delta.trustedSeq + 1;
+                    const resolved = this.resolveSnapshotPointers(s.sessionId, (tail as { pluginSnapshotSeqs?: unknown }).pluginSnapshotSeqs, input.snapshotDelta, (v) => messages[v - base]?.seq);
+                    if (resolved === null) return false;
+                    snapshotSeqs = resolved;
+                }
+                // #6947-style minted-ref backfill on reused rows (IS NULL keeps it idempotent).
+                for (const b of refBackfill) {
+                    this.db.prepare("UPDATE messages SET ref = ?, ref_num = ? WHERE session_id = ? AND seq = ? AND ref IS NULL").run(b.ref, b.refNum, s.sessionId, b.seq);
+                }
                 s.tailJson = JSON.stringify({
                     ...tail,
+                    ...(snapshotSeqs !== undefined ? { pluginSnapshotSeqs: snapshotSeqs } : {}),
                     tailSeqs: [...delta.trustedTailSeqs, ...messages.map((m) => m.seq)],
                 });
                 watermark = messages.length > 0 ? messages[messages.length - 1].seq : delta.trustedSeq;
@@ -3472,23 +3539,69 @@ export class UnifiedStore {
         return { messages, watermark };
     }
 
+    /** Resolve a plan's snapshot pointer list inside the ingest
+     *  transaction. The stored list must still be exactly the trusted prefix
+     *  (re-read under BEGIN IMMEDIATE) and the plan must carry it verbatim;
+     *  appended placeholders map through `placeholderSeq`, -1 entries resolve
+     *  to a live row with the same identity AND bytes. null = refuse. */
+    private resolveSnapshotPointers(
+        sessionId: string,
+        planned: unknown,
+        sd: NonNullable<IngestSessionInput["snapshotDelta"]>,
+        placeholderSeq: (v: number) => number | undefined,
+    ): number[] | null {
+        const storedRow = this.db.prepare("SELECT tail_json FROM sessions WHERE session_id = ?").get(sessionId) as { tail_json: string } | undefined;
+        const stored = storedRow ? (JSON.parse(storedRow.tail_json) as { pluginSnapshotSeqs?: number[] | null }).pluginSnapshotSeqs : undefined;
+        const n = sd.trustedSeqs.length;
+        if (
+            !Array.isArray(stored) || stored.length !== n || !sd.trustedSeqs.every((v, i) => stored[i] === v) ||
+            !Array.isArray(planned) || planned.length < n || !sd.trustedSeqs.every((v, i) => planned[i] === v)
+        ) {
+            return null;
+        }
+        const resolve = this.db.prepare("SELECT seq, content_hash, retired_at FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?");
+        const out = planned.slice(0, n) as number[];
+        for (let i = n; i < planned.length; i++) {
+            const v = planned[i] as number;
+            if (v >= 0) {
+                const seq = placeholderSeq(v);
+                if (seq === undefined) return null;
+                out.push(seq);
+                continue;
+            }
+            const lk = sd.lookups.get(i);
+            if (!lk) return null;
+            const hit = resolve.get(sessionId, lk.msgId, lk.identity) as { seq: number; content_hash: string; retired_at: number | null } | undefined;
+            if (!hit || hit.retired_at !== null || hit.content_hash !== lk.contentHash) return null;
+            out.push(hit.seq);
+        }
+        return out;
+    }
+
     /** #3133: the session's ingest watermark — the absolute seq backing the
      *  LAST message of the tail as ingested by the most recent save, plus
      *  that save's trusted tailSeqs (same transaction wrote both). NULL (or
      *  a shape that disagrees with tail_json — foreign write, partial
      *  upgrade) means "no trusted prefix": the next save runs the full
      *  ingest. Point read on the sessions PK. */
-    ingestWatermark(sessionId: string): { seq: number; tailSeqs: number[] } | null {
+    ingestWatermark(sessionId: string): { seq: number; tailSeqs: number[]; snapshotSeqs?: number[]; tailFolded?: boolean; rawTailSeqs?: number[] } | null {
         const row = this.db
             .prepare("SELECT last_ingested_seq, tail_json FROM sessions WHERE session_id = ?")
             .get(sessionId) as { last_ingested_seq: number | null; tail_json: string } | undefined;
         if (!row) return null;
         const seq = row.last_ingested_seq;
         if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) return null;
-        const tail = JSON.parse(row.tail_json) as { tailSeqs?: number[] | null };
+        const tail = JSON.parse(row.tail_json) as { tailSeqs?: number[] | null; pluginSnapshotSeqs?: number[] | null; tailFolded?: boolean; rawTailSeqs?: number[] };
         const seqs = tail.tailSeqs;
         if (!Array.isArray(seqs) || seqs.length === 0 || seqs[seqs.length - 1] !== seq) return null;
-        return { seq, tailSeqs: seqs };
+        // Which lineage (folded window vs raw tail) the stored pointers describe.
+        const raw = tail.rawTailSeqs;
+        const rawOk = Array.isArray(raw) && raw.length > 0 && raw.every((v) => Number.isSafeInteger(v) && v >= 0);
+        const folded = tail.tailFolded === true ? { tailFolded: true, ...(rawOk ? { rawTailSeqs: raw } : {}) } : {};
+        const snap = tail.pluginSnapshotSeqs;
+        // The snapshot pointer prefix a snapshot-bearing delta trusts.
+        if (Array.isArray(snap) && snap.length > 0 && snap.every((v) => Number.isSafeInteger(v) && v >= 0)) return { seq, tailSeqs: seqs, snapshotSeqs: snap, ...folded };
+        return { seq, tailSeqs: seqs, ...folded };
     }
 
     /** #3756 snapshot render: the sessions row's tail_json view — the seq
