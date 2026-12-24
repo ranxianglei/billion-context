@@ -191,7 +191,11 @@ const blockState = bili.prepare("SELECT block_id, pos, op_seq, flow_op_seq FROM 
 
 const flowI = flowRows.filter((r) => r.row_type === "I");
 const dRows = flowRows.filter((r) => r.row_type === "D");
-const sysSentinel = (r) => r.msgid === "egress-system";
+// #9013: U rows carry no msgid by design — identity is the rid, and the
+// system row is the sentinel rid 0. A system-row U (cache-anchor refresh) must
+// be recognised as the system row, so key the sentinel on rid 0 too (U rows
+// never carry the msgid constant, so the old check misclassified every system U).
+const sysSentinel = (r) => r.msgid === "egress-system" || r.rid === 0;
 
 // Kernel-minted carrier msgids — never host identity, never in the host ledger:
 // the fold's acp_summary_<blockId> summary carrier AND the Responses ordering
