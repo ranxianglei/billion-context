@@ -30,7 +30,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { diffEgressView, upsertEgressRows, egressAppendTurn, egressStateRead, egressStateView, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
 import {
-    recordEgressTurn,
+    recordEgressTurnDelta,
     EgressInvariantFaultError,
     type EgressOpLogStore,
     type EgressSourceMsg,
@@ -179,7 +179,7 @@ test("#9013 armed lane: content drift on a bound non-system row is rejected BY R
     const sid = "s-9013-armed";
     try {
         const turn = (msgs: EgressSourceMsg[], systemText: string | undefined, armed: boolean) =>
-            recordEgressTurn({
+            recordEgressTurnDelta({
                 store: H.store,
                 sessionId: sid,
                 prev: H.store.egressStateView(sid),
@@ -216,7 +216,7 @@ test("#9013 armed lane: an id-only remint on a bound row is EXEMPT (isIdRemintU)
     const sid = "s-9013-armed-fork";
     try {
         const turn = (msgs: EgressSourceMsg[], systemText: string | undefined, armed: boolean) =>
-            recordEgressTurn({
+            recordEgressTurnDelta({
                 store: H.store,
                 sessionId: sid,
                 prev: H.store.egressStateView(sid),
