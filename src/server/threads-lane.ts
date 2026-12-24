@@ -34,3 +34,10 @@ export function threadsBetaToDecline(parsed: unknown, betaHeader: string | strin
     const raw = Array.isArray(betaHeader) ? betaHeader.join(",") : betaHeader ?? "";
     return raw.split(",").map((s) => s.trim()).find((s) => s.startsWith("message-threads-"));
 }
+
+// Fold-guard flag key (#9214 M1): when a fold retires the ledger base, the
+// next threads turn must re-anchor (CREATE) instead of continuing the stale
+// upstream thread. The flag is stamped by the fold writer (plugin.ts) and
+// cleared by the egress commit seam (handoff-response.ts) after a successful
+// CREATE turn lands.
+export const THREADS_REANCHOR_KEY = "threads:reanchorPending";

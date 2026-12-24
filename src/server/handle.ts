@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
-import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
+import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, extractSystem, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
@@ -50,7 +50,7 @@ import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../p
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
-import { threadsBetaToDecline } from "./threads-lane.js";
+import { isThreadsBody, threadsBetaToDecline } from "./threads-lane.js";
 import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
@@ -79,7 +79,7 @@ import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { DeltaReanchorError } from "./fastpath.js";
 import { synthesizeTopLevel } from "./fastpath-scan.js";
-import { probeIncrResend, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { materializeDeferredBody, prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
@@ -1057,6 +1057,21 @@ async function handleRequest(
                 parsed = null;
             }
         }
+        // #9214: an Anthropic threads-continue carries ONLY the turn's delta
+        // (the upstream holds the thread history). It has no <bili-anchor> tag,
+        // so the ACP incremental probe above misses it. Detect it here and route
+        // it to the threads assembly path (seed = the whole ledger, tail = the
+        // delta), so the seam / kernel / record legs reuse the same incremental
+        // machinery as an ACP resend. A threads-CREATE is the full history and
+        // falls through to the normal full parse (no hit).
+        if (
+            protocol !== null && protocol === "anthropic" && !bodyParseDeferred &&
+            parsed !== null && isThreadsBody(parsed) &&
+            (parsed as { thread?: { type?: string } }).thread?.type === "continue"
+        ) {
+            const anth = parsed as AnthropicRequestBody;
+            incrHit = threadsProbeHit(((anth.messages ?? []) as unknown[]), extractSystem(anth.system) ?? "", protocol);
+        }
         }
     } else if (streamed) {
         // protocol resolved null (unknown wire) or the body is empty: the request
@@ -1079,7 +1094,11 @@ async function handleRequest(
     // as the deferred override.
     let incrComparable: boolean | undefined;
     if (incrHit !== undefined) {
-        try {
+        if (incrHit.threads !== undefined) {
+            // #9214: a threads delta IS the parsed messages array — there are no
+            // wire spans to slice.
+            incrComparable = comparableHistory(incrHit.threads.deltaMessages as unknown[]);
+        } else try {
             const deltaEls: unknown[] = [];
             for (const span of incrHit.elementSpans.slice(incrHit.anchorIndex + 1)) {
                 deltaEls.push(JSON.parse(incrHit.body.sliceText(span.start, span.end)));

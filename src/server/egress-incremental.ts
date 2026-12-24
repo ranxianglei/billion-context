@@ -211,6 +211,13 @@ export interface IncrProbeHit {
      *  anthropic/responses keep their live system in their own prepare leg and
      *  ignore this. */
     readonly bodySystemText: string;
+    /** #9214: Claude Code threads CONTINUE marker. A threads body carries NO
+     *  <bili-anchor> (the client never echoes bili's anchor), so the anchor
+     *  fields above are dummies and assembleThreadsView ignores them. The tail
+     *  is `deltaMessages` (the client's incremental messages, verbatim wire) and
+     *  the seed is the ENTIRE ledger. Present only on a threads hit built by
+     *  threadsProbeHit. */
+    readonly threads?: { readonly deltaMessages: readonly unknown[]; readonly systemText: string };
 }
 
 /** The synthetic top-level body the probe hands back in place of a full
@@ -219,6 +226,27 @@ export interface IncrProbeHit {
 export interface IncrProbeResult {
     readonly hit: IncrProbeHit;
     readonly synth: Record<string, unknown>;
+}
+
+/** #9214: build the probe hit for a Claude Code threads CONTINUE. Unlike the
+ *  anchor path, the threads body is already fully parsed by the caller (handle
+ *  .ts) — there is no span-slicing and no synth body, so the delta is handed
+ *  over verbatim and the anchor fields are dummies that assembleThreadsView
+ *  ignores. `systemText` is the body's current system prompt (the continue body
+ *  may omit it; the ledger system row is authoritative on the egress plane). */
+export function threadsProbeHit(deltaMessages: readonly unknown[], systemText: string, protocol: WireProtocol): IncrProbeHit {
+    return {
+        anchorRid: 0,
+        anchorIndex: -1,
+        total: deltaMessages.length,
+        arrayKey: incrArrayKey(protocol),
+        elementSpans: [],
+        body: legacyIncrBodySource(""),
+        imageProbeHit: false,
+        protocol,
+        bodySystemText: systemText,
+        threads: { deltaMessages, systemText },
+    };
 }
 
 /** Coarse gate inputs the caller (handle) resolves; the probe itself stays
@@ -861,6 +889,66 @@ export function assembleIncrementalView(opts: {
     };
 }
 
+/** #9214: assemble a Claude Code threads CONTINUE view. A threads body carries
+ *  NO <bili-anchor> (the client never echoes bili's anchor), so there is no
+ *  anchor to validate and no staleness check — the seed is the ENTIRE ledger
+ *  (rebuilt as-is) and the tail is the client's delta messages, verbatim. This
+ *  mirrors assembleIncrementalView's rekey so the tail rides converted.msgs
+ *  cleanly; the only structural difference is the seed source (whole ledger vs
+ *  ledger-prefix-up-to-anchor) and the absence of anchor validation.
+ *
+ *  An EMPTY ledger seeds to [] (a cold-start / forked-child continue): the
+ *  assembled core is then just the delta, which the record leg bootstraps — the
+ *  same bootstrap ruling as the anchor path's empty-ledger guard, reached here
+ *  without the anchor machinery. */
+function assembleThreadsView(opts: {
+    readonly hit: IncrProbeHit;
+    readonly st: EgressOpLogStore;
+    readonly sessionId: string;
+    readonly log: (level: string, msg: string) => void;
+}): IncrAssembledView {
+    const { hit, st, sessionId, log } = opts;
+    const threads = hit.threads;
+    if (threads === undefined) {
+        throw new IncrementalResendError("threads view: hit carries no threads payload");
+    }
+    let view: EgressViewRow[];
+    try {
+        view = st.egressStateView(sessionId);
+    } catch (err) {
+        // #9130: a full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
+        throw err;
+    }
+    const seed = rebuildCoreFromLog(view) ?? [];
+    const conv = convertTail(hit.protocol, threads.deltaMessages as unknown[]);
+    if (conv === null) {
+        throw new IncrementalResendError("threads view: the delta tail did not convert into usable core messages");
+    }
+    if (conv.systemText !== "") {
+        // anthropic's Flat carries no systemText from the messages array; a
+        // non-empty value means a system core rode in the delta (mis-placed).
+        throw new IncrementalResendError("threads view: the delta carried system content — a threads delta must be messages only");
+    }
+    // k = the seed's CORE count. A threads delta is the WHOLE messages array (no
+    // leading system/developer element is hoisted out of it — the system rides a
+    // top-level field, handled separately), so the wire-element count and the core
+    // count diverge only by anthropic multi-core elements (tool_use blocks), which
+    // makes k slightly OVER-offset the tail. Over-offsetting leaves harmless gaps
+    // in wireIndex; under-offsetting would collide with the seed, so this is the
+    // safe direction (contrast assembleIncrementalView, where k must be exact).
+    const rekeyed = rekeyWindowCores(conv.msgs, seed.length, seed);
+    log("debug", `[threads] session ${sessionId} assembled ${seed.length}-row ledger seed + ${threads.deltaMessages.length}-element delta`);
+    return {
+        core: [...seed, ...rekeyed],
+        seed,
+        systemText: threads.systemText,
+        tailArray: threads.deltaMessages as unknown[],
+        tailCount: threads.deltaMessages.length,
+        seedCount: seed.length,
+    };
+}
+
 
 /**
  * Lane-side entry: assemble the incremental view for a probe hit. Returns
@@ -914,6 +1002,13 @@ export function tryAssembleIncrView(opts: {
     // assembling it from the session ledger would be wrong, so its full-parse skip
     // is preserved (when the body is not discarded; a discarded body re-assembles).
     if (internalFallback && incrHit.body.discardedBody !== true) return undefined;
+    // #9214: a Claude Code threads CONTINUE carries no <bili-anchor>. Its tail is
+    // the client's delta and its seed is the ENTIRE ledger, so it bypasses the
+    // anchor / staleness / empty-ledger guards entirely and assembles directly.
+    // An empty ledger seeds to [] (bootstrap), which assembleThreadsView handles.
+    if (incrHit.threads !== undefined) {
+        return assembleThreadsView({ hit: incrHit, st, sessionId, log });
+    }
     // #9006 W1 bootstrap guard: an EMPTY ledger means there is no prior turn to
     // assemble against — a cold-start, or a forked child that inherited the
     // parent's history (and its anchors) on its FIRST turn. The probe can fire
