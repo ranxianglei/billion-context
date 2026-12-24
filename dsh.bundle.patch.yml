@@ -31,9 +31,14 @@
 # no outcome except failure, and dsh reports that failure as "Compaction could
 # not produce a useful summary", which blames the model for a policy refusal.
 # Stand it down with the same static semantics as the `auto: false` row above
-# (a kill-switched bili-native does not bring it back either). To get the
-# command back, set `disabled: false` for this id in the profile's own
-# cordis.patch.yml — be aware every invocation is still refused at the wire.
+# (a kill-switched bili-native does not bring it back either). This static row
+# is env-blind — it always stands the command down. The LAUNCHER overlay
+# (writeDshAcpPatch) is env-aware: BILI_DSH_NATIVE_COMPACTION=1 drops this row
+# so the host command stays mounted and its explicit summarize call reaches the
+# provider through the guard. For a bundle-install profile (this file is the
+# carrier, no launcher overlay), set `disabled: false` for this id in the
+# profile's own cordis.patch.yml AND set BILI_DSH_NATIVE_COMPACTION=1 — without
+# the env, every invocation is still refused at the wire.
 # Keep in sync with the launcher overlay (writeDshAcpPatch).
 - id: command-compact
   disabled: true

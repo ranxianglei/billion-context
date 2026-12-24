@@ -36,15 +36,15 @@
 //      hosts degrade to the pre-#2604 labelless behavior, never block boot.
 // Native auto-compaction stands down on BOTH planes: the INSTALLER/LAUNCHER
 // patch file keeps the host-plane row at auto:false, and the always-on
-// bili-compaction-gate entry (dsh-compaction-gate.ts) disables the web-profile
-// PRESET instances at load time (#3354, vendored from
+// bili-compaction-gate entry (dsh-compaction-gate.ts) suppresses auto mode in
+// the web-profile PRESET instances at load time (#3354, vendored from
 // deshark42/dsh-compaction-basic-disable — see dsh-compaction-disable.ts);
 // this module only DECLARES that the lane is owned, so a disabled or
 // kill-switched bili-native leaves the presets bootable with stock compaction
 // instead of pending on a service no one provides anymore (#3662).
-// dsh has no compaction event hook to observe a manual /compact, so its
-// boundary is left to the kernel's natural ingest diff (#395 gap, acceptable:
-// manual /compact is rare and auto mode is off).
+// DSH owns manual /compact admission, summarization, events and persistence.
+// The host observes its command-linked lifecycle and lets that auxiliary
+// model request reach the provider before ACP can claim or forge a response.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
@@ -77,7 +77,7 @@ import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWi
 import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
-import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
+import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap, nativeCompactionEnabled } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
@@ -158,6 +158,9 @@ type ToolDefinition = {
     execute: (args: Record<string, unknown>, exec: ToolExec) => Promise<unknown>;
 };
 
+type PromptAssembly = { tools: Array<{ name: string }> };
+type PromptAssemblyHook = (assembly: PromptAssembly, context: { agent?: AgentLike }, next: () => Promise<PromptAssembly>) => Promise<PromptAssembly>;
+
 type CommandOutcome = { kind: "success" | "error"; text: string };
 
 export type PluginContext = {
@@ -181,7 +184,7 @@ export type PluginContext = {
     // cordis ctx.on covers both shapes — webserver/index-inject gathers
     // per-startup rows for the web index (__BILI__ global for the settings
     // entry), while session/created and session/event feed the title channel.
-    on?: (event: string, listener: ((table: Array<{ kind: string; name?: string; value?: unknown }>) => void) | ((session: { id?: unknown }, event: { type?: unknown; data?: { title?: unknown } }) => void) | ((raw: unknown, next: () => unknown) => unknown) | ((options: { sessionId?: unknown }, next: () => AsyncIterable<unknown>) => AsyncIterable<unknown>), options?: { global?: boolean }) => void;
+    on?: (event: string, listener: ((table: Array<{ kind: string; name?: string; value?: unknown }>) => void) | ((session: { id?: unknown }, event: { type?: unknown; data?: { title?: unknown } }) => void) | ((raw: unknown, next: () => unknown) => unknown) | PromptAssemblyHook | ((options: { sessionId?: unknown }, next: () => AsyncIterable<unknown>) => AsyncIterable<unknown>), options?: { global?: boolean }) => void;
     // #3354: cordis service registry — the load-time compaction-disable overlay
     // publishes its gate service here so the preset inject entries latch on it.
     // Optional: hosts without a registry skip the gate without breaking boot.
@@ -1014,6 +1017,9 @@ function toolDefinition(tool: ManifestTool): ToolDefinition {
             const sid = exec.agent?.session?.id;
             if (typeof sid !== "string" || sid.length === 0) {
                 throw new Error(`bili tool ${tool.name} requires an owning agent session`);
+            }
+            if (!gateAllowsSession(sid)) {
+                throw new Error("ACP is disabled for this session");
             }
             const out = await forwardTool(base, sid, tool.name, args, exec.signal, true, exec.callId);
             // #2204: dsh tool results are plain strings — a business failure
@@ -2252,11 +2258,28 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // user rename — latest-wins); `session/created` seeds resumed sessions
     // whose title predates this process. Fire-and-forget: a title push must
     // never block session publication or the driver chain.
+    const manualCompactions = new Map<string, string>();
     if (typeof ctx.on === "function") {
         ctx.on("session/created", (session: { id?: unknown }) => {
             seedDshSessionTitle(session);
         });
-        ctx.on("session/event", (session: { id?: unknown }, event: { type?: unknown; data?: { title?: unknown } }) => {
+        ctx.on("session/event", (session: { id?: unknown }, event: {
+            type?: unknown;
+            data?: { title?: unknown; compactionId?: unknown; sourceCommandId?: unknown; turn?: unknown };
+        }) => {
+            const sid = session.id;
+            const compact = event?.data;
+            if (typeof sid === "string" && typeof compact?.compactionId === "string") {
+                if (event.type === "compaction/start") {
+                    if (compact.turn === null && typeof compact.sourceCommandId === "string") {
+                        manualCompactions.set(sid, compact.compactionId);
+                    } else {
+                        manualCompactions.delete(sid);
+                    }
+                } else if (event.type === "compaction/end" && manualCompactions.get(sid) === compact.compactionId) {
+                    manualCompactions.delete(sid);
+                }
+            }
             if (event?.type !== "session/title") return;
             const title = event.data?.title;
             if (typeof title !== "string" || title.length === 0) return;
@@ -2423,6 +2446,17 @@ export async function apply(ctx: PluginContext): Promise<void> {
         });
     }
 
+    if (typeof ctx.inject === "function" && typeof ctx.on === "function") {
+        ctx.inject(["systemPrompt"], (sub) => {
+            sub.on?.("system-prompt/assemble", async (_assembly: PromptAssembly, { agent }: { agent?: AgentLike }, next: () => Promise<PromptAssembly>) => {
+                const result = await next();
+                const sid = agent?.session?.id;
+                if (typeof sid !== "string" || gateAllowsSession(sid) || owner.definitions.size === 0) return result;
+                return { ...result, tools: result.tools.filter((tool) => !owner.definitions.has(tool.name)) };
+            });
+        });
+    }
+
     if (typeof ctx.inject === "function") {
         // Cordis inject: fires once the service is available, re-runs on
         // change; the effect disposes the prior registration on each re-run
@@ -2520,15 +2554,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // (127.0.0.1:<ephemeral>, /__bili only) — NOT the pseudo-origin. Published
         // once it boots so the snapshot row and /bili/origin hand the client a
         // dialable URL; undefined keeps the client in its degraded/poll state.
-        inlineWebOrigin = undefined;
+        const inlineActivation = originGen;
         void (async () => {
-            try {
-                const engine = await getInlineEngine();
-                if (!inlineModeActive) return;
-                inlineWebOrigin = await engine.webOrigin;
-            } catch {
-                inlineWebOrigin = undefined;
-            }
+            const origin = await getInlineEngine().then((engine) => engine.webOrigin).catch(() => undefined);
+            if (originGen === inlineActivation && inlineModeActive) inlineWebOrigin = origin;
         })();
         markNativeHost(process.env, "dsh");
         persistClientEvent("bili-native-dsh: inline mode — compression runs in-process, no proxy server will be started");
@@ -2767,6 +2796,16 @@ export async function apply(ctx: PluginContext): Promise<void> {
         if (gateOptOutsNoticed.size >= 256) gateOptOutsNoticed.clear();
         gateOptOutsNoticed.add(sid);
         persistClientEvent(`bili-native-dsh: session ${sid} is NOT enabled for million-context — model traffic goes DIRECT (uncompressed)`);
+    };
+    state.isNativeDshCompaction = () => {
+        // BILI_DSH_NATIVE_COMPACTION (default OFF): with the switch off the
+        // native manual /compact is not mounted at all (both patch carriers
+        // stand command-compact down) and the wire guards stay authoritative —
+        // every compaction-shaped call is refused exactly as on master.
+        if (!nativeCompactionEnabled()) return false;
+        const scoped = dispatchScope.getStore();
+        return scoped?.purpose === "compaction"
+            && (manualCompactions.has(scoped.sid) || !gateAllowsSession(scoped.sid));
     };
     state.takeoverGate = (url, body, init) => {
         // #1295: endpoint declaration proves a model URL, but it cannot prove
@@ -3552,7 +3591,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             // trace so a field log can tell "overlay registered" from "profile
             // shape unconfirmed".
             nonWebTraceLogged = true;
-            persistClientEvent("profile bundles do not include @deepseek-ai/dsh-web-app — the #3354 load-time compaction-disable middleware is registered anyway (it rewrites any entry's nested compaction-basic/command-compact rows through cordis' version-sensitive internal 'internal/config' hook, covering custom presets as of #4147), but no web-profile disable note applies here; if dsh native auto-compaction still lands in this profile, apply the #2474 full-snapshot override of preset-standard (docs/configuration.md) — and note the #1729 wire guard now refuses such native compaction calls unconditionally (the #2028 allowDshCompaction opt-in was removed in #3651)." + gateCoverageSuffix());
+            persistClientEvent("profile bundles do not include @deepseek-ai/dsh-web-app — the #3354 load-time compaction-disable middleware is registered anyway (it configures any entry's nested compaction-basic rows through cordis' version-sensitive internal 'internal/config' hook, covering custom presets as of #4147), but no web-profile disable note applies here; if dsh native auto-compaction still lands in this profile, apply the #2474 full-snapshot override of preset-standard (docs/configuration.md) — and note the #1729 wire guard still protects ACP sessions against unverified compaction requests." + gateCoverageSuffix());
         }
     }
 
