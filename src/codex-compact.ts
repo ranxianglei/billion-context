@@ -118,6 +118,19 @@ export function carriesCodexLocalCompactionSummary(msgs: readonly { text?: unkno
     return msgs.some((m) => typeof m.text === "string" && m.text.startsWith(CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX));
 }
 
+export function carriesNewCodexLocalCompactionSummary(
+    msgs: readonly { id?: unknown; text?: unknown }[],
+    knownIds: ReadonlySet<string>,
+): boolean {
+    return msgs.some(
+        (m) =>
+            typeof m.text === "string" &&
+            m.text.startsWith(CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX) &&
+            typeof m.id === "string" &&
+            !knownIds.has(m.id),
+    );
+}
+
 // Recognize a compaction item WE generated (id prefix or sentinel in the blob).
 // Codex echoes it back in the next request; stripping it keeps the summary
 // sourced from state (no double-count). Real OpenAI blobs carry neither marker,

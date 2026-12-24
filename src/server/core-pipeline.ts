@@ -21,7 +21,7 @@ import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendin
 import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type PendingRetrieval, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
-import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
+import { carriesCodexLocalCompactionSummary, carriesNewCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
 import { recordConflict, dshNativeCompactionWitness } from "../conflict-watch.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { type EgressViewRow } from "../storage/egress-state.js";
@@ -261,6 +261,18 @@ export function detectAndRebaseNativeCompaction(args: {
                 markNativeCompactionBoundary(session);
                 codexRebased = reconcileNativeCompactionBoundary(session);
             }
+        }
+    } else if (checkCodex && codexHost && !dshRebased && !titleGen && session.stats.requests > 1) {
+        const knownIdsBeforeLocalCompact = knownRefsBefore ?? new Set(Object.keys(session.state.messageRefs.byRaw));
+        const hadPriorHistory =
+            session.state.nudge.lastNudgeShownTokens > 0 ||
+            session.stats.lastInputTokens > 0 ||
+            knownIdsBeforeLocalCompact.size > msgs.length;
+        if (hadPriorHistory && carriesNewCodexLocalCompactionSummary(msgs, knownIdsBeforeLocalCompact)) {
+            recordConflict(session, "native-compaction", "codex local auto-compaction on 0-block session: new compaction summary detected; rebasing ACP state");
+            log("warn", `[${sessionId}] codex local auto-compaction detected on 0-block session — rebasing ACP state onto compacted history`);
+            markNativeCompactionBoundary(session);
+            codexRebased = reconcileNativeCompactionBoundary(session);
         }
     }
     return { dshRebased, codexRebased };
