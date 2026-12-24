@@ -76,6 +76,7 @@ interface IngestPlan extends IngestSessionInput {
     /** Resolved log seqs for pluginSnapshot entries (null when absent). */
     pluginSnapshotSeqs: number[] | null;
     tailSeqs: number[] | null;
+    boundaryProbeIdentity?: string;
     /** Window re-anchor (#7474): every plan row is RESOLVED by indexed
      *  identity point lookup inside the ingest transaction (existing row
      *  keeps its seq, new rows continue after max(seq)) instead of the
@@ -184,6 +185,17 @@ function stringifyForStore(m: CoreMessage): string {
     }
 }
 
+function identityForMessage(msgId: string, splitContent: string): string {
+    try {
+        return identityOfStoredContent(splitContent);
+    } catch (err) {
+        if (err instanceof RangeError) {
+            throw new RangeError(`message ${msgId}: nesting too deep for JSON serialization (engine call-stack overflow) — remove or flatten this message to unblock the unified store`);
+        }
+        throw err;
+    }
+}
+
 /** A persisted turn-final reply row. Stored under the session's
  *  `metadata.handoffReply` (see src/server/handoff-response.ts) — OUTSIDE the
  *  messages table on purpose: the table's seq space is the ref-ledger
@@ -219,7 +231,7 @@ export function planStoredMessageRow(m: CoreMessage): HandoffReplyStashRow {
         msgId: m.id,
         content: split.content,
         hash: split.hash,
-        identity: identityOfStoredContent(split.content),
+        identity: identityForMessage(m.id, split.content),
         role: typeof parsed.role === "string" ? parsed.role : "assistant",
         kind: typeof parsed.contentType === "string" ? parsed.contentType : "message",
         ...(split.media.length > 0 ? { media: split.media } : {}),
@@ -258,7 +270,7 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
         // #4390: the cross-save JOIN key is the POSITION-INDEPENDENT identity
         // (stored-bytes serialization minus id/wireIndex). content_hash stays
         // the byte-faithful CAS key; only the join moves to identity.
-        const identity = identityOfStoredContent(entry.content);
+        const identity = identityForMessage(m.id, entry.content);
         const key = `${m.id}\u0000${identity}`;
         const existing = seqByIdentity.get(key);
         if (existing !== undefined) return existing;
@@ -330,7 +342,12 @@ export function planIngestDelta(
     session: LegacySessionLike,
     watermark: number,
     trustedTailSeqs: number[],
-    boundary: { msgId: string; contentHash: string },
+    boundary: {
+        msgId: string;
+        contentHash: string;
+        identity?: string;
+        verifyStoredIdentity?: (expectedIdentity: string) => boolean;
+    },
     hasRawTail: boolean,
     head?: { msgId: string } | null,
 ): IngestPlan | null {
@@ -364,11 +381,21 @@ export function planIngestDelta(
     // at the trusted prefix's end. Identities are content-derived and
     // unique within one conversion pass, so a match proves this tail slot
     // IS the message the watermark was set from.
+    if (tail[trustedLen - 1].id !== boundary.msgId) return null;
     const probe = serializeForStore(tail[trustedLen - 1]);
     ingestSerializations.count++;
-    // #3762: the stored boundary hash covers the MEDIA-SPLIT serialization;
-    // split the probe the same way so image messages verify identically.
-    if (tail[trustedLen - 1].id !== boundary.msgId || splitMediaContent(probe).hash !== boundary.contentHash) return null;
+    const probeSplit = splitMediaContent(probe);
+    let boundaryProbeIdentity: string | undefined;
+    if (probeSplit.hash !== boundary.contentHash) {
+        const probeIdentity = identityForMessage(tail[trustedLen - 1].id, probeSplit.content);
+        const matchesColumn = Boolean(boundary.identity && boundary.identity.length > 0 && probeIdentity === boundary.identity);
+        if (matchesColumn) {
+            if (boundary.verifyStoredIdentity && !boundary.verifyStoredIdentity(probeIdentity)) return null;
+        } else if (!boundary.verifyStoredIdentity || !boundary.verifyStoredIdentity(probeIdentity)) {
+            return null;
+        }
+        boundaryProbeIdentity = probeIdentity;
+    }
     // #3919 head probe: the positional assumption covers the whole trusted
     // prefix, but historically only its LAST slot was vouched for — a
     // rewrite of an older message below the boundary rode the delta until
@@ -398,7 +425,7 @@ export function planIngestDelta(
             msgId: m.id,
             content: split.content,
             hash: split.hash,
-            identity: identityOfStoredContent(split.content),
+            identity: identityForMessage(m.id, split.content),
             role: parsed.role,
             kind: parsed.contentType ?? "message",
             ref: byRawRef[m.id] ?? null,
@@ -414,7 +441,9 @@ export function planIngestDelta(
     // holes included — folding removes log positions from the middle); the
     // delta path skips remapPlanToAbsolute by construction.
     const tailSeqs = [...trustedTailSeqs, ...appended];
-    return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
+    const plan = finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
+    if (boundaryProbeIdentity !== undefined) plan.boundaryProbeIdentity = boundaryProbeIdentity;
+    return plan;
 }
 
 /** #7474 window re-anchor planner: the pf-window lane persists only the
@@ -451,7 +480,7 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
             msgId: m.id,
             content: split.content,
             hash: split.hash,
-            identity: identityOfStoredContent(split.content),
+            identity: identityForMessage(m.id, split.content),
             role: parsed.role,
             kind: parsed.contentType ?? "message",
             ref: byRawRef[m.id] ?? null,

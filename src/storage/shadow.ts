@@ -33,7 +33,7 @@
 import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
-import { identityOfStoredContent, splitMediaContent } from "./identity.js";
+import { identityOfStoredContent, splitMediaContent, stripVolatileWireItemMetadata } from "./identity.js";
 import { rebuildEgressKstateOverlay, parseKstateConstants, KSTATE_CONSTANTS_KEY } from "./egress-block.ts";
 import { EgressFullTableLoadError } from "./egress-state.ts";
 import type { BlockView } from "../session.js";
@@ -920,12 +920,26 @@ export class UnifiedShadow {
                 if (headMsgId === null) return false;
                 head = { msgId: headMsgId };
             }
-            const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head);
+            const plan = planIngestDelta(
+                legacy,
+                mark.seq,
+                mark.tailSeqs,
+                {
+                    msgId: boundary.msgId,
+                    contentHash: boundary.contentHash,
+                    identity: boundary.identity,
+                    verifyStoredIdentity: (expectedId) => this.sync!.verifyBoundaryContentIdentity(boundary.contentHash, expectedId),
+                },
+                hasRawTail,
+                head,
+            );
             if (plan) {
                 const applied = this.sync.ingestSession(plan, {
                     trustedSeq: mark.seq,
                     boundaryMsgId: boundary.msgId,
                     boundaryHash: boundary.contentHash,
+                    boundaryIdentity: boundary.identity,
+                    boundaryProbeIdentity: plan.boundaryProbeIdentity,
                     trustedTailSeqs: mark.tailSeqs,
                 });
                 if (applied) this.stats.deltaIngests++;
@@ -2216,10 +2230,11 @@ function missingSlot(): DriftSlotFingerprint {
  *  media-bearing row sampled, so a real content edit still changes the digest.
  */
 function messageSignature(value: unknown): { digest: string; slot: DriftSlotFingerprint } {
-    const json = JSON.stringify(canonicalize(value)) ?? "null";
+    const cleaned = stripVolatileWireItemMetadata(value);
+    const json = JSON.stringify(canonicalize(cleaned)) ?? "null";
     const normalized = splitMediaContent(json).content;
     const digest = sha256(normalized);
-    const message = value as { id?: unknown; role?: unknown } | null;
+    const message = cleaned as { id?: unknown; role?: unknown } | null;
     return {
         digest,
         slot: !message || typeof message !== "object" ? missingSlot() : {
@@ -2237,9 +2252,11 @@ function messageSignature(value: unknown): { digest: string; slot: DriftSlotFing
  *  a plain object; for two plain objects a digest mismatch always names ≥1
  *  field, so an empty result is impossible there. */
 function diffFieldNames(a: unknown, b: unknown): string[] | undefined {
-    if (!a || typeof a !== "object" || Array.isArray(a) || !b || typeof b !== "object" || Array.isArray(b)) return undefined;
-    const ao = a as Record<string, unknown>;
-    const bo = b as Record<string, unknown>;
+    const an = stripVolatileWireItemMetadata(a);
+    const bn = stripVolatileWireItemMetadata(b);
+    if (!an || typeof an !== "object" || Array.isArray(an) || !bn || typeof bn !== "object" || Array.isArray(bn)) return undefined;
+    const ao = an as Record<string, unknown>;
+    const bo = bn as Record<string, unknown>;
     const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
     const out: string[] = [];
     for (const k of [...new Set([...Object.keys(ao), ...Object.keys(bo)])].sort()) {
@@ -2257,13 +2274,19 @@ export function describeViewDivergence(expectView: unknown, gotView: unknown): D
     const e = (expectView ?? {}) as Record<string, unknown>;
     const g = (gotView ?? {}) as Record<string, unknown>;
     const ser = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(canonicalize(v)));
+    const serTopField = (k: string, v: unknown): string | null => {
+        if ((k === "lastMessages" || k === "pluginSnapshot") && Array.isArray(v)) {
+            return ser(v.map((item) => stripVolatileWireItemMetadata(item)));
+        }
+        return ser(v);
+    };
     const keys: string[] = [];
     for (const k of [...new Set([...Object.keys(e), ...Object.keys(g)])].sort()) {
         // tailGaps is read-time diagnostic metadata, not parity surface (#4390) —
         // the live legacy leg structurally lacks the key, so it must never be
         // named as a diverged dimension (a real gap diverges lastMessages itself).
         if (k === "tailGaps") continue;
-        if (ser(e[k]) !== ser(g[k])) keys.push(k);
+        if (serTopField(k, e[k]) !== serTopField(k, g[k])) keys.push(k);
     }
     const diagnostics: DriftDiagnostics = { keys };
     if (keys.includes("state")) {
@@ -2287,14 +2310,15 @@ export function describeViewDivergence(expectView: unknown, gotView: unknown): D
         const gt = g["lastMessages"] as unknown[];
         let index = -1;
         for (let i = 0; i < Math.min(et.length, gt.length); i++) {
-            if (ser(et[i]) !== ser(gt[i])) { index = i; break; }
+            if (ser(stripVolatileWireItemMetadata(et[i])) !== ser(stripVolatileWireItemMetadata(gt[i]))) { index = i; break; }
         }
         if (index === -1 && et.length !== gt.length) index = Math.min(et.length, gt.length);
         if (index !== -1) {
             const fp = (m: unknown): DriftSlotFingerprint => {
-                if (!m || typeof m !== "object") return { id: "-", role: "-", length: 0, sha8: "-" };
-                const s = m as { id?: unknown; role?: unknown };
-                const s2 = ser(m) ?? "";
+                const mn = stripVolatileWireItemMetadata(m);
+                if (!mn || typeof mn !== "object") return { id: "-", role: "-", length: 0, sha8: "-" };
+                const s = mn as { id?: unknown; role?: unknown };
+                const s2 = ser(mn) ?? "";
                 return { id: typeof s.id === "string" ? s.id : "-", role: typeof s.role === "string" ? s.role : "-", length: s2.length, sha8: sha256(s2).slice(0, 8) };
             };
             const ea = index < et.length ? et[index] : null;

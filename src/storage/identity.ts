@@ -83,15 +83,79 @@ export function splitMediaContent(content: string): { content: string; hash: str
  *  late (#4316 PR2/3 stamps the in-memory canonical during the wrap-up),
  *  not logical content — keeping it would re-mint the row identity on
  *  every turn and re-append the whole view as fresh rows. */
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+    return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+/** Normalize volatile client-internal telemetry inside `rawResponsesItem`
+ *  that Codex (`codex-rs`) mutates between in-memory turns and `.jsonl`-reloaded
+ *  turns without changing wire or logical message semantics:
+ *   - `internal_chat_message_metadata_passthrough` (`content_token_count` vs
+ *     `content_item_kinds: ["unknown"]` across `.jsonl` reload)
+ *   - `metadata.turn_id` (present in memory as `{ turn_id }`, omitted after
+ *     `.jsonl` reload; any non-`turn_id` custom metadata keys stay preserved)
+ *
+ *  Non-mutating and O(1) fast-exit when no volatile field is present. */
+export function stripVolatileWireItemMetadata<T>(value: T): T {
+    if (!isPlainObject(value)) return value;
+    const rawItem = value.rawResponsesItem;
+    if (!isPlainObject(rawItem)) return value;
+    const hasPassthrough = Object.hasOwn(rawItem, "internal_chat_message_metadata_passthrough");
+    const meta = rawItem.metadata;
+    const hasMetaObj = isPlainObject(meta);
+    const hasVolatileTurnId = hasMetaObj && Object.hasOwn(meta, "turn_id");
+    const hasEmptyMeta = hasMetaObj && Object.keys(meta).length === 0;
+    if (!hasPassthrough && !hasVolatileTurnId && !hasEmptyMeta) return value;
+
+    const nextRaw: Record<string, unknown> = { ...rawItem };
+    if (hasPassthrough) delete nextRaw.internal_chat_message_metadata_passthrough;
+    if (hasMetaObj) {
+        if (hasVolatileTurnId) {
+            const nextMeta: Record<string, unknown> = { ...meta };
+            delete nextMeta.turn_id;
+            if (Object.keys(nextMeta).length === 0) delete nextRaw.metadata;
+            else nextRaw.metadata = nextMeta;
+        } else if (hasEmptyMeta) {
+            delete nextRaw.metadata;
+        }
+    }
+    return { ...value, rawResponsesItem: nextRaw } as T;
+}
+
+function stripVolatileWireItemMetadataInPlace(record: Record<string, unknown>): boolean {
+    const rawItem = record.rawResponsesItem;
+    if (!isPlainObject(rawItem)) return false;
+    let changed = false;
+    if (Object.hasOwn(rawItem, "internal_chat_message_metadata_passthrough")) {
+        delete rawItem.internal_chat_message_metadata_passthrough;
+        changed = true;
+    }
+    const meta = rawItem.metadata;
+    if (isPlainObject(meta)) {
+        if (Object.hasOwn(meta, "turn_id")) {
+            delete meta.turn_id;
+            changed = true;
+        }
+        if (Object.keys(meta).length === 0) {
+            delete rawItem.metadata;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 function identityInputOf(raw: string): string {
-    let parsed: { id?: unknown; wireIndex?: unknown; ledgerSeq?: unknown } | null;
+    let parsed: Record<string, unknown> | null;
     try {
-        parsed = JSON.parse(raw) as { id?: unknown; wireIndex?: unknown; ledgerSeq?: unknown } | null;
+        parsed = JSON.parse(raw) as Record<string, unknown> | null;
     } catch {
         return raw;
     }
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return raw;
-    if (parsed.id === undefined && parsed.wireIndex === undefined && parsed.ledgerSeq === undefined) return raw;
+    if (!isPlainObject(parsed)) return raw;
+    const volatileStripped = stripVolatileWireItemMetadataInPlace(parsed);
+    if (!volatileStripped && parsed.id === undefined && parsed.wireIndex === undefined && parsed.ledgerSeq === undefined) {
+        return raw;
+    }
     delete parsed.id;
     delete parsed.wireIndex;
     delete parsed.ledgerSeq;

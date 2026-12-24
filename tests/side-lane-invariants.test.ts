@@ -133,6 +133,9 @@ test("(A) side requests are observation-transparent: kernel state and upstream t
 });
 
 test("(B) main/side interleavings converge to the main-only baseline (ordering independence)", async () => {
+    const prevEgress = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    try {
     // deterministic LCG so a failure is reproducible from the seed in the log
     const runScenario = async (seed: number, includeSide: boolean) => {
         const h = await harness();
@@ -177,6 +180,10 @@ test("(B) main/side interleavings converge to the main-only baseline (ordering i
         assert.equal(r.rev, baseline.rev, `seed ${seed}: side traffic must not change the snapshot revision`);
         assert.equal(r.inputTokens, baseline.inputTokens, `seed ${seed}: side traffic must not change the usage baseline`);
         assert.equal(r.contextTokens, baseline.contextTokens, `seed ${seed}: side traffic must not change the context estimate`);
+    }
+    } finally {
+        if (prevEgress === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgress;
     }
 });
 
@@ -295,7 +302,7 @@ test("(E2) empty-persona dsh traffic rides the raw key — no persona machine, n
 test("(F) extracted protocol modules keep the side-lane boundary (#1440 P2 cut 2)", () => {
     const mod = (name: string) => readFileSync(fileURLToPath(new URL(`../src/server/${name}`, import.meta.url)), "utf8");
     const laneInternals = /\bfrom\s*["'](?:\.\.?\/)*side-request\.js["']|\bresolveSideLane\b|\bdemoteGate\b|\bSideLaneDecision\b|\bdemotedSide\b|\bsideRequestLike\b|\bSIDE_REQUEST_MAX_TOKENS\b/;
-    for (const f of ["prepare-anthropic.ts", "prepare-openai.ts", "prepare-google.ts", "prepare-responses.ts", "inject.ts"]) {
+    for (const f of ["core-pipeline.ts", "lane-run.ts", "lane-converters.ts", "lane-config.ts", "lane-runtime.ts", "inject.ts"]) {
         assert.doesNotMatch(mod(f), laneInternals, `${f} must stay decoupled from the side-lane engine`);
     }
 });
