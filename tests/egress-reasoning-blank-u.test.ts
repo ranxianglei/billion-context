@@ -36,6 +36,7 @@ import {
 } from "../src/storage/egress-record.ts";
 import { reasoningBlankRidsFromRefs } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-9176-"));
@@ -166,4 +167,41 @@ test("#9176-5: reasoningBlankRidsFromRefs maps the kernel's declared refs to led
     assert.equal(rids.size, 2, "the unparseable ref is skipped");
     assert.equal(reasoningBlankRidsFromRefs(undefined).size, 0, "undefined -> empty set");
     assert.equal(reasoningBlankRidsFromRefs([]).size, 0, "empty -> empty set");
+});
+
+// The integration the gate + node tests each cover in isolation cannot: the fold
+// booking runs processTurn over the FULL ledger view (foldSrc = egressOpLogSource,
+// ledgerSeq baked so m<ledgerSeq> = m<rid>), collects the declared refs, and hands
+// reasoningBlankRidsFromRefs(those refs) to recordEgressTurn. This test drives that
+// chain on a real cross-boundary round — the case the whole fix exists for.
+test("#9176-e2e: the fold reclaims the cross-boundary round the tail-only incremental arm never sees, and the declared rid blanks the booked row", { timeout: 60_000 }, () => {
+    // A foldSrc-shaped view: a CLOSED compress round whose reasoning + call sit in the
+    // SEED (ledgerSeq 1-2) and whose result lands in the TAIL (ledgerSeq 3). ledgerSeq is
+    // baked exactly like stampFlowNumbers, so the kernel's refs are m<ledgerSeq> = m<rid>.
+    const view = [
+        { id: "r1", role: "assistant", contentType: "reasoning", text: LONG_REASONING, ledgerSeq: 1 },
+        { id: "c1", role: "assistant", contentType: "tool-call", toolName: "compress", toolCallId: "t1", text: "{}", ledgerSeq: 2 },
+        { id: "res1", role: "user", contentType: "tool-result", toolName: "compress", toolCallId: "t1", text: "ok", ledgerSeq: 3 },
+        { id: "u1", role: "user", contentType: "text", text: "next", ledgerSeq: 4 },
+    ] as CoreMessage[];
+    const core = createCore();
+    const cfg = { ...defaultConfig(100000), egressPlaneOn: true, reasoningBlank: { enabled: true, threshold: 2048 } };
+    // The fold sees the FULL view (seed reasoning + tail result) -> the round is closed -> reclaimed.
+    const full = core.processTurn({ messages: view, state: createInitialState(), config: cfg, tokenCount: 100, renderTags: "none" });
+    assert.deepEqual(full.reasoningBlankRefs, ["m00001"], "the fold reclaims the seed reasoning (full view)");
+    assert.equal((full.messages.find((m) => m.id === "r1")?.text ?? "x").length, 0, "blanked, not deleted");
+    assert.ok(full.messages.some((m) => m.contentType === "tool-call" && m.toolName === "compress"), "the compress call survives");
+    // The incremental arm only ever sees the TAIL -> the seed reasoning is invisible -> no reclaim.
+    const tail = core.processTurn({ messages: view.slice(2), state: createInitialState(), config: cfg, tokenCount: 100, renderTags: "none" });
+    assert.equal(tail.reasoningBlankRefs?.length ?? 0, 0, "the tail-only arm never sees the seed reasoning");
+    // The fold booking's exact handoff: kernel refs -> ledger rids -> the booked row blanks.
+    const rids = reasoningBlankRidsFromRefs(full.reasoningBlankRefs);
+    assert.ok(rids.has(1), "m00001 -> rid 1");
+    const st = openStore();
+    const sid = "s-e2e-9176";
+    turn(st, sid, [M("r1", TAG(1) + LONG_REASONING)], { armed: false });
+    turn(st, sid, [M("r1", "")], { armed: true, reasoningBlankRids: rids });
+    assert.equal(uRows(dbOf(st), sid).length, 1, "the kernel-declared rid blanks the booked reasoning row");
+    const uBytes = (dbOf(st).prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = 1 AND row_type = 'U'").get(sid) as { bytes: string }).bytes;
+    assert.ok(!uBytes.includes("step by step"), "the U op carries the blanked bytes into the ledger");
 });

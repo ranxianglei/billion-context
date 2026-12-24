@@ -671,7 +671,11 @@ export async function prepareAnthropic(
         // compute the marks on it (once, on the final served view) and restore
         // processedMessages to the full view so the relay re-request rebuild,
         // output clamping and local estimates keep the history the tail-only
-        // kernel output no longer carries.
+        // kernel output no longer carries. The serveSource !== null guard is
+        // defensive: egIncremental implies egressSwapApplied, which implies
+        // recordCore !== null, so recorded is non-null and serveFromLedger
+        // returns a rebuilt view or throws (authoritative null rebuild, #9160)
+        // — it never yields null on the incremental arm.
         if (egIncremental && serveSource !== null) {
             computeMarksOn(serveSource);
             processedMessages = serveSource;
