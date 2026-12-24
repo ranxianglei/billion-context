@@ -50,7 +50,7 @@
 // egressPlane:false to disable) and each lane's arming condition are owned by
 // the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
@@ -737,7 +737,12 @@ export function recordEgressTurnSafely(
     },
 ): EgressViewRow[] {
     try {
-        return recordEgressTurn({
+        // #9232 (turn-delta half): the per-turn seam records the DELTA
+        // contract — fresh rows → I, bound-and-changed rows → U (provenance
+        // or fault, unchanged), byte-identical survivors → no op, never D.
+        // The armed full-duplicate VIEW assertion belongs to the
+        // view-recording contract, which this seam no longer produces.
+        return recordEgressTurnDelta({
             store: st,
             sessionId,
             prev: args.prev,

@@ -3906,6 +3906,7 @@ async function handleRequest(
                         pluginMode, internalFallback, nativeWindow: laneNativeWindow, model: laneModel, stream: laneStream,
                         visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
                         reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
+                        identity: responsesIdentity,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the

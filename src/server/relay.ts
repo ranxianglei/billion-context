@@ -29,7 +29,7 @@ import { resolveCompress } from "../compress-settings.js";
 import { buildAbsorbSystemPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
-import { findRoute, resolveDeclaredProtocol, type ProxyOptions } from "../config.js";
+import { findRoute, resolveDeclaredProtocol, resolveV1EgressDialect, type ProxyOptions } from "../config.js";
 import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
@@ -57,7 +57,7 @@ import { wrapStreamWithRunawayGuard } from "../runaway-guard.js";
 import { diagnoseSuccessWithoutUsage, markDirty, releaseNudgeHold, rejectNudge, markNativeCompactionBoundary, withSessionLock, type Session } from "../session.js";
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
-import { v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
+import { rewriteV1InternalPathToGoogle, v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
 import { rewriteOpenaiJsonResponseAsync } from "../stream-openai.js";
 import { rewriteResponsesJsonResponseAsync } from "../stream-responses.js";
 import { observeResponsesTerminalState } from "../stream-terminal.js";
@@ -468,14 +468,31 @@ async function forwardCapturedInner(
     // #1757 resolved drop list, shared with wireTransform below (re-sent
     // compress-retry bodies must carry the same drops as the initial forward).
     let compatDropPaths: string[] = [];
-    const { upstreamUrl, headers, proxyUrl, skippedProxy } = buildForwardTarget(req, opts, route, affinity, prepared !== null ? instanceId : undefined);
+    const { upstreamUrl: clientUpstreamUrl, headers, proxyUrl, skippedProxy } = buildForwardTarget(req, opts, route, affinity, prepared !== null ? instanceId : undefined);
     // #3129: v1internal egress re-wrap — every outbound model body (initial send,
     // role-ladder retry, overflow refold, compress-loop round 2+) must go back to
     // Antigravity inside the CloudCode envelope it arrived in. String-level for
     // the direct fetch sites; object-level via wireTransform below for loop re-sends.
     const v1Active = v1Meta !== undefined && prepared !== null;
+    // #9258: cross-protocol arm — a v1internal CLIENT (agy) whose upstream is a
+    // standard Google Generative Language endpoint (route opts in with
+    // v1internalEgress:"standard"). The client's response is STILL enveloped
+    // (v1Active keeps the framer + unwrap below unchanged), but the egress goes
+    // out as standard Google: the body is sent UNWRAPPED (v1Wrap gated off) and
+    // the upstream path is rewritten /v1internal:{method} →
+    // /v1beta/models/{model}:{method}. Rewriting `upstreamUrl` here — not just at
+    // the fetch site — means every egress site INSIDE forwardCapturedInner (initial
+    // send, role-ladder/PCK/compress retries, continuation + fake-completion
+    // refetch, circuit breaker, logs) consistently addresses the standard endpoint.
+    // SCOPE: two egress paths live outside this function and are NOT translated
+    // here — background utility passthrough (handle.ts, prepared=null) and
+    // runNudgeDecision (server.ts); both fail closed and are pre-existing design.
+    // Preflight summaries ARE translated — see the dialect arm on preflightDeps.
+    const v1EgressStandard = v1Active && resolveV1EgressDialect(opts.routes, clientUpstreamUrl) === "standard";
+    const v1EgressModel = v1Meta !== undefined && typeof v1Meta.model === "string" ? v1Meta.model : undefined;
+    const upstreamUrl = v1EgressStandard ? rewriteV1InternalPathToGoogle(clientUpstreamUrl, v1EgressModel) : clientUpstreamUrl;
     const v1Wrap = (b: string | Buffer): string | Buffer => {
-        if (!v1Active || typeof b !== "string") return b;
+        if (!v1Active || v1EgressStandard || typeof b !== "string") return b;
         try {
             return JSON.stringify(wrapV1Internal(JSON.parse(b) as Record<string, unknown>, v1Meta));
         } catch {
@@ -840,7 +857,8 @@ async function forwardCapturedInner(
             if (steerCfg && steerCfg.enabled && steerProtocol) applyOutputSteeringJson(out, steerProtocol, steerCfg);
             if (compatDropPaths.length > 0) dropCompatFieldsJson(out, compatDropPaths);
             // #3129: re-nest the rebuilt inner request into the CloudCode envelope.
-            out = v1Active ? wrapV1Internal(out, v1Meta) : out;
+            // #9258: skipped when egressing as standard Google (body ships unwrapped).
+            out = (v1Active && !v1EgressStandard) ? wrapV1Internal(out, v1Meta) : out;
             if (ccMetaForResend !== undefined) out = rewrapCommandcodeBody(out, ccMetaForResend);
             if (zedMetaForResend !== undefined) out = rewrapZedEnvelope(out, zedMetaForResend);
             return out;

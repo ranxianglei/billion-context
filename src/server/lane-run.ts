@@ -43,7 +43,10 @@ import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
-import { CONVERTERS } from "./lane-converters.js";
+import { CONVERTERS, resolvePromptCacheKey } from "./lane-converters.js";
+import { effectivePromptCacheRouting } from "../config.js";
+import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
+import { pckKeyAbated } from "../pck-probe.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
@@ -343,7 +346,62 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
     const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire });
-    delete (rebuilt as Record<string, unknown>).prompt_cache_key;
+    // #2218/#2645/#5079/#3813: prompt_cache_key policy is PER-LANE. #9174
+    // item-4 collapsed the four prepare-* lanes into this spine and reduced
+    // the gate to one unconditional strip — which silently dropped genuine
+    // client keys on the openai/responses wires (4× issue2218 e2e + gate
+    // probes F4/W7 red on master). Restored here, keyed on the OUTBOUND wire:
+    if (outbound === "openai") {
+        // Body-only relay affinity for plugin hosts (dsh): stamping writes the
+        // conversation id into prompt_cache_key. #5079 gated the stamp behind
+        // promptCache.routing (default DISABLED — most upstreams neither use
+        // nor tolerate the field): auto/enabled keep the #2645 default-on
+        // behavior with the egress 400 A/B seam as the rejection backstop;
+        // disabled never emits a bili-owned key but still forwards genuine
+        // client keys verbatim (and still honors an A/B ablation against
+        // them).
+        const pckDecision = resolveRelayAffinityPck(
+            conversationHeaderSource(req.headers)?.name,
+            parsed.prompt_cache_key,
+            a.billingUpstream,
+            upstreamOrigin,
+            effectivePromptCacheRouting(opts.promptCache),
+            sessionId,
+            modelIdOf(parsed),
+        );
+        if (pckDecision === "stamp") {
+            rebuilt.prompt_cache_key = sessionId;
+        } else if (pckDecision === "drop") {
+            delete (rebuilt as Record<string, unknown>).prompt_cache_key;
+        }
+        // keep-client: the client's own key rides through `...parsed` untouched.
+    } else if (outbound === "responses") {
+        // Stateless codex clients: inject the identity's stable key when the
+        // upstream actually uses pck (#286: route with the origin THIS request
+        // goes to). #3813: once an egress origin+model is A/B-confirmed to
+        // reject prompt_cache_key, drop it (client-supplied or injected) so
+        // each turn stops re-paying a 400 + retry.
+        const promptCacheKey = a.identity !== undefined
+            ? resolvePromptCacheKey(
+                  typeof rebuilt.prompt_cache_key === "string" ? rebuilt.prompt_cache_key : undefined,
+                  a.identity,
+                  effectivePromptCacheRouting(opts.promptCache),
+                  upstreamOrigin,
+                  sessionId,
+              )
+            : undefined;
+        if (promptCacheKey && !rebuilt.prompt_cache_key) rebuilt.prompt_cache_key = promptCacheKey;
+        if (pckKeyAbated(a.billingUpstream, upstreamOrigin, modelIdOf(parsed))) delete (rebuilt as Record<string, unknown>).prompt_cache_key;
+    } else {
+        // anthropic: pck is the omp plugin's identity stamp (#268), not part
+        // of the Anthropic Messages API — stripped here. google: no native
+        // pck field (#9114), and its toWire does NOT strip it either (only
+        // buildDecideSideBody does) — THIS delete is the actual pck stripper
+        // for the google wire (≡ the retired prepare-google.ts:591), not a
+        // belt-and-braces for toWire. Do not remove it: the google main path
+        // would otherwise leak the anthropic pck stamp onto the wire.
+        delete (rebuilt as Record<string, unknown>).prompt_cache_key;
+    }
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {

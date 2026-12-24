@@ -376,6 +376,7 @@
 | `proxy` | string ("" = explicit direct) | unset | — | 本路由出站代理地址。 |
 | `compressProtocol` | "tools" (default) \| "marker" | "tools" | — | 本通道的 ACP 注入面。 |
 | `protocol` | "anthropic" \| "openai" \| "responses" \| "google" | inferred from the URL marker | — | 声明本通道的线上协议；客户端侧 /bili/<protocol>/ URL 标记优先级更高。 |
+| `v1internalEgress` | '"cloudcode" \| "standard"' | cloudcode | — | Google v1internal（Antigravity / agy）出站方言。cloudcode（默认）保留 /v1internal 路径与 CloudCode 信封；standard 将出站翻译为标准 Google Generative Language 线，用于没有 /v1internal 路由的上游（如 api.modelgo.ai）。客户端侧始终保持 v1internal：回复无论哪侧都会为 agy 重新套上信封。 |
 | `compress` | object (level 2) | unset | — | 任意 compress 字段可在此覆盖——全局→provider→模型三级合并的第 2 级。 |
 | `compat` | { roles?, dropFields? } | {} | — | 逐路由线上兼容覆盖；provider 条目按键级覆盖全局；dropFields 加法并集。 |
 | `direct` | boolean | false | — | 客户端侧豁免：该上游流量完全不指向 bili。 |

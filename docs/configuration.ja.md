@@ -373,6 +373,7 @@
 | `proxy` | string ("" = explicit direct) | unset | — | ルートごとのアウトバウンドプロキシURL。 |
 | `compressProtocol` | "tools" (default) \| "marker" | "tools" | — | このレーンが使用するACPインジェクションサーフェス。 |
 | `protocol` | "anthropic" \| "openai" \| "responses" \| "google" | inferred from the URL marker | — | このレーンのワイヤプロトコルを宣言する; クライアント側の /bili/<protocol>/ URLマーカーは宣言よりも優先される。 |
+| `v1internalEgress` | '"cloudcode" \| "standard"' | cloudcode | — | Google v1internal（Antigravity / agy）エグレス方言。cloudcode（デフォルト）は /v1internal パスと CloudCode エンベルプを維持; standard は /v1internal ルートがない上流（例 api.modelgo.ai）向けにエグレスを標準 Google Generative Language ワイヤへ変換。クライアント側はどちらの場合も v1internal のまま: 返答は常に agy 向けに再エンベルプされる。 |
 | `compress` | object (level 2) | unset | — | 任意の compress フィールドをここで上書きできます — global→provider→model マージのレベル 2 です。 |
 | `compat` | { roles?, dropFields? } | {} | — | ルート単位のワイヤー互換性上書き；provider エントリはキーごとに global ブロックを優先します；dropFields は加算的に union されます。 |
 | `direct` | boolean | false | — | クライアント側の除外：このアップストリームへのトラフィックは決して bili に指向されません。 |

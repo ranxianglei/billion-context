@@ -23,6 +23,7 @@ import type { WireProtocol } from "../util.js";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { LaneDecisions } from "./lane-decisions.js";
 import type { OutputBudgetField } from "./budget.js";
+import type { ConversationIdentity } from "../session-id.js";
 
 /** Per-request inputs to runLane. */
 export interface LaneArgs {
@@ -48,6 +49,10 @@ export interface LaneArgs {
     incrHit?: IncrProbeHit;
     reasoning?: CompressReasoningConfig;
     resolvedModel?: string;
+    /** #2218 restoration: the ingress-computed conversation identity for this
+     *  request (responses lane only — the outbound pck gate consults it for
+     *  the stateless-codex injection; undefined for every other lane). */
+    identity?: ConversationIdentity;
 }
 
 /** #1637/#6861: protocol-specific cache-control mark computation. Only the
