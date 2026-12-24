@@ -34,7 +34,6 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { startFakeUpstream } from "./wire-contract-fakes.ts";
-import { EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-issue9229-e2e-"));
 process.env.BILI_CONFIG_FILE = path.join(dir, "no-config.json");
@@ -102,7 +101,7 @@ async function sendTurn(h: Harness, sessionId: string, system: unknown, extra: R
 
 function tableSystem(store: SessionStore, sessionId: string): string | undefined {
     const view = store.egressOpLogStore()?.egressStateView(sessionId) ?? [];
-    const row = view.find((r) => r.type === "system" && r.msgid === EGRESS_SYSTEM_MSGID);
+    const row = view.find((r) => r.rid === 0);
     return row?.bytes;
 }
 

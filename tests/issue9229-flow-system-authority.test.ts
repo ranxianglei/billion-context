@@ -84,14 +84,16 @@ function wireArgs(over: Partial<ToWireArgs>): ToWireArgs {
 // 1. readFlowSystem — the table read
 // ---------------------------------------------------------------------------
 
-test("#9229 readFlowSystem: the booked system row is the sole authority; absent row → undefined", () => {
+test("#9229 readFlowSystem: the booked system row (sentinel rid 0) is the sole authority; absent row → undefined", () => {
     const sysRow: EgressViewRow = { rid: 0, msgid: EGRESS_SYSTEM_MSGID, tokens: 10, type: "system", role: "system", bytes: FLOW };
     const msgRow: EgressViewRow = { rid: 1, msgid: "m1", tokens: 5, type: "text", role: "user", bytes: "{}" };
     assert.equal(readFlowSystem([sysRow, msgRow]), FLOW, "the system row's bytes render as-is");
     assert.equal(readFlowSystem([msgRow]), undefined, "no system row → legacy render");
     assert.equal(readFlowSystem([]), undefined, "empty view → legacy render");
-    const wrongMsgid: EgressViewRow = { rid: 0, msgid: "some-other-id", tokens: 1, type: "system", role: "system", bytes: "X" };
-    assert.equal(readFlowSystem([wrongMsgid]), undefined, "only the egress-system msgid is the system row");
+    // #9013: the sentinel IS the rid — an un-stamped row (no rid assigned yet)
+    // is not the booked carrier.
+    const unStamped: EgressViewRow = { msgid: EGRESS_SYSTEM_MSGID, tokens: 1, type: "system", role: "system", bytes: "X" };
+    assert.equal(readFlowSystem([unStamped]), undefined, "un-stamped rows carry no sentinel rid → not the carrier");
 });
 
 // ---------------------------------------------------------------------------
