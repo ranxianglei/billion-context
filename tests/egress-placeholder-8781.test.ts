@@ -10,7 +10,7 @@ import {
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
-import { buildEgressViewRows, recordEgressTurn, recordEgressTurnDelta, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { buildEgressViewRows, recordEgressTurnDelta, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { renderCoreId, elementOfCore } from "../src/msgid-pin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
