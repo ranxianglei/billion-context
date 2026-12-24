@@ -5,6 +5,14 @@
 // a WireLaneAdapter; everything protocol-agnostic (egress authority, snapshot,
 // the kernel pass, record/serve, the error ladder, clamping, stats, the ack)
 // runs ONCE here. prepare-<wire>.ts become thin adapters over runLane.
+//
+// The hooks below are the SEAMS where a lane's wire format diverges from the
+// shared spine. Every hook is OPTIONAL: a lane that omits it gets the shared
+// default (the google lane, transcribed first, implements only the required
+// methods). A lane that overrides one (anthropic's prompt-cache marks, its
+// injectSystem, its nudge observability) supplies its own — the divergence is
+// then visible in exactly one adapter instead of being smeared through a
+// 1000-line prepare file.
 
 import type http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts, RenderStrategy } from "acp-kernel";
@@ -12,11 +20,13 @@ import type { OutputBudgetField } from "./budget.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
 import type { RawStripCounts } from "../marker/engine.js";
-import type { Session } from "../session.js";
+import type { PendingRetrieval, Session } from "../session.js";
 import type { Prepared } from "../server.js";
 import type { DecideConfig } from "../nudge-decide.js";
 import type { IncrProbeHit } from "./egress-incremental.js";
 import type { WireProtocol } from "../util.js";
+import type { CompressReasoningConfig } from "../reasoning-drop.js";
+import type { LaneDecisions } from "./lane-decisions.js";
 
 /** The wire-specific surface a lane adapter supplies. Everything the shared
  *  orchestration cannot know without the wire format. */
@@ -33,13 +43,16 @@ export interface WireLaneAdapter {
     readonly imageReserveWire: string;
     /** ACP-tag dialect token ("function" for google; the other lanes differ). */
     readonly dialect: "function" | "hybrid";
+
     /** wire body -> core messages + the client's system text. */
     toCore(parsed: unknown, opts: { egressPlaneOn: boolean }): { msgs: BiliMessage[]; systemText: string };
-    /** core messages -> the wire's conversation array (google contents / anthropic+openai messages / responses input). */
-    coreToWire(core: readonly BiliMessage[], opts: { model?: string }): unknown;
+    /** core messages -> the wire's conversation array (google contents / anthropic+openai messages / responses input).
+     *  state carries the lane's post-kernel render state (e.g. anthropic's prompt-cache marks). */
+    coreToWire(core: readonly BiliMessage[], opts: { model?: string; state?: LaneRenderState }): unknown;
     /** append a text block to the wire conversation (google merges into the trailing user turn; the others push). */
     appendNudge(contents: unknown, text: string, model?: string): unknown;
-    /** assemble the outbound system from the ordered sysParts (+ keep the client's original object byte-stable when nothing was added). */
+    /** assemble the outbound system from the ordered sysParts (+ keep the client's original object byte-stable when nothing was added).
+     *  Used when assembleSystem is absent (the google lane's systemInstruction assembly). */
     buildSystem(a: { sysParts: string[]; clientSystem: string; parsed: Record<string, unknown> }): unknown;
     /** assemble the outbound request body from the rebuilt conversation + tools + system. */
     buildBody(a: { parsed: unknown; contents: unknown; tools: unknown; system: unknown }): Record<string, unknown>;
@@ -59,6 +72,158 @@ export interface WireLaneAdapter {
     inboundConversation(body: unknown): unknown;
     /** the protocol-specific extras merged into the returned Prepared. */
     buildPreparedExtra(a: LanePreparedExtra): Partial<Prepared>;
+
+    // ---- optional seams: a lane overrides these when its wire diverges ----
+
+    /** BEFORE anything else (before the msgid strip). Returns a Prepared to
+     *  short-circuit the whole spine (anthropic's auto-mode classifier / Threads /
+     *  global-scope passthroughs), or undefined to continue — and may mutate
+     *  the inbound body in place first (anthropic's rewriteInboundThreadContinue). */
+    preSpine?(a: LaneArgs): Prepared | undefined;
+    /** override the kernel-pass options that differ per wire (anthropic's
+     *  detectRewrite witness + retrievals arm + modelForDiag + foldWarnSuppressed).
+     *  The shared default is detectRewrite { shouldRun: true, dshWitness: false },
+     *  modelForDiag = model, foldWarnSuppressed = isTitleGen, no retrievals. */
+    kernelOptions?(a: LaneArgs & { dshRebased: boolean }): { detectRewrite: { shouldRun: boolean; dshWitness: boolean }; retrievals?: boolean; modelForDiag?: string; foldWarnSuppressed?: boolean };
+    /** assemble the outbound system when the lane does NOT use the shared
+     *  sysParts assembly (anthropic's injectSystem, openai's injectOpenaiSystem).
+     *  Returns the body system field, the outbound system TEXT (record/stats), and
+     *  (for openai) the sysParts to inject into the wire conversation. */
+    assembleSystem?(a: SystemAssemblyCtx): { systemOut: unknown; outboundSystem: string; sysParts?: string[]; sysNotes?: string[] };
+    /** inject the system into the wire conversation AFTER coreToWire (openai: the
+     *  system is a leading message, not a body field). */
+    injectSystemIntoWire?(contents: unknown, sysParts: string[]): unknown;
+    /** append the reconciled system notes (anthropic: insertBeforeTrailingSystemRun,
+     *  only when the ledger did NOT serve; the shared default joins into the tail
+     *  user turn via appendNudge). */
+    appendSystemNotes?(a: AppendSystemNotesCtx): unknown;
+    /** the lane's prompt-cache / cache-control marks (anthropic #1637/#8949).
+     *  computeOn runs after the kernel pass (non-incremental) or after the
+     *  ledger serve (incremental); stampSystem rewrites the body system field. */
+    cacheMarks?: { computeOn(a: CacheMarksCtx): LaneCacheState; stampSystem(systemOut: unknown, state: LaneCacheState | undefined): unknown };
+    /** openai renders its system as a leading message in the conversation rather
+     *  than a body field; the hook splices the assembled sysParts in. */
+    injectSystemIntoWire?(contents: unknown, sysParts: string[]): unknown;
+    /** observability after a nudge is injected (anthropic/openai emitNudgeInjected
+     *  + nudgeDebugMeta). */
+    nudgePostInject?(a: NudgePostInjectCtx): void;
+    /** render + attach the retrieval notes after the nudge block (anthropic/openai). */
+    retrievalNotes?(a: RetrievalNotesCtx): { contents: unknown; attachedRetrievalNoteIds: string[] };
+    /** the lane's billed-caliber stats (anthropic/openai/responses carry the
+     *  upper-bound local-input estimate + probe membership; the shared default is
+     *  the google text-estimate). */
+    recordStats?(a: StatsCtx): void;
+    /** the msgid pin block (anthropic #4491/#4316/#6785: inline pin + seq stamps
+     *  + observation + incremental fallback + mode header). Returns the (possibly
+     *  re-pinned) messages and the mode headers. The hook owns its OWN gate order
+     *  (anthropic checks pluginMode before the rollout flag before the egress gate). */
+    msgidPin?(a: MsgidPinCtx): { msgs: BiliMessage[]; msgidModeHeaders: Record<string, string> | undefined };
+    /** the value noteSystemPromptFingerprint hashes (#1921). Most lanes hash the
+     *  toCore systemText; anthropic hashes the RAW client system object. Default: systemText. */
+    fingerprintSystem?(a: { parsed: Record<string, unknown>; systemText: string; clientSystem: string }): unknown;
+    /** #3222 reasoning-drop config, computed on the rendered view BEFORE the kernel
+     *  pass (anthropic/openai/responses; google omits — it has no reasoning blocks). */
+    computeReasoningBlank?(a: { renderMsgs: CoreMessage[]; reasoning: CompressReasoningConfig | undefined; session: Session; upstreamOrigin: string; parsed: Record<string, unknown> }): CompressReasoningConfig | undefined;
+}
+
+/** Context for the msgidPin hook. */
+export interface MsgidPinCtx {
+    msgs: BiliMessage[];
+    incomingMsgIds: unknown;
+    incomingMsgSeqs: unknown;
+    sessionId: string;
+    log: (level: string, msg: string) => void;
+    pluginMode: boolean;
+    /** true when the egress plane is on (the pin is removed under egress, #8804). */
+    egressPlaneOn: boolean;
+    parsed: Record<string, unknown>;
+}
+
+/** The per-request render state the spine threads to coreToWire (anthropic's
+ *  prompt-cache marks). google leaves it undefined. */
+export interface LaneRenderState {
+    cacheMarks?: Map<string, { type: "ephemeral" }>;
+    clientCacheControls?: Map<string, unknown>;
+}
+
+/** What the cacheMarks hook computes (anthropic's computeMarksOn result). */
+export interface LaneCacheState {
+    marks?: Map<string, { type: "ephemeral" }>;
+    clientCacheControls?: Map<string, unknown>;
+}
+
+/** Context for the cacheMarks.computeOn hook (everything the anthropic
+ *  computeMarksOn closure captures). */
+export interface CacheMarksCtx {
+    view: CoreMessage[];
+    attachedRetrievals: PendingRetrieval[];
+    session: Session;
+    parsed: Record<string, unknown>;
+    pluginMode: boolean;
+}
+
+/** Context for the assembleSystem hook (everything injectSystem / injectOpenaiSystem need). */
+export interface SystemAssemblyCtx {
+    clientSystem: string;
+    prompts: Prompts;
+    surface: PackSurface;
+    config: Config;
+    /** the ccr-adjusted loop config (anthropic feeds this to injectSystem as its config). */
+    loopConfig: Config;
+    laneDecisions: LaneDecisions;
+    renderStrategy: RenderStrategy;
+    processedMessages: CoreMessage[];
+    parsed: Record<string, unknown>;
+    visibilityMarkers: boolean;
+    isTitleGen: boolean;
+    session: Session;
+    log: (level: string, msg: string) => void;
+    sessionId: string;
+    upstreamOrigin: string;
+    model: string | undefined;
+    opts: ProxyOptions;
+}
+
+/** Context for appendSystemNotes. */
+export interface AppendSystemNotesCtx {
+    contents: unknown;
+    sysNotes: string[];
+    model: string | undefined;
+    /** true when serveFromLedger returned null (the kernel output is the outbound). */
+    servedFromLedger: boolean;
+}
+
+/** Context for nudgePostInject (observability after a successful nudge append). */
+export interface NudgePostInjectCtx {
+    kind: "fallback" | "decide" | "legacy";
+    text: string;
+    nudge: NudgeDecision;
+    contents: unknown;
+    sessionId: string;
+}
+
+/** Context for retrievalNotes. */
+export interface RetrievalNotesCtx {
+    contents: unknown;
+    sessionId: string;
+    session: Session;
+}
+
+/** Context for recordStats (the lane's billed-caliber stats). */
+export interface StatsCtx {
+    sessionId: string;
+    processedMessages: CoreMessage[];
+    originalMessages: CoreMessage[];
+    systemOut: unknown;
+    outboundSystem: string | undefined;
+    toolsOut: unknown;
+    rebuilt: Record<string, unknown>;
+    opts: ProxyOptions;
+    upstreamOrigin: string;
+    isTitleGen: boolean;
+    incomingMsgIds: unknown;
+    session: Session;
+    model: string | undefined;
 }
 
 /** Context handed to buildPreparedExtra so each lane can stamp its own fields. */
@@ -80,6 +245,18 @@ export interface LanePreparedExtra {
     renderStrategy: RenderStrategy;
     clientSystem: string;
     model: string | undefined;
+    /** the kernel's attached retrievals (anthropic/openai retrieval surface). */
+    attachedRetrievals?: PendingRetrieval[];
+    /** the retrieval-note ids attached to the outbound (retrievalNotes hook). */
+    attachedRetrievalNoteIds?: string[];
+    /** the lane's prompt-cache marks (anthropic). */
+    cacheMarks?: Map<string, { type: "ephemeral" }>;
+    /** the lane's client-side cache controls (anthropic). */
+    clientCacheControls?: Map<string, unknown>;
+    /** #3222: the reasoning-drop config computed on the rendered view. */
+    reasoningBlank?: CompressReasoningConfig;
+    /** #6785: the msgid-mode header (anthropic). */
+    msgidModeHeaders?: Record<string, string>;
 }
 
 /** The arguments every prepare-<wire> entry point receives (identical across lanes). */
@@ -103,4 +280,8 @@ export interface LaneArgs {
     decide?: DecideConfig;
     isReprepare: boolean;
     incrHit?: IncrProbeHit;
+    /** #3222 reasoning-drop config (anthropic/openai/responses; google omits). */
+    reasoning?: CompressReasoningConfig;
+    /** the resolved model id for diagnostics (anthropic passes resolvedModel). */
+    resolvedModel?: string;
 }

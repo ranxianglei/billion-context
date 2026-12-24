@@ -1,5 +1,6 @@
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
+import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { renderNudgeText } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import type { BiliMessage } from "acp-kernel/wire";
@@ -14,7 +15,7 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
-import { coveredRealHistoryIds, markDirty, type Session } from "../session.js";
+import { coveredRealHistoryIds, markDirty, type Session, type PendingRetrieval } from "../session.js";
 import { getStore } from "../persist.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 import { ABSORB_TOOL_NAME, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
@@ -40,7 +41,7 @@ import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
 import type { DecideConfig } from "../nudge-decide.js";
 import type { IncrProbeHit } from "./egress-incremental.js";
-import type { WireLaneAdapter, LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
+import type { WireLaneAdapter, LaneArgs, LanePreparedExtra, LaneCacheState } from "./lane-runtime.js";
 
 
 /** The shared lane spine. `adapter` supplies the wire format; everything else
@@ -50,10 +51,15 @@ import type { WireLaneAdapter, LaneArgs, LanePreparedExtra } from "./lane-runtim
 export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Prepared> {
     const { parsed: parsedIn, opts, core, config, prompts, surface, log, session, pluginMode, internalFallback, nativeWindow, model, stream, visibilityMarkers, upstreamOrigin, req, decide, isReprepare, incrHit } = a;
     const sessionId = session.id;
+    // anthropic's auto-mode classifier / Threads / global-scope passthroughs
+    // short-circuit the whole spine before any msgid/marker handling (#9174).
+    const pre = adapter.preSpine?.(a);
+    if (pre !== undefined) return pre;
     // #8970/#6525: read + strip the client's msgid carriers before anything can
     // reach the real upstream; pin behind the rollout gate (shared contract).
     let parsed = parsedIn as Record<string, unknown>;
     let incomingMsgIds = parsed[MSG_IDS_BODY_FIELD];
+    let incomingMsgSeqs = parsed[MSG_SEQS_BODY_FIELD];
     delete parsed[MSG_IDS_BODY_FIELD];
     delete parsed[MSG_SEQS_BODY_FIELD];
     let inboundMessageCount = adapter.inboundMessageCount(parsed);
@@ -73,6 +79,16 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     // #8964: function-level so the ack (outside the try) can read it.
     let egressArmed = false;
     let toolsOut: unknown = parsed.tools;
+    // #6785: the msgid-mode header rides alongside the egress ack (anthropic).
+    let msgidModeHeaders: Record<string, string> | undefined;
+    // #9176: the lane's prompt-cache marks (anthropic), threaded to coreToWire + stampSystem.
+    let cacheState: LaneCacheState | undefined;
+    // the retrieval-note ids attached to the outbound (retrievalNotes hook).
+    let attachedRetrievalNoteIds: string[] | undefined;
+    // the kernel's attached retrieval refs (anthropic Prepared extras).
+    let attachedRetrievals: PendingRetrieval[] | undefined;
+    // #3222: the reasoning-drop config computed on the rendered view (anthropic/openai/responses).
+    let reasoningBlank: CompressReasoningConfig | undefined;
 
     const genMax = (parsed as { generationConfig?: { maxOutputTokens?: number } }).generationConfig?.maxOutputTokens;
     const maxTokens = typeof genMax === "number" ? genMax : 8192;
@@ -119,14 +135,25 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         const systemText = coreOut.systemText;
         clientSystem = systemText;
         // Title-gen side-requests carry their own tiny system — don't reconcile.
-        if (opts.stableSystemAnchor && !pluginMode && !isTitleGen) {
+        // Lanes with assembleSystem (anthropic/openai/responses) reconcile inside
+        // their own system assembly (they rewrite the body's system field, not
+        // just the clientSystem variable), so the shared anchor is skipped for them.
+        if (opts.stableSystemAnchor && !pluginMode && !isTitleGen && !adapter.assembleSystem) {
             const outcome = reconcileSystemAnchor(session, adapter.protocol, systemText, sessionId, log);
             sysNotes = outcome.notes;
             clientSystem = outcome.outbound;
         }
         originalMessages = msgs;
-        // #6525/#4491/#8804: msgid pin — egress-off plugin lanes only.
-        if (!egressPlaneGateOn()) {
+        // #6525/#4491/#8804: msgid pin — egress-off plugin lanes only. The hook
+        // (anthropic) owns its full gate order (pin + seq stamps + observation +
+        // incremental fallback + mode header); the shared default is the google
+        // inline pin.
+        const pinR = adapter.msgidPin?.({ msgs, incomingMsgIds, incomingMsgSeqs, sessionId, log, pluginMode, egressPlaneOn: egressPlaneGateOn(), parsed });
+        if (pinR !== undefined) {
+            msgs = pinR.msgs;
+            originalMessages = msgs;
+            msgidModeHeaders = pinR.msgidModeHeaders;
+        } else if (!egressPlaneGateOn()) {
             if (pluginMode && incomingMsgIds !== undefined) {
                 if (featureEnabled("pluginLaneServerHistory")) {
                     const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
@@ -191,7 +218,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         const rulesActive = rulesEnabled(config) && shouldInject && !egMode;
         const loopConfig = ccrLoopConfig(session, { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() });
         // Native-compaction detection (shared detectAndRebaseNativeCompaction, #9174).
-        detectAndRebaseNativeCompaction({
+        const { dshRebased } = detectAndRebaseNativeCompaction({
             session, msgs, knownRefsBefore: undefined, log, sessionId,
             titleGen: isTitleGen,
             compactsClientSide: laneDecisions.profile.compactsClientSide,
@@ -202,11 +229,19 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         if (pluginMode && !isTitleGen) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
-        if (!isTitleGen) noteSystemPromptFingerprint(session, systemText, { sessionId, log });
+        // #1921: the fingerprint input is lane-specific (anthropic hashes the RAW
+        // client system object, the rest hash the toCore systemText).
+        const fpSystem = adapter.fingerprintSystem ? adapter.fingerprintSystem({ parsed, systemText, clientSystem }) : systemText;
+        if (!isTitleGen) noteSystemPromptFingerprint(session, fpSystem, { sessionId, log });
         // #1195: pre-turn snapshot of the fold's covered ids.
         const foldCoveredBefore = session.stats.pendingFoldUsage === true
             ? coveredRealHistoryIds(session.state.blocks)
             : null;
+        // #3222: reasoning-drop config on the rendered view, BEFORE the kernel pass
+        // (anthropic/openai/responses; google has no reasoning blocks → undefined).
+        reasoningBlank = adapter.computeReasoningBlank?.({ renderMsgs, reasoning: a.reasoning, session, upstreamOrigin, parsed });
+        // the kernel-pass options that differ per wire (anthropic's witness + retrievals).
+        const kopts = adapter.kernelOptions?.({ ...a, dshRebased });
         // #9174: protocol-agnostic middle — kernel pass + post-kernel orchestration.
         const pipeline = await runCorePipeline({
             session, log, sessionId, core, config, loopConfig,
@@ -214,37 +249,58 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
             msgs, originalMessages, tokenCount, tokenCountSource, renderStrategy,
             knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
             laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
-            decide, modelForDiag: model, pluginMode,
-            detectRewrite: { shouldRun: true, dshWitness: false },
-            foldWarnSuppressed: isTitleGen,
+            decide, modelForDiag: kopts?.modelForDiag ?? model, pluginMode,
+            reasoningBlank,
+            detectRewrite: kopts?.detectRewrite ?? { shouldRun: true, dshWitness: false },
+            retrievals: kopts?.retrievals,
+            foldWarnSuppressed: kopts && "foldWarnSuppressed" in kopts ? kopts.foldWarnSuppressed : isTitleGen,
         });
         const { turn, egressMessages, egIncremental, willInjectNudge, emergencyPressureHeld } = pipeline;
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
         nudgeStampsBefore = pipeline.nudgeStampsBefore;
+        attachedRetrievals = pipeline.attachedRetrievals;
         // #7398: the pre-injection core is captured here; record runs after the
         // system is assembled so the recorded system row is the OUTBOUND system.
         const laneCoreForRecord = egressMessages;
 
-        // ONLY the static compress prompt joins the client's system text — the
-        // system is the prefix-cache anchor and must stay byte-stable across turns.
-        const sysParts: string[] = [];
-        if (clientSystem) sysParts.push(clientSystem);
-        let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
-        else if (!isTitleGen && renderStrategy !== "none") {
-            // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
-            const tagsOnly = buildAcpTagsOnlyPrompt(adapter.dialect, prompts, messageTimestampSections(surface?.promptSections));
-            if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
+        // #9176: the lane's prompt-cache marks (anthropic), computed on the
+        // post-kernel view. Non-incremental arm; the incremental arm recomputes on
+        // the served view below.
+        if (adapter.cacheMarks && !egIncremental) {
+            cacheState = adapter.cacheMarks.computeOn({ view: processedMessages, attachedRetrievals: pipeline.attachedRetrievals ?? [], session, parsed, pluginMode });
         }
-        // #4305: standing generation-boundary note — rides the ACP standing block.
-        if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
-        if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
-        if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt(adapter.dialect));
-        outboundSystem = sysParts.join("\n\n");
-        // Keep the client's original system object byte-identical when nothing was added.
-        systemOut = adapter.buildSystem({ sysParts, clientSystem, parsed });
+
+        // System assembly: lanes with assembleSystem (anthropic/openai/responses)
+        // own their whole system build (anchor reconciliation, injectSystem, the
+        // body system field); the rest use the shared sysParts spine.
+        let sysParts: string[] = [];
+        if (adapter.assembleSystem) {
+            const asm = adapter.assembleSystem({ clientSystem, prompts, surface, config, loopConfig, laneDecisions, renderStrategy, processedMessages, parsed, visibilityMarkers, isTitleGen, session, log, sessionId, upstreamOrigin, model, opts });
+            systemOut = asm.systemOut;
+            outboundSystem = asm.outboundSystem;
+            sysParts = asm.sysParts ?? [];
+            if (asm.sysNotes !== undefined) sysNotes = asm.sysNotes;
+        } else {
+            // ONLY the static compress prompt joins the client's system text — the
+            // system is the prefix-cache anchor and must stay byte-stable across turns.
+            if (clientSystem) sysParts.push(clientSystem);
+            let acpStandingPushed = false;
+            if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
+            else if (!isTitleGen && renderStrategy !== "none") {
+                // #1881: the NEVER-echo prohibition follows the rendered tags, not the tool switch.
+                const tagsOnly = buildAcpTagsOnlyPrompt(adapter.dialect, prompts, messageTimestampSections(surface?.promptSections));
+                if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
+            }
+            // #4305: standing generation-boundary note — rides the ACP standing block.
+            if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
+            if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
+            if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt(adapter.dialect));
+            outboundSystem = sysParts.join("\n\n");
+            // Keep the client's original system object byte-identical when nothing was added.
+            systemOut = adapter.buildSystem({ sysParts, clientSystem, parsed });
+        }
         // #8312 POST-KERNEL RECORD + SERVE-FROM-LOG. #9174 ruling: ④write → ⑤read → ③render.
         let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
         if (!isTitleGen && egressPlaneGateOn()) {
@@ -263,15 +319,24 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         }
         // ⑤ read-table → ③ render the source of truth.
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
-        // #9176: on the incremental arm the served wire IS the ledger view.
-        if (egIncremental && serveSource !== null) processedMessages = serveSource;
-        contents = adapter.coreToWire((serveSource ?? egressMessages) as BiliMessage[], { model });
+        // #9176: on the incremental arm the served wire IS the ledger view, so the
+        // cache marks are recomputed on the served view (anthropic).
+        if (egIncremental && serveSource !== null) {
+            if (adapter.cacheMarks) cacheState = adapter.cacheMarks.computeOn({ view: serveSource, attachedRetrievals: pipeline.attachedRetrievals ?? [], session, parsed, pluginMode });
+            processedMessages = serveSource;
+        }
+        contents = adapter.coreToWire((serveSource ?? egressMessages) as BiliMessage[], { model, state: cacheState !== undefined ? { cacheMarks: cacheState.marks, clientCacheControls: cacheState.clientCacheControls } : undefined });
+        // openai renders its system as a leading message rather than a body field.
+        if (adapter.injectSystemIntoWire) contents = adapter.injectSystemIntoWire(contents, sysParts);
         if (injectTools) {
             toolsOut = adapter.injectTools({ tools: parsed.tools, specs: adapter.toolSpecs({ session, absorbBlock, absorbActive, rulesActive, ccrOn: ccrEnabled(session), imageRescaleArmed: imageRescaleToolArmed(session), blockOpsActive }), toolPrompts: surface?.toolPrompts, ccrOn: ccrEnabled(session), externalOn: externalSummaryEnabled(config) });
         }
         if (sysNotes.length > 0) {
-            contents = adapter.appendNudge(contents, sysNotes.join("\n\n---\n\n"), model);
+            if (adapter.appendSystemNotes) contents = adapter.appendSystemNotes({ contents, sysNotes, model, servedFromLedger: serveSource !== null });
+            else contents = adapter.appendNudge(contents, sysNotes.join("\n\n---\n\n"), model);
         }
+        // the lane's cache-mark stamping of the body system field (anthropic).
+        if (adapter.cacheMarks) systemOut = adapter.cacheMarks.stampSystem(systemOut, cacheState);
         if (willInjectNudge && turn.nudge) {
             // #2228: model-decided timing — gentle/over-limit T1 arms ask the model first.
             const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
@@ -280,8 +345,10 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
                 try {
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, adapter.protocol);
                     if (rendered.text) {
-                        contents = adapter.appendNudge(contents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(rendered.text, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(rendered.text, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers));
+                        contents = adapter.appendNudge(contents, wireText, model);
                         nudgeOutcome = "injected";
+                        if (adapter.nudgePostInject) adapter.nudgePostInject({ kind: "fallback", text: wireText, nudge: turn.nudge, contents, sessionId });
                     } else {
                         nudgeOutcome = "skipped";
                     }
@@ -297,8 +364,10 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        contents = adapter.appendNudge(contents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers));
+                        contents = adapter.appendNudge(contents, wireText, model);
                         nudgeOutcome = "injected";
+                        if (adapter.nudgePostInject) adapter.nudgePostInject({ kind: "decide", text: wireText, nudge: turn.nudge, contents, sessionId });
                     } else {
                         nudgeOutcome = "skipped";
                         log("info", `[${sessionId}] [acp-decide] yes but no live range left to target — skipping injection`);
@@ -312,8 +381,10 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
                 try {
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, adapter.protocol);
                     if (rendered.text) {
-                        contents = adapter.appendNudge(contents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(rendered.text, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(rendered.text, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers));
+                        contents = adapter.appendNudge(contents, wireText, model);
                         nudgeOutcome = "injected";
+                        if (adapter.nudgePostInject) adapter.nudgePostInject({ kind: "legacy", text: wireText, nudge: turn.nudge, contents, sessionId });
                     } else {
                         nudgeOutcome = "skipped";
                     }
@@ -324,6 +395,13 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
             }
         } else if (emergencyPressureHeld) {
             nudgeOutcome = "gated";
+        }
+
+        // the lane's retrieval-note rendering (anthropic appends them as a user turn).
+        if (adapter.retrievalNotes) {
+            const rn = adapter.retrievalNotes({ contents, sessionId, session });
+            contents = rn.contents;
+            attachedRetrievalNoteIds = rn.attachedRetrievalNoteIds;
         }
 
     } catch (err) {
@@ -359,14 +437,18 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     clampOutgoingOutput(rebuilt, adapter.clampPath, { systemText: clientSystem, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, adapter.imageReserveWire as "anthropic" | "openai" | "responses" | "google", rebuilt, opts, upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed, opts.routes, upstreamOrigin, opts.sessionHeader, model) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     // #532 / #1933 F1 + #2407: billed-caliber stats (title-gen side requests skip).
-    if (!isTitleGen && outboundSystem !== undefined) {
-        session.metadata.systemPromptTokens = countSystemAndToolsTokens(outboundSystem, toolsOut);
-    }
-    if (!isTitleGen) {
-        session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
-            + countSystemAndToolsTokens(outboundSystem ?? "", toolsOut)
-            + imageReserveFor(session, adapter.imageReserveWire as "anthropic" | "openai" | "responses" | "google", rebuilt, opts, upstreamOrigin);
-        if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
+    if (adapter.recordStats) {
+        adapter.recordStats({ sessionId, processedMessages, originalMessages, systemOut, outboundSystem, toolsOut, rebuilt, opts, upstreamOrigin, isTitleGen, incomingMsgIds, session, model });
+    } else {
+        if (!isTitleGen && outboundSystem !== undefined) {
+            session.metadata.systemPromptTokens = countSystemAndToolsTokens(outboundSystem, toolsOut);
+        }
+        if (!isTitleGen) {
+            session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
+                + countSystemAndToolsTokens(outboundSystem ?? "", toolsOut)
+                + imageReserveFor(session, adapter.imageReserveWire as "anthropic" | "openai" | "responses" | "google", rebuilt, opts, upstreamOrigin);
+            if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
+        }
     }
     // #3397 durability-before-render: rows durable NOW, before the model call.
     getStore().ingestRowsNow(session);
@@ -379,7 +461,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore, prompts, surface, systemNotes: sysNotes, renderStrategy, clientSystem, model };
+    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore, prompts, surface, systemNotes: sysNotes, renderStrategy, clientSystem, model, attachedRetrievals, attachedRetrievalNoteIds, cacheMarks: cacheState?.marks, clientCacheControls: cacheState?.clientCacheControls, reasoningBlank, msgidModeHeaders };
     return {
         body: JSON.stringify(rebuilt),
         parsedBody: rebuilt,
