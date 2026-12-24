@@ -298,6 +298,40 @@ export function buildIncomingImageIndex(
     return indexCoreImages(msgs, state, sessionId);
 }
 
+/** Fast O(1) spill cache avoiding repeated multi-hundred-MiB Buffer.from(b64, "base64")
+ *  + SHA-256 passes on every full-replay turn of image-heavy sessions. Keyed by
+ *  (sessionId, ref, idx, msgId, mediaType, b64 length, head/tail 32 chars). Each hit
+ *  still verifies statSync(path).size === decodedBytes so truncated/deleted spills on
+ *  disk are repaired immediately. */
+const SPILL_CACHE_MAX = 4096;
+const spillCache = new Map<string, IndexedImage>();
+
+function spillCacheKey(sessionId: string, ref: string, idx: number, msgId: string, im: RestorableImage): string {
+    const b = im.b64;
+    const head = b.slice(0, 32);
+    const tail = b.length > 32 ? b.slice(-32) : "";
+    return `${sessionId}\0${ref}\0${idx}\0${msgId}\0${im.mediaType}\0${b.length}\0${head}\0${tail}`;
+}
+
+function getCachedSpill(key: string): IndexedImage | undefined {
+    const hit = spillCache.get(key);
+    if (!hit) return undefined;
+    try {
+        const st = statSync(hit.path, { throwIfNoEntry: false });
+        if (st?.isFile() && st.size === hit.bytes) return hit;
+    } catch {}
+    spillCache.delete(key);
+    return undefined;
+}
+
+function putCachedSpill(key: string, entry: IndexedImage): void {
+    if (spillCache.size >= SPILL_CACHE_MAX) {
+        const first = spillCache.keys().next().value;
+        if (first !== undefined) spillCache.delete(first);
+    }
+    spillCache.set(key, entry);
+}
+
 /** Index a CORE message array (already converted) by mNNNNN ref, spilling each
  *  carried image to <stateDir>/retrieve/img/<sessionId>/ (#1995). This is the
  *  per-message half of buildIncomingImageIndex. refreshIncomingImageIndexFromCores
@@ -324,6 +358,12 @@ function indexCoreImages(
         const arr = index.get(ref) ?? [];
         if (!index.has(ref)) index.set(ref, arr);
         imgs.forEach((im, i) => {
+            const cKey = spillCacheKey(sessionId, ref, i, m.id, im);
+            const cached = getCachedSpill(cKey);
+            if (cached) {
+                arr.push(cached);
+                return;
+            }
             // #1995 review: spill at index-time so the session retains only
             // metadata + path (never base64). Skip-if-exists keeps the steady
             // state to one stat per image per turn, not a full decode + write.
@@ -335,7 +375,14 @@ function indexCoreImages(
                 const d = decodeImageDims(im.b64);
                 if (d) { width = d.w; height = d.h; }
             } catch {}
-            arr.push({ mediaType: im.mediaType, bytes: im.bytes, width, height, path });
+            let actualBytes = im.bytes;
+            try {
+                const st = statSync(path, { throwIfNoEntry: false });
+                if (st?.isFile()) actualBytes = st.size;
+            } catch {}
+            const entry: IndexedImage = { mediaType: im.mediaType, bytes: actualBytes, width, height, path };
+            putCachedSpill(cKey, entry);
+            arr.push(entry);
         });
     }
     return index;
