@@ -282,13 +282,24 @@ function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
         // pi-inline deliver a finished generation in one burst. Register
         // BEFORE driving the pipeline so no commit can outrun us.
         const committed = new Promise<void>((resolveCommit) => res.onCommitted(resolveCommit));
+        const transport = (url: string, options: FetchOptions): Promise<Response> => {
+            // The pseudo-request's x-bili-* metadata is the DSH→engine control
+            // plane. rawFetch is the final host→upstream boundary: none of that
+            // metadata belongs there. Likewise remove bili's synthesized
+            // x-session-id, but preserve one the host itself supplied.
+            const headers = new Headers(options.headers);
+            for (const key of [...headers.keys()]) if (key.startsWith("x-bili-")) headers.delete(key);
+            const hostSessionId = Object.entries(req.headers).find(([key]) => key.toLowerCase() === "x-session-id")?.[1];
+            if (hostSessionId === undefined) headers.delete("x-session-id");
+            else headers.set("x-session-id", Array.isArray(hostSessionId) ? hostSessionId.join(", ") : hostSessionId);
+            return (rawFetch ?? globalThis.fetch)(url, { ...options, headers } as RequestInit);
+        };
         // The whole dispatch runs under the host's PRE-PATCH fetch: every
         // upstream call the pipeline makes (forward, count-tokens,
         // registry…) takes this transport instead of globalThis.fetch,
         // which in the inline lane is bili's own patch chain — following
         // it would rewrite the upstream URL back onto the pseudo-origin
         // and loop forever.
-        const transport = (url: string, options: FetchOptions): Promise<Response> => (rawFetch ?? globalThis.fetch)(url, options as RequestInit);
         const pipeline = withFetchTransport(
             transport,
             () => handle(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse, ctx.opts, ctx.core, ctx.config, ctx.log, ctx.instanceId, ctx.instanceStartedAt, ctx.proxyWatchers, ctx.initialWatcherPid, ctx.adminCtx),
