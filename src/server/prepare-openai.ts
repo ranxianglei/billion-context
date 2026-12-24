@@ -65,9 +65,9 @@ export function serveOpenaiOutbound(view: readonly EgressViewRow[]): OpenAIMessa
     if (core === null) return null;
     return hardenOpenaiAssistantContent(coreToOpenai(systemToUser(core, (m: BiliMessage) => isRenderedSummaryMessage(m))));
 }
-import {resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume} from "./egress-lane-io.js";
+import {resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome} from "./egress-lane-io.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
-import {makeEgressDeferHandler, detectAndRebaseNativeCompaction, runCorePipeline} from "./core-pipeline.js";
+import {makeEgressDeferHandler, detectAndRebaseNativeCompaction, runCorePipeline, recordEgressLaneTurn, serveFromLedger} from "./core-pipeline.js";
 import {DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome} from "./fastpath.js";
 import {tryAssembleIncrView, readLastAnchorRid, type IncrAssembledView, type IncrProbeHit} from "./egress-incremental.js";
 import {collectRequestIds, probeRequestMembership} from "../request-membership.js";
@@ -185,6 +185,10 @@ export async function prepareOpenai(
     // #7398 seg 4: the legacy core-portion elements (captured at the
     // :coreToOpenai chain) — the shadow comparison target for serve-from-log.
     let legacyCoreElements: unknown = undefined;
+    // #9174 item-3: keep the WHOLE authority outcome (not just base/baseSeq) so
+    // the unified record leg (recordEgressLaneTurn) can apply its record-core
+    // gate (auth.recordCore === null -> skip) exactly like the form-A lanes.
+    let egressAuth: EgressAuthorityOutcome | null = null;
     let egressBaseRows: EgressViewRow[] | null = null;
     let egressBaseSeq = 0;
     let egressSwapApplied = false;
@@ -474,6 +478,7 @@ export async function prepareOpenai(
             const st = getStore().egressOpLogStore();
             if (st) {
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+                egressAuth = auth;
                 egressBaseRows = auth.base;
                 egressBaseSeq = auth.baseSeq;
                 egressBootstrap = auth.bootstrapping;
@@ -647,54 +652,51 @@ export async function prepareOpenai(
             const st = getStore().egressOpLogStore();
             if (st) {
                 try {
-                    const view = recordEgressTurn({
-                        store: st,
+                    // #9174 item-3: unified record leg — the SAME recordEgressLaneTurn
+                    // WRITE half the form-A lanes (google/anthropic/responses) use,
+                    // not a direct recordEgressTurn. recordEgressLaneTurn applies the
+                    // record-core gate (egressAuth.recordCore === null → skip) and
+                    // backfills carrier rids internally (#9004), so the explicit
+                    // syncCarrierRidsFromLedger call is gone.
+                    const recorded = recordEgressLaneTurn({
+                        st,
                         sessionId,
-                        prev: egressBaseRows ?? undefined,
-                        baseSeq: egressBaseSeq,
+                        session,
+                        log,
+                        egressAuth,
+                        egressArmed,
+                        egressSwapApplied,
+                        // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
+                        incrementalResend: incrView !== undefined,
                         // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
                         // through this lane must not re-book them (the record seam would fault).
                         conversation: withoutTurnSeparators(egressMessages),
                         systemText: openaiOutboundSystem,
-                        nowMs: Date.now(),
-                        blockLedger: egressBlockLedgerFor(session),
-                        armed: egressArmed,
-                        // #8921 (source-based): the kernel's own truncation latch → rids, so the
-                        // armed U-gate exempts the kernel's emergency truncation by provenance.
-                        truncatedRids: egressTruncationRids(session.state),
-                        // #9021: incremental-resend arm re-records own ledger seed rows — skip fork cutoff.
-                        incrementalResend: incrView !== undefined,
                         // #8970: defer the append — the batch is buffered as
                         // this turn's pending and flushes at res-done (save()).
                         deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                     });
-                    // #9004: backfill block.carrierRid from the booked carrier so the
-                    // kernel stamps it with ledgerSeq on later turns — the carrier
-                    // binds by rid, not msgid (the #9016 lookup is retired).
-                    syncCarrierRidsFromLedger(session, view);
-                    egressRecordOk = true;
-                    const elements = serveOpenaiOutbound(view);
-                    if (elements !== null) {
-                        rebuiltMessages = elements;
+                    egressRecordOk = recorded !== null;
+                    // #9174 item-3: unified READ half — serveFromLedger replays the
+                    // booked rows into core, but ONLY on an authoritative turn (swap
+                    // applied); a non-authoritative record-only turn returns null and
+                    // falls through to the kernel-output render below (the ledger is
+                    // not yet the content authority). An authoritative turn whose
+                    // rebuild is null throws EgressInvariantFaultError inside
+                    // serveFromLedger (loud 500, rule 0) — the explicit null-branch
+                    // the old inline leg carried is now the shared primitive's job.
+                    const servedCore = serveFromLedger(recorded, egressSwapApplied, egressArmed);
+                    if (servedCore !== null) {
+                        rebuiltMessages = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(servedCore, (m) => isRenderedSummaryMessage(m))));
                         egressServedFromLog = true;
-                        log("info", `[${sessionId}] egress-serve: served ${view.length} rows from op-log`);
+                        log("info", `[${sessionId}] egress-serve: served ${recorded?.length ?? 0} rows from op-log`);
                         // #9176: on the incremental arm restore processedMessages to
-                        // the full ledger view (the wire `elements` are the outbound
-                        // render; downstream consumers — clamping, local estimates,
-                        // relay — need the core history the tail-only kernel output
-                        // no longer carries).
-                        if (egIncremental) {
-                            const servedCore = rebuildCoreFromLog(view);
-                            if (servedCore !== null) processedMessages = servedCore;
-                        }
-                    } else if (egressArmed && egressSwapApplied) {
-                        // #9160 exit control: a NULL rebuild on an authoritative
-                        // turn (log gap / out-of-scope row) is the same
-                        // ledger/outbound desync as a thrown rebuild fault — but
-                        // a null RETURN is not a throw, so the catch below never
-                        // sees it. Fail loudly (rule 0); never fall through to
-                        // the kernel-output fallback.
-                        throw new EgressInvariantFaultError(`egress-serve rebuild returned null on an authoritative turn (log gap or out-of-scope row) — refusing to serve kernel output beside the ledger`);
+                        // the full ledger view (the wire render is the outbound;
+                        // downstream consumers — clamping, local estimates, relay —
+                        // need the core history the tail-only kernel output no longer
+                        // carries). serveFromLedger already rebuilt the core once, so
+                        // reuse it instead of a second rebuildCoreFromLog.
+                        if (egIncremental) processedMessages = servedCore;
                     }
                 } catch (err) {
                     // #8098: the hard-assertion faults propagate (400 → the
