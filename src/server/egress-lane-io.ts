@@ -720,10 +720,11 @@ export function recordEgressTurnSafely(
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
         /** #8349 review (Finding A): envelope cmd=create is the client's fresh
-          *  truth — forward it so recordEgressTurn keeps diffEgressView's
-          *  force-retire (the create re-anchors the session). #8908: the D gate
-          *  is retired, but the reanchor path still emits its D-run; the openai
-          *  lane passes the same. */
+          *  truth — forward it so recordEgressTurn re-anchors the session. #9298:
+          *  the reanchor retirement is now explicit — an UNTAGGED create emits ONE
+          *  D+range over the non-system prev rows (buildCreateReanchorOps); a
+          *  rid-TAGGED create keeps cited rows' identity (buildFoldOps). The old
+          *  diffEgressView force-retire is gone; the openai lane passes the same. */
         reanchor?: boolean;
         /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
           *  caller's chain declaration (the responses lane passes it when the body

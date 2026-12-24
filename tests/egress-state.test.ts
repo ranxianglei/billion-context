@@ -30,7 +30,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressStateView, egressFork, egressStateRead, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, diffEgressView, egressReplay, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateView, egressFork, egressStateRead, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, buildFoldOps, egressReplay, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
 
 
 // egressStateAppend (the unguarded legacy append primitive) was deleted in the
@@ -333,7 +333,7 @@ const V = (msgid: string, bytes = "h_" + msgid, tokens = 3, type = "text"): Egre
 test("diff: case 1 — tail append emits exactly one +I anchored to the last row", () => {
     const prev = stamped([V("a"), V("b")]);
     const next = [...prev, V("c")];
-    const ops = diffEgressView(prev, next);
+    const ops = buildFoldOps(prev, next);
     assert.deepEqual(ops, [{ type: "I", direction: "req", rid: 3, msgid: "c", after: 2, tokens: 3, typeTag: "text", bytes: "h_c" }]);
     assert.deepEqual(norm(egressReplay(prev, ops)), norm(next));
 });
@@ -341,12 +341,12 @@ test("diff: case 1 — tail append emits exactly one +I anchored to the last row
 test("diff: cases 2+3 — nudge appears (+I) and vanishes (-D) without touching the prefix", () => {
     const base = stamped([V("a"), V("b")]);
     const nudged = stamped([...base, V("nudge", "h_n", 1, "nudge")]);
-    assert.deepEqual(diffEgressView(base, nudged), [
+    assert.deepEqual(buildFoldOps(base, nudged), [
         { type: "I", direction: "req", rid: 3, msgid: "nudge", after: 2, tokens: 1, typeTag: "nudge", bytes: "h_n" },
     ]);
-    assert.deepEqual(norm(egressReplay(base, diffEgressView(base, nudged))), norm(nudged));
-    assert.deepEqual(diffEgressView(nudged, base), [{ type: "D", start: 3, end: 3 }]);
-    assert.deepEqual(norm(egressReplay(nudged, diffEgressView(nudged, base))), norm(base));
+    assert.deepEqual(norm(egressReplay(base, buildFoldOps(base, nudged))), norm(nudged));
+    assert.deepEqual(buildFoldOps(nudged, base), [{ type: "D", start: 3, end: 3 }]);
+    assert.deepEqual(norm(egressReplay(nudged, buildFoldOps(nudged, base))), norm(base));
 });
 
 test("diff: case 4 — fold replaces a range with one summary row after the surviving anchor", () => {
@@ -354,18 +354,18 @@ test("diff: case 4 — fold replaces a range with one summary row after the surv
     // rid-only: survivors keep their rid (prev[0]=a rid1, prev[5]=f rid6); the
     // summary is new (no rid) -> fresh I; b..e (rid2..5) leave via D.
     const folded = [prev[0], V("sum", "h_sum", 42, "acp_summary"), prev[5]];
-    assert.deepEqual(diffEgressView(prev, folded), [
+    assert.deepEqual(buildFoldOps(prev, folded), [
         { type: "D", start: 2, end: 5 },
         { type: "I", direction: "req", rid: 7, msgid: "sum", after: 1, tokens: 42, typeTag: "acp_summary", bytes: "h_sum" },
     ]);
-    assert.deepEqual(norm(egressReplay(prev, diffEgressView(prev, folded))), norm(folded));
+    assert.deepEqual(norm(egressReplay(prev, buildFoldOps(prev, folded))), norm(folded));
 });
 
 test("diff: case U — content edit of an existing row is a +U, position and triple untouched", () => {
     const prev = stamped([V("a", "h_a1"), V("b")]);
     const next = [{ ...prev[0], bytes: "h_a2" }, prev[1]];
-    assert.deepEqual(diffEgressView(prev, next), [{ type: "U", rid: 1, bytes: "h_a2" }]);
-    const replayed = egressReplay(prev, diffEgressView(prev, next));
+    assert.deepEqual(buildFoldOps(prev, next), [{ type: "U", rid: 1, bytes: "h_a2" }]);
+    const replayed = egressReplay(prev, buildFoldOps(prev, next));
     assert.deepEqual(norm(replayed), norm(next));
     assert.equal(replayed[0].tokens, 3, "+U must not touch tokens");
 });
@@ -385,7 +385,7 @@ test("diff: #9014 — the fork cutoff is evaluated BY VIEW POSITION: a mid-view 
         { msgid: "mid", tokens: 3, type: "text", bytes: "h_mid", direction: "req", rid: 5 },
         { msgid: "tail", tokens: 3, type: "text", bytes: "h_tail", direction: "req", rid: 4 },
     ];
-    const ops1 = diffEgressView(prev1, [prev1[0], prev1[1]], 5, { matchCutoffRid: 4 });
+    const ops1 = buildFoldOps(prev1, [prev1[0], prev1[1]], 5, { matchCutoffRid: 4 });
     assert.deepEqual(ops1, [], `mid-view row (rid 5 > tail 4, pos 0 <= tail's pos 1) binds — got ${JSON.stringify(ops1)}`);
     assert.deepEqual(norm(egressReplay(prev1, ops1)), norm([prev1[0], prev1[1]]));
 
@@ -398,7 +398,7 @@ test("diff: #9014 — the fork cutoff is evaluated BY VIEW POSITION: a mid-view 
         { msgid: "u4", tokens: 3, type: "text", bytes: "h_u4", direction: "req", rid: 4 },
         { msgid: "u6", tokens: 3, type: "text", bytes: "h_u6", direction: "req", rid: 6 },
     ];
-    const ops2 = diffEgressView(prev2, [prev2[0], prev2[1], prev2[2]], 6, { matchCutoffRid: 4 });
+    const ops2 = buildFoldOps(prev2, [prev2[0], prev2[1], prev2[2]], 6, { matchCutoffRid: 4 });
     const d2 = ops2.filter((o) => o.type === "D");
     const i2 = ops2.filter((o) => o.type === "I");
     assert.equal(d2.length, 1, `the post-fork row's old occurrence (u6) retires — got ${JSON.stringify(ops2)}`);
@@ -415,7 +415,7 @@ test("diff: collision pair — deleting the second row is a pure -D, no ghost (i
     // prev = [A(x,bytesA,rid1), B(x,bytesB,rid2)]; next = [A(x,bytesA)]
     const prev = stamped([V("x", "h_xA"), V("x", "h_xB")]);
     const next = [prev[0]];
-    const ops = diffEgressView(prev, next);
+    const ops = buildFoldOps(prev, next);
     // The survivor keeps its OWN rid (bytes match the first occurrence) — a
     // pure -D of the deleted occurrence. The old first-wins spine marked both
     // rows "spine" (spine.has(msgid) was true for both), so it emitted NO D
@@ -432,7 +432,7 @@ test("diff: collision pair — deleting the first row keeps the second's bytes o
     // prev = [A(x,bytesA,rid1), B(x,bytesB,rid2)]; next = [B(x,bytesB)]
     const prev = stamped([V("x", "h_xA"), V("x", "h_xB")]);
     const next = [prev[1]];
-    const ops = diffEgressView(prev, next);
+    const ops = buildFoldOps(prev, next);
     // The survivor (B) keeps its OWN rid (bytes match the second occurrence)
     // — a pure -D of A. The old first-wins code matched next to A (rid1) and
     // emitted U{rid1, bytesB}, leaving BOTH rows with B's bytes (mismatch)
@@ -451,7 +451,7 @@ test("diff: collision pair — editing the surviving row is a +U on its own rid"
     // silently target the first-wins row's bytes.
     const prev = stamped([V("x", "h_xA"), V("x", "h_xB")]);
     const next = [{ ...prev[0], bytes: "h_xA2" }];
-    const ops = diffEgressView(prev, next);
+    const ops = buildFoldOps(prev, next);
     // D ops are emitted before U ops (the diff's fixed op order).
     assert.deepEqual(ops, [
         { type: "D", start: 2, end: 2 },
@@ -473,7 +473,7 @@ test("diff: a row binds by rid ALONE — a different msgid on the slot never blo
     // msgid "b" — the U carries no msgid, so no cross-check can contradict.
     const prev = stamped([V("a", "h_a"), V("b", "h_b")]);
     const next = [prev[0], { ...V("x", "h_x"), rid: 2 }];
-    const ops = diffEgressView(prev, next);
+    const ops = buildFoldOps(prev, next);
     assert.deepEqual(ops, [{ type: "U", rid: 2, bytes: "h_x" }]);
     const replayed = egressReplay(prev, ops);
     assert.equal(replayed.length, 2);
@@ -487,7 +487,7 @@ test("diff: a row binds by rid ALONE — a different msgid on the slot never blo
 test("diff: 3-part message (one element, N occurrences) — editing part 3 is a +U on its own rid (Path A shape)", () => {
     const prev = stamped([V("m1", "h_p0"), V("m1", "h_p1"), V("m1", "h_p2")]); // rids 1,2,3
     const next = [prev[0], prev[1], { ...prev[2], bytes: "h_p2x" }]; // part 3 (rid3) edited
-    const ops = diffEgressView(prev, next);
+    const ops = buildFoldOps(prev, next);
     assert.deepEqual(ops, [{ type: "U", rid: 3, bytes: "h_p2x" }], "exactly one +U on the edited part's rid");
     const replayed = egressReplay(prev, ops);
     assert.deepEqual(norm(replayed), norm(next));
@@ -497,7 +497,7 @@ test("diff: 3-part message (one element, N occurrences) — editing part 3 is a 
 test("diff: deleting the last part of a 3-part message is a clean -D of its rid (Path A shape)", () => {
     const prev = stamped([V("m1", "h_p0"), V("m1", "h_p1"), V("m1", "h_p2")]); // rids 1,2,3
     const next = [prev[0], prev[1]]; // part 3 (rid3) removed
-    const ops = diffEgressView(prev, next);
+    const ops = buildFoldOps(prev, next);
     assert.deepEqual(ops, [{ type: "D", start: 3, end: 3 }], "a pure -D of the removed part, no ghost");
     const replayed = egressReplay(prev, ops);
     assert.deepEqual(norm(replayed), norm(next));
@@ -514,11 +514,11 @@ test("diff: deleting the last part of a 3-part message is a clean -D of its rid 
 test("diff: fold — the summary takes a FRESH rid and never inherits a folded row's", () => {
     const prev = stamped([V("a"), V("b"), V("c"), V("d"), V("e")]); // rids 1..5
     const next = [prev[0], V("sum", "h_sum", 40, "acp_summary"), prev[4]];
-    assert.deepEqual(diffEgressView(prev, next), [
+    assert.deepEqual(buildFoldOps(prev, next), [
         { type: "D", start: 2, end: 4 },
         { type: "I", direction: "req", rid: 6, msgid: "sum", after: 1, tokens: 40, typeTag: "acp_summary", bytes: "h_sum" },
     ]);
-    const replayed = egressReplay(prev, diffEgressView(prev, next));
+    const replayed = egressReplay(prev, buildFoldOps(prev, next));
     assert.deepEqual(norm(replayed), norm(next));
     assert.equal(replayed[1].rid, 6, "the summary is a NEW message with a NEW number — it never inherits a folded row's");
 });
@@ -571,7 +571,7 @@ test("diff: rid-only — reordering rid-tagged rows is a no-op (rid is stable id
     // the same row, so a pure reorder binds both by rid and emits nothing. The
     // old "move = D+I (consumes a rid)" was composite-spine monotonicity-repair
     // fallback — removed; rows no longer renumber when their order changes.
-    assert.deepEqual(diffEgressView(prev, next), []);
+    assert.deepEqual(buildFoldOps(prev, next), []);
 });
 
 test("diff: mid-conversation insertion in an idless session keeps stable rids (server-issued identity C1)", () => {
@@ -587,7 +587,7 @@ test("diff: mid-conversation insertion in an idless session keeps stable rids (s
     // keep their rids; the inserted row takes a fresh one.
     const prev = stamped([V("", "u1"), V("", "a1"), V("", "u2")]); // rids 1, 2, 3
     const next = [prev[0], V("", "u_new"), prev[1], prev[2]];       // u1, u_new, a1, u2
-    const ops = diffEgressView(prev, next);
+    const ops = buildFoldOps(prev, next);
     // exactly one insertion — no D, and crucially no U re-binding a stable rid
     assert.deepEqual(ops, [
         { type: "I", direction: "req", rid: 4, msgid: "", after: 1, tokens: 3, typeTag: "text", bytes: "u_new" },
@@ -601,14 +601,14 @@ test("diff: mid-conversation insertion in an idless session keeps stable rids (s
 });
 
 test("diff: empty views and empty diff (both directions)", () => {
-    assert.deepEqual(diffEgressView([], []), []);
-    assert.deepEqual(diffEgressView(stamped([V("a"), V("b")]), stamped([V("a"), V("b")])), []);
-    const fromEmpty = diffEgressView([], [V("a"), V("b")]);
+    assert.deepEqual(buildFoldOps([], []), []);
+    assert.deepEqual(buildFoldOps(stamped([V("a"), V("b")]), stamped([V("a"), V("b")])), []);
+    const fromEmpty = buildFoldOps([], [V("a"), V("b")]);
     assert.deepEqual(fromEmpty, [
         { type: "I", direction: "req", rid: 1, msgid: "a", after: null, tokens: 3, typeTag: "text", bytes: "h_a" },
         { type: "I", direction: "req", rid: 2, msgid: "b", after: 1, tokens: 3, typeTag: "text", bytes: "h_b" },
     ]);
-    const toEmpty = diffEgressView(stamped([V("a"), V("b")]), []);
+    const toEmpty = buildFoldOps(stamped([V("a"), V("b")]), []);
     assert.deepEqual(toEmpty, [{ type: "D", start: 1, end: 2 }]);
 });
 
@@ -637,7 +637,7 @@ test("diff property: 300 random sparse mutations — replay(prev, diff) ≡ next
             // (the old "move a row to a new position" mutation is gone: under
             // rid-only a pure reorder emits no op and replay identity is
             // order-sensitive, so it no longer models a real transition.)
-            const ops = diffEgressView(prev, next);
+            const ops = buildFoldOps(prev, next);
             assert.deepEqual(norm(egressReplay(prev, ops)), norm(next), `replay identity at iter ${iter}`);
             // carry the REPLAYED view forward (it carries the rids the next
             // iteration's diff/replay must resolve; norm-identity above
@@ -653,7 +653,7 @@ test("diff property: 300 random sparse mutations — replay(prev, diff) ≡ next
             // a fresh log built from the final diff from empty
             void iter;
         }
-        const fromEmpty = diffEgressView([], view);
+        const fromEmpty = buildFoldOps([], view);
         seedAppend(H.db, S, fromEmpty, 1_000);
         assert.deepEqual(norm(egressStateView(H.db, S)), norm(view), "DB log built from diff(empty, final) replays to the final view");
     } finally {

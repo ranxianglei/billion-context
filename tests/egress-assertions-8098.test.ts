@@ -178,7 +178,7 @@ test("#8098-7 (2026-12-10 amendment — server-issued identity; #8949 fixture): 
     // An EMPTY ledger has no host ids to protect — #8949: the codec mints
     // "" (no identity yet, never an h_ content hash) on the egress plane,
     // buildEgressViewRows maps it to the server-issued "" identity, and the
-    // rid diffEgressView allocates is the message's number (the ACP tag). The
+    // rid buildFoldOps allocates is the message's number (the ACP tag). The
     // turn records; nothing is lost on restart.
     const view = turn(st, sid, [M("", "idless first row")], { armed: false });
     assert.ok(flowCount(dbOf(st), sid) > 0, "the idless turn recorded");

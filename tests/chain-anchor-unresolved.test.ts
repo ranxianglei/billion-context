@@ -111,7 +111,7 @@ const flowCount = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string)
 // pinned by tests/egress-rid-row-identity.test.ts ("chain guard … content
 // -rewrite U … the retire-D trigger is retired with the normal-path D"). The
 // guard code itself is unchanged — its D branch is simply unreachable on the
-// normal path now (diffEgressView only runs for reanchor/fold, and the fold
+// normal path now (buildFoldOps only runs for reanchor/fold, and the fold
 // booking never carries chainDeclared).
 
 test("2: declared FULL resend with an addition (clean I-only diff) → records", { timeout: 60_000 }, () => {

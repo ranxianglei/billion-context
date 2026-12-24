@@ -12,7 +12,7 @@
  * every view-producing path (#9244's skip-the-assertion approach was closed).
  *
  * Ground truth: the delta ops must equal EXACTLY the ops the old full-diff
- * produced (diffEgressView over the re-rendered view), and the landed store
+ * produced (buildFoldOps over the re-rendered view), and the landed store
  * view must equal the replay of those ops. These cases pin that equivalence,
  * the provenance exemptions, the exclusion-retirement edge, and the state
  * parity of computeFoldDelta vs the re-render it replaces.
@@ -36,7 +36,7 @@ import {
     type EgressOpLogStore,
     type EgressSourceMsg,
 } from "../src/storage/egress-record.ts";
-import { diffEgressView, egressReplay, type EgressOp } from "../src/storage/egress-state.ts";
+import { buildFoldOps, egressReplay, type EgressOp } from "../src/storage/egress-state.ts";
 import { ingressEgressRows, reasoningBlankRidsFromRefs, egressTruncationRids } from "../src/server/egress-lane-io.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { createCore, defaultConfig, createInitialState } from "acp-kernel";
@@ -159,7 +159,7 @@ test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, a
     // Path A — the OLD fold booking's product: full re-render + full view diff.
     const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
     const highWater = st.egressStateMaxRid?.(sid) ?? 0;
-    const opsA = diffEgressView(prevView, buildEgressViewRows(turnA.messages as never, SYSTEM), highWater, { reanchor: false });
+    const opsA = buildFoldOps(prevView, buildEgressViewRows(turnA.messages as never, SYSTEM), highWater, { reanchor: false });
     // Path B — the delta declarations mapped onto ledger ops.
     const opsB = buildFoldDeltaOps({
         sessionId: sid,
@@ -210,7 +210,7 @@ test("#9232-2: the reasoning-blank U lands via provenance; without the declarati
     assert.ok(rids && rids.size > 0, "the blank declaration is present");
     const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
     const highWater = st.egressStateMaxRid?.(sid) ?? 0;
-    const opsA = diffEgressView(prevView, buildEgressViewRows(turnA.messages as never, SYSTEM), highWater, { reanchor: false });
+    const opsA = buildFoldOps(prevView, buildEgressViewRows(turnA.messages as never, SYSTEM), highWater, { reanchor: false });
     const opsB = buildFoldDeltaOps({
         sessionId: sid,
         prev: prevView,
@@ -344,7 +344,7 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
         return rows;
     };
     // (a) two consecutive insertions: the second anchors on the FIRST's fresh
-    // rid (freshRidById chain ≡ diffEgressView's `last = insRid`).
+    // rid (freshRidById chain ≡ buildFoldOps's `last = insRid`).
     {
         const prev = prevWithRids([["r1", "one", 1], ["r2", "two", 2]]);
         const ops = buildFoldDeltaOps({
