@@ -968,9 +968,10 @@ function egressStripLeadingTagText(text: string): string {
 }
 
 /** Echo comparison: content-equal ignoring the tag layer AND the server-managed
- *  id (h_ / acp_flow / r<rid>) — an echoed line re-hashed by the kernel differs
- *  from the ledger row only in that transient fingerprint (a res row's id is
- *  r<rid>; the echo's is whatever the kernel minted). */
+ *  id (h_ / acp_flow / r<rid> / the "" birth marker) — an echoed line re-hashed
+ *  by the kernel differs from the ledger row only in that transient fingerprint
+ *  (a res row's id is r<rid>; the echo's is whatever the kernel minted; a row
+ *  born "" (#8949) before its stamp lands carries the empty marker). */
 export function egressEchoContentEq(a: string, b: string): boolean {
     const normalize = (raw: string): string | undefined => {
         let p: unknown;
@@ -978,7 +979,13 @@ export function egressEchoContentEq(a: string, b: string): boolean {
         if (typeof p !== "object" || p === null || Array.isArray(p)) return undefined;
         const rec = { ...(p as Record<string, unknown>) };
         const id = rec.id;
-        if (typeof id === "string" && (EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
+        // #9271: "" is the #8949 no-id BIRTH marker — a plane row is born
+        // without an id and only the record leg's res-rewrite (or the ingress
+        // stamp) ever gives it a server id, so "" belongs to the same
+        // server-managed id class as h_ / r<rid> / acp_flow and must not count
+        // as content drift: a born "" row has to compare equal to its stamped
+        // r<rid> echo, or the #8908/#8953 absorption never fires.
+        if (typeof id === "string" && (id === "" || EGRESS_H_ROOT_RE.test(elementOfCore(id).element) || EGRESS_R_ROOT_RE.test(elementOfCore(id).element) || FLOW_PLACEHOLDER_RE.test(elementOfCore(id).element))) delete rec.id;
         // The kernel re-stamps these volatile sidecar fields per request (the
         // citation renderer mints `ts` at first sight and re-renders wireIndex /
         // ledgerSeq), and none of them is message content — an echoed line that
