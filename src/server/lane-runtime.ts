@@ -37,15 +37,24 @@ export interface WireLaneAdapter {
      *  computes its own. */
     renderStrategy(): RenderStrategy;
     /** Output-budget clamp for the rebuilt body, when the lane clamps at all.
-     *  google and anthropic do NOT clamp their outgoing body (byte-stable
-     *  passthrough — their originals never called clampOutgoingOutput); openai
-     *  (dynamic max_completion_tokens|max_tokens) and responses (max_output_tokens)
-     *  do. Absent → runLane skips the clamp entirely. */
+     *  anthropic does NOT clamp its outgoing body; google
+     *  (generationConfig.maxOutputTokens), openai (dynamic max_completion_tokens|max_tokens)
+     *  and responses (max_output_tokens) do. Absent → runLane skips the clamp entirely. */
     clampOutput?(a: ClampOutputCtx): void;
     /** imageReserveFor's wire argument. */
     readonly imageReserveWire: string;
     /** ACP-tag dialect token ("function" for google; the other lanes differ). */
     readonly dialect: "function" | "hybrid";
+    /** Title-generation detection is per-wire: google keys off
+     *  generationConfig.maxOutputTokens (the runLane default), openai/anthropic key off
+     *  max_tokens, and responses has no title-gen concept (it uses isCompactionTrigger).
+     *  isTitleGen gates the egress arm, fold reconciliation, detectAndRebase and stats. */
+    isTitleGen?(a: { parsed: unknown }): boolean;
+    /** Whether tool injection is gated on title-gen. google/openai: yes (shouldInject =
+     *  injectTool && !isTitleGen && !zedLane). anthropic/responses: no (shouldInject =
+     *  injectTool && !zedLane — the tool surface is independent of the title-gen check).
+     *  Defaults to true. */
+    readonly gateToolInjectOnTitleGen?: boolean;
 
     /** wire body -> core messages + the client's system text. */
     toCore(parsed: unknown, opts: { egressPlaneOn: boolean }): { msgs: BiliMessage[]; systemText: string };

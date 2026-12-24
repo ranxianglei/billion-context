@@ -91,9 +91,14 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
 
     const genMax = (parsed as { generationConfig?: { maxOutputTokens?: number } }).generationConfig?.maxOutputTokens;
     const maxTokens = typeof genMax === "number" ? genMax : 8192;
-    const isTitleGen = maxTokens <= 200;
+    // Title-gen detection is per-wire: google keys off generationConfig.maxOutputTokens (the
+    // default), openai/anthropic off max_tokens, responses has no title-gen concept. The
+    // adapter supplies its own; the default here is byte-identical to the google original.
+    const isTitleGen = adapter.isTitleGen ? adapter.isTitleGen({ parsed }) : maxTokens <= 200;
     const zedLane = req.headers["x-bili-zed-lane"] !== undefined;
-    const shouldInject = opts.compress.injectTool && !isTitleGen && !zedLane;
+    // google/openai gate tool injection on !isTitleGen; anthropic/responses do not (the tool
+    // surface is independent of the title-gen check) — gateToolInjectOnTitleGen defaults true.
+    const shouldInject = opts.compress.injectTool && (adapter.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && !zedLane;
     const injectTools = shouldInject && !pluginMode;
     const laneDecisions = resolveLaneDecisions({ protocol: adapter.protocol, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
     const renderStrategy = adapter.renderStrategy();
