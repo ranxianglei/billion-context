@@ -390,7 +390,7 @@ function assertEgressOpsInvariants(
 // rid is a full-mode fault. The armed U-gate above only inspects ops, so an
 // identical-bytes re-write (no U) slips past it; this closes that hole. Only the
 // system row is exempt — no other fallbacks (owner: 先红后修).
-function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[], reasoningBlankRids?: ReadonlySet<number>): void {
+function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[], reasoningBlankRids?: ReadonlySet<number>, truncatedRids?: ReadonlySet<number>): void {
     const rids = new Set<number>();
     for (const row of prev) if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid >= 1) rids.add(row.rid);
     for (const row of next) {
@@ -402,6 +402,11 @@ function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[
             // kernel DECLARED it blanked (reasoningBlankRids). That U is reclaim
             // provenance, not a full-mode rewrite — exempt exactly those rids.
             if (reasoningBlankRids !== undefined && reasoningBlankRids.has(hit)) continue;
+            // #8921: the kernel's own emergency-truncation clip re-writes a row the
+            // kernel DECLARED it clipped (truncatedRids). Server-side rendering by
+            // provenance — the SAME exemption the armed U-gate applies to a truncation
+            // U. A kernel-declared truncation is not a full-mode re-write.
+            if (truncatedRids !== undefined && truncatedRids.has(hit)) continue;
             throw new EgressInvariantFaultError(`full-duplicate write to existing ledger row rid ${hit} — egress is incremental by default; re-writing an accepted (frozen) rid is a full-mode fault`);
         }
     }
@@ -1404,7 +1409,25 @@ export function recordEgressTurn(args: {
         // the sentinel rid 0 instead of the msgid constant.
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
         // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
-        assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
+        // #9232: it inspects the full VIEW, so it must not run for fold bookings — a
+        // fold re-renders the whole conversation, but diffEgressView emits NO op for
+        // byte-equal survivor rows (they are no-ops, never written), yet they still
+        // appear in `next`, and the view assertion mistakes those no-op survivors for
+        // re-writes. Fold is incremental by construction and is guarded by the op-level
+        // U-gate above (the authoritative write check, keying on declared provenance).
+        // The normal record path keeps the assertion, now with the #8921 truncation
+        // provenance exemption. A fold is recognised by the `fold` flag (foldBooking)
+        // OR by the kernel's OWN proof of fold coverage in the block ledger
+        // (CompressionBlock.coveredRanges, #9120) — the latter is the production
+        // signal that a record carries a fold, so the view assertion cannot misfire on
+        // a fold's survivor rows however the record is booked.
+        const foldBooked = args.fold === true
+            || (args.blockLedger?.state.blocks ?? []).some(
+                (b) => b.active === true && b.coveredRanges !== undefined && b.coveredRanges.length > 0,
+            );
+        if (!foldBooked) {
+            assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids, args.truncatedRids);
+        }
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
