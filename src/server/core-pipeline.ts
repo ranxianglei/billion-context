@@ -132,10 +132,15 @@ export function recordEgressLaneTurn(args: {
      *  turn separators; the responses core is pre-cleaned). */
     conversation: readonly BiliMessage[];
     systemText: string;
+    /** #9275: the client's RAW system this turn (what the client declared, or
+     *  the re-injected established system — never the assembled outbound).
+     *  Persisted to the system row's `sys_in`; `systemText` stays in
+     *  `bytes`. Required: the lane always holds the split. */
+    systemInput: string;
     chainDeclared?: boolean;
     deferTo: EgressDeferHandler;
 }): EgressViewRow[] | null {
-    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, conversation, systemText, chainDeclared, deferTo } = args;
+    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
@@ -143,6 +148,7 @@ export function recordEgressLaneTurn(args: {
         incrementalResend,
         conversation,
         systemText,
+        systemInput,
         log,
         blockLedger: egressBlockLedgerFor(session),
         armed: egressArmed,

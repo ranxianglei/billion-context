@@ -47,7 +47,7 @@ import { CONVERTERS, resolvePromptCacheKey } from "./lane-converters.js";
 import { effectivePromptCacheRouting } from "../config.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
-import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
@@ -157,6 +157,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             : inA.toCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = coreOut.msgs;
         clientSystem = coreOut.systemText;
+        // #9275: did THIS turn's client carry a system? Captured before the
+        // re-injection below so the write leg can tell a genuine omission (a
+        // declare-once client relying on the ledger) from a client-supplied one.
+        const clientProvidedSystem = clientSystem.length > 0;
+        // #9275: on an omission turn, read the ledger's established RAW system
+        // (the sys_in column) back into clientSystem so the downstream consumers
+        // — token accounting, output clamp, decide-side body — and the system
+        // assembly see the full head, not just the bili blocks. This is a READ of
+        // the table's RAW column; the system ROW is NOT re-booked on omission
+        // turns (write leg below) — the table already holds the established head.
+        if (!clientProvidedSystem && !isTitleGen && egressPlaneGateOn()) clientSystem = establishedSystemFor(sessionId);
         // protocol-specific state (responses carries its projection here); the
         // other lanes leave it undefined.
         laneState = (coreOut as { laneState?: unknown }).laneState;
@@ -261,21 +272,29 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // #8312 POST-KERNEL RECORD + SERVE-FROM-LOG. #9174 ruling: ④write → ⑤read → ③render.
         let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
         const bookedSystem = outboundSystem ?? clientSystem;
+        // #9275: book a system row ONLY when this turn's client carried a system.
+        // On an omission turn the assembled head is just the bili blocks (no
+        // client system); writing it would clobber the established head the table
+        // already holds. Skip the write — the table persists the head (the diff
+        // never retires rid 0) and the read below serves it. A client that sends a
+        // system wins outright and re-stamps sys_in with its RAW.
+        const systemToBook = clientProvidedSystem ? bookedSystem : "";
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: bookedSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
+                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: systemToBook, systemInput: clientProvidedSystem ? clientSystem : "", deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
                 egressRecordOk = recorded !== null;
             }
         }
-        // #9229 flow-authority READ: the booked view's system row IS this
-        // turn's outbound system head — the table is the authority (owner
-        // ruling: "flow 表是啥渲染啥"). Trust it ONLY when this turn's write
-        // actually booked a system row: buildEgressViewRows pushes the rid-0
-        // row iff systemText is non-empty, and the diff never retires it —
-        // an empty bookedSystem would leave a STALE prior-turn row in the
-        // replay, and rendering that would resurrect a system the client
-        // dropped. undefined (no booked row) keeps the legacy assembly.
+        // #9229/#9275 flow-authority READ: the table's system row IS the outbound
+        // head — the table is the authority (owner ruling: "flow 表是啥渲染啥").
+        // On an omission turn the write leg books NO system row, so the
+        // established head persists in the table (the diff never retires rid 0)
+        // and readFlowSystem resolves that prior row — serving it is the #9275
+        // fix, not a stale resurrect. bookedSystem here is the re-injected full
+        // head (non-empty), so the read is trusted; undefined (no system row at
+        // all, e.g. a fresh session that never declared one) keeps the legacy
+        // assembly.
         flowSystem = recorded !== null && bookedSystem.length > 0 ? readFlowSystem(recorded) : undefined;
         // #9214: a fold re-anchor forces CREATE; defer the flag clear to the
         // res-done commit (the pending handle carries the intent so a failed

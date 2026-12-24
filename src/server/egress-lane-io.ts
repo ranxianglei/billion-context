@@ -693,6 +693,14 @@ export function reasoningBlankRidsFromRefs(refs: readonly string[] | undefined):
  * catch (named record faults are rethrown there; the generic tail is still a
  * lane fallback pending the batch-2 owner decision). ORDER MATTERS: record
  * BEFORE any serve-from-log — the served view must contain THIS turn's row. */
+// #9275: the ledger's established RAW client system (system row `sys_in`);
+// "" when nothing is established (egress off / no row / no sys_in).
+export function establishedSystemFor(sessionId: string): string {
+    const st = getStore().egressOpLogStore();
+    if (st === null || st === undefined) return "";
+    return st.egressSystemInput?.(sessionId) ?? "";
+}
+
 export function recordEgressTurnSafely(
     st: EgressOpLogStore,
     sessionId: string,
@@ -705,6 +713,9 @@ export function recordEgressTurnSafely(
         /** The kernel's OUTPUT this turn (post-rescale, post-inject). */
         conversation: readonly BiliMessage[];
         systemText: string;
+        /** #9275: the client's RAW system for the system row's `sys_in` (see
+         *  recordEgressTurn systemInput). Omitted = legacy single-text stamp. */
+        systemInput?: string;
         log: LaneLog;
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
@@ -749,6 +760,7 @@ export function recordEgressTurnSafely(
             baseSeq: args.baseSeq,
             conversation: args.conversation,
             systemText: args.systemText,
+            systemInput: args.systemInput,
             nowMs: Date.now(),
             blockLedger: args.blockLedger,
             armed: args.armed,
