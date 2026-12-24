@@ -37,9 +37,23 @@ import { SessionStore } from "../src/persist.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { egressPlaneGateOn } from "../src/knobs.ts";
 
+const tempStores = [];
 const tempDirs = [];
 process.on("exit", () => {
-    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+    for (const st of tempStores) {
+        try {
+            st.close();
+        } catch {
+            /* best-effort teardown */
+        }
+    }
+    for (const dir of tempDirs) {
+        try {
+            rmSync(dir, { recursive: true, force: true });
+        } catch {
+            /* Windows handle/indexer teardown race */
+        }
+    }
 });
 
 const origEgressOpLogStore = SessionStore.prototype.egressOpLogStore;
@@ -52,6 +66,7 @@ SessionStore.prototype.egressOpLogStore = function () {
         const dir = mkdtempSync(path.join(tmpdir(), "bili-egress-store-"));
         tempDirs.push(dir);
         mem = UnifiedStore.open(path.join(dir, "index.db"), undefined, { legacyTables: false });
+        tempStores.push(mem);
         this.__egressTempStore = mem;
     }
     return mem;
