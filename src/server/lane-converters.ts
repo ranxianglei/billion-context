@@ -372,7 +372,17 @@ const responsesAdapter: WireLaneAdapter = {
     imageReserveWire: "responses",
     conversationField: "input",
     renderStrategy: () => (knobRenderNone() ? "none" : "text-plus-tool-result"),
-    isTitleGen: (p) => Number((p as { max_output_tokens?: number }).max_output_tokens ?? 0) <= 200,
+    // codex/responses sends NO max_output_tokens on a normal turn. isTitleGen must default to
+    // FALSE (egressTinyBudget semantics: absent or 0 → not title-gen, src/server/egress-lane-io.ts:259),
+    // else every codex turn is misread as title-gen and tool-injection + egress + stats all get skipped.
+    // Base prepare-responses.ts:234 had no title-gen tool gate at all (tools always injected); the
+    // egress side-request test was egressTinyBudget(parsed) (base :497). gateToolInjectOnTitleGen:false
+    // mirrors the anthropic adapter for the same reason.
+    gateToolInjectOnTitleGen: false,
+    isTitleGen: (p) => {
+        const v = (p as { max_output_tokens?: unknown }).max_output_tokens;
+        return typeof v === "number" && v > 0 && v <= 200;
+    },
     clampPath: (parsed) => ((parsed as Record<string, unknown>).max_output_tokens !== undefined ? "max_output_tokens" : undefined),
 
     toCore(parsed: unknown, opts: { egressPlaneOn: boolean }) {
