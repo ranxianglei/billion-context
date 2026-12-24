@@ -53,6 +53,7 @@ billion-context/
 │   │   ├── snapshot-render.ts    #   Snapshot render: outbound prefix from server transcript (#3756) + egress stable-prefix cache splice/cut (#5874 v2)
 │   │   ├── thread-tracking.ts    #   Anthropic Threads previous_message_id repair (#2701)
 │   │   ├── threads-lane.ts       #   Anthropic Threads lane: mirror, budget, reforge (#2926)
+│   │   ├── tool-surface.ts       #   Recursive Codex namespace and wire tool-declaration observer
 │   │   ├── thinking-posture.ts   #   Signature-less thinking posture: 400-wording detector + wire strip + session memory (#5998)
 │   │   ├── update-actions.ts     #   Web Updates tab actions over the self-updater (#3719)
 │   │   └── stream-io.ts          #   Small response-body reader for non-2xx inspection
