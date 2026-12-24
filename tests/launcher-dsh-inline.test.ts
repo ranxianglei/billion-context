@@ -44,6 +44,7 @@ test("runLaunch dsh-inline: no proxy spawned, BILI_DSH_INLINE=1, attach/proxy en
     const prevBcp = process.env.BILLION_CONTEXT_PROXY;
     const prevHttpsProxy = process.env.HTTPS_PROXY;
     const prevMitmHosts = process.env.BILI_MITM_HOSTS;
+    const prevNativeCompaction = process.env.BILI_DSH_NATIVE_COMPACTION;
     // Isolated DSH_HOME: a fresh profile with nothing persistently installed.
     const dshHome = path.join(home, ".dsh");
     process.env.DSH_HOME = dshHome;
@@ -52,6 +53,12 @@ test("runLaunch dsh-inline: no proxy spawned, BILI_DSH_INLINE=1, attach/proxy en
     process.env.BILLION_CONTEXT_PROXY = "http://127.0.0.1:9";
     process.env.HTTPS_PROXY = "http://127.0.0.1:9";
     process.env.BILI_MITM_HOSTS = "example.com";
+    // Pin native compaction OFF so the overlay's command-compact row is
+    // deterministic: #9181+ makes writeDshAcpPatch drop that row when
+    // BILI_DSH_NATIVE_COMPACTION is truthy, and this test is inherited by
+    // those branches via rebase. Without pinning, a CI shard with the var
+    // set would fail the command-compact assertion below.
+    process.env.BILI_DSH_NATIVE_COMPACTION = "";
     // Fake dsh binary; the spawn itself is faked.
     const fakeDsh = path.join(home, process.platform === "win32" ? "fake-dsh.cmd" : "fake-dsh");
     fs.writeFileSync(fakeDsh, process.platform === "win32" ? "@echo dsh 0.0.0\n" : '#!/bin/sh\necho "dsh 0.0.0"\n');
@@ -138,6 +145,8 @@ test("runLaunch dsh-inline: no proxy spawned, BILI_DSH_INLINE=1, attach/proxy en
         else process.env.HTTPS_PROXY = prevHttpsProxy;
         if (prevMitmHosts === undefined) delete process.env.BILI_MITM_HOSTS;
         else process.env.BILI_MITM_HOSTS = prevMitmHosts;
+        if (prevNativeCompaction === undefined) delete process.env.BILI_DSH_NATIVE_COMPACTION;
+        else process.env.BILI_DSH_NATIVE_COMPACTION = prevNativeCompaction;
         if (!distExisted) fs.rmSync(distAgent, { force: true });
         releaseFixture();
         rmrf(home);
