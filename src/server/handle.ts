@@ -1306,10 +1306,11 @@ async function handleRequest(
         // (the compact passthrough base with resetAfterSuccess; chain
         // continuations are parsed by prepareResponses). Relaying them
         // verbatim here would skip all of that.
-        const responsesOwnsShape = protocol === "responses" && (responsesCompact || typeof p?.previous_response_id === "string");
-        if (!responsesOwnsShape && noVendorConversation) {
+        const responsesNoGenPrewarm = protocol === "responses" && !responsesCompact && p?.generate === false;
+        const responsesOwnsShape = protocol === "responses" && !responsesNoGenPrewarm && (responsesCompact || typeof p?.previous_response_id === "string");
+        if ((!responsesOwnsShape && noVendorConversation) || responsesNoGenPrewarm) {
             const relayKey = `${upstreamOrigin}${urlPath}`;
-            if (!nonConversationRelayWarned.has(relayKey)) {
+            if (!responsesNoGenPrewarm && !nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
                 if (nonConversationRelayWarned.size > NON_CONVERSATION_RELAY_WARN_CAP) {
                     nonConversationRelayWarned.delete(nonConversationRelayWarned.values().next().value as string);
@@ -3948,7 +3949,7 @@ async function handleRequest(
                         parsed: laneParsed, req, opts, core, config: reqConfig, prompts: reqPrompts, surface: reqSurface, log, session,
                         pluginMode, internalFallback, nativeWindow: laneNativeWindow, model: laneModel, stream: laneStream,
                         visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
-                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
+                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel, identity: bodyIdentity,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the

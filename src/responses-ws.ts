@@ -877,7 +877,12 @@ export class ResponsesWsSession implements WsBridgeSession {
         // kernel's ref sequence, shifting every later fold anchor; injecting
         // tools and compression prompts into a no-generation request is pure
         // byte inflation. Forward verbatim on the upstream transport.
-        if (Array.isArray(body.input) && body.input.length === 0 && body.generate === false) {
+        // Prewarm probes (`generate: false` — either empty `input: []` or prefix-warming
+        // `input: [developer, additional_tools]` on modern `codex-rs`) are transport/cache
+        // warmups, never conversational turns. Routing a non-empty `generate: false` probe
+        // through ACP projects to 0 CoreMessages and causes `syncBlocks` to deactivate active
+        // fold blocks while overwriting `session.lastMessages` with `[]`.
+        if (Array.isArray(body.input) && body.generate === false) {
             void (async () => {
                 const sendFrame = (payload: string): void => { if (peer.readyState === WebSocket.OPEN) peer.send(payload); };
                 let sawTerminal = false;
