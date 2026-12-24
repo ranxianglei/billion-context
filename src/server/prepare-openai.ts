@@ -65,7 +65,7 @@ export function serveOpenaiOutbound(view: readonly EgressViewRow[]): OpenAIMessa
     if (core === null) return null;
     return hardenOpenaiAssistantContent(coreToOpenai(systemToUser(core, (m: BiliMessage) => isRenderedSummaryMessage(m))));
 }
-import {resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume} from "./egress-lane-io.js";
+import {resolveEgressAuthority, egressAuthorityArmed, egressBlockLedgerFor, buildEgressIdentityInput, egressTruncationRids, stampEgressRids, egressSwapConsume, egressRecordIncrement} from "./egress-lane-io.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
 import {makeEgressDeferHandler, detectAndRebaseNativeCompaction, runCorePipeline} from "./core-pipeline.js";
 import {DeltaReanchorError, PF_TAIL_IDS_HEADER, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, parseTailIdsForPin, type FastpathHit, type FastpathOutcome} from "./fastpath.js";
@@ -654,7 +654,7 @@ export async function prepareOpenai(
                         baseSeq: egressBaseSeq,
                         // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
                         // through this lane must not re-book them (the record seam would fault).
-                        conversation: withoutTurnSeparators(egIncremental ? egressMessages.slice(egTailFrom) : egressMessages),
+                        conversation: withoutTurnSeparators(egressRecordIncrement(egressMessages, turn.messages, egIncremental)),
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),

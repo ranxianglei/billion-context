@@ -670,6 +670,30 @@ export function egressSpliceKernelView(
     return egIncremental ? [...renderMsgs.slice(0, egTailFrom), ...turnMessages] : turnMessages;
 }
 
+/** #9176 boundary fix: the record leg must cut the POST-transform view at the
+ *  kernel tail's REAL position. `egTailFrom` is the seed/tail boundary in the
+ *  PRE-transform `renderMsgs`; the downstream transforms applied to the spliced
+ *  view (stripKernelSummaries, the #651 reasoning drop, ...) can delete messages
+ *  from the SEED region, which shifts the tail left — a stale
+ *  `.slice(egTailFrom)` then drops the first tail rows from the record, and the
+ *  next turn's seed silently loses recent history. Locate the tail by the message
+ *  ids the kernel emitted (`turn.messages`) — those ids survive every transform —
+ *  and cut from the first surviving one. A tail fully transformed away yields an
+ *  empty increment. When the turn was not the incremental pass the view is the
+ *  kernel output itself and is returned untouched. */
+export function egressRecordIncrement<T extends { id?: string }>(
+    view: T[],
+    turnMessages: readonly { id?: string }[],
+    egIncremental: boolean,
+): T[] {
+    if (!egIncremental) return view;
+    const tailIds = new Set<string>();
+    for (const m of turnMessages) if (typeof m.id === "string") tailIds.add(m.id);
+    let from = view.findIndex((m) => typeof m.id === "string" && tailIds.has(m.id));
+    if (from < 0) from = view.length;
+    return view.slice(from);
+}
+
 export function egressTruncationRids(state: CompressionState | undefined): ReadonlySet<number> {
     const rids = new Set<number>();
     for (const clip of state?.emergencyTruncateLatch ?? []) {

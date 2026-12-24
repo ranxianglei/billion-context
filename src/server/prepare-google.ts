@@ -33,7 +33,7 @@ import {estimateCoreMessages} from "../preflight.js";
 import {effectiveAbsorbBlock, effectiveBlockOpsEnabled} from "./prepare-responses.js";
 import {injectGoogleTool, injectTool} from "./inject.js";
 import {resolveLaneDecisions} from "./lane-decisions.js";
-import {egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome} from "./egress-lane-io.js";
+import {egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressRecordIncrement, type EgressAuthorityOutcome} from "./egress-lane-io.js";
 import {tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit} from "./egress-incremental.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
 import {makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline} from "./core-pipeline.js";
@@ -444,7 +444,7 @@ export async function prepareGoogle(
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
-                    conversation: withoutTurnSeparators(egIncremental ? laneCoreForRecord.slice(egTailFrom) : laneCoreForRecord),
+                    conversation: withoutTurnSeparators(egressRecordIncrement(laneCoreForRecord, turn.messages, egIncremental)),
                     systemText: googleOutboundSystem ?? googleClientSystem,
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });

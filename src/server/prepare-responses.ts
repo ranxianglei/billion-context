@@ -57,7 +57,7 @@ import {clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, d
 import {FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool} from "./inject.js";
 import {computeNudgeDecision, resolveLaneDecisions, surfaceOffDetail} from "./lane-decisions.js";
 import {pluginAgentHeader} from "../plugin.js";
-import {egressAuthorityArmed, egressTinyBudget, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, type EgressAuthorityOutcome} from "./egress-lane-io.js";
+import {egressAuthorityArmed, egressTinyBudget, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressKernelPass, egressSpliceKernelView, egressRecordIncrement, type EgressAuthorityOutcome} from "./egress-lane-io.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
 import {makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, runCorePipeline} from "./core-pipeline.js";
 import {EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError} from "../storage/egress-record.js";
@@ -733,7 +733,7 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: egressIncrActive,
-                    conversation: egIncremental ? coreForRecord.slice(egTailFrom) : coreForRecord,
+                    conversation: egressRecordIncrement(coreForRecord, turn.messages, egIncremental),
                     systemText: projection.systemParts.join("\n\n"),
                     chainDeclared: typeof parsed.previous_response_id === "string" && parsed.previous_response_id !== "",
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),

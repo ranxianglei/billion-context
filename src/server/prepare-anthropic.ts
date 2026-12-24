@@ -41,7 +41,7 @@ import {tryIncrementalPin} from "../snapshot/stage0.js";
 import {collectRequestIds, probeRequestMembership} from "../request-membership.js";
 import {alignIdSet, looksLikeSummaryCarrier} from "../msgid-algebra.js";
 import {currentCalibrationFactor} from "../util.js";
-import {egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome} from "./egress-lane-io.js";
+import {egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, egressRecordIncrement, type EgressAuthorityOutcome} from "./egress-lane-io.js";
 import {tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView, type IncrProbeHit} from "./egress-incremental.js";
 import {clearEgressPending, findEgressPendingResend, type EgressPendingTurn} from "./egress-pending.js";
 import {makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline} from "./core-pipeline.js";
@@ -648,7 +648,7 @@ export async function prepareAnthropic(
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
-                    conversation: withoutTurnSeparators(egIncremental ? laneCoreForRecord.slice(egTailFrom) : laneCoreForRecord),
+                    conversation: withoutTurnSeparators(egressRecordIncrement(laneCoreForRecord, turn.messages, egIncremental)),
                     systemText: extractSystem(systemOut) ?? "",
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });
