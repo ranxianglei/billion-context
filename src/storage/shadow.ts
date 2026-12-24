@@ -798,7 +798,7 @@ export class UnifiedShadow {
                     if (rows.length < VERIFY_BATCH_SIZE) break;
                 }
                 for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
-                    verifier.addMessages(this.sync.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE) }));
+                    verifier.addMessages(this.sync.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE), rawSplit: true }));
                 }
                 const verified = verifier.finish();
                 warnTailGaps(legacy.id, verified);
@@ -920,12 +920,25 @@ export class UnifiedShadow {
                 if (headMsgId === null) return false;
                 head = { msgId: headMsgId };
             }
-            const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head);
+            const plan = planIngestDelta(
+                legacy,
+                mark.seq,
+                mark.tailSeqs,
+                {
+                    msgId: boundary.msgId,
+                    contentHash: boundary.contentHash,
+                    identity: boundary.identity,
+                    verifyStoredIdentity: (expectedId) => this.sync!.verifyBoundaryContentIdentity(boundary.contentHash, expectedId),
+                },
+                hasRawTail,
+                head,
+            );
             if (plan) {
                 const applied = this.sync.ingestSession(plan, {
                     trustedSeq: mark.seq,
                     boundaryMsgId: boundary.msgId,
                     boundaryHash: boundary.contentHash,
+                    boundaryIdentity: boundary.identity,
                     trustedTailSeqs: mark.tailSeqs,
                 });
                 if (applied) this.stats.deltaIngests++;
@@ -1689,7 +1702,7 @@ export class UnifiedShadow {
                         if (rows.length < VERIFY_BATCH_SIZE) break;
                     }
                     for (let i = 0; i < verifier.messageSeqs.length; i += VERIFY_BATCH_SIZE) {
-                        verifier.addMessages(await backend.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE) }));
+                        verifier.addMessages(await backend.getMessages(legacy.id, { seqs: verifier.messageSeqs.slice(i, i + VERIFY_BATCH_SIZE), rawSplit: true }));
                     }
                     const verified = verifier.finish();
                     warnTailGaps(legacy.id, verified);

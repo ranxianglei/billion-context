@@ -703,7 +703,7 @@ export class MysqlBackend implements StorageBackend {
 
     async ingestSession(
         input: IngestSessionInput,
-        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
+        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; boundaryIdentity?: string; trustedTailSeqs: number[] },
         opts?: { completeLog?: boolean },
     ): Promise<boolean> {
         return this.ingestSessionOn(input, delta, opts);
@@ -711,7 +711,7 @@ export class MysqlBackend implements StorageBackend {
 
     private async ingestSessionOn(
         input: IngestSessionInput,
-        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
+        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; boundaryIdentity?: string; trustedTailSeqs: number[] },
         opts?: { completeLog?: boolean },
         connection?: PoolConnection,
     ): Promise<boolean> {
@@ -721,7 +721,12 @@ export class MysqlBackend implements StorageBackend {
             let watermark: number | null;
             if (delta) {
                 const probe = await this.probeIngestBoundaryOn(c, s.sessionId, delta.trustedSeq);
-                if (!probe || probe.msgId !== delta.boundaryMsgId || probe.contentHash !== delta.boundaryHash) {
+                const boundaryMatches = probe !== null && probe.msgId === delta.boundaryMsgId && (
+                    delta.boundaryIdentity && delta.boundaryIdentity.length > 0 && probe.identity && probe.identity.length > 0
+                        ? probe.identity === delta.boundaryIdentity
+                        : probe.contentHash === delta.boundaryHash
+                );
+                if (!boundaryMatches) {
                     return false;
                 }
                 for (const m of input.messages) {
@@ -1300,9 +1305,9 @@ export class MysqlBackend implements StorageBackend {
         c: PoolConnection,
         sessionId: string,
         seq: number,
-    ): Promise<{ msgId: string; contentHash: string; maxSeq: number } | null> {
+    ): Promise<{ msgId: string; contentHash: string; identity: string; maxSeq: number } | null> {
         const [rows] = (await c.query(
-            "SELECT msg_id, content_hash FROM messages WHERE session_id = ? AND seq = ?",
+            "SELECT msg_id, content_hash, identity FROM messages WHERE session_id = ? AND seq = ?",
             [sessionId, seq],
         )) as unknown as Row[][];
         if (rows.length === 0) return null;
@@ -1311,7 +1316,7 @@ export class MysqlBackend implements StorageBackend {
             [sessionId],
         )) as unknown as Row[][];
         const m = maxRows[0]?.m;
-        return { msgId: str(rows[0].msg_id), contentHash: str(rows[0].content_hash), maxSeq: m === null || m === undefined ? -1 : num(m) };
+        return { msgId: str(rows[0].msg_id), contentHash: str(rows[0].content_hash), identity: str(rows[0].identity ?? ""), maxSeq: m === null || m === undefined ? -1 : num(m) };
     }
 
     async sessionCounters(sessionId: string): Promise<{ requests: number; nextBlockId: number } | null> {
@@ -1367,7 +1372,7 @@ export class MysqlBackend implements StorageBackend {
         }
     }
 
-    async probeIngestBoundary(sessionId: string, seq: number): Promise<{ msgId: string; contentHash: string; maxSeq: number } | null> {
+    async probeIngestBoundary(sessionId: string, seq: number): Promise<{ msgId: string; contentHash: string; identity: string; maxSeq: number } | null> {
         const conn = await this.pool.getConnection();
         try {
             return await this.probeIngestBoundaryOn(conn, sessionId, seq);
@@ -1799,11 +1804,11 @@ export class MysqlBackend implements StorageBackend {
         };
     }
 
-    async getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]> {
+    async getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[]; rawSplit?: boolean }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]> {
         return this.getMessagesOn(this.pool, sessionId, opts);
     }
 
-    private async getMessagesOn(conn: Pool | PoolConnection, sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]> {
+    private async getMessagesOn(conn: Pool | PoolConnection, sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[]; rawSplit?: boolean }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]> {
         // #4390: retired rows stay out of the replay by default.
         if (opts?.seqs?.length === 0) return [];
         const seqFilter = opts?.seqs ? ` AND seq IN (${opts.seqs.map(() => "?").join(",")})` : "";
@@ -1835,7 +1840,7 @@ export class MysqlBackend implements StorageBackend {
                     contentHash,
                     retiredAt: nullableNum(r.retired_at),
                     ts: nullableNum(r.ts),
-                    content: await this.hydrateMediaAsync(byHash.get(contentHash) ?? "", conn),
+                    content: opts?.rawSplit === true ? (byHash.get(contentHash) ?? "") : await this.hydrateMediaAsync(byHash.get(contentHash) ?? "", conn),
                 });
             }
         }
