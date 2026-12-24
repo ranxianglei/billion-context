@@ -2895,7 +2895,18 @@ export async function handlePluginTool(
                     // re-CREATEs (re-uploads the folded view) instead of CONTINUEing a
                     // stale upstream thread. The relay clears it at the CREATE's
                     // res-done (handoff-response.ts); a failed forward leaves it set.
-                    getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+                    // #9270: guarded like the anchor write below — on a legacy-only
+                    // instance (no unified sidecar: BILI_STORAGE_UNIFIED=legacy, the
+                    // encryption block, or a proven-corrupt boot) setSessionExt throws
+                    // through liveShadow() and 500s the WHOLE fold. A failed stamp
+                    // costs the next continue its forced re-CREATE (it falls back to
+                    // the recorded tail / CREATE decision); the fold itself must never
+                    // die on it. Loud log, never silent (rule 0).
+                    try {
+                        getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+                    } catch (reanchorErr) {
+                        deps.log("error", `[${session.id}] [plugin] threads re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next threads-continue decides from the recorded tail instead of a forced re-CREATE`);
+                    }
                     // #9076: the compress fold retires the ledger row the client's
                     // incremental anchor points at, and the receipt below is the next
                     // thing the client sees — so mint a fresh anchor ON the receipt and
