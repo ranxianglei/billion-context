@@ -383,7 +383,15 @@ async function forwardCaptured(
     // client socket still open?" — a client that hangs up on the terminal frame
     // (pi's shape) must not lose the finished reply. Partial turns (no terminal)
     // are still never captured.
-    const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepared.session, () => true, prepared.protocol, prepared.egressPendingHandle) : undefined;
+    const reply = prepared && !prepared.sidePassthrough
+        ? createHandoffReply(
+            prepared.session,
+            () => true,
+            prepared.protocol,
+            prepared.egressPendingHandle,
+            v1Meta !== undefined ? { suppressWireTags: true } : undefined,
+        )
+        : undefined;
     // #8970: terminal booking hook. Stream pipes that never run the kernel loop
     // (raw passthrough / JSONL strip / reasoning guard / zed / non-SSE reset-after-
     // success / forged responses) have no save()/foldEarly() of their own — the
@@ -2867,7 +2875,7 @@ async function forwardCapturedInner(
             const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
+                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` }, suppressResWireTags: v1Active },
                 parsedReq,
                 // #3280: egress goes out enveloped via wireTransform, so every
                 // round-2+ response comes back enveloped too — unwrap at the loop's
@@ -3047,7 +3055,7 @@ async function forwardCapturedInner(
                 // messages by rid instead of branch length). Per the owner's
                 // decision the tag is spliced verbatim into the head of the reply
                 // content (not a side field); the host strips it when rendering.
-                const acpCitationTag = reply?.citation();
+                const acpCitationTag = v1Active ? null : reply?.citation();
                 if (acpCitationTag != null && acpCitationTag !== "") prependAcpTagToWire(json, prepared.protocol, acpCitationTag);
                 // #9036: append the wire anchor (the reply's LAST booked ledger
                 // row, ANY content type) so the client's echoed body gives the
@@ -3055,7 +3063,7 @@ async function forwardCapturedInner(
                 // tool-call / reasoning ending included. Same record-time
                 // discipline as the citation tag; a frame this codec does not
                 // recognise simply does not carry the anchor (no corruption).
-                const egressAnchor = reply?.anchorTag();
+                const egressAnchor = v1Active ? null : reply?.anchorTag();
                 if (egressAnchor != null) appendAnchorToWire(json, prepared.protocol, egressAnchor);
                 res.end(JSON.stringify(json));
             } catch (err) {
