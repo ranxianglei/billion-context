@@ -1747,21 +1747,26 @@ export class UnifiedStore {
                 if (!probe || probe.msgId !== delta.boundaryMsgId || probe.contentHash !== delta.boundaryHash) {
                     return false;
                 }
-                // Strictly-append guard: a delta message whose identity
-                // already has a row (rewound/re-derived tail) must not be
-                // silently skipped by the UNIQUE(session_id, msg_id,
-                // content_hash) constraint — its tailSeqs slot would point
-                // at nothing and the read view would drop it. One indexed
-                // probe per NEW message; any hit → full ingest instead.
-                const existingIdentity = this.db.prepare(
-                    "SELECT 1 FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?",
+                // Strictly-append guard: a delta message whose (msg_id, identity)
+                // OR (msg_id, content_hash) already has a row (or repeats within
+                // this delta batch) must not be silently skipped by SQLite's
+                // UNIQUE(session_id, msg_id, content_hash) constraint — its
+                // tailSeqs slot would point at a non-existent row and trigger
+                // missing-row / digest-drift escalation. Any collision → full ingest.
+                const existingIdentityOrHash = this.db.prepare(
+                    "SELECT 1 FROM messages WHERE session_id = ? AND msg_id = ? AND (identity = ? OR content_hash = ?)",
                 );
+                const batchMsgHashes = new Set<string>();
                 for (const m of input.messages) {
                     if (!m.contentHash) return false;
-                    // #4390: join on identity (position-independent). Retired
-                    // rows count as existing — a rewind-redo falls back to the
-                    // full path, which reactivates the tombstone in place.
-                    if (existingIdentity.get(s.sessionId, m.msgId, m.identity ?? identityOfStoredContent(m.content))) return false;
+                    const ident = m.identity ?? identityOfStoredContent(m.content);
+                    const mhKey = `${m.msgId}\u0000${m.contentHash}`;
+                    if (batchMsgHashes.has(mhKey)) return false;
+                    batchMsgHashes.add(mhKey);
+                    // #4390: join on identity or content_hash. Retired rows count
+                    // as existing — a rewind-redo or shifted-identity duplicate
+                    // falls back to the full path, which heals/reactivates in place.
+                    if (existingIdentityOrHash.get(s.sessionId, m.msgId, ident, m.contentHash)) return false;
                 }
                 // Placeholder→absolute renumber: the plan emitted
                 // watermark+1.. under the aligned assumption; anchoring at
@@ -3337,7 +3342,9 @@ export class UnifiedStore {
             .prepare("SELECT seq, msg_id, identity, content_hash, retired_at, ref FROM messages WHERE session_id = ?")
             .all(s.sessionId) as { seq: number; msg_id: string; identity: string; content_hash: string; retired_at: number | null; ref: string | null }[];
         const seqByIdentity = new Map<string, number>();
+        const seqByMsgHash = new Map<string, number>();
         const hashBySeq = new Map<number, string>();
+        const identityBySeq = new Map<number, string>();
         const storedRefBySeq = new Map<number, string | null>();
         const retiredSeqs: number[] = [];
         let nextSeq = 0;
@@ -3349,7 +3356,9 @@ export class UnifiedStore {
             // clears the tombstone when the identity comes back.
             if (row.retired_at !== null) retiredSeqs.push(row.seq);
             seqByIdentity.set(`${row.msg_id}\u0000${row.identity}`, row.seq);
+            seqByMsgHash.set(`${row.msg_id}\u0000${row.content_hash}`, row.seq);
             hashBySeq.set(row.seq, row.content_hash);
+            identityBySeq.set(row.seq, row.identity);
             storedRefBySeq.set(row.seq, row.ref);
             if (row.seq + 1 > nextSeq) nextSeq = row.seq + 1;
         }
@@ -3360,7 +3369,8 @@ export class UnifiedStore {
         // when the plan carries no tail (envelope-only imports): the next
         // save runs the full ingest.
         const planToAbs = new Map<number, number>();
-        const repairs: { seq: number; msgId: string; from: string; to: string; content: string }[] = [];
+        const repairs: { seq: number; msgId: string; from: string; to: string; content: string; identity: string }[] = [];
+        const identityUpdates: { seq: number; identity: string }[] = [];
         // #6947: rows written by the turn-final handoff write-back carry
         // ref=NULL — their ref is minted only when a LATER request re-sends
         // the message. This join hit is the first moment the minted ref can
@@ -3370,11 +3380,33 @@ export class UnifiedStore {
         const messages = input.messages.map((m) => {
             // #3133: plan rows carry the intern-pass hash; only direct
             // callers without a planner pay the sha256 here.
-            const key = `${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`;
+            const ident = m.identity ?? identityOfStoredContent(m.content);
+            const fresh = m.contentHash ?? sha256Hex(m.content);
+            const key = `${m.msgId}\u0000${ident}`;
+            const mhKey = `${m.msgId}\u0000${fresh}`;
             let abs = seqByIdentity.get(key);
+            // Enforce SQLite's UNIQUE(session_id, msg_id, content_hash) invariant:
+            // if an existing row already holds the exact (msg_id, content_hash) under
+            // an older/shifted identity column, reuse that seq and sync its identity
+            // in place rather than minting a phantom nextSeq that INSERT OR IGNORE
+            // would silently drop (leaving a dangling tailSeqs pointer forever).
+            if (abs === undefined) {
+                const byHash = seqByMsgHash.get(mhKey);
+                if (byHash !== undefined) {
+                    abs = byHash;
+                    seqByIdentity.set(key, abs);
+                    if (identityBySeq.get(abs) !== ident) {
+                        identityBySeq.set(abs, ident);
+                        identityUpdates.push({ seq: abs, identity: ident });
+                    }
+                }
+            }
             if (abs === undefined) {
                 abs = nextSeq++;
                 seqByIdentity.set(key, abs);
+                seqByMsgHash.set(mhKey, abs);
+                identityBySeq.set(abs, ident);
+                hashBySeq.set(abs, fresh);
             } else {
                 // #4390 review: identity match + changed bytes (a wireIndex
                 // re-mint after head truncation, sidecar drift, or external
@@ -3385,9 +3417,26 @@ export class UnifiedStore {
                 // the SAME seq instead: seq stability (D4-1) is preserved,
                 // the replay matches the authoritative view again, and a
                 // corrupted row heals on the next full ingest.
-                const fresh = m.contentHash ?? sha256Hex(m.content);
                 const stored = hashBySeq.get(abs);
-                if (stored !== undefined && stored !== fresh) repairs.push({ seq: abs, msgId: m.msgId, from: stored, to: fresh, content: m.content });
+                if (stored !== undefined && stored !== fresh) {
+                    const existingOwner = seqByMsgHash.get(mhKey);
+                    if (existingOwner !== undefined && existingOwner !== abs) {
+                        abs = existingOwner;
+                        seqByIdentity.set(key, abs);
+                        if (identityBySeq.get(abs) !== ident) {
+                            identityBySeq.set(abs, ident);
+                            identityUpdates.push({ seq: abs, identity: ident });
+                        }
+                    } else {
+                        repairs.push({ seq: abs, msgId: m.msgId, from: stored, to: fresh, content: m.content, identity: ident });
+                        hashBySeq.set(abs, fresh);
+                        seqByMsgHash.set(mhKey, abs);
+                        identityBySeq.set(abs, ident);
+                    }
+                } else if (stored !== undefined && identityBySeq.get(abs) !== ident) {
+                    identityBySeq.set(abs, ident);
+                    identityUpdates.push({ seq: abs, identity: ident });
+                }
                 // #6947: minted-ref backfill for turn-final write-back rows.
                 // Never "BLOCKED" (a byRaw-only token, #ingest note) and never
                 // over an already-stored ref.
@@ -3398,6 +3447,9 @@ export class UnifiedStore {
             planToAbs.set(m.seq, abs);
             return { ...m, seq: abs };
         });
+        for (const u of identityUpdates) {
+            this.db.prepare("UPDATE messages SET identity = ? WHERE session_id = ? AND seq = ?").run(u.identity, s.sessionId, u.seq);
+        }
         for (const b of refBackfills) {
             // The ref IS NULL re-check inside the statement keeps the update
             // idempotent if two plan rows join the same stored row.
@@ -3447,7 +3499,7 @@ export class UnifiedStore {
                 }
             }
             this.putContent(r.content, r.to);
-            this.db.prepare("UPDATE messages SET content_hash = ? WHERE session_id = ? AND seq = ?").run(r.to, s.sessionId, r.seq);
+            this.db.prepare("UPDATE messages SET content_hash = ?, identity = ? WHERE session_id = ? AND seq = ?").run(r.to, r.identity, s.sessionId, r.seq);
             this.releaseContent(r.from);
         }
         // #4390: a rewound message that comes back reactivates in place —
