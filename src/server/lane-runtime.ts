@@ -139,7 +139,7 @@ export interface WireLaneAdapter {
     fingerprintSystem?(a: { parsed: Record<string, unknown>; systemText: string; clientSystem: string }): unknown;
     /** #3222 reasoning-drop config, computed on the rendered view BEFORE the kernel
      *  pass (anthropic/openai/responses; google omits — it has no reasoning blocks). */
-    computeReasoningBlank?(a: { renderMsgs: CoreMessage[]; reasoning: CompressReasoningConfig | undefined; session: Session; upstreamOrigin: string; parsed: Record<string, unknown> }): CompressReasoningConfig | undefined;
+    computeReasoningBlank?(a: { renderMsgs: CoreMessage[]; reasoning: CompressReasoningConfig | undefined; session: Session; upstreamOrigin: string; parsed: Record<string, unknown> }): { enabled: boolean; threshold: number; tail: boolean } | undefined;
 }
 
 /** Context for the msgidPin hook. */
@@ -148,6 +148,7 @@ export interface MsgidPinCtx {
     incomingMsgIds: unknown;
     incomingMsgSeqs: unknown;
     sessionId: string;
+    session: Session;
     log: (level: string, msg: string) => void;
     pluginMode: boolean;
     /** true when the egress plane is on (the pin is removed under egress, #8804). */
@@ -192,6 +193,7 @@ export interface SystemAssemblyCtx {
     parsed: Record<string, unknown>;
     visibilityMarkers: boolean;
     isTitleGen: boolean;
+    pluginMode: boolean;
     session: Session;
     log: (level: string, msg: string) => void;
     sessionId: string;
@@ -278,7 +280,7 @@ export interface LanePreparedExtra {
     /** the lane's client-side cache controls (anthropic). */
     clientCacheControls?: Map<string, unknown>;
     /** #3222: the reasoning-drop config computed on the rendered view. */
-    reasoningBlank?: CompressReasoningConfig;
+    reasoningBlank?: { enabled: boolean; threshold: number; tail: boolean };
     /** #6785: the msgid-mode header (anthropic). */
     msgidModeHeaders?: Record<string, string>;
 }

@@ -90,7 +90,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     // the kernel's attached retrieval refs (anthropic Prepared extras).
     let attachedRetrievals: PendingRetrieval[] | undefined;
     // #3222: the reasoning-drop config computed on the rendered view (anthropic/openai/responses).
-    let reasoningBlank: CompressReasoningConfig | undefined;
+    let reasoningBlank: { enabled: boolean; threshold: number; tail: boolean } | undefined;
 
     const genMax = (parsed as { generationConfig?: { maxOutputTokens?: number } }).generationConfig?.maxOutputTokens;
     const maxTokens = typeof genMax === "number" ? genMax : 8192;
@@ -155,7 +155,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         // (anthropic) owns its full gate order (pin + seq stamps + observation +
         // incremental fallback + mode header); the shared default is the google
         // inline pin.
-        const pinR = adapter.msgidPin?.({ msgs, incomingMsgIds, incomingMsgSeqs, sessionId, log, pluginMode, egressPlaneOn: egressPlaneGateOn(), parsed });
+        const pinR = adapter.msgidPin?.({ msgs, incomingMsgIds, incomingMsgSeqs, sessionId, session, log, pluginMode, egressPlaneOn: egressPlaneGateOn(), parsed });
         if (pinR !== undefined) {
             msgs = pinR.msgs;
             originalMessages = msgs;
@@ -284,7 +284,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         // body system field); the rest use the shared sysParts spine.
         let sysParts: string[] = [];
         if (adapter.assembleSystem) {
-            const asm = adapter.assembleSystem({ clientSystem, prompts, surface, config, loopConfig, laneDecisions, renderStrategy, processedMessages, parsed, visibilityMarkers, isTitleGen, session, log, sessionId, upstreamOrigin, model, opts });
+            const asm = adapter.assembleSystem({ clientSystem, prompts, surface, config, loopConfig, laneDecisions, renderStrategy, processedMessages, parsed, visibilityMarkers, isTitleGen, pluginMode, session, log, sessionId, upstreamOrigin, model, opts });
             systemOut = asm.systemOut;
             outboundSystem = asm.outboundSystem;
             sysParts = asm.sysParts ?? [];
@@ -475,10 +475,10 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     // Plugin envelope ack (4-lane): the client anchors its NEXT turn on this ack.
-    let responseHeaders: Record<string, string> | undefined;
+    let responseHeaders: Record<string, string> | undefined = msgidModeHeaders;
     if (egressArmed && egressRecordOk) {
         const ack = buildAck(sessionId, egressPendingMaxRid);
-        if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
+        if (ack !== undefined) responseHeaders = { ...(responseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
     const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore, prompts, surface, systemNotes: sysNotes, renderStrategy, clientSystem, model, parsed, laneDecisions, attachedRetrievals, attachedRetrievalNoteIds, cacheMarks: cacheState?.marks, clientCacheControls: cacheState?.clientCacheControls, reasoningBlank, msgidModeHeaders };
     return {
