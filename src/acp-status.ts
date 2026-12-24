@@ -77,11 +77,17 @@ export function excludeDeadRefRanges<T extends { startRef: string; endRef: strin
 }
 
 export function liveCompressionRanges(ctx: AcpStatusCtx): { nudge: NudgeDecision; ranges: CompressibleRange[] } | undefined {
+    // Use `ctx.compressMessages` (the raw pre-fold core messages) when present:
+    // `ctx.messages` in the compress loop / stream rewriter is ALREADY folded
+    // (`processedMessages`, where active blocks replaced covered messages with
+    // `acp_summary_*`). Passing the already-folded array into `processTurn`
+    // caused `syncBlocks` to deactivate active blocks, mint synthetic refs onto
+    // `acp_summary_*` stubs, and throw `BoundaryNotFoundError` on 100% of merged
+    // units when screening against `applyView: ctx.compressMessages` ("funnel
+    // zeroed with material present ... host sees no-ranges").
+    const sourceMessages = withoutTurnSeparators(ctx.compressMessages ?? ctx.messages);
     const turn = ctx.core.processTurn({
-        // #5139: the send view's outbound-only ordering markers have no ids in
-        // the apply view — endpoints landing on them die at projection and
-        // their whole units vanish from the offer silently.
-        messages: withoutTurnSeparators(ctx.messages),
+        messages: sourceMessages,
         state: ctx.session.state,
         config: ccrLoopConfig(ctx.session, ctx.config),
         tokenCount: statusInputBaseline(ctx.session),
@@ -201,7 +207,7 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
         try {
             const audit = uncoveredAudit({
                 core: ctx.core,
-                messages: ctx.messages,
+                messages: withoutTurnSeparators(ctx.compressMessages ?? ctx.messages),
                 state: ctx.session.state,
                 config: ccrLoopConfig(ctx.session, ctx.config),
                 tokenCount: statusInputBaseline(ctx.session),
