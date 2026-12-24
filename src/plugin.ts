@@ -2367,9 +2367,9 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         // isolates pruned originals on one scale.
         panel = buildStatusPanel({
             version: `billion-context@${PROXY_VERSION}${BUILD_COMMIT && BUILD_COMMIT !== "unknown" ? ` (${BUILD_COMMIT})` : ""} · pack: ${session.meta.activePack ?? "default"}${deps.inlineLane ? " · inline" : ""}${deps.webOrigin ? ` · via ${deps.webOrigin}` : ""}`,
-            // #2671: effective storage mode — legacy/shadow/full, including
-            // the encryption-blocked downgrade. Display-only, from the env the
-            // store actually resolved.
+            // #2671: effective storage mode — shadow/full, or the "legacy"
+            // posture when there is no unified store (persistence disabled /
+            // sidecar closed). Display-only, from the env the store resolved.
             storage: storageStatusLabel(),
             // ⚡ext marker: blocks whose summaries the external summary
             // chain wrote. Display-only set, computed from compressCallId.

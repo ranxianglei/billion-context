@@ -1020,10 +1020,10 @@ export function fileStorageWalJournalSizeLimit(): number | undefined {
 }
 
 
-/** Tiered storage-migration switch (#2671): legacy | shadow | full | sqlite.
+/** Tiered storage-migration switch (#2671): shadow | full | sqlite.
  *  Lives here per the env-var discipline — env tier BILI_STORAGE_UNIFIED
- *  (1/true = shadow, full/unified = full, sqlite = pure-sqlite, 0/false/legacy/
- *  garbage = legacy) wins over the config-file `storage.unified` value (strict
+ *  (1/true = shadow, full/unified = full, sqlite = pure-sqlite; 0/false/
+ *  legacy/garbage THROW per #9272) wins over the config-file `storage.unified` value (strict
  *  spellings). "sqlite" is a first-class spelling that behaves exactly like
  *  "full" for the store machinery (index is the load path, unified-first reads)
  *  but flips the `storage.jsonWriter` DEFAULT to off — the SQLite index becomes

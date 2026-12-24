@@ -49,7 +49,7 @@ process.env.BILI_CONFIG_FILE = path.join(
 // the #2815 rollout
 // flip), but this suite loads the REPO corpus IN PLACE (loadCase) and asserts
 // index.db presence/absence per test — an implicit shadow sidecar would
-// pollute the golden corpus dirs. Pin the env tier to an explicit legacy
+// pollute the golden corpus dirs. Pin the env tier to an explicit full
 // baseline; per-test legs override it and restore this value.
 process.env.BILI_STORAGE_UNIFIED = "full";
 

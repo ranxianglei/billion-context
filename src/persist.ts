@@ -2683,7 +2683,7 @@ export class SessionStore {
     }
 
     private liveShadow(): UnifiedShadow {
-        if (!this.replicasAvailable()) throw new Error("[storage] replicas require the unified store (storage.unified=shadow|full or BILI_STORAGE_UNIFIED); this instance runs without one (persistence disabled or the sidecar is closed)");
+        if (!this.replicasAvailable()) throw new Error("[storage] this unified-store operation requires the unified store (storage.unified=shadow|full or BILI_STORAGE_UNIFIED); this instance runs without one (persistence disabled or the sidecar is closed)");
         return this.shadow as UnifiedShadow;
     }
 
@@ -2928,8 +2928,9 @@ export class SessionStore {
         try {
             const raw = await readFile(file);
             // Format-agnostic (GC #1082 review): try plain JSON first, then any
-            // codec framing (BILIENC1 encryption, plus opt-in zstd body per
-            // #1083). Enumerating magic bytes here would re-create the cross-PR
+            // codec framing (opt-in zstd body per #1083; BILIENC1 is rejected on
+            // read since the #9272 encryption retirement, never a valid frame).
+            // Enumerating magic bytes here would re-create the cross-PR
             // drift this method exists to avoid — every new on-disk frame would
             // silently no-op the sweep. Framed files fail the utf8 parse on
             // the magic prefix, so the fallback order is exact.

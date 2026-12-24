@@ -3,9 +3,9 @@
 // The legacy (pure-JSON, no-sidecar) storage mode is RETIRED: resolveStorageMode
 // throws on it, and a sidecar is now the only durable store. The broad wire/e2e
 // corpus was written against that legacy default, so it needs an explicit,
-// sidecar-carrying baseline: "full" — the production posture (unified-first
-// reads, dual-write) with the JSON envelope still written, which is what the
-// hundreds of suites that read session JSON directly rely on. Any suite whose
+// sidecar-carrying baseline: "shadow" — double-write with reads staying on the
+// JSON envelopes, which is what the hundreds of suites that read session JSON
+// directly rely on. Any suite whose
 // assertions depend on a specific storage mode MUST pin BILI_STORAGE_UNIFIED
 // itself — relying on the ambient baseline passes locally but breaks here
 // (#4011 lesson). The storage family (tests/storage-*.test.ts,
