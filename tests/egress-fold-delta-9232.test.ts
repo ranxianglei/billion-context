@@ -332,3 +332,73 @@ test("#9232-5: computeFoldDelta commits the SAME state surface the re-render it 
         assert.deepEqual(delta.state, turnA.state, `state parity (${scenario})`);
     }
 });
+
+test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, all-deleted system anchor, empty-foldSrc exclusion retirement", () => {
+    const SYSTEM = "SYS";
+    // Hand-built prev rows: buildEgressViewRows does NOT assign rids (the
+    // recording leg / replay does), so stamp them here — a store view always
+    // carries valid rids (egressReplay validates every I rid ≥ 1).
+    const prevWithRids = (pairs: Array<[string, string, number]>) => {
+        const rows = buildEgressViewRows(pairs.map(([id, text]) => M(id, text)), SYSTEM);
+        pairs.forEach(([, , rid], i) => { rows[i + 1]!.rid = rid; });
+        return rows;
+    };
+    // (a) two consecutive insertions: the second anchors on the FIRST's fresh
+    // rid (freshRidById chain ≡ diffEgressView's `last = insRid`).
+    {
+        const prev = prevWithRids([["r1", "one", 1], ["r2", "two", 2]]);
+        const ops = buildFoldDeltaOps({
+            sessionId: "s-unit-a",
+            prev,
+            foldSrc: [M("r1", "one"), M("r2", "two")],
+            deletedIds: ["r2"],
+            inserted: [
+                { afterId: "r1", message: M("acp_summary_b1", "summary one") },
+                { afterId: "acp_summary_b1", message: M("acp_summary_b2", "summary two") },
+            ],
+            updated: [],
+            ridHighWater: 0,
+        });
+        assert.equal(ops.length, 3);
+        assert.deepEqual(ops[0], { type: "D", start: 2, end: 2 });
+        const i1 = ops[1] as { rid: number; after: number | null; msgid: string };
+        const i2 = ops[2] as { rid: number; after: number | null; msgid: string };
+        assert.equal(i1.rid, 3); assert.equal(i1.after, 1); assert.equal(i1.msgid, "acp_summary_b1");
+        assert.equal(i2.rid, 4); assert.equal(i2.after, 3); assert.equal(i2.msgid, "acp_summary_b2");
+    }
+    // (b) all flow rows deleted + a carrier: afterId null anchors on the
+    // system row's sentinel rid 0.
+    {
+        const prev = prevWithRids([["r1", "one", 1], ["r2", "two", 2]]);
+        const ops = buildFoldDeltaOps({
+            sessionId: "s-unit-b",
+            prev,
+            foldSrc: [M("r1", "one"), M("r2", "two")],
+            deletedIds: ["r1", "r2"],
+            inserted: [{ afterId: null, message: M("acp_summary_b1", "summary") }],
+            updated: [],
+            ridHighWater: 0,
+        });
+        assert.equal(ops.length, 2);
+        assert.deepEqual(ops[0], { type: "D", start: 1, end: 2 });
+        const i = ops[1] as { rid: number; after: number | null; msgid: string };
+        assert.equal(i.rid, 3);
+        assert.equal(i.after, 0, "the carrier anchors on the system sentinel rid 0");
+    }
+    // (c) empty foldSrc: every prev flow row was excluded from the fold input
+    // → the delta retires ALL of them by declared absence (the old path
+    // retired them by absence from the re-rendered view).
+    {
+        const prev = prevWithRids([["r1", "one", 1], ["r2", "two", 2]]);
+        const ops = buildFoldDeltaOps({
+            sessionId: "s-unit-c",
+            prev,
+            foldSrc: [],
+            deletedIds: [],
+            inserted: [],
+            updated: [],
+            ridHighWater: 0,
+        });
+        assert.deepEqual(ops, [{ type: "D", start: 1, end: 2 }], "empty foldSrc retires the whole flow in one D-run");
+    }
+});

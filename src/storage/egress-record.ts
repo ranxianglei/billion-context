@@ -1484,16 +1484,20 @@ export function buildFoldDeltaOps(args: {
     // re-rendered view; the delta declares the same absence.
     const foldSrcIds = new Set(args.foldSrc.map((m) => m.id));
 
-    // rid frontier — diffEgressView's walk (the system row consumes
-    // nothing; a prev row missing a rid defensively consumes the next
-    // number). A healthy store's view always carries valid rids, so this
-    // is max(highWater, max prev rid) in practice.
+    // rid frontier — max(highWater, max prev rid). diffEgressView RENUMBERS
+    // a prev row missing a rid (mutating the view); the delta mapper CANNOT —
+    // a rid is the ledger's identity and a silent renumber would retire or
+    // rewrite the wrong row (rule 0: loud). A store view never carries an
+    // invalid rid (egressReplay validates every I rid ≥ 1), so this throws.
     let rid = Math.max(args.ridHighWater, 0);
     const prevByRid = new Map<number, EgressViewRow>();
     const prevByMsgid = new Map<string, EgressViewRow>();
     for (const r of args.prev) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
-        if (typeof r.rid !== "number" || r.rid < 1) { rid += 1; continue; }
+        if (typeof r.rid !== "number" || r.rid < 1) {
+            throw new EgressIdentityFaultError(
+                `fold delta: prev row "${r.msgid}" carries no valid ledger rid — the store view is corrupt; refusing to map a delta against it`);
+        }
         if (r.rid > rid) rid = r.rid;
         if (!prevByRid.has(r.rid)) prevByRid.set(r.rid, r);
         if (!prevByMsgid.has(r.msgid)) prevByMsgid.set(r.msgid, r);
@@ -1538,7 +1542,11 @@ export function buildFoldDeltaOps(args: {
 
     // U (output order) — emitted ONLY on a real bytes difference
     // (diffEgressView's bytes-equal rule: identical survivors produce no
-    // op at all).
+    // op at all). diffEgressView's #8841 direction guard can only diverge
+    // here for a LEGACY UNTAGGED res row (no dir tag → rid-bind skipped →
+    // I+D instead of U); every write path stamps a canonical dir tag (#8856),
+    // so a res row in foldSrc always carries dir="res" and the id-resolved
+    // U matches the rid-bind (review B trace).
     for (const upd of args.updated) {
         const prevRow = resolvePrevRow(upd.id);
         const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
@@ -1593,7 +1601,10 @@ export function buildFoldDeltaOps(args: {
  *  closed for exactly this reason). The armed per-op U-gate (accepted
  *  bytes frozen except provenance-exempt U) runs UNCHANGED. No try/catch
  *  around the caller's fold: a booking failure propagates loudly (owner
- *  ruling 2026-12-19 — the fold is already committed in session.state). */
+ *  ruling 2026-12-19 — the fold is already committed in session.state).
+ *  reconcileEchoedOrphans is deliberately NOT run: foldSrc is ledger-derived
+ *  (every id is an r<rid> stamp or a carrier msgid), so no echoed client row
+ *  exists in this id space. */
 export function recordEgressFoldDelta(args: {
     store: EgressOpLogStore;
     sessionId: string;
@@ -1609,6 +1620,10 @@ export function recordEgressFoldDelta(args: {
     /** #9176: reasoning-blank rids — U provenance exemption. */
     reasoningBlankRids?: ReadonlySet<number>;
 }): EgressViewRow[] {
+    // Cursor first, view second (recordEgressTurn's contract): a concurrent
+    // writer landing between the reads makes the CAS guard refuse this batch
+    // instead of stacking ops on a moved log.
+    const baseSeq = args.store.egressStateMaxSeq(args.sessionId);
     const prev = args.store.egressStateView(args.sessionId);
     const ridHighWater = args.store.egressStateMaxRid?.(args.sessionId) ?? 0;
     const ops = buildFoldDeltaOps({
@@ -1631,8 +1646,11 @@ export function recordEgressFoldDelta(args: {
     // #7577 D3: first-observed wall clock on each I row (the I row IS the
     // message's birth).
     for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
+    // Shape parity with recordEgressTurn — unreachable on this path (foldSrc
+    // carries no system row, so no I can land at rid 0; the system row's
+    // bytes never change, so no U either). Kept so both append paths stamp
+    // identically if the invariant ever moves.
     if (args.systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = args.systemText;
-    const baseSeq = args.store.egressStateMaxSeq(args.sessionId);
     try {
         return appendEgressTurnBatch({ store: args.store, sessionId: args.sessionId, ops, baseSeq, nowMs: args.nowMs, prev, ledger: args.blockLedger });
     } catch (err) {
