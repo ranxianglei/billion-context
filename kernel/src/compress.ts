@@ -16,12 +16,8 @@ import { truncateLargeToolOutputs } from "./truncate-tools.js";
 import { scrubLoneSurrogates } from "./truncate.js";
 import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
-import { applyRetrieve, ccrStoreNode, RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
-import type { ApplyRetrieveResult, CcrEffect } from "./ccr.js";
 import type { CoverageRange, EmergencyTruncateLatchEntry } from "./types.js";
-import { createContentStore } from "./content-store.js";
-import type { MessageContentStore } from "./content-store.js";
 import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
 import { activeBlockSpans } from "./block-map.js";
 import { createRenderRefsNode } from "./render-refs.js";
@@ -106,9 +102,6 @@ export interface CompressionCore {
   processTurn(input: ProcessTurnInput): ProcessTurnResult;
   /** #9160: incremental entry — see ProcessTurnIncrementalInput. */
   processTurnIncremental(input: ProcessTurnIncrementalInput): ProcessTurnResult;
-  /** Kernel primitive behind acp_retrieve: resolve a ref to its stored
-   *  original plus the wire-safe injection pair (see ccr.ts). */
-  retrieve(store: MessageContentStore, ref: string): ApplyRetrieveResult;
   applyCompression(input: ApplyCompressionInput): ApplyCompressionResult;
   defaultNodes(): PipelineNode[];
   decompress(
@@ -160,9 +153,6 @@ export interface ProcessTurnInput {
    *     directly from result.state.messageRefs.
    */
   renderTags?: RenderStrategy;
-  /** Per-session CCR content store (pass result.contentStore back here).
-   *  Omit for pre-CCR sessions — an empty store is used. */
-  contentStore?: MessageContentStore;
   /** #3236: the EXACT message array class applyCompression will run on for
    * this lane. Hosts whose render view (`messages`) differs from the fold
    * view (pruned separators, host-side compaction tails) pass the unpruned
@@ -1090,13 +1080,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
         `[acp-kernel] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
       );
     }
-    const contentStore = input.contentStore ?? createContentStore();
     const ctx: PipelineContext = {
       config: input.config,
       tokenCount: input.tokenCount,
       tokenCountSource: input.tokenCountSource,
       countTokens,
-      contentStore,
     };
     const initial: NodeIO = {
       messages: input.messages,
@@ -1114,7 +1102,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const inboundIds = input.messages.map((m) => m.id);
     const result = runPipeline(nodes, initial, ctx);
     const state = finalizePassState(result.state, inboundIds);
-    const ccrEffect = result.effects.ccr as CcrEffect | undefined;
     // #6928: the #4521 armed-but-silent refresh line ("[ACP status: …]",
     // emitted on turns where a nudge plan is armed but its banner is not
     // delivered) is removed. It fired precisely when the banner was withheld,
@@ -1130,7 +1117,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
       reasoningBlankRefs: result.effects.reasoningBlankRefs,
-      contentStore: ccrEffect?.store ?? contentStore,
     };
   }
 
@@ -1171,13 +1157,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
         `[acp-kernel] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
       );
     }
-    const contentStore = input.contentStore ?? createContentStore();
     const ctx: PipelineContext = {
       config: input.config,
       tokenCount: input.tokenCount,
       tokenCountSource: input.tokenCountSource,
       countTokens,
-      contentStore,
       ledgerView: input.ledgerView,
       protectedSnapshot: input.protectedSnapshot,
     };
@@ -1194,7 +1178,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const inboundIds = input.messages.map((m) => m.id);
     const result = runPipeline(nodes, initial, ctx);
     const state = finalizePassState(result.state, inboundIds);
-    const ccrEffect = result.effects.ccr as CcrEffect | undefined;
     return {
       messages: result.messages,
       state,
@@ -1202,17 +1185,9 @@ export function createCore(ports: Ports = {}): CompressionCore {
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
       reasoningBlankRefs: result.effects.reasoningBlankRefs,
-      contentStore: ccrEffect?.store ?? contentStore,
     };
   }
 
-  function retrieve(
-    store: MessageContentStore,
-    ref: string,
-    opts?: { exportDir?: string; inlineTokenLimit?: number },
-  ): ApplyRetrieveResult {
-    return applyRetrieve({ store, ref, ...opts });
-  }
 
   function decompress(blockId: string, state: CompressionState) {
     return blockById(state, blockId);
@@ -1252,8 +1227,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       breakdown: {
         active: active.length,
         total: state.blocks.length,
-        storedMessages: state.stats.storedCount ?? 0,
-        retrievals: state.stats.retrievalCount ?? 0,
       },
     };
   }
@@ -1284,7 +1257,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       assignRefsNode,
       syncBlocksNode,
       ...(phase === "incremental" ? [] : [pruneNode, preTransformSnapshotNode]),
-      ccrStoreNode,
       ...(phase === "incremental" ? [] : [absorbHideNode, absorbPromptNode]),
       filterNode,
       reasoningBlankNode,
@@ -1301,7 +1273,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
   return {
     processTurn,
     processTurnIncremental,
-    retrieve,
     applyCompression,
     defaultNodes,
     decompress,
@@ -1364,7 +1335,7 @@ function createStampTimestampsNode(enabled: boolean): PipelineNode {
     // #5608-B: the host arms this one-shot from a fresh-child-from-parent path.
     const suppressed = io.state.suppressMintingOnce === true;
     const messages = io.messages.map((m) => {
-      if (!m.id || m.id.startsWith(RETRIEVED_ID_PREFIX)) return m;
+      if (!m.id) return m;
       const stamped = stamps[m.id];
       if (stamped !== undefined) {
         if (m.ts === stamped) return m;
@@ -1405,11 +1376,10 @@ function createStampTimestampsNode(enabled: boolean): PipelineNode {
 // #8878: the outbound-only turn separator (host src/turn-separator.ts,
 // prefix "acp_turn_sep_") is a wire ordering marker, never a referenceable
 // message — the model must not be able to cite it, and it must not consume a
-// ref slot (mirrors the RETRIEVED_ID_PREFIX treatment in ccr.ts). It still
+// ref slot. It still
 // occupies a flow rid (owner principle: anything sent on the wire is in the
 // flow and recorded); it simply carries no kernel ref and no <acp> tag. The
-// prefix is mirrored here (kernel stays host-independent) exactly as
-// RETRIEVED_ID_PREFIX mirrors the host's acp_retrieved_ injection id.
+// prefix is mirrored here (kernel stays host-independent).
 const RESPONSES_TURN_SEPARATOR_ID_PREFIX = "acp_turn_sep_";
 
 const assignRefsNode: PipelineNode = {
@@ -1483,11 +1453,9 @@ const assignRefsNode: PipelineNode = {
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
       egressPlaneOn: ctx.config.egressPlaneOn,
       isProtected: protectedFn,
-      // Ephemeral retrieval injections never consume a ref slot. #8878: the
-      // outbound turn separator is likewise never referenceable — it rides the
-      // flow (occupies a rid) but carries no ref and no tag.
+      // #8878: the outbound turn separator is never referenceable — it rides
+      // the flow (occupies a rid) but carries no ref and no tag.
       shouldSkip: (m) =>
-        m.id.startsWith(RETRIEVED_ID_PREFIX) ||
         m.id.startsWith(RESPONSES_TURN_SEPARATOR_ID_PREFIX),
     });
     // #3939 ②/#3805: a BLOCKED→numeric migration mints the ref NOW but the

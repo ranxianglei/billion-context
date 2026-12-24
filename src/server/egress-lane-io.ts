@@ -65,7 +65,7 @@ import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
-import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
+import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -629,7 +629,6 @@ export function egressKernelPass(args: {
     tokenCount: number;
     tokenCountSource?: "usage" | "estimate";
     renderTags?: RenderStrategy;
-    contentStore?: MessageContentStore;
 }): { turn: ProcessTurnResult; egIncremental: boolean } {
     const egIncremental = egressIncrementalPassEligible({
         egressArmed: args.egressArmed,
@@ -644,12 +643,12 @@ export function egressKernelPass(args: {
             protectedSnapshot: computeProtectedSetSnapshot(args.renderMsgs, args.config),
             state: args.state, config: args.config, tokenCount: args.tokenCount,
             tokenCountSource: args.tokenCountSource,
-            renderTags: args.renderTags, contentStore: args.contentStore,
+            renderTags: args.renderTags,
         })
         : args.core.processTurn({
             messages: args.renderMsgs, state: args.state, config: args.config,
             tokenCount: args.tokenCount, tokenCountSource: args.tokenCountSource,
-            renderTags: args.renderTags, contentStore: args.contentStore,
+            renderTags: args.renderTags,
         });
     return { turn, egIncremental };
 }

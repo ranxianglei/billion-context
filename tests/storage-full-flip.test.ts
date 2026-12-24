@@ -94,7 +94,7 @@ function makeSession(id?: string): Session {
         lastMessages: [],
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as unknown as Session;
 }
 

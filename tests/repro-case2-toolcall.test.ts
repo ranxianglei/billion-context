@@ -53,16 +53,16 @@ const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m
 function makeCtx(sessionId: string): Ctx {
     const session = {
         id: sessionId, meta: { protocol: "anthropic" },
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
         metadata: {} as Record<string, unknown>, state: createInitialState(), createdAt: Date.now(), lastSeen: Date.now(),
-        blockContents: new Map(), inFlight: 0, persisted: false, pendingRetrievals: [],
+        blockContents: new Map(), inFlight: 0, persisted: false,
     };
     const ctx = { core: createCore(), config: defaultConfig(200000, { preserveRecentMessages: 5, preserveRecentTokens: 0 }), messages: [...MESSAGES], session, log: (_m: string) => undefined } as Ctx;
     ctx.session.state.messageRefs = assignRefs(MESSAGES, { existing: emptyRefMap(), nextIndex: 0 }).map;
     return ctx;
 }
 function persistable(ctx: Ctx, messages: CoreMessage[]): never {
-    return { ...ctx.session, lastMessages: messages as never, lastMessagesFolded: false, pluginSnapshot: undefined, contentStore: undefined } as never;
+    return { ...ctx.session, lastMessages: messages as never, lastMessagesFolded: false, pluginSnapshot: undefined} as never;
 }
 function openStore(dir: string): SessionStoreType { const s = new SessionStore({ enabled: true, dir, debounceMs: 60000 }); _setStoreForTest(s); return s; }
 function closeStore(store: SessionStoreType, dir: string, db: Db | null): void {

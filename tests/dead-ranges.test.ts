@@ -33,7 +33,7 @@ function makeSession(blockIds: string[]): Session {
     return {
         id: "dead-ranges-unit", meta: {}, metadata: {},
         state: { blocks: blockIds.map(block), messageRefs: { byRaw: {}, byRef: {} }, nudge: {}, stats: {}, nextBlockId: blockIds.length + 1 },
-        createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false, pendingRetrievals: [],
+        createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
     } as unknown as Session;
 }
 

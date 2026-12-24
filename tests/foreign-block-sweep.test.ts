@@ -48,7 +48,7 @@ function session(id: string, tail: CoreMessage[], blocks: BlockSpec[]): LegacySe
     return {
         id, createdAt: 1_000, lastSeen: 2_000, meta: { protocol: "openai" }, stats: {}, metadata: {},
         state: { blocks: blks, nextBlockId: blocks.length + 1, nextRunId: blocks.length + 1, messageRefs: { byRaw, byRef } },
-        blockContents: new Map(), lastMessages: tail, lastMessagesFolded: false, pluginSnapshot: undefined, contentStore: undefined,
+        blockContents: new Map(), lastMessages: tail, lastMessagesFolded: false, pluginSnapshot: undefined,
     } as unknown as LegacySessionLike;
 }
 
