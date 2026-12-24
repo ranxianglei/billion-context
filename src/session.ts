@@ -15,6 +15,7 @@ import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
+import { resetSelfHeal } from "./session-self-heal.js";
 
 export type BlockView = { text: string; count: number };
 
@@ -1949,6 +1950,15 @@ export function resetSessionCompression(session: Session): void {
     delete session.stats.contextEstimateCalibrated;
     // #1820: same lineage argument — the anchored rebuilt payload is gone too.
     delete session.metadata.postRebuildAnchor;
+    // Post-compaction takeover: a rebased session begins a fresh lifecycle;
+    // pre-compaction suppression latches (selfHeal suppress-nudge, emergency
+    // backoff gate, compress-loop breaker, fold epoch-confirm pause) belonged
+    // to the old context and must not silence billion-context after compaction.
+    resetSelfHeal(session);
+    delete session.metadata.emergencyNudgeGate;
+    delete session.metadata.compressFailStreak;
+    delete session.metadata.compressLoopStreak;
+    delete session.metadata.foldEpochConfirmPending;
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;
     session.metadata.nativeCompactionAt = Date.now();
