@@ -128,18 +128,43 @@ export interface NeutralTurn {
     frags?: string[];
 }
 
+const LARGE_INLINE_MEDIA_LEAF_MIN_CHARS = 65_536;
+const BINARY_MEDIA_LEAF_KEYS = new Set(["data", "image_url", "url", "b64_json", "file_data"]);
+
+function isLargeInlineMediaString(value: string, parentKey?: string): boolean {
+    if (value.length <= LARGE_INLINE_MEDIA_LEAF_MIN_CHARS) return false;
+    if (parentKey !== undefined && BINARY_MEDIA_LEAF_KEYS.has(parentKey)) return true;
+    return (
+        (value.charCodeAt(0) | 32) === 100 &&
+        (value.charCodeAt(1) | 32) === 97 &&
+        (value.charCodeAt(2) | 32) === 116 &&
+        (value.charCodeAt(3) | 32) === 97 &&
+        value.charCodeAt(4) === 58
+    );
+}
+
 /** Deterministic JSON with recursively sorted keys (same discipline as
- *  stableStringify in prefix-affinity.ts — key order must never matter). */
+ *  stableStringify in prefix-affinity.ts — key order must never matter).
+ *  Oversized (>64 KiB) inline base64 media leaves are collapsed once to a
+ *  collision-resistant SHA-256 digest token so multi-hundred-MiB screenshot
+ *  tool outputs are not JSON.stringify-escaped and re-hashed 5× per turn. */
 function canon(value: unknown): string {
     return JSON.stringify(sortKeys(value));
 }
 
-function sortKeys(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(sortKeys);
+function sortKeys(value: unknown, parentKey?: string): unknown {
+    if (typeof value === "string") {
+        if (isLargeInlineMediaString(value, parentKey)) {
+            const digest = createHash("sha256").update(value).digest("hex");
+            return `[bili-media-sha256:${value.length}:${digest}]`;
+        }
+        return value;
+    }
+    if (Array.isArray(value)) return value.map((item) => sortKeys(item, parentKey));
     if (value !== null && typeof value === "object") {
         const record = value as Record<string, unknown>;
         const out: Record<string, unknown> = Object.create(null);
-        for (const key of Object.keys(record).sort()) out[key] = sortKeys(record[key]);
+        for (const key of Object.keys(record).sort()) out[key] = sortKeys(record[key], key);
         return out;
     }
     return value;

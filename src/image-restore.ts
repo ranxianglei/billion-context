@@ -251,6 +251,82 @@ export function bodyMightCarryImages(bodyText: string, protocol: WireProtocol): 
     }
 }
 
+const SKIP_ROOT_IMAGE_SCAN_KEYS = new Set([
+    "tools",
+    "instructions",
+    "system",
+    "systemInstruction",
+    "dsh_session_log",
+    "dsh_plugin_packages",
+]);
+
+function stringMightCarryDataUrl(s: string): boolean {
+    if (s.length < 6) return false;
+    if (
+        (s.charCodeAt(0) | 32) === 100 &&
+        (s.charCodeAt(1) | 32) === 97 &&
+        (s.charCodeAt(2) | 32) === 116 &&
+        (s.charCodeAt(3) | 32) === 97 &&
+        s.charCodeAt(4) === 58 &&
+        s.indexOf(",") > 5
+    ) {
+        return true;
+    }
+    return (
+        s.includes("data:") ||
+        s.includes("DATA:") ||
+        s.includes(";base64,") ||
+        s.includes(";BASE64,")
+    );
+}
+
+/** Zero-allocation structural equivalent of `bodyMightCarryImages` for requests
+ *  whose JSON body is ALREADY parsed in memory (e.g. WebSocket `wsPreParsed`
+ *  frames). Avoids calling `ensureBodyBuffer()` — which otherwise re-serializes
+ *  multi-hundred-MiB payloads (682+ MiB on image-heavy Codex WS sessions, ~15s
+ *  main-thread stall) solely to run a raw-byte substring pre-check. Strictly
+ *  over-approximates every shape `messageImageBytes` can index. */
+export function parsedBodyMightCarryImages(parsed: unknown, protocol: WireProtocol): boolean {
+    if (!isObj(parsed)) return false;
+    const rootField =
+        protocol === "responses"
+            ? parsed.input
+            : protocol === "google"
+                ? parsed.contents
+                : parsed.messages;
+    const stack: unknown[] = [];
+    if (rootField !== undefined) {
+        stack.push(rootField);
+    } else {
+        for (const [k, v] of Object.entries(parsed)) {
+            if (!SKIP_ROOT_IMAGE_SCAN_KEYS.has(k) && !k.startsWith("dsh_")) stack.push(v);
+        }
+    }
+    while (stack.length > 0) {
+        const cur = stack.pop();
+        if (typeof cur === "string") {
+            if (stringMightCarryDataUrl(cur)) return true;
+            continue;
+        }
+        if (Array.isArray(cur)) {
+            for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+            continue;
+        }
+        if (!isObj(cur)) continue;
+        if (protocol === "anthropic" && (cur.type === "base64" || cur.type === "image")) return true;
+        if (protocol === "google" && isObj(cur.inlineData) && typeof cur.inlineData.data === "string") return true;
+        if (cur.type === "input_image" || cur.type === "image_url" || cur.type === "image") return true;
+        for (const v of Object.values(cur)) {
+            if (typeof v === "string") {
+                if (stringMightCarryDataUrl(v)) return true;
+            } else if (v !== null && typeof v === "object") {
+                stack.push(v);
+            }
+        }
+    }
+    return false;
+}
+
 /** Warn-once dedupe for inbound-index conversion failures: the catch must
  * stay fail-open (empty index, request unaffected) but never SILENT — #2824
  * class. Keyed by protocol + error signature; bounded by distinct error
