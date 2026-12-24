@@ -3477,6 +3477,16 @@ async function handleRequest(
         // content with a narrower cache scope"). Stand down: forward the host's
         // body verbatim, kernel untouched — the #2648 behavior that #9175's
         // three-layer split dropped (hasGlobalScopeSystem had no home).
+        //
+        // Tradeoff (#9210 review m2): this returns before preflightCompressIfNeeded, so an
+        // over-window global-scope request is forwarded (and 400s upstream) rather than
+        // failing fast locally. Accepted: a stand-down does not modify the payload, so bili's
+        // local window judgment does not apply; upstream still rejects an over-window body.
+        //
+        // Ordering constraint (#9210 review m3 / #2884): if the threads lane (#2926, currently
+        // unwired — see #9214) is ever re-wired inside runLane, it must claim the turn BEFORE
+        // this stand-down. This check sits ahead of the main pipeline, so a re-wired threads
+        // lane would never see a global-scope turn. Keep this in mind when wiring #9214.
         if (
             protocol === "anthropic" && !countTokens && !responsesCompact && !pluginMode &&
             parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) &&
@@ -3496,7 +3506,14 @@ async function handleRequest(
                 model: throttleModel,
                 stream: vertexModel !== undefined ? urlPath.includes(":streamRawPredict") : (parsed as AnthropicRequestBody).stream === true,
                 compressInjected: false,
-                sidePassthrough: true,
+                // Deliberately NOT setting sidePassthrough: this is a MAIN-loop turn that
+                // bili is standing down on, not a #388 side request. The compress loop is
+                // already bypassed by compressInjected:false + processedMessages:[] (the
+                // relay's useRewriter requires BOTH), so main-send forensics /
+                // thinking-signature ladder / fake-completion retry / prompt-cache keepalive
+                // stay active and the first-byte watchdog labels the lane "main" — matching
+                // the pre-#9175 #2648 path exactly. Setting sidePassthrough here would
+                // silently disable all of those and mislabel the lane "side" (#9210 review M1).
             };
             logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, gsBody);
             await forward(req, res, opts, gsBody, gsPrepared, core, reqConfig, log, route, instanceId, affinity);
