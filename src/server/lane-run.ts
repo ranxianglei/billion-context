@@ -389,9 +389,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (pckKeyAbated(a.billingUpstream, upstreamOrigin, modelIdOf(parsed))) delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     } else {
         // anthropic: pck is the omp plugin's identity stamp (#268), not part
-        // of the Anthropic Messages API — always stripped. google: no native
-        // pck field (#9114) — already stripped inside its own toWire; this
-        // branch is the belt-and-braces for any other future lane.
+        // of the Anthropic Messages API — stripped here. google: no native
+        // pck field (#9114), and its toWire does NOT strip it either (only
+        // buildDecideSideBody does) — THIS delete is the actual pck stripper
+        // for the google wire (≡ the retired prepare-google.ts:591), not a
+        // belt-and-braces for toWire. Do not remove it: the google main path
+        // would otherwise leak the anthropic pck stamp onto the wire.
         delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     }
     if (outA.clampPath) {

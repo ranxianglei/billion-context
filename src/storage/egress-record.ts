@@ -1629,7 +1629,9 @@ export function buildFoldDeltaOps(args: {
  *  ruling 2026-12-19 — the fold is already committed in session.state).
  *  reconcileEchoedOrphans is deliberately NOT run: foldSrc is ledger-derived
  *  (every id is an r<rid> stamp or a carrier msgid), so no echoed client row
- *  exists in this id space. */
+ *  exists in this id space. The separator-id gate (recordEgressTurnCore's
+ *  #9121 throw) is likewise NOT run: foldSrc is ledger-derived and the op-log
+ *  never records separator rows, so a separator cannot reach the delta path. */
 export function recordEgressFoldDelta(args: {
     store: EgressOpLogStore;
     sessionId: string;
