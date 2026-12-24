@@ -185,7 +185,7 @@ const ensureBiliSurfaceStyle = (): void => {
 // data-model-menu-pane — the host ties row and pane together by that attribute
 // and its keyboard walk only ever sees real buttons, so the pane key and the
 // row's attribute are the same literal below. State is server-owned (GET/POST
-// /__bili/plugin/session-gate on the bili proxy origin): nothing is cached in
+// /bili/session-gate relative to the dsh host page origin): nothing is cached in
 // the browser, so a reload, another window, or a re-opened menu reads the same
 // truth and the pane can never show a stale switch.
 const MC_ROW_ID = "billion-context";
@@ -311,8 +311,9 @@ function parseSessionGate(raw: unknown): SessionGate | undefined {
 /** A session is compressed when the gate is global or names this exact id. */
 function gateEnabledFor(gate: SessionGate | undefined, sessionId: string | undefined): boolean {
     if (gate === undefined) return false;
-    if (gate.mode === "all") return sessionId === undefined ? true : !gate.excluded.includes(sessionId);
-    return sessionId !== undefined && gate.enabled.includes(sessionId);
+    const sid = sessionId === undefined ? undefined : sessionId.trim();
+    if (gate.mode === "all") return sid === undefined ? true : !gate.excluded.includes(sid);
+    return sid !== undefined && gate.enabled.includes(sid);
 }
 
 let sessionGateSnapshot: SessionGate | undefined;
@@ -714,7 +715,7 @@ const zh: Dict = {
     "mc_title": "百万上下文",
     "mc_state_on": "已开启",
     "mc_state_off": "未开启",
-    "mc_desc": "仅对当前会话启用压缩，其他会话直连上游。",
+    "mc_desc": "关闭后本会话直连上游；默认对所有会话启用。",
     "mc_switch_on": "开启",
     "mc_switch_off": "关闭",
     "mc_switch_label": "百万上下文开关",
@@ -752,7 +753,7 @@ const en: Dict = {
     "mc_title": "Million context",
     "mc_state_on": "On",
     "mc_state_off": "Off",
-    "mc_desc": "Compression applies to this session only; other sessions talk to the upstream directly.",
+    "mc_desc": "When off, this session talks to the upstream directly; on by default for all sessions.",
     "mc_switch_on": "On",
     "mc_switch_off": "Off",
     "mc_switch_label": "Million context",
