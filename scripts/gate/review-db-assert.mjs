@@ -15,7 +15,7 @@
 //       host msgid on any non-sentinel, non-carrier row is a leak (FAIL). A
 //       fully idless flow reconciles VACUOUSLY with a loud note — identity
 //       is validated by R4 (rid density), R5 (acp tag == m+rid), R2 (state
-//       replay) and R7 (no-U). The system sentinel (msgid='egress-system')
+//       replay) and R7 (no-U). The system sentinel (msgid='egress-system' / rid 0, #9013)
 //       and acp_summary_* / acp_turn_sep_* (ordering-repair carriers) rows
 //       are non-host kernel artifacts — excluded and reported by count.
 //   R2  egress_flow <-> egress_state: faithful applyOpsToState replay
