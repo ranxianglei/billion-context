@@ -186,6 +186,10 @@ export const LIVE_FILES = [
     // needed (explicit --port, no zone env) — the entry is for the SPAWN_RE
     // tripwire alone, like #5631's restart-survival rows.
     "tests/egress-restart-e2e.test.ts",
+    // #8836: entry-point rows run the shipped test entry against fake
+    // tarball trees (node dist/index.js --version); no ports, no servers —
+    // the entry is for the SPAWN_RE tripwire alone.
+    "tests/issue8836-tarball-test-entry.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
