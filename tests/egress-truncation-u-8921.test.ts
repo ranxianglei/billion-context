@@ -43,7 +43,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import {
-    recordEgressTurn,
+    recordEgressTurnDelta,
     recordEgressFoldDelta,
     EgressInvariantFaultError,
     EgressChainAnchorError,
@@ -87,7 +87,10 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; armed?: boolean; reanchor?: boolean; chainDeclared?: boolean; truncatedRids?: ReadonlySet<number> } = {},
 ) {
-    return recordEgressTurn({
+    // #9232 (turn-delta): the helper records through the production seam's
+    // delta contract (recordEgressTurnDelta) — same ops the seam lands; the
+    // armed U-gate (provenance or fault) is the guard, not the view assertion.
+    return recordEgressTurnDelta({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),

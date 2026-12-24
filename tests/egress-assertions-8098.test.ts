@@ -62,7 +62,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, recordEgressFoldDelta, EgressInvariantFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurnDelta, recordEgressFoldDelta, EgressInvariantFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { buildEgressBlockSnapshots, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
@@ -102,7 +102,10 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; armed?: boolean; reanchor?: boolean; blockLedger?: EgressBlockLedgerInput } = {},
 ): EgressViewRow[] {
-    return recordEgressTurn({
+    // #9232 (turn-delta): the helper records through the production seam's
+    // delta contract (recordEgressTurnDelta) — same ops the seam lands; the
+    // armed U-gate (provenance or fault) is the guard, not the view assertion.
+    return recordEgressTurnDelta({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),

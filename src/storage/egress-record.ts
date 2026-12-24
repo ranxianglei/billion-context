@@ -1220,6 +1220,28 @@ export function recordEgressTurn(args: {
         projected: EgressViewRow[];
     }) => void;
 }): EgressViewRow[] {
+    return recordEgressTurnCore(args, false);
+}
+
+/**
+ * #9232 (turn-delta half): the per-turn recording entry — the DELTA contract.
+ *
+ * Same pipeline as recordEgressTurn (separator gate, echo reconciliation,
+ * chain guard, citation invariant, the armed U-gate with its provenance
+ * exemptions), but the armed full-duplicate VIEW assertion does not run here:
+ * this entry's product IS the delta (fresh rows → I, bound-and-changed rows →
+ * U, byte-identical survivors → no op, never D), and the armed U-gate above is
+ * its guard — provenance or fault, unchanged. The view assertion guards the
+ * view-recording contract (recordEgressTurn, armed); the production per-turn
+ * seam (recordEgressTurnSafely) no longer produces a view, so it no longer
+ * feeds the assertion. Untouched, per owner ruling: 断言本身没错,错的是喂给
+ * 它全量视图.
+ */
+export function recordEgressTurnDelta(args: Parameters<typeof recordEgressTurn>[0]): EgressViewRow[] {
+    return recordEgressTurnCore(args, true);
+}
+
+function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], deltaMode: boolean): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
     let baseSeq = args.baseSeq;
@@ -1403,8 +1425,11 @@ export function recordEgressTurn(args: {
         // in the gate body), and the gate's system-U exemption now keys on
         // the sentinel rid 0 instead of the msgid constant.
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
-        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
-        assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
+        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion —
+        // guards the VIEW-recording contract (this entry, armed). The delta
+        // contract (recordEgressTurnDelta, #9232) has no view product: its
+        // ops ARE the delta, and the armed U-gate above is its guard.
+        if (!deltaMode) assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
