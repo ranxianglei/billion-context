@@ -266,6 +266,17 @@ entries:
     desc_ja: "エンベディングホスト（現在は dsh web）が、リモートブラウザからパネルを開けるように（#3373）、その自身のエントリーオリジンを通じて /__bili/ 管理サーフェス全体をリレーすることを許可する。フェイルクローズ、ファイルのみ。リレーされたホップはローカル非ブラウザクライアントとしてプロキシに到達する（ループバックソース + ループバック Host、Origin なし）ため、管理ゲートは変更されない。これを有効にすると、ホスト Web エントリーに到達できる者に設定編集と認証情報の書き込みが露出する — まずそのエントリー（認証 / リバースプロキシ）を保護すること。"
     site_en: "<code>security.adminRelay</code> — relay the /__bili/ admin surface through the embedding host's web entry (off by default; fail-closed)."
     site_zh: "<code>security.adminRelay</code> —— 将 /__bili/ 管理面经宿主 web 入口中继（默认关；fail-closed）。"
+  - key: security.adminRemote
+    type: boolean
+    default: "false"
+    group: behavior
+    id: tt.adminremote
+    site_group: beh
+    desc_en: "Open the /__bili/ + /__acp/ management surface to the network the proxy is bound to, for a standalone proxy on a trusted LAN with no embedding host (#8545). Fail-closed, file-only. Host/Origin trust widens to the machine's own interface addresses and hostname, so DNS-rebinding protection is unchanged; the anti-tunnel block and the Origin checks stay. Enabling it exposes config editing and credential writes to whoever can reach the port — firewall the network first."
+    desc_zh: "把 /__bili/ + /__acp/ 管理面开放到代理所绑定的网络，供没有宿主中继的独立局域网代理机直接打开面板（#8545）。默认关闭、仅配置文件。Host/Origin 信任范围扩展到本机自身的接口地址与主机名，DNS rebinding 防护不变；隧道封禁与 Origin 检查不变。开启后，凡能访问该端口的人都能改配置、写凭据——请先用防火墙保护网络。"
+    desc_ja: "エンベディングホストのない信頼できる LAN 上の独立プロキシマシン向けに、/__bili/ + /__acp/ 管理サーフェスをプロキシがバインド中のネットワークへ開放する（#8545）。フェイルクローズ、ファイルのみ。Host/Origin の信頼対象はマシン自身のインターフェースアドレスとホスト名に拡大され、DNSリバインド防御は変わらない。トンネル遮断と Origin チェックもそのまま。有効にすると、ポートに到達できる者に設定編集と認証情報の書き込みが露出する — まずネットワークをファイアウォールで保護すること。"
+    site_en: "<code>security.adminRemote</code> — open the /__bili/ management surface to the bound network, no embedding host needed (off by default; fail-closed)."
+    site_zh: "<code>security.adminRemote</code> —— 将 /__bili/ 管理面开放到所绑定网络，无需宿主中继（默认关；fail-closed）。"
   - key: subagentSplit
     type: boolean
     default: "true"
