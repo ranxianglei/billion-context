@@ -100,6 +100,13 @@ const WAIVERS = new Map([
     // are truth-table-pinned for reasons unrelated to export hygiene.
     // Remove this waiver when the symbols gain external use or move files.
     ["src/server/side-request.ts", new Set(["DemoteGateSignals", "SideLaneSignals", "SideLaneDecision"])],
+    // #9240 threads relay: ThreadsRelayDecision is the return shape of the
+    // EXPORTED resolveThreadsRelay(); lane-run.ts consumes it structurally
+    // (decision.mode / decision.reanchored) with no nominal type import, and
+    // dropping the export would break declaration emit for the public function
+    // — same structural-contract pattern as EnvelopeLane above. Remove this
+    // waiver when the type gains a nominal cross-file import.
+    ["src/server/threads-lane.ts", new Set(["ThreadsRelayDecision"])],
     // #R3 memory diagnostics: the two payload interfaces are referenced only
     // inside src/session.ts (callers use them structurally); the functions
     // themselves have cross-file refs (admin.ts, tests/) and need none.
