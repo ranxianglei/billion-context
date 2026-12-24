@@ -34,7 +34,7 @@ import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { fakeBufCap, injectFakeCompletionHint, isFakeCompletion, maxFakeCompletionRetries } from "../fake-completion.js";
-import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
+import { fetchWithTimeout, fetchWithTransportRetry, sleep } from "../fetch-util.js";
 import { applyEgressTransforms, type EgressTransformBase } from "../egress-transforms.js";
 import { currentFetchTransport } from "../fetch-transport.js";
 import { countImagesInParsedBody, countImagesInRawBody, upstreamHost } from "../image-tokens.js";
@@ -1431,6 +1431,71 @@ async function forwardCapturedInner(
         const sentBytes = typeof wireBody === "string" ? Buffer.byteLength(wireBody) : wireBody.byteLength;
         releaseUpstreamThrottleProbe(throttleProbeToken);
         throw new Error(wsOversizeDiagnosis(sentBytes, wireBody));
+    }
+    // Google's v1internal backend intermittently returns transient HTTP 404 NOT_FOUND
+    // ("Requested entity was not found.") on valid generate requests; agy treats 404 as
+    // non-retryable and aborts the turn, so retry up to twice before forwarding it.
+    if (
+        req.method === "POST" &&
+        upstreamResult.response.status === 404 &&
+        upstreamResult.response.body &&
+        /\/v1internal:(?:streamGenerateContent|generateContent)(?:\?|$)/.test(upstreamUrl)
+    ) {
+        let notFoundErrText: string | null = null;
+        try {
+            notFoundErrText = (await readStreamToBuffer(upstreamResult.response.body)).toString("utf8");
+        } catch {
+            notFoundErrText = null;
+        }
+        if (notFoundErrText !== null) {
+            upstreamResult = {
+                response: new Response(notFoundErrText, {
+                    status: upstreamResult.response.status,
+                    statusText: upstreamResult.response.statusText,
+                    headers: new Headers(upstreamResult.response.headers),
+                }),
+                clearTimer: upstreamResult.clearTimer,
+                stopIdleTimer: upstreamResult.stopIdleTimer,
+            };
+            if (/"status"\s*:\s*"NOT_FOUND"|Requested entity was not found/i.test(notFoundErrText)) {
+                const retryDelaysMs = [1500, 3000];
+                for (let attempt = 0; attempt < retryDelaysMs.length; attempt++) {
+                    if (clientAbort.signal.aborted) break;
+                    const delayMs = retryDelaysMs[attempt];
+                    log("warn", `[${prepared?.session.id ?? "passthrough"}] [v1internal] upstream transient 404 NOT_FOUND; retrying in ${delayMs}ms (attempt ${attempt + 1}/${retryDelaysMs.length})`);
+                    await sleep(delayMs, clientAbort.signal);
+                    if (clientAbort.signal.aborted) break;
+                    let retried: Awaited<ReturnType<typeof fetchWithTimeout>> | null = null;
+                    try {
+                        retried = await fetchWithTimeout(upstreamUrl, init, undefined, clientAbort.signal);
+                    } catch {
+                        break;
+                    }
+                    if (retried.response.ok) {
+                        upstreamResult.clearTimer();
+                        upstreamResult = retried;
+                        log("info", `[${prepared?.session.id ?? "passthrough"}] [v1internal] upstream transient 404 NOT_FOUND recovered on retry ${attempt + 1}/${retryDelaysMs.length}`);
+                        break;
+                    }
+                    if (retried.response.status === 404 && retried.response.body) {
+                        let retryErrText: string | null = null;
+                        try {
+                            retryErrText = (await readStreamToBuffer(retried.response.body)).toString("utf8");
+                        } catch {
+                            retryErrText = null;
+                        }
+                        retried.clearTimer();
+                        if (retryErrText === null || !/"status"\s*:\s*"NOT_FOUND"|Requested entity was not found/i.test(retryErrText)) {
+                            break;
+                        }
+                        continue;
+                    }
+                    upstreamResult.clearTimer();
+                    upstreamResult = retried;
+                    break;
+                }
+            }
+        }
     }
     // #552 learn-on-failure: a converting upstream that rejects a role (codex
     // ≥0.153 sends "developer"; vLLM/SGLang-style backends answer 400
