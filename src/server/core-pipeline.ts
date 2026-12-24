@@ -195,7 +195,8 @@ export function serveFromLedger(
 export function readSystemFromLedger(recorded: EgressViewRow[] | null): string | null {
     if (recorded === null) return null;
     const row = recorded.find(r => r.type === "system");
-    return row?.bytes ?? null;
+    if (row === undefined || row.bytes.length === 0) return null;
+    return row.bytes;
 }
 
 // ---------------------------------------------------------------------------

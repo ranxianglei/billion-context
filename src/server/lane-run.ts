@@ -240,6 +240,32 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // Kernel-pass failures never reach here: the body forwards unchanged.
         cacheMarks = outA.computeCacheMarks?.({ core: renderMsgs, parsed, session, pluginMode });
 
+        // #8312 POST-KERNEL RECORD. #9174 ruling: ④write → ⑤read → ③render.
+        // #9229: write + read run BEFORE system assembly so the flow table seeds
+        // sysParts[0] — the table is the SOLE AUTHORITY for the outbound system
+        // across EVERY lane (anthropic reads clientSystem; openai/google/responses
+        // read systemParts, which is seeded from it here).
+        let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
+        if (!isTitleGen && egressPlaneGateOn()) {
+            const st = getStore().egressOpLogStore();
+            if (st) {
+                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
+                egressRecordOk = recorded !== null;
+            }
+        }
+
+        // #9229 READ leg: the flow table is the SOLE AUTHORITY for the outbound
+        // system — read the system row back and render from it, not the client
+        // bytes the lane happens to hold. The rid-0 system row is a positional
+        // carrier that is NEVER retired (upsertEgressRows emits no D for it), so
+        // when the client drops its system this turn the row still holds the
+        // previous turn's text. Trust the table only when THIS turn booked a head
+        // (clientSystem non-empty); otherwise resurrecting the carry-over would
+        // put a stale system on the wire AND desync the compress-loop re-request,
+        // which reads this same clientSystem value (one turn, two systems).
+        const flowSystem = readSystemFromLedger(recorded);
+        if (flowSystem !== null && clientSystem !== "") clientSystem = flowSystem;
+
         // System assembly — protocol-agnostic shared sysParts spine.
         sysParts = [];
         if (clientSystem) sysParts.push(clientSystem);
@@ -254,15 +280,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt(outA.dialect));
         outboundSystem = sysParts.join("\n\n");
 
-        // #8312 POST-KERNEL RECORD + SERVE-FROM-LOG. #9174 ruling: ④write → ⑤read → ③render.
-        let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
-        if (!isTitleGen && egressPlaneGateOn()) {
-            const st = getStore().egressOpLogStore();
-            if (st) {
-                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
-                egressRecordOk = recorded !== null;
-            }
-        }
         // #9214: a fold re-anchor forces CREATE; defer the flag clear to the
         // res-done commit (the pending handle carries the intent so a failed
         // forward leaves the flag set and the retry re-CREATEs the thread). No
@@ -275,15 +292,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
         if (egIncremental && serveSource !== null) processedMessages = serveSource;
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
-
-        // #9229 READ leg: the flow table is the SOLE AUTHORITY for the outbound
-        // system. The write leg above booked the client system head into the
-        // system row; read it back and render from the table — whatever the flow
-        // table holds is what goes out, not the client bytes the lane happens to
-        // hold. Null when the turn was not recorded (title-gen / egress off) or
-        // carries no system row; the lane then renders the system text it has.
-        const flowSystem = readSystemFromLedger(recorded);
-        if (flowSystem !== null) clientSystem = flowSystem;
 
         // Tools — outbound-protocol-specific construction.
         if (injectTools) {

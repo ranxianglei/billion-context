@@ -25,8 +25,7 @@
  * (nudge, sysNotes) are EXCLUDED: they are by-design transient (KDD#7
  * prefix-cache-anchor) and would churn +I/-D every nudge cycle with no
  * serving value; the leading system block IS a row under the constant msgid
- * "egress-system" / sentinel rid 0 (its byte stability is what the cache
- * anchor relies on, and a system change shows up as a +U on that row —
+ * "egress-system" / sentinel rid 0 (a system change shows up as a +U on that row —
  * content identity is bytes, address identity is the rid).
  *
  * NUMBERING (2026-11-28 owner ruling, proposal discussions/7903 — replaces
@@ -1414,10 +1413,12 @@ export function recordEgressTurn(args: {
     // flow replay (keyed by the I row's msgid = the kernel raw id) instead of
     // persisted as a kstate map.
     for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = nowMs;
-    // Renumber (2026-11-25): the system row carries the client's raw
-    // system (A) alongside the assembled outbound (A+B, its `bytes`) —
-    // the incremental lane's sticky input stops living in the
-    // inc:system ext column for egress-on sessions.
+    // #9229: the system row carries the client's raw system (A) in BOTH
+    // sysIn and bytes — the outbound render reads this row back as the sole
+    // authority for the system head (the assembled outbound A+B is re-derived
+    // at render time by appending the bili parts). The incremental lane's
+    // sticky input stops living in the inc:system ext column for egress-on
+    // sessions.
     if (systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = systemText;
     // #8970 (deferred req booking): when the caller armed a defer (and this
     // is not a compress fold — the fold's booking must never be rollbackable,

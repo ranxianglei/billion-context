@@ -2274,9 +2274,11 @@ export type Prepared = {
      *  rebuild `systemInstruction` and to synthesize chunks on every compress
      *  loop round. */
     google?: { system?: string; model?: string };
-    /** #1085: stable-system-anchor update notes for this turn — re-injected
-     *  as trailing user messages so compress-loop rounds see the same
-     *  updated-instructions context the main request did. */
+    /** Trailing user notes for this turn, re-injected so compress-loop
+     *  rounds see the same context the main request did. Currently always
+     *  empty — the stable-system-anchor producer (#1085) was removed in
+     *  #9229 (the flow table is now the outbound-system authority); the field
+     *  is kept as the trailing-note injection slot. */
     systemNotes?: string[];
     nudge?: NudgeDecision;
     /** #3004: post-gate delivery fact for this round's armed nudge — what

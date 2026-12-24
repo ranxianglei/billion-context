@@ -207,7 +207,8 @@ export interface IncrProbeHit {
     readonly protocol: WireProtocol;
     /** The CURRENT body system prompt (what the client sent this turn), decoded
      *  in the probe. The incr arm serves THIS, not the ledger's system row
-     *  (the previous turn's post-injection outbound) — see extractBodySystemText.
+     *  (the client's raw system as booked, which can lag the current body by a
+     *  turn) — see extractBodySystemText.
      *  anthropic/responses keep their live system in their own prepare leg and
      *  ignore this. */
     readonly bodySystemText: string;
@@ -305,8 +306,9 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
 
 /** Extract the CURRENT body system prompt — what the client sent THIS turn — so
  *  the incr arm serves the same systemText the full parse would, NOT the
- *  ledger's system row (the previous turn's post-injection outbound, which
- *  would freeze a stale system and double-inject; reviewer A#F1 / B#3).
+ *  ledger's system row (the row carries the client's raw system as booked and
+ *  can lag the current body by a turn; serving it would freeze a stale system;
+ *  reviewer A#F1 / B#3).
  *  openai rides the system in the messages array as the leading system/
  *  developer run (openaiToCore hoists it only while msgs is empty), so decode
  *  that run; google in the top-level systemInstruction (synth-decoded).
@@ -562,8 +564,8 @@ export function probeFromScan(opts: {
     }
 
     // A#F1 / B#3: serve the CURRENT body system (the client's), not the ledger's
-    // system row (the previous turn's post-injection outbound, which would freeze
-    // stale and double-inject). The body carries an anchor and may be truncated —
+    // system row (the client's raw system as booked, which can lag the current
+    // body by a turn). The body carries an anchor and may be truncated —
     // an undecodable system is a hard rejection, not a legacy fallthrough
     // (#9072-H1, rule 0).
     const bodySystemText = extractBodySystemText(gate.protocol, body, view.messageSpans, synth);
@@ -791,10 +793,11 @@ export function assembleIncrementalView(opts: {
     }
 
     // Locate the anchor row + the ledger's last res rid (view is op_seq ASC).
-    // The systemText is NOT read from the ledger's system row here: that row is
-    // the previous turn's post-injection outbound, and serving it would freeze a
-    // stale system prompt and double-inject (A#F1 / B#3). The probe decoded the
-    // CURRENT body system into hit.bodySystemText; that is what we serve.
+    // The systemText is NOT read from the ledger's system row here: that row
+    // carries the client's raw system as booked and can lag the current body by a
+    // turn, and serving it would freeze a stale system prompt (A#F1 / B#3). The
+    // probe decoded the CURRENT body system into hit.bodySystemText; that is what
+    // we serve.
     //
     // #9076 review: the anchor row is matched on ANY direction, not just "res".
     // The compress fold mints its receipt anchor on the LAST LIVE ledger row

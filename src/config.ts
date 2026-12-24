@@ -2894,12 +2894,13 @@ function warnInertRemovedNetworkKeys(obj: Record<string, unknown>): void {
 // #6132 + #3266: removed `compress.*` keys that may still sit in old configs.
 // They parse nowhere and do nothing at any level — named once per distinct
 // shape (deduped like warnUnknownTopLevelKeys) with the removal reason.
-const INERT_REMOVED_COMPRESS_KEYS = ["imageCompression", "compressAtFoldPoint", "compressAtFoldPointClearThinking", "ccr"] as const;
+const INERT_REMOVED_COMPRESS_KEYS = ["imageCompression", "compressAtFoldPoint", "compressAtFoldPointClearThinking", "ccr", "stableSystemAnchor"] as const;
 const INERT_REMOVED_COMPRESS_KEY_REASON: Record<(typeof INERT_REMOVED_COMPRESS_KEYS)[number], string> = {
     imageCompression: "compress.imageCompression was removed and no longer does anything at any level (image pre-compression + image_full restore channel, #3266); images pass through byte-identical",
     compressAtFoldPoint: "compress.compressAtFoldPoint (the experimental fold-point relocation, #5470) was removed in #6132 — the resent layout is the long-standing baseline and the flag no longer changes anything",
     compressAtFoldPointClearThinking: "compress.compressAtFoldPointClearThinking (the companion opt-in of the removed fold-point relocation) was removed in #6132",
     ccr: "compress.ccr (the CCR content store / acp_retrieve lossless tool-result retrieval, #1097) was removed in #9228 — oversized tool results are no longer ID-referenced into a content store; the key does nothing at any level",
+    stableSystemAnchor: "stableSystemAnchor was removed in #9229 — the system-anchor stopgap it enabled is replaced by the flow-table-authoritative outbound system render; the key no longer does anything at any level",
 };
 let seenInertRemovedCompressKeysSignature = "";
 function warnInertRemovedCompressKeys(obj: Record<string, unknown>): void {
