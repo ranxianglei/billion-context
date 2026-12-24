@@ -2125,15 +2125,6 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // takes precedence immediately (#728 invariant), and every prepare*
             // overwrites it with the measured outbound each turn.
             child.stats.localInputEstimate = child.stats.contextTokens;
-            // #4805: the child inherits the parent's membership needle — its
-            // resent history IS the parent's, so the probe must not
-            // cold-start (an auxiliary persona striking the fork child first
-            // would sail through an unplanted needle and pollute the fresh
-            // anchor before any guard has evidence).
-            if (parent.transient?.latestKnownMsgId) {
-                (child.transient ??= {}).latestKnownMsgId = parent.transient.latestKnownMsgId;
-                child.transient.needlePayloadUpper = parent.transient.needlePayloadUpper;
-            }
             const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
             await publishForkSession(child, parent.id);
@@ -2896,7 +2887,17 @@ export async function handlePluginTool(
                     const foldReasoningBlank = session.metadata.reasoningBlank as
                         | { enabled?: boolean; threshold?: number; tail?: boolean }
                         | undefined;
-                    const foldConfig = ccrLoopConfig(session, effectiveConfig(session, deps.config));
+                    // #9235: declare the egress plane on the fold-time kernel render —
+                    // SESSION-derived, not the rollout flag: this branch only runs for
+                    // egressAuthority sessions, and that stamp is set once at first
+                    // record and never re-evaluated, so a rollout flip-off must not
+                    // silently un-gate a committed plane session. Without this the fold
+                    // re-render could still clip (mid-history prefix-cache breaker) and
+                    // book a latch the #8921 U-gate has to exempt. foldSrc is
+                    // stampFlowNumbers-stamped (ledgerSeq on every row, legacy rows
+                    // dropped at source), so the #9029/#8797 tripwires pass by
+                    // construction — pinned in tests/egress-fold-booking-no-truncate.test.ts.
+                    const foldConfig = ccrLoopConfig(session, { ...effectiveConfig(session, deps.config), egressPlaneOn: true });
                     const turn = deps.core.processTurn({
                         messages: foldSrc,
                         state: session.state,

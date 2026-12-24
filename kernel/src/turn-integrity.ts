@@ -1,3 +1,4 @@
+import { isSummaryMessageId } from "./prune.js";
 import type { CoreMessage } from "./types.js";
 
 function isAssistantAct(msg: CoreMessage): boolean {
@@ -7,6 +8,29 @@ function isAssistantAct(msg: CoreMessage): boolean {
   );
 }
 
+/** Messages that become assistant items on a strict wire: reasoning,
+ *  assistant text, assistant tool-call. Everything else — user text, tool
+ *  results, system — breaks an assistant run on the wire (#9122). */
+function isAssistantWireItem(msg: CoreMessage): boolean {
+  return (
+    msg.role === "assistant" &&
+    (msg.contentType === "text" ||
+      msg.contentType === "tool-call" ||
+      msg.contentType === "reasoning")
+  );
+}
+
+/** Phase of an assistant wire item within a Responses run. A run must
+ *  follow reasoning* -> message* -> function_call*, so the phase is the
+ *  position in that grammar: reasoning=0, text=1, tool-call=2. Merging two
+ *  turns is legal only when the phase never regresses across the junction
+ *  (#9122): text->reasoning or call->text would put a later grammar stage
+ *  before an earlier one inside one assistant run. */
+function runPhaseOf(msg: CoreMessage): number {
+  if (msg.contentType === "reasoning") return 0;
+  if (msg.contentType === "text") return 1;
+  return 2;
+}
 /**
  * Atomic turn groups for compression integrity (#684).
  *
@@ -107,12 +131,16 @@ export function computeTurnGroups(messages: CoreMessage[]): string[][] {
   return groups;
 }
 
-/** Which folded ids the rebuild cannot keep folded, and how many turns and
- *  call/result pairs that covers. */
+/** Which folded ids the rebuild cannot keep folded, and how many turns,
+ *  call/result pairs, and assistant-run junctions that covers. */
 export interface IntegrityWithdrawals {
   withdrawn: Set<string>;
   splitTurnCount: number;
   splitPairCount: number;
+  /** #9122: assistant-run junctions the gate had to separate — pairs of
+   *  visible assistant messages from different turns that the fold's
+   *  (strippable) anchors would otherwise join into a single assistant run. */
+  splitRunCount: number;
 }
 
 /** Precomputed per-MESSAGE inputs of {@link computeIntegrityWithdrawals} (#5337
@@ -130,6 +158,12 @@ export interface IntegrityPre {
   callIdByMessageId: Map<string, string>;
   resultIdByCallId: Map<string, string>;
   groups: string[][];
+  /** #9122: per-message assistant-run key. Grouped members share their group
+   *  index; an orphan reasoning run (no companion burst) gets a distinct
+   *  negative key per contiguous run, so the members of ONE orphan run never
+   *  flag each other while different runs do. Every assistant wire item with
+   *  an id has a key. */
+  turnKeyById: Map<string, number>;
 }
 
 /** One-pass build of {@link IntegrityPre} for a message array. */
@@ -155,13 +189,46 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
       }
     }
   }
+  const groups = computeTurnGroups(messages);
+  // #9122: assistant-run keys. Grouped members share their group index;
+  // ungrouped reasoning messages get one key per contiguous orphan run (they
+  // are a single reasoning run on the wire, so their members must never flag
+  // each other), with distinct negative keys for distinct runs.
+  const turnKeyById = new Map<string, number>();
+  groups.forEach((members, groupIndex) => {
+    for (const id of members) turnKeyById.set(id, groupIndex);
+  });
+  let orphanRunKey: number | null = null;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    // A no-id ghost is never folded or covered (no id to key by), so it is
+    // always visible on the wire; two reasoning runs it separates therefore
+    // share one orphan key, and such a shape pre-dates any fold and is
+    // inherited untouched (the server-side repair still patches the wire).
+    if (!m.id) continue;
+    if (turnKeyById.has(m.id)) {
+      orphanRunKey = null;
+      continue;
+    }
+    if (m.role === "assistant" && m.contentType === "reasoning") {
+      if (orphanRunKey === null) {
+        orphanRunKey = -(i + 1);
+        turnKeyById.set(m.id, orphanRunKey);
+      } else {
+        turnKeyById.set(m.id, orphanRunKey);
+      }
+    } else {
+      orphanRunKey = null;
+    }
+  }
   return {
     reasoningIds,
     callIds,
     callMessages,
     callIdByMessageId,
     resultIdByCallId,
-    groups: computeTurnGroups(messages),
+    groups,
+    turnKeyById,
   };
 }
 
@@ -174,6 +241,10 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
  *     withdrawn wholesale (all members stay visible).
  *   - INV2 — a tool-call and its tool-result are one exchange: a pair the fold
  *     would split is withdrawn together.
+ *   - INV3 — (#9122) when the fold's strippable anchors would leave two
+ *     assistant messages from different turns adjacent — merging them into a
+ *     single assistant run — one non-assistant separator message is withdrawn
+ *     so the two runs stay separated on every wire.
  *
  * The two invariants feed each other. Withdrawing a call for INV2 leaves a turn
  * whose reasoning still folds while its call now stays visible — exactly the
@@ -183,7 +254,10 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
  * once.
  *
  * The reverse direction stays allowed (#564): reasoning and text may stay
- * visible while the call and its result fold, since that leaves a valid stream.
+ * visible while the call and its result fold. INV3 (#9122) is what keeps that
+ * promise real on strict wires: the joined stream must never place two
+ * assistant turns adjacent without a separator, or the server-side anchor
+ * strip merges them into one illegal assistant run.
  *
  * Coverage is not "kept". An id in `invisibleIds` is already hidden by an
  * active block: it neither counts as folding nor as kept-visible. A covered
@@ -212,6 +286,7 @@ export function computeIntegrityWithdrawals(
   const callIdByMessageId = built.callIdByMessageId;
   const resultIdByCallId = built.resultIdByCallId;
   const groups = built.groups;
+  let splitRunCount = 0;
   let changed = true;
   while (changed) {
     changed = false;
@@ -251,11 +326,183 @@ export function computeIntegrityWithdrawals(
       withdrawn.add(resultId);
       changed = true;
     }
+
+    // INV3 (#9122): assistant-run separation. Runs after INV1/INV2 because a
+    // withdrawal there changes what stays visible; it is re-derived from the
+    // remaining set on every pass, so the fixed point re-checks it to
+    // stability.
+    const sep = computeRunSeparationWithdrawals(
+      messages,
+      remaining,
+      invisibleIds,
+      built,
+    );
+    if (sep.withdrawn.size > 0) {
+      for (const id of sep.withdrawn) {
+        remaining.delete(id);
+        withdrawn.add(id);
+      }
+      splitRunCount += sep.junctionCount;
+      changed = true;
+    }
+    if (sep.needsFullWithdrawal && remaining.size > 0) {
+      // The fold removed the only separator between two assistant turns and
+      // nothing it owns can take its place: this range cannot be legalized.
+      // Withdraw every remaining message so the caller emits the degradable
+      // "withdrawn in full instead of split" no-op instead of a merged
+      // assistant run. This resolves the junction by withdrawing the WHOLE
+      // fold, so it deliberately does not bump splitRunCount: there is no
+      // partial split to describe, and the no-op carries its own fixed
+      // wording in compress.ts.
+      const toWithdraw = Array.from(remaining);
+      for (const id of toWithdraw) {
+        withdrawn.add(id);
+        remaining.delete(id);
+      }
+      changed = true;
+    }
   }
 
   return {
     withdrawn,
     splitTurnCount: handledTurns.size,
     splitPairCount: handledPairs.size,
+    splitRunCount,
   };
+}
+
+/**
+ * #9122: the assistant-run separation pass. A fold's anchor (acp_summary_*)
+ * is stripped server-side whenever the carrier compress pair is present in
+ * the re-sent history (stripKernelSummaries), so whatever the anchor
+ * separated becomes adjacent. When two assistant messages from DIFFERENT
+ * turns end up adjacent — every message between them invisible — they merge
+ * into a single assistant run, and a run holding a reasoning after its text
+ * (or two reasoning runs) is rejected by strict Responses wires.
+ *
+ * The walk mirrors the post-strip view exactly: no-id ghosts, strippable
+ * anchors, folded (remaining) and covered (invisible) messages are all seen
+ * through, because they all vanish from the wire. For each junction of two
+ * visible assistant messages from different turns, the pass withdraws ONE
+ * non-assistant message the fold owns (preferred: plain user text, then
+ * system, then anything else such as tool results) so the two runs stay
+ * separated. When the gap holds fold-owned messages but none of them can
+ * separate the runs (only assistant items), the range cannot be legalized
+ * and needsFullWithdrawal asks the caller to withdraw the whole fold. A gap
+ * with no fold-owned content (raw-adjacent or purely covered) pre-dates this
+ * fold and is inherited untouched, mirroring the merge path's inherited
+ * conflict policy.
+ *
+ * Scope note (merges): on a merge, `remaining` also carries ids that
+ * SURVIVING blocks still cover, and a separator picked from those cannot be
+ * unfolded — the surviving block keeps it off the wire — so such a junction
+ * was created by the surviving block's anchor strip, not by this merge. This
+ * pass therefore guarantees separation for fresh folds and for merge
+ * junctions whose separator is genuinely fold-owned; a merge whose only
+ * separators are already covered inherits the conflict (unit-projection's
+ * #5789 path) and still leans on the server-side repair. That is the correct
+ * division of labor: the kernel cures the merges it creates, not pre-existing
+ * ones.
+ */
+function computeRunSeparationWithdrawals(
+  messages: CoreMessage[],
+  remaining: ReadonlySet<string>,
+  invisibleIds: ReadonlySet<string> | undefined,
+  built: IntegrityPre,
+): { withdrawn: Set<string>; junctionCount: number; needsFullWithdrawal: boolean } {
+  const withdrawn = new Set<string>();
+  let junctionCount = 0;
+  let needsFullWithdrawal = false;
+  let prev: CoreMessage | null = null;
+  let prevIndex = -1;
+  let prevKey: number | undefined;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    // No-id ghosts, strippable anchors, folded and covered messages: the walk
+    // sees through all of them, exactly like the post-strip view — they
+    // vanish from the wire, so whatever they separated becomes adjacent.
+    if (!m.id || isSummaryMessageId(m.id)) continue;
+    if (remaining.has(m.id)) continue;
+    if (invisibleIds !== undefined && invisibleIds.has(m.id)) continue;
+    if (isAssistantWireItem(m)) {
+      const key = built.turnKeyById.get(m.id);
+      if (
+        prev &&
+        key !== prevKey &&
+        (runPhaseOf(m) === 0 || runPhaseOf(m) < runPhaseOf(prev))
+      ) {
+        const separator = pickRunSeparator(
+          messages,
+          prevIndex + 1,
+          i,
+          remaining,
+          withdrawn,
+        );
+        if (separator !== null) {
+          withdrawn.add(separator);
+          junctionCount++;
+        } else if (gapHasFoldOwned(messages, prevIndex + 1, i, remaining)) {
+          // The fold removed the only separator and nothing it owns can take
+          // its place: this range cannot be legalized.
+          needsFullWithdrawal = true;
+        }
+        // An empty gap (raw-adjacent) or a purely covered gap pre-dates this
+        // fold and is inherited untouched.
+      }
+      prev = m;
+      prevIndex = i;
+      prevKey = key;
+    } else {
+      prev = null;
+    }
+  }
+  return { withdrawn, junctionCount, needsFullWithdrawal };
+}
+
+/** True when the gap [from, to) holds at least one message the fold still
+ *  owns — i.e. this fold (not some earlier strip) is what removed whatever
+ *  used to sit there. */
+function gapHasFoldOwned(
+  messages: CoreMessage[],
+  from: number,
+  to: number,
+  remaining: ReadonlySet<string>,
+): boolean {
+  for (let j = from; j < to; j++) {
+    const cand = messages[j]!;
+    if (!cand.id || isSummaryMessageId(cand.id)) continue;
+    if (remaining.has(cand.id)) return true;
+  }
+  return false;
+}
+
+/** Pick the separator message to keep visible for a run junction spanning
+ *  messages[from, to). Preference: plain user text > system > anything else
+ *  non-assistant (tool results last — withdrawing one feeds INV2, which pulls
+ *  its call back too). Only messages the fold itself owns (remaining) are
+ *  candidates; already-picked ids are skipped. */
+function pickRunSeparator(
+  messages: CoreMessage[],
+  from: number,
+  to: number,
+  remaining: ReadonlySet<string>,
+  alreadyPicked: ReadonlySet<string>,
+): string | null {
+  let userPick: string | null = null;
+  let systemPick: string | null = null;
+  let otherPick: string | null = null;
+  for (let j = from; j < to; j++) {
+    const cand = messages[j]!;
+    if (!cand.id || isSummaryMessageId(cand.id)) continue;
+    if (!remaining.has(cand.id) || alreadyPicked.has(cand.id)) continue;
+    if (isAssistantWireItem(cand)) continue; // an assistant cannot separate runs
+    if (cand.role === "user" && cand.contentType === "text") {
+      if (!userPick) userPick = cand.id;
+    } else if (cand.role === "system") {
+      if (!systemPick) systemPick = cand.id;
+    } else if (!otherPick) {
+      otherPick = cand.id;
+    }
+  }
+  return userPick ?? systemPick ?? otherPick;
 }

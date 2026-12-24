@@ -578,6 +578,13 @@ export interface Config {
    *  rid-channel identity violation and fails loud. Unset/false = tripwire
    *  dormant (ledgerSeq may still ride h_ rows off the egress plane). */
   egressPlaneOn?: boolean;
+  /** Host-declared (#9235): disable emergency truncation on THIS feed WITHOUT
+   *  arming the tripwires. For plane feeds whose messages are not stamped at
+   *  source — e.g. the round-2 re-render, which may carry pre-upgrade log rows
+   *  the #9029 tripwire would fail loud on. The ruling "the egress plane never
+   *  emergency-truncates" is session-level; the main-lane paths declare
+   *  egressPlaneOn (node gate + tripwires), this is the node-only lever. */
+  emergencyTruncateDisabled?: boolean;
   // young→old promotion after N survivals (drives merge-blocks). Age-based
   // deactivation is GONE — blocks are never dropped for being old.
   promotionThreshold: number;
