@@ -779,7 +779,7 @@ test("unmeasured lines store a null hit rate, not a falsifiable 0% (#1847)", () 
     assert.ok(!r.lines.some((l) => l.seq === 2), "still quarantined out of the rendered set");
 });
 
-test("a large never-caused unattributed residual gets an explicit provider-side hint, not silence (#1847)", () => {
+test("a large never-caused unattributed residual retains a cause-neutral evidence hint (#1847)", () => {
     const session = makeSession();
     session.metadata.lastModel = "gpt-5";
     for (let i = 0; i < 5; i++) {
@@ -787,8 +787,8 @@ test("a large never-caused unattributed residual gets an explicit provider-side 
     }
     const text = handleAcpCache(session).text;
     assert.match(text, /CACHE INVALIDATION/);
-    assert.match(text, /no observable cause|no cause observed/i);
-    assert.match(text, /NOT a bili bug|not a bili bug/i);
+    assert.match(text, /residual alone does not establish a cause/);
+    assert.doesNotMatch(text, /expected provider-side behavior|NOT a bili bug/i);
 });
 
 test("post-switch cold-tail rounds stay attributed, not flagged as seam suspects (#1847)", () => {

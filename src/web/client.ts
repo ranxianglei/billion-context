@@ -2091,6 +2091,7 @@ function changelogCatOf(rawLine) {
             if (l.prov === "side") return "ps";
             if (l.prov === "rewind") return "rw";
             if (l.prov === "client") return "ci";
+            if (l.evidence === "clipped-head") return "rest";
             // Legacy fallback only: no attribution fields on this line.
             if (l.foldSeq == null && l.seam === undefined && l.prov === undefined && (l.at || 0) - (p.at || 0) > GAP_MS && missed > growth + 2048) return "rest";
             return "new";
