@@ -33,6 +33,17 @@ process.env.XDG_CACHE_HOME = join(root, "cache");
 process.env.XDG_DATA_HOME = join(root, "data");
 process.env.XDG_CONFIG_HOME = join(root, "config");
 
+// [#9270] This suite drives the threads relay against a LIVE ledger (the rig opens a
+// real SessionStore with enabled:true). The relay — and the egress seam it depends on —
+// is gated on a running sidecar (replicasAvailable), which only exists when the storage
+// mode is NOT legacy. The ambient test baseline pins BILI_STORAGE_UNIFIED=legacy
+// (tests/preload-storage-baseline.mjs), which leaves this suite with no sidecar and the
+// relay silently degrading to verbatim passthrough. Per the baseline's own rule (any
+// suite whose assertions depend on a specific storage mode MUST pin it itself), pin
+// full here so the rig's live store actually opens a sidecar. Same pattern as
+// tests/affinity-unified-store.test.ts.
+process.env.BILI_STORAGE_UNIFIED = "full";
+
 const { defaultConfig } = await import("acp-kernel");
 const { startServer } = await import("../src/server.ts");
 type ProxyOptions = import("../src/config.ts").ProxyOptions;
