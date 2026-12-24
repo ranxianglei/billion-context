@@ -82,3 +82,14 @@ test("#9229 round-2 parity: responses steady developer head ≡ fold-round devel
     const head = (steady["input"] as Array<{ type: string; role: string }>)[0];
     assert.equal(head["role"], "developer");
 });
+
+test("#9229 round-2 parity: anthropic steady ≡ fold-round with cache marks defined (stamp branch — review round 3 NIT-1)", () => {
+    const body = { model: "m", max_tokens: 100, system: "CLIENT-HEAD", messages: [{ role: "user", content: "q" }] };
+    const marks = new Map<string, { type: "ephemeral" }>();
+    const cacheMarks = { marks, clientControls: new Map<string, unknown>() };
+    const steady = CONVERTERS.anthropic.toWire(wireArgs({ parsed: body, flowSystem: FLOW, cacheMarks }));
+    const adapter = pickAdapter("anthropic", body, undefined, undefined, "CLIENT-HEAD", undefined, undefined, undefined, undefined, marks, undefined, undefined, FLOW);
+    const round2 = adapter.buildRequest([], ROUND2_SECTION, body);
+    assert.deepEqual(round2["system"], steady["system"], "both emissions stamp the same deterministic block — #6922 seam parity");
+    assert.deepEqual(steady["system"], [{ type: "text", text: FLOW, cache_control: { type: "ephemeral" } }], "string head converts to ONE stamped block on both sides");
+});
