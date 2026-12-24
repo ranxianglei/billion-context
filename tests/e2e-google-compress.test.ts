@@ -489,3 +489,54 @@ test("e2e google: a non-streaming generateContent turn stays JSON, passes the re
         await close(upstream);
     }
 });
+
+test("e2e #8862: noCompressPrompt ⇒ google lane appends no standing prompt or wrappers", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    process.env.ACP_NO_COMPRESS_PROMPT = "1";
+    const calls: { body: string }[] = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            calls.push({ body: Buffer.concat(chunks).toString("utf8") });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({
+                candidates: [{ content: { role: "model", parts: [{ text: "reply" }] }, finishReason: "STOP", index: 0 }],
+                usageMetadata: USAGE,
+                modelVersion: "gemini-test",
+            }));
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await listen(upstream);
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = await startServer(proxyOptions(upstreamPort));
+    await listen(proxy);
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/gemini-test:generateContent`;
+    try {
+        const res = await fetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-acp-session": "google-8862" },
+            body: JSON.stringify({
+                contents: [{ role: "user", parts: [{ text: userText(1) }] }],
+                systemInstruction: { parts: [{ text: "you are a test assistant" }] },
+                generationConfig: { maxOutputTokens: 4096 },
+            }),
+        });
+        assert.equal(res.status, 200);
+        await res.json();
+        assert.equal(calls.length, 1, "exactly one upstream request");
+        const body = calls[0]!.body;
+        assert.ok(body.includes("you are a test assistant"), "client systemInstruction survives");
+        assert.ok(!body.includes("HOW TO COMPRESS"), "compress prompt stays out");
+        assert.ok(!body.includes("Per-summary length budget"), "summary-budget wrapper stays out");
+        assert.ok(!body.includes("ACP marker integrity"), "marker wrapper stays out");
+        assert.ok(!body.includes("Context management for this conversation"), "attribution wrapper stays out");
+    } finally {
+        delete process.env.ACP_NO_COMPRESS_PROMPT;
+        await close(proxy);
+        await close(upstream);
+    }
+});
