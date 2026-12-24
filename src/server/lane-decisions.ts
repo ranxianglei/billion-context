@@ -283,9 +283,9 @@ export interface NudgeGateInputs {
     readonly compressSurfaceOn: boolean;
     /** responses: hasCompactionTrigger(parsed.input); others: false. */
     readonly compactionTrigger: boolean;
-    /** !nudgeSuppressed(session) || decideFallbackOverride — the decide
-     * ladder's fallback is the ONE exception that punches through the
-     * suppression latch (#3004 dead-lock guard). */
+    /** suppressionBypassedFor(...) — true when self-heal suppression is not
+     * latched, or when decide-ladder fallback (#3004) or critical-overflow
+     * emergencyOverride === 1 (>=95% context usage) punches through the latch. */
     readonly suppressionBypassed: boolean;
     /** compressBreakerArmed(session). */
     readonly breakerArmed: boolean;
@@ -304,6 +304,20 @@ export interface NudgeGateInputs {
     /** turn.nudge.shouldInject || emergencyNudge(turn.nudge, …) — the model
      * actually wants compression (or is past the emergency bar). */
     readonly modelWantsIt: boolean;
+}
+
+/** Whether the self-heal suppression latch permits a nudge on this turn.
+ *  Normal nudges and host-bar emergency arms stay suppressed once self-heal
+ *  latches (#2155). Two bounded paths punch through:
+ *  1. The decide-ladder fallback (#3004), self-limiting per failure window.
+ *  2. The kernel's critical-overflow emergencyOverride === 1 (>=95% usage),
+ *     so a suppressed session is never left silent all the way to overflow. */
+export function suppressionBypassedFor(
+    suppressed: boolean,
+    decideFallbackOverride: boolean,
+    emergencyOverride: number | undefined,
+): boolean {
+    return !suppressed || decideFallbackOverride || emergencyOverride === 1;
 }
 
 export function nudgeOn(i: NudgeGateInputs): boolean {
@@ -381,7 +395,12 @@ export function computeNudgeDecision(args: NudgeDecisionArgs): NudgeDecisionResu
     // reach the model even while self-heal suppression is latched (the ONE
     // exception that punches through, see nudgeOn's suppressionBypassed).
     const decideFallbackOverride = decideTier1Arm && ladderMode(session.metadata) === "fallback";
-    const nudgeEligible = injectNudge && !!nudge && laneDecisions.compressSurfaceOn && !compactionTrigger && (!nudgeSuppressed(session) || decideFallbackOverride) && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, growthFoldingHealthTarget, autoFoldFloor(session)));
+    const suppressionBypassed = suppressionBypassedFor(
+        nudgeSuppressed(session),
+        decideFallbackOverride,
+        nudge?.breakdown.emergencyOverride,
+    );
+    const nudgeEligible = injectNudge && !!nudge && laneDecisions.compressSurfaceOn && !compactionTrigger && suppressionBypassed && !compressBreakerArmed(session) && !(autoFoldEngaged(loopConfig, session) && growthFoldingArmed(loopConfig, growthFoldingHealthTarget, autoFoldFloor(session)));
     // #3461: pressure admitted by every standing gate but held by the backoff is
     // still an active nudge round — self-heal credit (#2155/#3004) must not
     // starve because we chose not to re-inject this round.
@@ -402,7 +421,7 @@ export function computeNudgeDecision(args: NudgeDecisionArgs): NudgeDecisionResu
         hasNudgePlan: !!nudge,
         compressSurfaceOn: laneDecisions.compressSurfaceOn,
         compactionTrigger,
-        suppressionBypassed: !nudgeSuppressed(session) || decideFallbackOverride,
+        suppressionBypassed,
         breakerArmed: compressBreakerArmed(session),
         breakerRescue: breakerRescueGrant(session, modelWantsIt),
         autoFoldEngaged: autoFoldEngaged(loopConfig, session),
