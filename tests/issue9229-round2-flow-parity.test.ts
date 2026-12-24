@@ -16,6 +16,8 @@ process.env.NODE_ENV = "test";
 import { defaultConfig } from "acp-kernel";
 import { CONVERTERS } from "../src/server/lane-converters.ts";
 import { pickAdapter } from "../src/loop/index.ts";
+import { createCommandcodeAdapter } from "../src/loop/adapter-commandcode.ts";
+import type { AnthropicRequestBody } from "acp-kernel/wire";
 import type { ProxyOptions } from "../src/config.ts";
 import type { Session } from "../src/session.ts";
 import type { ToWireArgs } from "../src/server/lane-runtime.ts";
@@ -71,6 +73,26 @@ test("#9229 round-2 parity: google steady systemInstruction ≡ fold-round syste
     const round2 = adapter.buildRequest([], ROUND2_SECTION, body);
     assert.deepEqual(round2["systemInstruction"], steady["systemInstruction"], "single-part instruction both sides");
     assert.deepEqual(steady["systemInstruction"], { parts: [{ text: FLOW }] });
+});
+
+test("#9229 round-2 parity: commandcode adapter renders the flow text like the openai steady wire (review round 3 NIT-3)", () => {
+    const body = { model: "m", messages: [{ role: "user", content: "q" }] };
+    const steady = CONVERTERS.openai.toWire(wireArgs({ parsed: body, flowSystem: FLOW }));
+    const adapter = createCommandcodeAdapter(body, undefined, undefined, FLOW);
+    const round2 = adapter.buildRequest([], ROUND2_SECTION, body);
+    assert.deepEqual(round2["messages"], steady["messages"], "commandcode fold-round ≡ openai steady — both inject the flow text as the leading system message");
+    assert.deepEqual((round2["messages"] as Array<{ role: string; content: unknown }>)[0], { role: "system", content: FLOW });
+});
+
+test("#9229 round-2 parity: anthropic ARRAY client head collapses to the same single stamped block on both emissions (review round 3 NIT-3)", () => {
+    const headSystem: AnthropicRequestBody["system"] = [{ type: "text", text: "CLIENT-HEAD-1", cache_control: { type: "ephemeral" } }, { type: "text", text: "CLIENT-HEAD-2" }];
+    const body = { model: "m", max_tokens: 100, system: headSystem, messages: [{ role: "user", content: "q" }] };
+    const steady = CONVERTERS.anthropic.toWire(wireArgs({ parsed: body, flowSystem: FLOW }));
+    const adapter = pickAdapter("anthropic", body, undefined, undefined, headSystem, undefined, undefined, undefined, undefined, undefined, undefined, undefined, FLOW);
+    const round2 = adapter.buildRequest([], ROUND2_SECTION, body);
+    const expected = [{ type: "text", text: FLOW, cache_control: { type: "ephemeral" } }];
+    assert.deepEqual(steady["system"], expected, "flow text replaces the array, first client cache_control carried");
+    assert.deepEqual(round2["system"], steady["system"], "array-head parity — the fold round renders the same single block");
 });
 
 test("#9229 round-2 parity: responses steady developer head ≡ fold-round developer head", () => {

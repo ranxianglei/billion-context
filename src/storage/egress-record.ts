@@ -1414,10 +1414,11 @@ export function recordEgressTurn(args: {
     // flow replay (keyed by the I row's msgid = the kernel raw id) instead of
     // persisted as a kstate map.
     for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = nowMs;
-    // Renumber (2026-11-25): the system row carries the client's raw
-    // system (A) alongside the assembled outbound (A+B, its `bytes`) —
-    // the incremental lane's sticky input stops living in the
-    // inc:system ext column for egress-on sessions.
+    // Renumber (2026-11-25; corrected 2026-12-24, #9229 review): the system
+    // row's `sys_in` carries the SAME assembled outbound text as its `bytes`
+    // (callers pass the assembled system, not the client's raw head) — the
+    // incremental lane's sticky input stops living in the inc:system ext
+    // column for egress-on sessions.
     if (systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = systemText;
     // #8970 (deferred req booking): when the caller armed a defer (and this
     // is not a compress fold — the fold's booking must never be rollbackable,

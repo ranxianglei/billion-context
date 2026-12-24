@@ -363,8 +363,10 @@ function extractBodySystemText(
         }
         return texts.join("\n\n");
     }
-    // anthropic + responses: the prepare leg keeps the live system (parsed.system
-    // / full-wire instructions); incrView.systemText is unused there.
+    // anthropic + responses: the prepare leg keeps the live system
+    // (parsed.system / full-wire instructions), so this returns "" — lane-run
+    // still consumes it (clientSystem = coreOut.systemText), it is just empty
+    // for these two wires; the live head rides via the prepare leg, not the body.
     return "";
 }
 
