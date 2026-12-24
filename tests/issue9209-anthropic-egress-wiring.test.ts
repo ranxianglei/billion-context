@@ -72,7 +72,7 @@ test("#9209 side body: buildDecideSideBody renders WIRE shape, not the core cast
         ],
     };
     const core = anthropicToCore(body as never).msgs;
-    const sideBody = CONVERTERS.anthropic.buildDecideSideBody({
+    const sideBody = CONVERTERS.anthropic.buildDecideSideBody!({
         parsed: body as Record<string, unknown>,
         core,
         tools: [],
@@ -201,6 +201,24 @@ function textScript(): string {
         anthropicSse("message_stop", { type: "message_stop" });
 }
 
+// #5688: two ADJACENT directive-only systems ({role:"system", content:[],
+// output_config}) hard-400 on OpenRouter's anthropic surface. The wire-contract
+// ledger (WC-023) does not carry this rule, so the e2e test pins it locally on
+// the array the upstream actually receives — without it this test would pass on
+// master (the adjacent pair rides through un-deduped and WC-023 stays green).
+function hasAdjacentOutputConfigDirective(parsed: unknown): boolean {
+    const messages = (parsed as { messages?: unknown[] }).messages;
+    if (!Array.isArray(messages)) return false;
+    let prevDirective = false;
+    for (const m of messages) {
+        const msg = m as { role?: string; output_config?: unknown };
+        const isDirective = msg.role === "system" && msg.output_config != null;
+        if (isDirective && prevDirective) return true;
+        prevDirective = isDirective;
+    }
+    return false;
+}
+
 test("#9209 egress invariant: adversarial system positions never reach the upstream as WC-023 violations", async () => {
     const violations: string[][] = [];
     const upstream = http.createServer((req, res) => {
@@ -209,6 +227,9 @@ test("#9209 egress invariant: adversarial system positions never reach the upstr
         req.on("end", () => {
             const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
             const errs = VALIDATORS.anthropic(parsed);
+            if (hasAdjacentOutputConfigDirective(parsed)) {
+                errs.push("adjacent output_config directives reached the upstream (#5688)");
+            }
             violations.push(errs);
             if (errs.length > 0) {
                 res.writeHead(400, { "content-type": "application/json" });
