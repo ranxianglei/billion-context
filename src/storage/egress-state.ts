@@ -660,6 +660,22 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     let runEnd: EgressViewRow | null = null;
     for (let i = 0; i < prev.length; i++) {
         const r = prev[i];
+        // #9275: the system row (rid 0) is the carrier — never retired. It must
+        // never start or extend a delete run, and must CLOSE any open run when
+        // reached: a reanchor turn whose `next` carries no system row (the
+        // write-skip — an omission turn books nothing) must not emit a D that
+        // destroys the established carrier + its sys_in. D deletes a pos SPAN,
+        // so a bare skip is not enough (runs on both sides could span across
+        // the carrier); closing here keeps the positional-match promise
+        // ("never retired") and matches upsertEgressRows (never emits a D for
+        // the carrier).
+        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+            if (runStart !== null) {
+                ops.push({ type: "D", start: runStart.rid!, end: runEnd!.rid! });
+                runStart = runEnd = null;
+            }
+            continue;
+        }
         if (!matchedPrev.has(i)) {
             if (runStart === null) runStart = r;
             runEnd = r;

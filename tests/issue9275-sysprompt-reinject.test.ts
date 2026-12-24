@@ -31,7 +31,12 @@
  *   6. establishedSystemFor: the re-injection read, including the empty cases;
  *   7. the deferred (#8970) booking carries the split in the buffered batch;
  *   8. wire integration: the turn-2 render (issue repro) carries the full
- *      client system + blocks on the anthropic and openai wires.
+ *      client system + blocks on the anthropic and openai wires;
+ *   9. BLOCKER-1 (reviewer-2): a REANCHOR turn that books NO system row
+ *      (the write-skip) must NOT destroy the established rid-0 row + sys_in —
+ *      diffEgressView's system-row D-run exempts rid 0 (the fix);
+ *  10. write-skip pin: an omission turn emits NO rid-0 op — the established
+ *      row is read, not rewritten (owner directive: do not write on omission).
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -217,4 +222,66 @@ test("#9275 wire integration (the issue repro): the turn-2 render carries the FU
     const messages = oOut["messages"] as Array<{ role: string; content: unknown }>;
     assert.equal(messages[0]["role"], "system");
     assert.equal(messages[0]["content"], ASSEMBLED, "openai: the leading system message carries the full system");
+});
+
+// BLOCKER-1 (reviewer-2, #9275): the write-skip pivot books systemText:"" on a
+// turn whose client carries no system. On a REANCHOR turn (forkFirstTurn / a
+// create envelope) that empty next view reaches diffEgressView's force-retire,
+// and the system-row positional match — which iterates the NEXT view — found no
+// match for prev's rid 0, so it emitted a D that DELETED the established system
+// row + sys_in PERMANENTLY (DELETE FROM egress_state WHERE pos BETWEEN). Pre-
+// pivot the re-injection always filled clientSystem, so the next view always
+// carried the row and this was unreachable; the write-skip exposed it. The fix
+// (src/storage/egress-state.ts diffEgressView) exempts the system row from the
+// D-run. Repro A drives the identical path with an explicit reanchor:true.
+test("#9275 BLOCKER-1: a reanchor turn that books NO system row (write-skip) must not destroy the established rid-0 row + sys_in", { timeout: 60_000 }, () => {
+    const store = new SessionStore({ dir: path.join(dir, "s9"), enabled: true, debounceMs: 15 });
+    _setStoreForTest(store);
+    const st = store.egressOpLogStore()!;
+    const sid = "sess-9275-reanchor-blocker";
+
+    // Turn 1 establishes the system row: bytes = assembled, sys_in = RAW.
+    const view1 = recordEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation: [M("m1", "q1")], systemText: ASSEMBLED, systemInput: RAW, nowMs: 1000 });
+    assert.equal(readFlowSystem(view1), ASSEMBLED);
+    assert.equal(st.egressSystemInput!(sid), RAW);
+
+    // Turn 2: a REANCHOR turn whose client omits its system — the write-skip
+    // books systemText:"" (no rid-0 row in the next view). Pre-fix this D-ran rid 0.
+    const view2 = recordEgressTurn({ store: st, sessionId: sid, prev: view1, conversation: [M("m2", "q2")], systemText: "", systemInput: "", nowMs: 2000, reanchor: true });
+
+    const sysRow2 = view2.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
+    assert.ok(sysRow2 !== undefined, "the established rid-0 system row survives a write-skip reanchor (BLOCKER-1)");
+    assert.equal(readFlowSystem(view2), ASSEMBLED, "readFlowSystem still renders the FULL system — the wire does not fall back to blocks-only");
+    assert.equal(st.egressSystemInput!(sid), RAW, "sys_in is NOT deleted — the RAW system stays recoverable for the next omission turn");
+    assert.equal(establishedSystemFor(sid), RAW, "the re-injection read still returns the established RAW system");
+
+    // Turn 3 (normal, chains view2): the system is STILL there. Pre-fix the
+    // reanchor D destroyed it permanently — it never came back.
+    const view3 = recordEgressTurn({ store: st, sessionId: sid, prev: view2, conversation: [M("m3", "q3")], systemText: "", systemInput: "", nowMs: 3000 });
+    assert.equal(establishedSystemFor(sid), RAW, "the system persists into subsequent turns — no permanent loss");
+    assert.equal(readFlowSystem(view3), ASSEMBLED, "subsequent turns still render the full system from the table");
+});
+
+// Write-skip pin (reviewer-2 MINOR-1): on an omission turn the lane books
+// systemText:"" (systemToBook = clientProvidedSystem ? bookedSystem : ""), so the
+// per-row upsert emits NO op against the system row — the established row is
+// read, not rewritten. This is the owner's directive (do not write on omission).
+test("#9275 write-skip pin: an omission turn over an established row emits NO rid-0 op", { timeout: 60_000 }, () => {
+    const store = new SessionStore({ dir: path.join(dir, "s10"), enabled: true, debounceMs: 15 });
+    _setStoreForTest(store);
+    const st = store.egressOpLogStore()!;
+    const sid = "sess-9275-write-skip-pin";
+
+    recordEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation: [M("m1", "q1")], systemText: ASSEMBLED, systemInput: RAW, nowMs: 1000 });
+
+    // Omission turn (client sends no system, so systemText:""), capture the batch.
+    let captured: { ops: Array<{ type: string; rid?: number }> } | undefined;
+    recordEgressTurn({
+        store: st, sessionId: sid, prev: undefined,
+        conversation: [M("m2", "q2")], systemText: "", systemInput: "", nowMs: 2000,
+        deferTo: (batch) => { captured = batch as never; },
+    });
+    assert.ok(captured !== undefined, "the defer handler received the batch");
+    const sysOp = captured!.ops.find((op) => op.rid === 0);
+    assert.equal(sysOp, undefined, "an omission turn emits NO rid-0 op — the system row is read, not rewritten (write-skip)");
 });
