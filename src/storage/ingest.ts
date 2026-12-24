@@ -800,11 +800,12 @@ export class LegacyViewBuilder {
         const byRef: Record<string, string> = {};
         for (const r of refs) {
             byRaw[r.rawId] = r.ref;
-            // "BLOCKED" is a byRaw-only token: the in-memory map keeps the
-            // inverse projection strictly mNNNNN→rawId. Admitting it into byRef
-            // mints a key the persisted state never had (#2671 soak: sub-agent
-            // sessions with protected messages drifted on every save).
-            if (r.ref !== "BLOCKED" && byRef[r.ref] === undefined) byRef[r.ref] = r.rawId;
+            // "BLOCKED" and "bili:ref-floor" (REF_FLOOR_RAW_ID) are byRaw-only
+            // sentinels: the in-memory map keeps the inverse projection strictly
+            // mNNNNN→real rawId. Admitting either into byRef mints a key the
+            // persisted state never had (#2671 soak; post-compaction ref-floor
+            // pin causing [diverged: state; state: messageRefs]).
+            if (r.ref !== "BLOCKED" && r.rawId !== "bili:ref-floor" && byRef[r.ref] === undefined) byRef[r.ref] = r.rawId;
         }
 
         const state = this.state;

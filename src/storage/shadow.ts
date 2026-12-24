@@ -2171,7 +2171,15 @@ class BatchedViewVerification {
 
     finish(): { matches: boolean; activeBlocks: number; tailGaps: number; diagnostics: DriftDiagnostics } {
         if (this.blockCount !== this.legacy.state.blocks.length) this.changed("state");
-        for (const [id, view] of this.orphans) this.compareContents(id, view);
+        for (const [id, view] of this.orphans) {
+            // #4242/#6785: orphan_blocks is an additive journal so entries trimmed
+            // from live resident blockContents (LazyBlockContents) survive in SQLite.
+            // Verify every orphan entry still present in live blockContents; entries
+            // retained only in the journal are expected, while any live entry missing
+            // from both blocks and orphan_blocks is caught by remainingContents.size > 0.
+            if (!this.remainingContents.has(id)) continue;
+            this.compareContents(id, view);
+        }
         if (this.remainingContents.size > 0) this.changed("blockContents");
         // Ruling 7439 (egress-authority sessions): the message BYTES are
         // authoritative in the egress op log, not in the messages table —

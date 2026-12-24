@@ -1314,7 +1314,39 @@ export class UnifiedStore {
      *  orphans_json column migrates onto the table on first ingest and is
      *  then cleared, so the column stops growing and stops being re-written
      *  on every save. Returns null: the column is deprecated. */
-    private applyOrphanBlocks(sessionId: string, incomingJson: string | null): null {
+    private shouldSweepOrphanJournal(sessionId: string, incomingMetadataJson?: string): boolean {
+        if (!incomingMetadataJson) return false;
+        let incomingClearedAt = 0;
+        try {
+            const parsed = JSON.parse(incomingMetadataJson) as { orphanJournalClearedAt?: unknown };
+            if (typeof parsed?.orphanJournalClearedAt === "number" && parsed.orphanJournalClearedAt > 0) {
+                incomingClearedAt = parsed.orphanJournalClearedAt;
+            }
+        } catch {
+            return false;
+        }
+        if (incomingClearedAt <= 0) return false;
+        const row = this.db
+            .prepare("SELECT metadata_json FROM sessions WHERE session_id = ?")
+            .get(sessionId) as { metadata_json?: string | null } | undefined;
+        if (!row || !row.metadata_json) return true;
+        let storedClearedAt = 0;
+        try {
+            const parsed = JSON.parse(row.metadata_json) as { orphanJournalClearedAt?: unknown };
+            if (typeof parsed?.orphanJournalClearedAt === "number" && parsed.orphanJournalClearedAt > 0) {
+                storedClearedAt = parsed.orphanJournalClearedAt;
+            }
+        } catch {
+            storedClearedAt = 0;
+        }
+        return incomingClearedAt > storedClearedAt;
+    }
+
+    private applyOrphanBlocks(sessionId: string, incomingJson: string | null, incomingMetadataJson?: string): null {
+        if (this.shouldSweepOrphanJournal(sessionId, incomingMetadataJson)) {
+            this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
+            this.db.prepare("UPDATE sessions SET orphans_json = NULL WHERE session_id = ?").run(sessionId);
+        }
         const existing = this.db
             .prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?")
             .all(sessionId) as { block_id: string; one_json: string | null; full_json: string }[];
@@ -1476,7 +1508,8 @@ export class UnifiedStore {
             // stored-column ∪ incoming — the applyOrphanBlocks merge minus
             // the legacy table rows (which cannot exist here).
             let orphansJson = s.orphansJson ?? null;
-            const col = this.getOrphansJson(s.sessionId);
+            const sweepOrphans = this.shouldSweepOrphanJournal(s.sessionId, s.metadataJson);
+            const col = sweepOrphans ? null : this.getOrphansJson(s.sessionId);
             if (col !== null) {
                 const merged: Record<string, unknown> = {};
                 let colParsed: unknown = null;
@@ -1950,7 +1983,7 @@ export class UnifiedStore {
                     // #4216/#4242: orphan journal rides the normal upsert with
                     // MERGE semantics (existing entries survive — LazyBlockContents
                     // means the live map may not carry trimmed entries).
-                    orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null),
+                    orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null, s.metadataJson),
                 });
 
             // #6785 step 8: row-backed kstate fields ride the same tx (the
