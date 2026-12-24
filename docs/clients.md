@@ -23,14 +23,21 @@ Two lanes, same plugin (#941):
    `/compact` stays available in non-web profiles. The
   same patch also adds `MALFORMED_RESPONSE` to the built-in DeepSeek routes'
   retry whitelist, so one sampling flake that breaks a tool-call argument JSON
-  retries instead of killing the turn (#2605).
+  retries instead of killing the turn (#2605). Because a cordis patch replaces
+  a targeted row's whole config, each patched route restates the host's full
+  default code list beside it, including host-versioned codes such as
+  `INVALID_TOOL_ARGUMENTS` (added in dsh 0.2.3-alpha.2) — a code the host never
+  raises is inert, while dropping a live one would silently lose its retries
+  (#8592).
 - **Profile install (no launcher) — one lane (#966):** `bili plugin install
   dsh` runs `dsh plugin --profile <name> add billion-context` for every
   existing profile — pnpm installs the package into each profile's own
   `node_modules`, and dsh mounts the bundled patch layer
   (`dsh.bundle.patch.yml`) automatically — besides mounting `bili-native` and
   disabling dsh's auto-compaction, it adds `MALFORMED_RESPONSE` to the built-in
-  DeepSeek routes' retry whitelist (#2605); the profile's own
+  DeepSeek routes' retry whitelist and restates the host's full default code
+  list there, including versioned ones such as `INVALID_TOOL_ARGUMENTS`
+  (#2605, #8592); the profile's own
   `cordis.patch.yml` applies later, so a full `retryPolicy` written there
   overrides it. The spec follows how bili itself
   was installed (#925): an npm-form install passes the registry name, a

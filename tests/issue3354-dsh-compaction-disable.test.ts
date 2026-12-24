@@ -162,7 +162,7 @@ test("#3354 patch carriers agree: root bundle yml and launcher overlay carry the
         assert.ok(overlay.includes(GATE_INSERT), "launcher overlay must mount the same gate entry (#3662)");
         // the overlay still stands down the host plane and keeps the #2605 retries
         assert.ok(overlay.includes("- id: compaction-basic\n  config:\n    auto: false\n"));
-        assert.match(overlay, /retryableCodes: \[EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE\]/);
+        assert.match(overlay, /retryableCodes: \[EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE, INVALID_TOOL_ARGUMENTS\]/);
     } finally {
         fs.rmSync(home, { recursive: true, force: true });
         fs.rmSync(`${home}-bili`, { recursive: true, force: true });
