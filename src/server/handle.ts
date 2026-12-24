@@ -4168,6 +4168,7 @@ async function handleRequest(
                         log,
                         instanceId,
                         v1Meta,
+                        isReprepare === true,
                     );
                     if (isPreflightFailFast(outcome)) {
                         // #301: the payload still overflows the window and

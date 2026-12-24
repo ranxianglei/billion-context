@@ -161,6 +161,40 @@ export function _directDispatcherForTest(timeoutMs: number): Agent {
  *  is accepted, without `as any`. */
 export type FetchOptions = Omit<RequestInit, "dispatcher"> & { dispatcher?: object };
 
+/** Internal non-wire marker stamped by internal side-calls (e.g. preflight
+ *  self-summarization) so a conversation-scoped WebSocket transport routes them
+ *  over direct HTTP instead of colliding on the active WS exchange or mutating
+ *  its delta checkpoint. Always stripped before any real wire fetch(). */
+export const BILI_INTERNAL_SIDE_CALL_HEADER = "x-bili-internal-side-call";
+
+export function hasInternalSideCallHeader(headers: FetchOptions["headers"]): boolean {
+    if (!headers) return false;
+    if (typeof Headers !== "undefined" && headers instanceof Headers) {
+        return headers.has(BILI_INTERNAL_SIDE_CALL_HEADER);
+    }
+    if (Array.isArray(headers)) {
+        return headers.some(([k]) => k.toLowerCase() === BILI_INTERNAL_SIDE_CALL_HEADER);
+    }
+    return Object.keys(headers).some((k) => k.toLowerCase() === BILI_INTERNAL_SIDE_CALL_HEADER);
+}
+
+export function stripInternalSideCallHeader(headers: FetchOptions["headers"]): FetchOptions["headers"] {
+    if (!headers || !hasInternalSideCallHeader(headers)) return headers;
+    if (typeof Headers !== "undefined" && headers instanceof Headers) {
+        const copy = new Headers(headers);
+        copy.delete(BILI_INTERNAL_SIDE_CALL_HEADER);
+        return copy;
+    }
+    if (Array.isArray(headers)) {
+        return headers.filter(([k]) => k.toLowerCase() !== BILI_INTERNAL_SIDE_CALL_HEADER);
+    }
+    const copy: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() !== BILI_INTERNAL_SIDE_CALL_HEADER) copy[k] = String(v);
+    }
+    return copy;
+}
+
 /** The content-codings Node's fetch (undici) transparently decodes while
  *  consuming a response body. Anything else (zstd, x-deflate, compress, ...)
  *  reaches the caller as raw compressed bytes with a 200 status — undici does
@@ -331,7 +365,7 @@ export async function fetchWithTimeout(
         const transport = forceDirect ? undefined : currentFetchTransport();
         const raw = transport
             ? await transport(url, finalOpts)
-            : await fetch(url, finalOpts as RequestInit) as Response;
+            : await fetch(url, { ...finalOpts, headers: stripInternalSideCallHeader(finalOpts.headers) } as RequestInit) as Response;
         // #5904: phase 1 ends HERE — undici resolves the fetch around the
         // FIRST BODY DATA (a headers-only-then-silent upstream stays pending,
         // as observed live: headers written at t=0, fetch resolved at the first

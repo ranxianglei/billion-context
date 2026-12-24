@@ -18,7 +18,7 @@ import { IMAGE_PLACEHOLDER, imagePlaceholdersForSummary } from "./image-note.js"
 import { applyAbsorbView } from "./absorb.js";
 import { adoptContentStore, ccrLoopConfig, contentStoreOf } from "./store.js";
 import { applyRanges, normalizeRangeOrder, type RewriteCtx } from "./stream.js";
-import { fetchWithTimeout, isTransientUpstreamError, replayMaxAttempts, replayBackoffMs, sleep, UpstreamHttpError } from "./fetch-util.js";
+import { BILI_INTERNAL_SIDE_CALL_HEADER, fetchWithTimeout, isTransientUpstreamError, replayMaxAttempts, replayBackoffMs, sleep, UpstreamHttpError } from "./fetch-util.js";
 import { dumpSummaryRejection } from "./error-dump.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { isTlsTrustCode, tlsTrustRemediation, TLS_TRUST_CODES, UPSTREAM_FIRST_BYTE_TIMEOUT_CODE } from "./upstream-fail.js";
@@ -1585,8 +1585,13 @@ async function requestSummaryBody(deps: PreflightDeps, body: string, stream: boo
             // the summary's OWN bytes — forwarding the inbound signature verbatim
             // (it covers the original request body) makes the gateway reject the
             // summary call with 401 body-hash-mismatch and kill compression.
-            const outHeaders = { "content-type": "application/json", ...summaryHeaders(deps) };
+            const outHeaders: Record<string, string> = { "content-type": "application/json", ...summaryHeaders(deps) };
             deps.resign?.(outHeaders, body);
+            // Mark after resign so HMAC signing covers only real wire headers;
+            // ResponsesWsUpstream strips this marker and routes summary side-calls
+            // over direct HTTP so they never collide with the main WS turn or
+            // overwrite its delta checkpoint.
+            outHeaders[BILI_INTERNAL_SIDE_CALL_HEADER] = "1";
             const result = await fetchWithTimeout(deps.url, {
                 method: "POST",
                 headers: outHeaders,
