@@ -582,6 +582,72 @@ export const OPENCODE_TITLE_FRAME_PREFIXES: readonly string[] = [
     "Here is the first message of the conversation:",
     "Here is the conversation so far:",
 ];
+
+/** Codex internal auxiliary / approval-reviewer / memory planes that `bili`
+ *  must NEVER manage as agent conversations and must pass through transparently
+ *  without touching kernel state, scanning resume-inheritance chains, or
+ *  blocking with local `sideRequestGuard` 413s. Deliberately excludes
+ *  interactive coding threads (`"user"`, `"subagent"`, `"collab_spawn"`). */
+const CODEX_AUXILIARY_SUBAGENTS: ReadonlySet<string> = new Set([
+    "review",
+    "auto_review",
+    "auto-review",
+    "guardian",
+    "guardian_review",
+    "guardian_classifier",
+    "memory",
+    "memory_consolidation",
+    "memory_extraction",
+    "title",
+]);
+
+const CODEX_AUXILIARY_THREAD_SOURCES: ReadonlySet<string> = new Set([
+    "guardian",
+    "guardian_review",
+    "guardian_classifier",
+    "auto_review",
+    "auto-review",
+    "review",
+    "memory_consolidation",
+    "memory_extraction",
+    "title",
+]);
+
+export function isCodexAuxiliaryRequest(
+    headers: Record<string, string | string[] | undefined>,
+    parsed: unknown,
+): boolean {
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const modelRaw = (parsed as { model?: unknown }).model;
+        if (typeof modelRaw === "string") {
+            const normModel = modelRaw.trim().toLowerCase();
+            if (normModel === "codex-auto-review" || normModel.endsWith("/codex-auto-review")) {
+                return true;
+            }
+        }
+    }
+    const subagentRaw = headers["x-openai-subagent"];
+    const subagent = Array.isArray(subagentRaw) ? subagentRaw[0] : subagentRaw;
+    if (typeof subagent === "string" && CODEX_AUXILIARY_SUBAGENTS.has(subagent.trim().toLowerCase())) {
+        return true;
+    }
+    const turnMetaRaw = headers["x-codex-turn-metadata"];
+    const turnMeta = Array.isArray(turnMetaRaw) ? turnMetaRaw[0] : turnMetaRaw;
+    if (typeof turnMeta === "string" && turnMeta.trim().length > 0) {
+        try {
+            const metaObj = JSON.parse(turnMeta) as unknown;
+            if (metaObj !== null && typeof metaObj === "object" && !Array.isArray(metaObj)) {
+                const source = (metaObj as { thread_source?: unknown }).thread_source;
+                if (typeof source === "string" && CODEX_AUXILIARY_THREAD_SOURCES.has(source.trim().toLowerCase())) {
+                    return true;
+                }
+            }
+        } catch {
+            // Malformed turn metadata is not auxiliary evidence.
+        }
+    }
+    return false;
+}
 // opencode 2.x moved the title identity OUT of the fixed user-message frame and
 // INTO the system carrier (the e2e fake's /title generator/i is the lenient
 // twin; this head-scoped prefix pin is the version-stable production form, cf.

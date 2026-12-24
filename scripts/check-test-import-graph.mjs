@@ -59,6 +59,8 @@ const WHITELIST = new Map([
     ["src/marker/spec.ts", "test-only registry: marker-lane coverage contract (tests/marker-lane-coverage.test.ts); no runtime behavior is routed through it"],
     ["src/exit-matrix.ts", "test-only registry: wire exit-code truth table (tests/wire-exit-matrix.test.ts); header says 'registry only: no runtime behavior is routed through it'"],
     ["src/agent/pi-host-stub.ts", "build-time-only: esbuild alias target for @earendil-works/pi-coding-agent (tsup.config.ts), unreachable by static imports; pinned by tests/pi-host-stub.test.ts (#3936)"],
+    ["src/identity-codex.ts", "transitional post-#9175 codex wire-id characterization suite (tests/identity-codex-wire-ids.test.ts)"],
+    ["src/msgid-algebra.ts", "transitional post-#9175/#9227 algebraic msgid characterization suite (tests/msgid-algebra.test.ts)"],
 ]);
 
 function trackedFiles(dir) {
@@ -93,7 +95,7 @@ function resolveSpec(fromFile, spec) {
     let p = path.resolve(root, path.dirname(fromFile), spec);
     if (!p.endsWith(".ts") && !p.endsWith(".js")) p += ".ts";
     if (p.endsWith(".js")) p = p.slice(0, -3) + ".ts";
-    const rel = path.relative(root, p);
+    const rel = path.relative(root, p).replace(/\\/g, "/");
     return SRC_FILES.includes(rel) ? rel : null;
 }
 

@@ -22,6 +22,28 @@ export const CODEX_COMPACT_SENTINEL = "bili:acp:";
 
 const CODEX_UA_PREFIXES = ["codex_cli_rs/", "codex_exec/", "codex desktop/"];
 
+/** Explicit Codex wire protocol headers emitted by `codex-rs` across CLI,
+ *  Desktop, and `codex app-server` embedded hosts (e.g. Orca `orca_desktop`,
+ *  VS Code, Cursor, JetBrains). */
+const CODEX_PROTOCOL_HEADERS = [
+    "x-codex-turn-metadata",
+    "x-codex-beta-features",
+    "x-codex-window-id",
+    "x-codex-sandbox",
+    "x-openai-internal-codex-responses-lite",
+    "x-openai-subagent",
+] as const;
+
+/** `codex-rs` `default_client.rs::get_codex_user_agent()` deterministic 4-part
+ *  envelope when an embedded `codex app-server` host overrides `originator`
+ *  via `initialize.clientInfo` (e.g.
+ *  `orca_desktop/0.179.0 (Windows 10.0.26300; x86_64) unknown (orca_desktop; 0.0.0)`).
+ *  Matches ONLY the full 4-segment `codex-rs` structure so browsers (`Mozilla/5.0 ...`),
+ *  SDKs (`openai-node/3.0`, `node-fetch/3.1`), and arbitrary relays (`x-codex/1.0`,
+ *  `CodeXchange/1.0`, `my-ide/2.0 vendor/codex-wrapper/1.0`) never false-positive. */
+const CODEX_APP_SERVER_UA_RE =
+    /^[A-Za-z0-9._-]+\/\d+\.\d+\.\d+[^\s]* \([^;()]+\s*;\s*[^;()]+\) \S+ \([A-Za-z0-9._ -]+;\s*[^;()]+\)$/;
+
 export type CodexCompactMode = "intercept" | "pass";
 
 // Read per-request (not cached at startup) so a running proxy can flip the
@@ -30,30 +52,39 @@ export function codexCompactMode(): CodexCompactMode {
     return knobCodexCompactMode();
 }
 
-// The `originator` header is only sent for non-default thread originators, so
-// the UA (DEFAULT_ORIGINATOR in codex's default_client.rs) is the reliable
-// client signal. Codex ships multiple clients with different UA prefixes
-// (codex_cli_rs/, codex_exec/, codex desktop/, ...); known prefixes match at
-// the START of the UA case-insensitively because variants like Codex Desktop
-// send an initial capital ("Codex Desktop/x.y.z", #1169). In addition, a
-// lenient fallback covers unknown variants (#645): any whitespace-delimited
-// UA component STARTING with lowercase "codex". Token-level, not substring:
-// a bare "includes" misclassified non-codex clients whose UAs merely mention
-// "codex" mid-token or in parens (e.g. "vendor/codex-wrapper", #1641), which
-// then rode the full codex treatment (compaction forge + user-role summary
-// replacement). The fallback stays CASE-SENSITIVE on purpose: a
-// case-insensitive match would pull non-codex relays with "Codex"-shaped UAs
-// into codex treatment and re-fork them mid-conversation (#1106). A new
-// client variant must not silently fall out of detection (#645) — token-level
-// keeps any future "codex_*/…" variant covered; register an exact prefix
-// above only when the variant sends an initial capital.
+function hasNonEmptyHeaderValue(headers: Record<string, string | string[] | undefined>, key: string): boolean {
+    const raw = headers[key];
+    const s = Array.isArray(raw) ? raw[0] : raw;
+    return typeof s === "string" && s.trim().length > 0;
+}
+
+// The `originator` header is sent by `codex-rs` for non-default thread
+// originators (`codex app-server` embedded hosts such as Orca `orca_desktop`),
+// while standalone CLI/Desktop builds carry a `codex*` User-Agent and/or
+// explicit `x-codex-*` protocol headers. Combine all three authoritative
+// `codex-rs` wire signals here so embedded `codex app-server` sessions get the
+// exact same window alignment, tool-injection guards, proactive preflight
+// takeover, and compaction interception as standalone Codex CLI/Desktop.
 export function isCodexClient(headers: Record<string, string | string[] | undefined>): boolean {
+    for (const h of CODEX_PROTOCOL_HEADERS) {
+        if (hasNonEmptyHeaderValue(headers, h)) return true;
+    }
+    if (
+        hasNonEmptyHeaderValue(headers, "originator") &&
+        (hasNonEmptyHeaderValue(headers, "session-id") ||
+            hasNonEmptyHeaderValue(headers, "session_id") ||
+            hasNonEmptyHeaderValue(headers, "thread-id"))
+    ) {
+        return true;
+    }
     const ua = headers["user-agent"];
     if (!ua) return false;
     const s = Array.isArray(ua) ? ua[0] : ua;
     if (typeof s !== "string") return false;
-    if (CODEX_UA_PREFIXES.some((p) => s.toLowerCase().startsWith(p))) return true;
-    return s.split(/\s+/).some((t) => t.startsWith("codex"));
+    const trimmed = s.trim();
+    if (CODEX_UA_PREFIXES.some((p) => trimmed.toLowerCase().startsWith(p))) return true;
+    if (trimmed.split(/\s+/).some((t) => t.startsWith("codex"))) return true;
+    return CODEX_APP_SERVER_UA_RE.test(trimmed);
 }
 
 /** #3686: HOST-POLICY codex identity — deliberately distinct from the
