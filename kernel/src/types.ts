@@ -893,6 +893,11 @@ export interface ProcessTurnResult {
   /** Set when emergency truncation ran at/above its threshold but reclaimed
    *  nothing — hosts should warn-log this (it was silent before, #300). */
   truncationSkipped?: string;
+  /** #9176: refs (mNNNNN) of reasoning messages the reasoning-blank node blanked
+   *  this turn. The host fold booking maps these to rids and hands them to
+   *  recordEgressTurn so the frozen-row U ops the blanking produces are exempted
+   *  from the armed U-gate. Undefined when the node was disabled or blanked none. */
+  reasoningBlankRefs?: string[];
   /** Per-session content store after this turn (pass back as input.contentStore
    *  next turn and persist via the host's own mechanism). Always present;
    *  empty until CCR stores something. */

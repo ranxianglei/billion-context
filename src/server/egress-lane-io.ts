@@ -663,6 +663,24 @@ export function egressTruncationRids(state: CompressionState | undefined): Reado
     return rids;
 }
 
+/**
+ * #9176: map the refs the KERNEL's reasoning-blank node declared it blanked in a
+ * fold to ledger rids. The fold booking's processTurn re-renders the full ledger
+ * view and blanks the closed-compress-round reasoning it can finally see (the
+ * cross-boundary rounds the incremental arm never sees). refToIndex gives the rid
+ * (m<ledgerSeq> = m<rid> on the egress plane); the armed U-gate then exempts a U
+ * on those rids — the fold blanking an already-booked reasoning row is server-side
+ * reclaim by provenance, never client drift. Mirrors egressTruncationRids.
+ */
+export function reasoningBlankRidsFromRefs(refs: readonly string[] | undefined): ReadonlySet<number> {
+    const rids = new Set<number>();
+    for (const ref of refs ?? []) {
+        const idx = refToIndex(ref);
+        if (idx !== null) rids.add(idx);
+    }
+    return rids;
+}
+
 /** #8312 (the table-as-input-domain flip): the RECORD half of the seam in
  *  its post-flip shape. The flipped lanes swap PRE-kernel (resolveEgress
  * Authority above), so what gets recorded is the KERNEL'S OUTPUT — and the

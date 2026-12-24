@@ -585,6 +585,10 @@ export async function prepareOpenai(
         // inactive call+result pairs inside, which would strip the anchors
         // this pass needs (the leak applies to the bare name too).
         reasoningBlank = computeReasoningBlankConfig(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
+        // #9176: stash the resolved config on the session so the fold booking
+        // (plugin.ts) can enable reasoning-blank AT COMPRESS time — reclamation
+        // rides the fold, not the per-turn pass (removed below).
+        session.metadata.reasoningBlank = reasoningBlank;
         // #9174: the unified protocol-agnostic middle (runCorePipeline) — yield,
         // kernel pass, snapshot, absorb, nudge decision, splice/strip/reasoning-
         // drop, rewrite detection, compaction archive, reap, retrieval notes and
@@ -600,7 +604,6 @@ export async function prepareOpenai(
             renderStrategy, knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
             laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
             decide, modelForDiag: parsed.model, pluginMode,
-            reasoningBlank,
             snapshotTarget: wpHitPinned ? (s0.pinned ?? originalMessages) : (wpHit?.windowCores ?? originalMessages),
             lastMessagesFolded: wpHit !== undefined ? (wpHitPinned ? false : true) : undefined,
             detectRewrite: { shouldRun: !dshRebased && !codexRebased, dshWitness: true },

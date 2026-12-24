@@ -650,6 +650,10 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
         // inactive call+result pairs inside, which would strip the anchors
         // this pass needs (the leak applies to the bare name too).
         reasoningBlank = computeReasoningBlankConfig(renderMsgs, reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed)));
+        // #9176: stash the resolved config on the session so the fold booking
+        // (plugin.ts) can enable reasoning-blank AT COMPRESS time — reclamation
+        // rides the fold, not the per-turn pass (removed below).
+        session.metadata.reasoningBlank = reasoningBlank;
         // #4528: processTurn is the largest single synchronous pass over the
         // resent history; yield before it so UI/API requests that queued during
         // this turn are served, not frozen behind the whole turn.
@@ -683,7 +687,6 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
             growthFoldingHealthTarget: codexLane && codexCompactMode() === "intercept" ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined,
             modelForDiag: parsed.model,
             pluginMode,
-            reasoningBlank,
             detectRewrite: undefined,
             compactForm,
             foldWarnSuppressed: isCompactionTrigger,
