@@ -1135,6 +1135,13 @@ export function recordEgressTurn(args: {
     baseSeq?: number;
     conversation: readonly EgressSourceMsg[];
     systemText: string | undefined;
+    /** #9275: the client's RAW system (A) for this turn — what the system
+     *  row's `sys_in` carries (the sticky copy the pf-lane delta arm and the
+     *  incremental lane read back as the client's system, NOT the assembled
+     *  outbound). Omitted = legacy single-text stamp (`sys_in` = systemText,
+     *  callers that do not hold the split). `""` is a DECLARED no-system:
+     *  `sys_in` is left unwritten, never overwritten with the assembled text. */
+    systemInput?: string;
     nowMs: number;
     refMap?: EgressRefMap;
     /** #7664 (PR-A): when present (the egress-on latch is set), the
@@ -1439,12 +1446,14 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // flow replay (keyed by the I row's msgid = the kernel raw id) instead of
     // persisted as a kstate map.
     for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = nowMs;
-    // Renumber (2026-11-25; corrected 2026-12-24, #9229 review): the system
-    // row's `sys_in` carries the SAME assembled outbound text as its `bytes`
-    // (callers pass the assembled system, not the client's raw head) — the
-    // incremental lane's sticky input stops living in the inc:system ext
-    // column for egress-on sessions.
-    if (systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = systemText;
+    // #9275 (restores the 2026-11-25 renumber's contract): the system row
+    // carries TWO texts — `bytes` = the assembled outbound (client system +
+    // server blocks; what the wire renders), `sys_in` = the client's RAW
+    // system (the sticky copy the pf-lane / incremental-lane consumers read
+    // back). Callers that hold the split pass systemInput; single-text callers
+    // keep stamping the assembled text. A declared "" leaves sys_in unwritten.
+    const sysInText = args.systemInput ?? systemText;
+    if (sysInText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = sysInText;
     // #8970 (deferred req booking): when the caller armed a defer (and this
     // is not a compress fold — the fold's booking must never be rollbackable,
     // the compression already happened), the append does NOT run: the

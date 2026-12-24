@@ -705,6 +705,9 @@ export function recordEgressTurnSafely(
         /** The kernel's OUTPUT this turn (post-rescale, post-inject). */
         conversation: readonly BiliMessage[];
         systemText: string;
+        /** #9275: the client's RAW system for the system row's `sys_in` (see
+         *  recordEgressTurn systemInput). Omitted = legacy single-text stamp. */
+        systemInput?: string;
         log: LaneLog;
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
@@ -749,6 +752,7 @@ export function recordEgressTurnSafely(
             baseSeq: args.baseSeq,
             conversation: args.conversation,
             systemText: args.systemText,
+            systemInput: args.systemInput,
             nowMs: Date.now(),
             blockLedger: args.blockLedger,
             armed: args.armed,

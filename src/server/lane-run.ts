@@ -51,7 +51,7 @@ import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSw
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
-import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
+import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline, establishedSystemFor } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
@@ -157,6 +157,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             : inA.toCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = coreOut.msgs;
         clientSystem = coreOut.systemText;
+        // #9275: multi-turn clients declare the system ONCE and stop re-sending
+        // it (the ledger's system row carries the client's RAW system in
+        // `sys_in` exactly for this) — re-inject the established system so the
+        // outbound keeps the full system prompt every turn. A client that DOES
+        // send a system wins outright (its own truth; `sys_in` is rewritten
+        // this turn).
+        if (!clientSystem && !isTitleGen && egressPlaneGateOn()) clientSystem = establishedSystemFor(sessionId);
         // protocol-specific state (responses carries its projection here); the
         // other lanes leave it undefined.
         laneState = (coreOut as { laneState?: unknown }).laneState;
@@ -264,7 +271,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: bookedSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
+                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: bookedSystem, systemInput: clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
                 egressRecordOk = recorded !== null;
             }
         }
