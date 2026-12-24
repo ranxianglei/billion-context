@@ -1,3 +1,4 @@
+import type http from "node:http";
 import type { BiliMessage } from "acp-kernel/wire";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
@@ -467,6 +468,25 @@ export class SnapshotAnchorFallbackError extends Error {
  *  the identitySig of the LAST core message of the exact body dispatched.
  *  Same-process handoff only — never serialized, never seen by other lanes. */
 export const WS_ANCHORED_REQ_PROP = Symbol.for("bili.wsAnchored");
+
+/** Non-enumerable envelope property stamped by prepare-responses once the
+ *  exact persisted tail message is converted: avoids re-running
+ *  responsesToCoreWithToolImages over a multi-hundred-MiB body at WS commit
+ *  time while guaranteeing 100% identitySig parity with the stored last row. */
+const WS_COMMIT_TAIL_SIG_PROP = Symbol.for("bili.wsCommitTailSig");
+
+export function setWsCommitTailSig(req: http.IncomingMessage, tailSig: string): void {
+    Object.defineProperty(req, WS_COMMIT_TAIL_SIG_PROP, {
+        value: tailSig,
+        enumerable: false,
+        configurable: true,
+    });
+}
+
+export function wsCommitTailSig(req: http.IncomingMessage): string | undefined {
+    const v = (req as unknown as Record<symbol, unknown>)[WS_COMMIT_TAIL_SIG_PROP];
+    return typeof v === "string" && v.length > 0 ? v : undefined;
+}
 
 /**
  * #4804 anchored snapshot render. The client vouched the transcript up to its

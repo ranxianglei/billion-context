@@ -20,7 +20,7 @@ import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { maybeSnapshotView } from "./snapshot-render.js";
+import { identitySig, maybeSnapshotView, setWsCommitTailSig } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
 import { coveredRealHistoryIds, markDirty, type Session, type PendingRetrieval } from "../session.js";
@@ -149,6 +149,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             clientSystem = outcome.outbound;
         }
         originalMessages = msgs;
+        if (inbound === "responses" && originalMessages.length > 0) {
+            const lastOrig = originalMessages[originalMessages.length - 1];
+            if (lastOrig) setWsCommitTailSig(req, identitySig(lastOrig));
+        }
         // #6525/#4491/#8804: msgid pin — egress-off plugin lanes only (shared).
         if (!egressPlaneGateOn() && pluginMode && incomingMsgIds !== undefined && featureEnabled("pluginLaneServerHistory")) {
             const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();

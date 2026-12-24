@@ -8,7 +8,7 @@ import { limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
-import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
+import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP, wsCommitTailSig } from "./server/snapshot-render.js";
 import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
@@ -959,8 +959,9 @@ export class ResponsesWsSession implements WsBridgeSession {
             try {
                 await this.context.dispatch(req, res);
                 if (res.response) {
+                    const stampedTailSig = wsCommitTailSig(req);
                     this.history.commit(body, res.response, {
-                        tailSig: computeTailSig(body) ?? undefined,
+                        tailSig: stampedTailSig ?? computeTailSig(body) ?? undefined,
                         continuedId: deltaContinuation?.id,
                         tail: deltaContinuation?.tail,
                     });
