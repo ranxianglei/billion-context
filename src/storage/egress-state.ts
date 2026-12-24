@@ -547,112 +547,99 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // structural pairing left, for serving fresh client bytes onto rebuilt
     // ledger rows.
     //
-    // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
-    // that declares NO row identities (no next row carries a rid tag) retires
-    // every existing row — the create IS the new truth — and enters every
-    // next row fresh (I). The system row is the carrier, never retired: it
-    // still matches positionally (a changed system text emits its U, which
-    // the armed gate allows for rid 0). A create WITH rid tags takes the
-    // rid-first pass: tagged rows keep their identity ("create 有 rid→更新
-    // rid"); old rows the create does not cite retire via the D-run.
-    const forceRetire = opts?.reanchor === true
-        && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
+    // CREATE / REANCHOR SEMANTICS (#8774 point 3): a create turn's rows bind by
+    // the rid their tags declare. A create WITH rid tags keeps those rows'
+    // identity ("create 有 rid→更新 rid"); old rows it does not cite retire via
+    // the D-run. A create/reanchor that declares NO row identities (no next row
+    // carries a rid tag) binds nothing — every next row enters fresh (I) and
+    // every prev row retires via the D-run (the create IS the new truth). The
+    // system row is the carrier, never retired: it matches positionally below
+    // and the D-run exempts it (#9275). The former separate force-retire branch
+    // was removed as redundant — the rid-only pass yields the identical op set
+    // (owner ruling 2026-12-25).
     const spinePrev = new Map<number, number>();
     const consumed = new Set<number>();
-    if (forceRetire) {
-        for (let j = 0; j < next.length; j++) {
-            if (next[j].msgid !== EGRESS_SYSTEM_MSGID) continue;
-            for (let i = 0; i < prev.length; i++) {
-                if (!consumed.has(i) && prev[i].msgid === EGRESS_SYSTEM_MSGID) {
-                    spinePrev.set(j, i);
-                    consumed.add(i);
-                    break;
-                }
-            }
-        }
-    } else {
-        const prevByRid = new Map<number, number>();
-        for (let i = 0; i < prev.length; i++) {
-            const r = prev[i];
-            if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) prevByRid.set(r.rid, i);
-        }
-        // [rid-only ruling 2026-12-18] occurrence-rank maps removed with the
-        // structural spine — rid is the identity, there is no rank to check.
-        // RID-ONLY binding (ruling 2026-12-18): a declared rid binds the prev
-        // row with that rid — rid IS the identity. The structural-key spine,
-        // occurrence-rank guard and monotonicity repair are REMOVED: those were
-        // fallbacks that let a row bind WITHOUT a declared rid and masked a
-        // missing identity. A consumed row never binds twice (bijection).
-        // Untagged rows (declaredRid undefined) do not bind here — they enter
-        // fresh (I) below and their prev counterpart retires (D). The #8841
-        // direction and fork-cutoff guards are KEPT: they prevent a WRONG bind
-        // (cross-direction / post-fork-point), they are not identity fallbacks.
-        // They narrow WHERE a declared rid may bind; they never create a bind.
-        // #9014: the fork cutoff and its view position are loop-invariant —
-        // hoist the lookup out of the per-candidate loop (mirrors upsertEgressRows).
-        const cut = opts?.matchCutoffRid;
-        const cutPos = cut !== undefined && cut > 0 ? prevByRid.get(cut) : undefined;
-        for (let j = 0; j < next.length; j++) {
-            const r = next[j];
-            if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
-            const bindRid = r.declaredRid ?? r.rid;
-            if (bindRid === undefined) continue;
-            const i = prevByRid.get(bindRid);
-            if (i === undefined || consumed.has(i)) continue;
-            // #9013 (rid authority): the rid IS the identity — a tag whose rid
-            // hits a live row binds it, full stop. The retired msgid-agreement
-            // guard existed to keep a U's msgid column consistent with its rid
-            // (egressReplay used to cross-check them and rejected the mismatch,
-            // wedging the ledger); a U carries no msgid now, so there is
-            // nothing to contradict.
-            // #8841: never bind to an occurrence from a different direction.
-            // #9276: the bindById relaxation (ingressEgressRows / upsertEgressRows)
-            // deliberately does NOT apply here. This guard's only live entries are
-            // reanchor (envelope create — fenced on non-empty ledgers and
-            // force-retired anyway) and fold:true view-diff (no production
-            // caller): the production fold is the id-space delta path
-            // (buildFoldDeltaOps), which resolves updates by row id and never
-            // consults direction. If a future caller revives the view-diff path,
-            // untagged res tool-call rows (derived "req" vs ledger "res") would
-            // churn there — relax at THAT call site, not here.
-            const pd = prev[i].direction;
-            if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
-            // #8841: a fork child never binds a fresh row onto a post-fork-point
-            // occurrence (the parent's tail is not the child's lineage).
-            // #9014: evaluated BY VIEW POSITION, not by numeric rid —
-            // egress_base_rid (the tail) deliberately skips higher-numbered
-            // mid-view rows (fold carriers, re-inserted rows) that sit EARLIER in
-            // the view, so a numeric `prev[i].rid > cut` rejects them and
-            // re-mints them every turn. cutPos = the cutoff row's view position;
-            // a row at or before it binds. When the cutoff row is not in prev
-            // (retired), the numeric compare is the fallback. Mirrors
-            // upsertEgressRows' guard exactly.
-            if (cut !== undefined && cut > 0 && typeof prev[i].rid === "number") {
-                if (cutPos !== undefined ? i > cutPos : prev[i].rid! > cut) continue;
-            }
-            spinePrev.set(j, i);
-            consumed.add(i);
-        }
-        // System row (rid 0): positional carrier match — it is never retired and
-        // declares no rid, so the rid pass above skips it.
-        for (let j = 0; j < next.length; j++) {
-            const r = next[j];
-            if (r.msgid !== EGRESS_SYSTEM_MSGID || spinePrev.has(j)) continue;
-            for (let i = 0; i < prev.length; i++) {
-                if (!consumed.has(i) && prev[i].msgid === EGRESS_SYSTEM_MSGID) {
-                    spinePrev.set(j, i);
-                    consumed.add(i);
-                    break;
-                }
-            }
-        }
-        // [rid-only ruling 2026-12-18] TWO-PASS spine matching (bytes-equal pin +
-        // positional fallback) REMOVED — a row binds only by its declared rid now.
-        // [rid-only ruling 2026-12-18] composite-spine monotonicity repair REMOVED.
-        // Binding follows rid VALUE, not position, so a reordered next view binds to
-        // a non-monotonic spine and the ledger keeps its canonical order — reorder
-        // is an accepted edge case under rid-only, not repaired (see module doc).
+    const prevByRid = new Map<number, number>();
+    for (let i = 0; i < prev.length; i++) {
+        const r = prev[i];
+        if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) prevByRid.set(r.rid, i);
     }
+    // [rid-only ruling 2026-12-18] occurrence-rank maps removed with the
+    // structural spine — rid is the identity, there is no rank to check.
+    // RID-ONLY binding (ruling 2026-12-18): a declared rid binds the prev
+    // row with that rid — rid IS the identity. The structural-key spine,
+    // occurrence-rank guard and monotonicity repair are REMOVED: those were
+    // fallbacks that let a row bind WITHOUT a declared rid and masked a
+    // missing identity. A consumed row never binds twice (bijection).
+    // Untagged rows (declaredRid undefined) do not bind here — they enter
+    // fresh (I) below and their prev counterpart retires (D). The #8841
+    // direction and fork-cutoff guards are KEPT: they prevent a WRONG bind
+    // (cross-direction / post-fork-point), they are not identity fallbacks.
+    // They narrow WHERE a declared rid may bind; they never create a bind.
+    // #9014: the fork cutoff and its view position are loop-invariant —
+    // hoist the lookup out of the per-candidate loop (mirrors upsertEgressRows).
+    const cut = opts?.matchCutoffRid;
+    const cutPos = cut !== undefined && cut > 0 ? prevByRid.get(cut) : undefined;
+    for (let j = 0; j < next.length; j++) {
+        const r = next[j];
+        if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+        const bindRid = r.declaredRid ?? r.rid;
+        if (bindRid === undefined) continue;
+        const i = prevByRid.get(bindRid);
+        if (i === undefined || consumed.has(i)) continue;
+        // #9013 (rid authority): the rid IS the identity — a tag whose rid
+        // hits a live row binds it, full stop. The retired msgid-agreement
+        // guard existed to keep a U's msgid column consistent with its rid
+        // (egressReplay used to cross-check them and rejected the mismatch,
+        // wedging the ledger); a U carries no msgid now, so there is
+        // nothing to contradict.
+        // #8841: never bind to an occurrence from a different direction.
+        // #9276: the bindById relaxation (ingressEgressRows / upsertEgressRows)
+        // deliberately does NOT apply here. This guard's only live entries are
+        // reanchor (envelope create — fenced on non-empty ledgers; an untagged
+        // create binds nothing and enters fresh) and fold:true view-diff (no production
+        // caller): the production fold is the id-space delta path
+        // (buildFoldDeltaOps), which resolves updates by row id and never
+        // consults direction. If a future caller revives the view-diff path,
+        // untagged res tool-call rows (derived "req" vs ledger "res") would
+        // churn there — relax at THAT call site, not here.
+        const pd = prev[i].direction;
+        if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
+        // #8841: a fork child never binds a fresh row onto a post-fork-point
+        // occurrence (the parent's tail is not the child's lineage).
+        // #9014: evaluated BY VIEW POSITION, not by numeric rid —
+        // egress_base_rid (the tail) deliberately skips higher-numbered
+        // mid-view rows (fold carriers, re-inserted rows) that sit EARLIER in
+        // the view, so a numeric `prev[i].rid > cut` rejects them and
+        // re-mints them every turn. cutPos = the cutoff row's view position;
+        // a row at or before it binds. When the cutoff row is not in prev
+        // (retired), the numeric compare is the fallback. Mirrors
+        // upsertEgressRows' guard exactly.
+        if (cut !== undefined && cut > 0 && typeof prev[i].rid === "number") {
+            if (cutPos !== undefined ? i > cutPos : prev[i].rid! > cut) continue;
+        }
+        spinePrev.set(j, i);
+        consumed.add(i);
+    }
+    // System row (rid 0): positional carrier match — it is never retired and
+    // declares no rid, so the rid pass above skips it.
+    for (let j = 0; j < next.length; j++) {
+        const r = next[j];
+        if (r.msgid !== EGRESS_SYSTEM_MSGID || spinePrev.has(j)) continue;
+        for (let i = 0; i < prev.length; i++) {
+            if (!consumed.has(i) && prev[i].msgid === EGRESS_SYSTEM_MSGID) {
+                spinePrev.set(j, i);
+                consumed.add(i);
+                break;
+            }
+        }
+    }
+    // [rid-only ruling 2026-12-18] TWO-PASS spine matching (bytes-equal pin +
+    // positional fallback) REMOVED — a row binds only by its declared rid now.
+    // [rid-only ruling 2026-12-18] composite-spine monotonicity repair REMOVED.
+    // Binding follows rid VALUE, not position, so a reordered next view binds to
+    // a non-monotonic spine and the ledger keeps its canonical order — reorder
+    // is an accepted edge case under rid-only, not repaired (see module doc).
     const matchedPrev = new Set<number>();
     for (const i of spinePrev.values()) matchedPrev.add(i);
     const ops: EgressOp[] = [];
