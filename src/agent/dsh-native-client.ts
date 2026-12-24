@@ -282,38 +282,27 @@ const mcKnobStyle = (on: boolean): Record<string, unknown> => ({
     transition: "left 120ms ease",
 });
 
-/** Server-owned gate: 'all' compresses every session (the historical
- *  default), 'sessions' only the listed ones. */
-type SessionGate = { mode: "all" | "sessions"; enabled: string[]; excluded: string[] };
+/** Server-owned gate (#9180): one row per session in the server's
+ *  session_ext store ("mc:enabled"). An absent row means compression allowed
+ *  — the historical default. The switch reads/writes THIS session's flag
+ *  only; it never touches any other session. */
+type SessionGate = { sessionId: string; enabled: boolean };
 
 /** Guard-wrapped parse of the gate body — an older or foreign build answering
  *  the route yields undefined (degraded switch), never a throw mid-render. */
 function parseSessionGate(raw: unknown): SessionGate | undefined {
     const o = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
     if (o === null || o.ok === false) return undefined;
-    const mode = o.mode === "all" || o.mode === "sessions" ? o.mode : undefined;
-    if (mode === undefined) return undefined;
-    const enabled: string[] = [];
-    if (Array.isArray(o.enabled)) {
-        for (const item of o.enabled) {
-            if (typeof item === "string" && item.length > 0) enabled.push(item);
-        }
-    }
-    const excluded: string[] = [];
-    if (Array.isArray(o.excluded)) {
-        for (const item of o.excluded) {
-            if (typeof item === "string" && item.length > 0) excluded.push(item);
-        }
-    }
-    return { mode, enabled, excluded };
+    const sessionId = typeof o.sessionId === "string" && o.sessionId.length > 0 ? o.sessionId : undefined;
+    if (sessionId === undefined || typeof o.enabled !== "boolean") return undefined;
+    return { sessionId, enabled: o.enabled };
 }
 
-/** A session is compressed when the gate is global or names this exact id. */
+/** The switch reflects THIS session's row; a snapshot for any other session
+ *  (or no snapshot yet) reads as off rather than guessing. */
 function gateEnabledFor(gate: SessionGate | undefined, sessionId: string | undefined): boolean {
-    if (gate === undefined) return false;
-    const sid = sessionId === undefined ? undefined : sessionId.trim();
-    if (gate.mode === "all") return sid === undefined ? true : !gate.excluded.includes(sid);
-    return sid !== undefined && gate.enabled.includes(sid);
+    if (gate === undefined || sessionId === undefined) return false;
+    return gate.sessionId === sessionId.trim() && gate.enabled;
 }
 
 let sessionGateSnapshot: SessionGate | undefined;
@@ -329,17 +318,18 @@ function subscribeSessionGate(listener: () => void): () => void {
     return () => { sessionGateListeners.delete(listener); };
 }
 
-async function readSessionGate(): Promise<SessionGate> {
-    const res = await fetch(SESSION_GATE_PATH);
+async function readSessionGate(sessionId: string): Promise<SessionGate> {
+    const res = await fetch(`${SESSION_GATE_PATH}?sessionId=${encodeURIComponent(sessionId)}`);
     if (res.ok !== true) throw new Error(`HTTP ${typeof res.status === "number" ? res.status : "?"}`);
     const gate = parseSessionGate(await res.json());
-    if (gate === undefined) throw new Error("unexpected session-gate body");
+    if (gate === undefined || gate.sessionId !== sessionId.trim()) throw new Error("unexpected session-gate body");
     return gate;
 }
 
-async function refreshSessionGate(): Promise<void> {
+async function refreshSessionGate(sessionId: string | undefined): Promise<void> {
+    if (sessionId === undefined) return;
     try {
-        publishSessionGate(await readSessionGate());
+        publishSessionGate(await readSessionGate(sessionId));
     } catch {
         // Keep the last known gate when the host route is unreachable.
     }
@@ -353,7 +343,7 @@ async function writeSessionGate(sessionId: string, enabled: boolean): Promise<Se
     });
     if (res.ok !== true) throw new Error(`HTTP ${typeof res.status === "number" ? res.status : "?"}`);
     const gate = parseSessionGate(await res.json());
-    if (gate === undefined) throw new Error("unexpected session-gate body");
+    if (gate === undefined || gate.sessionId !== sessionId.trim()) throw new Error("unexpected session-gate body");
     return gate;
 }
 
@@ -1348,8 +1338,8 @@ export function apply(ctx: ClientContext): void {
         const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
         useEffect(() => {
             ensureGateStyle();
-            void refreshSessionGate();
-        }, []);
+            void refreshSessionGate(sessionId);
+        }, [sessionId]);
         const enabled = gateEnabledFor(gate, sessionId);
         return createElement(
             "button",
@@ -1389,8 +1379,8 @@ export function apply(ctx: ClientContext): void {
             ensureGateStyle();
             const node = switchRef.current;
             if (node !== null && typeof node.focus === "function") node.focus();
-            void refreshSessionGate();
-        }, []);
+            void refreshSessionGate(sessionId);
+        }, [sessionId]);
         const enabled = gateEnabledFor(gate, sessionId);
         const toggle = (): void => {
             if (pending || sessionId === undefined) return;

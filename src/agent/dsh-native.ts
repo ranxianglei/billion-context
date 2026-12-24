@@ -81,7 +81,7 @@ import { compactionCoverageText, declareDshCompactionActive, detectCompactionOve
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
-import { gateAllowsSession, readSessionGate, writeSessionGate } from "./dsh-session-gate.js";
+import { configureSessionGate, gateAllowsSession, readSessionGateRemote, writeSessionGate, _resetSessionGateForTest } from "./dsh-session-gate.js";
 export { sideShapedBody } from "./fork-adopt.js";
 export { mediaBytesOfWireBody } from "./media-bytes.js";
 
@@ -2192,6 +2192,13 @@ export async function apply(ctx: PluginContext): Promise<void> {
 
     const owner = beginToolsOwner(ctx);
     register.dead = false;
+    // #9180: the session gate's source of truth is the server's session_ext
+    // store; point the plugin-side cache/relay at THIS engine's own HTTP
+    // surface (proxy origin in spawn/attach, the inline loopback origin in
+    // inline mode). register.base ?? state.origin mirrors the relay's base
+    // resolution.
+    configureSessionGate({ getBase: () => register.base ?? state.origin });
+
     // #3380: a fresh activation starts a clean registration cycle — stale
     // failure bookkeeping from the previous context must not carry over
     // (back-off would resume mid-ladder, the notice would stay spent).
@@ -2305,10 +2312,24 @@ export async function apply(ctx: PluginContext): Promise<void> {
         kind: "exact" as const,
         path: "/bili/session-gate",
         handler: (req: unknown, res: GateRes): void | Promise<void> => {
-            const request = req as { method?: string; text?: () => Promise<string>; [Symbol.asyncIterator]?: () => AsyncIterator<unknown> };
+            const request = req as { method?: string; url?: string; text?: () => Promise<string>; [Symbol.asyncIterator]?: () => AsyncIterator<unknown> };
             if (request.method === "GET") {
-                sendGateJson(res, 200, { ok: true, ...readSessionGate() });
-                return;
+                // #9180: per-session read through the engine's HTTP surface to
+                // the server's session_ext store ("mc:enabled"). The query
+                // rides req.url like the admin relay's own requests do.
+                return (async () => {
+                    const query = new URL(request.url ?? "", "http://127.0.0.1").searchParams.get("sessionId") ?? "";
+                    if (query.trim().length === 0 || query.trim().length > 256) {
+                        sendGateJson(res, 400, { ok: false, error: "sessionId is required" });
+                        return;
+                    }
+                    try {
+                        const enabled = await readSessionGateRemote(query);
+                        sendGateJson(res, 200, { ok: true, sessionId: query.trim(), enabled });
+                    } catch (err) {
+                        sendGateJson(res, 503, { ok: false, error: err instanceof Error ? err.message : String(err) });
+                    }
+                })();
             }
             if (request.method !== "POST") {
                 sendGateJson(res, 405, { ok: false, error: "method not allowed" });
@@ -2343,8 +2364,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
                         sendGateJson(res, 400, { ok: false, error: "enabled must be a boolean" });
                         return;
                     }
-                    writeSessionGate(sessionId, rec.enabled);
-                    sendGateJson(res, 200, { ok: true, ...readSessionGate() });
+                    const enabled = await writeSessionGate(sessionId, rec.enabled);
+                    sendGateJson(res, 200, { ok: true, sessionId, enabled });
                 } catch (err) {
                     persistClientEvent(`bili-native-dsh: session-gate write failed — ${err instanceof Error ? err.message : String(err)}`);
                     sendGateJson(res, 500, { ok: false, error: "session-gate write failed" });
@@ -2768,7 +2789,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
             }
             return true;
         }
-        if (declaredEndpoint && gateAllowsSession(undefined)) return true;
+        // No session to consult — the per-session gate is open by default for
+        // unattributed dispatches on a declared endpoint (the historical
+        // fallback for provider plugins outside DSH attribution).
+        if (declaredEndpoint) return true;
         // #4082: before refusing an unattributed dispatch, try the negotiated
         // recall — the body itself may prove it is a known session's
         // continuation (retry / model switch shape). A claim here routes the
@@ -3591,6 +3615,9 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     activeCtx = undefined;
     if (toolsOwner !== undefined) toolsOwner.closed = true;
     toolsOwner = undefined;
+    // #9180: the gate cache is per-engine-surface state — a reset scenario
+    // must not inherit the previous scenario's learned flags.
+    _resetSessionGateForTest();
     // #2187: apply() now reaches the respawn arming on every plan, so a stale
     // single-flight wrapper (capturing a previous test's spawn stub) must not
     // survive a reset.

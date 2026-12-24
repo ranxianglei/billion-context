@@ -10,6 +10,7 @@ import { nativeInterceptInstalled, _resetForTest as _resetFetchInterceptForTest,
 import { nativeWebSocketInterceptInstalled, _resetForTest as _resetWsInterceptForTest } from "../src/agent/native-ws-intercept.ts";
 import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
 import { isDshCompactionActive, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
+import { configureSessionGate, writeSessionGate } from "../src/agent/dsh-session-gate.ts";
 import { once } from "node:events";
 import { startServer } from "../src/server.ts";
 import { defaultConfig } from "acp-kernel";
@@ -2159,6 +2160,57 @@ test("#1117 apply() installs takeoverGate keyed on currentInitiator attribution"
             assert.equal(await rawNoneGate, false);
             // attributed (the host's own agent chain) → claimed
             ctx.setInitiator({ session: { id: "s1117" } });
+            assert.equal(gate("https://api.anthropic.com/v1/messages"), true);
+        });
+    } finally {
+        proxy.close();
+        rmrf(stateHome);
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+test("#9180: an opted-out session's attributed dispatch is NOT claimed (server-backed per-session gate)", async () => {
+    const proxy = await startMockProxy([]);
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-gate-state-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-gate-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, XDG_STATE_HOME: stateHome }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "initial attach tool registration");
+            // Point the plugin-side gate cache at a stubbed server answer —
+            // the real store lives server-side; the plugin relays over the
+            // engine's HTTP surface (configureSessionGate's getBase).
+            let serverEnabled = false;
+            configureSessionGate({
+                getBase: () => proxy.origin,
+                fetchImpl: (async (url: string, init?: RequestInit) => {
+                    const sid = new URL(String(url), "http://gate.test").searchParams.get("sessionId") ?? "";
+                    const enabled = init?.method === "POST" && typeof init.body === "string"
+                        ? (JSON.parse(init.body) as { enabled?: unknown }).enabled === true
+                        : serverEnabled;
+                    return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: sid, enabled }) } as unknown as Response;
+                }) as unknown as typeof fetch,
+            });
+            const gate = _stateTakeoverGateForTest();
+            assert.ok(gate !== undefined, "takeoverGate installed");
+            ctx.setInitiator({ session: { id: "s-gate-off" } });
+            // First sight fails open (the historical default) while the cache
+            // revalidates; once the server's "off" lands, the attributed
+            // dispatch is NOT claimed => DIRECT, uncompressed.
+            assert.equal(gate("https://api.anthropic.com/v1/messages"), true);
+            const deadline = Date.now() + 5000;
+            let verdict: unknown;
+            do {
+                verdict = gate("https://api.anthropic.com/v1/messages");
+                if (verdict === false) break;
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            } while (Date.now() < deadline);
+            assert.equal(verdict, false, "the opted-out session stops being claimed once the server answer lands");
+            // The write path flips it back immediately — synchronous, no wait.
+            await writeSessionGate("s-gate-off", true);
             assert.equal(gate("https://api.anthropic.com/v1/messages"), true);
         });
     } finally {

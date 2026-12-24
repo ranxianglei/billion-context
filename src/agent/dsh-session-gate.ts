@@ -1,186 +1,191 @@
-/** Per-session million-context enablement gate for dsh hosts.
+/** Per-session million-context enablement gate for dsh hosts — plugin side.
  *
- *  The gate file lives in the shared bili state dir so BOTH sides read the same
- *  bytes: the dsh host lane asks gateAllowsSession() before claiming a model
- *  request (an unclaimed request goes DIRECT, uncompressed), and the DSH host
- *  plugin serves /bili/session-gate for reads and writes.
+ *  The source of truth is the SERVER: one row per session in the unified
+ *  session_ext namespace ("mc:enabled", src/server/dsh-session-gate-store.ts).
+ *  An absent row means compression allowed — the historical always-on default
+ *  this feature layers an opt-out on top of; nothing here ever flips the
+ *  default (owner ruling 2026-12-24). Rows are swept with the session, so a
+ *  gate flag can never outlive its session.
  *
- *  Default is OPEN (mode "all") — the historical claim-everything behavior: a
- *  session rides the compressed lane unless the user switches it off from the
- *  model menu, which records the id in "excluded" WITHOUT changing the mode, so
- *  switching one session off never silently disables every other session.
- *  Operators who want the inverse can hand-seed mode "sessions" with an
- *  explicit enabled allow-list. Missing or unreadable state degrades to the
- *  open default. */
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import path from "node:path";
-import { stateDir } from "../paths.js";
+ *  This module is a cache + relay in front of that store:
+ *   - gateAllowsSession() serves the synchronous hot path (the takeover gate's
+ *     verdict class is synchronous by contract — #4829, native-ws-intercept
+ *     compares with === false) from a per-session cache. A stale entry serves
+ *     the last known value and revalidates in the background; an unreachable
+ *     server degrades to the historical behavior instead of flipping the
+ *     default.
+ *   - writeSessionGate() (the UI's write path) mirrors the server's answer
+ *     into the local cache immediately, so a session switched off goes DIRECT
+ *     on its very next request — no wait for revalidation.
+ *   - readSessionGateRemote() serves the UI's reads with a fresh, uncached
+ *     answer (and warms the cache as it lands).
+ *
+ *  No local state file: every lane (inline/spawn/attach) reaches the same
+ *  store through the engine's own HTTP surface (register.base).
+ *
+ *  Fail-open semantics (documented, not silent): first sight of a session id
+ *  — nothing cached, no server answer yet — allows compression (the
+ *  historical default) while the fetch is in flight. The only traffic this
+ *  can touch is a headless session whose flag was set by direct DB access
+ *  without a UI visit; normal flows warm the cache at UI mount and on every
+ *  write.
+ *
+ *  No server-module imports here on purpose: this file rides the dsh host
+ *  plugin bundle, which must not pull the server's storage graph. The
+ *  sessionId shape check mirrors validGateSessionId() in
+ *  src/server/dsh-session-gate-store.ts (non-empty trimmed, <=256 chars). */
 
-type SessionGateMode = "all" | "sessions";
+const GATE_PATH = "/__bili/plugin/session-gate";
 
-export interface SessionGate {
-    mode: SessionGateMode;
-    /** Allow-list — only consulted in "sessions" mode. */
-    enabled: string[];
-    /** Deny-list — only consulted in "all" mode. A UI write toggles this list
-     *  and keeps the mode, so one session switching off never collapses the
-     *  global default. */
-    excluded: string[];
-}
-
-interface GateFile {
-    version: 1;
-    mode: SessionGateMode;
-    enabled: string[];
-    excluded: string[];
-    updatedAt: number;
-}
-
-const GATE_FILE = "dsh-session-gate.json";
-const GATE_VERSION = 1;
-const RECHECK_MS = 1000;
-
-interface GateCache {
-    mtimeMs: number;
-    checkedAt: number;
-    gate: SessionGate;
-}
-
-let cache: GateCache | undefined;
-
-export function sessionGateFile(): string {
-    return path.join(stateDir(), GATE_FILE);
-}
-
-function defaultGate(): SessionGate {
-    // The shipped default stays the historical claim-everything behavior: a
-    // fresh machine compresses every session until the user switches one off
-    // from the composer model menu. Identical under the node test runner —
-    // there is no test/production fork in the default anymore.
-    return { mode: "all", enabled: [], excluded: [] };
-}
-
-/** Test seam: drop the mtime cache so a suite can re-read a rewritten file. */
-export function _resetSessionGateCacheForTest(): void {
-    cache = undefined;
-}
-
-function copyGate(gate: SessionGate): SessionGate {
-    return { mode: gate.mode, enabled: [...gate.enabled], excluded: [...gate.excluded] };
-}
-
-function parseIds(value: unknown): string[] {
-    if (!Array.isArray(value)) return [];
-    const ids = value.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
-    return [...new Set(ids.map((v) => v.trim()))];
-}
-
-/** Normalize parsed JSON into a gate. Anything that is not a v1 document —
- *  wrong version, wrong mode — is corrupt state and degrades to the open
- *  default. A missing or non-array "excluded" reads as the empty list, so a
- *  file written before the excluded list existed stays readable. */
-function normalizeGate(doc: unknown): SessionGate {
-    if (doc === null || typeof doc !== "object" || Array.isArray(doc)) return defaultGate();
-    const rec = doc as { version?: unknown; mode?: unknown; enabled?: unknown; excluded?: unknown };
-    if (rec.version !== GATE_VERSION) return defaultGate();
-    if (rec.mode === "all") return { mode: "all", enabled: [], excluded: parseIds(rec.excluded) };
-    if (rec.mode !== "sessions") return defaultGate();
-    return { mode: "sessions", enabled: parseIds(rec.enabled), excluded: [] };
-}
-
-function readGateFromDisk(): SessionGate {
-    let raw: string;
-    try {
-        raw = readFileSync(sessionGateFile(), "utf8");
-    } catch {
-        return defaultGate();
-    }
-    try {
-        return normalizeGate(JSON.parse(raw));
-    } catch {
-        return defaultGate();
-    }
-}
-
-/** Current gate. Missing/unreadable/corrupt file => the open default.
- *  mtime-keyed cache with a 1s re-check window keeps a per-request read to one
- *  statSync per second per process while still picking up an edit within about
- *  a second. */
-export function readSessionGate(): SessionGate {
-    const now = Date.now();
-    if (cache !== undefined && now - cache.checkedAt < RECHECK_MS) return copyGate(cache.gate);
-    let mtimeMs: number;
-    try {
-        mtimeMs = statSync(sessionGateFile()).mtimeMs;
-    } catch {
-        cache = { mtimeMs: -1, checkedAt: now, gate: defaultGate() };
-        return defaultGate();
-    }
-    if (cache !== undefined && cache.mtimeMs === mtimeMs) {
-        cache.checkedAt = now;
-        return copyGate(cache.gate);
-    }
-    const gate = readGateFromDisk();
-    cache = { mtimeMs, checkedAt: now, gate };
-    return copyGate(gate);
-}
-
-/** Enable/disable one session WITHOUT touching the global mode: in "all" mode
- *  the toggle records/clears the id in "excluded" (every other session keeps
- *  the compressed lane); in "sessions" mode it records/clears membership in
- *  the enabled allow-list. Atomic: tmp sibling + fsync + rename, so a crash
- *  mid-write leaves the previous gate intact. Throws on write failure — the
- *  caller reports it. */
-export function writeSessionGate(sessionId: string, enabled: boolean): SessionGate {
+function validGateSessionId(sessionId: string): boolean {
     const id = sessionId.trim();
-    if (id.length === 0) throw new Error("sessionId is required");
-    const current = readGateFromDisk();
-    let gate: SessionGate;
-    if (current.mode === "all") {
-        const excluded = new Set(current.excluded);
-        if (enabled) excluded.delete(id);
-        else excluded.add(id);
-        gate = { mode: "all", enabled: [], excluded: [...excluded].sort() };
-    } else {
-        const enabledIds = new Set(current.enabled);
-        if (enabled) enabledIds.add(id);
-        else enabledIds.delete(id);
-        gate = { mode: "sessions", enabled: [...enabledIds].sort(), excluded: [] };
-    }
-    const doc: GateFile = { version: GATE_VERSION, mode: gate.mode, enabled: gate.enabled, excluded: gate.excluded, updatedAt: Date.now() };
-    const file = sessionGateFile();
-    mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
+    return id.length > 0 && id.length <= 256;
+}
+/** How long a GOOD answer is trusted before the next revalidation. */
+const CACHE_TTL_MS = 1000;
+/** How long a FAILED revalidation keeps serving the last known value before
+ *  the next attempt (bounds request-rate hammering of a dead server). */
+const FAILED_RETRY_MS = 5000;
+const GATE_FETCH_TIMEOUT_MS = 2000;
+
+interface GateEntry {
+    enabled: boolean;
+    at: number;
+    failed: boolean;
+}
+
+const cache = new Map<string, GateEntry>();
+/** One in-flight revalidation per session — a burst of hot-path calls for an
+ *  unknown id must not fan out into N identical fetches. */
+const inflight = new Set<string>();
+/** Bumped by the test reset: a fetch that resolves AFTER a reset must not
+ *  resurrect entries into the fresh cache (test-pollution class, #1117). */
+let generation = 0;
+
+interface GateBackend {
+    /** The engine's own HTTP surface (proxy origin in spawn/attach, the
+     *  inline engine's loopback origin in inline mode). */
+    getBase: () => string | undefined;
+    fetchImpl?: typeof fetch;
+}
+
+let backend: GateBackend | undefined;
+
+/** Wiring seam: apply() points the module at the engine's HTTP surface. */
+export function configureSessionGate(config: GateBackend): void {
+    backend = config;
+}
+
+/** Test seam: drop the cache, the in-flight set and the backend wiring, and
+ *  invalidate every fetch still in flight. */
+export function _resetSessionGateForTest(): void {
+    generation += 1;
+    cache.clear();
+    inflight.clear();
+    backend = undefined;
+}
+
+function doFetch(): typeof fetch {
+    return backend?.fetchImpl ?? globalThis.fetch;
+}
+
+async function fetchGateEnabled(sessionId: string): Promise<boolean | undefined> {
+    if (backend === undefined) return undefined;
+    const base = backend.getBase();
+    if (base === undefined) return undefined;
     try {
-        const fd = openSync(tmp, "w");
-        try {
-            writeFileSync(fd, JSON.stringify(doc, null, 2) + "\n");
-            fsyncSync(fd);
-        } finally {
-            closeSync(fd);
+        const res = await doFetch()(`${base}${GATE_PATH}?sessionId=${encodeURIComponent(sessionId)}`, {
+            signal: AbortSignal.timeout(GATE_FETCH_TIMEOUT_MS),
+        });
+        if (res.ok !== true) return undefined;
+        const data = await res.json() as { ok?: unknown; enabled?: unknown };
+        if (data.ok === true && typeof data.enabled === "boolean") return data.enabled;
+        return undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function revalidate(sessionId: string, entry: GateEntry | undefined, now: number): void {
+    if (inflight.has(sessionId)) return;
+    inflight.add(sessionId);
+    const gen = generation;
+    void fetchGateEnabled(sessionId).then((remote) => {
+        inflight.delete(sessionId);
+        if (gen !== generation) return; // reset superseded this fetch
+        if (remote !== undefined) {
+            cache.set(sessionId, { enabled: remote, at: Date.now(), failed: false });
+        } else {
+            // Serve-stale on failure: keep the last known value (open when
+            // nothing is known), retry at a bounded cadence instead of per
+            // request.
+            cache.set(sessionId, { enabled: entry?.enabled ?? true, at: now, failed: true });
         }
-        renameSync(tmp, file);
-    } catch (err) {
-        try { unlinkSync(tmp); } catch { /* best-effort cleanup */ }
-        throw err;
-    }
-    let mtimeMs = Date.now();
-    try { mtimeMs = statSync(file).mtimeMs; } catch { /* keep the local stamp */ }
-    cache = { mtimeMs, checkedAt: Date.now(), gate };
-    return copyGate(gate);
+    });
 }
 
-/** Whether this session may ride the compressed lane. "all" allows every
- *  session EXCEPT the ones in the excluded list (an undefined id included);
- *  "sessions" allows only listed ids — an undefined id cannot match, so an
- *  unattributed dispatch stays out. */
+/** Whether this session may ride the compressed lane. Synchronous by
+ *  contract: serves the cache, fails open when nothing is known,
+ *  revalidates in the background. An undefined or blank id has no session to
+ *  opt out of — always allowed. */
 export function gateAllowsSession(sessionId: string | undefined): boolean {
-    const gate = readSessionGate();
-    if (gate.mode === "all") {
-        if (sessionId === undefined) return true;
-        return !gate.excluded.includes(sessionId.trim());
+    if (sessionId === undefined) return true;
+    const sid = sessionId.trim();
+    if (sid.length === 0) return true;
+    const now = Date.now();
+    const entry = cache.get(sid);
+    if (entry === undefined) {
+        revalidate(sid, undefined, now);
+        return true; // first sight: the historical default until the server answers
     }
-    if (sessionId === undefined) return false;
+    const window = entry.failed ? FAILED_RETRY_MS : CACHE_TTL_MS;
+    if (now - entry.at < window) return entry.enabled;
+    revalidate(sid, entry, now);
+    return entry.enabled; // stale-while-revalidate
+}
+
+/** Fresh UI read: uncached server answer, warming the cache as it lands.
+ *  Throws when the server is unreachable or answers an unusable body — the
+ *  route turns that into a 503 for the client's degraded switch. */
+export async function readSessionGateRemote(sessionId: string): Promise<boolean> {
+    const sid = sessionId.trim();
+    const gen = generation;
+    const remote = await fetchGateEnabled(sid);
+    if (remote === undefined) throw new Error("session gate source unavailable");
+    if (gen === generation) cache.set(sid, { enabled: remote, at: Date.now(), failed: false });
+    return remote;
+}
+
+/** Write one session's flag through the server, then mirror the confirmed
+ *  answer into the local cache so the very next request honors it. Throws on
+ *  failure — the route reports it (the UI shows the failure and keeps the
+ *  previous state). */
+export async function writeSessionGate(sessionId: string, enabled: boolean): Promise<boolean> {
     const id = sessionId.trim();
-    return id.length > 0 && gate.enabled.includes(id);
+    if (!validGateSessionId(id)) throw new Error("sessionId is required");
+    const gen = generation;
+    if (backend === undefined) throw new Error("session gate backend not configured");
+    const base = backend.getBase();
+    if (base === undefined) throw new Error("bili engine not reachable");
+    let res: Response;
+    try {
+        res = await doFetch()(`${base}${GATE_PATH}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ sessionId: id, enabled }),
+            signal: AbortSignal.timeout(GATE_FETCH_TIMEOUT_MS),
+        });
+    } catch (err) {
+        throw new Error(`session gate write failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (res.ok !== true) throw new Error(`session gate write failed: HTTP ${res.status}`);
+    let data: { ok?: unknown; enabled?: unknown };
+    try {
+        data = await res.json() as { ok?: unknown; enabled?: unknown };
+    } catch {
+        throw new Error("session gate write failed: unreadable body");
+    }
+    if (data.ok !== true || typeof data.enabled !== "boolean") throw new Error("session gate write failed: unexpected body");
+    if (gen === generation) cache.set(id, { enabled: data.enabled, at: Date.now(), failed: false });
+    return data.enabled;
 }
