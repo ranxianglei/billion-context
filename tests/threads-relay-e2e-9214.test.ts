@@ -4,7 +4,7 @@
  * The lane-level tests (threads-relay-9214.test.ts) pin the resolveThreadsRelay
  * decision table + isThreadsBody, and issue2701-threads-continue.test.ts pins tail recording on a
  * create turn. Neither drives the full request path, so the runLane decision
- * wiring (readThreadTail → reAnchor → threadsOutbound → toWire thread-field
+ * wiring (readResponseAnchor ledger tail → reAnchor → threadsOutbound → toWire thread-field
  * patch) was untested. These two e2e rows close that gap:
  *
  *   1. bootstrap sequence: T1 create (full history) bootstraps the ledger;
