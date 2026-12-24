@@ -141,9 +141,15 @@ const googleAdapter: WireLaneAdapter = {
     },
     buildDecideSideBody: (a: DecideSideBodyArgs) => {
         const src = a.parsed as GoogleRequestBody;
+        // #9209 (same bug class as the anthropic lane): render the core into wire
+        // shape with coreToGoogle — casting the core directly would put core fields
+        // (contentType/text) on the wire and 400 the side call. The decision prompt
+        // rides as a trailing user turn, matching the openai/responses lanes and the
+        // pre-#9175 prepare-google side body (which used coreToGoogle output).
+        const contents = coreToGoogle(a.core as BiliMessage[]);
         const sideBody: Record<string, unknown> = {
             ...src,
-            contents: [...(a.core as unknown as GoogleContent[]), { role: "user", parts: [{ text: a.promptText }] }],
+            contents: [...contents, { role: "user", parts: [{ text: a.promptText }] }],
             tools: a.tools,
             systemInstruction: a.systemText,
             generationConfig: { ...(src.generationConfig ?? {}), maxOutputTokens: a.maxTokens },

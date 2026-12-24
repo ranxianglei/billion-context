@@ -23,7 +23,7 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
-import { anthropicToCore, coreToAnthropic } from "acp-kernel/wire";
+import { anthropicToCore, coreToAnthropic, googleToCore } from "acp-kernel/wire";
 import { startServer } from "../src/server.ts";
 import { _resetReasoningViolationReportsForTest } from "../src/server.ts";
 import { CONVERTERS } from "../src/server/lane-converters.ts";
@@ -298,4 +298,46 @@ test("#9209 egress invariant: adversarial system positions never reach the upstr
         await close(server);
         await close(upstream);
     }
+});
+
+// ---------------------------------------------------------------------------
+// 4. google lane: the SAME core-cast bug class as anthropic (#9209), fixed in
+//    the same PR at the user's request. buildDecideSideBody must render the
+//    core via coreToGoogle (wire shape: role/parts), not cast the core array
+//    (contentType/text fields) straight onto the wire.
+// ---------------------------------------------------------------------------
+
+test("#9209 google side body: buildDecideSideBody renders WIRE shape, not the core cast", () => {
+    const body = {
+        model: "gemini-3-pro-preview",
+        contents: [
+            { role: "user", parts: [{ text: "q1" }] },
+            { role: "model", parts: [{ text: "a1" }] },
+            { role: "user", parts: [{ text: "q2" }] },
+        ],
+        systemInstruction: { parts: [{ text: "client system" }] },
+    };
+    const { msgs: core } = googleToCore(body as never);
+    const sideBody = CONVERTERS.google.buildDecideSideBody!({
+        parsed: body as Record<string, unknown>,
+        core,
+        tools: [],
+        systemText: "sys",
+        promptText: "decide?",
+        maxTokens: 64,
+    });
+    const contents = sideBody["contents"] as Array<Record<string, unknown>>;
+
+    // The cast bug put core fields on the wire: every content carried
+    // contentType/text and NO parts array. Pin the wire shape instead.
+    for (const c of contents) {
+        assert.equal(c["contentType"], undefined, "no core field (contentType) on the wire");
+        assert.ok(Array.isArray(c["parts"]), `wire content has parts: ${JSON.stringify(c).slice(0, 120)}`);
+    }
+    // The decision prompt rides as the trailing user turn (matching the
+    // openai/responses lanes and the pre-#9175 prepare-google side body).
+    const last = contents[contents.length - 1] as { role: string; parts: unknown };
+    assert.equal(last["role"], "user");
+    assert.deepEqual(last["parts"], [{ text: "decide?" }], "the decision prompt is the trailing user turn");
+    assert.deepEqual(VALIDATORS.google(sideBody), [], "side body passes the google wire-contract validator");
 });
