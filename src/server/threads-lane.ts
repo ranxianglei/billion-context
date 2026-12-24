@@ -38,7 +38,6 @@
 // The lane must never be the reason a threads client breaks.
 
 import { SessionStore } from "../persist.js";
-import { featureEnabled } from "../rollout.js";
 import { estimateRawBodyTokens } from "../preflight.js";
 import { defaultCountTokens } from "acp-kernel";
 import type { Session } from "../session.js";
@@ -140,7 +139,7 @@ export function __resetThreadsLaneForTests(): void {
     reforgeCooldownUntil.clear();
 }
 
-export function isThreadsBody(parsed: unknown): boolean {
+function isThreadsBody(parsed: unknown): boolean {
     const thread = (parsed as { thread?: unknown } | null)?.thread;
     if (typeof thread !== "object" || thread === null) return false;
     const type = (thread as { type?: unknown }).type;
@@ -157,12 +156,6 @@ export function threadsBetaToDecline(parsed: unknown, betaHeader: string | strin
     if (!biliToolsDeclared || !isThreadsBody(parsed)) return undefined;
     const raw = Array.isArray(betaHeader) ? betaHeader.join(",") : betaHeader ?? "";
     return raw.split(",").map((s) => s.trim()).find((s) => s.startsWith("message-threads-"));
-}
-
-function serializeEntry(entry: ThreadsMirrorEntry): { ok: true; value: ThreadsMirrorEntry } | { ok: false; bytes: number } {
-    const bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
-    if (bytes > ENTRY_BYTE_LIMIT) return { ok: false, bytes };
-    return { ok: true, value: entry };
 }
 
 function loadMirror(store: SessionStore, sessionId: string): ThreadsMirror {
@@ -222,76 +215,14 @@ function persistMirror(store: SessionStore, sessionId: string, meta: ThreadsMirr
     }
 }
 
-/** Capture one threads turn into the mirror. Create is the client's
- *  authoritative full snapshot (replace); continue appends its delta. */
-export function captureThreadsTurn(
-    sessionId: string,
-    parsed: { thread?: unknown; messages?: unknown; model?: unknown; system?: unknown; tools?: unknown; max_tokens?: unknown },
-    log: (level: string, msg: string) => void,
-): ThreadsMirror {
-    let mirror: ThreadsMirror;
-    try {
-        mirror = loadMirror(laneStore(), sessionId);
-    } catch {
-        return { ...unavailableMirror };
-    }
-    if (!mirror.available) return mirror;
-    const store = laneStore();
-    const threadType = ((parsed.thread as { type?: unknown } | undefined)?.type) as "create" | "continue" | undefined;
-    const incoming = Array.isArray(parsed.messages) ? (parsed.messages as ThreadsMirrorEntry[]) : [];
-    let meta = mirror.meta;
-    let entries: ThreadsMirrorEntry[];
-    if (threadType === "create") {
-        // Replace: the create IS the full history (possibly already folded by
-        // the client's own compaction); the shape snapshot rides it. Reset bili's
-        // own fold tracking too — a stale foldedBefore here would corrupt a later
-        // reforge under a re-created session id.
-        const shape: ThreadsMirrorShape = {
-            ...(typeof parsed.model === "string" ? { model: parsed.model } : {}),
-            ...(parsed.system !== undefined ? { system: parsed.system } : {}),
-            ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
-            ...(typeof parsed.max_tokens === "number" ? { maxTokens: parsed.max_tokens } : {}),
-        };
-        const shapeTokens = estimateRawBodyTokens({ system: parsed.system, tools: parsed.tools, messages: [] });
-        meta = { ...freshMeta(), shape, shapeTokens };
-        entries = [];
-    } else {
-        entries = mirror.entries.slice();
-    }
-    for (const raw of incoming) {
-        if (raw === null || typeof raw !== "object") continue;
-        const entry: ThreadsMirrorEntry = {
-            ...(typeof (raw as { role?: unknown }).role !== "undefined" ? { role: (raw as ThreadsMirrorEntry).role } : {}),
-            content: (raw as { content?: unknown }).content,
-        };
-        const sized = serializeEntry(entry);
-        if (sized.ok) {
-            entries.push(sized.value);
-        } else {
-            entries.push({ role: entry.role, content: `[threads-lane] oversized entry elided from the mirror (${sized.bytes} bytes)` });
-        }
-    }
-    meta = { ...meta, count: entries.length };
-    persistMirror(store, sessionId, meta, entries, log);
-    return { available: true, meta, entries };
-}
-
 /** Mirror estimate: shape + folded summary + post-fold entries. The wire
  *  body is useless here (a continue is always small) — this is the lane's
  *  only budget truth. */
-export function estimateThreadsTokens(meta: ThreadsMirrorMeta, entries: ThreadsMirrorEntry[]): number {
+function estimateThreadsTokens(meta: ThreadsMirrorMeta, entries: ThreadsMirrorEntry[]): number {
     const tail = entries.slice(Math.min(meta.foldedBefore, entries.length));
     const tailTokens = estimateRawBodyTokens({ messages: tail });
     const summaryTokens = meta.foldedSummary !== undefined ? defaultCountTokens(meta.foldedSummary) : 0;
     return meta.shapeTokens + tailTokens + summaryTokens;
-}
-
-export function threadsReforgeEnabled(): boolean {
-    try {
-        return featureEnabled("anthropicThreadsReforge");
-    } catch {
-        return false;
-    }
 }
 
 /** Index of the first tail-ring entry: everything before it gets folded.

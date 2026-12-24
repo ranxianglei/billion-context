@@ -296,7 +296,7 @@ export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput |
  *  of the pre-derive null that resolveEgressAuthority stored on a fresh
  *  session. The mapping must not drift from the ingest session-row mapping
  *  (src/storage/ingest.ts:627-655). */
-export function buildEgressIdentityInput(session: Session): EgressIdentityInput {
+function buildEgressIdentityInput(session: Session): EgressIdentityInput {
     return {
         sessionId: session.id,
         parentSessionId:

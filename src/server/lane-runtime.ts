@@ -131,7 +131,7 @@ export interface DecideSideBodyArgs {
 }
 
 /** Protocol-specific kernel-pass options the shared spine cannot guess. */
-export interface KernelOptionsArgs {
+interface KernelOptionsArgs {
     dshRebased: boolean;
     isCompactionTrigger: boolean;
     model: string | undefined;
@@ -143,7 +143,7 @@ export interface KernelOptionsArgs {
     upstreamOrigin: string;
     isTitleGen: boolean;
 }
-export interface KernelOptions {
+interface KernelOptions {
     detectRewrite?: { shouldRun: boolean; dshWitness: boolean };
     retrievals?: boolean;
     modelForDiag?: string;
