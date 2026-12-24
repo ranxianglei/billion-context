@@ -195,19 +195,27 @@ export const COMPRESS_TOOL_OPENAI = {
 /** #4313 (toggle, PR #5236): timestamps-off default — the exact pre-feature ACP TAGS section; the default assembly ships these so `messageTimestamps` off renders byte-identical to pre-#4313 masters. The time-aware variants below reach hosts that enable the feature (bili selects them at the prompt-exit when compress.messageTimestamps / BILI_MESSAGE_TIMESTAMPS is on). */
 const FUNCTION_ACP_TAGS_DEFAULT = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors. A turn's thinking, tool call, and its result form one unit: cite a ref on any message of the unit to reference or compress the whole unit — the untagged messages around it are covered.`;
 
 export const FUNCTION_ACP_TAGS_TIMESTAMPED = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata injected by the proxy. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors. A turn's thinking, tool call, and its result form one unit: cite a ref on any message of the unit to reference or compress the whole unit — the untagged messages around it are covered.`;
 
 const TEXT_ACP_TAGS_DEFAULT = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and its result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.`;
 
 export const TEXT_ACP_TAGS_TIMESTAMPED = `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`;
+Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11">m00175</acp> tag showing its reference ID, approximate token size, content type, and local time of occurrence (yyyy-mm-dd hh:mm:ss). Ordering: smaller ref number = earlier message; smaller time = earlier message. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and its result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.`;
 
 /** "WHEN NOT TO COMPRESS" gate block — the default for the
  *  `whenNotToCompress` section slot, sitting between philosophy and
@@ -358,7 +366,9 @@ const HYBRID_PROMPT_SECTIONS: ReadonlyArray<
     "acpTags",
     `ACP TAGS
 
-Addressable messages in the conversation are annotated with a <acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.`,
+Addressable messages in the conversation are annotated with a <acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.
+
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and its result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.`,
   ],
   [
     "textProtocol",
@@ -766,8 +776,8 @@ export const ACP_READONLY_TOOLS_RESPONSES = [
 ] as const;
 
 /** All ACP tool names (dynamic membership — Set, not a static record). Does
- *  NOT include absorb, acp_retrieve or the #5765 block ops: all opt-in
- *  (config.absorb.enabled / config.ccr.enabled / config.blockOps.enabled) and
+ *  NOT include absorb or the #5765 block ops: all opt-in
+ *  (config.absorb.enabled / config.blockOps.enabled) and
  *  hosts only register/inject them when on. */
 export const ACP_TOOL_NAMES: ReadonlySet<string> = new Set([
   COMPRESS_TOOL_NAME,
@@ -777,11 +787,11 @@ export const ACP_TOOL_NAMES: ReadonlySet<string> = new Set([
   ACP_CACHE_TOOL_NAME,
 ]);
 
-/** #5765: the opt-in block-lifecycle tool names. Like absorb/acp_retrieve they
- *  stay OUT of ACP_TOOL_NAMES (config.blockOps.enabled gates the surface), but
- *  every "is this a bili-owned tool" check (absorb candidacy, ccr placeholder
- *  skip, side-request demotion) must still recognize them — when enabled their
- *  receipts behave like any other ACP tool receipt. */
+/** #5765: the opt-in block-lifecycle tool names. Like absorb they stay OUT of
+ *  ACP_TOOL_NAMES (config.blockOps.enabled gates the surface), but every
+ *  "is this a bili-owned tool" check (absorb candidacy, side-request demotion)
+ *  must still recognize them — when enabled their receipts behave like any
+ *  other ACP tool receipt. */
 export const BLOCK_OP_TOOL_NAMES: ReadonlySet<string> = new Set([
   ACP_RETIRE_TOOL_NAME,
   ACP_RESTORE_TOOL_NAME,
@@ -916,45 +926,4 @@ export const ABSORB_TOOL_GOOGLE = {
   name: ABSORB_TOOL_NAME,
   description: ABSORB_TOOL_DESCRIPTION,
   parameters: ABSORB_PARAMETERS,
-};
-
-/** Opt-in retrieve tool (lossless content-cached retrieval). Inject/register
- *  only when config.ccr.enabled — NOT part of ACP_TOOLS_* arrays (same
- *  opt-in pattern as absorb). */
-export const RETRIEVE_TOOL_NAME = "acp_retrieve";
-
-export const RETRIEVE_TOOL_DESCRIPTION =
-  "Retrieve the full original text of a stored tool result. REQUIRED when you need details from a placeholder that starts with 📦 [acp-stored #mNNNNN: pass its ref. Returns the exact original text inline — very large originals are exported to a file instead, and the result then carries the exported file's path. The placeholder stays in context. Unknown refs return not-found.";
-
-const RETRIEVE_PARAMETERS = {
-  type: "object" as const,
-  properties: {
-    ref: {
-      type: "string",
-      description: "mNNNNN ref shown in the 📦 [acp-stored …] placeholder",
-    },
-  },
-  required: ["ref"],
-};
-
-export const RETRIEVE_TOOL = {
-  name: RETRIEVE_TOOL_NAME,
-  description: RETRIEVE_TOOL_DESCRIPTION,
-  input_schema: RETRIEVE_PARAMETERS,
-};
-
-export const RETRIEVE_TOOL_OPENAI = {
-  type: "function" as const,
-  function: {
-    name: RETRIEVE_TOOL_NAME,
-    description: RETRIEVE_TOOL_DESCRIPTION,
-    parameters: RETRIEVE_PARAMETERS,
-  },
-};
-
-export const RETRIEVE_TOOL_RESPONSES = {
-  type: "function" as const,
-  name: RETRIEVE_TOOL_NAME,
-  description: RETRIEVE_TOOL_DESCRIPTION,
-  parameters: RETRIEVE_PARAMETERS,
 };

@@ -2096,10 +2096,12 @@ function changelogCatOf(rawLine) {
             return "new";
         });
     }
-    // #2489/#3484: vertical event marks shared by both detail charts. Folds stay
-    // dashed red, seams solid red (#1609 visual language); burst-folds share
-    // (near-)identical timestamps and thus the same pixel — merge them into one
-    // marker per pixel-bucket so stacked marks don't ghost into doubled lines.
+    // #2489/#3484: vertical event marks shared by both detail charts. Folds are
+    // dashed MUTED GRAY (a fold is routine housekeeping, not a fault — red made
+    // them read like errors), seams stay solid red (#1609 visual language);
+    // burst-folds share (near-)identical timestamps and thus the same pixel —
+    // merge them into one marker per pixel-bucket so stacked marks don't ghost
+    // into doubled lines.
     function foldMarkLines(folds, lines, x, PT, ih) {
         let foldMarks = "";
         const foldBuckets = [];
@@ -2114,13 +2116,14 @@ function changelogCatOf(rawLine) {
         foldBuckets.forEach((bk) => {
             const n = bk.items.length;
             const seqs = bk.items.map((m) => m.seq != null ? "#" + m.seq : "").filter(Boolean).slice(0, 5).join("·");
-            foldMarks += '<line x1="' + bk.fx.toFixed(1) + '" y1="' + PT + '" x2="' + bk.fx.toFixed(1) + '" y2="' + (PT + ih) + '" stroke="#cf222e" stroke-width="1.2" stroke-dasharray="3 3"><title>'
+            foldMarks += '<line x1="' + bk.fx.toFixed(1) + '" y1="' + PT + '" x2="' + bk.fx.toFixed(1) + '" y2="' + (PT + ih) + '" stroke="var(--text-muted)" stroke-width="1.2" stroke-dasharray="3 3"><title>'
                 + t("det.fold_short") + (n > 1 ? " ×" + n : "") + (seqs ? " " + seqs + (bk.items.length > 5 ? "…" : "") + " · " : " ") + fmtDT(bk.items[0].at) + " · " + fmtW(bk.items.reduce((a, m) => a + (m.S || 0), 0)) + "</title></line>";
         });
         return foldMarks;
     }
     // #1609: cache-seam suspects (#1606) get SOLID red marks at the first sample at/after
-    // the divergence time — folds stay dashed, so both read in the same visual language.
+    // the divergence time — folds stay dashed (now muted gray, not red), so a seam's solid
+    // red still stands out as the only alarming mark on the chart.
     function seamMarkLines(seamEvents, lines, x, PT, ih) {
         let seamMarks = "";
         (seamEvents || []).forEach((ev) => {
@@ -2615,8 +2618,8 @@ function changelogCatOf(rawLine) {
             + (stroke.trim() ? '<path d="' + stroke.trim() + '" fill="none" stroke="var(--accent)" stroke-width="1.8"/>' : "")
             + dots + singleDot + hovers + foldMarks + seamMarks + ticks + xt + "</svg>";
     }
-    function legendItem(style, label, dashed) {
-        if (dashed) return '<span><span class="dot" style="background:none;border-top:2px dashed #cf222e;height:0;border-radius:0;width:14px"></span>' + label + "</span>";
+    function legendItem(style, label, dashed, dashColor) {
+        if (dashed) return '<span><span class="dot" style="background:none;border-top:2px dashed ' + (dashColor || "#cf222e") + ';height:0;border-radius:0;width:14px"></span>' + label + "</span>";
         return '<span><span class="dot" style="' + style + '"></span>' + label + "</span>";
     }
     // #1609: cache-miss attribution (#1606). Defensive reads — servers predating #1606
@@ -2839,7 +2842,7 @@ function changelogCatOf(rawLine) {
     function toolChipCls(name) {
         if (name === "bash" || name === "shell" || name === "run_command") return "t-shell";
         if (name === "read" || name === "write" || name === "edit" || name === "ls" || name === "glob" || name === "note") return "t-file";
-        if (name === "grep" || name === "search_context" || name === "decompress" || name === "acp_retrieve") return "t-seek";
+        if (name === "grep" || name === "search_context" || name === "decompress") return "t-seek";
         if (name === "compress" || name === "acp_status" || name === "acp_cache" || name === "acp_retire" || name === "acp_restore" || name === "acp_rewrite") return "t-fold";
         return "";
     }
@@ -3549,9 +3552,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         } else {
             parts.push('<div class="dim small" style="margin-top:10px">' + t("common.context") + ctxMark + ": " + fmtW(ctxVal) + "</div>");
         }
-        if ((d.retrieveCalls || 0) > 0) parts.push('<div class="dim small" style="margin-top:10px">' + t("det.ccr") + ' · <span class="mono">' + t("det.ccr_detail", { calls: d.retrieveCalls, hits: d.retrieveHits || 0, misses: d.retrieveMisses || 0 }) + "</span></div>");
-        if ((d.wholeBlockRestores || 0) > 0 || (d.rangeRestores || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.decompress") + ' · <span class="mono">' + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0, precise: d.wholeBlockRestoresPreciseAvailable || 0, ranges: d.rangeRestores || 0 }) + "</span></div>");
-        if ((d.storedBytes || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.store") + ' · <span class="mono">' + fmtB(d.storedBytes) + ((d.storeBytesSaved || 0) > 0 ? " / " + fmtB(d.storeBytesSaved) + " " + t("common.saved") : "") + "</span></div>");
+        if ((d.wholeBlockRestores || 0) > 0) parts.push('<div class="dim small" style="margin-top:4px">' + t("det.decompress") + ' · <span class="mono">' + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0 }) + "</span></div>");
         parts.push("</div></div>");
         const ledger = d.ledger || {};
         const lines = ledger.lines || [];
@@ -3570,7 +3571,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             parts.push('<div class="chart-legend">');
             parts.push(legendItem("background:var(--accent)", t("det.legend_input")));
             parts.push(legendItem("background:var(--accent);opacity:.4", t("det.legend_cached"), false));
-            parts.push(legendItem("#cf222e", t("det.legend_fold"), true));
+            parts.push(legendItem("", t("det.legend_fold"), true, "var(--text-muted)"));
             parts.push(legendItem("#cf222e", t("det.legend_window"), true));
             // Swatches carry real backgrounds (a bare hex in style= renders nothing).
             // #2929: miss-cause swatches mirror the ledger buckets — the
@@ -3616,7 +3617,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             ["comp", "cold", "seam", "pt", "ps", "rw", "ci", "rest"].forEach((c) => {
                 if (present[c]) parts.push(legendItem("background:" + CAUSE_COLOR[c], t(CAUSE_KEY[c])));
             });
-            if ((ledger.folds || []).length > 0) parts.push(legendItem("#cf222e", t("det.legend_fold"), true));
+            if ((ledger.folds || []).length > 0) parts.push(legendItem("", t("det.legend_fold"), true, "var(--text-muted)"));
             if (seamActive && seam.events.length > 0) parts.push(legendItem("#cf222e", t("det.legend_seam")));
             parts.push("</div>");
             parts.push('<div class="dim small" style="margin-top:4px">' + t("det.traj_zoom_hint") + "</div>");

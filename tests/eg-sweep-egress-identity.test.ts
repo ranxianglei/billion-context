@@ -65,39 +65,50 @@ function tablesOf(db: Db): string[] {
 }
 
 const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_usage", "kv_store", "session_ext", "sessions"];
-const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
+const LEGACY_TABLES = ["blocks", "checkpoints", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
 
 // ---------------------------------------------------------------------------
-// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 20)
+// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 19)
 // ---------------------------------------------------------------------------
 
-test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 12 back in", () => {
+test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 11 back in", () => {
+    // The egress plane is DEFAULT-ON since the 2026-12-09 owner ruling, and
+    // the gate-ON DDL adds the egress_debug table — pin the gate OFF here so
+    // this test keeps testing the table gate itself, not the new default.
+    const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = mkdtempSync(join(testRoot, "a1-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db, { legacyTables: false });
         assert.deepEqual(tablesOf(db), EG_CORE_TABLES, `fresh eg db tables (got ${tablesOf(db).join(", ")})`);
         // Convergence: the same file reopened with the gate ON (egressPlane
-        // flipped off) must get the 12 legacy tables back in one probe pass.
+        // flipped off) must get the 11 legacy tables back in one probe pass.
         migrateSchema(db); // default: legacyTables = true
         const all = tablesOf(db);
         for (const t of [...EG_CORE_TABLES, ...LEGACY_TABLES]) assert.ok(all.includes(t), `converged db carries ${t}`);
-        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 20 tables after convergence (got ${all.length})`);
+        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 19 tables after convergence (got ${all.length})`);
     } finally {
         db.close();
         rmBestEffort(dir);
+        if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
     }
 });
 
-test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this change)", () => {
+test("A1b: a fresh LEGACY database is unchanged (all 19 tables, as before this change)", () => {
+    // Gate pinned OFF (see A1): the default-ON egress plane adds egress_debug
+    // to a fresh migrate; this test pins the pre-change 19-table shape.
+    const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = mkdtempSync(join(testRoot, "a1b-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db);
-        assert.equal(tablesOf(db).length, 20, `legacy fresh db keeps all 20 tables (got ${tablesOf(db).join(", ")})`);
+        assert.equal(tablesOf(db).length, 19, `legacy fresh db keeps all 19 tables (got ${tablesOf(db).join(", ")})`);
     } finally {
         db.close();
         rmBestEffort(dir);
+        if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
     }
 });
 
@@ -156,7 +167,7 @@ test("A2: the identity row lands on the FIRST call with egressAuthority already 
         // payload columns stay at their DDL defaults for an egress-on row
         // (the '{}' defaults for stats/kstate/tail; NULL for the rest) —
         // never written
-        const defaults: Record<string, unknown> = { stats_json: "{}", kstate_json: "{}", tail_json: "{}", ccr_json: null, orphans_json: null, last_ingested_seq: null };
+        const defaults: Record<string, unknown> = { stats_json: "{}", kstate_json: "{}", tail_json: "{}", orphans_json: null, last_ingested_seq: null };
         for (const col of Object.keys(defaults)) {
             assert.equal(rows[0][col], defaults[col], `payload column ${col} stays at its DDL default`);
         }
@@ -719,7 +730,7 @@ test("C5: a latched record-only turn still refreshes the identity row (title lan
         let row = db.prepare(`SELECT title, metadata_json FROM sessions WHERE session_id = ?`).get(sid) as { title: string | null; metadata_json: string };
         assert.equal(row.title, null, "title not derived yet on turn 1");
         assert.equal(JSON.parse(row.metadata_json).egressAuthority, true, "the latch PERSISTS in the row (load restores it from metadata_json)");
-        // The turn-1 record (what recordAuthorityTurn appends for the lane).
+        // The turn-1 record (what the lane's record call appends).
         store.egressAppendTurn(sid, [{ type: "I", rid: 1, msgid: "m1", after: null, tokens: 5, typeTag: "text", bytes: "hello" }], 0, Date.now());
         // Turn 2 — the pin FAILED this turn (host declared no ids): the lane
         // calls the seam with armed=false. The record-only path must STILL

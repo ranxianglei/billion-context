@@ -130,15 +130,6 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // `BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL=0`. Requires
     // pluginLaneServerHistory.
     pluginMsgIdIncremental: { percent: 100 },
-    // Plugin envelope (discussions/7978): the single id protocol — the
-    // client sends its canonical branch (core entries + stable ids) in the
-    // body; the server aligns against the egress ledger and acks the tail.
-    // Gated under the egress plane: envelopeGateOn = egressPlaneGateOn() &&
-    // this feature. The egress plane STAYS opt-in (owner ruling 2026-12-05,
-    // #8279): eg-on off → the field is stripped and the legacy path runs
-    // byte-identically; eg-on on → the envelope is THE id protocol. GA:
-    // percent 100, so the gate reduces to eg-on (no second cohort to ramp).
-    pluginEnvelope: { percent: 100 },
     // #5403 family, delta arm: the client sends body.messages as the NEW
     // elements [stampT .. T-1] ONLY (the anchor stays in the ledger) plus
     // x-bili-pf-count = T and x-bili-pf-tail-ids (width L+1 = anchor + the
@@ -179,6 +170,14 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // install-id bucketing is unusable on the store-open path (KDD #25 wx
     // race), and two disagreeing gates manufacture mixed states.
     egressPlane: { percent: 0 },
+    // #8966 egress-plane incremental-resend arm (rid-anchored): the proxy
+    // channel (no plugin, no envelope) re-sends the FULL conversation every
+    // turn; on a 100MB-class body the server JSON.parses all of it each turn
+    // (slow, object graph 3-10x the wire bytes). The arm locates the fork
+    // anchor by the server-issued ACP rid tag (the client echoing back the
+    // newest reply) — NEVER by byte prefix, which churns — takes the prefix
+    // from the egress ledger, and decodes ONLY the delta tail. It rides the
+    // egress-plane gate (egressPlaneGateOn) — no separate flag of its own.
     // #5825 identity-channel harvest seam (registry in identity-harvest.ts):
     // loopback clients without an explicit body channel get stable session+
     // message identity aligned from their OWN local transcript/sqlite

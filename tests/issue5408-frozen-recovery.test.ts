@@ -392,7 +392,7 @@ function makeSession(id: string, requests: number, blocks: CompressionBlock[]): 
         lastMessages: [],
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as unknown as Session;
 }
 

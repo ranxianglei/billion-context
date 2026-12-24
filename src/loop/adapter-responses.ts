@@ -9,7 +9,8 @@ import { hashId, strippedResponseIdWarning } from "../util.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
-import { createSseFramer } from "../sse-util.js";
+import { createSseFramer, sseEventData } from "../sse-util.js";
+import { prependResponsesTextTag, shiftResponsesCitation } from "../server/acp-tag-wire.js";
 import { extractResponsesTextTriggers, PROXY_TOOL_NAMES } from "../compress-tool.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type {
@@ -99,18 +100,9 @@ export function sanitizeResponsesInputIds(input: unknown): void {
     }
 }
 
-/**
- * Responses input flattens a mixed assistant turn (text + tool calls) into
- * separate items, so the whitespace-only text deltas SGLang/vllm-class models
- * emit before tool calls land as standalone 1-2 token message items (omp
- * serializes exactly this shape). Left alone, every one gets an acp render
- * tag — a 42-token wrapper around pure whitespace — and burns a message ref
- * the model later has to reason about. Content-free by definition, so drop
- * them before projection; deterministic per request, keeping refs stable.
- */
-export function dropWhitespaceResponsesMessages(input: unknown): number {
-    if (!Array.isArray(input)) return 0;
-    let dropped = 0;
+function whitespaceDroppableIndices(input: unknown): number[] {
+    const dropped: number[] = [];
+    if (!Array.isArray(input)) return dropped;
     for (let i = input.length - 1; i >= 0; i--) {
         const rec = input[i] as Record<string, unknown>;
         if (rec === null || typeof rec !== "object") continue;
@@ -149,11 +141,51 @@ export function dropWhitespaceResponsesMessages(input: unknown): number {
         // tag wrapping a real ref over real content keeps the message alive;
         // only tag-over-nothing is droppable.
         if (text !== undefined && stripRenderTags(text).trim() === "") {
-            input.splice(i, 1);
-            dropped++;
+            dropped.push(i);
         }
     }
-    return dropped;
+    return dropped.reverse();
+}
+
+/**
+ * Responses input flattens a mixed assistant turn (text + tool calls) into
+ * separate items, so the whitespace-only text deltas SGLang/vllm-class models
+ * emit before tool calls land as standalone 1-2 token message items (omp
+ * serializes exactly this shape). Left alone, every one gets an acp render
+ * tag — a 42-token wrapper around pure whitespace — and burns a message ref
+ * the model later has to reason about. Content-free by definition, so drop
+ * them before projection; deterministic per request, keeping refs stable.
+ */
+export function dropWhitespaceResponsesMessages(input: unknown): number {
+    if (!Array.isArray(input)) return 0;
+    const dropped = whitespaceDroppableIndices(input);
+    for (let i = dropped.length - 1; i >= 0; i--) input.splice(dropped[i], 1);
+    return dropped.length;
+}
+
+/**
+ * Same decision as dropWhitespaceResponsesMessages, but reports the dropped
+ * item indices (ascending) WITHOUT mutating — callers that carry a PARALLEL
+ * per-item array (the msgid envelope, src/msgid-pin.ts) must shrink it in
+ * lockstep: the responses lane pins ids positionally, so a dropped item
+ * whose id survives desynchronizes the two arrays and the FULL-form check
+ * in runStage0 re-classifies the request as a TAIL delta — every id after
+ * the hole mis-pins and the fold anchor row loses its identity downstream.
+ */
+export function dropWhitespaceResponsesMessageIndices(input: unknown): number[] {
+    return whitespaceDroppableIndices(input);
+}
+
+/** Shrink a POSITIONAL per-item id array in lockstep with dropped items:
+ *  the responses lane pins msgids by index (src/msgid-pin.ts applyMsgIdPin),
+ *  so every dropped item index must remove exactly the id at that position —
+ *  an id array that outlives its item desynchronizes the two arrays and the
+ *  FULL-form check in runStage0 (declaredIds.length === msgs.length) then
+ *  misreads the request as a TAIL delta, mis-pinning every id after the hole.
+ *  Pure: the input array is never mutated. */
+export function shrinkParallelMsgIds(ids: readonly unknown[], droppedIdx: readonly number[]): unknown[] {
+    const drop = new Set(droppedIdx);
+    return ids.filter((_item, i) => !drop.has(i));
 }
 
 const RENDER_TAG_RE = new RegExp("\x3c" + ACP_NAME_ALT + "\\s[^\x3e]*\x3e[^\x3c]*\x3c\\/" + ACP_NAME_ALT + "\x3e|\x3c" + ACP_NAME_ALT + "\\s[^\x3e]*\\/\x3e", "g");
@@ -178,6 +210,24 @@ function rewriteRefEvent(type: string, obj: Record<string, unknown>, mapped: Map
 
 function rebuildResponsesEvent(type: string, obj: Record<string, unknown>): Buffer {
     return Buffer.from(`event: ${type}\ndata: ${JSON.stringify(obj)}\n\n`, "utf8");
+}
+
+function mapResponsesCitationFrames(frame: Buffer, edit: (obj: Record<string, unknown>) => boolean): Buffer {
+    let changed = false;
+    const output = frame.toString("utf8").replace(/[^]*?(?:\r?\n){2}/g, (event) => {
+        const data = sseEventData(event);
+        if (data === null) return event;
+        let obj: Record<string, unknown>;
+        try {
+            obj = JSON.parse(data);
+        } catch {
+            return event;
+        }
+        if (typeof obj?.type !== "string" || !edit(obj)) return event;
+        changed = true;
+        return rebuildResponsesEvent(obj.type, obj).toString("utf8");
+    });
+    return changed ? Buffer.from(output) : frame;
 }
 
 async function* iterSseEvents(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
@@ -225,7 +275,7 @@ function extractDataLine(rawEvent: string): string | null {
     return parts.length ? parts.join("\n") : null;
 }
 
-function buildMessageItemSequence(itemId: string, outputIndex: number, text: string): Buffer {
+export function buildMessageItemSequence(itemId: string, outputIndex: number, text: string): Buffer {
     const item = { type: "message", id: itemId, role: "assistant", content: [] as unknown[] };
     const part = { type: "output_text", text: "" };
     const doneItem = {
@@ -288,6 +338,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
     let responseObj: Record<string, unknown> | null = null;
+    let citedText: { tag: string; itemId: unknown; outputIndex: number; contentIndex: number } | undefined;
     let terminalRaw: Buffer | null = null;
     let terminalKind: string | null = null;
     // #440: response.failed with no preceding response.created is an orphan that
@@ -349,7 +400,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             return rebuilt;
         },
 
-        async *parseStream(upstream, round) {
+        async *parseStream(upstream, round, opts) {
             const pending = new Map<string, FunctionCallBuffer>();
             // #6056: resolve a buffered ACP function_call by its event identifiers.
             // The primary key is the item id, but Copilot rotates function_call item
@@ -754,6 +805,51 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
 
         emitText(delta) {
             return buildMessageItemSequence(proxyMessageItemId(outputIndex), outputIndex++, delta);
+        },
+        // #8920: splice the record-time acp tag into the first output_text.delta so it
+        // leads the item. Responses assembles content by output_index, so a separate
+        // emitText(tag) item would render AFTER the text (see core.ts flushOut).
+        spliceTagIntoFirstText(tag, frame) {
+            let edited = false;
+            const result = mapResponsesCitationFrames(frame, (obj) => {
+                if (edited || obj.type !== "response.output_text.delta" || typeof obj.delta !== "string" || !obj.delta) return false;
+                citedText = { tag, itemId: obj.item_id, outputIndex: Number(obj.output_index ?? 0), contentIndex: Number(obj.content_index ?? 0) };
+                obj.delta = tag + obj.delta;
+                edited = true;
+                return true;
+            });
+            return edited ? this.citeTextSnapshot!(result) : null;
+        },
+        citeTextSnapshot(frame) {
+            const anchor = citedText;
+            if (!anchor) return frame;
+            return mapResponsesCitationFrames(frame, (obj) => {
+                const cite = (part: Record<string, unknown> | undefined, id: unknown, index: number, content: number) => {
+                    const same = anchor.itemId !== undefined && id !== undefined ? anchor.itemId === id : anchor.outputIndex === index;
+                    if (!same || anchor.contentIndex !== content || typeof part?.text !== "string" || !part.text) return false;
+                    prependResponsesTextTag(part, anchor.tag);
+                    return true;
+                };
+                const citeItem = (item: Record<string, unknown> | undefined, index: number) => item?.type === "message" &&
+                    Array.isArray(item.content) && item.content.some((part, content) => part?.type === "output_text" && cite(part, item.id, index, content));
+                const index = Number(obj.output_index ?? 0);
+                const content = Number(obj.content_index ?? 0);
+                if (obj.type === "response.output_text.annotation.added") {
+                    const same = anchor.itemId !== undefined && obj.item_id !== undefined ? anchor.itemId === obj.item_id : anchor.outputIndex === index;
+                    return same && anchor.contentIndex === content && shiftResponsesCitation(obj.annotation, anchor.tag.length);
+                }
+                if (obj.type === "response.output_text.done") return cite(obj, obj.item_id, index, content);
+                if (obj.type === "response.content_part.done") {
+                    const part = obj.part as Record<string, unknown> | undefined;
+                    return part?.type === "output_text" && cite(part, obj.item_id, index, content);
+                }
+                if (obj.type === "response.output_item.done") return citeItem(obj.item as Record<string, unknown> | undefined, index);
+                if (obj.type === "response.completed") {
+                    const response = obj.response as { output?: unknown } | undefined;
+                    return Array.isArray(response?.output) && response.output.some(citeItem);
+                }
+                return false;
+            });
         },
 
         emitToolCall(call) {

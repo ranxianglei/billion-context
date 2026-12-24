@@ -21,6 +21,7 @@ import { withFetchTransport } from "./fetch-transport.js";
 import type { FetchOptions } from "./fetch-util.js";
 import { log as loggerLog, muteStderrLeg } from "./logger.js";
 import { buildProxyFailureResponse, isExpectedFailFast } from "./upstream-fail.js";
+import { isEgressRecordingFault } from "./storage/egress-record.js";
 
 /** Pseudo-origin of the inline lane. Never DNS-resolved: any request reaching
  *  this host is served in-process by installInlineTransport before egress.
@@ -281,13 +282,24 @@ function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
         // pi-inline deliver a finished generation in one burst. Register
         // BEFORE driving the pipeline so no commit can outrun us.
         const committed = new Promise<void>((resolveCommit) => res.onCommitted(resolveCommit));
+        const transport = (url: string, options: FetchOptions): Promise<Response> => {
+            // The pseudo-request's x-bili-* metadata is the DSH→engine control
+            // plane. rawFetch is the final host→upstream boundary: none of that
+            // metadata belongs there. Likewise remove bili's synthesized
+            // x-session-id, but preserve one the host itself supplied.
+            const headers = new Headers(options.headers);
+            for (const key of [...headers.keys()]) if (key.startsWith("x-bili-")) headers.delete(key);
+            const hostSessionId = Object.entries(req.headers).find(([key]) => key.toLowerCase() === "x-session-id")?.[1];
+            if (hostSessionId === undefined) headers.delete("x-session-id");
+            else headers.set("x-session-id", Array.isArray(hostSessionId) ? hostSessionId.join(", ") : hostSessionId);
+            return (rawFetch ?? globalThis.fetch)(url, { ...options, headers } as RequestInit);
+        };
         // The whole dispatch runs under the host's PRE-PATCH fetch: every
         // upstream call the pipeline makes (forward, count-tokens,
         // registry…) takes this transport instead of globalThis.fetch,
         // which in the inline lane is bili's own patch chain — following
         // it would rewrite the upstream URL back onto the pseudo-origin
         // and loop forever.
-        const transport = (url: string, options: FetchOptions): Promise<Response> => (rawFetch ?? globalThis.fetch)(url, options as RequestInit);
         const pipeline = withFetchTransport(
             transport,
             () => handle(req as unknown as http.IncomingMessage, res as unknown as http.ServerResponse, ctx.opts, ctx.core, ctx.config, ctx.log, ctx.instanceId, ctx.instanceStartedAt, ctx.proxyWatchers, ctx.initialWatcherPid, ctx.adminCtx),
@@ -314,7 +326,11 @@ function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
                 else if (err instanceof Error && (err as Error & { biliTransportFailure?: boolean }).biliTransportFailure === true) ctx.log("error", msg);
                 // #4254: a deliberate circuit-breaker fail-fast logs nothing here — the
                 // throttled [warn] at the throw site is the canonical record.
-                else if (!isExpectedFailFast(err)) {
+                // #9061 re-review NIT-2: a marked eg-mode recording fault is logged
+                // once, by the attributed egress branch below (mirrors server.ts where
+                // the recording branch precedes the generic chain) — skip the generic
+                // error+stack log here so the two funnels agree on single-log-per-fault.
+                else if (!isExpectedFailFast(err) && !isEgressRecordingFault(err)) {
                     if (err instanceof Error && err.stack) ctx.log("error", `${msg}\n${err.stack.split("\n").slice(1, 8).join("\n")}`);
                     else ctx.log("error", msg);
                 }
@@ -322,6 +338,21 @@ function makeDispatcher(ctx: EngineContext): InlineEngine["dispatch"] {
                 // carries the abort reason — writing there would throw on the
                 // dead controller; leave it alone.
                 if (res.destroyed) return;
+                // #9061 batch-3 (rule 0 — 兜底移除): a marked eg-mode reply-recording
+                // fault is a hard fault — a loud 500 with egress attribution, never
+                // the generic 502 below that misattributes it to upstream/transport.
+                // The marker is only ever set inside eg-mode catches (self-gating).
+                // Mirrors the startServer funnel's recording branch.
+                if (isEgressRecordingFault(err)) {
+                    ctx.log("error", `[egress] reply recording fault: ${err instanceof Error ? err.message : msg}`);
+                    if (!res.headersSent) {
+                        res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "recording" });
+                        res.end(JSON.stringify({ error: { message: err instanceof Error ? err.message : msg, type: "egress_recording_fault" } }));
+                    } else {
+                        res.end();
+                    }
+                    return;
+                }
                 if (!res.headersSent) {
                     // #4254: shared egress builder — renders identically to startServer
                     // (this lane now also emits the structured upstreamFailure diag).

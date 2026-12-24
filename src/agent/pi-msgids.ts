@@ -36,21 +36,52 @@
 // pool exhausted before the walk ended. Each is structural, not
 // content-based — no byte comparison anywhere.
 
+import { createHash } from "node:crypto";
+
+/** #IR-CB: deterministic, stable wire id for a server-side opaque item
+ *  (web_search_call / computer_call / file_search_call / image_generation_call
+ *  / code_interpreter_call / mcp_call and their *_output forms). These items
+ *  have NO journal source, so the walker used to bail the WHOLE turn — which
+ *  degraded every host id to content-derived h_ (the #8452 egress gate then
+ *  rejects), and the next turn's anchor failed (IR-CB stub crash). The
+ *  envelope must stay 1:1 with the wire (zipWireEntries), so instead of
+ *  bailing we stamp a client-derived id; the server pins it positionally
+ *  exactly as it would its own canonicalOpaqueSeed-derived coreId
+ *  (kernel/src/wire/responses.ts). Seed = item minus the volatile `id`
+ *  (provider-minted, changes on every replay) and `status` (lifecycle) — the
+ *  same fields the server strips — so the id is byte-stable across resends.
+ *  The `bilisrv-` prefix keeps it out of the h_ (content-hash), `bili-ps-`
+ *  (hoisted system), `acp_summary_` (fold carrier) and SIBMARK `x` namespaces,
+ *  and it carries no whitespace/control/# so validateIdEntries accepts it. */
+function serverItemWireId(item: Record<string, unknown>): string {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(item)) {
+        if (k === "id" || k === "status") continue;
+        out[k] = item[k];
+    }
+    return "bilisrv-" + createHash("sha256").update(JSON.stringify(out), "utf8").digest("hex").slice(0, 24);
+}
+
 type CandidateCls = "user" | "asst" | "toolres";
 
 /** One stampable journal entry. `id` null = the entry produced a wire
  *  element but carries no usable host id → its slot stamps null → bail
  *  (alignment is preserved so the failure is caught HERE, not by a silent
- *  re-alignment of every later element). `calls`/`hasSig` are structural
- *  facts about an assistant entry (toolCall block count; a thinking block
- *  carrying a signature) — used ONLY to place the responses wire's
- *  function_call / reasoning items onto the entry they came from, never
- *  compared against bytes. */
+ *  re-alignment of every later element). `calls` is a structural fact
+ *  about an assistant entry (toolCall block count) — used ONLY to place the
+ *  responses wire's function_call items onto the entry they came from,
+ *  never compared against bytes. */
 interface Candidate {
     id: string | null;
     cls: CandidateCls;
     calls?: number;
-    hasSig?: boolean;
+    /** #8452-restart orphaned-toolCall mirror (flushSyntheticToolResults).
+     *  Derived, not a journal entry: the openai chat wire carries inline
+     *  tool_calls with no separate tool element, so these go unconsumed
+     *  there and must NOT trigger the walk's leftover bail. The pi/responses/
+     *  anthropic wires DO carry the synthesized tool element, so the candidate
+     *  is consumed positionally exactly as before. */
+    synthetic?: boolean;
 }
 
 function isObj(v: unknown): v is Record<string, unknown> {
@@ -104,6 +135,35 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
         proj = [branch[compIdx], ...branch.slice(keptIdx, compIdx), ...branch.slice(compIdx + 1)];
     }
     const out: Candidate[] = [];
+    // #8452-restart (pi mid-turn kill): mirror pi's transformMessages second
+    // pass "insert synthetic empty tool results for orphaned tool calls"
+    // (pi-ai dist/api/transform-messages.js:125-184). A turn killed while a
+    // tool call is in flight leaves the journal with an assistant toolCall and
+    // NO toolResult; the converter synthesizes a "No result provided"
+    // toolResult so the wire carries it, but a candidate pool built from the
+    // journal alone has no such entry → the walk bails the WHOLE turn to
+    // no-ids → h_ re-base → a hard 400 under #8452 (the session is bricked,
+    // the restart lane's P0/P1/P2). The pool must carry the synthesized result
+    // too, stamped with a stable derived id — positional alignment, no content
+    // comparison (the #8098 contract is preserved).
+    let pendingToolCalls: { id: unknown; ordinal: number }[] = [];
+    let pendingOwner: string | null = null;
+    let fulfilledToolCallIds = new Set<string>();
+    const flushSyntheticToolResults = (): void => {
+        for (const tc of pendingToolCalls) {
+            if (typeof tc.id !== "string" || tc.id.length === 0 || fulfilledToolCallIds.has(tc.id)) continue;
+            // Derived msgid = owning entry id + "-sr" + the call's ordinal.
+            // Entry ids are hex (never the "x" SIBMARK / "acp_summary_"
+            // reserved prefixes, no whitespace) and the suffix is short, so the
+            // id passes validateIdEntries. Deterministic across resumes; unique
+            // per (assistant entry, call ordinal).
+            if (pendingOwner === null) continue; // no owner id → cannot stamp → let the walk bail
+            out.push({ id: `${pendingOwner}-sr${tc.ordinal}`, cls: "toolres", synthetic: true });
+        }
+        pendingToolCalls = [];
+        pendingOwner = null;
+        fulfilledToolCallIds = new Set();
+    };
     for (const e of proj) {
         if (!isObj(e)) continue; // no wire element
         const id = entryId(e);
@@ -112,17 +172,21 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
             const msg = e.message;
             if (!isObj(msg)) continue;
             if (msg.role === "user" || msg.role === "custom") {
+                flushSyntheticToolResults(); // pi flushes orphaned calls at every user boundary
                 const c = msg.content;
                 if (c == null) continue; // converter drops empty user messages
                 if (typeof c === "string" && c.length === 0) continue;
                 if (Array.isArray(c) && c.length === 0) continue;
                 out.push({ id, cls: "user" });
             } else if (msg.role === "assistant") {
+                flushSyntheticToolResults(); // pi :152 — flush the previous assistant's orphans first
+                // pi :159-160 — errored/aborted assistants are incomplete turns
+                // the converter skips entirely: no wire element → no candidate.
+                if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
                 const c = msg.content;
                 if (c == null) continue; // no content, no tool calls → dropped
                 if (typeof c === "string" && c.length === 0) continue;
                 let calls = 0;
-                let hasSig = false;
                 if (Array.isArray(c)) {
                     // #8098 (T1 field finding F-DEGEN): mirror each lane's
                     // converter element-emission rule for assistant entries
@@ -177,16 +241,21 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
                             : degenerate === "keepSigned" ? hasSigBlock
                             : false;
                         if (!keep) continue; // no wire element → no candidate
-                        out.push({ id, cls: "asst", calls: 0, hasSig: hasSigBlock });
+                        out.push({ id, cls: "asst", calls: 0 });
                         continue;
                     }
+                    let callOrdinal = 0;
                     for (const b of c) {
                         if (!isObj(b)) continue;
-                        if (b.type === "toolCall") calls += 1;
-                        if (b.type === "thinking" && typeof b.thinkingSignature === "string" && b.thinkingSignature.length > 0) hasSig = true;
+                        if (b.type === "toolCall") {
+                            calls += 1;
+                            pendingToolCalls.push({ id: b.id, ordinal: callOrdinal });
+                            callOrdinal += 1;
+                        }
                     }
+                    pendingOwner = id;
                 }
-                out.push({ id, cls: "asst", calls, hasSig });
+                out.push({ id, cls: "asst", calls });
             } else if (msg.role === "toolResult") {
                 // The converter always emits a tool element (empty output
                 // rides as "(no tool output)"), so the candidate exists even
@@ -195,19 +264,23 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
                 const tc = typeof msg.toolCallId === "string" && msg.toolCallId.length > 0
                     ? msg.toolCallId
                     : null;
+                if (tc !== null) fulfilledToolCallIds.add(tc); // pi :171 — the call is answered
                 if (tc === null) out.push({ id: null, cls: "toolres" });
                 else out.push({ id, cls: "toolres" });
             }
             // any other role: no wire element
         } else if (type === "custom_message") {
+            flushSyntheticToolResults();
             out.push({ id, cls: "user" });
         } else if (type === "branch_summary") {
-            if (typeof e.summary === "string" && e.summary.length > 0) out.push({ id, cls: "user" });
+            if (typeof e.summary === "string" && e.summary.length > 0) { flushSyntheticToolResults(); out.push({ id, cls: "user" }); }
         } else if (type === "compaction") {
+            flushSyntheticToolResults();
             out.push({ id, cls: "user" });
         }
         // all other entry types: no wire message — skip silently
     }
+    flushSyntheticToolResults(); // pi :184 — the branch ends with orphaned calls
     return out;
 }
 
@@ -216,7 +289,9 @@ type SlotSpec =
     | { kind: "ps" } // leading system/developer → synthetic bili-ps-N slot
     | { kind: "skip" } // no journal source → null slot → bail
     | { kind: "fc" } // responses function_call item: the CALLS of the owning assistant entry
-    | { kind: "norm"; cls: CandidateCls; k: number; needSig?: boolean }; // consume k candidates, stamp k slots
+    | { kind: "srv" } // server-side opaque item (web_search_call, …) → derived stable id, no journal source
+    | { kind: "inj" } // injected <system-reminder> user item: consume a user candidate when one sits at the walk head (durable carrier), else a derived stable id (wire-only injection — the dsh runtime-context case); never bails
+    | { kind: "norm"; cls: CandidateCls; k: number }; // consume k candidates, stamp k slots
 
 /** #8098 core walk: one pass over the wire elements, consuming the
  *  positional candidate pool. Returns the per-element id array (K-part
@@ -240,6 +315,7 @@ function walkSlots(
     opts?: { elementAligned?: boolean },
 ): string[] | undefined {
     const slots: (string | null)[] = [];
+    const srvCounts = new Map<string, number>(); // #IR-CB: disambiguate byte-identical opaque items
     let p = 0;
     let fcBudget = 0;
     let fcOwnerId: string | null = null;
@@ -247,6 +323,39 @@ function walkSlots(
         const spec = classify(wire[i], i);
         if (spec.kind === "ps") {
             slots.push(`bili-ps-${i}`);
+            continue;
+        }
+        if (spec.kind === "srv") {
+            // #IR-CB: server-side opaque item — no journal source, but a real
+            // wire element the envelope must cover 1:1. Stamp a derived stable
+            // id (NOT null) so the turn does not bail. The `-N` suffix keeps two
+            // byte-identical items distinct (coreAlignEnvelopeIds refuses
+            // duplicates); occurrence order is stable on an append-only wire.
+            const base = serverItemWireId(wire[i]);
+            const n = srvCounts.get(base) ?? 0;
+            srvCounts.set(base, n + 1);
+            slots.push(n === 0 ? base : `${base}-${n}`);
+            continue;
+        }
+        if (spec.kind === "inj") {
+            // Injected <system-reminder> user item. A DURABLE carrier (skill-catalog
+            // #2419 / instruction-baseline #2447) IS a store message, so a user
+            // candidate sits at the walk head — consume it. A WIRE-ONLY injection
+            // (the dsh runtime-context snapshot, absent from options.messages) has no
+            // candidate: stamp a derived stable id instead of bailing, or the whole
+            // turn degrades to h_ and the #8452 egress gate rejects it. Candidate-aware
+            // on purpose — a blind srv would leave a durable carrier's candidate
+            // unconsumed and trip the leftover bail below.
+            if (p < cands.length && cands[p].cls === "user") {
+                slots.push(cands[p].id);
+                p += 1;
+                fcBudget = 0;
+            } else {
+                const base = serverItemWireId(wire[i]);
+                const n = srvCounts.get(base) ?? 0;
+                srvCounts.set(base, n + 1);
+                slots.push(n === 0 ? base : `${base}-${n}`);
+            }
             continue;
         }
         if (spec.kind === "skip") {
@@ -270,7 +379,7 @@ function walkSlots(
         }
         if (spec.k === 1) {
             const c = p < cands.length ? cands[p] : undefined;
-            if (c !== undefined && c.cls === spec.cls && (!spec.needSig || c.hasSig === true)) {
+            if (c !== undefined && c.cls === spec.cls) {
                 slots.push(c.id);
                 fcBudget = spec.cls === "asst" ? Math.max(0, (c.calls ?? 0)) : 0;
                 fcOwnerId = spec.cls === "asst" ? c.id : fcOwnerId;
@@ -316,7 +425,14 @@ function walkSlots(
     // A candidate the wire cannot explain is a journal entry that produced
     // no wire element — structural drift, refuse (the old all-or-nothing
     // contract; a residual misalignment must be loud, never re-aligned).
-    if (p < cands.length) return undefined;
+    // Synthetic toolres candidates (the #8452-restart orphaned-toolCall
+    // mirror) are DERIVED, not journal entries: the openai chat wire carries
+    // inline tool_calls with no separate tool element, so they go unconsumed
+    // there by design and must not trigger the bail. The pi/responses/
+    // anthropic wires DO carry the synthesized tool element, so the candidate
+    // is consumed positionally and never reaches this check. Only a REAL
+    // (non-synthetic) leftover candidate is structural drift.
+    if (p < cands.length && cands.slice(p).some((c) => !c.synthetic)) return undefined;
     return slots as string[];
 }
 
@@ -419,10 +535,35 @@ export function laneMsgIdsForOpenAiWire(wire: unknown, branch: unknown): string[
  *  per text block + one function_call item per toolCall block + one
  *  reasoning item per signed thinking block): the call items ride on the
  *  owning entry's id via the walk's fc budget (walkSlots), tool outputs
- *  consume toolres candidates, and a reasoning item stamps the entry that
- *  carries the thinking signature (`hasSig` — structural, not bytes).
- *  local_shell_call / file_search_call and other server-side items have
- *  no journal source → bail. */
+ *  consume toolres candidates, and a reasoning item pairs positionally with
+ *  the assistant entry that owns its thinking (no signature check — the old
+ *  one false-positived on models emitting unsigned thinking, #8552
+ *  follow-up). local_shell_call / file_search_call and other server-side
+ *  items have no journal source → bail. */
+/** Extract the text content of a responses-wire message item (content as a
+ *  string, or an array of parts carrying `text`). Used ONLY to recognise an
+ *  injected <system-reminder> frame — never for pairing (pairing stays
+ *  structural/positional). */
+function wireItemText(it: Record<string, unknown>): string {
+    const c = it.content;
+    if (typeof c === "string") return c;
+    if (Array.isArray(c)) {
+        let out = "";
+        for (const part of c) if (isObj(part) && typeof part.text === "string") out += part.text;
+        return out;
+    }
+    return "";
+}
+
+/** True when a user-role message item OPENS the injected <system-reminder>
+ *  frame (dsh runtime-context / skill-catalog / instruction-baseline). These
+ *  ride the wire as user items but are injected context, not necessarily
+ *  conversation messages — the resolver must not hard-require a store
+ *  candidate for them. Mirrors durable-message-guards.ts opensSystemReminderFrame. */
+function isInjectedSystemReminderItem(it: Record<string, unknown>): boolean {
+    return wireItemText(it).trimStart().startsWith("<system-reminder>");
+}
+
 export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): string[] | undefined {
     if (!Array.isArray(input) || input.length === 0) return undefined;
     // #8098 (T1 review finding 6): non-object items are structurally
@@ -437,7 +578,17 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
     const items = input as Record<string, unknown>[];
     const classify = (it: Record<string, unknown>, i: number): SlotSpec => {
         const type = it.type;
-        if (type === "message") {
+        // #8453: the OpenAI Responses API — and the OpenAI SDK dsh drives — also
+        // accepts shorthand message items `{role, content}` carrying no `type`.
+        // Only message items ever bear `role` (function_call / reasoning / tool
+        // items are type-tagged), so a role-bearing item without a type IS a
+        // message: treat it as one, or pairing bails to undefined and the whole
+        // turn degrades to h_ (which the #8452 egress gate then rejects). The IC
+        // resolver (laneMsgIdsForOpenAiWire) keys on role and never had this gap;
+        // the responses resolver did — dsh's IR cells hit it the moment egress
+        // flipped on by default.
+        const isMessage = type === "message" || (type === undefined && typeof it.role === "string");
+        if (isMessage) {
             const role = it.role;
             if (isSysdevRole(role)) {
                 let lead = true;
@@ -450,7 +601,13 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
                 }
                 return lead ? { kind: "ps" } : { kind: "skip" };
             }
-            if (role === "user") return { kind: "norm", cls: "user", k: 1 };
+            if (role === "user") {
+                // Injected <system-reminder> user item (runtime-context /
+                // skill-catalog / instruction-baseline): candidate-aware "inj"
+                // slot, so a wire-only injection never bails the turn to h_.
+                if (isInjectedSystemReminderItem(it)) return { kind: "inj" };
+                return { kind: "norm", cls: "user", k: 1 };
+            }
             if (role === "assistant") return { kind: "norm", cls: "asst", k: 1 };
             return { kind: "skip" };
         }
@@ -458,12 +615,33 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
         if (type === "function_call_output" || type === "custom_tool_call_output") {
             return { kind: "norm", cls: "toolres", k: 1 };
         }
-        // needSig: the reasoning item may only ride on an entry that
-        // actually carries the thinking signature — a reasoning item with
-        // no signed thinking in the journal means the wire was not produced
-        // from this branch (drift). Structural fact, never bytes.
-        if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1, needSig: true };
-        return { kind: "skip" }; // local_shell_call, file_search_call, …
+        // reasoning rides the assistant entry that owns its thinking. The old
+        // needSig gate demanded a *signed* thinking block — a drift check that
+        // false-positives on models emitting UNSIGNED thinking (qwen4-35b-a3b):
+        // the wire carries a reasoning item while the journal entry carries no
+        // signature, the slot bails to null, the whole turn degrades to h_ and
+        // the #8452 egress gate rejects it (the dsh-responses red). Drop the
+        // signature requirement — the positional asst candidate IS the thinking's
+        // owner; signed models match identically.
+        if (type === "reasoning") return { kind: "norm", cls: "asst", k: 1 };
+        // #IR-CB: server-side opaque items — no journal source, but real wire
+        // elements the envelope must cover 1:1. Bail-on-them degraded the whole
+        // turn to h_ (the #8452 gate then rejects, and the next turn's anchor
+        // fails). Mirror the kernel's opaque-item case list
+        // (kernel/src/wire/responses.ts:554-560) and stamp a derived stable id
+        // via the "srv" slot instead of bailing.
+        if (
+            type === "computer_call" ||
+            type === "computer_call_output" ||
+            type === "file_search_call" ||
+            type === "web_search_call" ||
+            type === "image_generation_call" ||
+            type === "code_interpreter_call" ||
+            type === "mcp_call"
+        ) {
+            return { kind: "srv" };
+        }
+        return { kind: "skip" }; // unknown item type → structural drift, bail (unchanged)
     };
     return walkSlots(items, cands, classify);
 }
@@ -516,6 +694,16 @@ export function coreAlignEnvelopeIds(
     }
     const elementAligned = wireAligned.slice(lead);
     if (elementAligned.length === 0) return undefined;
+    // Format floor — NOT a content/role proof, so it stays under the
+    // strip-the-proof directive. An envelope entry id must be unique: the
+    // server's validateMsgIds rejects a duplicate and the envelope has no
+    // legacy escape, so a duplicate-bearing envelope is a guaranteed 400 loop
+    // that bricks the session. The responses walker stamps an assistant's id
+    // onto every function_call item it owns (#8558 review blocker), so
+    // duplicates are a real shape, not a hypothetical — refuse the pair here
+    // and let the turn ride server-issued identity instead. Same class as the
+    // empty-id bail in zipWireEntries: a wire-format precondition, not a
+    // judgment about whether an id is "correct".
     if (new Set(elementAligned).size !== elementAligned.length) return undefined;
     return elementAligned;
 }

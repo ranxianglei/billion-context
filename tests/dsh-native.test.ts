@@ -10,6 +10,7 @@ import { nativeInterceptInstalled, _resetForTest as _resetFetchInterceptForTest,
 import { nativeWebSocketInterceptInstalled, _resetForTest as _resetWsInterceptForTest } from "../src/agent/native-ws-intercept.ts";
 import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
 import { isDshCompactionActive, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
+import { configureSessionGate, writeSessionGate } from "../src/agent/dsh-session-gate.ts";
 import { once } from "node:events";
 import { startServer } from "../src/server.ts";
 import { defaultConfig } from "acp-kernel";
@@ -173,6 +174,41 @@ test("planNativeDsh: kill-switches > attach > spawn precedence (#941)", () => {
     assert.deepEqual(planNativeDsh({ BILI_NATIVE_DSH: "0", BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), { mode: "off" });
 });
 
+test("planNativeDsh: BILI_DSH_INLINE opts into the in-process lane (#3278 parity)", () => {
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1" }), { mode: "inline" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "true" }), { mode: "inline" });
+    // an explicit inline request outranks an announced attach target
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1", BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787/" }), { mode: "inline" });
+    // off spellings keep today's attach/spawn ladder
+    for (const off of ["0", "false", "no", "off", " OFF "]) {
+        assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: off }), { mode: "spawn" });
+        assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: off, BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    }
+    // kill-switches outrank inline; a blank value is not an opt-in
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1", BILI_NATIVE_DSH: "0" }), { mode: "off" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1", BILLION_CONTEXT_PLUGIN: "0" }), { mode: "off" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "   " }), { mode: "spawn" });
+});
+
+test("planNativeDsh: dsh.inline config-file key resolves env > file (#9179)", () => {
+    // the file key alone opts in (env absent)
+    assert.deepEqual(planNativeDsh({}, true), { mode: "inline" });
+    // an explicit inline file choice beats an announced attach target
+    assert.deepEqual(planNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787/" }, true), { mode: "inline" });
+    // env off beats the file key — keeps today's attach/spawn ladder
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "0" }, true), { mode: "spawn" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "off", BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }, true), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    // env on beats a file false
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1" }, false), { mode: "inline" });
+    // file false / unset fall through to the attach/spawn ladder
+    assert.deepEqual(planNativeDsh({}, false), { mode: "spawn" });
+    assert.deepEqual(planNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }, false), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    // fileInline defaults to undefined — callers that pass only env are unchanged
+    assert.deepEqual(planNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    // kill-switches outrank the file key too
+    assert.deepEqual(planNativeDsh({ BILI_NATIVE_DSH: "0" }, true), { mode: "off" });
+});
+
 test("shouldBootstrapNativeDsh: spawn-gated by env shape", () => {
     assert.equal(shouldBootstrapNativeDsh({}), true);
     assert.equal(shouldBootstrapNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), false);
@@ -281,6 +317,9 @@ function channelRunner(home: string, calls: string[][]): { sync: (p: DshPlan) =>
 }
 
 async function withEnv<T>(env: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
+    // A machine-level BILI_DSH_INLINE=1 must not flip these attach/spawn
+    // scenarios into the inline arm: neutralized unless the case sets it.
+    if (!Object.prototype.hasOwnProperty.call(env, 'BILI_DSH_INLINE')) env = { ...env, BILI_DSH_INLINE: undefined };
     const saved: Record<string, string | undefined> = {};
     for (const k of Object.keys(env)) {
         saved[k] = process.env[k];
@@ -1551,6 +1590,171 @@ test("apply() runtime-info (#1942): binds resolveModelInfo to its service receiv
     }
 });
 
+// #5841: the FIRST request of a fresh process must carry the host window, not
+// race the async resolveModelInfo. headersFor is synchronous (the fetch path
+// consults it without awaiting) and used to fire refreshModelInfo itself, then
+// stamp from a still-empty cache — so a fresh session sent its whole history
+// unfolded and overflowed the host's real window (dsh reports 16K; bili sized
+// against its configured 262K → CONTEXT_WINDOW_EXCEEDED). beforeSend now awaits
+// the resolve (bounded) in the pre-send slot, so headersFor finds a warm cache
+// on the very first request. The single synchronous headersFor below — no
+// waitFor loop — is the regression pin: a waitFor would let the async resolve
+// land and stamp even WITHOUT the fix, hiding the bug.
+test("beforeSend (#5841): warms the model-window cache so the FIRST synchronous headersFor stamps the host window", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-5841-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            // The session routes to a DIFFERENT model than the global default, so
+            // the boot-time inject (no session yet) resolves the global model and
+            // never warms the session model's cache entry — cache[session] stays
+            // cold until beforeSend warms it.
+            ctx.setModelServices(
+                {
+                    resolveModelInfo: async (_provider, model) =>
+                        model === "swift-local"
+                            ? { context: { contextWindow: 16384 }, defaultMaxTokens: 4096 }
+                            : { context: { contextWindow: 262144 }, defaultMaxTokens: 8192 },
+                },
+                { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
+            );
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (5841)");
+            await _stateToolsReadyForTest();
+            ctx.setInitiator({
+                session: { id: "session-5841", requestHeader: () => ({ config: { provider: "local", model: "swift-local" } }) },
+            });
+            const beforeSend = _stateBeforeSendForTest();
+            const headersFor = _stateHeadersForTest();
+            assert.ok(beforeSend !== undefined && headersFor !== undefined, "beforeSend + headersFor installed");
+            const url = "http://example.test/v1/chat/completions";
+            const init: RequestInit = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "swift-local", messages: [{ role: "user", content: "hi" }] }) };
+            // The awaited pre-send slot must warm the cache BEFORE the request leaves...
+            await beforeSend(url, init);
+            // ...so ONE synchronous headersFor read (no waitFor — that would mask
+            // the bug by giving the async resolve time to land) finds it warm.
+            const headers = headersFor(url);
+            assert.equal(headers?.["x-bili-plugin-context-window"], "16384", "the first request stamps the host window (#5841)");
+            assert.equal(headers?.["x-bili-plugin-model"], "swift-local");
+            assert.equal(headers?.["x-bili-plugin-max-output"], "4096");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+// #5841 (negative direction, gate discipline #3617): a resolve that FAILS must
+// not hang or throw out of the pre-send slot — the warm-up is bounded, so the
+// request proceeds degraded (model id kept from the failure-shaped cache, no
+// window) exactly like the pre-fix behavior, instead of stalling dispatch.
+test("beforeSend (#5841): a failing window resolve degrades gracefully — no hang, no throw, request proceeds windowless", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-5841-fail-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            ctx.setModelServices(
+                {
+                    resolveModelInfo: async (_provider, model) => {
+                        if (model === "swift-local") throw new Error("host llm catalog unavailable");
+                        return { context: { contextWindow: 262144 } };
+                    },
+                },
+                { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
+            );
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (5841-fail)");
+            await _stateToolsReadyForTest();
+            ctx.setInitiator({
+                session: { id: "session-5841-fail", requestHeader: () => ({ config: { provider: "local", model: "swift-local" } }) },
+            });
+            const beforeSend = _stateBeforeSendForTest();
+            const headersFor = _stateHeadersForTest();
+            assert.ok(beforeSend !== undefined && headersFor !== undefined, "beforeSend + headersFor installed");
+            const url = "http://example.test/v1/chat/completions";
+            const init: RequestInit = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "swift-local", messages: [{ role: "user", content: "hi" }] }) };
+            // must not throw, must not hang (the bounded warm-up absorbs the failure)
+            await beforeSend(url, init);
+            const headers = headersFor(url);
+            // the model id is still stamped (the failure-shaped cache keeps it),
+            // but no window — the request proceeds and the proxy sizes against configured
+            assert.equal(headers?.["x-bili-plugin-model"], "swift-local");
+            assert.equal(headers?.["x-bili-plugin-context-window"], undefined, "a failed resolve stamps no window");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+// #5841 (boot-race direction, gate discipline #3617 — positive): the host's
+// resolveModelInfo can fail on the FIRST call of a fresh process while its
+// model catalog is still loading (#1812 named exactly this race). The #1812
+// cooldown-retry only re-resolves AFTER the cooldown elapses (30s in prod),
+// which outlives a single request turn — so a resumed session whose first
+// (only) request is the one that must NOT send un-folded history went out
+// windowless, bili sized against its configured window, and the host's pi-ai
+// layer rejected the overflow. The awaited pre-send warm must RETRY the resolve
+// inside its own budget so the very first request still stamps the window.
+test("beforeSend (#5841): a transient first-resolve failure (catalog boot race) is retried — the FIRST request still stamps the window", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-5841-boot-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            // The session model's resolve throws ONCE (catalog still loading at
+            // process boot) then succeeds — the transient shape a resumed
+            // session hits. The global default resolves cleanly so the boot-time
+            // inject never touches this counter.
+            let swiftAttempts = 0;
+            ctx.setModelServices(
+                {
+                    resolveModelInfo: async (_provider, model) => {
+                        if (model === "swift-local") {
+                            swiftAttempts += 1;
+                            if (swiftAttempts === 1) throw new Error("host llm catalog still loading");
+                            return { context: { contextWindow: 16384 }, defaultMaxTokens: 4096 };
+                        }
+                        return { context: { contextWindow: 262144 }, defaultMaxTokens: 8192 };
+                    },
+                },
+                { currentSelection: () => ({ provider: "deepseek", model: "global-default" }) },
+            );
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration (5841-boot)");
+            await _stateToolsReadyForTest();
+            ctx.setInitiator({
+                session: { id: "session-5841-boot", requestHeader: () => ({ config: { provider: "local", model: "swift-local" } }) },
+            });
+            const beforeSend = _stateBeforeSendForTest();
+            const headersFor = _stateHeadersForTest();
+            assert.ok(beforeSend !== undefined && headersFor !== undefined, "beforeSend + headersFor installed");
+            const url = "http://example.test/v1/chat/completions";
+            const init: RequestInit = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "swift-local", messages: [{ role: "user", content: "hi" }] }) };
+            // The awaited pre-send warm must retry past the failed first resolve...
+            await beforeSend(url, init);
+            // ...so ONE synchronous headersFor read finds the window warm on the
+            // very first request (no waitFor — that would mask the bug).
+            const headers = headersFor(url);
+            assert.ok(swiftAttempts >= 2, `the warm must retry past the failed first resolve (attempts=${swiftAttempts})`);
+            assert.equal(headers?.["x-bili-plugin-context-window"], "16384", "the first request stamps the host window after a transient resolve failure (#5841)");
+            assert.equal(headers?.["x-bili-plugin-model"], "swift-local");
+            assert.equal(headers?.["x-bili-plugin-max-output"], "4096");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
 // #2381: the stamped model/window must follow the SESSION's actual routing,
 // not the host's GLOBAL default selection. Pre-fix, a session on a non-default
 // model stamped the default model's name + window; the proxy's exact-match
@@ -1956,6 +2160,57 @@ test("#1117 apply() installs takeoverGate keyed on currentInitiator attribution"
             assert.equal(await rawNoneGate, false);
             // attributed (the host's own agent chain) → claimed
             ctx.setInitiator({ session: { id: "s1117" } });
+            assert.equal(gate("https://api.anthropic.com/v1/messages"), true);
+        });
+    } finally {
+        proxy.close();
+        rmrf(stateHome);
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+test("#9180: an opted-out session's attributed dispatch is NOT claimed (server-backed per-session gate)", async () => {
+    const proxy = await startMockProxy([]);
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-gate-state-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-gate-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, XDG_STATE_HOME: stateHome }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "initial attach tool registration");
+            // Point the plugin-side gate cache at a stubbed server answer —
+            // the real store lives server-side; the plugin relays over the
+            // engine's HTTP surface (configureSessionGate's getBase).
+            let serverEnabled = false;
+            configureSessionGate({
+                getBase: () => proxy.origin,
+                fetchImpl: (async (url: string, init?: RequestInit) => {
+                    const sid = new URL(String(url), "http://gate.test").searchParams.get("sessionId") ?? "";
+                    const enabled = init?.method === "POST" && typeof init.body === "string"
+                        ? (JSON.parse(init.body) as { enabled?: unknown }).enabled === true
+                        : serverEnabled;
+                    return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: sid, enabled }) } as unknown as Response;
+                }) as unknown as typeof fetch,
+            });
+            const gate = _stateTakeoverGateForTest();
+            assert.ok(gate !== undefined, "takeoverGate installed");
+            ctx.setInitiator({ session: { id: "s-gate-off" } });
+            // First sight fails open (the historical default) while the cache
+            // revalidates; once the server's "off" lands, the attributed
+            // dispatch is NOT claimed => DIRECT, uncompressed.
+            assert.equal(gate("https://api.anthropic.com/v1/messages"), true);
+            const deadline = Date.now() + 5000;
+            let verdict: unknown;
+            do {
+                verdict = gate("https://api.anthropic.com/v1/messages");
+                if (verdict === false) break;
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            } while (Date.now() < deadline);
+            assert.equal(verdict, false, "the opted-out session stops being claimed once the server answer lands");
+            // The write path flips it back immediately — synchronous, no wait.
+            await writeSessionGate("s-gate-off", true);
             assert.equal(gate("https://api.anthropic.com/v1/messages"), true);
         });
     } finally {

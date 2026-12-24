@@ -43,7 +43,7 @@ import { type RawStripCounts, stripRawStage } from "../marker/engine.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "../incremental-lane.js";
 import { watermarkGateAllowed } from "./lane-decisions.js";
 import { scanMessagesSpans, type RawSpan } from "./fastpath-scan.js";
-import type { EgressViewRow } from "../storage/egress-state.js";
+import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
 export const PF_COUNT_HEADER = "x-bili-pf-count";
@@ -168,7 +168,7 @@ export interface FastpathHit {
     readonly markerCounts: RawStripCounts;
 }
 
-export interface FastpathOutcome {
+interface FastpathOutcome {
     readonly hit: FastpathHit | null;
     /** Measured T whenever the structural scan succeeded (stampable regardless of verdict). */
     readonly measuredT: number | undefined;
@@ -213,9 +213,6 @@ function parseTailIds(raw: string): string[] | null {
 
 /** Test-only accessor (#5826 review): pins tests/msgid-rule-parity.test.ts.
  *  Production callers use parseTailIds directly. */
-/** #7064 §8: the INCREMENTAL pin (stage0) parses the same header it pins
- *  from — one parser, one rule, parity-pinned via _parseTailIdsForTest. */
-export function parseTailIdsForPin(raw: string): string[] | null { return parseTailIds(raw); }
 export function _parseTailIdsForTest(raw: string): string[] | null { return parseTailIds(raw); }
 
 function readSaved(sessionId: string): PFSavedState | null {
@@ -460,7 +457,7 @@ export function evaluateWatermarkFastpath(
  *    through untouched.
  *  - wireIndex += k — exactly the index the legacy full-body parse stamped.
  */
-function rekeyWindowCores(
+export function rekeyWindowCores(
     cores: readonly CoreMessage[],
     k: number,
     prefix: readonly CoreMessage[],
@@ -476,9 +473,18 @@ function rekeyWindowCores(
         const n = counts.get(base) ?? 0;
         counts.set(base, n + 1);
         const wi = (c as { wireIndex?: number }).wireIndex;
+        // #9021: an ID-LESS row (base === "") must stay ID-LESS. Minting a
+        // positional "_N" suffix here (e.g. "_1") leaks a HOST-LOCAL placeholder
+        // past ingress: withServerRowId only rewrites "", h_ and acp_flow ids, so
+        // "_1" survives into the kernel, where assignRefs keys the ref map BY ID
+        // and REUSES m00006 for every later "_1" across turns — two different
+        // tool results (call_t2 vs call_t4) then bind the SAME ledger row (rid 6)
+        // and the armed U-gate faults. Leaving base==="" empty lets ingress stamp
+        // a fresh, unique r<rid> per row (the egress plane's numbering authority).
+        // Non-empty bases (content-hash clusters) keep the _N disambiguation.
         out.push({
             ...c,
-            id: n === 0 ? base : `${base}_${n}`,
+            id: base === "" ? "" : (n === 0 ? base : `${base}_${n}`),
             ...(wi !== undefined ? { wireIndex: wi + k } : {}),
         } as CoreMessage);
     }
@@ -730,7 +736,9 @@ export function evaluateDeltaResend(
     let viewRows: EgressViewRow[];
     try {
         viewRows = st.egressStateView(session.id);
-    } catch {
+    } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         return reanchor("flow-corrupt");
     }
     const prefixCores = rebuildCoreFromLog(viewRows);

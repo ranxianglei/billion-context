@@ -34,6 +34,10 @@ process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-watermark-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// ingest watermark handoff / delta ingest (#3133/#3285), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 function tmpdir(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -611,8 +615,8 @@ test("watermark: v4 database migrates to v12 additively; newer user_version no-o
         const raw = new DatabaseSync(dbPath);
         raw.exec(v4Ddl);
         raw.prepare(
-            "INSERT INTO sessions (session_id, created_at, updated_at, next_block_id, next_run_id, meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ).run("v4-sess", 1000, 2000, 1, 1, "{}", "{}", "{}", "{}", '{"pluginSnapshotSeqs":null,"tailSeqs":[0],"tailFolded":false}', null);
+            "INSERT INTO sessions (session_id, created_at, updated_at, next_block_id, next_run_id, meta_json, stats_json, metadata_json, kstate_json, tail_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run("v4-sess", 1000, 2000, 1, 1, "{}", "{}", "{}", "{}", '{"pluginSnapshotSeqs":null,"tailSeqs":[0],"tailFolded":false}');
         raw.prepare("INSERT INTO content (hash, byte_len, refcount, bytes) VALUES (?, ?, 1, ?)").run("c0", Buffer.byteLength(JSON.stringify(msg(0))), Buffer.from(JSON.stringify(msg(0)), "utf8"));
         raw.prepare("INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash) VALUES (?, 0, ?, NULL, NULL, 'user', 'message', ?)").run("v4-sess", msg(0).id, "c0");
         raw.exec("PRAGMA user_version = 4");

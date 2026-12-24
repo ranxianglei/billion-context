@@ -23,7 +23,7 @@ import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
 
 const LT = "\x3c";
 const GT = ">";
-const TAG = (ref: string, tokens = 177) => `${LT}acp tokens="${tokens}" type="text">${ref}${LT}/acp>`;
+const TAG = (ref: string, tokens = 177) => `${LT}acp dir="req" tokens="${tokens}" type="text">${ref}${LT}/acp>`;
 
 // The production hybrid emission (opencode session ses_efe4cfcbdffe,
 // 2026-10-03): the absorb tool call written as chat-template text in the
@@ -47,8 +47,8 @@ function makeCtx(id: string): {
         session: {
             id,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-            pendingRetrievals: [],
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
+
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -271,7 +271,7 @@ test("streaming: armed flush settles the post-span rest instead of dropping it (
         // dangling lt at EOF: released by the truncate branches' residue.
         [EMISSION + ` ${LT}`, ` ${LT}`],
         // truncated attrs-bearing open: tail is tag content, dropped counted.
-        [EMISSION + ` ${LT}acp tokens="2"`, ` `],
+        [EMISSION + ` ${LT}acp dir="req" tokens="2"`, ` `],
     ];
     for (const [field, want] of runs) {
         const f = createTagEchoFilter(undefined, undefined, true);

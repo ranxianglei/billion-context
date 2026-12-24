@@ -14,7 +14,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { MSG_IDS_BODY_FIELD, incomingMsgIdsOf, validateMsgIds } from "../src/msgid-pin.js";
-import { collectRequestIds } from "../src/request-membership.js";
 import { PF_SLOT_UNKNOWN, pfCaptureIds, pfLearnStamp, pfRequestHeaders } from "../src/agent/pf-channel.js";
 import { ENVELOPE_MSG_IDS_FIELD, _hostMsgIdsOfForTest, _pfSlotIdsOfForTest } from "../src/agent/dsh-native.js";
 import { _screenMsgIdsForTest } from "../src/agent/incremental-client.js";
@@ -114,15 +113,6 @@ test("per-slot screening: bad slots ride ?, never poison neighbours (#5826 parit
     assert.deepEqual(_pfSlotIdsOfForTest(objForm([GOOD, "a b", GOOD2])), [GOOD, PF_SLOT_UNKNOWN, GOOD2], "pfSlotIdsOf mixed");
     assert.deepEqual(_pfSlotIdsOfForTest(objForm(["a b"])), [PF_SLOT_UNKNOWN], "pfSlotIdsOf all-bad still returns the slot list (channel decides absence)");
     // NOTE: duplicates DO travel here — dedupe lives in pfCaptureIds (asserted next).
-
-    // collectRequestIds (settlement evidence): LENOIENT by design — skips
-    // bad entries without voiding the rest (its ids never enter the identity
-    // space; worst case the needle misses one settle cycle, self-heals on
-    // the next main-scale resend). No control-char screening at all.
-    assert.deepEqual(collectRequestIds([GOOD, 42, "", RES, GOOD2, GOOD], []), [GOOD, GOOD2], "collectRequestIds skips bad, dedupes");
-    assert.deepEqual(collectRequestIds(["a b", CFC], []), ["a b", CFC], "collectRequestIds does NOT control-screen (intentional)");
-    assert.deepEqual(collectRequestIds(undefined, [{ toolCallId: "call_1" }, {}] as never[]), ["call_1"], "collectRequestIds falls back to resent toolCallIds");
-    assert.deepEqual(collectRequestIds([], []), [], "collectRequestIds all-absent");
 });
 
 let pfSidSeq = 0;

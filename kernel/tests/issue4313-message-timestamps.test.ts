@@ -91,7 +91,7 @@ test("pre-feature ids (already claimed, no stamp) keep byte-exact legacy tags", 
   });
   assert.match(
     result.messages[0]!.text!,
-    /^<acp tokens="\d+" type="text">m00001<\/acp>\nalpha$/,
+    /^<acp dir="req" tokens="\d+" type="text">m00001<\/acp>\nalpha$/,
     "no time attribute ever appears for un-stamped legacy ids",
   );
 });
@@ -107,7 +107,7 @@ test("explicit CoreMessage.ts beats minting and is recorded verbatim", () => {
   });
   assert.match(
     result.messages[0]!.text!,
-    new RegExp(`^<acp tokens="\\d+" type="text" time="${formatTagTime(T)}">m00001<\\/acp>\\nalpha$`),
+    new RegExp(`^<acp dir="req" tokens="\\d+" type="text" time="${formatTagTime(T)}">m00001<\\/acp>\\nalpha$`),
   );
   assert.equal(result.state.tsStamps?.["a"], T, "stored value wins over the wall clock");
 });
@@ -177,8 +177,8 @@ test("toggle: default core (no ports) renders zero time attributes and mints no 
     config: defaultConfig(100000),
     tokenCount: 100,
   });
-  assert.match(r1.messages[0]!.text!, /^<acp tokens="\d+" type="text">m00001<\/acp>\nalpha$/);
-  assert.match(r1.messages[1]!.text!, /^<acp tokens="\d+" type="text">m00002<\/acp>\nbeta$/);
+  assert.match(r1.messages[0]!.text!, /^<acp dir="req" tokens="\d+" type="text">m00001<\/acp>\nalpha$/);
+  assert.match(r1.messages[1]!.text!, /^<acp dir="req" tokens="\d+" type="text">m00002<\/acp>\nbeta$/);
   assert.equal(r1.state.tsStamps, undefined, "flag-off never touches tsStamps");
   // A later ON core over the SAME ids still mints (late enablement works).
   const on = createCore({ timestamps: true });
@@ -194,7 +194,7 @@ test("toggle: hydrated ts values stay invisible while the flag is off", () => {
   state.messageRefs = assignRefs([msg("a", "alpha")], { existing: state.messageRefs, nextIndex: 1 }).map;
   const withTs = [{ ...msg("a", "alpha"), ts: Date.UTC(2026, 8, 28, 7, 59, 9) }];
   const legacy = renderWithSnapshot(withTs, state, (t) => Math.ceil(t.length / 4));
-  assert.match(legacy.messages[0]!.text!, /^<acp tokens="\d+" type="text">m00001<\/acp>\nalpha$/);
+  assert.match(legacy.messages[0]!.text!, /^<acp dir="req" tokens="\d+" type="text">m00001<\/acp>\nalpha$/);
   // And the pipeline side: an off core must not backfill message.ts from a
   // carried stamp either.
   const core = createCore();
@@ -204,7 +204,7 @@ test("toggle: hydrated ts values stay invisible while the flag is off", () => {
     config: defaultConfig(100000),
     tokenCount: 10,
   });
-  assert.match(turn.messages[0]!.text!, /^<acp tokens="\d+" type="text"[^>]*>m00001<\/acp>/);
+  assert.match(turn.messages[0]!.text!, /^<acp dir="req" tokens="\d+" type="text"[^>]*>m00001<\/acp>/);
   assert.ok(!/\btime=/.test(turn.messages[0]!.text!), "no time attribute while off");
   assert.equal(turn.state.tsStamps, undefined);
 });

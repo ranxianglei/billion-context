@@ -9,9 +9,10 @@
  *   2. the reader prefers the inline bytes; a corrupted content row no longer
  *      breaks block reads; legacy rows (NULL inline) keep the content-table
  *      read;
- *   3. msgid coordinates: a session the egress flow recorded gets
- *      start_msgid/end_msgid = the covered ids' min/max position in the flow
- *      view; a session with no flow stays NULL;
+ *   3. the msgid coordinate lane is RETIRED (#9120): start_msgid/end_msgid
+ *      are no longer written for ANY session (the columns stay in the DDL
+ *      for old rows); block coverage is the kernel's multi-interval
+ *      coveredRanges inside payload_json;
  *   4. backfill + steady state: a legacy row re-stamps on the next ingest,
  *      after which the inline bytes win over the content table again.
  * Both directions asserted (#3617): inline bytes win AND the legacy
@@ -87,13 +88,11 @@ function ingestInput(sessionId: string, covered: string[]): IngestSessionInput {
             metadataJson: "{}",
             kstateJson: "{}",
             tailJson: "{}",
-            ccrJson: null,
         },
         messages: [],
         blocks: [blockRow(covered)],
         deadRefs: [],
         refs: [],
-        ccrEntries: [],
     };
 }
 
@@ -105,10 +104,7 @@ function opsFor(store: UnifiedStore): EgressOpLogStore {
     return {
         egressAppendTurn: (s, o, baseSeq, nowMs) => store.egressAppendTurn(s, o, baseSeq, nowMs),
         egressStateView: (s) => store.egressStateView(s),
-        egressStateViewAt: (s, x) => store.egressStateViewAt(s, x),
         egressStateMaxSeq: (s) => store.egressStateMaxSeq(s),
-        egressStateTruncateAfter: (s, x) => store.egressStateTruncateAfter(s, x),
-        egressFlowWalkBack: (s) => store.egressFlowWalkBack(s),
     };
 }
 
@@ -125,7 +121,6 @@ test("fresh db: base DDL carries the self-contained columns and the first fold l
         for (const want of ["summary_bytes", "start_msgid", "end_msgid"]) {
             assert.ok(names.has(want), `fresh blocks table must carry ${want}`);
         }
-        assert.ok(store.ingestSession(ingestInput("sess-fresh", ["h_msg1", "h_msg2"]), undefined, { completeLog: true }), "first fold ingest must apply");
         const row = blockRowRaw(db, "sess-fresh");
         assert.ok(row.summary_bytes !== null, "the folded block stores its summary bytes inline");
         assert.equal(Buffer.isBuffer(row.summary_bytes) ? row.summary_bytes.toString("utf8") : String(row.summary_bytes), SUMMARY_TEXT);
@@ -154,19 +149,23 @@ test("legacy row (NULL inline) keeps the content-table read", () => {
     } finally { close(); }
 });
 
-test("msgid coordinates: egress-recorded session gets the covered min/max id; no-flow session stays NULL", () => {
+test("the msgid coordinate lane is retired (#9120): start_msgid/end_msgid stay NULL for every session", () => {
     const { store, db, close } = openStore();
     try {
-        // session A: the flow recorded exactly the covered ids, in order.
+        // session A: the flow recorded exactly the covered ids, in order —
+        // pre-#9120 this session got start_msgid/end_msgid = the covered
+        // ids' min/max position in the flow view. The lane is gone: the
+        // columns stay NULL even WITH a recorded flow (no view read, no
+        // per-id resolution on save).
         const ops = opsFor(store);
         const M = (id: string, text: string) => ({ id, role: "user" as const, contentType: "text" as const, text });
         recordEgressTurn({ store: ops, sessionId: "sess-flow", prev: undefined, conversation: [M("h_msg1", "a"), M("h_msg2", "b"), M("h_msg3", "c")], systemText: "sys", nowMs: 1000 });
         assert.ok(store.ingestSession(ingestInput("sess-flow", ["h_msg1", "h_msg2", "h_msg3"]), undefined, { completeLog: true }));
         const flowRow = blockRowRaw(db, "sess-flow");
-        assert.equal(flowRow.start_msgid, "h_msg1");
-        assert.equal(flowRow.end_msgid, "h_msg3");
+        assert.ok(flowRow.start_msgid === null, "retired lane: start_msgid stays NULL even with a recorded flow");
+        assert.ok(flowRow.end_msgid === null, "retired lane: end_msgid stays NULL even with a recorded flow");
 
-        // session B: no flow at all — coordinates stay NULL.
+        // session B: no flow at all — same NULL shape.
         assert.ok(store.ingestSession(ingestInput("sess-noflow", ["h_msg1", "h_msg2"]), undefined, { completeLog: true }));
         const noflowRow = blockRowRaw(db, "sess-noflow");
         assert.ok(noflowRow.start_msgid === null, "no-flow session: start_msgid stays NULL");

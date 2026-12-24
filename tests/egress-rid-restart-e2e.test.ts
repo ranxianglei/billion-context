@@ -60,7 +60,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
-import { rebuildEgressKstateOverlay, egressBlockReplay, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
+import { rebuildEgressKstateOverlay, egressBlockView } from "../src/storage/egress-block.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-rid-restart-"));
@@ -101,12 +101,8 @@ const coldKernel = (st: EgressOpLogStore): KernelSim => {
     // the concrete store (UnifiedStore) carries the raw db handle; the
     // minimal EgressOpLogStore interface does not.
     const db = (st as unknown as { db: import("../src/storage/driver.js").SqliteDatabase }).db;
-    const row = db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(SID) as { mx: number };
-    const max = Number(row.mx) || 0;
-    const replay = max > 0
-        ? egressBlockReplay(db, SID, max)
-        : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
-    const overlay = rebuildEgressKstateOverlay(replay, st.egressStateView(SID)) as {
+    // #9143: the load source — materialized blocks + bounded residual point query.
+    const overlay = rebuildEgressKstateOverlay(egressBlockView(db, SID), st.egressStateView(SID)) as {
         messageRefs?: { byRaw: Record<string, string>; byRef: Record<string, string> };
     };
     // The kernel never persists its cursor: every turn derives
@@ -156,9 +152,10 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         if (db === null) db = openSqliteDatabase(path.join(dir, "sessions", "index.db")).db;
         return db;
     };
-    /** Owner acceptance: U never occurs unless a fold or an explicit
-     *  content edit — this test does neither per-turn, so the flow must
-     *  stay U-free at every checkpoint. */
+    /** Owner acceptance (2026-12-16 no-U ruling): a U row in egress_flow is
+     *  an ERROR — the only designed exception is the armed system cache-anchor
+     *  refresh. This test does no armed system updates per-turn, so the flow
+     *  must stay U-free at every checkpoint. */
     const assertNoU = (label: string) => {
         const u = (vd().prepare("SELECT op_seq FROM egress_flow WHERE session_id = ? AND row_type = 'U'").all(SID) as Array<{ op_seq: number }>).map((r) => r.op_seq);
         assert.equal(u.length, 0, `${label}: NO U ops (nothing was edited; folds emit D+I, never U) — got U at op_seq ${u.join(",")}`);
@@ -253,7 +250,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // The client lost its in-memory state and resends the FULL
         // conversation (no pf headers), now with a fresh message at the
         // tail. The prepare layer reads `prev` from the store — exactly
-        // like recordAuthorityTurn does.
+        // like the lane's record call does.
         const t3 = [...t2, M("u3", "after the client restarted")];
         let { rendered: r3 } = kernelTurn(st2, k2, t3);
         view = recordEgressTurn({
@@ -333,7 +330,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // FINAL: across the whole session — 5 turns, 2 server restarts,
         // 1 client restart, 1 fold — the flow contains NO U op at all.
         const allU = (vd().prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(SID) as { c: number }).c;
-        assert.equal(allU, 0, "whole session: zero U ops (owner acceptance: U only via compression/explicit edit — and folds emit D+I)");
+        assert.equal(allU, 0, "whole session: zero U ops (2026-12-16 no-U ruling: accepted rows are frozen in every mode — folds emit D+I, edits are dropped, never updated in place)");
     } finally {
         for (const s of openStores) s.closeQuietly();
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* keep on failure */ }

@@ -270,6 +270,21 @@ export const ONE_CALL_HINT =
 const ANTHROPIC_LANE_NOTE =
   "Write the summary ONLY as the `compress` tool's `content` argument. Never emit `<analysis>` or `<summary>` tags in your reply text — they are not parsed, and a reply without a tool call ends the turn.";
 
+/**
+ * #8432 turn-aligned mode: fold boundaries align to user turns, and
+ * turn-anchor user messages stay verbatim on the wire (oversized messages
+ * past the protection cap may still be folded — the note says so, #8434
+ * review: an absolute promise would be a phantom value the model can catch
+ * the system breaking). That changes the summary's job for user content —
+ * the words are already present and exact, so re-quoting or paraphrasing
+ * them inside a summary only risks a distorted copy being read back as the
+ * user's voice. This note tells the model to reference user messages by
+ * their mNNNNN ref instead of restating them.
+ * Rendered ONLY when decision.turnAligned is true (off = byte-identical).
+ */
+const TURN_ALIGNED_NOTE =
+  "Turn-aligned mode is ON: fold boundaries align to user turns, and turn-start user messages stay verbatim on the wire (oversized messages past the protection cap may still be folded). Do NOT quote or restate user words inside a summary — user messages are already present and exact; reference a user message by its mNNNNN ref instead. Restating the user risks a paraphrase being read back as their literal words.";
+
 export function renderNudgeText(
   decision: NudgeDecision,
   prompts: Prompts = defaultPrompts,
@@ -318,6 +333,7 @@ export function renderNudgeText(
         prompts.howToCompressRules,
         "",
         isT2 ? prompts.tier2DistillRules : prompts.tier3CondenseRules,
+        ...(decision.turnAligned === true ? ["", TURN_ALIGNED_NOTE] : []),
         ...(laneNote === null ? [] : ["", laneNote]),
       ]).join("\n"),
     };
@@ -340,6 +356,7 @@ export function renderNudgeText(
         ...(blockMapStr ? ["", blockMapStr] : []),
         "",
         ONE_CALL_HINT,
+        ...(decision.turnAligned === true ? ["", TURN_ALIGNED_NOTE] : []),
         ...(laneNote === null ? [] : ["", laneNote]),
       ]).join("\n"),
     };
@@ -359,6 +376,7 @@ export function renderNudgeText(
       ...(blockMapStr ? ["", blockMapStr] : []),
       "",
       `💡 If you compress, fold the ranges you keep in ONE call — ONE plain string holding every range, each block starting with its 'mNNNNN–mNNNNN topic' header line (a valid JSON string: \\" and \\n). Ranges the task still needs can wait — they reappear in later nudges.`,
+      ...(decision.turnAligned === true ? ["", TURN_ALIGNED_NOTE] : []),
       ...(laneNote === null ? [] : ["", laneNote]),
     ]).join("\n"),
   };

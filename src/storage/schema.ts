@@ -15,7 +15,7 @@ import { parseLegacyEnvelopeToWindow } from "../snapshot/identity.js";
  *
  * Phase 1 representation discipline ("verbatim fact + verified projection"):
  *  - blocks.payload_json / messages.content / sessions.{meta,stats,metadata,
- *    kstate,ccr}_json hold the VERBATIM serialized facts (exact bytes the
+ *    kstate}_json hold the VERBATIM serialized facts (exact bytes the
  *    legacy reader would parse back).
  *  - Every scalar column is a PROJECTION extracted from those facts for
  *    querying. The dry-run verifier asserts projection == fact, so the
@@ -26,7 +26,7 @@ import { parseLegacyEnvelopeToWindow } from "../snapshot/identity.js";
  * Deltas from the public design sketch, all documented in the PR:
  *  - dead_refs table: tombstones are ledger family (kernel state carries
  *    them; #2370) — the sketch omitted them.
- *  - sessions.meta_json/stats_json/metadata_json/kstate_json/ccr_json and
+ *  - sessions.meta_json/stats_json/metadata_json/kstate_json and
  *    blocks.payload_json: single-column carry for kernel internals and
  *    legacy bags. One column = the #2388 "cloner drops a field" bug class
  *    is structurally impossible; column-level normalization is deferred
@@ -72,8 +72,7 @@ import { parseLegacyEnvelopeToWindow } from "../snapshot/identity.js";
 //        compatibility as v5 (older build ignores, newer build ALTERs).
 //      - v11: FK child indexes on content.hash (#5539) — every column that
 //        REFERENCES content(hash) gains its own index: messages(content_hash),
-//        blocks(one_hash), blocks(summary_hash), ccr_entries(content_hash),
-//        message_media(media_hash), checkpoints(state_hash). With
+//        blocks(one_hash), blocks(summary_hash), message_media(media_hash), checkpoints(state_hash). With
 //        foreign_keys=ON, deleting a parent content row must prove no child
 //        row still references it; without an index on the child column
 //        SQLite full-scans the whole child table once PER deleted parent row.
@@ -183,6 +182,14 @@ const STORAGE_DDL_V1_CORE = `CREATE TABLE IF NOT EXISTS sessions (
     parent_session_id   TEXT,
     fork_point_seq      INTEGER,
     fork_egress_watermark INTEGER,
+    -- #8753 ①: the session's egress base — the rid of the last acked
+    -- non-system view element, written on every successful ack
+    -- (envelope.ts buildAck). Stored EXPLICITLY, not derived from
+    -- egress_state, so a future retract can re-point it at an earlier message
+    -- (the base is NOT "the last row" by definition). NULL = never acked
+    -- (pre-upgrade session, or no envelope ack yet) → the base-echo check
+    -- skips (nothing to check against).
+    egress_base_rid     INTEGER,
     protocol            TEXT,
     label               TEXT,
     title               TEXT,
@@ -199,7 +206,6 @@ const STORAGE_DDL_V1_CORE = `CREATE TABLE IF NOT EXISTS sessions (
     metadata_json       TEXT NOT NULL DEFAULT '{}',
     kstate_json         TEXT NOT NULL DEFAULT '{}',
     tail_json           TEXT NOT NULL DEFAULT '{}',
-    ccr_json            TEXT,
     last_ingested_seq   INTEGER,
     orphans_json        TEXT,
     r3_latched_at       INTEGER
@@ -316,18 +322,6 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     state_hash      TEXT NOT NULL REFERENCES content(hash)
 );
 
-CREATE TABLE IF NOT EXISTS ccr_entries (
-    session_id      TEXT NOT NULL,
-    ord             INTEGER NOT NULL,
-    ccr_key         TEXT NOT NULL,
-    content_hash    TEXT NOT NULL REFERENCES content(hash),
-    -- #6785 step 6: the ORIGINAL text behind entry.hash (byHash half of the
-    -- content store). NULL only on pre-step-6 rows — their full ccr_json
-    -- envelope still carries the text. See src/storage/slim.ts.
-    orig_hash       TEXT REFERENCES content(hash),
-    PRIMARY KEY (session_id, ord)
-);
-
 -- Identity index (#2960 R2.1): the (namespace, conversation_id) pair is the
 -- durable identity of a conversation; sessions.session_id is the row key it
 -- currently resolves to. While the v1 mapping is the identity (row key ==
@@ -372,11 +366,6 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, cr
 CREATE INDEX IF NOT EXISTS idx_messages_content_hash ON messages(content_hash);
 CREATE INDEX IF NOT EXISTS idx_blocks_one_hash ON blocks(one_hash);
 CREATE INDEX IF NOT EXISTS idx_blocks_summary_hash ON blocks(summary_hash);
-CREATE INDEX IF NOT EXISTS idx_ccr_entries_content_hash ON ccr_entries(content_hash);
--- #6785 step 6: orig_hash is the SECOND FK child column of content(hash) —
--- #5539's discipline applies to it too, or every parent delete full-scans
--- ccr_entries (MySQL twin: idx_ccr_entries_orig_hash).
-CREATE INDEX IF NOT EXISTS idx_ccr_entries_orig_hash ON ccr_entries(orig_hash);
 CREATE INDEX IF NOT EXISTS idx_message_media_media_hash ON message_media(media_hash);
 CREATE INDEX IF NOT EXISTS idx_checkpoints_state_hash ON checkpoints(state_hash);
 -- v9's refcount sweep index (#4796) rides the legacy group too, so an
@@ -444,7 +433,7 @@ CREATE INDEX IF NOT EXISTS idx_l1_ledger ON l1_world(ledger_id);
  *  accumulate in sessions.orphans_json — an ever-growing JSON blob re-merged
  *  and re-written on every save of the session. It is now ONE ROW PER BLOCK
  *  (immutable content; a refreshed view for the same id is an UPDATE), the
- *  same table-ization as #6325's kstate/ccr columns. The column becomes a
+ *  same table-ization as #6325's kstate column. The column becomes a
  *  one-time migration source (legacy rows move onto the table on first
  *  ingest, then the column is cleared). Probed separately (probe-first,
  *  no version bump). */
@@ -499,8 +488,9 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  / state.num / state.ref, flow.log_seq) and the old payload keys (num,
  *  ref) are GONE with no compatibility layer (owner ruling): the tables
  *  never shipped, a dev DB in the old shape is dropped and recreated below
- *  (the same one-step never-shipped rule), and the state rebuilds from the
- *  flow on demand. The state PK covers (session_id, rid); the msgid index
+ *  (the same one-step never-shipped rule), and the state is materialized
+ *  from the flow on every write (a serving read never rebuilds it). The
+ *  state PK covers (session_id, rid); the msgid index
  *  stays (the pin channel keys on it). The flow index serves +U targeting
  *  and -D endpoint resolution.
  *  Probe-first, no version bump (the tables never shipped). */
@@ -514,9 +504,25 @@ CREATE TABLE IF NOT EXISTS egress_state (
     op_seq INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL,
     type TEXT NOT NULL,
+    -- #8774: the row's SOURCE DIRECTION, decided at record time and never
+    -- inferred afterwards: 'req' = the client sent the row (its request
+    -- conversation), 'res' = the SERVER capture path generated the row (the
+    -- record-at-generation seam). The msgid "" sentinel no longer carries
+    -- this meaning implicitly — direction says it without any diff.
+    direction TEXT NOT NULL,
     role TEXT,
     ts INTEGER,
     sys_in TEXT,
+    -- #8949 (owner ruling): the BIRTH (I) op's payload, verbatim —
+    -- {after, tokens, type, role, ts, sysIn}. egress_state is the SNAPSHOT:
+    -- it must stay recoverable from the flow and drop nothing, so the op
+    -- metadata rides along UNFILTERED (copy the payload field, never pick
+    -- keys). The typed columns above track CURRENT values (a U edits
+    -- role/sys_in); this column preserves the BIRTH metadata — notably the
+    -- "after" anchor — that no typed column carries. Nullable at the schema
+    -- level ONLY so the integrity fixtures can plant orphan rows; every real
+    -- writer populates it (the rebuild path throws rather than store NULL).
+    payload TEXT,
     bytes TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, rid)
@@ -536,12 +542,19 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     -- never shipped, so old development databases drop+recreate without a
     -- migration.
     type TEXT,
+    -- #8774: source direction ('req'/'res'), mirroring egress_state.direction
+    -- on the ops that carry a single row's direction: I rows their birth
+    -- direction, U rows the target's (a U never changes direction). D rows
+    -- stay NULL — a delete RANGE may mix directions, and the direction
+    -- history lives on the rows' own I ops anyway.
+    direction TEXT,
     payload TEXT NOT NULL,
     bytes TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, op_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_egress_state_msgid ON egress_state (session_id, msgid);
+CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_type ON egress_flow (session_id, type);
@@ -552,9 +565,9 @@ CREATE INDEX IF NOT EXISTS idx_egress_flow_type ON egress_flow (session_id, type
 // forwarded request — inc_headers = client→bili as received, out_headers =
 // bili→upstream actually forwarded, resp_headers + status = upstream reply.
 // `ids` records the id channels observed (body biliMsgIds count, header
-// x-bili-pf-tail-ids, header x-bili-branch-ids, body x_bili_env identity via
-// Prepared.envDebug + its x-bili-ack reply header) — a SEPARATE plane from
-// the header JSON (a body field is not a header); never folded into headers.
+// x-bili-pf-tail-ids, header x-bili-branch-ids, and the x-bili-ack reply
+// header) — a SEPARATE plane from the header JSON (a body field is not a
+// header); never folded into headers.
 // Evidence table: NEVER pruned ("大了就大了").
 const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS egress_debug (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -616,6 +629,7 @@ CREATE TABLE IF NOT EXISTS egress_block_state (
     op_seq INTEGER NOT NULL,
     flow_op_seq INTEGER NOT NULL DEFAULT 0,
     payload TEXT NOT NULL,
+    kstate_json TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, block_id)
 );
@@ -628,8 +642,7 @@ CREATE TABLE IF NOT EXISTS egress_block_state (
  *  the legacy projection, neither of which exists for an egress-on session).
  *  Append-only like egress_flow: rows are NEVER deleted (the session-scope
  *  sweep only), op_seq dense per session, payload = the exact arguments the
- *  in-memory ledger consumed. REBUILD BY REPLAY (same discipline as
- *  egressStateAt): rows are replayed through recordCacheSample /
+ *  in-memory ledger consumed. REBUILD BY REPLAY: rows are replayed through recordCacheSample /
  *  recordCacheFolds in order; replay must reproduce the ledger field-for-
  *  field (golden-tested) — a failed replay is session-level damage on the
  *  existing ladder, never a fuzzy merge. The MATIALIZED summary is a
@@ -718,7 +731,7 @@ export function migrateSchema(db: {
     // open must recreate the WHOLE missing group in one pass. The probe
     // asks for every table of the group; one exec converges any partial
     // state too (pure CREATE IF NOT EXISTS, #5874 discipline).
-    const hasAllLegacyTables = ["content", "messages", "blocks", "dead_refs", "refs", "checkpoints", "ccr_entries", "conversations", "message_media"].every(
+    const hasAllLegacyTables = ["content", "messages", "blocks", "dead_refs", "refs", "checkpoints", "conversations", "message_media"].every(
         (name) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined,
     );
     if (legacy && !hasAllLegacyTables) db.exec(STORAGE_DDL_V1_LEGACY);
@@ -798,8 +811,15 @@ export function migrateSchema(db: {
     // 2026-12-06 (#8351): egress_flow.type records the content-type of every
     // I/U/D operation. This table also never shipped, so a development table
     // without the column is dropped and recreated rather than migrated.
-    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
-        || (egressFlowCols.length > 0 && !egressFlowCols.includes("type"))
+    // 2026-12-16 (#8774): both egress tables gained the explicit req/res
+    // `direction` column (source direction decided at record time — no more
+    // inferring it from the msgid "" sentinel or from a diff). Same
+    // never-shipped rule: a table without the column is old shape.
+    // 2026-12-20 (#8949): egress_state gained the verbatim `payload` column
+    // (the birth-I op metadata — the snapshot drops nothing). A state table
+    // without it is old shape — same never-shipped drop + recreate.
+    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || !egressCols.includes("direction") || !egressCols.includes("payload") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+        || (egressFlowCols.length > 0 && (!egressFlowCols.includes("type") || !egressFlowCols.includes("direction")))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).
@@ -809,6 +829,15 @@ export function migrateSchema(db: {
             db.exec("DROP INDEX IF EXISTS idx_egress_state_msgid");
             db.exec(EGRESS_STATE_DDL);
         });
+    }
+    // #9127 (streaming rewrite): the paged serving read walks egress_state in
+    // pos order (keyset: WHERE session_id = ? AND pos > ? ORDER BY pos LIMIT
+    // ?) — the pos index turns each page into an index range scan. PROBE-
+    // FIRST (the probe-first discipline): a db that already carries the new-shape
+    // tables never re-runs EGRESS_STATE_DDL, so the index needs its own
+    // idempotent step here; a fresh db gets it from the DDL above.
+    if (egressCols.length > 0) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos)");
     }
     // #7577: the block lifecycle log — own probe (same discipline, no bump).
     // Usage event stream (owner ruling 2026-11-27): third table of the
@@ -829,12 +858,14 @@ export function migrateSchema(db: {
     const blockFlowSql = String((db
         .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'egress_block_flow'")
         .get() as { sql?: unknown } | undefined)?.sql ?? "");
-    // 7773 old shapes: the shared-clock dev layout (no flow_op_seq), the
-    // pre-7773 state replica (no pos column), or a flow whose row_type
-    // CHECK still names the retired 'B'. Never-shipped dev tables; a dev DB
-    // with any of them is dropped and recreated (one step, same #7574
-    // rule). Data loss is the accepted dev cost.
-    if (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || (blockStateCols.length > 0 && !blockStateCols.includes("pos")) || blockFlowSql.includes("'B'")) {
+    // Old shapes that get dropped and recreated: the shared-clock dev layout
+    // (no flow_op_seq), the pre-7773 state replica (no pos column), a block
+    // table missing the write-only kstate_json snapshot column (#9151
+    // follow-up restored it), or a flow whose row_type CHECK still names the
+    // retired 'B'. Never-shipped dev tables; a dev DB with any of them is
+    // dropped and recreated (one step, same #7574 rule). Data loss is the
+    // accepted dev cost.
+    if (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || !blockCols.includes("kstate_json") || (blockStateCols.length > 0 && (!blockStateCols.includes("pos") || !blockStateCols.includes("kstate_json"))) || blockFlowSql.includes("'B'")) {
         db.transaction(() => {
             db.exec("DROP TABLE IF EXISTS egress_block_flow");
             db.exec("DROP TABLE IF EXISTS egress_block_state");
@@ -907,29 +938,10 @@ export function migrateSchema(db: {
         if (!blocksCols.includes("start_msgid")) db.exec("ALTER TABLE blocks ADD COLUMN start_msgid TEXT");
         if (!blocksCols.includes("end_msgid")) db.exec("ALTER TABLE blocks ADD COLUMN end_msgid TEXT");
     }
-    // #6785 step 6: ccr_entries.orig_hash — PROBE-FIRST, not version-gated:
-    // a db whose user_version is already at the current version (the #5855
-    // field build wrote v12/v13 into shared databases) takes the early
-    // return below and would never pick the column up if the probe sat
-    // inside the transaction. Every pre-existing db must get it, so probe
-    // unconditionally; a fresh db's table does not exist yet at this point
-    // (PRAGMA table_info → empty) and the base DDL above already carries
-    // the column. Pre-step-6 rows keep NULL; their full ccr_json envelope
-    // remains the read authority (slim.ts). The index rides the same probe
-    // (#5539 FK-child discipline; a lib that already carried the column but
-    // not the key converges on the idempotent CREATE).
-    const ccrCols = (db.prepare("PRAGMA table_info(ccr_entries)").all() as unknown as { name?: unknown }[])
-        .map((c) => (typeof c?.name === "string" ? c.name : ""));
-    if (ccrCols.length > 0) {
-        if (!ccrCols.includes("orig_hash")) {
-            db.exec("ALTER TABLE ccr_entries ADD COLUMN orig_hash TEXT REFERENCES content(hash)");
-        }
-        db.exec("CREATE INDEX IF NOT EXISTS idx_ccr_entries_orig_hash ON ccr_entries(orig_hash)");
-    }
     // 身份表收拢 (discussions/7591): the R3 breaker latch moves onto the
     // sessions row — the l1_world row it used to latch is a dead carrier
     // once egress-on stops writing that table. PROBE-FIRST, not version-
-    // gated (same discipline as the ccr/blocks probes above): a db whose
+    // gated (same probe-first discipline as the blocks probe above): a db whose
     // user_version already sits at the current version still picks the
     // column up here; a fresh db already carries it from the base DDL.
     // NULL/0 = not latched, else the epoch-ms of the latch.
@@ -942,6 +954,12 @@ export function migrateSchema(db: {
     // tables were copied at) — probe-first, same discipline as r3_latched_at.
     if (sessionCols.length > 0 && !sessionCols.includes("fork_egress_watermark")) {
         db.exec("ALTER TABLE sessions ADD COLUMN fork_egress_watermark INTEGER");
+    }
+    // #8753 ①: the session's egress base (last acked non-system view rid),
+    // stored explicitly so a future retract can re-point it at an earlier
+    // message — probe-first, same discipline as fork_egress_watermark.
+    if (sessionCols.length > 0 && !sessionCols.includes("egress_base_rid")) {
+        db.exec("ALTER TABLE sessions ADD COLUMN egress_base_rid INTEGER");
     }
     if (from >= STORAGE_SCHEMA_VERSION) return { from, to: from };
     let needV8Backfill = false;
@@ -1057,10 +1075,6 @@ export function migrateSchema(db: {
                 db.exec("ALTER TABLE messages ADD COLUMN ts INTEGER");
             }
         }
-        // #6785 step 6: ccr_entries.orig_hash — probe-first, moved ABOVE the
-        // version early return (a #5855-era db already at user_version 12
-        // must pick the column up; the in-transaction probe it was at never
-        // ran there). See the probe-first note before the early return.
         if (from < 11 && legacy) {
             // v11 (#5539): FK child indexes on content.hash — see the header
             // note and the DDL comment above for the mechanism and field
@@ -1069,7 +1083,6 @@ export function migrateSchema(db: {
             db.exec("CREATE INDEX IF NOT EXISTS idx_messages_content_hash ON messages(content_hash)");
             db.exec("CREATE INDEX IF NOT EXISTS idx_blocks_one_hash ON blocks(one_hash)");
             db.exec("CREATE INDEX IF NOT EXISTS idx_blocks_summary_hash ON blocks(summary_hash)");
-            db.exec("CREATE INDEX IF NOT EXISTS idx_ccr_entries_content_hash ON ccr_entries(content_hash)");
             db.exec("CREATE INDEX IF NOT EXISTS idx_message_media_media_hash ON message_media(media_hash)");
             db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_state_hash ON checkpoints(state_hash)");
         }

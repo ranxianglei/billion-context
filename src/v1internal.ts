@@ -23,7 +23,7 @@ const V1_MODEL_ENDPOINTS = ["streamGenerateContent", "generateContent", "countTo
 // The proxy sees these as `/bili/<origin>/v1internal:<ep>` (or bare
 // `/v1internal:<ep>` in tests), so match the endpoint by suffix rather than by
 // exact whole-path equality.
-function isV1InternalPath(urlPath: string): boolean {
+export function isV1InternalPath(urlPath: string): boolean {
     const p = urlPath.split("?", 2)[0];
     return V1_MODEL_ENDPOINTS.some((e) => p.endsWith("/v1internal:" + e));
 }

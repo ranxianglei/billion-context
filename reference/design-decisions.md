@@ -133,3 +133,28 @@ Full text: discussion #7064 §8；实现：本 PR（#6785）。
 **不变量（红线）**：零运行时依赖契约不变（KDD #1）——chunks 是包内文件不是依赖；zod/jimp/mysql2 的惰性 external 形态不变；minifyWhitespace-only（不 mangle）不变（#1234 注释面治理仍靠它）；`dsh-native-client` 浏览器构建仍是独立单文件 CJS（不受影响）。**新分发契约**：任何车道若出现「只拷单个 dist 文件」的行为即违规——评审时按此拦截。
 
 **验证矩阵**：typecheck + 全量单测 + 构建 gate 双绿；`check:dist-thin` scratch 整包安装 11 入口 import OK；冷启动实测 pi-native import 166ms（旧 6.95MB 整文件 ~800ms 级）；本地 gate（release-gate-local，A/B/U 三车道）真模型回归。
+
+### KDD #27 — egress 对账锚 = 服务端派发 rid：msgid 退位为元素身份 / pin 通道（#8716/#8718，承接 owner 裁定 2026-11-28「rid 即消息号」discussions/7903）
+
+— egress 平面的**对账锚**（增量 append「下一轮从哪个元素接着发」）从宿主 msgid 改为**服务端派发 rid**，rid 自此是 egress 一等公民身份。**rid 语义**：egress 消息号，`egress_state` PK `(session_id, rid)`，SYSTEM 行取哨兵 rid 0（消息号从 1 起，owner 裁定 2026-11-29），模型线 tag `"m"+rid` 渲染期派生（renderCoreId）；rid 派发一次永不重发，故 survive 一切 fold。**机制链**：服务端每轮成功响应盖 `x-bili-ack: <base_rid>,<count>`——`base_rid` = 视图序**最后一个非 system 元素**的 rid（envelope.ts buildAck 倒扫视图序最后行取 rid；**不得取 max rid**——fold 摘要 carrier 是新 I 行、持 max rid 却落在被退役段头部，锚它会截断 prefix，#8718）；客户端（envelope-client.ts noteResponse）校验 `/^\d+,\d+$/` 格式、取 base、存 `{base, count: sentLen}`（sentLen = 客户端该 ack 时自身分支长，fold-immune）；下轮 shape() 在 `ack.base>0 && ack.count>0 && ack.count<entries.length` 时 append，`anchorRid=ack.base`、tail=`entries.slice(ack.count)`，否则 create（全量重发）。（**订正 2026-12-16，#8753**：ack 现为裸 `<base_rid>`——count 字段已删（④），客户端校验 `/^\d+$/`、内部边界仍是自身分支长 sentLen；无 ack 时发全量分支 `cmd:"base"` 握手替代 create（③），服务端同请求解析边界、改写为 append/create；畸形 ack = 保留 ack 不消费 sent。详见 docs/envelope-client-spec.md。）**为什么 rid 而非 msgid**：msgid 是元素身份（跨 part 稳定，renderCoreId(msgid, part_num)）但**工具结果等元素 msgid=""**（opencode V2 工具结果从无 id，服务端在其派发 rid 下记账）、无 msgid 客户端根本携带不了；rid 服务端必然派发 ⇒ append 对一切客户端通用（owner 2026-12 硬要求「增量全量都适用、代理模式和没有 x-bili-env 的插件也需要适用」）。**锚解析** resolveAnchorIndexByRid（envelope.ts）：live 行直接持 rid；fold 退役后 append-only flow log 仍存 rid→msgid I 行（egressFlowMsgidByRid，schema idx_egress_flow_rid）找回，失配 envelope_reanchor（降级，永不 reject）。**边界不变**：stage-0 pin 通道仍 msgid（anchorId 随 append 行携带仅供 pin 交接、无则 ""，tryEgressPin 不动）；代理/legacy 路径（无 x-bili-env 头）零接触；**ack 门控**（#8718 Review B MAJOR 修复）——op-log record 被吞（EgressConcurrentWriteError 并发写 / 日志损坏，recordEgressTurnSafely 返 null 但该轮仍 200）时 egressRecordOk=false ⇒ **不盖 ack**，客户端无 ack ⇒ 下轮 create 全量重发自愈，绝不越过未入账元素（否则客户端边界越过未入账元素 → 永久静默丢一轮上下文）（**订正 2026-12-15，#8733**：create 已在非空 ledger 上封死 `envelope_create_not_first`，「下轮 create 自愈」作废——200-无-ack 不消费边界，客户端保留 ack 原样重 append 同一段尾，未入账元素仍在 tail，不变量不变）。本条是「服务端派发身份」工作（#8513/#8514）的收口：无 id 客户端的裂缝由 rid 派发弥合，对账锚随之 rid 化。测试：tests/envelope-client.test.ts（shape/noteResponse）、tests/envelope-e2e.test.ts（真服务器 ack+append）、tests/envelope-ack-gating.test.ts（吞 record → 无 ack）、fold-drift / rid 锚红绿测试。文档：docs/envelope-client-spec.md（#8719 已对齐本契约）。
+
+### KDD #28 — 退役 egress 平面传输占位符 acp_flow：codec 不发 id、空标记由入 flow 盖 r<rid>（#8949，owner 指令 2026-12-20「做吧 直接退役占位符」）
+
+**起点是一条只为「被改写」而存在的身份。** #8781 起，egress 平面上四个 wire codec 为每个无 id 行铸造 `acp_flow`（拆分时 `acp_flow_N`）作为内核传输 id，宿主入 flow（`withServerRowId`）立刻改写成 `r<rid>`——占位符的唯一使命是被改写，没有任何消费者（#8908/#8716 后身份链只认 rid：declared acp 标签、`r<rid>` id、client id 三通道，占位符不在其中）。它却留着一条活故障路径：改写步骤没发生时（存储不可用、ingress 提前返回），`acp_flow` 行进内核，`refs.ts` tripwire 的占位符分支把整轮打死（~600 测试红——CI run 50459259864，空 PR #8930；止血 = #8950 测试 preload，根治 = 本条）。
+
+**裁决（owner 2026-12-20：「做吧 直接退役占位符」）**：退役**派发**，保留**识别**——占位符作为数据形态（存量库/迁移 backstop）继续被识别，但不再被铸造。
+
+**机制链**（七处）：
+1. **codec 侧**：`deriveCanonicalMessageId`（`kernel/src/wire/identity.ts`）egressPlaneOn 时返回 `""`——「暂无身份」；`FLOW_PLACEHOLDER_BASE` 导出删除；`FLOW_PLACEHOLDER_RE` 保留（legacy 数据形态检测，host 五处 import）。`ClusterCounter`（`kernel/src/wire/message-id.ts`）空 base 直通——序数后缀会铸造假位置 id。
+2. **内核侧**：`refs.ts` tripwire 删占位符分支——`""` 行被 `assignRefs` skip（`!message.id` 守卫，暂无身份、无 ref、不抛错）；`h_` 内容哈希分支保留（#8797：平面身份链断裂仍硬故障）。失败模式从「整轮炸」变「个别行没身份，按新行处理」。
+3. **宿主入 flow**：`withServerRowId`（`src/server/egress-lane-io.ts`）把 `""` 行与绑上行一样盖 `r<rid>`；`h_`/legacy `acp_flow` 改写臂保留（defense in depth + 存量数据）。
+4. **记录腿**：#8953 point-3 的「毫无身份」硬故障删除（`src/storage/egress-record.ts` reconcileEchoedOrphans）——`""` 行是**出生**，按普通新行流入逐行 diff（rid-only absorption 不变；h_ fault 保留）。正常流 record 腿只见盖过戳的行（prepare-* 各 fallback 显式 `stampEgressRids`「never record UNSTAMPED codec output」），泄漏行（ingress 长度错位）才带 `""` 到达。
+5. **迁移豁免**：`isServerIdMigrationU` 接受 `""` 旧 id——`""`→`r<rid>` 是首次赋身份，与 `h_`→`r<rid>`/placeholder→`r<rid>` 同类；否则 ""-era 泄漏行漂移时 armed U-check 永久 500。
+6. **fold-reconcile**：锚缓存复用跳过 `""` id（`src/fold-reconcile.ts`——多行共享空键，复用会互相污染；#8781 注释「位置性 id 跨轮含义漂移」对 `""` 同理）。
+7. **legacy 识别臂全部保留**：`src/storage/egress-record.ts`（msgid 降级/占位符 backstop）、`src/storage/store.ts`（egressRowPinId）、`src/cache-ledger.ts`（originEvidence）、`src/fold-reconcile.ts`——`""` 在这些判定里天然落到「非铸造 id」分支，无需改动。
+
+**边界不变**：off-plane（`egressPlaneOn` false）路径字节级不变（仍 `h_` 内容哈希）；client id 仍经 msgid-pin 车道赢；`x-bili-ack`/锚解析/pin 交接零接触（KDD #27 契约不动）。kernel 版本 0.0.235→0.0.236。
+
+**测试**：`tests/issue8949-acp-flow-retirement.test.ts`（新：四 codec 全 `""`、ClusterCounter 直通、assignRefs skip/legacy 不抛/h_ 仍抛、降级轮不炸）；`tests/egress-placeholder-8781.test.ts` 重切为数据形态/backstop（part 机制、view-row demotion、stamp 端到端 `""`→`r<rid>` + legacy 输入、迁移 backstop 含 ""-era 变体）；`tests/egress-orphan-reconcile.test.ts` #8953 point-3 重切为出生语义（doesNotThrow + 新 rid 入账）。
+
+**预存红（不在本条）**：`tests/server-issued-identity.test.ts`（10/11）、`tests/egress-kernel-no-h-8781.test.ts`（3 个）与 `tests/egress-idless-restart.test.ts`（1/2）在 master 基线以同一 h_ fault 形态红——#8953 h_ fault 落地时 fixture 未同步（fixture 显式 h_ id 进 record 腿被无条件拒绝），与本条无关，另行修复。egress 族全量扫描（46 文件）基线与本分支各 14 个预存红、失败清单逐字节相同（干净基线双臂对照，2026-12-20 评审验证）。

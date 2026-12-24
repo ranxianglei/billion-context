@@ -9,6 +9,10 @@ import { isDroppedMetadata, LazyBlockContents, type BlockContent, type Session }
 import type { UnifiedShadow } from "../src/storage/shadow.ts";
 import type { UnifiedStore } from "../src/storage/store.ts";
 import { rmrf } from "./tmp-rm.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// persist lazy narrow reads + source arbitration, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const ROOT = mkdtempSync(path.join(tmpdir(), "bili-lazy-narrow-"));
 process.env.BILI_CONFIG_FILE = path.join(ROOT, "no-config.json");
@@ -37,11 +41,9 @@ function makeSession(id: string, source: string): Session {
         stats: {
             requests: 5, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0,
             cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0,
-            retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0,
-            storeBytesSaved: 0, rangeRestores: 0,
         },
         metadata: { source }, state: createInitialState(),
-        createdAt: 1, lastSeen: 2, inFlight: 0, persisted: false, pendingRetrievals: [],
+        createdAt: 1, lastSeen: 2, inFlight: 0, persisted: false,
         blockContents: new Map([["orphan", { one: null, full: { text: `${source} orphan original`, count: 2 } }]]),
     };
 }

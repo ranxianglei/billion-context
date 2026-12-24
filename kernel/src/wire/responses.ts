@@ -225,6 +225,7 @@ function reasoningText(item: ResponseInputItem): string {
 
 export function responsesToCore(
   body: ResponsesRequestBody,
+  opts: { egressPlaneOn?: boolean } = {},
 ): ResponsesProjection {
   const msgs: BiliMessage[] = [];
   const systemParts: string[] = [];
@@ -233,6 +234,16 @@ export function responsesToCore(
   const layout: ResponseLayoutSlot[] = [];
   let droppedReasoning = 0;
   const clusters = new ClusterCounter();
+  // #8949: on the egress plane the codec mints NO id — row identity is the
+  // flow rid. `cid` threads egressPlaneOn in so an id-less message gets the
+  // "" (no-identity-yet) marker; the host's ingress leg stamps every row
+  // r<rid> before the kernel sees it.
+  const cid = (
+    role: string,
+    contentType: string,
+    text: string,
+    o: { toolName?: string; mediaFingerprint?: string } = {},
+  ) => deriveCanonicalMessageId(role, contentType, text, { ...o, egressPlaneOn: opts.egressPlaneOn });
   // Backfill toolName onto call outputs from their paired calls — kernel
   // guards are name-based. Not part of the identity seed (id stability).
   const toolNames = new Map<string, string>();
@@ -241,7 +252,7 @@ export function responsesToCore(
     systemParts.push(body.instructions);
   if (typeof body.input === "string") {
     const id = clusters.next(
-      deriveCanonicalMessageId("user", "text", body.input),
+      cid("user", "text", body.input),
     );
     msgs.push({ id, role: "user", contentType: "text", text: body.input });
     return {
@@ -280,7 +291,7 @@ export function responsesToCore(
         const text = reasoningText(item);
         const rid = text.length > 0 ? text : canonicalOpaqueSeed(item);
         coreId = clusters.next(
-          deriveCanonicalMessageId("assistant", "reasoning", rid),
+          cid("assistant", "reasoning", rid),
         );
         msgs.push({
           id: coreId,
@@ -307,7 +318,7 @@ export function responsesToCore(
           // The host #1638 re-typing trick covered plugin/codex clients only;
           // this is codec-native for every mode. Leading prefix still hoists
           // (strict single-system upstreams keep their merged head, #377).
-          const midBase = deriveCanonicalMessageId(
+          const midBase = cid(
             message.role,
             "text",
             text,
@@ -361,7 +372,7 @@ export function responsesToCore(
                 typeof part.text === "string" &&
                 part.text.length > 0
               ) {
-                const base = deriveCanonicalMessageId(
+                const base = cid(
                   "user",
                   "text",
                   part.text,
@@ -377,7 +388,7 @@ export function responsesToCore(
                 typeof part.image_url === "string"
               ) {
                 const image = parseDataUrl(part.image_url);
-                const base = deriveCanonicalMessageId(
+                const base = cid(
                   "user",
                   "text",
                   CANONICAL_IMAGE_TEXT,
@@ -423,7 +434,7 @@ export function responsesToCore(
             if (split) {
               msgs.push({
                 id: clusters.next(
-                  deriveCanonicalMessageId(
+                  cid(
                     "assistant",
                     "reasoning",
                     split.reasoning,
@@ -473,7 +484,7 @@ export function responsesToCore(
                   .join(",") || undefined
               : undefined;
             coreId = clusters.next(
-              deriveCanonicalMessageId(role, "text", displayText, {
+              cid(role, "text", displayText, {
                 mediaFingerprint,
               }),
             );
@@ -506,7 +517,7 @@ export function responsesToCore(
         // normalization as the other codecs); the wire call_id stays on the
         // toolCallId FIELD (pairing) but is out of the seed.
         coreId = clusters.next(
-          deriveCanonicalMessageId(
+          cid(
             "assistant",
             "tool-call",
             canonicalToolArgs(call.arguments ?? ""),
@@ -536,7 +547,7 @@ export function responsesToCore(
             ? output.output
             : JSON.stringify(output.output);
         coreId = clusters.next(
-          deriveCanonicalMessageId("tool", "tool-result", text, {
+          cid("tool", "tool-result", text, {
             toolName: name,
           }),
         );
@@ -562,7 +573,7 @@ export function responsesToCore(
         // on the canonical opaque seed (item minus id/status) instead.
         const rid = canonicalOpaqueSeed(item);
         coreId = clusters.next(
-          deriveCanonicalMessageId("assistant", "responses-call", rid),
+          cid("assistant", "responses-call", rid),
         );
         msgs.push({
           id: coreId,
@@ -584,7 +595,7 @@ export function responsesToCore(
         customToolCallIds.add(callId);
         const argText = ctc.input ?? ctc.arguments ?? "";
         coreId = clusters.next(
-          deriveCanonicalMessageId("assistant", "tool-call", argText, {
+          cid("assistant", "tool-call", argText, {
             toolName: ctc.name ?? "custom",
           }),
         );
@@ -609,7 +620,7 @@ export function responsesToCore(
             ? ctco.output
             : JSON.stringify(ctco.output ?? "");
         coreId = clusters.next(
-          deriveCanonicalMessageId("tool", "tool-result", outText, {
+          cid("tool", "tool-result", outText, {
             toolName: toolNames.get(callId),
           }),
         );
@@ -1047,7 +1058,23 @@ export function coreToResponses(
         });
       } else if (message.contentType === "tool-call") {
         const callId = message.toolCallId ?? `call_${message.id}`;
-        if (customToolCallIds.has(callId)) {
+        // Raw-sidecar discipline (same as the reasoning branch below and the
+        // user-run flush above): when the source wire item is present and
+        // matches this core, re-emit it VERBATIM. Hosts that rewrite
+        // `text` after parse (citation-tag stamping, #8732 review lane) must
+        // not leak the rewrite into upstream tool-call arguments — arguments
+        // are structured JSON and the wire shape is golden-pinned.
+        const rawCall = raw as
+          | { type?: string; call_id?: unknown; name?: unknown }
+          | undefined;
+        const rawMatches =
+          rawCall != null &&
+          (rawCall.type === "function_call" ||
+            rawCall.type === "custom_tool_call") &&
+          rawCall.call_id === callId;
+        if (rawMatches) {
+          out.push(raw as ResponseInputItem);
+        } else if (customToolCallIds.has(callId)) {
           out.push({
             type: "custom_tool_call",
             call_id: callId,

@@ -38,6 +38,10 @@ process.env.BILI_CONFIG_FILE = path.join(
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
 process.env.BILI_STORAGE_UNIFIED = "legacy";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// web session list/detail parity (#2960 R2.2), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 function close(server: http.Server): Promise<void> {
     return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -52,19 +56,12 @@ interface Stats {
     cacheSamples: number;
     lastInputTokens: number;
     contextTokens: number;
-    retrieveCalls: number;
-    retrieveHits: number;
-    retrieveMisses: number;
-    storedBytes: number;
-    storeBytesSaved: number;
     compressCreditTokens: number;
-    rangeRestores: number;
     wholeBlockRestores?: number;
-    wholeBlockRestoresPreciseAvailable?: number;
 }
 
 function zeroStats(): Stats {
-    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, compressCreditTokens: 0, rangeRestores: 0, wholeBlockRestores: 0, wholeBlockRestoresPreciseAvailable: 0 };
+    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, wholeBlockRestores: 0};
 }
 
 function makeSession(id: string, meta: Session["meta"] = {}, patch: Partial<Stats> = {}, lastSeen = Date.now()): Session {
@@ -79,7 +76,7 @@ function makeSession(id: string, meta: Session["meta"] = {}, patch: Partial<Stat
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 
@@ -310,7 +307,7 @@ withSessionsDir("tokensSaved derives from active blocks when the stat is dead (#
 
 withSessionsDir("session detail exposes decompress usage counters (#3671 direction 4)", async (dir) => {
     const store = new SessionStore({ dir, debounceMs: 0, enabled: true });
-    const s = makeSession("det-dec", { protocol: "openai", title: "Dec" }, { requests: 5, wholeBlockRestores: 26, wholeBlockRestoresPreciseAvailable: 9, rangeRestores: 3 });
+    const s = makeSession("det-dec", { protocol: "openai", title: "Dec" }, { requests: 5, wholeBlockRestores: 26 });
     await store.writeNow(s);
     const z = makeSession("det-dec-zero", { protocol: "openai" });
     await store.writeNow(z);
@@ -320,13 +317,9 @@ withSessionsDir("session detail exposes decompress usage counters (#3671 directi
     const d = await buildSessionDetail("det-dec");
     assert.ok(d);
     assert.equal(d.wholeBlockRestores, 26);
-    assert.equal(d.wholeBlockRestoresPreciseAvailable, 9);
-    assert.equal(d.rangeRestores, 3);
     const dz = await buildSessionDetail("det-dec-zero");
     assert.ok(dz);
     assert.equal(dz.wholeBlockRestores, 0, "no restores → explicit zero, not absent");
-    assert.equal(dz.wholeBlockRestoresPreciseAvailable, 0);
-    assert.equal(dz.rangeRestores, 0);
 });
 
 withSessionsDir("session detail surfaces the per-file storage-mode stamp (#2671)", async (dir) => {
@@ -594,17 +587,13 @@ test("/__bili/stats rows carry decompress usage counters (#3671 direction 4)", a
     try {
         const s = getSession("dec-live", { protocol: "openai" });
         s.stats.wholeBlockRestores = 26;
-        s.stats.wholeBlockRestoresPreciseAvailable = 9;
-        s.stats.rangeRestores = 3;
         s.state.blocks.push({ blockId: "b1", runId: "r1", tier: 1, topic: "T", summary: "S", directMessageIds: [], effectiveMessageIds: [], directBlockIds: [], compressedTokens: 100, createdAt: Date.now(), survivedCount: 1, generation: "young", active: true });
         const res = await fetch(`http://127.0.0.1:${port}/__bili/stats`);
         assert.equal(res.status, 200);
-        const body = (await res.json()) as { sessions: Array<{ id: string; wholeBlockRestores?: number; wholeBlockRestoresPreciseAvailable?: number; rangeRestores?: number; blocks?: number }> };
+        const body = (await res.json()) as { sessions: Array<{ id: string; wholeBlockRestores?: number; blocks?: number }> };
         const row = body.sessions.find((x) => x.id === "dec-live");
         assert.ok(row, "live session row present");
         assert.equal(row!.wholeBlockRestores, 26);
-        assert.equal(row!.wholeBlockRestoresPreciseAvailable, 9);
-        assert.equal(row!.rangeRestores, 3);
         assert.equal(row!.blocks, 1, "fold-count denominator rides the same row");
     } finally {
         if (prevConfig === undefined) delete process.env.BILI_CONFIG_FILE; else process.env.BILI_CONFIG_FILE = prevConfig;

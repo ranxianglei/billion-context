@@ -1,120 +1,263 @@
-// Plugin envelope (discussions/7978) — the CLIENT side of the single id
-// protocol, extracted from the pi extension (src/agent/pi.ts) into its own
-// module so the state machine is unit-testable (the pi extension itself is
+// Plugin envelope (discussions/7978) — the CLIENT side of the egress
+// incremental protocol, extracted from the pi extension (src/agent/pi.ts) into
+// its own module so the helpers are unit-testable (the pi extension itself is
 // only reachable through a live pi process).
 //
-// The client ships its wire elements (one entry per non-system wire
-// element; ids proven by the host's own id seam) in the body under
-// `x_bili_env`; the server re-canonicalizes, aligns against the egress
-// ledger and acks the tail in `x-bili-ack` ("<op_seq>,<element count>").
+// #8994 retired the `x_bili_env` envelope wire: the client now sends an
+// ORDINARY body whose conversation envelope-attach.ts truncates to
+// [anchor + delta]. The anchor is re-derived from the client's own
+// conversation — idless, no ack, no on-disk boundary. Since #9041 the anchor
+// is the server's wire anchor appended to the END of the last booked reply
+// (findLastAnchorIndex below — a client-side mirror of
+// src/server/egress-anchor.ts). The `dir="res"` tag fallback
+// (findLastResTagIndex) is RETIRED (#9036, rule 0 — no silent fallback):
+// pickCutIndex now cuts ONLY by the wire anchor, and a conversation carrying
+// no anchor sends the full branch (fail closed, never a quiet stale-prefix
+// re-send). This module keeps the pieces that survive that shift: the anchor
+// finder (findLastAnchorIndex), pickCutIndex, and the fault-observability
+// seam (markSent / noteResponse / lastError — a stuck-400 session is logged
+// loudly by the host instead of papered over by a quiet full-branch re-send).
 //
-// Recovery (owner ruling 2026-12-04: the envelope is the ONLY id protocol
-// — NO fallback to the legacy full-resend msgid stamp, NO permanent
-// disable): after any failed turn the previous ack is FORGOTTEN (next turn
-// re-sends `create`, which converges the ledger). A 400 +
-// `x-bili-env-fault: envelope_malformed` (payload unacceptable — client/
-// server version skew, an uncarriable shape) is NOT silently escaped to a
-// legacy lane: the ack is forgotten (the next create retries the protocol)
-// AND the fault is surfaced through `lastError` so the host logs it loudly
-// — a session stuck 400ing is now visible by construction instead of
-// hiding on a legacy lane it cannot reach. `envelope_reanchor` is likewise
-// recoverable (ledger drift, a fresh create re-anchors).
+// The retired x_bili_env create/append/base state machine (shape / EnvPayload /
+// the acks map) is GONE (#8994): attach() cuts by in-conversation anchor, not
+// by ack, so the client no longer builds or tracks envelope payloads. What
+// remains is the anchor finders and the fault-observability seam below.
+
+import type { WireFormat } from "acp-kernel/wire";
 
 export interface EnvEntry {
     id: string;
     msg: unknown;
 }
 
-export interface EnvPayload {
-    v: 1;
-    cmd: "create" | "append";
-    /** append only — the id of the last entry the server last ACKED (the
-     *  anchor is an id, not a re-sent row: the server looks it up in its
-     *  own live ledger — owner ruling 2026-11-30). */
-    anchorId?: string;
-    /** create: the full branch. append: ONLY the entries after the anchor
-     *  (the anchor row's bytes stay in the server's ledger, never re-sent). */
-    entries: EnvEntry[];
+// ── #9041 wire anchor — client-side mirror of src/server/egress-anchor.ts ──
+//
+// Since #9041 the server appends a wire anchor (the strict rendered form
+// `<bili-anchor rid="N">` + close tag) to the END of every booked reply —
+// the streaming kernel loop and the non-streaming JSON path alike — so the
+// incremental probe can fork at the ledger's REAL last row whatever the
+// reply's content type (#9036: a reply ending on a tool-call / reasoning part
+// carries no res tag, and the fork point used to stick on the last TEXT row
+// while every resend re-sent the stale prefix). The client must cut at the
+// same anchor or its cut goes stale exactly the same way.
+//
+// KEEP IN SYNC with src/server/egress-anchor.ts (renderAnchorTag /
+// ANCHOR_ATTR_RE / ANCHOR_TAG_STRIP_RE) — the host bundle must not import
+// server modules, so the form is duplicated here, the same way
+// incremental-client.ts duplicates INCREMENTAL_TURN_MARKER_HEADER. The one
+// deliberate difference: this module scans PARSED conversation text, where
+// quotes are never escaped — only the unescaped rendered form is valid, and
+// an escaped `rid=\"N\"` here is a quoted-into-content look-alike that must
+// NOT match (fail closed, like the server's role/uniqueness gates).
+
+const ANCHOR_FORM_RE = /\x3cbili-anchor rid="\d{1,15}"\x3e\x3c\/bili-anchor\x3e/;
+// rid="0" note: the server never mints rid 0 (rids are 1-based across the chain
+// and scanAnchorTags rejects 0), so the width accepted here cannot diverge from
+// the server — a forged rid="0" fails the server probe and falls back to the
+// legacy path (fail closed, like every other look-alike).
+//
+
+/** All text segments of a wire message across the four protocols: the anchor
+ *  can ride ANY text segment of the element (openai/anthropic `{type:"text"}`
+ *  blocks, responses `{type:"output_text"}`/`{type:"input_text"}` blocks,
+ *  google bare `{text}` parts), and a string content is one segment.
+ *  
+ *  #9076: Also extracts tool_result content blocks (anthropic) and tool
+ *  messages (openai) so compress receipt anchors embedded in tool results
+ *  are visible to the cut-point finder. */
+function extractAllText(msg: Record<string, unknown>): string[] {
+    const out: string[] = [];
+    const content = msg.content;
+    if (typeof content === "string") {
+        out.push(content);
+    } else if (Array.isArray(content)) {
+        for (const block of content) {
+            if (typeof block === "string") { out.push(block); continue; }
+            if (block === null || typeof block !== "object") continue;
+            const b = block as Record<string, unknown>;
+            // Standard text blocks
+            if (typeof b.text === "string") {
+                const t = b.type;
+                if (t === undefined || t === "text" || t === "output_text" || t === "input_text") out.push(b.text as string);
+            }
+            // #9076: tool_result content (anthropic) - extract text from content array
+            else if (b.type === "tool_result" && Array.isArray(b.content)) {
+                for (const sub of b.content) {
+                    if (typeof sub === "string") { out.push(sub); continue; }
+                    if (sub !== null && typeof sub === "object" && typeof (sub as { text?: unknown }).text === "string") {
+                        out.push((sub as { text: string }).text);
+                    }
+                }
+            }
+            // #9076: tool_result content as string (anthropic simplified form)
+            else if (b.type === "tool_result" && typeof b.content === "string") {
+                out.push(b.content as string);
+            }
+        }
+    } else {
+        const parts = msg.parts;
+        if (Array.isArray(parts)) {
+            for (const block of parts) {
+                if (block === null || typeof block !== "object") continue;
+                const b = block as Record<string, unknown>;
+                // google bare text part
+                if (typeof b.text === "string") {
+                    out.push(b.text as string);
+                    continue;
+                }
+                // #9076: google functionResponse part - the compress receipt
+                // anchor rides the tool-result text. jsonValue() wraps a plain
+                // (non-JSON) result as {output: text} and the kernel unwraps the
+                // single-key {output} form (kernel/src/wire/google.ts), so the anchor sits
+                // in response.output; a string response is the raw form.
+                const fr = b.functionResponse;
+                if (fr !== null && typeof fr === "object") {
+                    const resp = (fr as { response?: unknown }).response;
+                    if (typeof resp === "string") {
+                        out.push(resp);
+                    } else if (resp !== null && typeof resp === "object" && !Array.isArray(resp)) {
+                        const keys = Object.keys(resp);
+                        if (keys.length === 1 && typeof (resp as { output?: unknown }).output === "string") {
+                            out.push((resp as { output: string }).output);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // #9076: responses function_call_output / custom_tool_call_output - the
+    // compress receipt anchor rides `output` (wire/responses.ts projects a tool
+    // message's text straight into output; the item has no content/parts/role).
+    if (
+        (msg.type === "function_call_output" || msg.type === "custom_tool_call_output") &&
+        typeof msg.output === "string"
+    ) {
+        out.push(msg.output as string);
+    }
+    return out;
+}
+
+/**
+ * The index of the LAST element of `conv` carrying the server's #9041 wire
+ * anchor (`<bili-anchor rid="N">` at the end of a booked reply), or -1 when
+ * none qualifies. Client-side twin of the probe's anchor selection
+ * (src/server/egress-incremental.ts probeFromScan):
+ *
+ *  - role gate: the anchor must ride on a SERVER-REPLY element (`role ===
+ *    "assistant"`; google `role === "model"`) OR a tool_result element that
+ *    carries the compress receipt anchor (#9076). A copy quoted into a user
+ *    message is plain text, never an anchor.
+ *  - strict rendered form only: partial / foreign-attr / look-alike
+ *    fragments are plain text and never a cut point.
+ *  - last wins: the newest anchor element IS the ledger's real last booked
+ *    row (the anchor is minted from what save() just booked, or from the
+ *    compress tool receipt after a fold).
+ *
+ * Uniqueness is deliberately NOT re-checked here: the server re-validates
+ * whatever body arrives (probeFromScan). #9072-H1: a rejected cut is now a
+ * LOUD 500 (IncrementalResendError), NOT a silent degrade to the legacy path —
+ * the server must not full-parse a body that carries an anchor, because such a
+ * body may be a client-truncated [anchor+delta] whose prefix lives only in the
+ * server ledger. The client decides WHERE to cut, never whether the server
+ * accepts.
+ */
+export function findLastAnchorIndex(conv: readonly unknown[], wire: WireFormat): number {
+    const serverRole = wire === "google" ? "model" : "assistant";
+    for (let i = conv.length - 1; i >= 0; i--) {
+        const el = conv[i];
+        if (el === null || typeof el !== "object") continue;
+        const msg = el as Record<string, unknown>;
+        // #9076: accept both server replies (assistant/model) AND tool_result
+        // elements carrying the compress receipt anchor. Tool results are
+        // identified by role="tool" (openai) or content blocks with
+        // type="tool_result" (anthropic).
+        const isServerReply = msg.role === serverRole;
+        const isToolResult = msg.role === "tool" || 
+            (Array.isArray(msg.content) && msg.content.some((block: unknown) => 
+                block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+            )) ||
+            // #9076: google functionResponse part - a tool-result carrier on the
+            // user side (role "user", parts not content), so the role/content
+            // gate above misses it; the receipt anchor rides response.output.
+            (Array.isArray(msg.parts) && msg.parts.some((p: unknown) =>
+                p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+            )) ||
+            // #9076: responses function_call_output / custom_tool_call_output -
+            // a typed item with no role; the receipt anchor rides `output`.
+            (msg.type === "function_call_output" || msg.type === "custom_tool_call_output");
+        if (!isServerReply && !isToolResult) continue;
+        for (const text of extractAllText(msg)) {
+            if (ANCHOR_FORM_RE.test(text)) return i;
+        }
+    }
+    return -1;
+}
+
+/**
+ * The cut index for the client-side full→incremental truncation (#8994 +
+ * #9041 + rule 0): the LAST wire-anchor element — the ONLY cut point. Since
+ * #9041 the server appends a wire anchor (`<bili-anchor rid="N">`) to the END
+ * of every booked reply whatever its content type, so the anchor names the
+ * ledger's real last row and the client cuts there. The res-tag fallback is
+ * RETIRED (rule 0: no fallback, no proof, no retreat) — a reply ending on a
+ * tool-call / reasoning part carries no res tag, and cutting at one re-sent
+ * the stale prefix (#9036). -1 (no anchor: first turn, or compaction rewrote
+ * history) = ship the FULL conversation.
+ */
+export function pickCutIndex(conv: readonly unknown[], wire: WireFormat): number {
+    return findLastAnchorIndex(conv, wire);
 }
 
 export class EnvelopeClientState {
-    /** sid -> the envelope tail the server last ACKED: the seq (server
-     *  observation, log/dbg only — the client never echoes it) and the id
-     *  of the last entry covered by the ack (the next append's ANCHOR). */
-    private acks = new Map<string, { seq: number; lastId: string }>();
+    /** sid -> true while a request is in flight (a response only stamps state
+     *  for a sid that actually sent one; a concurrent legacy response never
+     *  touches it). */
     private sent = new Set<string>();
-    /** sid -> id of the LAST entry of the envelope just attached — promoted
-     *  to the ack anchor only when the response comes back 200 + x-bili-ack. */
-    private lastSent = new Map<string, string>();
 
-    constructor(private ackCap = 4096) {}
-
-    /** lastSent is capped like acks: a sid whose response never comes back
-     *  (crash, network drop) must not grow the map forever. */
-    private rememberLastSent(sid: string, id: string): void {
-        this.lastSent.set(sid, id);
-        if (this.lastSent.size > this.ackCap) {
-            const oldest = this.lastSent.keys().next().value;
-            if (oldest !== undefined) this.lastSent.delete(oldest);
-        }
-    }
-
-    /** The `x_bili_env` body field for the OUTBOUND request of `sid`, or
-     *  undefined when there is nothing to send (no entries).
-     *
-     * append when the last-acked id is still in the branch and is NOT the
-     * last entry (anchorId + only the newer entries); create otherwise
-     * (fresh session, branch shrank — compaction/fork — no ack yet, or the
-     * acked id vanished from the branch). */
-    shape(sid: string, entries: EnvEntry[]): EnvPayload | undefined {
-        if (!sid || entries.length === 0) return undefined;
-        const ack = this.acks.get(sid);
-        const at = ack !== undefined ? entries.findIndex((e) => e.id === ack.lastId) : -1;
-        if (ack !== undefined && at > 0 && at < entries.length - 1) {
-            const tail = entries.slice(at + 1);
-            this.rememberLastSent(sid, tail[tail.length - 1].id);
-            this.sent.add(sid);
-            return { v: 1, cmd: "append", anchorId: ack.lastId, entries: tail };
-        }
-        this.rememberLastSent(sid, entries[entries.length - 1].id);
+    /** Mark `sid` as in-flight so the next response stamps its state
+     *  (#8994: the incremental body no longer rides an envelope, but the
+     *  fault-observability seam — lastError — still keys off a real send). */
+    markSent(sid: string): void {
         this.sent.add(sid);
-        return { v: 1, cmd: "create", entries };
     }
 
     /** The last response fault observed for a sid (status + fault header),
-     *  cleared on the next 200 — host observability: the no-fallback ruling
-     *  (2026-12-04) makes a stuck-400 session RECUR every turn, so the host
-     *  must see it once per fault instead of guessing. "" = none/healthy. */
+     *  cleared on the next 200 + well-formed ack — host observability: the
+     *  no-fallback ruling (2026-12-04) makes a stuck-400 session RECUR every
+     *  turn, so the host must see it once per fault instead of guessing.
+     *  "" = none/healthy. */
     lastError = "";
 
-    /** Record (or reset) the ack from a response. Only consulted for the
-     *  sid that just sent an envelope — a concurrent legacy response never
-     *  stamps the state. 200 + well-formed ack → remember; anything else →
-     *  FORGET the previous ack (the next turn re-sends `create`, which
-     *  converges the ledger). Forgetting matters: a stale anchor kept after
-     *  a hard 400 would re-append into the same `envelope_reanchor` and
-     *  loop forever — create is the ONLY recovery path. 2026-12-04 ruling:
-     *  a 400 `envelope_malformed` no longer permanently disables the sid —
-     *  it is surfaced via `lastError` and the protocol is retried (no
-     *  legacy escape hatch exists anymore). */
+    /** Fault observability for a sent session (#8994: the envelope ack is gone,
+     *  so this no longer records a rid — it only surfaces the last fault and
+     *  gates on a real send). Only consulted for the sid that just sent
+     *  (markSent); a concurrent legacy response never touches the state. A
+     *  non-200 records the fault (status + the `x-bili-env-fault` header) in
+     *  `lastError`; a 200 with a well-formed ack clears `lastError`. A missing
+     *  or malformed ack on a 200 is not a fault (a swallowed write or a
+     *  concurrent response) — the in-flight marker is kept so the real response
+     *  still lands. */
     noteResponse(sid: string, status: unknown, headers: Record<string, unknown> | undefined): void {
-        const lastId = this.lastSent.get(sid);
-        if (!this.sent.delete(sid) || lastId === undefined) return;
+        if (!this.sent.has(sid)) return;
         if (status !== 200) {
+            this.sent.delete(sid);
             const fault = typeof headers?.["x-bili-env-fault"] === "string" ? headers["x-bili-env-fault"] : "";
             this.lastError = `status=${String(status)}${fault ? ` fault=${fault}` : ""}`;
-            this.acks.delete(sid); // any failure → create mode (incl. reanchor — the only recovery)
             return;
         }
         const ack = headers?.["x-bili-ack"];
-        if (typeof ack !== "string" || !/^\d+,\d+$/.test(ack)) { this.acks.delete(sid); return; } // gate off / record skipped → create mode
-        const seq = Number(ack.split(",")[0]);
-        if (!Number.isInteger(seq) || seq <= 0) { this.acks.delete(sid); return; }
-        this.acks.set(sid, { seq, lastId });
-        this.lastError = "";
-        if (this.acks.size > this.ackCap) {
-            const oldest = this.acks.keys().next().value;
-            if (oldest !== undefined) this.acks.delete(oldest);
+        if (typeof ack !== "string" || !/^\d+$/.test(ack)) {
+            // 200 WITHOUT a well-formed ack (swallowed write, or a concurrent
+            // aux response): keep the in-flight marker so the real response
+            // still lands.
+            return;
         }
+        const base = Number(ack);
+        if (!Number.isInteger(base) || base <= 0) {
+            this.sent.delete(sid);
+            return;
+        }
+        this.sent.delete(sid);
+        this.lastError = "";
     }
 }

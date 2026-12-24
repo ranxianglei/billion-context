@@ -1,7 +1,8 @@
 import type { SqliteEngineName } from "./driver.ts";
-import type { MessageContentStore } from "acp-kernel";
 import type { Mysql2Module } from "./mysql.js";
 import { UnifiedStore } from "./store.ts";
+import { rebuildCoreForExport, type EgressExportMessage } from "./egress-serve.ts";
+import { EgressFullTableLoadError } from "./egress-state.ts";
 
 /** #3931 / #3388 step 1 — the storage backend contract.
  *
@@ -28,7 +29,6 @@ export type {
     MessageRow,
     BlockRow,
     RefRow,
-    CcrEntryRow,
     CheckpointRow,
     SessionSummaryRow,
     WebSummaryRow,
@@ -39,7 +39,6 @@ import type {
     MessageRow,
     BlockRow,
     RefRow,
-    CcrEntryRow,
     CheckpointRow,
     SessionSummaryRow,
     WebSummaryRow,
@@ -79,13 +78,19 @@ export interface StorageBackend {
      *  by default; historian callers (export/diagnostics) opt in via
      *  `includeRetired`. Every row carries `retiredAt` (null = live). */
     getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]>;
+    /** #8453: egress-only sessions keep their conversation in the op log
+     *  (egress_flow), not the legacy `messages` table — KDD #25 leaves the
+     *  table absent, so getMessages returns [] for them. This materializes the
+     *  core messages from the op log (the same rebuild the wire lanes serve)
+     *  for historian readers (export). null when the session has no egress log
+     *  or it cannot rebuild. sqlite-only — mysql never carries egress tables,
+     *  so it leaves this unset and callers fall through to empty. */
+    getEgressExportMessages?(sessionId: string): Promise<EgressExportMessage[] | null>;
     getBlocks(sessionId: string, opts?: { limit: number; offset?: number }): Promise<(BlockRow & { summaryHash: string; oneHash: string | null })[]>;
     getDeadRefs(sessionId: string): Promise<{ ord: number; ref: string; refNum: number; recordedAt: number }[]>;
     getRefs(sessionId: string): Promise<RefRow[]>;
     /** All reads, including CAS hydration, use one short read-only snapshot. */
     readSnapshot<T>(read: (reader: StorageReadView) => Promise<T>): Promise<T>;
-    getCcr(sessionId: string): Promise<MessageContentStore | null>;
-    getCcrEntries(sessionId: string): Promise<CcrEntryRow[]>;
     /** #6785 step 7: the merged reaped-block journal (table rows ∪ legacy
      *  column). null = none. */
     getOrphanViews(sessionId: string): Promise<Record<string, { one: unknown; full: unknown }> | null>;
@@ -153,7 +158,7 @@ export interface StorageBackend {
     init?(): Promise<void>;
 }
 
-export type StorageReadView = Pick<StorageBackend, "getSessionRow" | "getMessages" | "getBlocks" | "getDeadRefs" | "getRefs" | "getCcrEntries" | "getOrphanViews" | "getStateFields">;
+export type StorageReadView = Pick<StorageBackend, "getSessionRow" | "getMessages" | "getBlocks" | "getDeadRefs" | "getRefs" | "getOrphanViews" | "getStateFields">;
 
 /** The sqlite backend: the existing UnifiedStore behind the async contract.
  *  Synchronous under the hood; `Promise.resolve` wrapping only. */
@@ -207,6 +212,19 @@ export class SqliteBackend implements StorageBackend {
     getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]> {
         return Promise.resolve(this.store.getMessages(sessionId, opts));
     }
+    getEgressExportMessages(sessionId: string): Promise<EgressExportMessage[] | null> {
+        try {
+            const view = this.store.egressStateView(sessionId);
+            if (view.length === 0) return Promise.resolve(null);
+            return Promise.resolve(rebuildCoreForExport(view));
+        } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+            if (err instanceof EgressFullTableLoadError) throw err;
+            // Corrupt op log (EgressStateCorruptError) — degrade to no export
+            // rows rather than fail the whole dump.
+            return Promise.resolve(null);
+        }
+    }
     getBlocks(sessionId: string, opts?: { limit: number; offset?: number }): Promise<(BlockRow & { summaryHash: string; oneHash: string | null })[]> {
         return Promise.resolve(this.store.getBlocks(sessionId, opts));
     }
@@ -223,16 +241,9 @@ export class SqliteBackend implements StorageBackend {
             getBlocks: async (id, opts) => store.getBlocks(id, opts),
             getDeadRefs: async (id) => store.getDeadRefs(id),
             getRefs: async (id) => store.getRefs(id),
-            getCcrEntries: async (id) => store.getCcrEntries(id),
             getOrphanViews: async (id) => store.getOrphanViews(id),
             getStateFields: async (id) => store.getStateFields(id),
         }));
-    }
-    getCcr(sessionId: string): Promise<MessageContentStore | null> {
-        return Promise.resolve(this.store.getCcr(sessionId));
-    }
-    getCcrEntries(sessionId: string): Promise<CcrEntryRow[]> {
-        return Promise.resolve(this.store.getCcrEntries(sessionId));
     }
     getOrphanViews(sessionId: string): Promise<Record<string, { one: unknown; full: unknown }> | null> {
         return Promise.resolve(this.store.getOrphanViews(sessionId));
