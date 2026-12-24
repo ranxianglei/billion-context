@@ -42,6 +42,20 @@ generic opaque WebSocket passthrough, or change the user's OpenCode configuratio
   full/delta request mode, and checkpoint reset/recovery reason. They omit
   authorization headers, URLs, close-reason text, payloads, and upstream error
   messages. Normal lifecycle/recovery details use debug; failures use warn.
+- A host that recovers from upstream cuts itself (pi, #2563) gets its socket closed
+  with code 1011 instead of a synthesized error frame when the turn ends without a
+  terminal event (#9166). pi reads an error frame as an API verdict and retries over
+  WebSocket; a closed socket makes it fall back to SSE. This applies to its
+  conversation, sub-agent, and auxiliary requests. Before the first event, only an
+  upstream disconnect counts as a cut. After it, so do a disconnect (including close
+  1009), a malformed frame, bili's runaway-output stop, and an unfinished HTTP stream
+  that replaced a refused WebSocket handshake. The compress loop recovers first: it
+  re-fetches once when a later round dies right after `response.created`, and it runs
+  tool calls that arrived whole and continues. An upstream `error` event in a later
+  round counts as a cut unless it is that round's first event. Unchanged: other errors
+  the upstream reports, and close 1009, a malformed frame, or a timeout before the
+  first event; native compaction and reasoning-guard streams once they have started;
+  requests relayed without compression (`passthrough`); and all other hosts.
 - No configuration field, environment variable, package version, persistence
   format, or acp-kernel version is added or changed. Socket checkpoints are
   connection-local; ACP persistence remains unchanged. The ws implementation is

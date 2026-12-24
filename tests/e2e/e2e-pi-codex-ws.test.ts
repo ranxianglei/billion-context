@@ -26,7 +26,9 @@ process.env.NODE_ENV = "test";
 //   C  "auto" with a failing WS handshake: same-turn SSE fallback stays stamped;
 //   D  explicit "sse": regression guard, full fold cycle over HTTP;
 //   E  two subagent-style sessions sharing one proxy: distinct conversations,
-//      identical tool args, no cross-talk.
+//      identical tool args, no cross-talk;
+//   F  "auto" with the upstream WS dying mid-answer (#9166): bili closes pi's
+//      socket, so pi itself re-issues the turn over SSE.
 // Hermetic PI_CODING_AGENT_DIR + XDG dirs; spawn cwd outside the repo tree
 // (#815); pi pinned in CI (ci-e2e-pi-ws.yml).
 // Run: npm run build && ACP_TEST_E2E_PI_WS=1 node --import tsx --test tests/e2e/e2e-pi-codex-ws.test.ts
@@ -108,7 +110,7 @@ type MockUpstream = {
     stats: { wsConnections: number };
 };
 
-async function startMock(opts: { failUpgrade?: boolean; getRowsPath?: () => string | undefined } = {}): Promise<MockUpstream> {
+async function startMock(opts: { failUpgrade?: boolean; cutWs?: boolean; getRowsPath?: () => string | undefined } = {}): Promise<MockUpstream> {
     const rows: Row[] = [];
     const stats = { wsConnections: 0 };
     let serial = 0;
@@ -219,6 +221,15 @@ async function startMock(opts: { failUpgrade?: boolean; getRowsPath?: () => stri
                 try {
                     body = JSON.parse(String(raw)) as Item;
                 } catch {
+                    return;
+                }
+                if (opts.cutWs) {
+                    rows.push({ transport: "ws", body, full: [], headers: recordHeaders(req.headers) });
+                    const item = { type: "message", id: "msg_cut", role: "assistant", status: "in_progress", content: [] };
+                    peer.send(JSON.stringify({ type: "response.created", response: { id: "resp_cut", object: "response", status: "in_progress", output: [] } }));
+                    peer.send(JSON.stringify({ type: "response.output_item.added", output_index: 0, item }));
+                    peer.send(JSON.stringify({ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: "partial " }));
+                    setTimeout(() => peer.terminate(), 50);
                     return;
                 }
                 reply(body, recordHeaders(req.headers), "ws", (ev) => peer.send(JSON.stringify(ev)));
@@ -640,9 +651,9 @@ test("C: auto — upstream WS refusal falls back to HTTP egress; explicit sse un
     // bili now falls back to the supplier's plain HTTP/SSE leg instead of failing
     // the turn. This mock refuses the upgrade (503) yet still serves POST/SSE on
     // the same port, so the ping completes transparently over HTTP and pi sees a
-    // normal success. pi does no same-turn SSE fallback of its own (#2111: a
-    // mid-stream WS failure just throws), so success here can only mean bili's
-    // internal HTTP fallback carried the turn end-to-end.
+    // normal success. pi falls back to SSE only when its own socket fails (scenario
+    // F), which does not happen here, so success can only mean bili's internal HTTP
+    // fallback carried the turn end-to-end.
     const r = await piRun(ctx, "ping fallback");
     assert.equal(r.code, 0, `WS refusal falls back to HTTP egress (exit ${r.code})\n${r.stderr.slice(-2000)}`);
     assert.ok(r.stdout.includes("WS_E2E_OK"), "the turn's response returned through the HTTP fallback");
@@ -790,4 +801,33 @@ test("E: two subagent-style sessions share one proxy — distinct state, identic
     assert.ok(JSON.stringify(yTail.full).includes("BETA_Y_SEED"), "Y tail carries Y's own history");
     assert.ok(!JSON.stringify(xTail.full).includes("BETA_Y_SEED"), "concurrent turns did not mix X/Y histories");
     assert.ok(!JSON.stringify(yTail.full).includes("ALPHA_X_SEED"), "concurrent turns did not mix X/Y histories");
+});
+
+test("F: auto — an upstream WS cut mid-answer makes pi itself re-issue the turn over SSE (#9166)", { skip: skipReason, timeout: 900_000 }, async (t) => {
+    let ctx: Ctx | undefined;
+    const mock = await startMock({ cutWs: true });
+    t.after(async () => {
+        if (ctx) stopProxiesGracefully(ctx);
+        await new Promise((r) => setTimeout(r, 500));
+        if (ctx) teardownProxies(ctx);
+        mock.server.closeAllConnections();
+        await new Promise<void>((r) => mock.server.close(() => r()));
+    });
+    ctx = await startCtx("auto", mock.port);
+
+    // This mock never completes a WS turn, so the marker can only come over HTTP.
+    const r = await piRun(ctx, "ping cut");
+    assert.equal(r.code, 0, `exit ${r.code}\n${r.stderr.slice(-2000)}`);
+    assert.ok(r.stdout.includes("WS_E2E_OK"), "the HTTP leg answered the turn");
+    assert.deepEqual(mock.rows.map((x) => x.transport), ["ws", "http"], "one cut, one retry, no WS replays");
+    const [cutRow, retryRow] = mock.rows as [Row, Row];
+    assert.ok(cutRow.headers["session-id"], "the WS turn carries its session id");
+    assert.equal(retryRow.headers["session-id"], cutRow.headers["session-id"], "same conversation on both transports");
+
+    // The retry is pi's own request, not bili's refused-handshake HTTP egress:
+    // only pi's SSE transport sends this beta value.
+    assert.equal(retryRow.headers["openai-beta"], "responses=experimental");
+    const log = biliLog(ctx);
+    assert.match(log, /client closed phase=\w+ close_code=1011/);
+    assert.doesNotMatch(log, /upstream egress mode=http reason=ws-handshake-refused/);
 });

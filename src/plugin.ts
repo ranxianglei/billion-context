@@ -5030,6 +5030,8 @@ export async function pipePluginResponsesWithStrip(
     // #7666: degenerate-terminal retry budget (compress.degenerateRetry.
     // maxAttempts, three-level resolved by the caller). See the chat-pipe twin.
     degenerateRetryMaxAttempts?: number,
+    // #9166: session-less callers still know which host is asking.
+    transparentTruncation = transparentTruncationApplies(session),
 ): Promise<void> {
     let reader = stream.getReader();
     let decoder = new TextDecoder("utf-8");
@@ -6025,7 +6027,7 @@ export async function pipePluginResponsesWithStrip(
         // classifier; everyone else gets the in-band error frame.
         if (!sawTerminal && !res.destroyed && !res.writableEnded) {
             if (session) noteTruncatedUpstream(session, "responses", "eof");
-            emitUpstreamTruncation(res, "responses", false, log, buildTruncationDiag("eof"), transparentTruncationApplies(session));
+            emitUpstreamTruncation(res, "responses", false, log, buildTruncationDiag("eof"), transparentTruncation);
             return;
         }
     } catch (e) {
@@ -6063,7 +6065,7 @@ export async function pipePluginResponsesWithStrip(
         }
         loggerLog("warn", `[plugin] upstream stream read failed (responses): ${String(e instanceof Error ? e.message : e)} — truncation signal path`);
         if (session) noteTruncatedUpstream(session, "responses", "read-error");
-        emitUpstreamTruncation(res, "responses", false, log, buildTruncationDiag("read-error", e), transparentTruncationApplies(session));
+        emitUpstreamTruncation(res, "responses", false, log, buildTruncationDiag("read-error", e), transparentTruncation);
         return;
     } finally {
         reply?.foldEarly();

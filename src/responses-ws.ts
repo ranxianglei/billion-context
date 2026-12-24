@@ -13,6 +13,7 @@ import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
 import { BILI_TUNNEL_HEADER } from "./tunnel-guard.js";
+import { isHostOwnedCut } from "./stream-error.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings, sseEventData } from "./sse-util.js";
 import type { WsBridgeCodec, WsBridgeContext, WsBridgeSession } from "./ws-bridge.js";
 
@@ -88,6 +89,16 @@ export function extractWsOversizeError(error: unknown): ResponsesWsUpstreamError
         cur = (cur as { cause?: unknown }).cause;
     }
     return undefined;
+}
+
+/** #9166: the upstream socket died, as opposed to the upstream answering with an error. */
+export function isWsUpstreamCut(error: unknown): boolean {
+    let cur: unknown = error;
+    for (let hop = 0; cur !== null && typeof cur === "object" && hop < 4; hop++) {
+        if (cur instanceof ResponsesWsUpstreamError) return extractWsOversizeError(cur) === undefined;
+        cur = (cur as { cause?: unknown }).cause;
+    }
+    return false;
 }
 
 function object(value: unknown): value is JsonObject {
@@ -739,7 +750,9 @@ class ResponsesWsResponse extends http.ServerResponse {
         // the streaming normalizer) so a complete terminal frame isn't lost.
         this.buffer = finalizeSseLineEndings(this.buffer);
         this.drainSse();
-        if (!this.terminal && this.peer.readyState === WebSocket.OPEN) {
+        if (!this.terminal && isHostOwnedCut(this)) {
+            this.peer.close(1011, "upstream stream ended before a terminal event");
+        } else if (!this.terminal && this.peer.readyState === WebSocket.OPEN) {
             let details: unknown;
             try { details = JSON.parse(this.buffer); } catch { details = undefined; }
             const status = this.statusCode >= 400 ? this.statusCode : 502;
