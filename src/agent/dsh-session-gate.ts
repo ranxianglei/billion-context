@@ -16,7 +16,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, st
 import path from "node:path";
 import { stateDir } from "../paths.js";
 
-export type SessionGateMode = "all" | "sessions";
+type SessionGateMode = "all" | "sessions";
 
 export interface SessionGate {
     mode: SessionGateMode;

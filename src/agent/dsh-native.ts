@@ -2112,7 +2112,7 @@ async function maybeNegotiatedClaim(url: string, init: RequestInit | undefined):
     const messages = (body as { messages?: unknown }).messages;
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
     const sid = recallConversation(laneKey, recallHistoryFingerprints(messages));
-    if (sid === undefined) return undefined;
+    if (sid === undefined || !gateAllowsSession(sid)) return undefined;
     pendingNegotiatedStamps.set(init, sid);
     const stats = conversationRecallStatsLine();
     persistClientEvent(`bili-native-dsh: model request NEGOTIATED back onto session — takeover gate recalled ${maskUrlForDiagnostics(laneKey)} as a known continuation${stats}; compression and guards stay armed (#4082)`);
@@ -2673,7 +2673,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 if (again.state === "ok") {
                     persistClientEvent(`bili-native-dsh: takeover gate attribution recovered after ${attempt} settle-retr${attempt === 1 ? "y" : "ies"} — ${gateKeyOf(url)} claimed (#2924)`);
                     noteAttrRecovery();
-                    return true;
+                    return gateAllowsSession(again.sid);
                 }
                 if (again.state === "none") return refuseUnattributed(url, again, body, init);
             }
@@ -2748,12 +2748,10 @@ export async function apply(ctx: PluginContext): Promise<void> {
         persistClientEvent(`bili-native-dsh: session ${sid} is NOT enabled for million-context — model traffic goes DIRECT (uncompressed)`);
     };
     state.takeoverGate = (url, body, init) => {
-        // #1295: an operator-declared endpoint is explicitly "this URL IS my
-        // model API" — declaration outranks heuristic attribution (a provider
-        // plugin's LLM call may run outside dsh's ALS initiator scope). The
-        // proxy-side body disambiguation still guards against same-path
-        // non-conversation payloads being misrouted.
-        if (matchModelEndpoint(getDeclaredModelEndpoints(), url) !== undefined) return true;
+        // #1295: endpoint declaration proves a model URL, but it cannot prove
+        // session membership. In all-sessions mode it retains the existing
+        // fallback for provider plugins that run outside DSH attribution.
+        const declaredEndpoint = matchModelEndpoint(getDeclaredModelEndpoints(), url) !== undefined;
         const attr = attributionOf(ctx);
         if (attr.state === "ok") {
             threwStreak = 0;
@@ -2770,6 +2768,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             }
             return true;
         }
+        if (declaredEndpoint && gateAllowsSession(undefined)) return true;
         // #4082: before refusing an unattributed dispatch, try the negotiated
         // recall — the body itself may prove it is a known session's
         // continuation (retry / model switch shape). A claim here routes the
