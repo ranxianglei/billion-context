@@ -413,7 +413,7 @@ test("#9151 follow-up: block-table kstate_json is a WRITE-ONLY historical snapsh
             nudge: { atRefSeq: 5, atRawId: 2 },
             nextRuleId: 7,
         };
-        const kstateJson = serializeKstateResidual(state);
+        const kstateJson = serializeKstateResidual(state as unknown as Parameters<typeof serializeKstateResidual>[0]);
         egressBlockAppend(H.db, S, ops, kstateJson, 1_000);
         // the snapshot landed on BOTH block tables, byte-identical to the residual
         const stateRow = H.db.prepare("SELECT kstate_json FROM egress_block_state WHERE session_id = ? AND block_id = ?").get(S, "blk_a") as { kstate_json: string } | undefined;

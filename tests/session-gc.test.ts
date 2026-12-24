@@ -450,8 +450,8 @@ test("gcSessionFiles: stale duplicate keeps its companion while a namespaced twi
         const store = new SessionStore({ dir, debounceMs: 500 });
         // Meta fill-once migrated the session _unknown/ -> namespaced without
         // cleaning the old path; the store was never re-saved since the move
-        // (saveContentStore only writes when dirty), so the _unknown/ sibling
-        // is still the LIVE store — loadContentStore falls back to it when
+        // (the legacy content-store writer only wrote when dirty), so the _unknown/ sibling
+        // is still the LIVE companion — the legacy content-store reader fell back to it when
         // the namespaced one is absent.
         const stem = "twinbeefcafe1234";
         const fDup = writeFile(dir, `_unknown/${stem}.json`, JSON.stringify(envelope(`gc-twin-${stem}`, Date.now() - 10 * DAY, { metadata: { rawInputTokens: 5000 } })), 10);
@@ -471,7 +471,7 @@ test("gcSessionFiles: stale duplicate's companion IS co-deleted once the twin ow
     await withEnv({ BILI_SESSION_GC: "1" }, async () => {
         const store = new SessionStore({ dir, debounceMs: 500 });
         // The store was re-saved after the namespace move: the namespaced copy
-        // shadows the flat one (loadContentStore stops at the first existing
+        // shadows the flat one (the legacy content-store reader stopped at the first existing
         // candidate), so the flat sibling is dead bytes and co-deletion is safe.
         const stem = "twincafedeadbeef";
         const fDup = writeFile(dir, `_unknown/${stem}.json`, JSON.stringify(envelope(`gc-twinown-${stem}`, Date.now() - 10 * DAY, { metadata: { rawInputTokens: 5000 } })), 10);

@@ -15,7 +15,7 @@ import type http from "node:http";
 import type { CompressionCore, Config, CoreMessage, PackSurface, Prompts, RenderStrategy, ToolPrompts } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
-import type { PendingRetrieval, Session } from "../session.js";
+import type { Session } from "../session.js";
 import type { Prepared } from "../server.js";
 import type { DecideConfig } from "../nudge-decide.js";
 import type { IncrProbeHit } from "./egress-incremental.js";
@@ -110,7 +110,6 @@ export interface BuildToolsArgs {
     absorbBlock: { toolName?: string } | undefined;
     absorbActive: boolean;
     rulesActive: boolean;
-    ccrOn: boolean;
     imageRescaleArmed: boolean;
     blockOpsActive: boolean;
     toolPrompts: ToolPrompts | undefined;
@@ -168,8 +167,6 @@ export interface LanePreparedExtra {
     clientSystem: string;
     model: string | undefined;
     parsed: Record<string, unknown>;
-    attachedRetrievals: PendingRetrieval[] | undefined;
-    attachedRetrievalNoteIds: string[] | undefined;
     reasoningBlank: { enabled: boolean; threshold: number; tail: boolean } | undefined;
     /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
      *  round-2 compress-loop rebuild (anthropic only). */

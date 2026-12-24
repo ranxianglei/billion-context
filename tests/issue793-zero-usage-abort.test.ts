@@ -206,12 +206,6 @@ function makeCtx(id: string, logSink?: string[]): {
                 contextTokens: 0,
                 lastInputTokens: 112712,
                 compressCreditTokens: 0,
-                retrieveCalls: 0,
-                retrieveHits: 0,
-                retrieveMisses: 0,
-                storedBytes: 0,
-                storeBytesSaved: 0,
-                rangeRestores: 0,
             },
             metadata: {},
             state: createInitialState(),
@@ -220,7 +214,7 @@ function makeCtx(id: string, logSink?: string[]): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => {
             logSink?.push(m);

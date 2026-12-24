@@ -144,7 +144,7 @@ async function driveChat(sessionId: string, opts: RigOpts): Promise<string[]> {
                 injectTool: true,
                 injectNudge: true,
                 absorb: { enabled: true, contextThresholdPct: opts.absorbThresholdPct ?? 0 },
-                ...(opts.ccr === true ? { ccr: { enabled: true, minToolTokens: 50 } } : {}),
+                ...(opts.ccr === true ? { } : {}),
             },
             promptCache: { routing: "auto" },
             sessionHeader: "x-acp-session",

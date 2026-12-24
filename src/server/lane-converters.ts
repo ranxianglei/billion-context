@@ -45,9 +45,7 @@ import {
 import {
     ABSORB_TOOL_NAME,
     BILI_ACP_READONLY_TOOLS_RESPONSES,
-    BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE,
     BILI_ACP_TOOLS_RESPONSES,
-    BILI_ACP_TOOLS_RESPONSES_NO_RANGE,
     READ_ORIGINAL_IMAGE_TOOL,
     READ_ORIGINAL_IMAGE_TOOL_GOOGLE,
     READ_ORIGINAL_IMAGE_TOOL_OPENAI,
@@ -58,9 +56,7 @@ import {
     RULE_TOOL_RESPONSES,
     absorbToolsFor,
     blockOpsTools,
-    retrieveToolsFor,
 } from "../compress-tool.js";
-import { ccrLoopConfig, contentStoreOf, retrieveToolName } from "../store.js";
 import { egressPlaneGateOn, keepResponseId, renderNone as knobRenderNone } from "../knobs.js";
 import { stripDecisionReasoningFields } from "../nudge-decide.js";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
@@ -133,11 +129,10 @@ const googleAdapter: WireLaneAdapter = {
         const specs = [
             ...(a.absorbActive ? [absorbToolsFor((a.absorbBlock as { toolName?: string })?.toolName ?? ABSORB_TOOL_NAME).google] : []),
             ...(a.rulesActive ? [RULE_TOOL_GOOGLE] : []),
-            ...(a.ccrOn ? [retrieveToolsFor(retrieveToolName(a.session)).google] : []),
             ...(a.imageRescaleArmed ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []),
             ...(a.blockOpsActive ? blockOpsTools().google : []),
         ];
-        return injectGoogleTool(a.tools as GoogleTool[] | undefined, specs, a.toolPrompts, a.ccrOn, a.externalOn) as unknown[];
+        return injectGoogleTool(a.tools as GoogleTool[] | undefined, specs, a.toolPrompts, a.externalOn) as unknown[];
     },
     buildDecideSideBody: (a: DecideSideBodyArgs) => {
         const src = a.parsed as GoogleRequestBody;
@@ -189,7 +184,7 @@ export function prepareGoogleCountTokens(
         // prospective r<rid> first so the preview counts what the plane would actually
         // serve. No-op when the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
-        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: { ...config, egressPlaneOn: egressPlaneGateOn() }, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only" });
         const stripped = turn.messages; // #9176: no host-side strip (matches the main lane)
         const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(stripped as BiliMessage[], { model }) };
         delete (rebuilt as Record<string, unknown>).prompt_cache_key; // #9114: pck parity with the main lane
@@ -252,7 +247,7 @@ const anthropicAdapter: WireLaneAdapter = {
     // sessions (their own marks on message blocks or tools entries — WC-010's
     // combined budget) pass through untouched; otherwise bili computes its own
     // marks against the exact core toWire renders. Ephemeral tail count is 0:
-    // the record leg no longer appends CCR injections (#9175 egress ruling).
+    // the record leg no longer appends store-side injections (#9175 egress ruling).
     computeCacheMarks: (a: CacheMarksArgs) => {
         const src = a.parsed as AnthropicRequestBody;
         const clientControls = clientCacheControlsFromSidecars(a.core);
@@ -323,11 +318,10 @@ const anthropicAdapter: WireLaneAdapter = {
         const specs = [
             ...(a.absorbActive ? [absorbToolsFor((a.absorbBlock as { toolName?: string })?.toolName ?? ABSORB_TOOL_NAME).anthropic] : []),
             ...(a.rulesActive ? [RULE_TOOL] : []),
-            ...(a.ccrOn ? [retrieveToolsFor(retrieveToolName(a.session)).anthropic] : []),
             ...(a.imageRescaleArmed ? [READ_ORIGINAL_IMAGE_TOOL] : []),
             ...(a.blockOpsActive ? blockOpsTools().anthropic : []),
         ];
-        return injectTool(a.tools as unknown[] | undefined, specs, a.toolPrompts, a.ccrOn, a.externalOn) as unknown[];
+        return injectTool(a.tools as unknown[] | undefined, specs, a.toolPrompts, a.externalOn) as unknown[];
     },
     buildDecideSideBody: (a: DecideSideBodyArgs) => {
         const src = a.parsed as AnthropicRequestBody;
@@ -369,8 +363,6 @@ const anthropicAdapter: WireLaneAdapter = {
             systemNotes: a.systemNotes,
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
-            attachedRetrievals: a.attachedRetrievals,
-            attachedRetrievalNoteIds: a.attachedRetrievalNoteIds,
         };
     },
 };
@@ -411,11 +403,10 @@ const openaiAdapter: WireLaneAdapter = {
         const specs = [
             ...(a.absorbActive ? [absorbToolsFor((a.absorbBlock as { toolName?: string })?.toolName ?? ABSORB_TOOL_NAME).openai] : []),
             ...(a.rulesActive ? [RULE_TOOL_OPENAI] : []),
-            ...(a.ccrOn ? [retrieveToolsFor(retrieveToolName(a.session)).openai] : []),
             ...(a.imageRescaleArmed ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []),
             ...(a.blockOpsActive ? blockOpsTools().openai : []),
         ];
-        return injectOpenaiTool(a.tools as OpenAITool[] | undefined, specs, a.toolPrompts, a.ccrOn, a.externalOn) as unknown[];
+        return injectOpenaiTool(a.tools as OpenAITool[] | undefined, specs, a.toolPrompts, a.externalOn) as unknown[];
     },
     buildDecideSideBody: (a: DecideSideBodyArgs) => {
         const src = a.parsed as OpenAIRequestBody;
@@ -532,18 +523,16 @@ const responsesAdapter: WireLaneAdapter = {
 
     buildTools(a: BuildToolsArgs): unknown[] | undefined {
         const responsesTextProtocol = FORCE_TEXT_PROTOCOL;
-        const ccrOn = a.ccrOn;
         const blockOps = blockOpsTools();
         const respExtra = [
             ...(a.absorbActive ? [absorbToolsFor((a.absorbBlock as { toolName?: string })?.toolName ?? ABSORB_TOOL_NAME).responses] : []),
             ...(a.rulesActive ? [RULE_TOOL_RESPONSES] : []),
-            ...(ccrOn ? [retrieveToolsFor(retrieveToolName(a.session)).responses] : []),
             ...(a.imageRescaleArmed ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []),
             ...(a.blockOpsActive ? blockOps.responses : []),
         ];
         return responsesTextProtocol
-            ? injectResponsesTool(a.tools as unknown[] | undefined, [...(ccrOn ? BILI_ACP_READONLY_TOOLS_RESPONSES : BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE), ...(a.blockOpsActive ? blockOps.responses : [])], a.toolPrompts, a.externalOn)
-            : injectResponsesTool(a.tools as unknown[] | undefined, respExtra.length > 0 ? [...(ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), ...respExtra] : (ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), a.toolPrompts, a.externalOn);
+            ? injectResponsesTool(a.tools as unknown[] | undefined, [...BILI_ACP_READONLY_TOOLS_RESPONSES, ...(a.blockOpsActive ? blockOps.responses : [])], a.toolPrompts, a.externalOn)
+            : injectResponsesTool(a.tools as unknown[] | undefined, respExtra.length > 0 ? [...BILI_ACP_TOOLS_RESPONSES, ...respExtra] : BILI_ACP_TOOLS_RESPONSES, a.toolPrompts, a.externalOn);
     },
 
     buildDecideSideBody(a: DecideSideBodyArgs): Record<string, unknown> {

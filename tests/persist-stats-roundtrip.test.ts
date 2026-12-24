@@ -12,7 +12,7 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -20,7 +20,7 @@ function makeSession(id: string): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 
@@ -34,8 +34,6 @@ test("stats retrieval-quality counters survive a reload round-trip", async () =>
         const store = new SessionStore({ dir, debounceMs: 5, enabled: true });
         const s = makeSession("pq-1");
         s.stats.wholeBlockRestores = 3;
-        s.stats.wholeBlockRestoresPreciseAvailable = 7;
-        s.stats.rangeRestores = 2;
         await store.writeNow(s);
         await store.flushAll([]);
 
@@ -43,8 +41,6 @@ test("stats retrieval-quality counters survive a reload round-trip", async () =>
         const back = reloaded.loadSync("pq-1");
         assert.ok(back, "session reloaded");
         assert.equal(back.stats.wholeBlockRestores, 3, "wholeBlockRestores round-trips");
-        assert.equal(back.stats.wholeBlockRestoresPreciseAvailable, 7, "wholeBlockRestoresPreciseAvailable round-trips");
-        assert.equal(back.stats.rangeRestores, 2, "control counter still round-trips");
         await reloaded.flushAll([]);
     } finally {
         rmrf(dir);

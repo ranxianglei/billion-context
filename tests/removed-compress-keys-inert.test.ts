@@ -32,7 +32,7 @@ function withConfigFile(body: string, fn: () => void): void {
 
 // Warnings for the removed-key family only (other INERT emitters exist too).
 const familyWarns = (captured: Captured[]) =>
-    captured.filter((e) => e.level === "warn" && e.msg.includes("is INERT") && /absorb|imageCompression|compressAtFoldPoint/.test(e.msg));
+    captured.filter((e) => e.level === "warn" && e.msg.includes("is INERT") && /absorb|imageCompression|compressAtFoldPoint|ccr/.test(e.msg));
 
 // `absorb` was removed by #3293 but REVIVED by #3402/#3422 — it parses again
 // and is NOT inert; only imageCompression (#3266) stays in the removed family.
@@ -98,9 +98,26 @@ test("#6132: removed fold-point keys warn INERT once at every level (top-level, 
     stop();
 });
 
+test("#9228: removed compress.ccr warns INERT once and is ignored", () => {
+    const { captured, stop } = captureLogs();
+    withConfigFile(`{"compress":{"ccr":{"enabled":true,"toolName":"acp_retrieve"}}}`, () => {
+        const cfg = loadConfigFile();
+        const cs = parseCompressSettings(cfg.compress ?? {});
+        assert.equal((cs as Record<string, unknown>).ccr, undefined, "ccr is dropped — inert, not parsed");
+        const warns = familyWarns(captured);
+        assert.equal(warns.length, 1, `expected exactly one family INERT warning, got: ${warns.map((w) => w.msg).join(" | ")}`);
+        assert.match(warns[0]!.msg, /compress\.ccr/);
+        assert.match(warns[0]!.msg, /#9228/);
+        // Second load of the SAME content: deduped (one notice per process).
+        loadConfigFile();
+        assert.equal(familyWarns(captured).length, 1);
+    });
+    stop();
+});
+
 test("#3344: configs without the removed keys stay silent", () => {
     const { captured, stop } = captureLogs();
-    withConfigFile(`{"compress":{"ccr":{"enabled":true}}}`, () => {
+    withConfigFile(`{"compress":{"absorb":{"enabled":true}}}`, () => {
         loadConfigFile();
         assert.equal(familyWarns(captured).length, 0);
     });
@@ -136,7 +153,7 @@ test("removed kernel crush key warns INERT once (top-level + providers levels) a
 
 test("config without a crush key stays silent about crush", () => {
     const { captured, stop } = captureLogs();
-    withConfigFile(`{"compress":{"ccr":{"enabled":true}}}`, () => {
+    withConfigFile(`{"compress":{"absorb":{"enabled":true}}}`, () => {
         loadConfigFile();
         assert.equal(crushWarns(captured).length, 0);
     });

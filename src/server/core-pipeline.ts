@@ -18,7 +18,7 @@
 
 import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
-import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type PendingRetrieval, type Session } from "../session.js";
+import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
@@ -37,7 +37,6 @@ import {
 import { viableRanges } from "acp-kernel";
 import type { CompressionCore, Config, CoreMessage, RenderStrategy, ProcessTurnResult, NudgeDecision } from "acp-kernel";
 import { reapOrphansLogged, diagNudge, diagTagSummary, deriveTitle, isAutoInjectedNotification } from "../server.js";
-import { adoptContentStore, contentStoreOf } from "../store.js";
 import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { storeEffectiveRules } from "../rules-feature.js";
@@ -332,7 +331,6 @@ interface RunCorePipelineResult {
     readonly processedMessages: BiliMessage[];
     readonly egressMessages: BiliMessage[];
     readonly snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
-    readonly attachedRetrievals: PendingRetrieval[];
     readonly willInjectNudge: boolean;
     readonly decideTier1Arm: boolean;
     readonly decideFallbackOverride: boolean;
@@ -364,12 +362,11 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
         // per-turn pass — the incremental arm runs every turn and blanking there
         // was the review MAJOR-1. Config stays plain loopConfig.
         state: session.state, config: loopConfig, tokenCount, tokenCountSource,
-        renderTags: renderStrategy, contentStore: contentStoreOf(session),
+        renderTags: renderStrategy,
     });
     session.state = turn.state;
     const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
     if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
-    adoptContentStore(session, turn.contentStore);
 
     // --- snapshot + flush ---
     snapshotMessages(session, inp.snapshotTarget ?? originalMessages);
@@ -443,16 +440,10 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
     // --- reap orphans ---
     reapOrphansLogged(session, msgs, log, sessionId);
 
-    // (#9176) CCR retrieval injection removed. CCR is force-off while the egress
-    // plane is armed (ccrEnabled gates on the authority latch), so nothing is
-    // queued to attach on the eg-on path; attachedRetrievals stays empty for the
-    // lanes' mark/drop compat.
-    const attachedRetrievals: PendingRetrieval[] = [];
-
     // (#9176) image rescale removed — the record leg writes the kernel view as-is.
     const egressMessages = processedMessages;
 
-    return { turn, egIncremental, nudge, processedMessages, egressMessages, snapFlush, attachedRetrievals, willInjectNudge, decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, nudgeStampsBefore };
+    return { turn, egIncremental, nudge, processedMessages, egressMessages, snapFlush, willInjectNudge, decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, nudgeStampsBefore };
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +545,6 @@ export function composeCrossProtocol(args: {
         tokenCount,
         tokenCountSource: "estimate",
         renderTags: args.renderTags,
-        contentStore: undefined,
     });
     const outbound = coreToWire(args.outboundProtocol, turn.messages as BiliMessage[], { model: args.model });
     return { outbound, turn };
