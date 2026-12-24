@@ -22,6 +22,24 @@ import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
 const CC_COMPACTION_PROMPT =
     "Summarize the conversation so far. Your summary should be about 8-29 sentences. \nWrap your summary in <summary></summary> tags.\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block.";
 
+const CC_NATIVE_COMPACTION_PROMPT =
+    "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far.\nYour entire response must be plain text: a <summary> block.";
+
+test("#8605 requestExpectsProseSummary: native plain-text compaction phrasing is detected", () => {
+    assert.equal(requestExpectsProseSummary(CC_NATIVE_COMPACTION_PROMPT), true);
+    assert.equal(requestExpectsProseSummary(JSON.stringify({ messages: [{ role: "user", content: CC_NATIVE_COMPACTION_PROMPT }] })), true);
+    assert.equal(requestExpectsProseSummary(CC_NATIVE_COMPACTION_PROMPT.toUpperCase()), true);
+    for (const text of [
+        "Your entire response must be plain text.",
+        "Your entire response must be plain text: a <summery> block.",
+        "Write the implementation. <summary>Still need to apply the changes.</summary>",
+        "Inspect the result. <analysis>Still need to run the tool.</analysis>",
+        "<summary>Earlier conversation</summary>",
+    ]) {
+        assert.equal(requestExpectsProseSummary(text), false, text);
+    }
+});
+
 test("requestExpectsProseSummary: Claude Code compaction phrasing is detected", () => {
     assert.equal(requestExpectsProseSummary(CC_COMPACTION_PROMPT), true);
     assert.equal(requestExpectsProseSummary(`...earlier turns...\nuser: ${CC_COMPACTION_PROMPT}`), true, "matches inside a full wire body too");
@@ -167,8 +185,7 @@ test("#2612 chat: a bare </summary> in the HISTORY does not suppress the retry",
 
 // ---------- plugin responses pipe ----------
 
-function responsesCompactionReplyTurn(): string[] {
-    const text = `${SUMMARY_REPLY_BODY}${SUMMARY_REPLY_TAIL}`;
+function responsesCompactionReplyTurn(text = `${SUMMARY_REPLY_BODY}${SUMMARY_REPLY_TAIL}`): string[] {
     return [
         sse("response.created", { type: "response.created", response: { id: "resp_1", status: "in_progress" } }),
         sse("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "item_1", type: "message", content: [] } }),
@@ -274,6 +291,53 @@ test("#2612 loop: compliant compaction reply is NOT retried when the last user m
     assert.equal(fetchCalls, 0, "no auto-retry: the reply answers the compaction request");
     assert.ok(!out.includes("[ACP] stream error"), "no in-band error");
     assert.ok(out.includes("</summary>"), "the compliant summary reaches the client");
+});
+
+test("#8605 native plain-text compaction returns its summary without a retry in all three lanes", async (t) => {
+    const summary = "<summary>\nThe conversation summary.\n</summary>";
+    const requestText = JSON.stringify({ messages: [{ role: "user", content: CC_NATIVE_COMPACTION_PROMPT }] });
+
+    await t.test("plugin chat", async () => {
+        const out: string[] = [];
+        let calls = 0;
+        const refetch = () => {
+            calls += 1;
+            return Promise.resolve(streamOf(proseTurn("unexpected retry")));
+        };
+        await pipePluginChatWithStrip(
+            streamOf(proseTurn(summary)), makeRes(out), "openai", makeSession(), undefined, refetch,
+            undefined, false, requestText,
+        );
+        const text = out.join("");
+        assert.equal(calls, 0);
+        assert.equal(textDeltas(text), summary);
+        assert.equal((text.match(/\[DONE\]/g) ?? []).length, 1);
+    });
+
+    await t.test("plugin responses", async () => {
+        const out: string[] = [];
+        let calls = 0;
+        const refetch = () => {
+            calls += 1;
+            return Promise.resolve(streamOf([DONE]));
+        };
+        await pipePluginResponsesWithStrip(
+            streamOf(responsesCompactionReplyTurn(summary)), makeRes(out), makeSession(), undefined, refetch,
+            undefined, false, requestText,
+        );
+        const text = out.join("");
+        assert.equal(calls, 0);
+        assert.ok(text.includes(JSON.stringify(summary)));
+        assert.equal((text.match(/"type":"response\.completed"/g) ?? []).length, 1);
+    });
+
+    await t.test("proxy loop", async () => {
+        const messages: CoreMessage[] = [{ id: "u1", role: "user", contentType: "text", text: CC_NATIVE_COMPACTION_PROMPT }];
+        const { out, fetchCalls } = await drainOpenai(proseTurn(summary).join(""), [OPENAI_GOOD], "cc-native", messages);
+        assert.equal(fetchCalls, 0);
+        assert.equal(textDeltas(out), summary);
+        assert.equal((out.match(/\[DONE\]/g) ?? []).length, 1);
+    });
 });
 
 test("#2612 loop: the SAME reply IS still retried without the instruction (#2303 preserved)", async () => {
