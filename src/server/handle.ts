@@ -32,7 +32,7 @@ import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient
 import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
-import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
+import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, isTransientCompactionTurn, replaceBiliCompactionItems } from "../codex-compact.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -2493,7 +2493,8 @@ async function handleRequest(
         // as 50K). Latest wins: history grows monotonically within a session
         // and shrinks after native compaction boundaries, which is when the
         // re-send really gets cheaper.
-        if (parsed !== null && typeof parsed === "object") {
+        const transientCompactionTurn = isTransientCompactionTurn(protocol, parsed, req.headers, responsesCompact);
+        if (!transientCompactionTurn && parsed !== null && typeof parsed === "object") {
             session.metadata.rawInputTokens = estimateRawBodyTokens(parsed) + imageTokensInParsedBody(protocol, parsed, imageBillingFor(opts, upstreamOrigin), imageTokenCapFor(opts, upstreamOrigin));
         }
         if (anonAffinity) {
@@ -2527,7 +2528,7 @@ async function handleRequest(
             // /compact echo) intentionally does NOT update the chain: that
             // resume degrades to today's fresh-start behavior rather than
             // risking a side-request clobber.
-            const fp = prefixAffinity.chainFingerprint(affinityMessageList());
+            const fp = transientCompactionTurn ? null : prefixAffinity.chainFingerprint(affinityMessageList());
             if (fp) {
                 const tracked = prefixAffinity.peekChain(sessionId);
                 // #2791: a pre-upgrade (raw-hash) entry is always
@@ -3860,7 +3861,9 @@ async function handleRequest(
                     // without the full-history conversion (today's no-image
                     // result, minus the wasted wire→core pass).
                     // Eviction rides along (best-effort, throttled to once a minute).
-                    if (protocol && !countTokens) {
+                    const interceptableCodexCompact =
+                        transientCompactionTurn && !responsesCompact && codexCompactMode() === "intercept";
+                    if (protocol && !countTokens && !interceptableCodexCompact) {
                         session.incomingImageIndex = bodyMayCarryImages
                             ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
                             : new Map<string, IndexedImage[]>();
@@ -3948,7 +3951,7 @@ async function handleRequest(
                         parsed: laneParsed, req, opts, core, config: reqConfig, prompts: reqPrompts, surface: reqSurface, log, session,
                         pluginMode, internalFallback, nativeWindow: laneNativeWindow, model: laneModel, stream: laneStream,
                         visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
-                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
+                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel, identity: bodyIdentity,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
@@ -4060,7 +4063,7 @@ async function handleRequest(
                 // #2824: skipped for provably image-free bodies — the rebuild
                 // would find nothing regardless of which refs prepare just
                 // assigned (refs gate indexing; they cannot create images).
-                if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
+                if (!countTokens && !responsesCompact && protocol && prepared && !prepared.codexForge && bodyMayCarryImages) {
                     // #8512: index prepare's OWN core projection. The ref
                     // lookup is byRaw[m.id]; once a pin applied (plugin lane
                     // or wireNative lift), byRaw is keyed by host ids and a

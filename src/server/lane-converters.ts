@@ -79,7 +79,10 @@ import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import { stampEgressRids } from "./egress-lane-io.js";
-import { stripBiliCompactionItems } from "../codex-compact.js";
+import { codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, mergeForgedSummaries, replaceBiliCompactionItems, stripBiliCompactionItems } from "../codex-compact.js";
+import { applyAbsorbView } from "../absorb.js";
+import { adoptContentStore } from "../store.js";
+import { markDirty, snapshotMessages } from "../session.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import type { ConversationIdentity } from "../session-id.js";
@@ -470,6 +473,7 @@ const responsesAdapter: WireLaneAdapter = {
     // egress side-request test was egressTinyBudget(parsed) (base :497). gateToolInjectOnTitleGen:false
     // mirrors the anthropic adapter for the same reason.
     gateToolInjectOnTitleGen: false,
+    compactionTrigger: (p) => hasCompactionTrigger((p as ResponsesRequestBody).input),
     isTitleGen: (p) => {
         const v = (p as { max_output_tokens?: unknown }).max_output_tokens;
         return typeof v === "number" && v > 0 && v <= 200;
@@ -477,7 +481,14 @@ const responsesAdapter: WireLaneAdapter = {
     clampPath: (parsed) => ((parsed as Record<string, unknown>).max_output_tokens !== undefined ? "max_output_tokens" : undefined),
 
     toCore(parsed: unknown, opts: { egressPlaneOn: boolean }) {
-        const projection = responsesToCore(parsed as ResponsesRequestBody, { egressPlaneOn: opts.egressPlaneOn });
+        const body = parsed as ResponsesRequestBody;
+        if (Array.isArray(body.input)) {
+            const norm = replaceBiliCompactionItems(body.input);
+            if (norm.replaced > 0 || norm.dropped > 0) {
+                body.input = norm.items as ResponseInputItem[];
+            }
+        }
+        const projection = responsesToCore(body, { egressPlaneOn: opts.egressPlaneOn });
         return {
             msgs: projection.msgs as BiliMessage[],
             systemText: projection.systemParts.join("\n\n"),
@@ -592,10 +603,10 @@ export function prepareResponsesCompact(
     body: Buffer,
     parsed: ResponsesRequestBody,
     session: import("../session.js").Session,
-    _req: http.IncomingMessage,
-    _core: CompressionCore,
-    _config: Config,
-    _log: (level: string, msg: string) => void,
+    req: http.IncomingMessage,
+    core: CompressionCore,
+    config: Config,
+    log: (level: string, msg: string) => void,
 ): Prepared {
     ++session.stats.requests;
     const hadMsgIdFields =
@@ -606,7 +617,7 @@ export function prepareResponsesCompact(
     const cleaned = Array.isArray(parsed.input) ? stripBiliCompactionItems(parsed.input) : parsed.input;
     const stripped = hadMsgIdFields || (Array.isArray(parsed.input) && cleaned.length !== parsed.input.length);
     const forgeBody: ResponsesRequestBody = { ...parsed, input: cleaned };
-    return {
+    const base: Prepared = {
         body: stripped ? Buffer.from(JSON.stringify(forgeBody)) : body,
         session,
         processedMessages: [],
@@ -616,6 +627,67 @@ export function prepareResponsesCompact(
         compressInjected: false,
         resetAfterSuccess: true,
     };
+    const compactMode = String(codexCompactMode());
+    const intercepts = compactMode === "intercept" || compactMode === "takeover";
+    if (!intercepts || !isCodexHost(req.headers) || !Array.isArray(parsed.input)
+        || (compactMode !== "takeover" && !codexCompactGatePre(session, config.modelContextLimit))) {
+        return base;
+    }
+    const prevState = session.state;
+    const prevStore = session.contentStore;
+    const prevStoreDirty = session.contentStoreDirty === true;
+    try {
+        const projection = responsesToCore(forgeBody, { egressPlaneOn: egressPlaneGateOn() });
+        const compactConfig = ccrLoopConfig(session, { ...config, absorb: undefined, egressPlaneOn: egressPlaneGateOn() });
+        const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
+        const turn = core.processTurn({
+            messages: stampedMsgs,
+            state: session.state,
+            config: compactConfig,
+            tokenCount: usageGradeInputBaseline(session),
+            renderTags: knobRenderNone() ? "none" : "text-only",
+            contentStore: contentStoreOf(session),
+        });
+        session.state = turn.state;
+        adoptContentStore(session, turn.contentStore);
+        if (compactMode === "takeover" && !session.state.blocks.some((b) => b.active)) {
+            return {
+                ...base,
+                originalMessages: stampedMsgs,
+                processedMessages: turn.messages,
+            };
+        }
+        if (compactMode !== "takeover" && !codexCompactGate(session, config.modelContextLimit, true)) {
+            session.state = prevState;
+            session.contentStore = prevStore;
+            session.contentStoreDirty = prevStoreDirty;
+            return base;
+        }
+        const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
+        const captured = mergeForgedSummaries(prevForged, session.state.blocks);
+        if (captured.length !== (prevForged?.length ?? 0)) session.metadata.codexForgedSummaries = captured;
+        const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
+        const processed = repairResponsesAssistantOrdering(viewed, stampedMsgs).messages;
+        let output = patchResponsesInput(projection, processed);
+        if (typeof output === "string") {
+            session.state = prevState;
+            session.contentStore = prevStore;
+            session.contentStoreDirty = prevStoreDirty;
+            return base;
+        }
+        output = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(output));
+        snapshotMessages(session, projection.msgs);
+        markDirty(session);
+        log("info", `[${session.id}] codex compact intercepted (endpoint); forged history with ${output.length} item(s), upstream not contacted`);
+        return { ...base, resetAfterSuccess: false, codexForge: { kind: "endpoint", body: JSON.stringify({ output }), contentType: "application/json" } };
+    } catch (err) {
+        session.state = prevState;
+        session.contentStore = prevStore;
+        session.contentStoreDirty = prevStoreDirty;
+        if (err instanceof EgressFullTableLoadError) throw err;
+        log("warn", `[${session.id}] codex compact forge failed (${String(err)}); passing through to upstream`);
+        return base;
+    }
 }
 
 // — routing / identity helpers (pure; consumed by server.ts routing + tests) —

@@ -120,7 +120,7 @@ const KSTATE_RESIDUAL_FIELDS: readonly string[] = [
     ...KSTATE_RETIRED_FIELDS,
 ];
 
-export function serializeKstateResidual(state: CompressionState): string {
+export function serializeKstateResidual(state: { readonly [K in keyof CompressionState]?: unknown }): string {
     const residual: Record<string, unknown> = {};
     for (const field of KSTATE_RESIDUAL_FIELDS) {
         const value = (state as unknown as Record<string, unknown>)[field];
