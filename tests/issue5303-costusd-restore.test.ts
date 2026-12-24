@@ -5,9 +5,9 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 process.env.NODE_ENV = "test";
-// Pin the envelope → buildSession() legacy reload path — the exact cold-load
+// Pin the envelope → buildSession() JSON reload path — the exact cold-load
 // route where the dropped field lived (#5303).
-process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_STORAGE_UNIFIED = "shadow";
 
 import { createInitialState } from "acp-kernel";
 import { SessionStore } from "../src/persist.ts";

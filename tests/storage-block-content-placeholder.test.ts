@@ -75,7 +75,7 @@ test("legacy session without a block snapshot: SQLite load must decompress like 
     writer.cancelAll();
     writer.closeQuietly();
 
-    const legacy = reload(dir, "legacy", session);
+    const legacy = reload(dir, "shadow", session);
     const legacyText = resolveDecompress({ blockId: block.blockId }, { ...ctx, session: legacy }).text;
 
     reload(dir, "full", session); // organic import

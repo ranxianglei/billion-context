@@ -97,12 +97,12 @@ await withFullWriterOff("issue5805: a foreign envelope write still forces the ex
         await store.writeNow(s);
         const afterFirst = store.__staleGuardFullReadsForTests();
 
-        // A legacy-mode sibling (or a manual edit) drops a newer-shaped record
+        // A shadow-mode sibling (a lane that keeps the JSON envelope), or a manual edit drops a newer-shaped record
         // where this session's envelope would live — the landed-write stamp no
         // longer exists in the index-only lane, so the stat comparison is the
         // only proof the file was untouched.
         const prevMode = process.env.BILI_STORAGE_UNIFIED;
-        process.env.BILI_STORAGE_UNIFIED = "full";
+        process.env.BILI_STORAGE_UNIFIED = "shadow";
         try {
             const sibling = new SessionStore({ dir: siblingDir, debounceMs: 1, enabled: true, log: () => {} });
             try {
@@ -149,7 +149,7 @@ await withFullWriterOff("issue5805: a same-size foreign rewrite landing sub-ms l
         // and skip. NOTE: fs.utimesSync interprets NUMBER args as SECONDS —
         // pass M0/1000, not M0.
         const prevMode = process.env.BILI_STORAGE_UNIFIED;
-        process.env.BILI_STORAGE_UNIFIED = "full";
+        process.env.BILI_STORAGE_UNIFIED = "shadow";
         let sibling: SessionStore | undefined;
         try {
             sibling = new SessionStore({ dir: siblingDir, debounceMs: 1, enabled: true, log: () => {} });
