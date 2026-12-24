@@ -1409,23 +1409,33 @@ export function recordEgressTurn(args: {
         // the sentinel rid 0 instead of the msgid constant.
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
         // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
-        // #9232: it inspects the full VIEW, so it must not run for fold bookings — a
-        // fold re-renders the whole conversation, but diffEgressView emits NO op for
+        // #9232: it inspects the full VIEW (prev+next), NOT the ops actually written.
+        // A fold re-renders the whole conversation; diffEgressView emits NO op for
         // byte-equal survivor rows (they are no-ops, never written), yet they still
-        // appear in `next`, and the view assertion mistakes those no-op survivors for
-        // re-writes. Fold is incremental by construction and is guarded by the op-level
-        // U-gate above (the authoritative write check, keying on declared provenance).
-        // The normal record path keeps the assertion, now with the #8921 truncation
-        // provenance exemption. A fold is recognised by the `fold` flag (foldBooking)
-        // OR by the kernel's OWN proof of fold coverage in the block ledger
-        // (CompressionBlock.coveredRanges, #9120) — the latter is the production
-        // signal that a record carries a fold, so the view assertion cannot misfire on
-        // a fold's survivor rows however the record is booked.
-        const foldBooked = args.fold === true
+        // appear in `next`, so the view assertion mistakes those carried-forward
+        // survivors for full-mode re-writes. That is true for the fold booking itself
+        // AND for every later turn of the session (the post-fold view keeps carrying
+        // the same survivors), so once a session has folded, the view assertion is
+        // skipped for the rest of its life. Writes stay guarded by the op-level
+        // U-gate above, which runs unconditionally and keys on declared provenance —
+        // the authoritative write check. The normal (never-folded) record path keeps
+        // the assertion, now with the #8921 truncation provenance exemption.
+        // KNOWN LIMITATION (pending owner ruling): on a post-fold session a byte-
+        // identical full-mode re-write becomes a silent no-op instead of a loud fault.
+        // The view-based assertion cannot coexist with folds — at the view level a
+        // carried-forward survivor is indistinguishable from a full-mode rewrite; only
+        // the op stream distinguishes them, and the U-gate already owns the op stream.
+        // The durable fix is an op-aware assertion or the compress-produces-increment
+        // redesign (owner plan), NOT more exemptions bolted on here.
+        // Fold coverage is recognised by the `fold` flag (foldBooking, src/plugin.ts)
+        // OR by the kernel's own fold-coverage proof in the SESSION block ledger
+        // (CompressionBlock.coveredRanges, #9120) — session-cumulative, so it stays
+        // true for the rest of the session once a fold has landed.
+        const postFoldSession = args.fold === true
             || (args.blockLedger?.state.blocks ?? []).some(
                 (b) => b.active === true && b.coveredRanges !== undefined && b.coveredRanges.length > 0,
             );
-        if (!foldBooked) {
+        if (!postFoldSession) {
             assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids, args.truncatedRids);
         }
     }
