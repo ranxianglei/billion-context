@@ -284,7 +284,7 @@ const mcKnobStyle = (on: boolean): Record<string, unknown> => ({
 
 /** Server-owned gate: 'all' compresses every session (the historical
  *  default), 'sessions' only the listed ones. */
-type SessionGate = { mode: "all" | "sessions"; enabled: string[] };
+type SessionGate = { mode: "all" | "sessions"; enabled: string[]; excluded: string[] };
 
 /** Guard-wrapped parse of the gate body — an older or foreign build answering
  *  the route yields undefined (degraded switch), never a throw mid-render. */
@@ -299,13 +299,19 @@ function parseSessionGate(raw: unknown): SessionGate | undefined {
             if (typeof item === "string" && item.length > 0) enabled.push(item);
         }
     }
-    return { mode, enabled };
+    const excluded: string[] = [];
+    if (Array.isArray(o.excluded)) {
+        for (const item of o.excluded) {
+            if (typeof item === "string" && item.length > 0) excluded.push(item);
+        }
+    }
+    return { mode, enabled, excluded };
 }
 
 /** A session is compressed when the gate is global or names this exact id. */
 function gateEnabledFor(gate: SessionGate | undefined, sessionId: string | undefined): boolean {
     if (gate === undefined) return false;
-    if (gate.mode === "all") return true;
+    if (gate.mode === "all") return sessionId === undefined ? true : !gate.excluded.includes(sessionId);
     return sessionId !== undefined && gate.enabled.includes(sessionId);
 }
 
