@@ -219,6 +219,56 @@ test("#9276 a third turn keeps binding — the hole count does not grow with ech
     assert.deepEqual(rids, [1, 2, 3, 4, 5], "flow rids stay dense across three turns (#9276)");
 });
 
+test("#9276 negative direction — a DRIFTED echo of a tool call still fails loud on an armed lane, never silently re-binds or duplicates", () => {
+    const st = openStore();
+    const sid = "ses_9276_neg";
+
+    // Turn 1: user + one tool-call reply.
+    const user = { id: "", role: "user", contentType: "text", text: "go" };
+    const stampedUser = stampEgressRids(st, sid, [user] as unknown as BiliMessage[], "SYS", {}) as Array<{ ledgerSeq?: number }>;
+    recordEgressTurnDelta({
+        store: st, sessionId: sid,
+        prev: st.egressStateView(sid), baseSeq: st.egressStateMaxSeq(sid),
+        conversation: stampedUser as unknown as EgressSourceMsg[],
+        systemText: "SYS", nowMs: (now += 1_000), armed: false,
+    });
+    recordEgressGenerationOrphanEx({
+        store: st, sessionId: sid,
+        message: { id: "", role: "assistant", contentType: "tool-call", text: '{"path":"y"}', toolName: "read", toolCallId: "call_9" } as EgressSourceMsg,
+        nowMs: (now += 1_000), distinctGeneration: true,
+    });
+
+    // Turn 2: the seed echoes the tool call, but its arguments DRIFTED from the
+    // ledger (client corruption / an edit). The r<rid> bind must NOT silently
+    // swallow the drift: on an armed lane the U the diff produces is rejected
+    // loud (EgressInvariantFaultError) — nothing is written.
+    const view = st.egressStateView(sid);
+    const anchorIdx = view.findIndex((r) => r.rid === 2);
+    const seed = rebuildCoreFromLog(view.slice(0, anchorIdx + 1))!;
+    const drifted = [...seed];
+    drifted[1] = { ...drifted[1]!, text: '{"path":"TAMPERED"}' };
+    const tr = { id: "", role: "tool", contentType: "tool-result", toolCallId: "call_9", text: "done" };
+    const stamped = stampEgressRids(st, sid, [...drifted, tr] as unknown as BiliMessage[], undefined, { incrementalResend: true }) as Array<{ ledgerSeq?: number }>;
+    assert.equal(stamped[1]!.ledgerSeq, 2, "the drifted echo still binds to its ledger rid (the rid IS the identity)");
+    // Full-path shape: the whole view (echoes included) is the record
+    // conversation — this is where a drifted echo meets the record leg.
+    assert.throws(
+        () =>
+            recordEgressTurnDelta({
+                store: st, sessionId: sid,
+                prev: st.egressStateView(sid), baseSeq: st.egressStateMaxSeq(sid),
+                conversation: stamped as unknown as EgressSourceMsg[],
+                systemText: undefined, nowMs: (now += 1_000), armed: true,
+            }),
+        /Egress|frozen|invariant/i,
+        "an armed lane refuses the drifted rewrite — loud, nothing written",
+    );
+    const rows = dbOf(st)
+        .prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND rid = 2")
+        .get(sid) as { n: number };
+    assert.equal(rows.n, 1, "the drifted row did NOT duplicate into a second rid-2 insert");
+});
+
 test.after(() => {
     for (const s of stores) s.closeQuietly();
 });
