@@ -32,7 +32,7 @@ import {
     redactSecretsInText,
     setMaskHostsEnabled,
 } from "../src/log-mask.ts";
-import { assertPortDead } from "./port-race.ts";
+import { withDeadPortRetry } from "./port-race.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 /** #255 Part B: logs (bili.log + launcher tmp log) must carry no sensitive
@@ -502,22 +502,15 @@ test("proxy error log: connection failure to non-public upstream leaks nothing (
     setRegistryForTest({});
     let proxy: http.Server | undefined;
     try {
-        // #2889: grab a proven-free port instead of hardcoding 59999 — a
-        // squatter on a hardcoded port turns the expected refusal into a
-        // 403/200 (#1689 family) and false-reds this test.
-        const holder = http.createServer();
-        holder.listen(0, "127.0.0.1");
-        await once(holder, "listening");
-        const deadPort = (holder.address() as { port: number }).port;
-        await close(holder);
+        // #2889/#8329: start proxy first, then allocate a proven-dead port
+        // right before each dial; retry up to 3 attempts if a squatter lands
+        // in the residual gap between assertPortDead and the proxy dial.
         const opts: ProxyOptions = {
             port: 0,
             host: "127.0.0.1",
             upstream: "http://127.0.0.1",
             proxy: "",
-            routes: {
-                [`http://127.0.0.1:${deadPort}`]: { models: { "gpt-test": { context: 400_000 } } },
-            },
+            routes: {},
             modelContextLimit: 400_000,
             kernelConfig: defaultConfig(400_000),
             compress: { injectTool: false, injectNudge: false },
@@ -539,18 +532,20 @@ mitm: { enabled: false, domains: [] },
         proxy = await startServer(opts);
         await once(proxy, "listening");
         const proxyPort = (proxy.address() as { port: number }).port;
-        // #1689/#2889: prove the freed port is actually dead right before the
-        // dial — a squatter would turn the expected refusal into a 403/200.
-        await assertPortDead(deadPort);
-        const resp = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${deadPort}/v1/chat/completions`, {
-            method: "POST",
-            headers: { "content-type": "application/json", "x-acp-session": "log-mask-err" },
-            body: JSON.stringify({ model: "gpt-test", messages: [{ role: "user", content: "hi" }] }),
-        });
-        assert.equal(resp.status, 502);
-        await resp.text();
+        const result = await withDeadPortRetry(async (deadPort, attempt) => {
+            captured.length = 0;
+            opts.routes[`http://127.0.0.1:${deadPort}`] = { models: { "gpt-test": { context: 400_000 } } };
+            const resp = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${deadPort}/v1/chat/completions`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-acp-session": `log-mask-err-${attempt}` },
+                body: JSON.stringify({ model: "gpt-test", messages: [{ role: "user", content: "hi" }] }),
+            });
+            const body = await resp.text();
+            return { ok: resp.status === 502, value: { status: resp.status, body } };
+        }, { maxAttempts: 3 });
+        assert.equal(result.value.status, 502, `expected 502 on dead port ${result.port}, got ${result.value.status}: ${result.value.body.slice(0, 200)}`);
         const all = captured.map((c) => c.msg).join("\n");
-        assert.ok(!all.includes(`127.0.0.1:${deadPort}`), `non-public upstream origin leaked into error log:\n${all}`);
+        assert.ok(!all.includes(`127.0.0.1:${result.port}`), `non-public upstream origin leaked into error log:\n${all}`);
         const errLine = captured.find((c) => c.msg.includes("upstream request failed"));
         assert.ok(errLine, `error log missing:\n${all}`);
         assert.ok(errLine.msg.includes("<private-host>"), errLine.msg);
@@ -576,11 +571,6 @@ test("mitm CONNECT tunnel failure: err.message host scrubbed from log (#255)", a
     setRegistryForTest({});
     let proxy: http.Server | undefined;
     try {
-        const holder = http.createServer();
-        holder.listen(0, "127.0.0.1");
-        await once(holder, "listening");
-        const deadPort = (holder.address() as { port: number }).port;
-        await close(holder);
         const opts: ProxyOptions = {
             port: 0,
             host: "127.0.0.1",
@@ -612,23 +602,30 @@ autoRestartOnUpdate: false,
         proxy = await startServer(opts);
         await once(proxy, "listening");
         const proxyPort = (proxy.address() as { port: number }).port;
-        // #1689: prove the freed port is actually dead right before the tunnel
-        // attempt — a squatter would turn the expected refusal into a 200.
-        await assertPortDead(deadPort);
-        const sock = net.connect(proxyPort, "127.0.0.1");
-        let buf = "";
-        await new Promise<void>((resolve, reject) => {
-            sock.on("data", (d) => { buf += d.toString(); if (buf.includes("\r\n\r\n")) resolve(); });
-            sock.on("error", reject);
-            sock.write(`CONNECT 127.0.0.1:${deadPort} HTTP/1.1\r\nHost: 127.0.0.1:${deadPort}\r\n\r\n`);
-        });
-        sock.destroy();
-        assert.ok(buf.startsWith("HTTP/1.1 502"), buf);
+        // #1689/#8329: allocate a proven-dead port right before each tunnel
+        // attempt and retry up to 3 times if a parallel squatter lands in
+        // the residual gap.
+        const result = await withDeadPortRetry(async (deadPort) => {
+            captured.length = 0;
+            const sock = net.connect(proxyPort, "127.0.0.1");
+            let buf = "";
+            try {
+                await new Promise<void>((resolve, reject) => {
+                    sock.on("data", (d) => { buf += d.toString(); if (buf.includes("\r\n\r\n")) resolve(); });
+                    sock.on("error", reject);
+                    sock.write(`CONNECT 127.0.0.1:${deadPort} HTTP/1.1\r\nHost: 127.0.0.1:${deadPort}\r\n\r\n`);
+                });
+            } finally {
+                sock.destroy();
+            }
+            return { ok: buf.startsWith("HTTP/1.1 502"), value: buf };
+        }, { maxAttempts: 3 });
+        assert.ok(result.value.startsWith("HTTP/1.1 502"), result.value);
         const all = captured.map((c) => c.msg).join("\n");
         const tunnelLine = captured.find((c) => c.msg.includes("connect failed"));
         assert.ok(tunnelLine, `tunnel failure log missing:\n${all}`);
-        assert.ok(tunnelLine.msg.includes(`<private-host>:${deadPort}`), tunnelLine.msg);
-        assert.ok(!all.includes(`127.0.0.1:${deadPort}`), `raw tunnel target leaked into logs via err.message:\n${all}`);
+        assert.ok(tunnelLine.msg.includes(`<private-host>:${result.port}`), tunnelLine.msg);
+        assert.ok(!all.includes(`127.0.0.1:${result.port}`), `raw tunnel target leaked into logs via err.message:\n${all}`);
     } finally {
         setLogCapture(null);
         if (prev.xdgState === undefined) delete process.env.XDG_STATE_HOME;
