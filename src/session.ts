@@ -335,16 +335,6 @@ export type Session = {
          *  bili's rebuild. */
         inBody?: InboundSlot;
         settledInBody?: InboundSlot;
-        /** #4805: the conversation's latest ADMITTED message id — the single
-         *  needle the settle-side membership probe tests each resent history
-         *  against. Updated only by member / first-turn / main-scale
-         *  requests, so a foreign payload can neither pass nor hijack it.
-         *  In-memory only; a restart replants it on the first turn. */
-        latestKnownMsgId?: string;
-        needlePayloadUpper?: number;
-        /** #4805: the in-flight request's probe verdict ({member, needle}),
-         *  recorded at prepare and consumed by settleUsageReport. */
-        requestMembership?: { member: boolean; needle: string | null };
         /** #5293: the user aborted (Esc'd) the model stream mid-turn. The
          *  interrupted turn's partial output never reports usage, so the next
          *  usage-grade reading jumps by exactly that unreported mass — counted

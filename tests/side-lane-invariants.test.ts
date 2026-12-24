@@ -416,7 +416,7 @@ test("(J) post-#3400: acp_read_original_image is bili-owned for #1897 demotion",
 // staleness cannot catch a seconds-old contaminant, so the defense is
 // directional SIZE plus credit exemption, at two independent decision
 // points (each guard alone breaks the freeze loop; incident regression
-// detail in tests/issue4805-anchor-pollution.test.ts).
+// detail in #4805).
 function anchorSession(anchor: number): Session {
     return {
         id: "s4805",

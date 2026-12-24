@@ -18,7 +18,6 @@ import {
 import { log as loggerLog } from "./logger.js";
 import { METADATA_CANONICAL_SYS_FP, METADATA_FOLD_COVERAGE, METADATA_LAST_RESPONSES_MODE, METADATA_SYSTEM_FP } from "./fold-reconcile.js";
 import { clearPostRebuildAnchor, markDirty, type Session } from "./session.js";
-import { isForeignMembership } from "./request-membership.js";
 import { billInputUsage } from "./billing.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -2122,21 +2121,8 @@ export function settleUsageReport(
         session.stats.inputTokens += s.total;
         // #4899: USD spend ledger — input/cache-read/cache-write billed at the
         // per-request stamped price, in lockstep with the token counters above
-        // (foreign #4805 payloads bill too: the tokens were really spent, the
-        // gate only protects this conversation's anchor family).
+        // (foreign payloads bill too: the tokens were really spent).
         billInputUsage(session, { total: s.total, cached: s.reportedCached, creation: s.creation });
-        // #4805: id-membership gate — a report produced by a request whose
-        // message ids do not join this session's known id family is foreign
-        // billing data under a colliding session key (auxiliary host personas
-        // stamp the host conversation id on their own tiny payloads). It
-        // still counts toward cumulative usage, but it is not this
-        // conversation's truth and must not touch the anchor family. Abstain
-        // paths (no evidence / first turns / #2821 re-mints) settle exactly
-        // as before: the gate only ever refuses the clearly-foreign.
-        if (isForeignMembership(session.transient?.requestMembership)) {
-            const m = session.transient!.requestMembership!;
-            loggerLog("info", `[${session.id}] [membership] usage sample (total=${s.total}) refused anchor write: its request did not carry the conversation's latest message id (needle=${m.needle ?? "-"}) — foreign payload under a shared session id (#4805)`);
-        } else {
         // Net out this turn's compress credit: the post-compress re-request
         // re-sends the unfolded history, so its usage report over-reports the
         // context the NEXT request will actually carry (see stream.ts applyRanges).
@@ -2235,7 +2221,6 @@ export function settleUsageReport(
         // re-arms both in one event).
         delete session.stats.overflowArmTokens;
         delete session.stats.overflowArmCompletionReserve;
-        }
     }
     // #1933 F1: roll the pending pair forward to the current turn's value —
     // it will be consumed by the NEXT report (or cleared when the lane
