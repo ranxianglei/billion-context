@@ -6,6 +6,10 @@ export type {
   ProcessTurnInput,
   ProcessTurnIncrementalInput,
   ApplyCompressionInput,
+  FoldDeltaInput,
+  FoldDeltaInsertion,
+  FoldDeltaUpdate,
+  FoldDeltaResult,
 } from "./compress.js";
 export {
   createInitialState,

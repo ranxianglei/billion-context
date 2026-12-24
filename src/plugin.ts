@@ -8,7 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
+import { EgressInvariantFaultError, recordEgressFoldDelta, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
 import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, reasoningBlankRidsFromRefs } from "./server/egress-lane-io.js";
@@ -2795,12 +2795,13 @@ export async function handlePluginTool(
             }
             // #8887: a compress on an egress-plane session folds the branch, but the fold must be
             // booked into the flow table HERE — not deferred to the next model turn. The kernel
-            // updates session.state (applyCompression); re-render the folded conversation from the
-            // same dense op-log source the fold ran against, and record it now, atomically with the
-            // eg block ledger. compress produces the D-run (retired cells) + the fresh summary I; U
-            // is never produced by compress — the diff turns an I into a U only when a row's bytes
-            // change. Without this the fold is invisible to the flow until a later turn resends the
-            // folded branch (which an envelope client never does), so the summary never lands.
+            // updates session.state (applyCompression); #9232: the fold's ledger product is a
+            // DELTA computed from the same dense op-log source the fold ran against
+            // (computeFoldDelta — the full view is never rebuilt), landed now, atomically with the
+            // eg block ledger. The delta declares the D-run (retired cells) + the fresh summary I;
+            // U appears only when a row's bytes change. Without this the fold is invisible to the
+            // flow until a later turn resends the folded branch (which an envelope client never
+            // does), so the summary never lands.
             if (session.metadata.egressAuthority === true
                 && (toolResult.outcome === "applied" || toolResult.outcome === "partial")
                 && (toolResult.blocksCreated ?? 0) > 0) {
@@ -2831,51 +2832,59 @@ export async function handlePluginTool(
                     // dropped at source), so the #9029/#8797 tripwires pass by
                     // construction — pinned in tests/egress-fold-booking-no-truncate.test.ts.
                     const foldConfig = { ...effectiveConfig(session, deps.config), egressPlaneOn: true };
-                    const turn = deps.core.processTurn({
+                    // #9232: the fold's product is a DELTA, not a view.
+                    // computeFoldDelta runs the same all-phase pipeline the old
+                    // re-render ran and diffs its output against foldSrc in ID
+                    // space; the full view never crosses the boundary, so the
+                    // armed full-duplicate assertion (which inspects a full
+                    // VIEW) has nothing to reject here — and stays armed for
+                    // every view-producing path.
+                    const foldDelta = deps.core.computeFoldDelta({
                         messages: foldSrc,
                         state: session.state,
                         config: foldReasoningBlank !== undefined ? { ...foldConfig, reasoningBlank: foldReasoningBlank } : foldConfig,
                         tokenCount: statusInputBaseline(session),
                         renderTags: "none",
                     });
-                    session.state = turn.state;
+                    session.state = foldDelta.state;
                     const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
-                    // armed: the booking is guarded by the D-gate, not record-only — an unguarded
-                    // write path defeats the gate's whole purpose (owner ruling 2026-12-19: a write
-                    // path that skips the invariant check is no write path). The booking's op shape
-                    // passes the D-gate's PER-OP exemptions that fire BEFORE any msgid matching: a
-                    // middle D-run with the carrier I inserted exactly where the run retired is
-                    // exempt (b) flanked-by-carrier, and a tail fold is exempt (a) suffix-run. The
-                    // #8804 msgid="" demoted-row concern (h_-root demotion blanks the msgid, and the
-                    // coverage exemption matches by msgid) never reaches those rows here — (a)/(b)
-                    // continue the op before the per-row msgid loop. End-to-end proof: the fork e2e
-                    // suite (T12 + the passing T's) runs armed and stays green.
-                    // No try/catch here: a booking failure (including a genuine D-gate fault) propagates
-                    // to the handler's outer catch and surfaces as a 500. Degrading to the old deferred
-                    // booking would hide a broken receipt behind a warn — the fold is already committed
-                    // in session.state, so the error must be loud, not swallowed (owner ruling
-                    // 2026-12-19, AGENTS.md rule 0).
-                    const foldView = recordEgressTurn({
+                    // #9232: the booking lands the delta through the gated
+                    // append — the armed U-gate (accepted bytes frozen except
+                    // provenance-exempt U) runs UNCHANGED; the view-level
+                    // full-duplicate assertion has no view to inspect and is
+                    // NOT skipped anywhere (it stays armed for every
+                    // view-producing path; #9244's skip-the-assertion approach
+                    // was closed for exactly this reason).
+                    // No try/catch here: a booking failure propagates to the
+                    // handler's outer catch and surfaces as a 500. Degrading
+                    // to the old deferred booking would hide a broken receipt
+                    // behind a warn — the fold is already committed in
+                    // session.state, so the error must be loud, not swallowed
+                    // (owner ruling 2026-12-19, AGENTS.md rule 0).
+                    const foldView = recordEgressFoldDelta({
                         store: foldStore,
                         sessionId: session.id,
-                        prev: undefined,
-                        conversation: turn.messages as unknown as EgressSourceMsg[],
+                        foldSrc,
+                        deletedIds: foldDelta.deletedIds,
+                        inserted: foldDelta.inserted,
+                        updated: foldDelta.updated,
                         systemText,
                         nowMs: Date.now(),
-                        armed: true,
-                        fold: true,
                         blockLedger: egressBlockLedgerFor(session),
-                        // #8921: the fold booking re-renders the conversation through the
-                        // kernel, whose emergency-truncation latch clips old large tool
-                        // outputs — a clipped row's U is server-side rendering, exempt by
-                        // provenance (the latch's rids), never by bytes. Without this the
-                        // armed U-gate 500s on the issue's own reproduction path.
+                        // #8921: a clipped row's U is server-side rendering,
+                        // exempt by provenance (the latch's rids), never by
+                        // bytes. (#9235 gates emergency truncation OFF on the
+                        // egress plane, so this set is usually empty — the
+                        // exemption machinery stays for the latch's provenance
+                        // contract.)
                         truncatedRids: egressTruncationRids(session.state),
-                        // #9176: the kernel's reasoning-blank node declared which reasoning
-                        // rows it blanked at fold time (refs -> rids); the armed U-gate
-                        // exempts exactly those rows' U (fold reclaim provenance), so the
-                        // reclaimed reasoning's bytes change doesn't trip the freeze.
-                        reasoningBlankRids: reasoningBlankRidsFromRefs(turn.reasoningBlankRefs),
+                        // #9176: the kernel's reasoning-blank node declared
+                        // which reasoning rows it blanked at fold time
+                        // (refs -> rids); the armed U-gate exempts exactly
+                        // those rows' U (fold reclaim provenance), so the
+                        // reclaimed reasoning's bytes change doesn't trip the
+                        // freeze.
+                        reasoningBlankRids: reasoningBlankRidsFromRefs(foldDelta.reasoningBlankRefs),
                     });
                     // #9004: persist the booked carrier rid onto the block so the
                     // kernel stamps it as ledgerSeq on every re-render — the record
