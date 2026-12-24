@@ -529,7 +529,7 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
+        let record = (m.ledgerSeq !== undefined || m.orphan !== undefined || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
         // wireIndex is a volatile wire-element POSITION stamp — the wire codecs
@@ -608,7 +608,8 @@ export function buildEgressViewRows(
         // content hash). A req row keeps the id the client/kernel gave it.
         // (h_ retired: a residual req-row h_ is no longer preserved for a
         // migration U — an id-only h_→r<rid> change is exempt via isIdRemintU.)
-        if (declaredRid !== undefined && msgid === "" && !m.orphan && declaredDir === "res") {
+        if (declaredRid !== undefined && serverRid === undefined && msgid === "" && !m.orphan && declaredDir === "res") {
+            if (record === m) record = Object.assign({}, m);
             (record as { id?: unknown }).id = `r${declaredRid}`;
         }
         rows.push({
@@ -1050,10 +1051,20 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         // reply capture used to carry in bytes.id is rewritten here, the one
         // place where the row's rid is known.
         const dir: "req" | "res" = op.type === "I" && op.direction === "res" ? "res" : "req";
-        let resIdRewritten = false;
+        let idRewritten = false;
+        let staleServerIdRewritten = false;
         if (dir === "res" && typeof rec.id === "string" && rec.id !== `r${op.rid}`) {
+            const { element } = elementOfCore(rec.id);
+            if (EGRESS_R_ROOT_RE.test(element) && element !== `r${op.rid}`) staleServerIdRewritten = true;
             rec.id = `r${op.rid}`;
-            resIdRewritten = true;
+            idRewritten = true;
+        } else if (op.type === "I" && typeof rec.id === "string") {
+            const { element, ordinal } = elementOfCore(rec.id);
+            if (EGRESS_R_ROOT_RE.test(element) && element !== `r${op.rid}`) {
+                rec.id = ordinal > 0 ? `r${op.rid}#p${ordinal}` : `r${op.rid}`;
+                idRewritten = true;
+                staleServerIdRewritten = true;
+            }
         }
         // #8856 exemption: a tool-call core's text IS its wire arguments —
         // every wire parser sets it that way (kernel/src/wire/openai.ts emits
@@ -1062,7 +1073,10 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
         // serve-from-log rebuild. The kernel's own renderTags policy
         // ("text-plus-tool-result") never tags tool-call cores either. These
         // rows are exempt from owner assertion #1 — called out in the #8856 PR.
-        if (rec.contentType === "tool-call") continue;
+        if (rec.contentType === "tool-call") {
+            if (staleServerIdRewritten) op.bytes = JSON.stringify(rec);
+            continue;
+        }
         const text = typeof rec.text === "string" ? rec.text : "";
         const leading = LEADING_ACP_TAG_RE.exec(text);
         // Already canonical: same rid and the right direction. A req tag without
@@ -1075,7 +1089,7 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
             // 12-19 owner directive): persist the id rewrite even on the skip
             // path, or the pre-stamped row keeps its content-hash id and an
             // echo of it hard-faults (#8953). Text stays byte-identical.
-            if (resIdRewritten) op.bytes = JSON.stringify(rec);
+            if (idRewritten) op.bytes = JSON.stringify(rec);
             continue;
         }
         const body = leading !== null && refToIndex(leading[1]!) === op.rid ? text.slice(leading[0].length) : text;

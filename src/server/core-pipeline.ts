@@ -17,6 +17,7 @@
 //     what each lane can reach, and the F-C re-decode tail is protocol-specific).
 
 import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { lastReqRidInView } from "./envelope.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
 import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type PendingRetrieval, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -73,21 +74,21 @@ type EgressDeferHandler = NonNullable<Parameters<typeof recordEgressTurnSafely>[
  *  handle stays valid; a non-reprepare register against the same tail is the
  *  TOCTOU resend, which register's eviction drops as stale.
  *
- *  The handler also reports the largest non-res insert rid in the batch, which
- *  the caller keeps as the ack watermark (egressPendingMaxRid). */
+ *  The handler also reports the last non-system req rid in projected view order
+ *  (KDD #27: NOT max(op.rid)), which the caller keeps as the ack anchor
+ *  (egressPendingBaseRid). */
 export function makeEgressDeferHandler(args: {
     sessionId: string;
     egressTailKey: string;
     isReprepare: boolean;
-    setPending: (handle: EgressPendingTurn, maxRid: number | undefined) => void;
+    setPending: (handle: EgressPendingTurn, baseRid: number | undefined) => void;
 }): EgressDeferHandler {
     const { sessionId, egressTailKey, isReprepare, setPending } = args;
     return (batch) => {
         const migrated = isReprepare ? migrateEgressPendingForRefold(sessionId, egressTailKey, batch) : undefined;
         const handle = migrated ?? registerEgressPending(sessionId, batch, egressTailKey);
-        let maxRid: number | undefined;
-        for (const op of batch.ops) if (op.type === "I" && op.rid > 0 && op.direction !== "res" && (maxRid === undefined || op.rid > maxRid)) maxRid = op.rid;
-        setPending(handle, maxRid);
+        const baseRid = lastReqRidInView(batch.projected);
+        setPending(handle, baseRid > 0 ? baseRid : undefined);
     };
 }
 

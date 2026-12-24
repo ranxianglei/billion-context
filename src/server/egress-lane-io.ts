@@ -918,7 +918,7 @@ export function stampEgressRids(
  *  the number recorded". */
 function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
     const { element, ordinal } = elementOfCore(m.id);
-    if (element !== "" && !EGRESS_H_ROOT_RE.test(element) && !FLOW_PLACEHOLDER_RE.test(element)) return m;
+    if (element !== "" && !EGRESS_H_ROOT_RE.test(element) && !EGRESS_R_ROOT_RE.test(element) && !FLOW_PLACEHOLDER_RE.test(element)) return m;
     const id = ordinal > 0 ? `r${rid}#p${ordinal}` : `r${rid}`;
     if (m.id === id) return m;
     return { ...m, id };

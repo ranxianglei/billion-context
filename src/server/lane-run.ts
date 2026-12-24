@@ -94,7 +94,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
     }
     let preparedEgressHandle: EgressPendingTurn | undefined;
-    let egressPendingMaxRid: number | undefined;
+    let egressPendingBaseRid: number | undefined;
     ++session.stats.requests;
 
     let clientSystem = "";
@@ -248,7 +248,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: outboundSystem ?? clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
+                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: outboundSystem ?? clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, baseRid) => { preparedEgressHandle = handle; egressPendingBaseRid = baseRid; } }) });
                 egressRecordOk = recorded !== null;
             }
         }
@@ -333,7 +333,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     let responseHeaders: Record<string, string> | undefined;
     if (egressArmed && egressRecordOk) {
-        const ack = buildAck(sessionId, egressPendingMaxRid);
+        const ack = buildAck(sessionId, egressPendingBaseRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
     const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, systemNotes: sysNotes, renderStrategy, clientSystem, model, parsed, attachedRetrievals: undefined, attachedRetrievalNoteIds: undefined, reasoningBlank: undefined, cacheMarks };
