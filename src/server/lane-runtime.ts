@@ -101,12 +101,13 @@ export interface WireLaneAdapter {
      *  computeOn runs after the kernel pass (non-incremental) or after the
      *  ledger serve (incremental); stampSystem rewrites the body system field. */
     cacheMarks?: { computeOn(a: CacheMarksCtx): LaneCacheState; stampSystem(systemOut: unknown, state: LaneCacheState | undefined): unknown };
-    /** openai renders its system as a leading message in the conversation rather
-     *  than a body field; the hook splices the assembled sysParts in. */
-    injectSystemIntoWire?(contents: unknown, sysParts: string[]): unknown;
     /** observability after a nudge is injected (anthropic/openai emitNudgeInjected
      *  + nudgeDebugMeta). */
     nudgePostInject?(a: NudgePostInjectCtx): void;
+    /** an extra wrap layer applied to the nudge text between withFirstSightDrain
+     *  and withMarkerIntegrityNote (anthropic's withSummaryBudgetNote). Default:
+     *  identity (the google lane applies no budget note). */
+    nudgeBudgetNote?(a: { text: string; externalOn: boolean }): string;
     /** render + attach the retrieval notes after the nudge block (anthropic/openai). */
     retrievalNotes?(a: RetrievalNotesCtx): { contents: unknown; attachedRetrievalNoteIds: string[] };
     /** the lane's billed-caliber stats (anthropic/openai/responses carry the
@@ -199,6 +200,10 @@ export interface NudgePostInjectCtx {
     text: string;
     nudge: NudgeDecision;
     contents: unknown;
+    /** the conversation BEFORE the nudge was appended — anthropic's
+     *  nudgeDebugMeta computes the turnKey from the pre-nudge array so it stays
+     *  stable across the turn's re-injections (#326 parity). */
+    preContents: unknown;
     sessionId: string;
 }
 

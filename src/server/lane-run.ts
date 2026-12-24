@@ -345,10 +345,12 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
                 try {
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, adapter.protocol);
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(rendered.text, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers));
+                        const drained = withFirstSightDrain(rendered.text, turn.nudge.reason, externalSummaryEnabled(config));
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(adapter.nudgeBudgetNote ? adapter.nudgeBudgetNote({ text: drained, externalOn: externalSummaryEnabled(config) }) : drained, visibilityMarkers));
+                        const preContents = contents;
                         contents = adapter.appendNudge(contents, wireText, model);
                         nudgeOutcome = "injected";
-                        if (adapter.nudgePostInject) adapter.nudgePostInject({ kind: "fallback", text: wireText, nudge: turn.nudge, contents, sessionId });
+                        if (adapter.nudgePostInject) adapter.nudgePostInject({ kind: "fallback", text: wireText, nudge: turn.nudge, contents, preContents, sessionId });
                     } else {
                         nudgeOutcome = "skipped";
                     }
@@ -364,10 +366,12 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers));
+                        const drained = withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config));
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(adapter.nudgeBudgetNote ? adapter.nudgeBudgetNote({ text: drained, externalOn: externalSummaryEnabled(config) }) : drained, visibilityMarkers));
+                        const preContents = contents;
                         contents = adapter.appendNudge(contents, wireText, model);
                         nudgeOutcome = "injected";
-                        if (adapter.nudgePostInject) adapter.nudgePostInject({ kind: "decide", text: wireText, nudge: turn.nudge, contents, sessionId });
+                        if (adapter.nudgePostInject) adapter.nudgePostInject({ kind: "decide", text: wireText, nudge: turn.nudge, contents, preContents, sessionId });
                     } else {
                         nudgeOutcome = "skipped";
                         log("info", `[${sessionId}] [acp-decide] yes but no live range left to target — skipping injection`);
@@ -381,10 +385,12 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
                 try {
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, adapter.protocol);
                     if (rendered.text) {
-                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(rendered.text, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers));
+                        const drained = withFirstSightDrain(rendered.text, turn.nudge.reason, externalSummaryEnabled(config));
+                        const wireText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(adapter.nudgeBudgetNote ? adapter.nudgeBudgetNote({ text: drained, externalOn: externalSummaryEnabled(config) }) : drained, visibilityMarkers));
+                        const preContents = contents;
                         contents = adapter.appendNudge(contents, wireText, model);
                         nudgeOutcome = "injected";
-                        if (adapter.nudgePostInject) adapter.nudgePostInject({ kind: "legacy", text: wireText, nudge: turn.nudge, contents, sessionId });
+                        if (adapter.nudgePostInject) adapter.nudgePostInject({ kind: "legacy", text: wireText, nudge: turn.nudge, contents, preContents, sessionId });
                     } else {
                         nudgeOutcome = "skipped";
                     }
