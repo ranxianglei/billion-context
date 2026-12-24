@@ -108,7 +108,10 @@ export async function probeLiveness(origin: string, budgetMs: number): Promise<L
     if (!conn.ok) return { state: "dead", detail: conn.detail ?? "connect failed" };
     try {
         const res = await fetch(`${origin}/__bili/health`, { signal: AbortSignal.timeout(budgetMs) });
-        if (!res.ok) return { state: "dead", detail: `HTTP ${res.status}` };
+        if (!res.ok) {
+            await res.body?.cancel().catch(() => {});
+            return { state: "dead", detail: `HTTP ${res.status}` };
+        }
         try {
             const data = (await res.json()) as { ok?: unknown };
             if (data.ok !== true) return { state: "dead", detail: "health payload reports not-ok" };
