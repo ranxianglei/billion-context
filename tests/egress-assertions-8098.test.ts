@@ -62,7 +62,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, EgressInvariantFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressFoldDelta, EgressInvariantFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { buildEgressBlockSnapshots, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
@@ -255,7 +255,20 @@ test("#8098-11: end-to-end fold through the DB — the block plane rows carry re
     // structurally (no id parsing). The conversation carries the flow's own
     // ids (r<rid>).
     turn(st, sid, [M("r1", "hello"), M("r2", "reasoning…", "assistant"), M("r3#p1", "the answer", "assistant"), M("r4", "bye")]);
-    turn(st, sid, [M("acp_summary_y2", "fold summary"), M("r4", "bye")], { blockLedger: fold("blk1", ["r1", "r2", "r3#p1"], { coveredRanges: [{ start: 1, end: 3 }] }) });
+    // #9232: the fold booking lands the DELTA (deleted/inserted/updated), not a
+    // full re-record — the covered rows retire via D, the summary arrives via
+    // I, the untouched survivor stays silent (bytes-equal → no op).
+    recordEgressFoldDelta({
+        store: st,
+        sessionId: sid,
+        foldSrc: [M("r1", "hello"), M("r2", "reasoning…", "assistant"), M("r3#p1", "the answer", "assistant"), M("r4", "bye")],
+        deletedIds: ["r1", "r2", "r3#p1"],
+        inserted: [{ afterId: "r4", message: M("acp_summary_y2", "fold summary") }],
+        updated: [{ id: "r4", message: M("r4", "bye") }],
+        systemText: "SYS",
+        nowMs: (now += 1_000),
+        blockLedger: fold("blk1", ["r1", "r2", "r3#p1"], { coveredRanges: [{ start: 1, end: 3 }] }),
+    });
     const db = dbOf(st);
     const stateRow = db.prepare("SELECT payload, flow_op_seq FROM egress_block_state WHERE session_id = ? AND block_id = ?").get(sid, "blk1") as { payload: string; flow_op_seq: number };
     const p = JSON.parse(stateRow.payload) as Record<string, unknown>;

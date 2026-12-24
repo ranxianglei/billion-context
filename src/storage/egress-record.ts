@@ -47,7 +47,7 @@
  * corrupted/truncated log).
  */
 
-import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { diffEgressView, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
@@ -1447,6 +1447,194 @@ export function recordEgressTurn(args: {
     // keeps its best-effort legacy behavior and the mark is not set.
     try {
         return appendEgressTurnBatch({ store, sessionId, ops, baseSeq, nowMs, prev, ledger: args.blockLedger });
+    } catch (err) {
+        if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) markEgressRecordingFault(err);
+        throw err;
+    }
+}
+
+/** #9232: fold-delta declarations → ledger ops. The mapper mirrors
+ *  diffEgressView's op SHAPES and ORDER exactly — D-runs in prev-view
+ *  order (consecutive deleted rows merge), then U in output order, then I
+ *  in output order with fresh rids dense above the frontier — so replaying
+ *  the produced ops over `prev` lands the same view the old full
+ *  re-render's diff would have produced. The delta IS the product; no full
+ *  view is ever built (owner ruling 2026-12-24, #9232: 从根源断绝全量产出,
+ *  not 全量产出后截取增量). Ground truth: tests/egress-fold-delta-9232.test.ts
+ *  pins ops-equivalence against diffEgressView(prev, re-rendered view). */
+export function buildFoldDeltaOps(args: {
+    sessionId: string;
+    prev: EgressViewRow[];
+    /** The fold's input view (egressOpLogSource output) — the id space the
+     *  kernel's delta declarations live in. EgressSourceMsg (the recorder's
+     *  own message shape) — the kernel's CoreMessage delta output is
+     *  assignable to it. */
+    foldSrc: readonly EgressSourceMsg[];
+    deletedIds: readonly string[];
+    inserted: ReadonlyArray<{ afterId: string | null; message: EgressSourceMsg }>;
+    updated: ReadonlyArray<{ id: string; message: EgressSourceMsg }>;
+    ridHighWater: number;
+}): EgressOp[] {
+    const deletedIdSet = new Set(args.deletedIds);
+    // The fold's input id space (egressOpLogSource output). A prev row maps
+    // to a foldSrc row by id: flow rows were re-keyed to `r<own rid>` by
+    // stampFlowNumbers, carriers keep their msgid. A prev row with NO
+    // foldSrc counterpart was EXCLUDED from the fold input (client-id rows,
+    // un-echoed captures) — the old path retired it by absence from the
+    // re-rendered view; the delta declares the same absence.
+    const foldSrcIds = new Set(args.foldSrc.map((m) => m.id));
+
+    // rid frontier — diffEgressView's walk (the system row consumes
+    // nothing; a prev row missing a rid defensively consumes the next
+    // number). A healthy store's view always carries valid rids, so this
+    // is max(highWater, max prev rid) in practice.
+    let rid = Math.max(args.ridHighWater, 0);
+    const prevByRid = new Map<number, EgressViewRow>();
+    const prevByMsgid = new Map<string, EgressViewRow>();
+    for (const r of args.prev) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+        if (typeof r.rid !== "number" || r.rid < 1) { rid += 1; continue; }
+        if (r.rid > rid) rid = r.rid;
+        if (!prevByRid.has(r.rid)) prevByRid.set(r.rid, r);
+        if (!prevByMsgid.has(r.msgid)) prevByMsgid.set(r.msgid, r);
+    }
+
+    // id → prev row. Flow rows were re-keyed to `r<own rid>` by
+    // stampFlowNumbers, so the full id matches EGRESS_R_ROOT_RE and the rid
+    // resolves directly; carriers keep their msgid as id. Lookup order:
+    // msgid first (exact), then r-root parse.
+    const resolvePrevRow = (id: string): EgressViewRow => {
+        const byMsgid = prevByMsgid.get(id);
+        if (byMsgid !== undefined) return byMsgid;
+        if (EGRESS_R_ROOT_RE.test(id)) {
+            const byRid = prevByRid.get(Number(id.slice(1)));
+            if (byRid !== undefined) return byRid;
+        }
+        throw new EgressIdentityFaultError(
+            `fold delta: id "${id}" resolves to no ledger row — the delta was computed against a different view than the store holds`);
+    };
+
+    const ops: EgressOp[] = [];
+    // D-runs (prev-view order, consecutive deleted rows merge). The system
+    // row is the carrier — never retired (diffEgressView matches it
+    // positionally; it also breaks a run).
+    let runStart: number | null = null;
+    let runEnd: number | null = null;
+    for (const r of args.prev) {
+        const isSystem = r.msgid === EGRESS_SYSTEM_MSGID;
+        const flowId = `r${r.rid}`;
+        const rowFoldSrcId = foldSrcIds.has(flowId) ? flowId : foldSrcIds.has(r.msgid) ? r.msgid : undefined;
+        const deleted = !isSystem && (rowFoldSrcId === undefined ? true : deletedIdSet.has(rowFoldSrcId));
+        if (deleted) {
+            if (runStart === null) { runStart = r.rid as number; runEnd = r.rid as number; }
+            else runEnd = r.rid as number;
+        } else if (runStart !== null) {
+            ops.push({ type: "D", start: runStart, end: runEnd as number });
+            runStart = null;
+            runEnd = null;
+        }
+    }
+    if (runStart !== null) ops.push({ type: "D", start: runStart, end: runEnd as number });
+
+    // U (output order) — emitted ONLY on a real bytes difference
+    // (diffEgressView's bytes-equal rule: identical survivors produce no
+    // op at all).
+    for (const upd of args.updated) {
+        const prevRow = resolvePrevRow(upd.id);
+        const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
+        if (prevRow.bytes !== row.bytes) {
+            const u: UpdateOp = { type: "U", rid: prevRow.rid as number, bytes: row.bytes };
+            if (row.role !== undefined) u.role = row.role;
+            ops.push(u);
+        }
+    }
+
+    // I (output order) — fresh rids dense above the frontier; the anchor is
+    // the preceding OUTPUT row's rid (survivor → its ledger rid, earlier
+    // insertion → its fresh rid, null → the system row's sentinel or null).
+    const freshRidById = new Map<string, number>();
+    const systemRow = args.prev.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
+    for (const ins of args.inserted) {
+        let afterRid: number | null;
+        if (ins.afterId === null) {
+            afterRid = systemRow !== undefined ? (systemRow.rid ?? 0) : null;
+        } else if (freshRidById.has(ins.afterId)) {
+            afterRid = freshRidById.get(ins.afterId)!;
+        } else {
+            afterRid = resolvePrevRow(ins.afterId).rid as number;
+        }
+        const row = buildEgressViewRows([ins.message] as EgressSourceMsg[], undefined)[0]!;
+        const insRid = row.msgid === EGRESS_SYSTEM_MSGID ? 0 : ++rid;
+        freshRidById.set(ins.message.id, insRid);
+        const op: InsertOp = {
+            type: "I",
+            rid: insRid,
+            msgid: row.msgid,
+            after: afterRid,
+            tokens: row.tokens,
+            typeTag: row.type,
+            direction: row.direction ?? "req",
+            bytes: row.bytes,
+        };
+        if (row.role !== undefined) op.role = row.role;
+        if (row.partNum !== undefined) op.partNum = row.partNum;
+        ops.push(op);
+    }
+    return ops;
+}
+
+/** #9232: the fold booking's entry — lands a kernel-computed fold delta
+ *  (computeFoldDelta) into the flow + block ledger in ONE gated append.
+ *  The gated chain mirrors recordEgressTurn's armed chain MINUS the
+ *  view-level assertion: the delta product has no full view to inspect,
+ *  and the armed full-duplicate assertion stays armed for every
+ *  view-producing path. The fix removes the full view, NOT the assertion
+ *  (#9244's skip-the-assertion-while-keeping-the-full-production was
+ *  closed for exactly this reason). The armed per-op U-gate (accepted
+ *  bytes frozen except provenance-exempt U) runs UNCHANGED. No try/catch
+ *  around the caller's fold: a booking failure propagates loudly (owner
+ *  ruling 2026-12-19 — the fold is already committed in session.state). */
+export function recordEgressFoldDelta(args: {
+    store: EgressOpLogStore;
+    sessionId: string;
+    foldSrc: readonly EgressSourceMsg[];
+    deletedIds: readonly string[];
+    inserted: ReadonlyArray<{ afterId: string | null; message: EgressSourceMsg }>;
+    updated: ReadonlyArray<{ id: string; message: EgressSourceMsg }>;
+    systemText: string | undefined;
+    nowMs: number;
+    blockLedger?: EgressBlockLedgerInput;
+    /** #8921: kernel truncation latch rids — U provenance exemption. */
+    truncatedRids?: ReadonlySet<number>;
+    /** #9176: reasoning-blank rids — U provenance exemption. */
+    reasoningBlankRids?: ReadonlySet<number>;
+}): EgressViewRow[] {
+    const prev = args.store.egressStateView(args.sessionId);
+    const ridHighWater = args.store.egressStateMaxRid?.(args.sessionId) ?? 0;
+    const ops = buildFoldDeltaOps({
+        sessionId: args.sessionId,
+        prev,
+        foldSrc: args.foldSrc,
+        deletedIds: args.deletedIds,
+        inserted: args.inserted,
+        updated: args.updated,
+        ridHighWater,
+    });
+    // The gated chain (recordEgressTurn's armed shape): tag-only-U filter →
+    // citation stamp+invariant → armed per-op U-gate. The view-level
+    // full-duplicate assertion is deliberately absent — there is no view
+    // product to inspect (see the doc above).
+    ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
+    stampEgressOpCitations(args.sessionId, ops);
+    assertEgressCitationInvariant(args.sessionId, ops);
+    assertEgressOpsInvariants(args.sessionId, prev, [], ops, false, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
+    // #7577 D3: first-observed wall clock on each I row (the I row IS the
+    // message's birth).
+    for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
+    if (args.systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = args.systemText;
+    const baseSeq = args.store.egressStateMaxSeq(args.sessionId);
+    try {
+        return appendEgressTurnBatch({ store: args.store, sessionId: args.sessionId, ops, baseSeq, nowMs: args.nowMs, prev, ledger: args.blockLedger });
     } catch (err) {
         if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) markEgressRecordingFault(err);
         throw err;
