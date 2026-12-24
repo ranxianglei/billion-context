@@ -37,16 +37,24 @@ export type HandoffReply = ReturnType<typeof createHandoffReply>;
  */
 function baseIdOfCore(m: BiliMessage): string | null {
     const text = m.text ?? "";
+    // #9271: on the egress plane the codec mints NO id — rows are born "" and
+    // the record leg issues the server-issued r<rid> (KDD #28). baseIdOfCore
+    // was the one place still deriving the off-plane content-hash identity on
+    // the plane: the h_ it handed to ClusterCounter leaked into the reply
+    // bytes and faulted the record leg's identity guard. Passing egressPlaneOn
+    // keeps it in the plane's identity space ("" births through ClusterCounter
+    // unchanged, #8949); off-plane the bytes are identical to before.
+    const plane = { egressPlaneOn: egressPlaneGateOn() };
     switch (m.contentType) {
         case "text":
             if (m.imagePart) return null;
-            return deriveCanonicalMessageId(m.originalRole ?? m.role, "text", text);
+            return deriveCanonicalMessageId(m.originalRole ?? m.role, "text", text, plane);
         case "reasoning":
-            return deriveCanonicalMessageId("assistant", "reasoning", text);
+            return deriveCanonicalMessageId("assistant", "reasoning", text, plane);
         case "tool-call":
-            return deriveCanonicalMessageId("assistant", "tool-call", canonicalToolArgs(text), { toolName: m.toolName });
+            return deriveCanonicalMessageId("assistant", "tool-call", canonicalToolArgs(text), { ...plane, toolName: m.toolName });
         case "tool-result":
-            return deriveCanonicalMessageId("tool", "tool-result", text, { toolName: m.toolName });
+            return deriveCanonicalMessageId("tool", "tool-result", text, { ...plane, toolName: m.toolName });
         default:
             return null;
     }

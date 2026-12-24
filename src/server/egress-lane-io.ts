@@ -50,7 +50,7 @@
 // egressPlane:false to disable) and each lane's arming condition are owned by
 // the caller.
 
-import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, egressEchoContentEq, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
@@ -1134,7 +1134,7 @@ export function recordEgressReply(
         if (ledgerIsHost) return false;
         // Idempotency / degenerate-continuation guard (review M3/M1): a reply
         // SEQUENCE identical to the ledger's current tail (same count, same role
-        // + same kernel id at every position) is a re-continuation or a retry —
+        // + same CONTENT at every position) is a re-continuation or a retry —
         // the ledger already holds it, and recording it again would duplicate
         // the rows (an empty-input continuation whose mock/upstream reply
         // matches the previous one). This generalizes the original single-message
@@ -1143,7 +1143,18 @@ export function recordEgressReply(
         // history) would otherwise accumulate duplicates PERMANENTLY — no later
         // request diff can remove them (the client never re-sends the history),
         // and a restart/cold load shows the reply twice to the model. Real
-        // continuations differ in content → differ in kernel id → record.
+        // continuations differ in content → record.
+        // #9271: the comparison is CONTENT, never the id field. The recorded
+        // row's bytes.id is the server-issued r<rid> (the record leg rewrites
+        // it, #8908), while the incoming reply carries the kernel's own id
+        // ("" on the plane since #8949) — the two id spaces never agree, so
+        // the old `tailId !== msg.id` comparison was dead the moment a reply
+        // was recorded and every retry duplicated the tail.
+        // egressEchoContentEq strips the server-managed id class (h_ /
+        // r<rid> / acp_flow / ""), the citation tag layer and the volatile
+        // sidecars, then compares the content JSON. The probe drops exactly
+        // the fields buildEgressViewRows drops from a recorded row, so both
+        // sides reduce to the same content shape.
         {
             const n = replyMessages.length;
             if (view.length >= n) {
@@ -1152,9 +1163,9 @@ export function recordEgressReply(
                     const tail = view[view.length - n + i]!;
                     const msg = replyMessages[i]!;
                     if (tail.msgid === EGRESS_SYSTEM_MSGID || msg.role !== tail.role) { allMatch = false; break; }
-                    let tailId: string | undefined;
-                    try { tailId = (JSON.parse(tail.bytes) as { id?: unknown }).id as string | undefined; } catch { tailId = undefined; }
-                    if (tailId === undefined || tailId !== msg.id) { allMatch = false; break; }
+                    const probe: Record<string, unknown> = { ...(msg as unknown as Record<string, unknown>) };
+                    for (const k of ["id", "ledgerSeq", "orphan", "direction", "cacheControl", "wireIndex"]) delete probe[k];
+                    if (!egressEchoContentEq(tail.bytes ?? "", JSON.stringify(probe))) { allMatch = false; break; }
                 }
                 if (allMatch) return false;
             }
