@@ -383,7 +383,7 @@ export async function prepareGoogle(
             detectRewrite: { shouldRun: true, dshWitness: false },
             foldWarnSuppressed: isTitleGen,
         });
-        const { turn, egressMessages, willInjectNudge, emergencyPressureHeld } = pipeline;
+        const { turn, egressMessages, egIncremental, willInjectNudge, emergencyPressureHeld } = pipeline;
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
@@ -444,7 +444,7 @@ export async function prepareGoogle(
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
-                    conversation: withoutTurnSeparators(laneCoreForRecord),
+                    conversation: withoutTurnSeparators(egIncremental ? laneCoreForRecord.slice(egTailFrom) : laneCoreForRecord),
                     systemText: googleOutboundSystem ?? googleClientSystem,
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });

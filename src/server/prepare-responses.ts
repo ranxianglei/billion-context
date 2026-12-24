@@ -690,7 +690,7 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
             foldWarnSuppressed: isCompactionTrigger,
             imageRescale: false,
         });
-        const { turn, willInjectNudge, emergencyPressureHeld } = pipeline;
+        const { turn, egIncremental, willInjectNudge, emergencyPressureHeld } = pipeline;
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
@@ -733,7 +733,7 @@ const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, 
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: egressIncrActive,
-                    conversation: coreForRecord,
+                    conversation: egIncremental ? coreForRecord.slice(egTailFrom) : coreForRecord,
                     systemText: projection.systemParts.join("\n\n"),
                     chainDeclared: typeof parsed.previous_response_id === "string" && parsed.previous_response_id !== "",
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),

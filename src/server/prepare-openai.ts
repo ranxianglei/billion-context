@@ -607,7 +607,7 @@ export async function prepareOpenai(
             foldWarnSuppressed: isTitleGen,
             retrievals: true,
         });
-        const { turn, egressMessages, willInjectNudge, emergencyPressureHeld } = pipeline;
+        const { turn, egressMessages, egIncremental, willInjectNudge, emergencyPressureHeld } = pipeline;
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
@@ -654,7 +654,7 @@ export async function prepareOpenai(
                         baseSeq: egressBaseSeq,
                         // #9121: turn separators are OUTBOUND-ONLY; a legacy dirty ledger replayed
                         // through this lane must not re-book them (the record seam would fault).
-                        conversation: withoutTurnSeparators(egressMessages),
+                        conversation: withoutTurnSeparators(egIncremental ? egressMessages.slice(egTailFrom) : egressMessages),
                         systemText: openaiOutboundSystem,
                         nowMs: Date.now(),
                         blockLedger: egressBlockLedgerFor(session),

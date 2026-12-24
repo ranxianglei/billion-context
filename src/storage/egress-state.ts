@@ -758,6 +758,16 @@ export function upsertEgressRows(
         if (r.msgid !== EGRESS_SYSTEM_MSGID && typeof r.rid === "number" && r.rid > rid) rid = r.rid;
     }
     let prevSystem: EgressViewRow | undefined;
+    // #9174: the ledger frontier — the last non-system prev row (prev is in pos
+    // order). A tail-append records ONLY the increment (next = [system?, tail]),
+    // so no bound row establishes an anchor between the system row and a fresh
+    // tail row; without this, the fresh row anchors after the system (pos 1)
+    // instead of after the ledger. Fresh rows with no bound-row anchor (last is
+    // null/0) fall back to this frontier.
+    let prevFrontierRid: number | undefined;
+    for (const r of prev) {
+        if (r.msgid !== EGRESS_SYSTEM_MSGID && typeof r.rid === "number" && r.rid >= 1) prevFrontierRid = r.rid;
+    }
     const prevByRid = new Map<number, EgressViewRow>();
     // #9014: view position of each addressable prev row. The fork cutoff is
     // evaluated BY POSITION, not by numeric rid: egress_base_rid (the tail)
@@ -909,7 +919,13 @@ export function upsertEgressRows(
         // #9021 (NIT-1): claim the number so a SECOND row stamped with the same
         // rid this pass cannot fresh-I it too (egressReplay would see a duplicate).
         consumed.add(insRid);
-        const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
+        // #9174: anchor a fresh row after the last anchored row; when none was
+        // anchored in this pass (last is null — first row — or 0 — the system
+        // row just processed) and the ledger already has rows, anchor after the
+        // ledger frontier so a tail-append lands AFTER the existing flow, not
+        // after the system header.
+        const anchorRid: number | null = (last !== null && last !== 0) ? last : (prevFrontierRid ?? last);
+        const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: anchorRid, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
         if (r.role !== undefined) ins.role = r.role;
         if (r.partNum !== undefined) ins.partNum = r.partNum;
         ops.push(ins);

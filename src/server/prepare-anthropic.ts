@@ -578,7 +578,7 @@ export async function prepareAnthropic(
             detectRewrite: { shouldRun: !dshRebased, dshWitness: true },
             retrievals: true,
         });
-        const { turn, egressMessages, willInjectNudge, emergencyPressureHeld } = pipeline;
+        const { turn, egressMessages, egIncremental, willInjectNudge, emergencyPressureHeld } = pipeline;
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
@@ -648,7 +648,7 @@ export async function prepareAnthropic(
                     st, sessionId, session, log,
                     egressAuth, egressArmed, egressSwapApplied,
                     incrementalResend: incrView !== undefined,
-                    conversation: withoutTurnSeparators(laneCoreForRecord),
+                    conversation: withoutTurnSeparators(egIncremental ? laneCoreForRecord.slice(egTailFrom) : laneCoreForRecord),
                     systemText: extractSystem(systemOut) ?? "",
                     deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }),
                 });
