@@ -54,6 +54,8 @@ import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } f
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
+import { defaultCountTokens } from "acp-kernel";
+import { buildPromptForgeBody, buildTriggerForgeBody, codexCompactGate, codexCompactMode, hasCompactionPrompt, isCodexHost, mergeForgedSummaries, CODEX_COMPACT_HEALTH_RATIO } from "../codex-compact.js";
 import type { Prepared } from "../server.js";
 import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
 
@@ -119,6 +121,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let cacheMarks: CacheMarksOutcome | undefined;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    let compactForm: "trigger" | "prompt" | undefined;
     try {
         // #8966 egress-plane incremental-resend arm (rid-anchored).
         let incrView: IncrAssembledView | undefined;
@@ -186,6 +189,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const egMode = session.metadata["egressAuthority"] === true;
         const isCompactionTrigger = inA.compactionTrigger?.(parsed) ?? false;
+        compactForm = inbound === "responses"
+            ? (isCompactionTrigger ? "trigger" : (hasCompactionPrompt((parsed as { input?: unknown }).input) ? "prompt" : undefined))
+            : undefined;
+        const codexLane = inbound === "responses" && isCodexHost(req.headers);
+        const codexModeStr = String(codexCompactMode());
+        const codexIntercepts = codexModeStr === "intercept" || codexModeStr === "takeover";
         const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !egMode;
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
@@ -211,16 +220,75 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
             laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
             decide, modelForDiag: kopts?.modelForDiag ?? model, pluginMode,
-            compactForm: kopts?.compactForm, compactionTrigger: kopts?.compactionTrigger,
+            compactForm: compactForm ?? kopts?.compactForm,
+            compactionTrigger: isCompactionTrigger || (kopts?.compactionTrigger ?? false),
+            growthFoldingHealthTarget: codexLane && codexIntercepts ? loopConfig.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO : undefined,
             detectRewrite: kopts?.detectRewrite ?? { shouldRun: true, dshWitness: false },
             retrievals: kopts?.retrievals,
-            foldWarnSuppressed: kopts?.foldWarnSuppressed ?? isTitleGen,
+            foldWarnSuppressed: kopts?.foldWarnSuppressed ?? (isTitleGen || isCompactionTrigger),
         });
         const { turn, egressMessages, egIncremental, willInjectNudge, emergencyPressureHeld } = pipeline;
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
         nudgeStampsBefore = pipeline.nudgeStampsBefore;
+        if (compactForm !== undefined && codexIntercepts && codexLane) {
+            let uncoveredTextTokens = 0;
+            if (config.modelContextLimit > 0 && originalMessages.length > 0) {
+                const coveredIds = new Set<string>();
+                for (const blk of session.state.blocks) {
+                    if (!blk.active) continue;
+                    for (const id of blk.effectiveMessageIds) coveredIds.add(id);
+                }
+                const uncovered = coveredIds.size > 0 ? originalMessages.filter((m) => !coveredIds.has(m.id)) : originalMessages;
+                uncoveredTextTokens = estimateCoreMessages(uncovered);
+            }
+            const promptForgeStaleBacklog = compactForm === "prompt" && config.modelContextLimit > 0 && uncoveredTextTokens >= config.modelContextLimit;
+            if (promptForgeStaleBacklog) {
+                log("warn", `[${sessionId}] codex compact (prompt form) NOT forged: unfolded history (~${uncoveredTextTokens} tok) exceeds window (${config.modelContextLimit}) — forwarding through overflow-refold pipeline`);
+            }
+            const promptCaughtUpWithBlocks = compactForm === "prompt" && !promptForgeStaleBacklog && config.modelContextLimit > 0 && uncoveredTextTokens < config.modelContextLimit * CODEX_COMPACT_HEALTH_RATIO && session.state.blocks.some((blk) => blk.active);
+            const strictTakeoverWithBlocks = codexModeStr === "takeover" && !promptForgeStaleBacklog && session.state.blocks.some((blk) => blk.active);
+            if (!promptForgeStaleBacklog && (codexCompactGate(session, config.modelContextLimit, true) || promptCaughtUpWithBlocks || strictTakeoverWithBlocks)) {
+                const summaries = session.state.blocks.filter((blk) => blk.active).map((blk) => blk.summary);
+                const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
+                const captured = mergeForgedSummaries(prevForged, session.state.blocks);
+                if (captured.length !== (prevForged?.length ?? 0)) {
+                    session.metadata.codexForgedSummaries = captured;
+                    markDirty(session);
+                }
+                const est = processedMessages.length > 0
+                    ? estimateCoreMessages(processedMessages)
+                    : typeof parsed.input === "string"
+                        ? defaultCountTokens(parsed.input)
+                        : 1;
+                const rawTotal = session.stats.lastInputTokens > 0 ? session.stats.lastInputTokens : Math.max(est, 1);
+                const forgeCeiling = config.modelContextLimit > 0 ? Math.max(1, Math.floor(config.modelContextLimit * 0.5)) : rawTotal;
+                const total = rawTotal > forgeCeiling ? Math.min(Math.max(est, 1), forgeCeiling) : rawTotal;
+                const forged: Prepared["codexForge"] = compactForm === "trigger"
+                    ? { kind: "trigger", ...buildTriggerForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, stream) }
+                    : { kind: "prompt", ...buildPromptForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, stream) };
+                log("info", `[${sessionId}] codex compact intercepted (${compactForm} form); forged ${stream ? "SSE" : "JSON"} with ${summaries.length} block summary(s), upstream not contacted`);
+                return {
+                    body: "",
+                    session,
+                    processedMessages,
+                    originalMessages,
+                    judgeBaseline,
+                    protocol: outbound,
+                    stream,
+                    compressInjected: false,
+                    pluginMode,
+                    mcpDialectNote: laneDecisions.mcpDialect,
+                    nudge: undefined,
+                    nudgeOutcome: undefined,
+                    prompts,
+                    surface,
+                    resetAfterSuccess: false,
+                    codexForge: forged,
+                } as Prepared;
+            }
+        }
         // #1637/#6861: cache-control marks — protocol-specific (anthropic only).
         // Computed against the FULL stamped inbound view (renderMsgs): the
         // sidecar harvest needs the client's per-message cacheControl, which
@@ -367,7 +435,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             + imageReserveFor(session, outA.imageReserveWire, rebuilt, opts, a.billingUpstream ?? upstreamOrigin);
         if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     }
-    getStore().ingestRowsNow(session);
+    if (compactForm === undefined) getStore().ingestRowsNow(session);
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     let responseHeaders: Record<string, string> | undefined;

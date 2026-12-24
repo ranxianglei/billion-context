@@ -372,9 +372,12 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
     adoptContentStore(session, turn.contentStore);
 
     // --- snapshot + flush ---
-    snapshotMessages(session, inp.snapshotTarget ?? originalMessages);
-    if (inp.lastMessagesFolded !== undefined) session.lastMessagesFolded = inp.lastMessagesFolded;
-    const snapFlush = await SessionStore.flushOrSkip(session);
+    let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    if (inp.compactForm === undefined) {
+        snapshotMessages(session, inp.snapshotTarget ?? originalMessages);
+        if (inp.lastMessagesFolded !== undefined) session.lastMessagesFolded = inp.lastMessagesFolded;
+        snapFlush = await SessionStore.flushOrSkip(session);
+    }
     // #4528: split the post-processing scan passes from the kernel pass.
     await yieldToEventLoop();
     session.stats.compressCreditTokens = 0;
