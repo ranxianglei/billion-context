@@ -50,11 +50,38 @@ export interface LaneArgs {
     resolvedModel?: string;
 }
 
+/** #1637/#6861: protocol-specific cache-control mark computation. Only the
+ *  anthropic wire carries cache_control breakpoints; the other lanes leave
+ *  computeCacheMarks undefined. `marks` = bili's cumulative breakpoints;
+ *  `clientControls` = the client's own harvested map (pinned in proxy mode).
+ *  marks === undefined ⇒ client-managed: the client's controls win, bili
+ *  adds no breakpoints (WC-010's combined budget). */
+export interface CacheMarksArgs {
+    /** the exact core toWire will render (marks are keyed by message id). */
+    core: BiliMessage[];
+    parsed: Record<string, unknown>;
+    session: Session;
+    pluginMode: boolean;
+}
+export interface CacheMarksOutcome {
+    marks: Map<string, { type: "ephemeral" }> | undefined;
+    clientControls: Map<string, unknown>;
+}
+
 /** Everything toWire (the output conversion) needs to produce the COMPLETE wire
  *  body. The nudge text is the protocol-agnostic decision runLane already made;
  *  the lane only places it (google merges the trailing user turn, the rest append). */
 export interface ToWireArgs {
     core: BiliMessage[];
+    /** System anchor notes (#1876): the anchor-rewritten outbound system head
+     *  produced this turn — the lane places them (anthropic: user messages
+     *  before the trailing run; openai/responses: trailing user messages;
+     *  google: merged into the trailing user turn). */
+    systemNotes: string[];
+    /** #1637/#6861: cache-control mark outcome (anthropic only). Undefined
+     *  when the lane manages no marks or the kernel pass failed (the body
+     *  forwards unchanged — no marks, no stamping). */
+    cacheMarks?: CacheMarksOutcome;
     nudgeText: string | undefined;
     model: string | undefined;
     clientSystem: string;
@@ -141,6 +168,9 @@ export interface LanePreparedExtra {
     attachedRetrievals: PendingRetrieval[] | undefined;
     attachedRetrievalNoteIds: string[] | undefined;
     reasoningBlank: { enabled: boolean; threshold: number; tail: boolean } | undefined;
+    /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
+     *  round-2 compress-loop rebuild (anthropic only). */
+    cacheMarks?: CacheMarksOutcome;
 }
 
 /** The wire adapter: TWO conversions (toCore in, toWire out) + minimal metadata.
@@ -165,6 +195,9 @@ export interface WireLaneAdapter {
     clampPath?(parsed: unknown): OutputBudgetField | undefined;
     /** protocol-specific kernel-pass options. */
     kernelOptions?(a: KernelOptionsArgs): KernelOptions;
+    /** cache-control marks (anthropic only — the wire with cache_control
+     *  breakpoints; the other lanes leave it undefined). */
+    computeCacheMarks?(a: CacheMarksArgs): CacheMarksOutcome;
     // — the two conversions —
     toCore(parsed: unknown, opts: { egressPlaneOn: boolean }): { msgs: BiliMessage[]; systemText: string; laneState?: unknown };
     toWire(a: ToWireArgs): Record<string, unknown>;

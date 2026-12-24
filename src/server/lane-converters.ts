@@ -28,6 +28,7 @@ import type {
 } from "acp-kernel/wire";
 import {
     anthropicToCore,
+    buildSystem,
     coreToAnthropic,
     coreToGoogle,
     coreToOpenai,
@@ -61,7 +62,8 @@ import {
 import { ccrLoopConfig, contentStoreOf, retrieveToolName } from "../store.js";
 import { egressPlaneGateOn, keepResponseId, renderNone as knobRenderNone } from "../knobs.js";
 import { stripDecisionReasoningFields } from "../nudge-decide.js";
-import { hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
+import { appendSystemText, hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
+import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
 import type { WireProtocol } from "../util.js";
 import { FORCE_TEXT_PROTOCOL, injectGoogleTool, injectOpenaiTool, injectResponsesTool, injectTool } from "./inject.js";
 import {
@@ -82,7 +84,7 @@ import type { ConversationIdentity } from "../session-id.js";
 import type { ProxyOptions } from "../config.js";
 import { usageGradeInputBaseline } from "../server.js";
 import type { Prepared } from "../server.js";
-import type { BuildToolsArgs, DecideSideBodyArgs, LanePreparedExtra, ToWireArgs, WireLaneAdapter } from "./lane-runtime.js";
+import type { BuildToolsArgs, CacheMarksArgs, DecideSideBodyArgs, LanePreparedExtra, ToWireArgs, WireLaneAdapter } from "./lane-runtime.js";
 
 // ===========================================================================
 // google
@@ -117,6 +119,8 @@ const googleAdapter: WireLaneAdapter = {
     },
     toWire: (a: ToWireArgs) => {
         let contents: GoogleContent[] = coreToGoogle(a.core as BiliMessage[], { model: a.model });
+        // #1876: system anchor notes merge into the trailing user turn.
+        if (a.systemNotes.length > 0) contents = appendGoogleNudge(contents, a.systemNotes.join("\n\n---\n\n"), a.model);
         if (a.nudgeText !== undefined) contents = appendGoogleNudge(contents, a.nudgeText, a.model);
         const src = a.parsed as GoogleRequestBody;
         const extraParts = a.systemParts.slice(a.clientSystem ? 1 : 0);
@@ -236,14 +240,54 @@ const anthropicAdapter: WireLaneAdapter = {
         const c = anthropicToCore(body, { egressPlaneOn: opts.egressPlaneOn });
         return { msgs: c.msgs, systemText: extractSystem(body.system) ?? "" };
     },
+    // #1637/#6861: cumulative cache_control breakpoints. Client-managed
+    // sessions (their own marks on message blocks or tools entries — WC-010's
+    // combined budget) pass through untouched; otherwise bili computes its own
+    // marks against the exact core toWire renders. Ephemeral tail count is 0:
+    // the record leg no longer appends CCR injections (#9175 egress ruling).
+    computeCacheMarks: (a: CacheMarksArgs) => {
+        const src = a.parsed as AnthropicRequestBody;
+        const clientControls = clientCacheControlsFromSidecars(a.core);
+        const marks = clientControls.size > 0 || anthropicToolsCarryCacheControl(src.tools)
+            ? undefined
+            : computeAnthropicMessageMarks(a.core as { id?: string }[], 0, a.session);
+        // #6861: a client-managed session's moving breakpoints are pinned
+        // cumulatively (same discipline as our own marks) so the outbound
+        // history stays append-stable. Proxy mode ONLY: in plugin mode the
+        // host owns the rolling marks ("no accumulation" contract).
+        if (marks === undefined && !a.pluginMode) {
+            const messageCap = Math.max(0, 4 - countAnthropicSystemCacheControls(src.system) - countAnthropicToolsCacheControls(src.tools));
+            const liveIds = new Set(a.core.map((m) => m.id).filter((id): id is string => typeof id === "string" && id.length > 0));
+            return { marks, clientControls: pinClientMessageMarks(clientControls, liveIds, a.session, messageCap) };
+        }
+        return { marks, clientControls };
+    },
     toWire: (a: ToWireArgs) => {
         const src = a.parsed as AnthropicRequestBody;
-        let messages: AnthropicWireMessage[] = coreToAnthropic(a.core as BiliMessage[]);
+        const cm = a.cacheMarks;
+        let messages: AnthropicWireMessage[] = coreToAnthropic(a.core as BiliMessage[], cm ? (cm.marks ?? cm.clientControls) : undefined);
+        // #1876: system anchor notes ride as user messages before the trailing
+        // run (the anchor-rewritten head itself goes out via `system` below).
+        if (a.systemNotes.length > 0) {
+            messages = insertBeforeTrailingSystemRun(messages, a.systemNotes.map((text) => ({ role: "user" as const, content: text })));
+        }
         if (a.nudgeText !== undefined) {
             messages = insertBeforeTrailingSystemRun(messages, [{ role: "user", content: a.nudgeText }]);
         }
         messages = ensureUserTail(messages, (src.messages ?? []) as AnthropicWireMessage[]);
-        const system = a.systemParts.length > 0 ? a.systemParts.join("\n\n") : a.clientSystem;
+        // #1876/#1085: the client's system head rides byte-exact (an array
+        // stays an array — never flattened, never mutated); an anchor-rewritten
+        // head collapses to one block carrying the client's cache_control;
+        // bili's parts append as a trailing block.
+        const fresh = extractSystem(src.system) ?? "";
+        const head = a.clientSystem === fresh ? src.system : buildSystem(a.clientSystem, src.system);
+        const biliParts = a.systemParts.length > 0 && a.clientSystem !== "" && a.systemParts[0] === a.clientSystem
+            ? a.systemParts.slice(1)
+            : a.systemParts;
+        let system: AnthropicRequestBody["system"] = appendSystemText(biliParts.join("\n\n"), head);
+        // #1637/#1876: stamp bili's fallback breakpoint — only when the client
+        // does not manage its own caching (client marks win, never doubled).
+        system = stampAnthropicSystemCacheControl(system, cm !== undefined && cm.marks !== undefined);
         const body: Record<string, unknown> = { ...src, messages, system, tools: a.tools };
         delete body.prompt_cache_key;
         return body;
@@ -276,14 +320,23 @@ const anthropicAdapter: WireLaneAdapter = {
         stripDecisionReasoningFields("anthropic", sideBody);
         return sideBody;
     },
-    buildPreparedExtra: (a: LanePreparedExtra) => ({
-        anthropicSystem: (a.parsed as AnthropicRequestBody).system,
-        systemNotes: a.systemNotes,
-        renderTags: a.renderStrategy,
-        reasoningBlank: a.reasoningBlank,
-        attachedRetrievals: a.attachedRetrievals,
-        attachedRetrievalNoteIds: a.attachedRetrievalNoteIds,
-    }),
+    buildPreparedExtra: (a: LanePreparedExtra) => {
+        // #2499: the round-2 rebuild must see the SAME head toWire rendered —
+        // an anchor-rewritten head collapses exactly like the outbound (the
+        // spine must not mutate parsed, so recompute the same value).
+        const raw = (a.parsed as AnthropicRequestBody).system;
+        const fresh = extractSystem(raw) ?? "";
+        return {
+            anthropicSystem: a.clientSystem === fresh ? raw : buildSystem(a.clientSystem, raw),
+            anthropicCacheMarks: a.cacheMarks?.marks,
+            anthropicClientCacheControls: a.cacheMarks?.clientControls,
+            systemNotes: a.systemNotes,
+            renderTags: a.renderStrategy,
+            reasoningBlank: a.reasoningBlank,
+            attachedRetrievals: a.attachedRetrievals,
+            attachedRetrievalNoteIds: a.attachedRetrievalNoteIds,
+        };
+    },
 };
 
 // ===========================================================================
@@ -310,6 +363,8 @@ const openaiAdapter: WireLaneAdapter = {
         const src = a.parsed as OpenAIRequestBody;
         let messages: OpenAIMessage[] = coreToOpenai(systemToUser(a.core as BiliMessage[], (m) => isRenderedSummaryMessage(m)));
         messages = injectOpenaiSystem(messages, a.systemParts);
+        // #1876: system anchor notes ride as trailing user messages.
+        if (a.systemNotes.length > 0) messages = [...messages, ...a.systemNotes.map((text) => ({ role: "user" as const, content: text }))];
         if (a.nudgeText !== undefined) messages = [...messages, { role: "user", content: a.nudgeText }];
         messages = hardenOpenaiAssistantContent(messages);
         const body: Record<string, unknown> = { ...src, messages, tools: a.tools };
@@ -419,6 +474,10 @@ const responsesAdapter: WireLaneAdapter = {
         if (devParts.length > 0) {
             const devContent = joinResponsesSystemSections(devParts);
             rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], devContent, projection?.headRole ?? "developer");
+        }
+        // #1876: system anchor notes ride as trailing user messages.
+        if (a.systemNotes.length > 0) {
+            rebuiltInput = [...(rebuiltInput as ResponseInputItem[]), ...a.systemNotes.map((text) => ({ type: "message", role: "user", content: text } as ResponseInputItem))];
         }
         // nudge (decided by runLane, appended to the wire as a user turn).
         if (a.nudgeText) {

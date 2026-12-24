@@ -52,7 +52,7 @@ import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAn
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
-import type { LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
+import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
 
 /** The single lane spine. `inbound` selects the wire->core conversion +
  *  conversation metadata; `outbound` selects the core->wire conversion +
@@ -113,6 +113,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let nudgeText: string | undefined;
     let sysParts: string[] = [];
     let laneState: unknown;
+    let cacheMarks: CacheMarksOutcome | undefined;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     try {
@@ -217,6 +218,16 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
         nudgeStampsBefore = pipeline.nudgeStampsBefore;
+        // #1637/#6861: cache-control marks — protocol-specific (anthropic only).
+        // Computed against the FULL stamped inbound view (renderMsgs): the
+        // sidecar harvest needs the client's per-message cacheControl, which
+        // neither the incremental kernel output (only the fresh tail) nor the
+        // ledger-served view carries; the pinned-mark live-id set needs the
+        // full history too. The served view shares these stamped ids, so the
+        // id-keyed mark map applies to whatever toWire renders (master computed
+        // marks on the full kernel output — same shape, same ids).
+        // Kernel-pass failures never reach here: the body forwards unchanged.
+        cacheMarks = outA.computeCacheMarks?.({ core: renderMsgs, parsed, session, pluginMode });
 
         // System assembly — protocol-agnostic shared sysParts spine.
         sysParts = [];
@@ -300,7 +311,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], systemNotes: sysNotes, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState });
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
@@ -325,7 +336,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, systemNotes: sysNotes, renderStrategy, clientSystem, model, parsed, attachedRetrievals: undefined, attachedRetrievalNoteIds: undefined, reasoningBlank: undefined };
+    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, systemNotes: sysNotes, renderStrategy, clientSystem, model, parsed, attachedRetrievals: undefined, attachedRetrievalNoteIds: undefined, reasoningBlank: undefined, cacheMarks };
     return {
         body: JSON.stringify(rebuilt),
         parsedBody: rebuilt,
