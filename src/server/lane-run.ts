@@ -103,6 +103,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     let toolsOut: unknown = parsed.tools;
     let nudgeText: string | undefined;
     let sysParts: string[] = [];
+    let laneState: unknown;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     try {
@@ -126,6 +127,9 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
             : adapter.toCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = coreOut.msgs;
         clientSystem = coreOut.systemText;
+        // protocol-specific state (responses carries its projection here); the
+        // other lanes leave it undefined.
+        laneState = (coreOut as { laneState?: unknown }).laneState;
         if (opts.stableSystemAnchor && !pluginMode && !isTitleGen) {
             const outcome = reconcileSystemAnchor(session, adapter.protocol, clientSystem, sessionId, log);
             sysNotes = outcome.notes;
@@ -284,7 +288,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body ——
-    const rebuilt = adapter.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin });
+    const rebuilt = adapter.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, laneState });
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     if (adapter.clampPath) {
         const path = adapter.clampPath(parsed);

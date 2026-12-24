@@ -66,6 +66,13 @@ export interface ToWireArgs {
     opts: ProxyOptions;
     config: Config;
     upstreamOrigin: string;
+    /**
+     * Protocol-specific state produced by `toCore` and handed back to
+     * `toWire` (the responses lane carries its full projection + original
+     * messages here for the wire rebuild + ordering repair). Opaque to the
+     * orchestrator; the other lanes leave it undefined.
+     */
+    laneState?: unknown;
 }
 
 /** Protocol-specific tool construction (the tool OBJECTS differ per wire). */
@@ -158,7 +165,7 @@ export interface WireLaneAdapter {
     /** protocol-specific kernel-pass options. */
     kernelOptions?(a: KernelOptionsArgs): KernelOptions;
     // — the two conversions —
-    toCore(parsed: unknown, opts: { egressPlaneOn: boolean }): { msgs: BiliMessage[]; systemText: string };
+    toCore(parsed: unknown, opts: { egressPlaneOn: boolean }): { msgs: BiliMessage[]; systemText: string; laneState?: unknown };
     toWire(a: ToWireArgs): Record<string, unknown>;
     // — protocol-specific construction (not orchestration) —
     buildTools(a: BuildToolsArgs): unknown[] | undefined;
