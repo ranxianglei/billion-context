@@ -68,6 +68,17 @@ export type ProviderRoute = {
      *  body must still parse as the declared protocol or it relays verbatim
      *  (#1284). Invalid values reject the config load loudly. */
     protocol?: WireProtocol;
+    /** #9258: v1internal egress dialect for requests matching this key.
+     *  "cloudcode" (default) re-wraps the outbound body into the Antigravity
+     *  CloudCode envelope and forwards the /v1internal:* path verbatim — the
+     *  dialect a real CloudCode upstream (daily-cloudcode-pa.googleapis.com)
+     *  speaks (#3129). "standard" is the cross-protocol arm: a v1internal
+     *  CLIENT (agy) still gets its response enveloped, but the upstream is a
+     *  standard Google Generative Language endpoint, so the egress body is sent
+     *  UNWRAPPED and the path is rewritten /v1internal:{method} →
+     *  /v1beta/models/{model}:{method}. Invalid values reject the config load
+     *  loudly (#1909 stance). */
+    v1internalEgress?: "cloudcode" | "standard";
     /** Per-provider compression overrides (level 2 of 3). See CompressSettings. */
     compress?: CompressSettings;
     /** Per-provider wire-compat overrides. `roles` maps message roles to the
@@ -1021,6 +1032,25 @@ export function resolveDeclaredProtocol(routes: ProviderRoutes, url: string | un
         if (routes[key].protocol === undefined) continue;
         if (path === key || path.startsWith(key + "/")) {
             if (key.length > bestLen) { bestLen = key.length; best = routes[key].protocol; }
+        }
+    }
+    return best;
+}
+
+/** #9258: resolve the v1internal egress dialect for an upstream URL — the
+ *  deepest route key that explicitly declares `v1internalEgress` wins
+ *  (longest-prefix, mirroring resolveDeclaredProtocol); default "cloudcode"
+ *  preserves the #3129 round-trip for every existing deployment. */
+export function resolveV1EgressDialect(routes: ProviderRoutes, url: string | undefined): "cloudcode" | "standard" {
+    if (!url) return "cloudcode";
+    const path = url.split("?", 2)[0];
+    let best: "cloudcode" | "standard" = "cloudcode";
+    let bestLen = -1;
+    for (const key of Object.keys(routes)) {
+        const dialect = routes[key].v1internalEgress;
+        if (dialect === undefined) continue;
+        if (path === key || path.startsWith(key + "/")) {
+            if (key.length > bestLen) { bestLen = key.length; best = dialect; }
         }
     }
     return best;
@@ -3194,12 +3224,14 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
     // is the KEY in the providers map (identical to the /bili/<url> string),
     // so it is NOT repeated inside the value.
     if (v && typeof v === "object" && !Array.isArray(v)) {
-        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
+        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; v1internalEgress?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
         const route: ProviderRoute = { models: obj.models };
         if (typeof obj.proxy === "string") route.proxy = obj.proxy;
         if (obj.compressProtocol === "marker" || obj.compressProtocol === "tools") route.compressProtocol = obj.compressProtocol;
         const declaredProtocol = parseDeclaredWireProtocol(obj.protocol);
         if (declaredProtocol !== undefined) route.protocol = declaredProtocol;
+        const v1Egress = parseV1InternalEgress(obj.v1internalEgress);
+        if (v1Egress !== undefined) route.v1internalEgress = v1Egress;
         if (obj.compress) route.compress = obj.compress;
         const cacheKeepalive = parseCacheKeepaliveSettings(obj.cacheKeepalive);
         if (cacheKeepalive) route.cacheKeepalive = cacheKeepalive;
@@ -3264,6 +3296,17 @@ function parseDeclaredWireProtocol(v: unknown): WireProtocol | undefined {
     if (v === undefined) return undefined;
     if (v === "anthropic" || v === "openai" || v === "responses" || v === "google") return v;
     throw new Error(`[acp-config] providers.protocol must be one of: anthropic, openai, responses, google (got ${JSON.stringify(v)})`);
+}
+
+/** Strict #1909 validation for the #9258 v1internal egress dialect: an invalid
+ *  value THROWS (config-load failure) instead of being silently dropped — a
+ *  dropped "standard" would leave agy traffic re-wrapped toward a standard
+ *  Google upstream that 404s on the /v1internal:* path, with no signal about
+ *  why the config had no effect. */
+function parseV1InternalEgress(v: unknown): "cloudcode" | "standard" | undefined {
+    if (v === undefined) return undefined;
+    if (v === "cloudcode" || v === "standard") return v;
+    throw new Error(`[acp-config] providers.v1internalEgress must be one of: cloudcode, standard (got ${JSON.stringify(v)})`);
 }
 
 /** #1843 L3: per-image token ceiling — positive integer only (lenient like

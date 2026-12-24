@@ -13,7 +13,8 @@ export type { ProxyOptions } from "./config.js";
 import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
-import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
+import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings, resolveV1EgressDialect } from "./config.js";
+import { rewriteV1InternalPathToGoogle } from "./v1internal.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
 import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
@@ -4811,7 +4812,17 @@ export async function preflightCompressIfNeeded(
     log("warn", `[${session.id}] context ${tokenCount} tokens reached preflight target ${compressionTarget}${growthArmed ? " (auto-fold growth floor)" : ""}${completionReserve > 0 ? ` (window ${config.modelContextLimit} minus proven completion reservation ${completionReserve})` : ""} (model window ${limit}, model=${model}; usage-baseline=${baselineFloor > 0 ? baselineFloor : "none"} local-est=${Math.round(calibratedText)}${kFactor !== undefined ? ` raw=${Math.round(textEstimate + overheadEstimate)} k̂=${kFactor.toFixed(2)}` : ""}); preflight compressing before forward`);
     // #300: stamp the chain marker so a downstream bili skips these
     // summarization calls too (preflight always processes).
-    const { upstreamUrl, headers, proxyUrl } = buildForwardTarget(req, opts, route, affinity, instanceId);
+    const { upstreamUrl: clientUpstreamUrl, headers, proxyUrl } = buildForwardTarget(req, opts, route, affinity, instanceId);
+    // #9258: preflight summaries egress with the SAME dialect as the main forward
+    // path. On a `v1internalEgress: "standard"` route, rewrite the path to standard
+    // Google and drop the v1internal envelope; cloudcode (default) keeps
+    // upstreamUrl === clientUpstreamUrl. Rewriting here — not just at the fetch
+    // site — keeps resign / imageReserve / url consistently addressing the egress.
+    const v1EgressStandard = v1Meta !== undefined
+        && resolveV1EgressDialect(opts.routes, clientUpstreamUrl) === "standard";
+    const upstreamUrl = v1EgressStandard
+        ? rewriteV1InternalPathToGoogle(clientUpstreamUrl, v1Meta && typeof v1Meta.model === "string" ? v1Meta.model : undefined)
+        : clientUpstreamUrl;
     const clientAbort = new AbortController();
     registerRequestAbort(res, clientAbort);
     res.on("close", () => {
@@ -4849,7 +4860,9 @@ export async function preflightCompressIfNeeded(
         surface: prepared.surface,
         protocol: prepared.protocol,
         billingBlock: prepared.anthropicBillingBlock,
-        v1Meta,
+        // #9258: standard egress sends the un-enveloped summary body (preflight.ts
+        // wraps only when v1Meta is present); cloudcode passes v1Meta through.
+        v1Meta: v1EgressStandard ? undefined : v1Meta,
         url: upstreamUrl,
         headers,
         resign: preflightResignCtx !== undefined ? (hdrs: Record<string, string>, bodyStr: string) => {

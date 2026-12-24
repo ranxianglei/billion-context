@@ -377,6 +377,7 @@ This index is generated from `website/config-reference/*.yaml` — edit the seed
 | `proxy` | string ("" = explicit direct) | unset | — | Per-route outbound proxy URL. |
 | `compressProtocol` | "tools" (default) \| "marker" | "tools" | — | Which ACP injection surface this lane speaks. |
 | `protocol` | "anthropic" \| "openai" \| "responses" \| "google" | inferred from the URL marker | — | Declare this lane's wire protocol; a client-side /bili/<protocol>/ URL marker outranks the declaration. |
+| `v1internalEgress` | '"cloudcode" \| "standard"' | cloudcode | — | Dialect for Google v1internal (Antigravity / agy) egress. cloudcode (default) keeps the /v1internal path and CloudCode envelope; standard translates egress onto the standard Google Generative Language wire for upstreams that have no /v1internal route (e.g. api.modelgo.ai). The client side stays v1internal either way: replies are re-enveloped for agy regardless. |
 | `compress` | object (level 2) | unset | — | Any compress field can be overridden here — level 2 of the global→provider→model merge. |
 | `compat` | { roles?, dropFields? } | {} | — | Per-route wire-compat overrides; provider entries beat the global block per key; dropFields union additively. |
 | `direct` | boolean | false | — | Client-side exemption: traffic for this upstream is never pointed at bili at all. |
