@@ -79,6 +79,7 @@ test("#9209 side body: buildDecideSideBody renders WIRE shape, not the core cast
         systemText: "sys",
         promptText: "decide?",
         maxTokens: 64,
+        model: "claude-sonnet-4-5",
     });
     const messages = sideBody["messages"] as Array<Record<string, unknown>>;
 
@@ -325,6 +326,7 @@ test("#9209 google side body: buildDecideSideBody renders WIRE shape, not the co
         systemText: "sys",
         promptText: "decide?",
         maxTokens: 64,
+        model: "gemini-3-pro-preview",
     });
     const contents = sideBody["contents"] as Array<Record<string, unknown>>;
 
@@ -340,4 +342,57 @@ test("#9209 google side body: buildDecideSideBody renders WIRE shape, not the co
     assert.equal(last["role"], "user");
     assert.deepEqual(last["parts"], [{ text: "decide?" }], "the decision prompt is the trailing user turn");
     assert.deepEqual(VALIDATORS.google(sideBody), [], "side body passes the google wire-contract validator");
+});
+
+// ---------------------------------------------------------------------------
+// 5. google lane: the side-body render must thread the target model so a
+//    Claude-family target stays responses-first (#5390). Without the model,
+//    normalizeGoogleUserPartOrder applies the #3159 text-first partition, which
+//    400s an Anthropic-behind-Google backend ("Each 'tool_use' block must have a
+//    corresponding 'tool_result' block in the next message"). The pre-#9175 side
+//    body rendered via coreToGoogle(egressMessages, { model }) — the model was
+//    threaded; the first cut of this fix dropped it.
+// ---------------------------------------------------------------------------
+
+test("#9209 google side body: a Claude-family target keeps the tool-result-first part order (#5390)", () => {
+    const body = {
+        model: "gemini-3-pro-preview",
+        contents: [
+            { role: "user", parts: [{ text: "q1" }] },
+            { role: "model", parts: [{ functionCall: { name: "t", args: {} }, id: "call1" }] },
+            { role: "user", parts: [
+                { functionResponse: { name: "t", response: { result: "ok" } }, id: "call1" },
+                { text: "thanks" },
+            ] },
+        ],
+    };
+    const { msgs: core } = googleToCore(body as never);
+    const partKind = (p: Record<string, unknown>) => (p["functionResponse"] !== undefined ? "functionResponse" : "text");
+    // coreToGoogle emits [user, model, user(tool-result+text)]; the decision prompt
+    // is appended as a trailing user turn, so the tool-result+text turn sits at
+    // contents[length-2].
+    const toolResultTurnKinds = (sideBody: Record<string, unknown>) => {
+        const contents = sideBody["contents"] as Array<Record<string, unknown>>;
+        return (contents[contents.length - 2]["parts"] as Array<Record<string, unknown>>).map(partKind);
+    };
+
+    const claude = CONVERTERS.google.buildDecideSideBody!({
+        parsed: body as Record<string, unknown>, core, tools: [], systemText: "sys",
+        promptText: "decide?", maxTokens: 64, model: "claude-sonnet-4-5",
+    });
+    assert.deepEqual(
+        toolResultTurnKinds(claude),
+        ["functionResponse", "text"],
+        "a Claude-family target keeps the responses-first order the Anthropic-behind-Google wire requires",
+    );
+
+    const noModel = CONVERTERS.google.buildDecideSideBody!({
+        parsed: body as Record<string, unknown>, core, tools: [], systemText: "sys",
+        promptText: "decide?", maxTokens: 64, model: undefined,
+    });
+    assert.deepEqual(
+        toolResultTurnKinds(noModel),
+        ["text", "functionResponse"],
+        "without a model the #3159 text-first partition applies (the reorder this fix prevents)",
+    );
 });

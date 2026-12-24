@@ -146,7 +146,7 @@ const googleAdapter: WireLaneAdapter = {
         // (contentType/text) on the wire and 400 the side call. The decision prompt
         // rides as a trailing user turn, matching the openai/responses lanes and the
         // pre-#9175 prepare-google side body (which used coreToGoogle output).
-        const contents = coreToGoogle(a.core as BiliMessage[]);
+        const contents = coreToGoogle(a.core as BiliMessage[], { model: a.model });
         const sideBody: Record<string, unknown> = {
             ...src,
             contents: [...contents, { role: "user", parts: [{ text: a.promptText }] }],
