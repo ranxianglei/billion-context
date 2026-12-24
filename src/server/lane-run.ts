@@ -38,7 +38,7 @@ import { currentCalibrationFactor } from "../util.js";
 import { resolveKnownOutputCeiling } from "../server.js";
 import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { estimateCoreMessages } from "../preflight.js";
-import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
+import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";

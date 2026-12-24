@@ -1,11 +1,11 @@
 import http from "node:http";
-import type {AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts, RenderStrategy} from "acp-kernel";
+import type {CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts, RenderStrategy} from "acp-kernel";
 import {defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges} from "acp-kernel";
 import {recordNudgeInject} from "../cache-ledger.js";
 import {coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody} from "acp-kernel/wire";
 import type {CompressReasoningConfig} from "../reasoning-drop.js";
-import {resolveAbsorbSettings} from "../compress-settings.js";
-import {effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions} from "../config.js";
+import {effectivePromptCacheRouting, resolveCompressProtocol, type ProxyOptions} from "../config.js";
+import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import {currentCalibrationFactor, strippedResponseIdWarning} from "../util.js";
 import {computeReasoningBlankConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageReserveFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared} from "../server.js";
 import {isSubagentPrompt} from "../session-title.js";
@@ -32,7 +32,6 @@ import {carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING} from
 import {carriesBiliSnapshotCheckpoint} from "./dsh-authored-compaction.js";
 import {recordConflict} from "../conflict-watch.js";
 import {ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL_RESPONSES, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution} from "../compress-tool.js";
-import {blockOpsEnabled, storeEffectiveBlockOps} from "../acp-block-ops.js";
 import {absorbToolName, applyAbsorbView, storeEffectiveAbsorb} from "../absorb.js";
 import {adoptContentStore, ccrEnabled, ccrLoopConfig, contentStoreOf, imageRescaleToolArmed, retrieveToolName} from "../store.js";
 import {rulesEnabled, storeEffectiveRules} from "../rules-feature.js";
@@ -1327,21 +1326,7 @@ export function resolvePromptCacheKey(
     return identity.value;
 }
 
-// #1359: which absorb block governs a session, by lane. Proxy lane keeps the
-// per-request merged block (provider/model overrides apply); plugin lane uses
-// the base block so the manifest's advertised name and the gate's adjudicated
-// name always agree — provider/model absorb.* overrides are proxy-lane-only.
-export function effectiveAbsorbBlock(pluginMode: boolean, config: Config, baseAbsorb?: CompressSettings["absorb"]): AbsorbConfig | undefined {
-    return pluginMode ? resolveAbsorbSettings(baseAbsorb) : config.absorb;
-}
 
-// #5765: plugin-mode twin of effectiveAbsorbBlock — in plugin mode the
-// per-request kernel Config does not carry the host-resolved blockOps block
-// (the plugin manifest resolves it from the raw host settings), so fall back
-// to the raw setting; proxy mode reads the resolved per-request Config.
-export function effectiveBlockOpsEnabled(pluginMode: boolean, config: Config, baseBlockOps?: CompressSettings["blockOps"]): boolean {
-    return pluginMode ? baseBlockOps?.enabled === true : blockOpsEnabled(config);
-}
 
 // #2867: canonical incoming system/developer view of a Responses body — the
 // top-level instructions first (mirroring the kernel's responsesToCore
