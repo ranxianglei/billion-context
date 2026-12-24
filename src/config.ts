@@ -1216,13 +1216,6 @@ export type ProxyOptions = {
      *  chainContentDetection (inbound body-detection is also default OFF); the
      *  x-bili-hop passthrough is unaffected either way. */
     chainEgressStamp?: boolean;
-    /** #1085: freeze the client's head-system text into a per-session sticky
-     *  anchor and append detected changes to the conversation as trailing
-     *  notes, keeping the forwarded prefix byte-stable for the provider's
-     *  prefix cache when instruction files (AGENTS.md & co.) change mid-
-     *  session. Default OFF; enable with env BILI_STABLE_SYSTEM_ANCHOR=1 or
-     *  `stableSystemAnchor: true` in the config file (env wins). */
-     stableSystemAnchor?: boolean;
  };
 
 /** #2028/#3651/#3723: dsh client-lane settings namespace. The former
@@ -1869,7 +1862,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         resumeInheritance: (env.BILI_RESUME_INHERITANCE ?? (fileConfig.resumeInheritance === false ? "0" : "1")) !== "0",
         chainContentDetection: (env.BILI_CHAIN_CONTENT ?? (fileConfig.chainContentDetection === true ? "1" : "0")) !== "0",
         chainEgressStamp: (env.BILI_CHAIN_STAMP ?? (fileConfig.chainEgressStamp === true ? "1" : "0")) !== "0",
-        stableSystemAnchor: (env.BILI_STABLE_SYSTEM_ANCHOR ?? (fileConfig.stableSystemAnchor === true ? "1" : "0")) !== "0",
         // #6003 phase 2: file-only (not one of the six env categories); parsed +
         // validated here so a malformed entry warns once at boot instead of at
         // first request. Absent → [] → every call site short-circuits (no-op).
@@ -2143,9 +2135,6 @@ type FileConfig = {
      *  BILI_CHAIN_STAMP=1 wins over the file). Independent of
      *  chainContentDetection. */
     chainEgressStamp?: boolean;
-    /** Set `true` to enable the sticky head-system anchor (#1085, default
-     *  OFF; env BILI_STABLE_SYSTEM_ANCHOR wins). */
-    stableSystemAnchor?: boolean;
     /** dsh client-lane settings — see {@link DshFileSettings}. The former
      *  `allowDshCompaction` escape hatch was removed (#3651); the one live key
      *  is `authoredCompaction` (#3723/#3901). Leftover removed keys stay
@@ -2600,7 +2589,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "upstreamProxy", "upstreamProxyMode",
     "logFile", "compress", "promptCache", "mitm", "maskHosts",
     "subagentSplit", "personaSplit", "forkAdoption", "affinitySimhash", "resumeInheritance",
-    "chainContentDetection", "chainEgressStamp", "stableSystemAnchor",
+    "chainContentDetection", "chainEgressStamp",
     "rollout",
     "dsh",
     "compat", "imageBilling", "imageTokenCap", "claude", "native", "resign",

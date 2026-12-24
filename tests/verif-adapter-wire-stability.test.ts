@@ -99,7 +99,7 @@ const adapters = [
   {
     name: "openai",
     build: (msgs: CoreMessage[]) => {
-      const a = createOpenaiAdapter(openaiBody, CLIENT_SYS, "absorb_x", ["note-a", "note-b"]);
+      const a = createOpenaiAdapter(openaiBody, CLIENT_SYS, "absorb_x");
       return a.buildRequest(msgs, SYS, structuredClone(openaiBody));
     },
     bare: (msgs: CoreMessage[]) => {
@@ -110,7 +110,7 @@ const adapters = [
   {
     name: "anthropic",
     build: (msgs: CoreMessage[]) => {
-      const a = createAnthropicAdapter(anthropicBody, "client original system", ["note-a"]);
+      const a = createAnthropicAdapter(anthropicBody, "client original system");
       return a.buildRequest(msgs, SYS, structuredClone(anthropicBody));
     },
     bare: (msgs: CoreMessage[]) => {
@@ -122,19 +122,19 @@ const adapters = [
     name: "anthropic+cacheMarks",
     build: (msgs: CoreMessage[]) => {
       const marks = new Map<string, { type: "ephemeral" }>([["u1", { type: "ephemeral" }], ["a3", { type: "ephemeral" }]]);
-      const a = createAnthropicAdapter(anthropicBody, "client original system", undefined, "protocol", marks);
+      const a = createAnthropicAdapter(anthropicBody, "client original system", "protocol", marks);
       return a.buildRequest(msgs, SYS, structuredClone(anthropicBody));
     },
     bare: (msgs: CoreMessage[]) => {
       const marks = new Map<string, { type: "ephemeral" }>([["u1", { type: "ephemeral" }], ["a3", { type: "ephemeral" }]]);
-      const a = createAnthropicAdapter(anthropicBody, "client original system", undefined, "protocol", marks);
+      const a = createAnthropicAdapter(anthropicBody, "client original system", "protocol", marks);
       return a.buildRequest(msgs, SYS, structuredClone(anthropicBody));
     },
   },
   {
     name: "google",
     build: (msgs: CoreMessage[]) => {
-      const a = createGoogleAdapter(googleBody, CLIENT_SYS, undefined, "gemini-2", ["note-a"]);
+      const a = createGoogleAdapter(googleBody, CLIENT_SYS, undefined, "gemini-2");
       return a.buildRequest(msgs, SYS, structuredClone(googleBody));
     },
     bare: (msgs: CoreMessage[]) => {
@@ -184,20 +184,6 @@ describe("verif: adapter wire stability (buildRequest append/idempotence)", () =
       }
     });
 
-    it(`${name}: P3b notes only touch the tail`, () => {
-      const msgs = coreMessages();
-      const without = payloadOf(bare(msgs));
-      const withNotes = payloadOf(build(msgs));
-      // anthropic/google merge a trailing user note into the open user turn
-      // (block/part append); openai emits separate user elements. Both are
-      // fine for cache stability as long as COMPLETED bytes never move.
-      if (withNotes.length >= without.length) {
-        assertDropLastPrefix(without, withNotes, `${name} notes`);
-        assert.ok(j(withNotes).includes(j(without.at(-1))), `${name}: last completed turn mangled by notes`);
-      } else {
-        assert.ok(false, `${name}: notes shrank the payload`);
-      }
-    });
   }
 
   it("all: P4 non-vacuity — payload is non-empty and tool rounds survive verbatim", () => {

@@ -74,9 +74,8 @@ export function createCommandcodeAdapter(
     requestBody: Record<string, unknown>,
     clientSystem?: string,
     absorbName?: string,
-    notes?: string[],
 ): CompressLoopAdapter {
-    const base = createOpenaiAdapter(requestBody, clientSystem, absorbName, notes);
+    const base = createOpenaiAdapter(requestBody, clientSystem, absorbName);
     return {
         ...base,
 

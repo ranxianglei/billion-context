@@ -33,7 +33,6 @@ import { imageRescaleToolArmed } from "../store.js";
 import { rulesEnabled } from "../rules-feature.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
-import { reconcileSystemAnchor } from "../system-anchor.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
@@ -51,6 +50,7 @@ import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } f
 import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
+import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
 import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
@@ -104,7 +104,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     ++session.stats.requests;
 
     let clientSystem = "";
-    let sysNotes: string[] = [];
+    let flowSystem: string | undefined;
     let outboundSystem: string | undefined;
     let processedMessages: CoreMessage[] = [];
     let originalMessages: CoreMessage[] = [];
@@ -157,11 +157,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // protocol-specific state (responses carries its projection here); the
         // other lanes leave it undefined.
         laneState = (coreOut as { laneState?: unknown }).laneState;
-        if (opts.stableSystemAnchor && !pluginMode && !isTitleGen) {
-            const outcome = reconcileSystemAnchor(session, inbound, clientSystem, sessionId, log);
-            sysNotes = outcome.notes;
-            clientSystem = outcome.outbound;
-        }
         originalMessages = msgs;
         // #6525/#4491/#8804: msgid pin — egress-off plugin lanes only (shared).
         if (!egressPlaneGateOn() && pluginMode && incomingMsgIds !== undefined && featureEnabled("pluginLaneServerHistory")) {
@@ -269,6 +264,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 egressRecordOk = recorded !== null;
             }
         }
+        // #9229 flow-authority READ: the booked view's system row IS this
+        // turn's outbound system head — the table is the authority (owner
+        // ruling: "flow 表是啥渲染啥"); undefined (no booked row) keeps the
+        // legacy assembly.
+        flowSystem = recorded !== null ? readFlowSystem(recorded) : undefined;
         // #9214: a fold re-anchor forces CREATE; defer the flag clear to the
         // res-done commit (the pending handle carries the intent so a failed
         // forward leaves the flag set and the retry re-CREATEs the thread). No
@@ -337,7 +337,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], systemNotes: sysNotes, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire });
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
@@ -362,7 +362,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, systemNotes: sysNotes, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks };
+    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks };
     return {
         body: JSON.stringify(rebuilt),
         parsedBody: rebuilt,

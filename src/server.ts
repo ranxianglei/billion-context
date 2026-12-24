@@ -108,7 +108,6 @@ import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
 import { tcpConnectable } from "./liveness.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { clientCacheControlsFromSidecars } from "./loop/cache-control.js";
-import { reconcileSystemAnchor } from "./system-anchor.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "./strict-echo.js";
 export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput };
 import { sanitizeResponsesInputIds, dropWhitespaceResponsesMessages, normalizeResponsesMessageItems } from "./loop/adapter-responses.js";
@@ -2275,10 +2274,6 @@ export type Prepared = {
      *  rebuild `systemInstruction` and to synthesize chunks on every compress
      *  loop round. */
     google?: { system?: string; model?: string };
-    /** #1085: stable-system-anchor update notes for this turn — re-injected
-     *  as trailing user messages so compress-loop rounds see the same
-     *  updated-instructions context the main request did. */
-    systemNotes?: string[];
     nudge?: NudgeDecision;
     /** #3004: post-gate delivery fact for this round's armed nudge — what
      * ACTUALLY reached the payload, not the pre-gate intent. The model-decided

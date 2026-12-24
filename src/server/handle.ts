@@ -2119,9 +2119,7 @@ async function handleRequest(
                    // #2203: parity with the anthropic/openai lanes —
                    // dsh-over-Responses consults the same resolver; #7525 GA:
                    // the stamped id rides verbatim (the |sub:<fp> auto-review
-                   // fork retired with the content ladder). Must sit BEFORE the
-                   // stableSystemAnchor branch below so a plugin request never
-                   // takes the plain-proxy verbatim anchor.
+                   // fork retired with the content ladder).
                    // Empty instructions = non-anchoring (verbatim id).
                     ? personaConversationOrder(
                           responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader),
@@ -2129,18 +2127,7 @@ async function handleRequest(
                           undefined,
                           onSessionResolveEvent,
                       )
-                 : opts.stableSystemAnchor && pluginAgentHeader(req.headers) === undefined
-                   // #1085: with anchoring on (plain-proxy mode only — see the
-                   // prepare* gates), instruction drift is the expected event —
-                   // the sticky head-system anchor absorbs it (trailing update
-                   // notes), so keying a changed-instructions request into a
-                   // `|sub:<fp>` session would orphan the anchor state and
-                   // defeat the feature. Plugin requests keep default identity
-                   // derivation because they never get anchored. Same
-                   // verbatim-identity treatment as the trusted codexTurn
-                   // branch above.
-                   ? (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader))
-                   : instructionsFingerprintApplies(req.headers, opts.personaSplit === false)
+                 : instructionsFingerprintApplies(req.headers, opts.personaSplit === false)
                      // #1106: the instructions fingerprint is an inverted
                      // allowlist — it applies ONLY to codex traffic (root
                      // threads / older builds; subagent threads key by thread-id

@@ -193,7 +193,7 @@ function openaiCachedTokens(u: Record<string, unknown>): number | null {
     return null;
 }
 
-export function createOpenaiAdapter(requestBody: Record<string, unknown>, clientSystem?: string, absorbName?: string, notes?: string[], errorShape: "protocol" | "completion" = "protocol"): CompressLoopAdapter {
+export function createOpenaiAdapter(requestBody: Record<string, unknown>, clientSystem?: string, absorbName?: string, errorShape: "protocol" | "completion" = "protocol"): CompressLoopAdapter {
     const model = (requestBody.model as string) ?? "unknown";
     // OpenAI clients opt into the trailing usage frame with
     // stream_options.include_usage. bili forces the upstream option on for its
@@ -289,10 +289,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             // sidecar) and must match the prepare lane byte-for-byte.
             const messages = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(coreMessages, (m) => isRenderedSummaryMessage(m))));
             const withSys = injectOpenaiSystem(messages, [clientSystem, systemPrompt].filter((p): p is string => typeof p === "string" && p.length > 0));
-            const withNotes = notes && notes.length > 0
-                ? [...withSys, ...notes.map((text) => ({ role: "user" as const, content: text }))]
-                : withSys;
-            return { ...body, messages: withNotes };
+            return { ...body, messages: withSys };
         },
 
         async *parseStream(upstream, round, opts) {

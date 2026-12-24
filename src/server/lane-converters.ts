@@ -117,12 +117,13 @@ const googleAdapter: WireLaneAdapter = {
     },
     toWire: (a: ToWireArgs) => {
         let contents: GoogleContent[] = coreToGoogle(a.core as BiliMessage[], { model: a.model });
-        // #1876: system anchor notes merge into the trailing user turn.
-        if (a.systemNotes.length > 0) contents = appendGoogleNudge(contents, a.systemNotes.join("\n\n---\n\n"), a.model);
         if (a.nudgeText !== undefined) contents = appendGoogleNudge(contents, a.nudgeText, a.model);
         const src = a.parsed as GoogleRequestBody;
+        // #9229: flow-table authority — the booked system row renders as-is;
+        // the legacy path re-stitches client head + bili parts (unchanged).
         const extraParts = a.systemParts.slice(a.clientSystem ? 1 : 0);
-        const systemInstruction = extraParts.length > 0 ? { parts: a.systemParts.map((text) => ({ text })) } : src.systemInstruction;
+        const legacyInstruction = extraParts.length > 0 ? { parts: a.systemParts.map((text) => ({ text })) } : src.systemInstruction;
+        const systemInstruction = a.flowSystem !== undefined ? { parts: [{ text: a.flowSystem }] } : legacyInstruction;
         return { ...src, contents, tools: a.tools, systemInstruction };
     },
     buildTools: (a: BuildToolsArgs) => {
@@ -155,7 +156,6 @@ const googleAdapter: WireLaneAdapter = {
     },
     buildPreparedExtra: (a: LanePreparedExtra) => ({
         google: { system: a.clientSystem, model: a.model },
-        systemNotes: a.systemNotes,
         renderTags: a.renderStrategy,
     }),
 };
@@ -277,11 +277,6 @@ const anthropicAdapter: WireLaneAdapter = {
             ? (a.core as BiliMessage[]).slice(threads.tailFrom)
             : (a.core as BiliMessage[]);
         let messages: AnthropicWireMessage[] = coreToAnthropic(renderCore, threads?.mode === "continue" ? undefined : (cm ? (cm.marks ?? cm.clientControls) : undefined));
-        // #1876: system anchor notes ride as user messages before the trailing
-        // run (the anchor-rewritten head itself goes out via `system` below).
-        if (a.systemNotes.length > 0) {
-            messages = insertBeforeTrailingSystemRun(messages, a.systemNotes.map((text) => ({ role: "user" as const, content: text })));
-        }
         if (a.nudgeText !== undefined) {
             messages = insertBeforeTrailingSystemRun(messages, [{ role: "user", content: a.nudgeText }]);
         }
@@ -305,16 +300,24 @@ const anthropicAdapter: WireLaneAdapter = {
         // [#2864] diagnostic: a signed thinking pair lost between inbound and
         // outbound is a replayable-asset violation worth one warn per episode.
         warnAnthropicThinkingPairs((src.messages ?? []) as unknown[], messages, a.log, a.session.id);
-        // #1876/#1085: the client's system head rides byte-exact (an array
-        // stays an array — never flattened, never mutated); an anchor-rewritten
-        // head collapses to one block carrying the client's cache_control;
-        // bili's parts append as a trailing block.
-        const fresh = extractSystem(src.system) ?? "";
-        const head = a.clientSystem === fresh ? src.system : buildSystem(a.clientSystem, src.system);
-        const biliParts = a.systemParts.length > 0 && a.clientSystem !== "" && a.systemParts[0] === a.clientSystem
-            ? a.systemParts.slice(1)
-            : a.systemParts;
-        let system: AnthropicRequestBody["system"] = appendSystemText(biliParts.join("\n\n"), head);
+        // #9229: flow-table authority — when the booked view carries the system
+        // row, its text IS the outbound head, rendered as-is and shaped like
+        // the client's original system (an array head stays an array, carrying
+        // the first block's cache_control). Without a booked row the legacy
+        // path applies: the client's head rides byte-exact (an array stays an
+        // array — never flattened, never mutated); bili's parts append as a
+        // trailing block.
+        let system: AnthropicRequestBody["system"];
+        if (a.flowSystem !== undefined) {
+            system = buildSystem(a.flowSystem, src.system);
+        } else {
+            const fresh = extractSystem(src.system) ?? "";
+            const head = a.clientSystem === fresh ? src.system : buildSystem(a.clientSystem, src.system);
+            const biliParts = a.systemParts.length > 0 && a.clientSystem !== "" && a.systemParts[0] === a.clientSystem
+                ? a.systemParts.slice(1)
+                : a.systemParts;
+            system = appendSystemText(biliParts.join("\n\n"), head);
+        }
         // #1637/#1876: stamp bili's fallback breakpoint — only when the client
         // does not manage its own caching (client marks win, never doubled).
         system = stampAnthropicSystemCacheControl(system, cm !== undefined && cm.marks !== undefined);
@@ -377,16 +380,15 @@ const anthropicAdapter: WireLaneAdapter = {
         return sideBody;
     },
     buildPreparedExtra: (a: LanePreparedExtra) => {
-        // #2499: the round-2 rebuild must see the SAME head toWire rendered —
-        // an anchor-rewritten head collapses exactly like the outbound (the
-        // spine must not mutate parsed, so recompute the same value).
+        // #2499: the round-2 rebuild must see the SAME client head toWire
+        // rendered (the spine must not mutate parsed, so recompute the same
+        // value from the raw client system).
         const raw = (a.parsed as AnthropicRequestBody).system;
         const fresh = extractSystem(raw) ?? "";
         return {
             anthropicSystem: a.clientSystem === fresh ? raw : buildSystem(a.clientSystem, raw),
             anthropicCacheMarks: a.cacheMarks?.marks,
             anthropicClientCacheControls: a.cacheMarks?.clientControls,
-            systemNotes: a.systemNotes,
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
         };
@@ -416,9 +418,8 @@ const openaiAdapter: WireLaneAdapter = {
     toWire: (a: ToWireArgs) => {
         const src = a.parsed as OpenAIRequestBody;
         let messages: OpenAIMessage[] = coreToOpenai(systemToUser(a.core as BiliMessage[], (m) => isRenderedSummaryMessage(m)));
-        messages = injectOpenaiSystem(messages, a.systemParts);
-        // #1876: system anchor notes ride as trailing user messages.
-        if (a.systemNotes.length > 0) messages = [...messages, ...a.systemNotes.map((text) => ({ role: "user" as const, content: text }))];
+        // #9229: flow-table authority — the booked system row renders as-is.
+        messages = injectOpenaiSystem(messages, a.flowSystem !== undefined ? [a.flowSystem] : a.systemParts);
         if (a.nudgeText !== undefined) messages = [...messages, { role: "user", content: a.nudgeText }];
         messages = hardenOpenaiAssistantContent(messages);
         const body: Record<string, unknown> = { ...src, messages, tools: a.tools };
@@ -450,7 +451,6 @@ const openaiAdapter: WireLaneAdapter = {
     },
     buildPreparedExtra: (a: LanePreparedExtra) => ({
         openaiSystemText: a.clientSystem,
-        systemNotes: a.systemNotes,
         renderTags: a.renderStrategy,
         reasoningBlank: a.reasoningBlank,
     }),
@@ -522,15 +522,12 @@ const responsesAdapter: WireLaneAdapter = {
         }
         rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
         // developer message: the assembled system parts joined responses-style
-        // and injected at the head role.
-        const devParts = a.systemParts.filter((s) => s && s.length > 0);
+        // and injected at the head role. #9229: the booked flow-table system
+        // row renders as-is when present.
+        const devParts = a.flowSystem !== undefined ? [a.flowSystem] : a.systemParts.filter((s) => s && s.length > 0);
         if (devParts.length > 0) {
             const devContent = joinResponsesSystemSections(devParts);
             rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], devContent, projection?.headRole ?? "developer");
-        }
-        // #1876: system anchor notes ride as trailing user messages.
-        if (a.systemNotes.length > 0) {
-            rebuiltInput = [...(rebuiltInput as ResponseInputItem[]), ...a.systemNotes.map((text) => ({ type: "message", role: "user", content: text } as ResponseInputItem))];
         }
         // nudge (decided by runLane, appended to the wire as a user turn).
         if (a.nudgeText) {
@@ -574,7 +571,6 @@ const responsesAdapter: WireLaneAdapter = {
 
     buildPreparedExtra(a: LanePreparedExtra) {
         return {
-            systemNotes: a.systemNotes,
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
         };

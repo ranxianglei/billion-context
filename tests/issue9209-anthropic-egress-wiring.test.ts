@@ -121,7 +121,6 @@ test("#9209 toWire: adjacent directives are collapsed at the seam and the collap
     const cap = collector();
     const outBody = CONVERTERS.anthropic.toWire({
         core,
-        systemNotes: [],
         nudgeText: undefined,
         model: undefined,
         clientSystem: "",
@@ -162,7 +161,6 @@ test("#9209 toWire: a signed thinking pair lost between inbound and outbound is 
     const cap = collector();
     CONVERTERS.anthropic.toWire({
         core,
-        systemNotes: [],
         nudgeText: undefined,
         model: undefined,
         clientSystem: "",
