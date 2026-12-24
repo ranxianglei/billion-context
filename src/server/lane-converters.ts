@@ -268,7 +268,15 @@ const anthropicAdapter: WireLaneAdapter = {
     toWire: (a: ToWireArgs) => {
         const src = a.parsed as AnthropicRequestBody;
         const cm = a.cacheMarks;
-        let messages: AnthropicWireMessage[] = coreToAnthropic(a.core as BiliMessage[], cm ? (cm.marks ?? cm.clientControls) : undefined);
+        // #9214: threads relay — a continue sends only the delta (the ledger
+        // seed prefix is already upstream and referenced by previous_message_id);
+        // a create re-uploads the full view. The tail slice skips the cache marks
+        // (they are computed for the full view and would misalign on the tail).
+        const threads = a.threads;
+        const renderCore = threads?.mode === "continue" && threads.tailFrom !== undefined
+            ? (a.core as BiliMessage[]).slice(threads.tailFrom)
+            : (a.core as BiliMessage[]);
+        let messages: AnthropicWireMessage[] = coreToAnthropic(renderCore, threads?.mode === "continue" ? undefined : (cm ? (cm.marks ?? cm.clientControls) : undefined));
         // #1876: system anchor notes ride as user messages before the trailing
         // run (the anchor-rewritten head itself goes out via `system` below).
         if (a.systemNotes.length > 0) {
@@ -312,6 +320,24 @@ const anthropicAdapter: WireLaneAdapter = {
         system = stampAnthropicSystemCacheControl(system, cm !== undefined && cm.marks !== undefined);
         const body: Record<string, unknown> = { ...src, messages, system, tools: a.tools };
         delete body.prompt_cache_key;
+        // #9214: render the threads `thread` field. The relay decision (create vs
+        // continue + the recorded tail) comes from the orchestrator; a non-threads
+        // turn leaves the client's own `thread` field (if any) in `...src`.
+        if (threads !== undefined) {
+            if (threads.mode === "continue") {
+                body.thread = { type: "continue", previous_message_id: threads.previousMessageId };
+                // #9214: the Anthropic message-threads API fixes `system` AND `tools`
+                // at thread creation — a continue carries ONLY the delta messages
+                // (upstream rejects a continue carrying either with
+                // `thread_unsupported_request: system` / `: tools`). The thread already
+                // holds the system + tool surface from its create turn, so strip bili's
+                // assembled system and injected tools from a continue.
+                delete body.system;
+                delete body.tools;
+            } else {
+                body.thread = { type: "create" };
+            }
+        }
         return body;
     },
     buildTools: (a: BuildToolsArgs) => {

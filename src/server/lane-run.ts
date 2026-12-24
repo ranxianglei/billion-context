@@ -48,6 +48,7 @@ import { CONVERTERS } from "./lane-converters.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
+import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
@@ -94,6 +95,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
     }
     let preparedEgressHandle: EgressPendingTurn | undefined;
+    // #9214: threads relay outbound state. Set inside the try where incrView is
+    // in scope; consumed by the toWire call after the try-catch (incrView itself
+    // is try-block-scoped). threadsReanchor gates the fold-flag clear.
+    let threadsToWire: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number } | undefined;
+    let threadsReanchor = false;
     let egressPendingMaxRid: number | undefined;
     ++session.stats.requests;
 
@@ -129,6 +135,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 inboundMessageCount = incrView.seedCount + incrView.tailCount;
                 parsed = { ...parsed, [convField]: incrView.tailArray } as Record<string, unknown>;
                 contents = inboundConversation(parsed);
+            }
+        }
+        // #9214: threads relay — when the inbound assembled a threads-continue
+        // view (eg mode only; the inbound detection is plane-gated), decide the
+        // outbound thread field now (the fold-flag clear is deferred to the
+        // res-done commit, after the pending handle exists).
+        if (incrView?.threads !== undefined) {
+            const relay = resolveThreadsRelay(session, parsed);
+            if (relay !== undefined) {
+                threadsToWire = { mode: relay.mode, previousMessageId: relay.previousMessageId, tailFrom: relay.mode === "continue" ? incrView.seedCount : undefined };
+                threadsReanchor = relay.reanchored;
             }
         }
         // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
@@ -252,6 +269,15 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 egressRecordOk = recorded !== null;
             }
         }
+        // #9214: a fold re-anchor forces CREATE; defer the flag clear to the
+        // res-done commit (the pending handle carries the intent so a failed
+        // forward leaves the flag set and the retry re-CREATEs the thread). No
+        // else branch: on a relay turn the record leg always defers, so a pending
+        // handle is always present; were it ever not, leaving the flag set is the
+        // safe direction — the next continue re-CREATEs instead of CONTINUEing stale.
+        if (threadsReanchor && preparedEgressHandle !== undefined) {
+            preparedEgressHandle.threadsReanchorClear = true;
+        }
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
         if (egIncremental && serveSource !== null) processedMessages = serveSource;
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
@@ -311,7 +337,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], systemNotes: sysNotes, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], systemNotes: sysNotes, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire });
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);

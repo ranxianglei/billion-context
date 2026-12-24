@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
-import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
+import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, extractSystem, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
@@ -50,8 +50,7 @@ import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../p
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
-import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
-import { resetThreadTailTracking } from "./thread-tracking.js";
+import { isThreadsBody, threadsBetaToDecline } from "./threads-lane.js";
 import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
@@ -80,7 +79,7 @@ import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { DeltaReanchorError } from "./fastpath.js";
 import { synthesizeTopLevel } from "./fastpath-scan.js";
-import { probeIncrResend, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { materializeDeferredBody, prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
@@ -1058,6 +1057,22 @@ async function handleRequest(
                 parsed = null;
             }
         }
+        // #9214: an Anthropic threads-continue carries ONLY the turn's delta
+        // (the upstream holds the thread history). It has no <bili-anchor> tag,
+        // so the ACP incremental probe above misses it. Detect it here and route
+        // it to the threads assembly path (seed = the whole ledger, tail = the
+        // delta), so the seam / kernel / record legs reuse the same incremental
+        // machinery as an ACP resend. A threads-CREATE is the full history and
+        // falls through to the normal full parse (no hit).
+        if (
+            egressPlaneGateOn() &&
+            protocol !== null && protocol === "anthropic" && !bodyParseDeferred &&
+            parsed !== null && isThreadsBody(parsed) &&
+            (parsed as { thread?: { type?: string } }).thread?.type === "continue"
+        ) {
+            const anth = parsed as AnthropicRequestBody;
+            incrHit = threadsProbeHit(((anth.messages ?? []) as unknown[]), extractSystem(anth.system) ?? "", protocol);
+        }
         }
     } else if (streamed) {
         // protocol resolved null (unknown wire) or the body is empty: the request
@@ -1080,7 +1095,11 @@ async function handleRequest(
     // as the deferred override.
     let incrComparable: boolean | undefined;
     if (incrHit !== undefined) {
-        try {
+        if (incrHit.threads !== undefined) {
+            // #9214: a threads delta IS the parsed messages array — there are no
+            // wire spans to slice.
+            incrComparable = comparableHistory(incrHit.threads.deltaMessages as unknown[]);
+        } else try {
             const deltaEls: unknown[] = [];
             for (const span of incrHit.elementSpans.slice(incrHit.anchorIndex + 1)) {
                 deltaEls.push(JSON.parse(incrHit.body.sliceText(span.start, span.end)));
@@ -3973,38 +3992,6 @@ async function handleRequest(
                 // during it are served before the (possibly multi-round)
                 // compression pass starts.
                 await yieldToEventLoop();
-                // [#2926] anthropic Threads lane: prepare mirrored the turn and
-                // may have armed a reforge (mirror estimate crossed the window
-                // on a continue, rollout flag on). Execute it now — one summary
-                // side-call on the client's auth, then swap the continue for a
-                // fresh create. Runs inside the same session lock so no
-                // interleaved turn can race the mirror. Fail-open: on failure
-                // `body` keeps the original continue and the forward proceeds.
-                if (prepared.threadsReforge !== undefined) {
-                    const route0 = route;
-                    // #3569: the side-call must hit the SAME endpoint as the
-                    // main forward — full URL incl. path/query plus the same
-                    // proxy decision. The bare origin 404s on real providers,
-                    // so the fold never completed.
-                    const reforgeTarget = buildForwardTarget(req, opts, route0);
-                    const outcome = await executeThreadsReforge(
-                        prepared.threadsReforge,
-                        session,
-                        req,
-                        reforgeTarget.upstreamUrl,
-                        reforgeTarget.proxyUrl,
-                        parsed as { model?: unknown; stream?: unknown; max_tokens?: unknown; temperature?: unknown; top_p?: unknown; messages?: unknown },
-                        prepared.anthropicBillingBlock,
-                        log,
-                    );
-                    if (outcome.ok && outcome.body !== undefined) {
-                        prepared.body = outcome.body;
-                        // The old thread is dead: no id in it can ever be a
-                        // useful retarget again (#2701 tail tracking).
-                        resetThreadTailTracking(session);
-                    }
-                    prepared.threadsReforge = undefined;
-                }
                 // #2607: prepare just assigned numeric refs to this turn's new
                 // messages (archivable media folds by default) — archive their
                 // pixels before preflight or the model can fold them away.
@@ -4077,7 +4064,7 @@ async function handleRequest(
                     requireNudge: preparedCs?.requireNudge === true,
                     requireRecommendation: preparedCs?.requireRecommendation === true,
                     postComPressTail: preparedCs?.postComPressTail === true,
-                    modelRound: !countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane,
+                    modelRound: !countTokens && !responsesCompact && !prepared.codexForge,
                 });
                 // #6522: an ACTUAL injection re-opens the uncovered-history note
                 // latch (postCompressTail, src/stream.ts). A fresh nudge is a new
@@ -4096,7 +4083,7 @@ async function handleRequest(
                 // A locally-served codex compaction forge never reaches an
                 // upstream: preflight would burn summarization rounds for a
                 // reply that is already forged (#3008 prompt form).
-                if (!countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane) {
+                if (!countTokens && !responsesCompact && !prepared.codexForge) {
                     const outcome = await preflightCompressIfNeeded(
                         prepared,
                         runPrepare,
