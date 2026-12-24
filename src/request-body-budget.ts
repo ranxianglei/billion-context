@@ -17,6 +17,31 @@ let largeDecodedRequests = 0;
 // looser than before).
 
 export const LARGE_DECODED_ADMISSION_BYTES = 32 * 1024 * 1024;
+const DEFAULT_LARGE_DECODE_WAIT_MS = 15_000;
+
+interface AdmissionWaiter {
+    grant(): void;
+}
+
+const largeDecodeWaiters: AdmissionWaiter[] = [];
+
+function resolveLargeDecodeWaitMs(overrideMs?: number): number {
+    if (typeof overrideMs === "number" && Number.isFinite(overrideMs) && overrideMs >= 0) {
+        return overrideMs;
+    }
+    const raw = process.env.BILI_LARGE_DECODE_WAIT_MS;
+    if (raw !== undefined) {
+        const parsed = Number.parseInt(raw, 10);
+        if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+    return DEFAULT_LARGE_DECODE_WAIT_MS;
+}
+
+function makeAbortError(): Error {
+    const err = new Error("The operation was aborted");
+    err.name = "AbortError";
+    return err;
+}
 
 export class DecodedRequestBusyError extends Error {
     constructor() {
@@ -30,16 +55,95 @@ export class DecodedRequestBusyError extends Error {
  *  同时补上 32MiB 成本带（51.2MiB 的请求体一次摄入口约 6s）——旧阈值默认 5GiB，名额实际从未生效。 */
 export class DecodedRequestAdmission {
     private admitted = false;
+    private readonly exempt: boolean;
+    constructor(options?: { exempt?: boolean }) {
+        this.exempt = options?.exempt === true;
+    }
+    private exceedsBand(bytes: number): boolean {
+        if (this.exempt) return false;
+        return bytes > Math.min(limitsReceiveBytes(), LARGE_DECODED_ADMISSION_BYTES);
+    }
     observe(bytes: number): void {
-        if (bytes <= Math.min(limitsReceiveBytes(), LARGE_DECODED_ADMISSION_BYTES) || this.admitted) return;
-        if (largeDecodedRequests >= MAX_LARGE_DECODED_REQUESTS) throw new DecodedRequestBusyError();
+        if (!this.exceedsBand(bytes) || this.admitted) return;
+        if (largeDecodedRequests >= MAX_LARGE_DECODED_REQUESTS || largeDecodeWaiters.length > 0) {
+            throw new DecodedRequestBusyError();
+        }
         largeDecodedRequests++;
         this.admitted = true;
     }
+    tryObserve(bytes: number): boolean {
+        if (!this.exceedsBand(bytes) || this.admitted) return true;
+        if (largeDecodedRequests >= MAX_LARGE_DECODED_REQUESTS || largeDecodeWaiters.length > 0) {
+            return false;
+        }
+        largeDecodedRequests++;
+        this.admitted = true;
+        return true;
+    }
+    async waitAndObserve(bytes: number, opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<void> {
+        if (!this.exceedsBand(bytes) || this.admitted) return;
+        const signal = opts?.signal;
+        if (signal?.aborted) throw makeAbortError();
+        if (largeDecodedRequests < MAX_LARGE_DECODED_REQUESTS && largeDecodeWaiters.length === 0) {
+            largeDecodedRequests++;
+            this.admitted = true;
+            return;
+        }
+        const waitMs = resolveLargeDecodeWaitMs(opts?.timeoutMs);
+        if (waitMs <= 0) throw new DecodedRequestBusyError();
+        await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            const waiter: AdmissionWaiter = {
+                grant: () => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    this.admitted = true;
+                    resolve();
+                },
+            };
+            const removeWaiter = (): void => {
+                const idx = largeDecodeWaiters.indexOf(waiter);
+                if (idx >= 0) largeDecodeWaiters.splice(idx, 1);
+            };
+            const onAbort = (): void => {
+                if (settled) return;
+                settled = true;
+                removeWaiter();
+                cleanup();
+                reject(makeAbortError());
+            };
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                removeWaiter();
+                cleanup();
+                reject(new DecodedRequestBusyError());
+            }, waitMs);
+            timer.unref?.();
+            const cleanup = (): void => {
+                clearTimeout(timer);
+                signal?.removeEventListener("abort", onAbort);
+            };
+            if (signal) {
+                signal.addEventListener("abort", onAbort, { once: true });
+                if (signal.aborted) {
+                    onAbort();
+                    return;
+                }
+            }
+            largeDecodeWaiters.push(waiter);
+        });
+    }
     release(): void {
         if (!this.admitted) return;
-        largeDecodedRequests--;
         this.admitted = false;
+        if (largeDecodeWaiters.length > 0) {
+            const next = largeDecodeWaiters.shift()!;
+            next.grant();
+            return;
+        }
+        largeDecodedRequests--;
     }
 }
 
