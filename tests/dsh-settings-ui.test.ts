@@ -673,8 +673,9 @@ test("#1590/#2125: client bundle registers the settings.section entry bili AND t
         "shell.overlay",
         "conversation.input.model.options",
         "conversation.input.model.pane",
+        "conversation.composer.dock",
     ]);
-    assert.equal(m.optionsBySlot.size, 6);
+    assert.equal(m.optionsBySlot.size, 7);
     // #3862: the per-session Context tab sits right of the built-in chat (0) /
     // trajectory (10) faces and any third-party context tab (dsh-context: 20).
     const viewSlot = m.optionsBySlot.get("conversation.view")!;
@@ -2027,8 +2028,9 @@ test("#4237: contextTab=false hides the Context tab; absent field fails open to 
         "shell.overlay",
         "conversation.input.model.options",
         "conversation.input.model.pane",
+        "conversation.composer.dock",
     ]);
-    assert.equal(hidden.optionsBySlot.size, 5);
+    assert.equal(hidden.optionsBySlot.size, 6);
     assert.ok(!hidden.optionsBySlot.has("conversation.view"), "hidden tab registers nothing");
     assert.ok(hidden.optionsBySlot.has("shell.overlay"), "the #4254 pill stays registered");
     hidden.runCleanups();
@@ -2046,6 +2048,7 @@ test("#4237: contextTab=false hides the Context tab; absent field fails open to 
         "shell.overlay",
         "conversation.input.model.options",
         "conversation.input.model.pane",
+        "conversation.composer.dock",
     ]);
     shown.runCleanups();
 });

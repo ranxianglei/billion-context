@@ -58,6 +58,7 @@ type Dict = Record<string, string>;
 
 type SlotOptions =
     | { name: string; id: string; order: number; label: () => string; locale: string }
+    | { name: string; id: string; order: number; locale: string; inject: (sessionId: string) => Record<string, unknown> }
     | { name: string; key: string; locale: string }
     | { name: string; key: string; locale: string; inject: (sessionId: string) => Record<string, unknown> };
 
@@ -347,6 +348,119 @@ async function writeSessionGate(sessionId: string, enabled: boolean): Promise<Se
     return gate;
 }
 
+// ---------------------------------------------------------------------------
+// Composer usage popup (#9183, split out of #8957 / c9a58270a — author
+// 星野 <lx13502812685@163.com>). The author's V2 surface: a switch + live
+// token-usage read mounted into the composer dock beside the host's own
+// usage trigger. Ported onto the per-session gate API above (#9180): every
+// gate read/write is scoped to THIS conversation's session id.
+// ---------------------------------------------------------------------------
+const USAGE_SEAT_ID = "bili-usage";
+const USAGE_SWITCH_ATTR = "data-bili-usage-switch";
+// rc.2 ships the database-icon path on the usage trigger; a future build that
+// renames it falls through to the [data-composer-stat="usage"] selector.
+const LEGACY_USAGE_ICON = ':has(svg path[d="M2 3.80371V11.7848"]):has(svg path[d="M14 3.80371V11.7848"])';
+
+interface UsageStyle { marginLeft?: string }
+interface UsageElement {
+    readonly parentElement: UsageElement | null;
+    readonly children: readonly UsageElement[];
+    readonly ownerDocument: UsageDocument;
+    type?: string;
+    checked?: boolean;
+    disabled?: boolean;
+    textContent: string;
+    style: UsageStyle;
+    matches(selector: string): boolean;
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    appendChild(child: UsageElement): UsageElement;
+    removeChild(child: UsageElement): UsageElement;
+    addEventListener(type: string, listener: () => void): void;
+    querySelector(selector: string): UsageElement | null;
+    querySelectorAll(selector: string): readonly UsageElement[];
+}
+interface UsageDocument extends UsageElement {
+    readonly body: UsageElement;
+    readonly head: UsageElement;
+    createElement(tag: string): UsageElement;
+}
+interface UsageObserverOptions { subtree?: boolean; childList?: boolean; attributes?: boolean; attributeFilter?: string[] }
+interface UsageObserver {
+    observe(target: UsageElement, options: UsageObserverOptions): void;
+    disconnect(): void;
+}
+interface UsageObserverCtor { new (cb: (records: readonly unknown[]) => void): UsageObserver }
+const usageBrowser = (): UsageDocument | undefined => (globalThis as { document?: UsageDocument }).document;
+const usageObserverCtor = (): UsageObserverCtor | undefined =>
+    (globalThis as { MutationObserver?: UsageObserverCtor }).MutationObserver;
+
+const USAGE_CSS = [
+    `[${USAGE_SWITCH_ATTR}]{appearance:none;border:0;border-radius:999px;width:30px;height:18px;position:relative;cursor:pointer;background:var(--dsw-alias-fill-tertiary,rgba(127,127,127,.45));transition:background .15s ease}`,
+    `[${USAGE_SWITCH_ATTR}]:checked{background:var(--dsw-alias-state-business-primary,#4d6bfe)}`,
+    `[${USAGE_SWITCH_ATTR}]:disabled{opacity:.5;cursor:default}`,
+    `[${USAGE_SWITCH_ATTR}]::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .15s ease}`,
+    `[${USAGE_SWITCH_ATTR}]:checked::after{transform:translateX(12px)}`,
+].join("");
+const ensureUsageStyle = (): void => {
+    const doc = usageBrowser();
+    if (doc === undefined || doc.querySelector(`style[${USAGE_SWITCH_ATTR}]`) !== null) return;
+    const style = doc.createElement("style");
+    style.setAttribute(USAGE_SWITCH_ATTR, "");
+    style.textContent = USAGE_CSS;
+    doc.head.appendChild(style);
+};
+
+function closestUsage(el: UsageElement | null, selector: string): UsageElement | null {
+    for (let cur: UsageElement | null = el; cur !== null; cur = cur.parentElement) {
+        if (cur.matches(selector)) return cur;
+    }
+    return null;
+}
+
+function usageTrigger(seat: UsageElement): UsageElement | null {
+    const dock = closestUsage(seat.parentElement, "[data-composer-dock]");
+    if (dock === null) return null;
+    return dock.querySelector(`[data-composer-stat="usage"],${LEGACY_USAGE_ICON}[data-composer-stat]`);
+}
+
+function usageRows(seat: UsageElement): readonly UsageElement[] {
+    const trigger = usageTrigger(seat);
+    if (trigger === null || trigger.getAttribute("aria-expanded") !== "true") return [];
+    const doc = usageBrowser();
+    if (doc === undefined) return [];
+    for (const dialog of doc.querySelectorAll('[role="dialog"]')) {
+        const rows = dialog.querySelectorAll("[data-session-stats-usage]");
+        if (rows.length > 0) return rows;
+    }
+    return [];
+}
+
+async function readUsageContext(sessionId: string, signal?: AbortSignal): Promise<string | undefined> {
+    if (usageBrowser() === undefined) return undefined;
+    let origin = "";
+    try {
+        const res = await fetch(ORIGIN_PATH, { signal });
+        if (res.ok) {
+            const data = await res.json() as { relay?: boolean; origin?: string | null };
+            origin = data.relay === true ? "" : (typeof data.origin === "string" ? data.origin : "");
+        }
+    } catch {
+        return undefined;
+    }
+    try {
+        const res = await fetch(`${origin}/__bili/plugin/status?conversationId=${encodeURIComponent(sessionId)}`, { signal });
+        if (!res.ok) return undefined;
+        const data = await res.json() as { conversationId?: string; viaFallback?: boolean; contextTokens?: number; contextLimit?: number };
+        if (data.conversationId !== sessionId || data.viaFallback === true) return undefined;
+        const tokens = data.contextTokens;
+        if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return undefined;
+        const limit = data.contextLimit;
+        return typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? `${tokens} / ${limit}` : `${tokens}`;
+    } catch {
+        return undefined;
+    }
+}
 type CtxStatus = {
     ok: boolean;
     phase?: string;
@@ -1428,6 +1542,109 @@ export function apply(ctx: ClientContext): void {
             error === undefined ? null : createElement("p", { role: "alert", style: MC_ERROR_STYLE }, error),
         );
     };
+    // Composer usage seat (#9183): the per-session gate switch plus a live
+    // token-usage read, mounted into the composer dock beside the host's own
+    // usage trigger. When the host opens its usage dialog the seat moves its
+    // controls into that dialog and back out on close. The model-menu row
+    // (#9180) remains the always-reachable entry. Every gate read/write is
+    // scoped to this conversation's session id (#9180 per-session contract).
+    const usageSeat = (): ((props?: Record<string, unknown>) => unknown) => (props) => {
+        const own = props ?? {};
+        const sessionId = typeof own.biliUsageSessionId === "string" && own.biliUsageSessionId.length > 0 ? own.biliUsageSessionId : undefined;
+        const reportFailure = own.reportFailure;
+        const seatRef = useRef<UsageElement | null>(null);
+        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
+        const [pending, setPending] = useState(false);
+        const [error, setError] = useState<string | undefined>(undefined);
+        const [usage, setUsage] = useState<string | undefined>(undefined);
+        const enabled = gateEnabledFor(gate, sessionId);
+        // Live refs so the MutationObserver callback (re-created on every render)
+        // always reads current state without re-subscribing the observer.
+        const live = useRef({ sessionId, enabled, usage, pending, error });
+        live.current = { sessionId, enabled, usage, pending, error };
+        const toggle = (): void => {
+            const sid = live.current.sessionId;
+            if (pending || sid === undefined) return;
+            const next = !live.current.enabled;
+            setPending(true);
+            setError(undefined);
+            void writeSessionGate(sid, next).then(
+                (value) => { setPending(false); publishSessionGate(value); },
+                (err: unknown) => {
+                    setPending(false);
+                    const message = t("mc_failed").replace("{message}", describeProbeError(err, SESSION_GATE_PATH));
+                    setError(message);
+                    if (typeof reportFailure === "function") (reportFailure as (m: string) => void)(message);
+                },
+            );
+        };
+        const move = (): void => {
+            const seat = seatRef.current;
+            const sid = live.current.sessionId;
+            if (seat === null || sid === undefined) return;
+            const trigger = usageTrigger(seat);
+            const rows = trigger === null ? [] : usageRows(seat);
+            const open = trigger !== null && rows.length > 0;
+            const host = open ? rows[0].parentElement : seat;
+            if (host === null) return;
+            // Detach any previously mounted controls, then (re)mount into host.
+            for (const child of [...seat.children]) seat.removeChild(child);
+            if (!open) return;
+            const label = seat.ownerDocument.createElement("dt");
+            label.textContent = t("mc_row");
+            const value = seat.ownerDocument.createElement("dd");
+            const sw = seat.ownerDocument.createElement("input");
+            sw.type = "checkbox";
+            sw.setAttribute(USAGE_SWITCH_ATTR, "");
+            sw.setAttribute("role", "switch");
+            sw.setAttribute("aria-checked", live.current.enabled ? "true" : "false");
+            sw.setAttribute("aria-label", t("mc_switch_label"));
+            sw.checked = live.current.enabled;
+            sw.disabled = pending || live.current.sessionId === undefined;
+            sw.addEventListener("click", toggle);
+            value.appendChild(sw);
+            const reading = seat.ownerDocument.createElement("span");
+            reading.style.marginLeft = "6px";
+            reading.textContent = live.current.enabled ? (live.current.usage ?? "…") : t("mc_state_off");
+            value.appendChild(reading);
+            if (live.current.error !== undefined) {
+                const err = seat.ownerDocument.createElement("span");
+                err.setAttribute("role", "alert");
+                err.style.marginLeft = "6px";
+                err.textContent = live.current.error;
+                value.appendChild(err);
+            }
+            host.appendChild(label);
+            host.appendChild(value);
+        };
+        useEffect(() => {
+            ensureUsageStyle();
+            if (sessionId === undefined) return;
+            void refreshSessionGate(sessionId);
+            const Ctor = usageObserverCtor();
+            const doc = usageBrowser();
+            if (Ctor === undefined || doc === undefined) return;
+            const observer = new Ctor(() => move());
+            observer.observe(doc.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["aria-expanded"] });
+            return () => observer.disconnect();
+            // eslint-disable-next-line react-hooks/exhaustive-deps
+        }, [sessionId]);
+        // Keep the mounted controls in sync with state (usage read, toggle).
+        useEffect(() => {
+            if (enabled && sessionId !== undefined) {
+                const ctrl = new AbortController();
+                void readUsageContext(sessionId, ctrl.signal).then((v) => { setUsage(v); }, () => { setUsage(undefined); });
+                return () => ctrl.abort();
+            }
+            setUsage(undefined);
+        }, [enabled, sessionId]);
+        useEffect(() => { move(); });
+        return createElement("span", {
+            ref: (node: UsageElement | null) => { seatRef.current = node; },
+            "data-bili-usage-seat": sessionId ?? "",
+            style: { display: "none" },
+        });
+    };
     ctx.slots.inject(
         "settings.section",
         () => ctx.slots.register({ name: "settings.section", id: "bili", order: 100, label: () => t("nav"), locale: NS }, panel(true)),
@@ -1475,6 +1692,18 @@ export function apply(ctx: ClientContext): void {
             ctx.slots.register(
                 { name: "conversation.input.model.pane", key: MC_PANE_KEY, locale: NS, inject: (sessionId: string) => ({ sessionGateSessionId: sessionId }) },
                 sessionGatePane(),
+            ),
+    );
+    // Composer usage seat (#9183): the author's V2 surface — a per-session gate
+    // switch plus a live token-usage read mounted in the composer dock beside
+    // the host's own usage trigger. The model-menu row (#9180) remains the
+    // always-reachable entry, so the seat is the composer-dock surface only.
+    ctx.slots.inject(
+        "conversation.composer.dock",
+        () =>
+            ctx.slots.register(
+                { name: "conversation.composer.dock", id: USAGE_SEAT_ID, order: 100, locale: NS, inject: (sessionId: string) => ({ biliUsageSessionId: sessionId }) },
+                usageSeat(),
             ),
     );
 }
