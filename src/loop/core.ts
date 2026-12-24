@@ -37,6 +37,7 @@ import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js"
 import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
 import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429ModelScope } from "../upstream-throttle.js";
 import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
+import { isWsUpstreamCut } from "../responses-ws.js";
 import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { dumpRejectedBody } from "../error-dump.js";
@@ -291,6 +292,9 @@ export interface LoopCtx {
      *  host = upstream hostname, fp = `${billing}:${cap}` fingerprint. When
      *  present, each sent round captures its image facts alongside the body. */
     imageLearn?: { host: string; fp: string };
+    /** #9166: set when the requesting host recovers from an upstream cut itself
+     *  (#2563) - the loop then ends without synthesizing a failed response. */
+    leaveCutToHost?: () => void;
 }
 
 export interface RequestOptions {
@@ -380,7 +384,7 @@ export type ParsedStreamEvent =
     // content_block_start — from this moment the block exists in the CLIENT'S
     // stream until its signature_delta arrives, so a truncation before the
     // signature bars every re-fetch on a signing upstream (see the gates).
-    | { kind: "meta"; chunk: Buffer; firstRoundOnly?: boolean; stateless?: boolean; thinkingStart?: boolean };
+    | { kind: "meta"; chunk: Buffer; firstRoundOnly?: boolean; stateless?: boolean; thinkingStart?: boolean; upstreamError?: boolean };
 
 export interface EmitCompletionOpts {
     finishReason?: string;
@@ -913,6 +917,7 @@ export async function* runCompressLoop(
             let sawDone = false;
             let suppressCompletion = false;
             let truncatedDone = false;
+            let upstreamErrorForwarded = false;
             let sawThinking = false;
             // #9036: terminal meta frames yielded AFTER a suppressCompletion done
             // (the upstream's own finish chunk / [DONE] on a passthrough round).
@@ -980,6 +985,7 @@ export async function* runCompressLoop(
                 sawDone = false;
                 suppressCompletion = false;
                 truncatedDone = false;
+                upstreamErrorForwarded = false;
                 sawThinking = false;
                 heldTail.length = 0;
                 forwardedFraming = false;
@@ -1102,6 +1108,7 @@ export async function* runCompressLoop(
                             continue;
                         }
                         if (round === 1 || !ev.firstRoundOnly) {
+                            if (ev.upstreamError) upstreamErrorForwarded = true;
                             yield fwd(adapter.citeTextSnapshot?.(ev.chunk) ?? ev.chunk, false, ev.stateless === true);
                         }
                     }
@@ -1760,12 +1767,17 @@ export async function* runCompressLoop(
                 // #887: nothing is learned from a truncated stream — the
                 // window is a deployment property (#987), and stream cuts are
                 // indistinguishable from network noise mid-stream.
-                if (!sawDone) {
+                if (!sawDone || (truncatedDone && ctx.leaveCutToHost)) {
                     const partialText = assistantText.length;
                     const partialReasoning = assistantReasoning.length;
                     const detail = streamError !== undefined ? `upstream stream error: ${streamError}` : "no completion event";
                     const msg = `upstream stream truncated (${detail}; round ${round}, ${partialText} text chars + ${partialReasoning} reasoning chars received)`;
-                    ctx.log(`[acp-loop] round ${round}: ${msg}`);
+                    // #9166: a host that already holds the upstream's own error did not lose anything.
+                    if (!ctx.leaveCutToHost || !upstreamErrorForwarded) ctx.log(`[acp-loop] round ${round}: ${msg}`);
+                    if (ctx.leaveCutToHost) {
+                        ctx.leaveCutToHost();
+                        return;
+                    }
                     // #8920: frames already went out in real time; the finally
                     // block folds whatever streamed into the early row.
                     yield adapter.emitError(msg);
@@ -1968,8 +1980,13 @@ export async function* runCompressLoop(
                             ? `compression committed (~${committedTokens.toLocaleString("en-US")} tokens saved${committedBlocks > 0 ? ` in ${committedBlocks} block(s)` : ""}); `
                             : absorbed ? "context work committed; " : "";
                         const msg = `${note}the follow-up request to the model failed (${TRANSPORT_FAILURE_LABELS[kind]}) before any response — your context is intact, resend your last message to continue`;
-                        ctx.log(`[acp-loop] round ${round}: re-request transport failure (${kind}); ending turn in-band instead of throwing (#1453)`);
+                        const leaveCut = isWsUpstreamCut(e) ? ctx.leaveCutToHost : undefined;
+                        ctx.log(`[acp-loop] round ${round}: re-request transport failure (${kind}); ${leaveCut ? "leaving recovery to the host (#2563)" : "ending turn in-band instead of throwing (#1453)"}`);
                         loggerLog("error", `[acp-loop] re-request transport failure after ${round} round(s): ${formatUpstreamError(e, requestOptions.url, ctx.proxyUrl, ctx.skippedProxy)}`);
+                        if (leaveCut) {
+                            leaveCut();
+                            return;
+                        }
                         // #8920: frames already streamed; the finally block folds
                         // the streamed state into the early row.
                         yield adapter.emitError(msg);

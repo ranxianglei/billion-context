@@ -794,7 +794,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else {
-                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
+                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true, ...(type === "error" ? { upstreamError: true } : {}) } as ParsedStreamEvent;
                 }
             }
             if (!terminalKind) {

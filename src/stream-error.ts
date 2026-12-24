@@ -249,6 +249,18 @@ interface ReplayRefusalDiag {
     heldVisibleChars?: number;
 }
 
+/** #9166: responses whose cut is left to the host. HTTP conveys that as a clean
+ *  end; the WebSocket sink has no such shape and closes the socket instead. */
+const hostOwnedCuts = new WeakSet<http.ServerResponse>();
+
+export function markHostOwnedCut(res: http.ServerResponse): void {
+    hostOwnedCuts.add(res);
+}
+
+export function isHostOwnedCut(res: http.ServerResponse): boolean {
+    return hostOwnedCuts.has(res);
+}
+
 export function emitUpstreamTruncation(res: http.ServerResponse, protocol: Protocol, finished: boolean, log?: (msg: string) => void, diag?: TruncationDiag, transparent = false): void {
     const message = "upstream stream ended before a completion event; this turn may be incomplete";
     const action = finished
@@ -262,6 +274,7 @@ export function emitUpstreamTruncation(res: http.ServerResponse, protocol: Proto
             // #2563: host-owned handling — deliver exactly what arrived
             // (clean end, nothing synthesized) and let the host's native
             // classifier take over.
+            markHostOwnedCut(res);
         } else if (protocol === "openai") {
             if (finished) {
                 safeWrite(res, "data: [DONE]\n\n");

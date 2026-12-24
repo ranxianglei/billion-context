@@ -44,8 +44,8 @@ const ERROR_DELIVERY: Record<WireExitId, ExitCell> = {
     },
     "proxy-responses-sse": {
         implementer: [emitStreamError, emitPreflightError, startServer],
-        contract: "mid-stream failure → event: error (default #1455; legacy full item lifecycle via compat.streamErrorShape=completion); late preflight failure → event: error in-band",
-        coveredBy: ["tests/proxy-stream-error.test.ts", "tests/preflight-hold.test.ts", "tests/wire-exit-gap-cells.test.ts"],
+        contract: "mid-stream failure → event: error (default #1455; legacy full item lifecycle via compat.streamErrorShape=completion); late preflight failure → event: error in-band; pi sub-agents (#9166): a cut that survives the loop's own re-fetch and tool continuation → no synthesized failure, clean end over HTTP, close 1011 over WebSocket",
+        coveredBy: ["tests/proxy-stream-error.test.ts", "tests/preflight-hold.test.ts", "tests/wire-exit-gap-cells.test.ts", "tests/issue9166-host-owned-cut.test.ts"],
     },
     "proxy-json": {
         implementer: [emitPreflightError, startServer],
@@ -59,8 +59,8 @@ const ERROR_DELIVERY: Record<WireExitId, ExitCell> = {
     },
     "plugin-responses-sse": {
         implementer: [pipePluginResponsesWithStrip],
-        contract: "same as plugin-chat-sse, responses wire",
-        coveredBy: ["tests/issue411-abort-usage.test.ts", "tests/issue2563-transparent-truncation.test.ts"],
+        contract: "same as plugin-chat-sse, responses wire; the permitlist hosts' raw clean end becomes close 1011 on a client WebSocket (#9166)",
+        coveredBy: ["tests/issue411-abort-usage.test.ts", "tests/issue2563-transparent-truncation.test.ts", "tests/issue9166-host-owned-cut.test.ts"],
     },
     "plugin-json": {
         implementer: [pipePluginJson],
