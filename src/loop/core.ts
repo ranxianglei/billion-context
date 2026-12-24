@@ -234,6 +234,7 @@ function activeAbsorbToolName(session: Session, config: Config): string | undefi
 const MALFORMED_PROXY_TOOL_ARGS_REPLAY = '{"_bili":"model produced non-JSON tool-call arguments; replaced with this valid placeholder so the continuation request stays parseable — see the tool result"}';
 
 export interface LoopCtx {
+    settleCodexNudge?: (usedTool: boolean) => void;
     core: CompressionCore;
     config: Config;
     messages: CoreMessage[];
@@ -1519,6 +1520,9 @@ export async function* runCompressLoop(
                 }
             }
 
+            if (round === 1 && sawDone && !truncatedDone && !signal?.aborted && finishReason === "completed") {
+                ctx.settleCodexNudge?.(proxyResults.length > 0);
+            }
             if (ctx.debug) {
                 const callSummary = allCalls.map(c => {
                     const argSnippet = c.arguments.length > 200 ? c.arguments.slice(0, 200) + "..." : c.arguments;

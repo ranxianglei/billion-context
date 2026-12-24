@@ -2309,6 +2309,8 @@ export type Prepared = {
       * before delivery was attempted (suppression / breaker / gate off) —
       * consumers test for "injected" (+ "gated" where pressure counts). */
      nudgeOutcome?: "injected" | "vetoed" | "skipped" | "gated";
+    firstFoldRescue?: boolean;
+    settleCodexNudge?: (usedTool: boolean) => void;
      /** The nudge stamps before this turn, so a rejected request can un-show its nudge (rejectNudge). */
      nudgeStampsBefore?: NudgeStamps;
     /** Render strategy the prepare used for processTurn ("none" for codex

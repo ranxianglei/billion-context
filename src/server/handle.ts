@@ -19,7 +19,7 @@ import { DecodedRequestAdmission, DecodedRequestBusyError } from "../request-bod
 import { hostIdForLog, maskHeadersForLog, maskUrlForLog, maskUrlsInText } from "../log-mask.js";
 import { bodyMightCarryImages, buildIncomingImageIndex, pruneRetrieveImgExports, refreshIncomingImageIndex, refreshIncomingImageIndexFromCores, type IndexedImage } from "../image-restore.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
-import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
+import { biliToolsDeclaredOnWire, countBiliToolUses, declaresMcpBiliToolsOnWire, evaluateSelfHealRound, trackCodexNudge, pluginLaneDegraded, pluginLaneRestore } from "../session-self-heal.js";
 import { acquireInFlight, getSessionAsync, hasProcessedState, markDirty, peekSession, releaseInFlight, storeEffectiveConfig, tickPostRebuildAnchor, withSessionLock, type Session } from "../session.js";
 import { buildCompressSystemPrompt } from "../compress-tool.js";
 import { storeEffectiveSearchPlanAware } from "../decompress-shared.js";
@@ -3772,6 +3772,8 @@ async function handleRequest(
             // #2155: self-heal evaluates once per HTTP request — the refold
             // re-runs prepare below but must not double-count a round.
             let selfHealRoundDone = false;
+            const deferCodexIdle = protocol === "responses" && isCodexHost(req.headers)
+                && !pluginMode && session.metadata.pluginAgent === undefined && !countTokens && !responsesCompact;
             // #5683: this round's merged three-level compress settings, captured
             // so the post-prepare gate stamp below can read the policy knobs.
             let preparedCs: CompressSettings | undefined;
@@ -4056,12 +4058,14 @@ async function handleRequest(
                 // starves the streaks (#2155 zombie degrade, D1 suppression)
                 // that exist precisely for sessions pinned under continuous
                 // pressure.
+                // Codex proxy rounds observe recovery here but only count actual
+                // delivery once the upstream completes the nudged response.
                 if (!selfHealRoundDone && prepared.nudge !== undefined) {
                     selfHealRoundDone = true;
                     evaluateSelfHealRound(session, {
                         pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined,
                         biliToolsDeclared: biliToolsDeclaredOnWire(parsed, protocol),
-                        nudgeActive: prepared.nudgeOutcome === "injected" || prepared.nudgeOutcome === "gated",
+                        nudgeActive: !deferCodexIdle && (prepared.nudgeOutcome === "injected" || prepared.nudgeOutcome === "gated"),
                         biliToolUses: countBiliToolUses(prepared.processedMessages),
                         degradeAvailable: opts.compress.injectTool && !knobNoInjectTool(),
                     }, log);
@@ -4221,6 +4225,10 @@ async function handleRequest(
                 // forward — anything that queued during the turn is served
                 // here rather than behind the response stream setup.
                 await yieldToEventLoop();
+                if (deferCodexIdle && prepared?.compressInjected && prepared.processedMessages.length > 0
+                    && prepared.nudgeOutcome === "injected" && !prepared.codexForge) {
+                    prepared.settleCodexNudge = trackCodexNudge(session, !!prepared.firstFoldRescue, log);
+                }
                 return { body: prepared!.body, prepared: prepared! };
             };
             // #1884/#2090 (un-armed signed traffic): a request that already

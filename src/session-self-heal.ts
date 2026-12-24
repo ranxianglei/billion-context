@@ -82,9 +82,18 @@ function selfHealOf(session: Session): SelfHealStateView | undefined {
     return { detected: rec["detected"], action: rec["action"], since: rec["since"] };
 }
 
+/** A Codex session with no summary to hand off gets one pressure nudge
+ * per idle suppression. Keep the receipt with its suppression across reloads. */
+export function firstFoldRescueAvailable(session: Session): boolean {
+    const active = selfHealOf(session);
+    return active?.detected === "nudge-idle" && active.action === "suppress-nudge"
+        && session.metadata.firstFoldRescueAt !== active.since
+        && !session.state.blocks.some(block => block.active);
+}
+
 /** True when this session's nudge injection is suppressed (D1 remedy, or the
  * D2 fallback when the degrade is unavailable). Gates every willInjectNudge
- * site so both the regular and the emergency path go quiet together. */
+ * site except for explicit, bounded rescue grants. */
 export function nudgeSuppressed(session: Session): boolean {
     return selfHealOf(session)?.action === "suppress-nudge";
 }
@@ -113,10 +122,12 @@ export function pluginLaneRestore(session: Session, headerPresent: boolean, log:
 }
 
 function clearSelfHeal(session: Session): void {
+    delete session.metadata.firstFoldRescueAt;
     delete session.metadata["selfHeal"];
 }
 
 function armSelfHeal(session: Session, detected: "plugin-lane-gone" | "nudge-idle", action: SelfHealAction): void {
+    delete session.metadata.firstFoldRescueAt;
     session.metadata["selfHeal"] = { detected, action, since: Date.now() };
 }
 
@@ -192,6 +203,31 @@ type SelfHealRoundInputs = {
 };
 
 type LogFn = (level: "info" | "warn", message: string) => void;
+
+/** Arm only on the final prepared body. Retries and failed transports
+ * must not advance the idle streak. A concurrent fold beats a late reply. */
+export function trackCodexNudge(session: Session, rescue: boolean, log: LogFn): (usedTool: boolean) => void {
+    const active = selfHealOf(session);
+    if (rescue && active && firstFoldRescueAvailable(session)) {
+        session.metadata.firstFoldRescueAt = active.since;
+        log("info", `[${session.id}] [self-heal] first-fold pressure rescue`);
+    }
+    const baseline = reductionKeyOf(session);
+    let settled = false;
+    return usedTool => {
+        if (settled) return;
+        settled = true;
+        if (typeof session.metadata.pluginAgent === "string") return;
+        evaluateSelfHealRound(session, {
+            pluginHeaderPresent: false,
+            biliToolsDeclared: false,
+            nudgeActive: baseline === reductionKeyOf(session),
+            // A rejected rescue must not reopen the suppressed channel.
+            biliToolUses: usedTool && !rescue ? 1 : 0,
+            degradeAvailable: true,
+        }, log);
+    };
+}
 
 /** Evaluate one prepared round. Pure w.r.t. inputs; mutates only the WeakMap
  * counters and (on transitions) session.metadata.selfHeal. Called once per
