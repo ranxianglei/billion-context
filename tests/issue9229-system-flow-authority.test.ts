@@ -9,8 +9,8 @@
  *   2. readSystemFromLedger reads the row back, plus its null/empty edges;
  *   3. a system change re-books rid 0 in place (still exactly one row);
  *   4. rid 0 is never retired — a turn that books no system leaves the prior
- *      head in the table (the lane-run clientSystem guard is what stops a
- *      stale head from being resurrected into the render).
+ *      head in the table, and that table row IS the outbound system (the table
+ *      is the sole authority; an empty client head does not drop it to empty).
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -93,31 +93,32 @@ test("#9229 a system change re-books rid 0 in place — still exactly one row", 
     assert.equal(readSystemFromLedger(recorded), "HEAD_V2");
 });
 
-test("#9229 rid 0 is never retired: a no-system turn leaves the prior head (guard prevents resurrection)", () => {
+test("#9229 rid 0 is never retired: a no-system turn keeps the prior head as the outbound system", () => {
     const { store } = open();
     recordEgressTurnSafely(store, "s4", {
         prev: undefined, baseSeq: 0, conversation: [msg("u1", "user", "q1")], systemText: "HEAD_A", log: quiet, armed: true,
     });
     // Next turn the client sends NO system (systemText empty). The rid-0 row is
     // a positional carrier that is never retired, so the view still carries
-    // HEAD_A. readSystemFromLedger alone WOULD return it; the
-    // seedClientSystemFromFlow guard is what stops the stale head reaching the
-    // render (the lane calls clientSystem = seedClientSystemFromFlow(read, cs)).
+    // HEAD_A. The table is the sole authority: readSystemFromLedger returns
+    // HEAD_A and seedClientSystemFromFlow keeps it — an empty client head must
+    // NOT drop the system to empty (the lane calls
+    // clientSystem = seedClientSystemFromFlow(read, cs)).
     const recorded = recordEgressTurnSafely(store, "s4", {
         prev: undefined, baseSeq: 0, conversation: [msg("u2", "user", "q2")], systemText: "", log: quiet, armed: true,
     });
-    assert.equal(systemRow(recorded)?.bytes, "HEAD_A", "stale head persists in the table (rid 0 never retired)");
-    const staleHead = readSystemFromLedger(recorded);
-    assert.equal(staleHead, "HEAD_A", "read leg alone returns the stale head");
-    assert.equal(seedClientSystemFromFlow(staleHead, ""), "", "guard blocks resurrection: an empty client head wins over the stale table head");
+    assert.equal(systemRow(recorded)?.bytes, "HEAD_A", "head persists in the table (rid 0 never retired)");
+    const tableHead = readSystemFromLedger(recorded);
+    assert.equal(tableHead, "HEAD_A", "read leg returns the table head");
+    assert.equal(seedClientSystemFromFlow(tableHead, ""), "HEAD_A", "the table row is the authority: an empty client head does NOT drop the system to empty");
 });
 
-test("#9229 seedClientSystemFromFlow: the table is authority only when this turn booked a head", () => {
+test("#9229 seedClientSystemFromFlow: the table row is the authority whenever it exists", () => {
     // Table head + client head → the table wins (flow table is the sole authority).
     assert.equal(seedClientSystemFromFlow("TABLE_HEAD", "CLIENT_HEAD"), "TABLE_HEAD");
-    // Stale table head + EMPTY client head (client dropped its system) → the
-    // guard blocks resurrection; the render must not see the stale carry-over.
-    assert.equal(seedClientSystemFromFlow("STALE_TABLE_HEAD", ""), "");
+    // Table head + EMPTY client head (client dropped its system) → the table row
+    // still wins; the render must not drop the system to empty.
+    assert.equal(seedClientSystemFromFlow("STALE_TABLE_HEAD", ""), "STALE_TABLE_HEAD");
     // No table read (title-gen / egress plane off / no system row) → keep client.
     assert.equal(seedClientSystemFromFlow(null, "CLIENT_HEAD"), "CLIENT_HEAD");
     // No table read + empty client → empty.

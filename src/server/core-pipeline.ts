@@ -200,17 +200,21 @@ export function readSystemFromLedger(recorded: EgressViewRow[] | null): string |
 }
 
 /** #9229 READ-leg seeding decision — which system head the outbound render uses.
- *  The flow table is the SOLE AUTHORITY, but only when THIS turn booked a head:
- *  the rid-0 system row is a positional carrier that is NEVER retired
- *  (upsertEgressRows emits no D for it), so when the client drops its system the
- *  row still holds the previous turn's text. Returning the table head only for a
- *  non-empty client head keeps a stale carry-over from reaching the wire (and
- *  desyncing the compress-loop re-request, which reads this same clientSystem
- *  value). Extracted as a pure function so the guard is unit-pinnable: the
+ *  The flow table is the SOLE AUTHORITY: when it holds a system row, that row IS
+ *  the outbound system — full or incremental alike. The rid-0 system row is a
+ *  positional carrier that is NEVER retired (upsertEgressRows emits no D for it),
+ *  so a turn whose body carries no system must NOT drop the head to empty; the
+ *  table's row is the stable ledger, not a stale carry-over to guard against.
+ *  Reading the table instead of the request body is the whole point: the upstream
+ *  system bytes may vary turn to turn (and would then churn the provider
+ *  prompt-cache key), whereas the ledger is the server's own stable record. Only
+ *  when the table has no system row at all (egress plane off / title-gen / a
+ *  session that never booked a head) does the render fall back to the client
+ *  head. Extracted as a pure function so the decision is unit-pinnable: the
  *  lane-level e2e cannot reach it, because an egress-incremental turn that drops
  *  the system 500s on a frozen-rid rewrite before the render ever runs. */
 export function seedClientSystemFromFlow(flowSystem: string | null, clientSystem: string): string {
-    if (flowSystem !== null && clientSystem !== "") return flowSystem;
+    if (flowSystem !== null) return flowSystem;
     return clientSystem;
 }
 
