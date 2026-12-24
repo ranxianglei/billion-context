@@ -41,7 +41,9 @@ import { ensureSqliteEngine } from "./storage/engine-bootstrap.js";
 import { recordEngineBootstrap } from "./storage/runtime-status.js";
 import { configFile as defaultConfigFile, checkNamedConfigRef } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
-import { createAutoRestartHandler } from "./restart.js";
+import { networkChangeRestartEnabled } from "./knobs.js";
+import { startNetworkChangeWatcher } from "./network-watch.js";
+import { createAutoRestartHandler, performSelfRestart } from "./restart.js";
 import { checkForUpdate, forceInstallVersion, findInstallDir, readDiskVersion, startAutoUpdate } from "./update.js";
 import { clearPin, formatPinUntil, parsePinDuration, readPin, resolvePinState, writePin } from "./update-pin.js";
 import { childEnv, DEFAULT_INSTALL_PIN_DURATION, installFromRef, installStatus, resolveInstallRef } from "./install-ref.js";
@@ -1223,6 +1225,30 @@ export async function main(): Promise<void> {
     // update-lane values once so an operator can verify what actually took
     // effect (the #3752 "I set autoUpdate:false and nothing changed" trap).
     loggerLog("info", `[update] effective settings (this process, until restart): autoUpdate=${opts.autoUpdate} advisoryCheck=${opts.advisoryCheck} releaseNotesCheck=${opts.releaseNotesCheck} autoRestartOnUpdate=${opts.autoRestartOnUpdate ?? false}`);
+
+    if (networkChangeRestartEnabled()) {
+        const watcher = startNetworkChangeWatcher({
+            log: loggerLog,
+            onChange: async () => {
+                const addr = server.address();
+                const port = addr && typeof addr === "object" ? addr.port : opts.port;
+                const result = await performSelfRestart({
+                    server,
+                    host: opts.host,
+                    port,
+                    runningVersion: VERSION,
+                    diskVersion: VERSION,
+                    log: loggerLog,
+                    reason: "network-change restart",
+                    skipInstallVerify: true,
+                    skipCooldownMarker: true,
+                    destroyLingeringSockets: restartForceCloseOf(server),
+                });
+                return result.ok;
+            },
+        });
+        server.once("close", () => watcher.stop());
+    }
 
     // Start background auto-update after the server is listening so a slow
     // registry check never delays startup or races the listen socket.
