@@ -164,6 +164,8 @@ export interface NativeInterceptState {
      *  direct send. The optional body size lets the gate make that
      *  call without re-reading the request. */
     takeoverGate?: (url: string, body?: { bytes: number }, init?: RequestInit) => GateVerdict | Promise<GateVerdict>;
+    /** Host-owned DSH manual compaction side call, proven by the host runtime. */
+    isNativeDshCompaction?: () => boolean;
     /** How long a pre-ready model request waits for the bootstrap before
      *  falling back to a direct (uncompressed) send. */
     readyTimeoutMs?: number;
@@ -1827,6 +1829,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             defaultInput: string | URL | Request,
             init: RequestInit | undefined,
             degradeLog?: string,
+            nativeDshCompaction = false,
         ): Promise<Response> => {
             const prep = await prepareForDirectSend(dispatchUrl, defaultInput, init);
             if (prep.outcome === "unrestorable") {
@@ -1859,6 +1862,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // readyOrigin here would hold every degraded send up to the 15 s
             // readiness timeout, and each caller below already ran that wait.
             if (
+                !nativeDshCompaction &&
                 state.origin === undefined &&
                 routedBiliModelUrl(dispatchUrl) === undefined &&
                 fetchMethodOf(defaultInput, init) === "POST" &&
@@ -1969,6 +1973,22 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
         // routing is done, but plugin headers still decide wire vs plugin
         // mode — stamp and pass through untouched otherwise.
         const routedTarget = routedBiliModelUrl(url);
+        // A real host-side compact operation already supplies the model prompt,
+        // range, and response handling. Keep that auxiliary request out of the
+        // ACP main turn. Identify it from DSH's scope, never from caller headers.
+        // A signed request stays on the existing signing/policy path.
+        if (state.isNativeDshCompaction?.() === true &&
+            fetchMethodOf(input, init) === "POST" &&
+            (routedTarget !== undefined || isModelApiUrl(url)) &&
+            bodySignedSchemeOf(input, init) === undefined) {
+            const target = routedTarget ?? url;
+            const targetInput = routedTarget === undefined ? input : makeTarget(target);
+            const headers = new Headers(outgoingHeadersOf(input, init));
+            for (const key of [...headers.keys()]) {
+                if (key.startsWith("x-bili-")) headers.delete(key);
+            }
+            return directSendOrRefuse(target, targetInput, { ...init, headers }, undefined, true);
+        }
         if (routedTarget !== undefined) {
             // #1117: routing already happened (settings overlay), so an
             // unattributed caller cannot be refused here — mark it for

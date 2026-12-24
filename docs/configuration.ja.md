@@ -129,10 +129,11 @@
 | `compat.degenerateTurn` | "error" \| "passthrough" | error | BILI_DEGENERATE_TURN | プラグインチャットパイプで退化ターンのリトライ後も利用可能な出力がゼロだった場合の終了処理（#4913）：インバンドストリームエラー（デフォルト、#870）または空ターンを通常の完了として通過させる（#870 以前）。 |
 | `compat.noCacheControl` | boolean | false | BILI_NO_CACHE_CONTROL | Anthropic レーンの cache_control ブレークポイントを完全にスタンプしないようにします（独自のブレークポイントポリシーを持つ上流/リレー用のエスケープハッチ）。 |
 | `compat.keepResponseId` | boolean | false | ACP_KEEP_RESPONSE_ID | カーネル再構築された Responses リクエストで previous_response_id を保持します（デフォルトでは削除するため、再構築されたボディは上流が発行したことのない ID を参照しません）。 |
-| `dsh` | object | {} | BILI_ALLOW_DSH_COMPACTION | セクションは認識されるが、従来のエスケープハッチは削除された（#3666、#2028 を代替）：`allowDshCompaction` キーおよび `BILI_ALLOW_DSH_COMPACTION` 環境変数はもはや存在しない — dsh ネイティブコンパクションは、すべてのレーンにおいてワイヤガードによって無条件に拒否される。残存する `dsh.allowDshCompaction` の値は、一度限りの非推奨警告とともに無視される；代わりにホスト側の抑制を適用すること（#3354/#2474）。ライブキー — `dsh.authoredCompaction`、`dsh.contextTab`、`dsh.contextTabLabel` — は以下のエントリに文書化されている。 |
+| `dsh` | object | {} | BILI_ALLOW_DSH_COMPACTION | セクションは認識されるが、従来のエスケープハッチは削除された（#3666、#2028 を代替）：`allowDshCompaction` キーおよび `BILI_ALLOW_DSH_COMPACTION` 環境変数はもはや存在しない — dsh ネイティブコンパクションは、すべてのレーンにおいてワイヤガードによって無条件に拒否される。残存する `dsh.allowDshCompaction` の値は、一度限りの非推奨警告とともに無視される；代わりにホスト側の抑制を適用すること（#3354/#2474）。ライブキー — `dsh.authoredCompaction`、`dsh.contextTab`、`dsh.contextTabLabel`、`dsh.inline` — は以下のエントリに文書化されている。 |
 | `dsh.authoredCompaction` | boolean | true (on, #3901 flip) | BILI_DSH_AUTHORED_COMPACTION | bili は dsh コンパクションの summarize 呼び出しを、拒否する代わりに折り畳みスナップショットでローカルに回答する（#3723/#3733）。0.1.203 のドッグフッド期間が維持されたため、デフォルトで ON。`false`（または環境変数 `BILI_DSH_AUTHORED_COMPACTION=0`）を設定すると、#1729 の拒否パスが復元される。 |
 | `dsh.contextTab` | boolean | true | BILI_DSH_CONTEXT_TAB | DSH トップバーの「上下文」/「Context」会話タブを登録する（#3862/#4237）：`false` にすると、そのタブのみが削除される — コンプレッション、設定セクション、その他のすべてのサーフェスは引き続き動作する。非表示にしてもコンプレッションは無効にならない；台帳は設定セクション（会话 サブページ）、プラグインバンドル設定フェイス、Web UI、および `/acp` コマンド経由で引き続きアクセス可能。次のページ読み込み / dsh リスタート時に有効になる（スロット登録はページ読み込み時に発生）；デフォルト `true` = 現在の動作は変更なし。 |
 | `dsh.contextTabLabel` | string | unset (built-in 「上下文」/「Context」) | — | DSH トップバーの Context タブのカスタム表示名（#4237）、例：別のプラグイン（dsh-context）が「上下文」の名前を所有している場合の "压缩账本"。トリムされた空でない文字列が組み込みラベルに優先される；空白または未設定の場合は組み込みにフォールバック。ファイル専用ティア（表示設定、#2030 に従い環境変数なし）。デフォルト未設定 = 組み込みラベルは変更なし。 |
+| `dsh.inline` | boolean | false | BILI_DSH_INLINE | dsh インラインレーン（#9179/#8957 ポート；オプトイン — デフォルトはスポンされたプロキシ/アタッチのまま）: dsh レーンの圧縮はインプロセスで実行されます — スポンされたプロキシサーバーなし、エフェメラルポートなし、MITM 証明書なし；モデルトラフィックと /__bili/ ツールサーフェスは擬似オリジン（インラインエンジンのループバック web リスナー）を通じてインプロセスエンジンによって提供されます。有効にするには true（または BILI_DSH_INLINE=1/on/yes/TRUE）を設定します。解決順序は env > file（dsh.inline）；明示的なインライン選択は ANNOUNCED アタッチターゲットよりも優先され、選択が欠如している場合は従来どおり attach/spawn にフォールバックします。`bili dsh-inline` はワンコマンドレーンです。 |
 | `resign` | scheme → { enabled?, passthrough?, credentialRef? } | {} (armed; built-in scheme sdk-hmac-sha256) | BILI_RESIGN, BILI_RESIGN_PASSTHROUGH, BILI_CODEARTS_REF, BILI_RESIGN_BENEFIT | Authorization スキームでキーイングされた再署名アーム：署名済みモデルリクエストは、すべてのエグレスボディが再署名されてトンネリングされる；署名解除できないリクエストは、パススルーがそのスキームを逐語転送にオプトインしていない限り、ローカルで 403 として拒否される。 |
 | `promptCache.routing` | "auto" \| "enabled" \| "disabled" | disabled | ACP_PROMPT_CACHE_ROUTING | bili 自身の `prompt_cache_key` 出力の姿勢（両方のワイヤ）；クライアントが供給したキーは常に逐語的に転送される。 |
 | `cacheKeepalive.enabled` | boolean | false | BILI_CACHE_KEEPALIVE | Anthropic ワイヤにおけるアイドル時のプロンプトキャッシュキープアライブのマスタースイッチ（#3376）：セッションがアイドルになると、bili は TTL 由来の周期で `max_tokens=1` を伴う最後の転送ボディを再生し、アップストリームのプレフィックスキャッシュをウォームに保つ；ヒットは `usage.cache_read_input_tokens` 経由で検証される；ミス/429/エラー連続/期間上限で停止。プロバイダルートごとおよびモデルごとにも設定可能。 |
@@ -444,6 +445,8 @@
 | `BILI_INHERITED_NO_PROXY` | string | unset | — | Launcher channel: spawn 境界をまたいで継承された no_proxy の値が保持されます。 |
 | `BILI_NATIVE_CLAUDE` | boolean-ish | off | — | Host posture: claude ネイティブプラグインプロセスであることを示します。 |
 | `BILI_NATIVE_DSH` | boolean-ish | off | — | Host posture: dsh ネイティブプラグインプロセスであることを示します。 |
+| `BILI_DSH_INLINE` | boolean-ish | off | — | ホスト姿勢: dsh インラインレーン (#3278 の pi との同等機能) — dsh ネイティブプラグインは圧縮パイプラインをプロセス内で実行します (インラインエンジン: プロキシプロセスを spawn せず、ホストと bili の間にループバック HTTP ホップもありません)。オプトイン: この環境変数または "dsh": {"inline": true} が明示的に有効化されない限りデフォルト off（env > file）。明示的なインライン要求はアナウンスされた BILLION_CONTEXT_PROXY アタッチターゲットより優先されます。明示的な 0/false/no/off は従来のアタッチ/spawn ラダーを維持し、kill-switch (BILI_NATIVE_DSH=0 / BILLION_CONTEXT_PLUGIN=0) が引き続き優先されます。このモードではブラウザ向け管理サーフェスはエンジンのループバック専用 web リスナー (起動後に公開) です。security.adminRelay は他モード同様オプトイン (フェイルクローズド) のままです。次回のホスト起動で有効。 |
+| `BILI_DSH_NATIVE_COMPACTION` | boolean-ish | off | — | ホスト姿勢: dsh ネイティブ /compact 復元 — オンのとき (truthy)、dsh ネイティブプラグインはホスト圧縮コマンド (command-compact) をマウントし、手動 /compact のサマリーをエンジン経由でルーティングして、その呼び出しについて #1729 wire guard をバイパスします。自動圧縮リスナーは抑制されたまま (auto: false)。オプトイン: この環境変数が truthy のときのみ有効。明示的な 0/false/no/off は従来の挙動 (bili 所有レーンでの /compact 拒否) を維持します。次回のホスト起動で有効。 |
 | `BILI_NATIVE_KIMI` | boolean-ish | off | — | Host posture: kimi ネイティブプラグインプロセスであることを示します。 |
 | `BILI_NATIVE_OMP` | boolean-ish | off | — | Host posture: omp ネイティブプラグインプロセスであることを示します。 |
 | `BILI_NATIVE_OPENCODE` | boolean-ish | off | — | Host posture: opencode ネイティブプラグインプロセスであることを示します。 |
@@ -1998,6 +2001,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_DEGENERATE_TURN` | `compat.degenerateTurn` | error |
 | `BILI_DSH_AUTHORED_COMPACTION` | `dsh.authoredCompaction` | true (on, #3901 flip) |
 | `BILI_DSH_CONTEXT_TAB` | `dsh.contextTab` | true |
+| `BILI_DSH_INLINE` | `dsh.inline` | false |
 | `BILI_DUMP_4XX` | `diagnostics.dump4xx` | false |
 | `BILI_DUMP_4XX_MAX_BYTES` | `diagnostics.dump4xxMaxBytes` | 2097152 (floor 1024) |
 | `BILI_DUMP_MAX_AGE_DAYS` | `diagnostics.maxAgeDays` | 3 |

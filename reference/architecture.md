@@ -258,6 +258,7 @@ billion-context/
 │   │   ├── conversation-recall.ts #   Fallback identity when host attribution context is missing (#4082)
 │   │   ├── dsh-compaction-disable.ts #   Load-time overlay standing dsh basic compaction down (#3354)
 │   │   ├── dsh-compaction-gate.ts #   Always-on compaction gate entry, independent of bili-native (#3662)
+│   │   ├── dsh-session-gate.ts   #   Per-session million-context enablement gate (dsh host lane consult + /bili/session-gate)
 │   │   ├── envelope-attach.ts    #   Envelope attach SDK (discussions/7978; #8994): the shared 4-lane wire-side attach — egress gate mirror, wire detect, per-wire vendor key, [anchor+delta] conversation truncation, id-channel drop, loud bail; pi/dsh host seams import it, never reimplement
 │   │   ├── envelope-client.ts    #   Envelope client SDK (discussions/7978; #8994): EnvelopeClientState — res-tag anchor finder (findLastResTagIndex) + fault observability (markSent / noteResponse / lastError); the retired x_bili_env create/append state machine (shape) is retained-dead; integrators import it, never reimplement
 │   │   ├── fork-adopt.ts         #   Client half of fork adoption: prefix match + receipt (#2399, msgid track #6262)
