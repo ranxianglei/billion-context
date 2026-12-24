@@ -1641,7 +1641,7 @@ export class UnifiedStore {
 
     ingestSession(
         input: IngestSessionInput,
-        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
+        delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; boundaryIdentity?: string; trustedTailSeqs: number[] },
         opts?: { completeLog?: boolean; envelopeImport?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
@@ -1744,7 +1744,17 @@ export class UnifiedStore {
                 watermark = mapped[mapped.length - 1].abs;
             } else if (delta) {
                 const probe = this.probeIngestBoundary(s.sessionId, delta.trustedSeq);
-                if (!probe || probe.msgId !== delta.boundaryMsgId || probe.contentHash !== delta.boundaryHash) {
+                const boundaryMatches = probe !== null && probe.msgId === delta.boundaryMsgId && (
+                    probe.contentHash === delta.boundaryHash
+                        ? true
+                        : Boolean(
+                            delta.boundaryIdentity &&
+                            delta.boundaryIdentity.length > 0 &&
+                            probe.identity === delta.boundaryIdentity &&
+                            this.verifyBoundaryContentIdentity(probe.contentHash, delta.boundaryIdentity),
+                        )
+                );
+                if (!boundaryMatches) {
                     return false;
                 }
                 // Strictly-append guard: a delta message whose identity
@@ -3580,16 +3590,31 @@ export class UnifiedStore {
      *  strictly-above discipline as the full path's remap, so appends can
      *  never collide with an existing slot — rows above the watermark,
      *  e.g. a fold's summary, are expected and harmless). */
-    probeIngestBoundary(sessionId: string, seq: number): { msgId: string; contentHash: string; maxSeq: number } | null {
+    probeIngestBoundary(sessionId: string, seq: number): { msgId: string; contentHash: string; identity: string; maxSeq: number } | null {
         if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data (the delta path degrades to the full ingest)
         const row = this.db
-            .prepare("SELECT msg_id, content_hash FROM messages WHERE session_id = ? AND seq = ?")
-            .get(sessionId, seq) as { msg_id: string; content_hash: string } | undefined;
+            .prepare("SELECT msg_id, content_hash, identity FROM messages WHERE session_id = ? AND seq = ?")
+            .get(sessionId, seq) as { msg_id: string; content_hash: string; identity: string | null } | undefined;
         if (!row) return null;
         const max = this.db
             .prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ?")
             .get(sessionId) as { m: number | null };
-        return { msgId: row.msg_id, contentHash: row.content_hash, maxSeq: max.m ?? -1 };
+        return { msgId: row.msg_id, contentHash: row.content_hash, identity: row.identity ?? "", maxSeq: max.m ?? -1 };
+    }
+
+    /** Tamper-evident verification for identity-matched delta boundaries when
+     *  contentHash differs (e.g. benign wireIndex / ledgerSeq shift): confirms
+     *  the stored content blob exists, hashes to `contentHash`, and yields
+     *  `expectedIdentity` (O(1) PK lookup on the single boundary row). */
+    verifyBoundaryContentIdentity(contentHash: string, expectedIdentity: string): boolean {
+        if (!this.legacyTablesPresent || !contentHash || !expectedIdentity) return false;
+        const row = this.db
+            .prepare("SELECT bytes FROM content WHERE hash = ?")
+            .get(contentHash) as { bytes: Uint8Array } | undefined;
+        if (!row) return false;
+        const buf = Buffer.from(row.bytes);
+        if (sha256Hex(buf) !== contentHash) return false;
+        return identityOfStoredContent(buf.toString("utf8")) === expectedIdentity;
     }
 
     /** #3919: identity-only point read backing the delta path's head probe —
@@ -5574,7 +5599,7 @@ export class UnifiedStore {
         }
     }
 
-    getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[]; fromSeqExclusive?: number }): (MessageRow & { contentHash: string; retiredAt: number | null })[] {
+    getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[]; fromSeqExclusive?: number; rawSplit?: boolean }): (MessageRow & { contentHash: string; retiredAt: number | null })[] {
         // #4390: retired rows (rewound/undo history) stay out of the unified
         // replay by default — they are history, not view. Callers that need
         // the full historian record (export/diagnostics) opt in.
@@ -5605,7 +5630,7 @@ export class UnifiedStore {
             contentHash: r.content_hash as string,
             retiredAt: (r.retired_at as number | null) ?? null,
             ts: (r.ts as number | null) ?? null,
-            content: this.hydrateMedia(content),
+            content: opts?.rawSplit === true ? content : this.hydrateMedia(content),
             };
         });
     }
