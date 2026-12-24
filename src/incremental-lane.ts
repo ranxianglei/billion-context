@@ -560,7 +560,7 @@ function sameWireContent(have: BiliMessage, fresh: BiliMessage): boolean {
     const h = have as unknown as Record<string, unknown>;
     const f = fresh as unknown as Record<string, unknown>;
     for (const k of new Set([...Object.keys(h), ...Object.keys(f)])) {
-        if (k === "id" || k === "wireIndex" || k === "ledgerSeq" || k === "ts" || k === "thinkingTokens" || k === "summaryOfBlockId") continue;
+        if (k === "id" || k === "wireIndex" || k === "ledgerSeq" || k === "ts" || k === "thinkingTokens" || k === "summaryOfBlockId" || k === "cacheControl") continue;
         // A one-message conversion cannot resolve a result's paired tool name.
         if (k === "toolName" && fresh.contentType === "tool-result" && f[k] === undefined) continue;
         const oldValue = k === "rawAnthropicBlock" ? withoutRawCacheControl(h[k]) : h[k];

@@ -88,28 +88,24 @@ const stateRows = (st: EgressOpLogStore, sid: string) =>
 
 type StampMsgs = Parameters<typeof stampEgressRids>[2];
 
-test("#8781 stampEgressRids: a kernel h_ id is rewritten to the flow row id r<rid> (the #pN part suffix preserved); a client id passes through; re-stamping is a no-op", () => {
+test("#8781 stampEgressRids: an idless conversation is stamped with the server-issued r<rid> ids; a client id passes through; re-stamping is a no-op", () => {
     const st = openStore();
     const sid = "s-rewrite";
-    // Record the conversation under kernel h_ ids (what an idless client's
-    // resend looks like after the codec mints content-hash ids). systemText
-    // "" keeps the view free of a system row so the assertions stay on the
-    // conversation rows.
+    // A fresh conversation - nothing recorded yet. The prepare leg stamps the
+    // conversation BEFORE the record leg runs, so the store is empty and every
+    // row is fresh. Idless rows carry the "" sentinel (under the egress plane
+    // the codec mints NO id; the h_ content-hash id is retired, #8953/#9077) -
+    // the "" is what gets stamped to the r<rid> the row will record under.
     const msgs = [
         M("u1", "q"),
-        M("h_0123456789abcdef", "a", "assistant"),
-        M("h_0123456789abcdef#p1", "a part", "assistant"),
+        M("", "a", "assistant"),
+        M("", "a part", "assistant"),
     ];
-    turn(st, sid, msgs, { systemText: "" });
-
-    // The SAME resend the kernel would see: stampEgressRids must rewrite each
-    // h_ id to the r<rid> its row already carries (the prospective diff pins
-    // the byte-identical resend onto the existing rids — no re-mint).
     const out = stampEgressRids(st, sid, msgs as unknown as StampMsgs, undefined);
     assert.deepEqual(
         out.map((m) => m.id),
-        ["u1", "r2", "r3#p1"],
-        "the client id passes; each h_ id becomes the row's r<rid> (part suffix kept)",
+        ["u1", "r2", "r3"],
+        "the client id passes; each idless row becomes the r<rid> it records under",
     );
     assert.deepEqual(
         out.map((m) => m.ledgerSeq),
@@ -124,7 +120,7 @@ test("#8781 stampEgressRids: a kernel h_ id is rewritten to the flow row id r<ri
     // Idempotent: re-stamping the output rewrites nothing (an r<rid> id is
     // already the server identity; the stamper hands the reference back).
     const out2 = stampEgressRids(st, sid, out, undefined);
-    assert.deepEqual(out2.map((m) => m.id), ["u1", "r2", "r3#p1"], "an r<rid> id is never re-minted");
+    assert.deepEqual(out2.map((m) => m.id), ["u1", "r2", "r3"], "an r<rid> id is never re-minted");
 });
 
 // --- 2. buildEgressViewRows demotes r<rid> to the "" sentinel ---
@@ -149,39 +145,18 @@ test("#8781 buildEgressViewRows: an r<rid> id demotes to the \"\" msgid sentinel
     assert.equal(JSON.parse(rows[1]!.bytes).id, "r5#p1");
 });
 
-// --- 3. the chain guard exempts a pure h_→r<rid> id migration ---
+// --- 3. the chain guard still faults genuine content drift ---
 
-test("#8781 chain guard: a pure h_→r<rid> id migration (bytes identical but for the id) is exempt — an idless chain turn over a legacy h_ row does NOT fault, and the ledger's bytes win; genuine content drift under the same anchor still faults", () => {
+test("chain guard: content drift under an unverifiable chain anchor still faults - the id-migration exemption covers ids only, never content", () => {
     const st = openStore();
-    const sid = "s-chain-migration";
-    // A legacy row recorded under a kernel h_ id (bytes.id = h_...).
-    turn(st, sid, [M("h_0123456789abcdef", "q")]);
-    const legacy = stateRows(st, sid).find((r) => r.rid === 1);
-    assert.ok(legacy, "the h_ row is recorded");
-    assert.equal(JSON.parse(legacy!.bytes).id, "h_0123456789abcdef");
-
-    // A chain turn re-sending the SAME content under the server-issued r<rid>
-    // id (what stampEgressRids now rewrites to): a pure id migration. Pre-fix
-    // the diff's PASS-2 structural pairing emits a non-system U on the legacy
-    // row and the chain guard faulted 400 on an idless chain client.
-    recordEgressTurn({
-        store: st,
-        sessionId: sid,
-        prev: st.egressStateView(sid),
-        baseSeq: st.egressStateMaxSeq(sid),
-        conversation: [M("r1", "q")],
-        systemText: "SYS",
-        nowMs: (now += 1_000),
-        armed: false,
-        reanchor: false,
-        chainDeclared: true,
-    });
-    // No fault; the migration U is dropped by the no-U contract (the ledger's
-    // bytes win), so the row still carries its h_ fingerprint.
-    const after = stateRows(st, sid).find((r) => r.rid === 1);
-    assert.equal(JSON.parse(after!.bytes).id, "h_0123456789abcdef", "the ledger's bytes win — the migration U is dropped");
-
-    // Genuine content drift under the same unverifiable anchor still faults.
+    const sid = "s-chain-drift";
+    // A recorded row, then a chain turn that re-sends the SAME rid with DRIFTED
+    // content. The chain declaration is unverifiable, so a ledger rewrite under
+    // it is the client's to recover (resend the full input without the id) -
+    // never a silent skip. The id-migration exemption only ever covered a pure
+    // id change (bytes identical but for the id); content drift is a different
+    // op and still faults.
+    turn(st, sid, [M("r1", "q")]);
     assert.throws(
         () =>
             recordEgressTurn({
@@ -206,16 +181,17 @@ test("#8781 chain guard: a pure h_→r<rid> id migration (bytes identical but fo
 test("#8856 record-time stamping: an idless row's bytes carry a tag declaring its own rid — the #8781 serve-time exemption is dead (issue 2)", () => {
     const st = openStore();
     const sid = "s-idless-tag";
-    // An idless client's rows arrive under kernel h_ ids; buildEgressViewRows
-    // demotes them to the "" msgid sentinel. At record time the citation tag
-    // is minted from the row's OWN rid — the record layer has no idless
+    // An idless client's rows arrive with no id ("" — under the egress plane
+    // the kernel mints no content-hash id, #8953 retired h_); buildEgressViewRows
+    // keeps the "" msgid sentinel. At record time the citation tag is minted
+    // from the row's OWN rid — the record layer has no idless
     // exemption (the serve-time stamper's #8781 exemption covered every row
     // after #8804 removed the pin, which is why the stamping was dead).
-    turn(st, sid, [M("h_0123456789abcdef", "q"), M("h_0123456789abcffe", "answer", "assistant")], { systemText: "" });
+    turn(st, sid, [M("", "q"), M("", "answer", "assistant")], { systemText: "" });
     const rows = stateRows(st, sid).filter((r) => r.rid > 0);
     assert.ok(rows.length === 2, `expected 2 rows, got ${rows.length}`);
     for (const r of rows) {
-        assert.equal(r.msgid, "", "the h_ id is demoted to the \"\" sentinel");
+        assert.equal(r.msgid, "", "the idless id stays the \"\" sentinel");
         const text = JSON.parse(r.bytes).text as string;
         const m = /^\x3cacp\b[^>]*\x3e([^\x3c]*)\x3c\/acp\x3e/.exec(text);
         assert.ok(m !== null, `idless row rid ${r.rid} must carry a leading tag: ${text.slice(0, 120)}`);

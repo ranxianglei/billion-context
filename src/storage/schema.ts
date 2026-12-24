@@ -507,8 +507,9 @@ CREATE TABLE IF NOT EXISTS state_fields (
  *  / state.num / state.ref, flow.log_seq) and the old payload keys (num,
  *  ref) are GONE with no compatibility layer (owner ruling): the tables
  *  never shipped, a dev DB in the old shape is dropped and recreated below
- *  (the same one-step never-shipped rule), and the state rebuilds from the
- *  flow on demand. The state PK covers (session_id, rid); the msgid index
+ *  (the same one-step never-shipped rule), and the state is materialized
+ *  from the flow on every write (a serving read never rebuilds it). The
+ *  state PK covers (session_id, rid); the msgid index
  *  stays (the pin channel keys on it). The flow index serves +U targeting
  *  and -D endpoint resolution.
  *  Probe-first, no version bump (the tables never shipped). */
@@ -531,6 +532,16 @@ CREATE TABLE IF NOT EXISTS egress_state (
     role TEXT,
     ts INTEGER,
     sys_in TEXT,
+    -- #8949 (owner ruling): the BIRTH (I) op's payload, verbatim —
+    -- {after, tokens, type, role, ts, sysIn}. egress_state is the SNAPSHOT:
+    -- it must stay recoverable from the flow and drop nothing, so the op
+    -- metadata rides along UNFILTERED (copy the payload field, never pick
+    -- keys). The typed columns above track CURRENT values (a U edits
+    -- role/sys_in); this column preserves the BIRTH metadata — notably the
+    -- "after" anchor — that no typed column carries. Nullable at the schema
+    -- level ONLY so the integrity fixtures can plant orphan rows; every real
+    -- writer populates it (the rebuild path throws rather than store NULL).
+    payload TEXT,
     bytes TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, rid)
@@ -562,6 +573,7 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     PRIMARY KEY (session_id, op_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_egress_state_msgid ON egress_state (session_id, msgid);
+CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_rid ON egress_flow (session_id, rid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_msgid ON egress_flow (session_id, msgid);
 CREATE INDEX IF NOT EXISTS idx_egress_flow_type ON egress_flow (session_id, type);
@@ -572,9 +584,9 @@ CREATE INDEX IF NOT EXISTS idx_egress_flow_type ON egress_flow (session_id, type
 // forwarded request — inc_headers = client→bili as received, out_headers =
 // bili→upstream actually forwarded, resp_headers + status = upstream reply.
 // `ids` records the id channels observed (body biliMsgIds count, header
-// x-bili-pf-tail-ids, header x-bili-branch-ids, body x_bili_env identity via
-// Prepared.envDebug + its x-bili-ack reply header) — a SEPARATE plane from
-// the header JSON (a body field is not a header); never folded into headers.
+// x-bili-pf-tail-ids, header x-bili-branch-ids, and the x-bili-ack reply
+// header) — a SEPARATE plane from the header JSON (a body field is not a
+// header); never folded into headers.
 // Evidence table: NEVER pruned ("大了就大了").
 const EG_DEBUG_DDL = `CREATE TABLE IF NOT EXISTS egress_debug (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -636,6 +648,7 @@ CREATE TABLE IF NOT EXISTS egress_block_state (
     op_seq INTEGER NOT NULL,
     flow_op_seq INTEGER NOT NULL DEFAULT 0,
     payload TEXT NOT NULL,
+    kstate_json TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, block_id)
 );
@@ -648,8 +661,7 @@ CREATE TABLE IF NOT EXISTS egress_block_state (
  *  the legacy projection, neither of which exists for an egress-on session).
  *  Append-only like egress_flow: rows are NEVER deleted (the session-scope
  *  sweep only), op_seq dense per session, payload = the exact arguments the
- *  in-memory ledger consumed. REBUILD BY REPLAY (same discipline as
- *  egressStateAt): rows are replayed through recordCacheSample /
+ *  in-memory ledger consumed. REBUILD BY REPLAY: rows are replayed through recordCacheSample /
  *  recordCacheFolds in order; replay must reproduce the ledger field-for-
  *  field (golden-tested) — a failed replay is session-level damage on the
  *  existing ladder, never a fuzzy merge. The MATIALIZED summary is a
@@ -822,7 +834,10 @@ export function migrateSchema(db: {
     // `direction` column (source direction decided at record time — no more
     // inferring it from the msgid "" sentinel or from a diff). Same
     // never-shipped rule: a table without the column is old shape.
-    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || !egressCols.includes("direction") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
+    // 2026-12-20 (#8949): egress_state gained the verbatim `payload` column
+    // (the birth-I op metadata — the snapshot drops nothing). A state table
+    // without it is old shape — same never-shipped drop + recreate.
+    const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || !egressCols.includes("direction") || !egressCols.includes("payload") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
         || (egressFlowCols.length > 0 && (!egressFlowCols.includes("type") || !egressFlowCols.includes("direction")))
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
@@ -833,6 +848,15 @@ export function migrateSchema(db: {
             db.exec("DROP INDEX IF EXISTS idx_egress_state_msgid");
             db.exec(EGRESS_STATE_DDL);
         });
+    }
+    // #9127 (streaming rewrite): the paged serving read walks egress_state in
+    // pos order (keyset: WHERE session_id = ? AND pos > ? ORDER BY pos LIMIT
+    // ?) — the pos index turns each page into an index range scan. PROBE-
+    // FIRST (the ccr discipline): a db that already carries the new-shape
+    // tables never re-runs EGRESS_STATE_DDL, so the index needs its own
+    // idempotent step here; a fresh db gets it from the DDL above.
+    if (egressCols.length > 0) {
+        db.exec("CREATE INDEX IF NOT EXISTS idx_egress_state_pos ON egress_state (session_id, pos)");
     }
     // #7577: the block lifecycle log — own probe (same discipline, no bump).
     // Usage event stream (owner ruling 2026-11-27): third table of the
@@ -853,12 +877,14 @@ export function migrateSchema(db: {
     const blockFlowSql = String((db
         .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'egress_block_flow'")
         .get() as { sql?: unknown } | undefined)?.sql ?? "");
-    // 7773 old shapes: the shared-clock dev layout (no flow_op_seq), the
-    // pre-7773 state replica (no pos column), or a flow whose row_type
-    // CHECK still names the retired 'B'. Never-shipped dev tables; a dev DB
-    // with any of them is dropped and recreated (one step, same #7574
-    // rule). Data loss is the accepted dev cost.
-    if (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || (blockStateCols.length > 0 && !blockStateCols.includes("pos")) || blockFlowSql.includes("'B'")) {
+    // Old shapes that get dropped and recreated: the shared-clock dev layout
+    // (no flow_op_seq), the pre-7773 state replica (no pos column), a block
+    // table missing the write-only kstate_json snapshot column (#9151
+    // follow-up restored it), or a flow whose row_type CHECK still names the
+    // retired 'B'. Never-shipped dev tables; a dev DB with any of them is
+    // dropped and recreated (one step, same #7574 rule). Data loss is the
+    // accepted dev cost.
+    if (!hasEgressBlockFlow || !blockCols.includes("flow_op_seq") || !blockCols.includes("kstate_json") || (blockStateCols.length > 0 && (!blockStateCols.includes("pos") || !blockStateCols.includes("kstate_json"))) || blockFlowSql.includes("'B'")) {
         db.transaction(() => {
             db.exec("DROP TABLE IF EXISTS egress_block_flow");
             db.exec("DROP TABLE IF EXISTS egress_block_state");

@@ -26,8 +26,8 @@ import {
 } from "../compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
 import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
-import { ccrEnabled, drainPendingRetrievals, executeRetrieve, imageRescaleToolArmed, retrieveToolName } from "../store.js";
-import { applyImageRescalePass, executeReadOriginalImage } from "../image-rescale.js";
+import { ccrEnabled, drainPendingRetrievals, executeRetrieve, retrieveToolName } from "../store.js";
+import { executeReadOriginalImage } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
 import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
@@ -41,7 +41,7 @@ import { formatUpstreamError, proxyDispatcher } from "../upstream-proxy.js";
 import { warnCacheCollapse } from "../cache-warn.js";
 import { dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { bodyDumpEnabled as knobBodyDumpEnabled, imageRescaleMaxDim } from "../knobs.js";
+import { bodyDumpEnabled as knobBodyDumpEnabled } from "../knobs.js";
 import { dumpsDir } from "../paths.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
 import { log as loggerLog } from "../logger.js";
@@ -435,6 +435,7 @@ export interface CompressLoopAdapter {
     // wires (openai, google) omit it — their emitText(tag) leading frame already
     // renders first by arrival order.
     spliceTagIntoFirstText?(tag: string, frame: Buffer): Buffer | null;
+    citeTextSnapshot?(frame: Buffer): Buffer;
     emitReasoning?(delta: string): Buffer;
     emitToolCall(call: ToolCallEmit): Buffer;
     emitMarker(toolName: string, result: string): Buffer;
@@ -823,21 +824,14 @@ export async function* runCompressLoop(
     // continue from) — callers fall back to the legacy rebuild for that case
     // only, which is safe pre-start because the client's target is then
     // unconsumed.
-    // #3400: every loop re-request re-encodes from core messages that may
-    // still carry full-size originals (the post-compress refreshFolded view is
-    // rebuilt from prepared.originalMessages), so each encode goes through the
-    // shared egress rescale pass. Outbound copies only — coreMessages keeps
-    // holding what it held. Already-shrunken images hit the hash cache and
-    // pass through byte-identical (deterministic encoder), so repeated calls
-    // never perturb the upstream prefix cache.
-    const rescaleForEncode = async (messages: CoreMessage[]): Promise<BiliMessage[]> =>
-        applyImageRescalePass(messages as BiliMessage[], { session: ctx.session, sessionId: ctx.session.id, log: (lvl, msg) => ctx.log(`[${lvl}] ${msg}`), maxDim: imageRescaleMaxDim(), toolArmed: imageRescaleToolArmed(ctx.session) });
+    // #9176: image rescale removed from the host egress path (the kernel is its
+    // planned home); loop re-request bodies pass through with original bytes.
     const buildThreadBody = async (extra: CoreMessage[]): Promise<Record<string, unknown> | undefined> => {
         const tail = threadCurrentTail();
         if (tail === undefined) return undefined;
         threadInFlightLen = threadDelta.length;
         threadTailAtSend = tail;
-        const messages = coreToAnthropic(await rescaleForEncode([...threadUnsent(), ...extra]), undefined);
+        const messages = coreToAnthropic([...threadUnsent(), ...extra] as BiliMessage[], undefined);
         return withStrictEchoRepair({
             ...requestBody,
             thread: { ...(requestBody.thread as Record<string, unknown>), previous_message_id: tail },
@@ -849,7 +843,7 @@ export async function* runCompressLoop(
             const body = await buildThreadBody(extra);
             if (body !== undefined) return body;
         }
-        return withStrictEchoRepair(adapter.buildRequest(await rescaleForEncode([...coreMessages, ...extra]), systemPrompt, requestBody));
+        return withStrictEchoRepair(adapter.buildRequest([...coreMessages, ...extra] as BiliMessage[], systemPrompt, requestBody));
     };
     // The blind truncation retry re-sends roundBody byte-identical — on a
     // threads turn that re-continues the body's target. Allowed only while
@@ -913,6 +907,13 @@ export async function* runCompressLoop(
             let suppressCompletion = false;
             let truncatedDone = false;
             let sawThinking = false;
+            // #9036: terminal meta frames yielded AFTER a suppressCompletion done
+            // (the upstream's own finish chunk / [DONE] on a passthrough round).
+            // Held until the round-end block has run save() and minted the anchor
+            // frame, then replayed verbatim in order — the anchor must sit between
+            // the reply body and the terminal frame on the wire: a frame after
+            // [DONE] would never be seen by the client's incremental resend.
+            const heldTail: { chunk: Buffer; stateless: boolean }[] = [];
             // #821: on wires that stream reasoning verbatim (openai/anthropic) a thinking-only
             // turn marks output forwarded before done, making the #732 retry unreachable there.
             // Track model-VISIBLE output separately: a reasoning prefix is invisible to host turn
@@ -973,6 +974,7 @@ export async function* runCompressLoop(
                 suppressCompletion = false;
                 truncatedDone = false;
                 sawThinking = false;
+                heldTail.length = 0;
                 forwardedFraming = false;
                 forwardedVisible = false;
                 unsignedThinkingOnWire = false;
@@ -1083,8 +1085,17 @@ export async function* runCompressLoop(
                         // this round forwards the frame — the gate reads it after
                         // the attempt ends, not per forwarded byte.
                         if (ev.thinkingStart) unsignedThinkingOnWire = true;
+                        // #9036: frames after a suppressCompletion done are the
+                        // upstream's own terminal bytes; hold them until the
+                        // round-end block mints the anchor, then replay in order.
+                        // The firstRoundOnly gate still applies — a frame this
+                        // round would drop is dropped, not held.
+                        if (suppressCompletion && sawDone && (round === 1 || !ev.firstRoundOnly)) {
+                            heldTail.push({ chunk: ev.chunk, stateless: ev.stateless === true });
+                            continue;
+                        }
                         if (round === 1 || !ev.firstRoundOnly) {
-                            yield fwd(ev.chunk, false, ev.stateless === true);
+                            yield fwd(adapter.citeTextSnapshot?.(ev.chunk) ?? ev.chunk, false, ev.stateless === true);
                         }
                     }
                 }
@@ -1757,11 +1768,28 @@ export async function* runCompressLoop(
                 // (same rid the wire already carries); the tag went out in real
                 // time at the first text frame — nothing left to flush here.
                 if (!truncatedDone && streamError === undefined && finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error" && !signal?.aborted) ctx.reply?.save();
+                // #9036: mint the wire anchor from the row save() JUST booked —
+                // the ledger's last res row for this reply, ANY content type. A
+                // reply ending on a tool-call / reasoning part books rows the
+                // value-start res tag never covered; the anchor lets the
+                // incremental probe fork at the real last row instead of going
+                // stale on the last text row. Nothing booked (interrupted /
+                // failed / plane off) => no anchor. The frame rides the adapter's
+                // text channel (same as the res-tag frame, emitTextFrameLive) —
+                // never through fwd(): it is a bili-rendered tag, not forwarded
+                // upstream bytes.
+                const anchorTag = ctx.reply?.anchorTag() ?? null;
+                if (anchorTag !== null) yield adapter.emitText(anchorTag);
                 // A passthrough round already streamed the upstream's own finish
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
                 // regenerated completion would duplicate them.
-                if (!suppressCompletion) {
-                    yield adapter.emitCompletion({ finishReason, usage, terminalExtra });
+                if (suppressCompletion) {
+                    // #9036: the held terminal frames replay verbatim, AFTER the
+                    // anchor — the anchor must precede the upstream's [DONE].
+                    for (const item of heldTail) yield fwd(adapter.citeTextSnapshot?.(item.chunk) ?? item.chunk, false, item.stateless);
+                } else {
+                    const completion = adapter.emitCompletion({ finishReason, usage, terminalExtra });
+                    yield adapter.citeTextSnapshot?.(completion) ?? completion;
                 }
                 return;
             }

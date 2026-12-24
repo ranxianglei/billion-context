@@ -37,7 +37,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
-import { rebuildEgressKstateOverlay, egressBlockReplay, type EgressBlockSnapshot } from "../src/storage/egress-block.ts";
+import { rebuildEgressKstateOverlay, egressBlockView } from "../src/storage/egress-block.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-idless-restart-"));
@@ -70,12 +70,8 @@ interface KernelSim {
  *  — identical to egress-rid-restart-e2e's coldKernel. */
 const coldKernel = (st: EgressOpLogStore): KernelSim => {
     const db = (st as unknown as { db: import("../src/storage/driver.js").SqliteDatabase }).db;
-    const row = db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(SID) as { mx: number };
-    const max = Number(row.mx) || 0;
-    const replay = max > 0
-        ? egressBlockReplay(db, SID, max)
-        : { blocks: new Map<string, EgressBlockSnapshot>(), kstate: null };
-    const overlay = rebuildEgressKstateOverlay(replay, st.egressStateView(SID)) as {
+    // #9143: the load source — materialized blocks + bounded residual point query.
+    const overlay = rebuildEgressKstateOverlay(egressBlockView(db, SID), st.egressStateView(SID)) as {
         messageRefs?: { byRaw: Record<string, string>; byRef: Record<string, string> };
     };
     return {

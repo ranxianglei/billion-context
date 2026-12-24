@@ -1280,6 +1280,13 @@ interface DshFileSettings {
      *  rename exists for machines where another plugin occupies the same name
      *  (dsh-context ships its own "上下文"). */
     contextTabLabel?: string;
+    /** Built-in dsh-lane inline switch (#9179/#8957, OPT-IN — default stays
+     *  the spawned proxy/attach, same posture as opencode.inline): run the dsh
+     *  lane's compression IN-PROCESS — no proxy server spawned. Enable with
+     *  `true` (or env `BILI_DSH_INLINE=1/on/yes/TRUE`). Resolved env > file;
+     *  an explicit inline choice beats an announced attach target, when unset
+     *  the lane behaves exactly as before (attach/spawn). */
+    inline?: boolean;
 }
 
 /** The routing fields a provider entry can carry — exactly what
@@ -2864,9 +2871,9 @@ function warnRemovedDshAllowKey(obj: Record<string, unknown>): void {
     const d = obj.dsh;
     if (d !== null && typeof d === "object" && !Array.isArray(d)) {
         // authoredCompaction (#3723/#3901), contextTab + contextTabLabel
-        // (#4237) are the LIVE keys in the section — everything else found
-        // here is removed/unknown and gets named.
-        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel"]);
+        // (#4237) and inline (#9179) are the LIVE keys in the section —
+        // everything else found here is removed/unknown and gets named.
+        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel", "inline"]);
         for (const key of Object.keys(d as Record<string, unknown>)) if (!live.has(key)) hits.push(`dsh.${key}`);
     }
     hits.sort();

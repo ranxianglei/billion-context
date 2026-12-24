@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { affinityToken, clientConversationHeader, codexTurnIdentity, preferPromptCacheKeyIdentity } from "../src/session-id.ts";
-import { conversationIdentityResponses, conversationSignalResponses } from "acp-kernel/wire";
+import { conversationIdentityResponses, conversationSignalGoogle, conversationSignalResponses, type GoogleRequestBody } from "acp-kernel/wire";
 
 test("preferPromptCacheKeyIdentity: fingerprint + prompt_cache_key → stable client-provided identity (omp stateless replay)", () => {
     // omp replays full history with no headers/session_id/previous_response_id:
@@ -41,6 +41,31 @@ test("preferPromptCacheKeyIdentity: stronger signals win over prompt_cache_key",
         { prompt_cache_key: "cache-key-x" },
     );
     assert.equal(prevResp!.source, "previous-response");
+});
+
+test("preferPromptCacheKeyIdentity: google contents + prompt_cache_key → stable identity (#9114)", () => {
+    // #9114: handle.ts's googleIdentity now promotes pck like the other wires.
+    // The omp plugin stamps pck onto google `contents` bodies (Gemini has no
+    // native pck field — prepareGoogle strips it before the real upstream), so
+    // a pck-bearing google turn must key on the client's session id instead of
+    // the per-request content fingerprint (which would fork the ledger every
+    // turn and make the incremental anchor unresolvable).
+    const body1 = { contents: [{ role: "user", parts: [{ text: "hi" }] }], prompt_cache_key: "sess-g-1" };
+    const body2 = { contents: [{ role: "user", parts: [{ text: "a DIFFERENT first turn" }] }, { role: "model", parts: [{ text: "yo" }] }], prompt_cache_key: "sess-g-1" };
+    const base1 = { value: conversationSignalGoogle(body1, undefined), source: "content-fingerprint" as const, clientProvided: false };
+    const base2 = { value: conversationSignalGoogle(body2, undefined), source: "content-fingerprint" as const, clientProvided: false };
+    assert.notEqual(conversationSignalGoogle(body1 as GoogleRequestBody, undefined), conversationSignalGoogle(body2 as GoogleRequestBody, undefined),
+        "without the pck the fingerprints diverge (content-dependent)");
+    const id1 = preferPromptCacheKeyIdentity(base1, body1);
+    const id2 = preferPromptCacheKeyIdentity(base2, body2);
+    assert.equal(id1!.source, "prompt-cache-key");
+    assert.equal(id1!.value, "sess-g-1");
+    assert.equal(id1!.value, id2!.value, "both turns resolve to the SAME identity");
+    assert.equal(id1!.clientProvided, true);
+    // a real conversation header still outranks the pck
+    const hdr = preferPromptCacheKeyIdentity({ value: "hdr-conv-9", source: "header" as const, clientProvided: true }, body1);
+    assert.equal(hdr!.source, "header");
+    assert.equal(hdr!.value, "hdr-conv-9");
 });
 
 test("preferPromptCacheKeyIdentity: no/blank/non-string prompt_cache_key keeps fingerprint", () => {
@@ -100,6 +125,41 @@ test("clientConversationHeader: reads known session header names in priority ord
     assert.equal(clientConversationHeader({ "x-mavis-session-id": "M", "x-opencode-session-id": "N" }), "M");
     // Explicit plugin identity still outranks everything else.
     assert.equal(clientConversationHeader({ "x-bili-plugin": "opencode", "x-bili-plugin-conversation": "P", "x-opencode-session-id": "N" }), "P");
+});
+
+test("clientConversationHeader: #9078 (F1) trusts the conversation identity on the purpose sentinel alone (no ownership marker)", () => {
+    // A registration-failed pi session carries the purpose sentinel but NOT the
+    // ownership marker (x-bili-plugin, gated on tool registration). Its
+    // x-bili-plugin-conversation must still be trusted so its [anchor+delta]
+    // turn is not full-parsed (the silent prefix-loss the #9072-H1 fix targets).
+    assert.equal(
+        clientConversationHeader({ "x-bili-plugin-purpose": "conversation", "x-bili-plugin-conversation": "P" }),
+        "P",
+        "purpose sentinel alone trusts the conversation identity",
+    );
+    // With the ownership marker present (the normal case) it is still trusted.
+    assert.equal(
+        clientConversationHeader({ "x-bili-plugin": "pi", "x-bili-plugin-conversation": "P" }),
+        "P",
+    );
+    // Neither marker nor purpose → the plugin conversation header is skipped.
+    // This prevents ACCIDENTAL cross-session bleed (a stray
+    // x-bili-plugin-conversation with no bili backing signal is ignored), NOT
+    // active forgery: the whole identity ladder is unauthenticated by design —
+    // the marker check is "any string is trusted" (session-id.ts), so a LAN
+    // client could already assert an identity before #9078. The purpose sentinel
+    // adds no new forge surface; clients own their own session ids.
+    assert.equal(
+        clientConversationHeader({ "x-bili-plugin-conversation": "P", "x-opencode-session-id": "N" }),
+        "N",
+        "without marker or purpose the plugin conversation header is not trusted; falls to the next signal",
+    );
+    // A non-conversation purpose value does not grant trust.
+    assert.equal(
+        clientConversationHeader({ "x-bili-plugin-purpose": "aux", "x-bili-plugin-conversation": "P", "x-opencode-session-id": "N" }),
+        "N",
+        "only purpose=conversation is an identity-trust signal",
+    );
 });
 
 test("affinityToken: client-provided identity passes through verbatim (credentials never in scope)", () => {

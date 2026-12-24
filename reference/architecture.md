@@ -12,15 +12,18 @@ billion-context/
 │   ├── cli.ts                    # CLI dispatcher: start/update/export/test/plugin + client launcher
 │   ├── server.ts                 # HTTP proxy server, request pipeline (hot file — §7.2)
 │   ├── server/                   # Server-side support modules
+│   │   ├── body-stream.ts        #   Streaming request-body pipeline for the anonymous proxy lane (#8966 dirs 1/4): in-flight gzip/x-gzip/br/identity decompression streamed into a rolling off-heap retention window (#8991: once the incremental anchor tag is confirmed, prefix bytes are discarded — retention = anchor element onward + pinned top-level fields and leading system run; streamable codings only, deflate/zstd/multi keep the whole Buffer), byte-level span/tag/image/artifact scanners mirror the legacy string predicates, the incremental lane reads only the delta tail so the prefix never enters the heap
 │   │   ├── acp-tag-wire.ts       #   Splice the record-time acp tag verbatim onto the head of the res content body (all four wire protocols) so the client reads each message's rid off the wire (#8920)
 │   │   ├── admin.ts              #   /__bili/* + /__acp/* admin route surface (stats/status/overview/sessions/detail/logs/config/plugin/watcher/upstream endpoints), loopback + trusted-origin gated (#1440)
 │   │   ├── budget.ts             #   chars/4 overhead measure outside the kernel fold space
 │   │   ├── chain-artifacts.ts    #   Allocation-free byte pre-filter for chain artifacts (#1421)
 │   │   ├── codex-catalog-cache.ts #   Same-credential, bounded offline model metadata for Codex discovery
 │   │   ├── context-window.ts     #   Context-window resolution (launcher model channel, beta headers)
+│   │   ├── core-pipeline.ts      #   The ONE shared middle layer of the request pipeline (#9174): runCorePipeline — the protocol-agnostic orchestration (kernel pass, snapshot, absorb, title, nudge decision, archive, reap) all four lanes run through via per-lane hooks — plus the record seam (deferred-booking handler + record leg) and the cross-protocol composition that runs inbound(A) through the shared kernel turn to outbound(B) so the two ends can speak different protocols
 │   │   ├── dsh-compaction-guard.ts #   Rejects dsh whole-prefix compaction replays (#1729)
 │   │   ├── egress-lane-io.ts     #   Egress plane record/serve seam for the non-OpenAI lanes: serve rebuilds the recorded core view from the flow tables, record appends the turn's outbound core as sparse ops (#7398 ruling 7439-4)
-│   │   ├── envelope.ts           #   Plugin envelope (discussions/7978): the single id protocol — x_bili_env create/append parse, anchor lookup, replay fence, ack build; hard 400, never degrades
+│   │   ├── egress-pending.ts     #   #8970 deferred req booking: buffers a turn computed egress batch in memory and flushes it to the flow at res-done (save()); identical in-flight resends are rejected, restart drops the buffer
+│   │   ├── envelope.ts           #   Egress ack facilities (#8994 retired the x_bili_env envelope): ack header + fault union, current-base / append-prefix / tail-restamp helpers; the x_bili_env create/append parse + anchor/replay fence are gone
 │   │   ├── handle.ts             #   Proxy request pipeline (route triage, compat relay, compress orchestration) (#1440 P2 cut 3)
 │   │   ├── handoff-response.ts   #   Retains parsed assistant output for handoff export without changing request snapshots; turn-final reply stashed in metadata.handoffReply for durable DB persistence (never lastMessages/messages table — the view is the ref-ledger's territory, #6947)
 │   │   ├── headers.ts            #   Client-provided id sanitization for dump filenames (#286)
@@ -30,7 +33,7 @@ billion-context/
 │   │   ├── prepare-google.ts     #   Gemini request preparation incl. :countTokens twin (#1440)
 │   │   ├── prepare-openai.ts     #   OpenAI chat request preparation (#1440)
 │   │   ├── prepare-responses.ts  #   Responses request preparation + codex compact/prompt-cache helpers (#1440)
-│   │   ├── protocol-guard.ts     #   Egress-plane protocol guard: strict request-header allowlist — plugin-lane requests under egress must speak only the x-bili-env envelope protocol; non-allowlisted headers 400 (#8551)
+│   │   ├── protocol-guard.ts     #   Egress-plane protocol guard: strict request-header allowlist — plugin-lane requests under egress must speak only the egress incremental protocol headers; non-allowlisted headers 400 (#8551)
 │   │   ├── relay.ts             #   Upstream relay zone: forward() + fake-completion recovery (#1440 P2 cut 4)
 │   │   ├── rejection-diagnostics.ts #   Bounded terminal-cause diagnostic for a relayed upstream rejection: one nested attempts[].details.error.message, scrubbed + bounded, appended to the relay log line (#4452)
 │   │   ├── request-cost.ts       #   Per-request local-cost line (outbound measured at the real wire body) + #5408 heartbeat + wall-clock slow-session advisory, facts only (#903/#4528/#5744)
@@ -42,7 +45,9 @@ billion-context/
 │   │   ├── dsh-authored-compaction.ts #   Bili-authored dsh compaction: answers the summarize call locally (#3733)
 │   │   ├── fastpath.ts           #   Watermark fastpath: full-resend turns decode head + tail only (#5403)
 │   │   ├── fastpath-scan.ts      #   Zero-decode structural span scan of chat-completions bodies (#5403)
-│   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417)
+│   │   ├── egress-anchor.ts      #   Egress wire anchor: <bili-anchor rid="N"> minted after the reply's LAST booked ledger row (any content type); recognised-only fork marker for the incremental probe — never enters the flow table / ledger / kernel (#9036)
+│   │   ├── egress-incremental.ts #   Egress-plane incremental resend for the anonymous proxy lane: rid anchor (the echoed res ACP tag) decodes only the turn tail, prefix seed rebuilt from the op-log ledger — all four wire protocols (#8966)
+│   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417), and the one shared nudge decision (computeNudgeDecision) the four lanes funnel into (#9174)
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
 │   │   ├── snapshot-render.ts    #   Snapshot render: outbound prefix from server transcript (#3756) + egress stable-prefix cache splice/cut (#5874 v2)
 │   │   ├── thread-tracking.ts    #   Anthropic Threads previous_message_id repair (#2701)
@@ -253,8 +258,9 @@ billion-context/
 │   │   ├── conversation-recall.ts #   Fallback identity when host attribution context is missing (#4082)
 │   │   ├── dsh-compaction-disable.ts #   Load-time overlay standing dsh basic compaction down (#3354)
 │   │   ├── dsh-compaction-gate.ts #   Always-on compaction gate entry, independent of bili-native (#3662)
-│   │   ├── envelope-attach.ts    #   Envelope attach SDK (discussions/7978): the shared 4-lane wire-side attach — gate mirror, wire detect, per-wire vendor key/system carrier, entry zip, ack state machine, loud bail; pi/dsh host seams import it, never reimplement
-│   │   ├── envelope-client.ts    #   Envelope client SDK (discussions/7978): EnvelopeClientState — the ONLY sanctioned state machine for x_bili_env attach (create/append decision, ack memory, 400 recovery); integrators import it, never reimplement
+│   │   ├── dsh-session-gate.ts   #   Per-session million-context enablement gate (dsh host lane consult + /bili/session-gate)
+│   │   ├── envelope-attach.ts    #   Envelope attach SDK (discussions/7978; #8994): the shared 4-lane wire-side attach — egress gate mirror, wire detect, per-wire vendor key, [anchor+delta] conversation truncation, id-channel drop, loud bail; pi/dsh host seams import it, never reimplement
+│   │   ├── envelope-client.ts    #   Envelope client SDK (discussions/7978; #8994): EnvelopeClientState — res-tag anchor finder (findLastResTagIndex) + fault observability (markSent / noteResponse / lastError); the retired x_bili_env create/append state machine (shape) is retained-dead; integrators import it, never reimplement
 │   │   ├── fork-adopt.ts         #   Client half of fork adoption: prefix match + receipt (#2399, msgid track #6262)
 │   │   ├── host-log.ts           #   Host-safe log channel: durable record, zero terminal traffic (#2827)
 │   │   ├── incremental-client.ts #   Host-process incremental-turn client: diff, ack, resync (#3248)
@@ -343,6 +349,7 @@ billion-context/
 │   ├── state-hydration.ts        # Single mergeState truth; persisted field list derived mechanically (#4242)
 │   ├── storage-backup-repair.ts  # bili storage backup / repair: verified index.db snapshot + corruption recovery (#7156)
 │   ├── storage-maintenance.ts    # bili sessions / bili storage gc CLI over store maintenance APIs (#3911)
+│   ├── truncation-twin.ts        # Kernel-sanctioned emergency-truncation clip proof (prefix + marker + suffix containment), zero-dependency leaf (#4186 G3/#8921)
 │   ├── turn-separator.ts         # Responses turn-separator id helpers, zero-dependency leaf (#2627)
 │   ├── uncovered.ts              # Uncovered-history audit: runs no active block can reach (#4331)
 │   ├── unprompted-gate.ts        # Gates refusing unprompted model-initiated compress (#5683)

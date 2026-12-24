@@ -101,10 +101,10 @@ export function anthropicToCore(body: AnthropicRequestBody, opts: { egressPlaneO
   const msgs: BiliMessage[] = [];
   const cacheControls = new Map<string, unknown>();
   const clusters = new ClusterCounter();
-  // #8781: on the egress plane the codec must NOT mint h_ content-hash ids —
-  // row identity is the flow rid. `cid` derives the id with egressPlaneOn
-  // threaded in, so an id-less message gets the transient positional
-  // placeholder (acp_flow/_N) that stampEgressRids later rewrites to r<rid>.
+  // #8949: on the egress plane the codec mints NO id — row identity is the
+  // flow rid. `cid` derives the id with egressPlaneOn threaded in, so an
+  // id-less message gets the "" (no-identity-yet) marker; the host's ingress
+  // leg stamps every row r<rid> before the kernel sees it.
   const cid = (
     role: string,
     contentType: string,
@@ -124,11 +124,15 @@ export function anthropicToCore(body: AnthropicRequestBody, opts: { egressPlaneO
     if (m.role === "system") {
       const core = systemMessageCore(m, clusters, opts.egressPlaneOn === true);
       core.wireIndex = wireIndex;
-      msgs.push(core);
       // Harvest the client's breakpoint like any text block's: the host's
       // client-managed-caching detection (#1637) and WC-010's 4-mark budget
-      // both read this map, not the verbatim sidecar.
+      // both read this map, not the verbatim sidecar. #8949: ALSO ride it on
+      // the message (cacheControl sidecar) — the map is keyed by the minted
+      // id, which collapses to "" on the egress plane and never matches the
+      // stamped r<rid>, so the map alone drops every client breakpoint.
       const mark = systemMessageMark(m);
+      if (mark) core.cacheControl = mark;
+      msgs.push(core);
       if (mark) cacheControls.set(core.id, mark);
       continue;
     }
@@ -144,7 +148,12 @@ export function anthropicToCore(body: AnthropicRequestBody, opts: { egressPlaneO
           // legacy derivation (zero churn on the busiest lane).
           const base = cid(m.role, "text", b.text);
           const id = clusters.next(base);
-          msgs.push({ id, role: m.role, contentType: "text", text: b.text });
+          const core: BiliMessage = { id, role: m.role, contentType: "text", text: b.text };
+          // #8949: ride the breakpoint on the message too — the cacheControls
+          // map is keyed by the minted id, which collapses to "" on the egress
+          // plane and never matches the stamped r<rid>.
+          if (b.cache_control) core.cacheControl = b.cache_control;
+          msgs.push(core);
           if (b.cache_control) cacheControls.set(id, b.cache_control);
           break;
         }
@@ -161,14 +170,17 @@ export function anthropicToCore(body: AnthropicRequestBody, opts: { egressPlaneO
             { toolName: b.name },
           );
           const id = clusters.next(base);
-          msgs.push({
+          const core: BiliMessage = {
             id,
             role: "assistant",
             contentType: "tool-call",
             toolName: b.name,
             toolCallId: b.id,
             text: safeStringify(b.input),
-          });
+          };
+          // #8949: ride the breakpoint on the message (see the text case).
+          if (b.cache_control) core.cacheControl = b.cache_control;
+          msgs.push(core);
           toolNames.set(b.id, b.name);
           if (b.cache_control) cacheControls.set(id, b.cache_control);
           break;
@@ -194,7 +206,7 @@ export function anthropicToCore(body: AnthropicRequestBody, opts: { egressPlaneO
             toolName: name,
           });
           const id = clusters.next(base);
-          msgs.push({
+          const core: BiliMessage = {
             id,
             role: "tool",
             contentType: "tool-result",
@@ -203,7 +215,10 @@ export function anthropicToCore(body: AnthropicRequestBody, opts: { egressPlaneO
             ...(name ? { toolName: name } : {}),
             ...(b.is_error === true ? { toolIsError: true } : {}),
             ...(hasNonText ? { rawAnthropicBlock: b } : {}),
-          });
+          };
+          // #8949: ride the breakpoint on the message (see the text case).
+          if (b.cache_control) core.cacheControl = b.cache_control;
+          msgs.push(core);
           if (b.cache_control) cacheControls.set(id, b.cache_control);
           break;
         }
@@ -322,8 +337,8 @@ function systemMessageCore(
 ): BiliMessage {
   const label = systemMessageText(m);
   // A single-text-block message keeps the legacy per-block id (zero churn
-  // for Claude Code's trailing environment message). #8781: on the egress
-  // plane this is the transient placeholder (cid is not in scope here), so
+  // for Claude Code's trailing environment message). #8949: on the egress
+  // plane this is the "" birth marker (cid is not in scope here), so
   // egressPlaneOn is threaded explicitly.
   const base = deriveCanonicalMessageId("system", "text", label, { egressPlaneOn });
   return {

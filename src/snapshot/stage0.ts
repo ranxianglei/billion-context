@@ -40,6 +40,7 @@ import { featureEnabled } from "../rollout.js";
 import { applyMsgIdPin, applyWireMsgIdPin, hasIdRuns, renderCoreId, SIBMARK, elementOfCore, validateMsgIds, validateWireMsgIds, wireElementIds, wirePinGroups } from "../msgid-pin.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { checkR3Identity, FoundationRejectError, r3FaultTracker } from "./plane.js";
+import { EgressFullTableLoadError } from "../storage/egress-state.js";
 
 // #7981: the kernel's content-hash mint shape (deriveMessageId: "h_" + 16
 // lowercase hex, optional within-pass cluster suffix "_k" — the ledger row
@@ -139,7 +140,10 @@ export function runStage0(opts: Stage0Input): Stage0Result {
         }
     };
     void wpHit; // D3: the arm no longer keys on the hit state (logs only)
-    const rollout = featureEnabled("pluginLaneServerHistory");
+    // #8994: under the egress plane (eg mode) the legacy client-msgid identity
+    // channel is retired — the ledger's rid/ACP-tag anchoring IS the identity, so
+    // biliMsgIds pinning is forced OFF regardless of its rollout flag.
+    const rollout = featureEnabled("pluginLaneServerHistory") && !egressPlaneGateOn();
     const declared = Array.isArray(incomingMsgIds) && incomingMsgIds.length > 0;
     // #7064 §8 phase 2 (owner 2026-11-18): TWO-FORM rule on the declared
     // channel — the SAME field carries either shape and the length
@@ -295,7 +299,9 @@ export function runStage0(opts: Stage0Input): Stage0Result {
                 let liveIds: string[] = [];
                 try {
                     liveIds = getStore()?.snapPinLiveIds(sessionId) ?? [];
-                } catch {
+                } catch (err) {
+                    // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+                    if (err instanceof EgressFullTableLoadError) throw err;
                     liveIds = [];
                 }
                 // EXCEPTION: a BROKEN short array on an EMPTY ledger is a
@@ -449,7 +455,9 @@ export function tryIncrementalPin(
     } else {
         try {
             liveIds = getStore()?.snapPinLiveIds(sessionId) ?? [];
-        } catch {
+        } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+            if (err instanceof EgressFullTableLoadError) throw err;
             return null; // a store fault degrades — never a 500 on the pin path
         }
     }

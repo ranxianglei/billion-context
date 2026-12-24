@@ -372,7 +372,7 @@ export function imageTokensInParsedBody(protocol: "anthropic" | "openai" | "resp
 // Cheap gate: most bodies carry no images — skip the JSON parse entirely then.
 // prepared.body is compact JSON.stringify; client buffers may use any JSON
 // whitespace or escape field names and discriminators with Unicode escapes.
-function bodyHasImagesProbe(protocol: "anthropic" | "openai" | "responses" | "google", s: string): boolean {
+export function bodyHasImagesProbe(protocol: "anthropic" | "openai" | "responses" | "google", s: string): boolean {
     if (s.includes("\\u")) return true;
     // #3398: custom-shape media carries no recognizable literal — on the
     // wires where content arrays are the multi-part marker (openai/responses)

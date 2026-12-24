@@ -37,6 +37,14 @@ export function absorbToolName(config: Config): string {
 // context and falls back to the base kernel Config — prepare* therefore stores
 // the last resolved absorb block per session for that path to read.
 export function effectiveAbsorbConfig(session: Session | undefined, fallback: Config): AbsorbConfig | undefined {
+    // #9151: egress-on retires the absorbed field (the block tables are pure
+    // history), so force the feature off at its single source predicate — the
+    // plugin tool API, the streaming-loop dispatch, and every stream-* arming
+    // path read through here. Without this a hallucinated acp_absorb would
+    // populate state.absorbed, which the retirement drops on cold load and the
+    // unconditional view-hide then resurrects mid-history (the exact cache-break
+    // class this retirement exists to eliminate).
+    if (session?.metadata["egressAuthority"] === true) return undefined;
     const meta = session?.metadata[EFFECTIVE_ABSORB_KEY];
     if (meta && typeof meta === "object" && typeof (meta as AbsorbConfig).enabled === "boolean") {
         return meta as AbsorbConfig;

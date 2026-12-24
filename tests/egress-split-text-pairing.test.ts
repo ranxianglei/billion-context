@@ -20,14 +20,7 @@ import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import {
-    egressAppendTurn,
-    egressFlowWalkBack,
-    egressMaterializeState,
-    egressStateAt,
-    egressStateRead,
-    type EgressViewRow,
-} from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
 
@@ -59,15 +52,8 @@ function open() {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => (db.prepare("SELECT COALESCE(MAX(rid), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid, seq) => {
-            const removed = db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?").run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
-            return Number(removed.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 }
@@ -126,8 +112,8 @@ test("a split element with two text parts pairs head↔head and sibling↔siblin
         const servedSibling = swapped.find((m) => m.id === "asst-1#p1");
         assert.ok(servedHead, "the head part survives the swap");
         assert.ok(servedSibling, "the sibling part survives the swap (first-wins would drop it onto the head)");
-        assert.equal(servedHead!.text, `<acp tokens="1" type="text">m00002</acp>\nHEAD`, "the head keeps its own ledger bytes (with the #8856 record-time tag layer)");
-        assert.equal(servedSibling!.text, `<acp tokens="1" type="text">m00003</acp>\nSIB`, "the sibling keeps its OWN ledger bytes, not the head's");
+        assert.equal(servedHead!.text, `<acp dir="req" tokens="1" type="text">m00002</acp>\nHEAD`, "the head keeps its own ledger bytes (with the #8856 record-time tag layer)");
+        assert.equal(servedSibling!.text, `<acp dir="req" tokens="1" type="text">m00003</acp>\nSIB`, "the sibling keeps its OWN ledger bytes, not the head's");
 
         // The record must NOT throw the egress_identity 400 (the reshape the
         // collapse produced — split→single landing on the live (msgid,0) row —

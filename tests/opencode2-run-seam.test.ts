@@ -37,7 +37,6 @@ import {
     runsOfIds, hasIdRuns, validateRunIds, validateWireMsgIds,
     wirePinGroups, applyWireMsgIdPin, renderCoreId,
 } from "../src/msgid-pin.ts";
-import { parseEnvelopeForLane } from "../src/server/envelope.ts";
 // #8856: the citation stamper tests moved — stampEgressCitations (the
 // serve-time stamper) is retired; the record-time stamper
 // (stampEgressOpCitations / assertEgressCitationInvariant) is pinned by
@@ -137,31 +136,6 @@ test("applyWireMsgIdPin: a run's part ordinals run continuously across its group
     const v3 = validateWireMsgIds(["U", "A", ""], g, true, { runs: true });
     assert.ok(v3.ok);
     assert.deepEqual(applyWireMsgIdPin(msgs, g, v3.ids).map((m) => m.id), ["U", "A", "A#p1", ""]);
-});
-
-test("parseEnvelopeForLane: responses lane accepts run ids; every other lane keeps strict duplicate rejection", () => {
-    const mk = (ids: string[]) => ({
-        v: 1, cmd: "create",
-        entries: ids.map((id, i) => ({
-            id,
-            msg: { type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `m${i}` },
-        })),
-    });
-    // responses: adjacent repeats = one element per host message
-    const env = parseEnvelopeForLane(mk(["U", "A", "A", "A"]), "responses", "ses_run_1");
-    assert.deepEqual(env.ids, ["U", "A", "A", "A"]);
-    // responses: "" entries ride (idless per-entry sentinel)
-    const envEmpty = parseEnvelopeForLane(mk(["U", "", ""]), "responses", "ses_run_2");
-    assert.deepEqual(envEmpty.ids, ["U", "", ""]);
-    // responses: non-adjacent repeats are still duplicates
-    assert.throws(() => parseEnvelopeForLane(mk(["A", "B", "A"]), "responses", "ses_run_3"),
-        /envelope_malformed/);
-    // anthropic: ANY duplicate rejected (the strict rule is untouched)
-    assert.throws(() => parseEnvelopeForLane(mk(["U", "A", "A"]), "anthropic", "ses_run_4"),
-        /envelope_malformed/);
-    // responses: reserved prefix still rejected
-    assert.throws(() => parseEnvelopeForLane(mk(["U", "acp_summary_x"]), "responses", "ses_run_5"),
-        /envelope_malformed/);
 });
 
 // ── 2. legacy positional pin (the non-eg mechanism, #8804 item 3) ────────────

@@ -239,6 +239,11 @@ async function runClient(
 
 test("#6752 watermark hit must not discard the restored output budget", async () => {
     const savedEnv = process.env[ENV];
+    // #8994: pf/watermark is a legacy full-resend mechanism, force-OFF under the
+    // egress plane (eg mode) — the res-tag incremental arm owns resend detection
+    // there. This A/B test exercises the LEGACY fastpath, so it runs with eg OFF.
+    const savedEg = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const roots: string[] = [];
     try {
         // ---------- PHASE A: feature OFF (legacy full-resend) ----------
@@ -328,6 +333,8 @@ test("#6752 watermark hit must not discard the restored output budget", async ()
     } finally {
         if (savedEnv === undefined) delete process.env[ENV];
         else process.env[ENV] = savedEnv;
+        if (savedEg === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedEg;
         for (const root of roots) rmSync(root, { recursive: true, force: true });
     }
 });
