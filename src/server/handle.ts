@@ -76,18 +76,16 @@ import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
-import { prepareAnthropic } from "./prepare-anthropic.js";
+import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { DeltaReanchorError } from "./fastpath.js";
 import { synthesizeTopLevel } from "./fastpath-scan.js";
 import { probeIncrResend, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
-import { prepareOpenai } from "./prepare-openai.js";
-import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
+import { materializeDeferredBody, prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
@@ -3893,25 +3891,65 @@ async function handleRequest(
                             ? prepareGoogleCountTokens(work as GoogleRequestBody, core, reqConfig, log, session, googleModel ?? v1Model)
                             : prepareCountTokens(work as AnthropicRequestBody, core, reqConfig, log, session);
                     }
+                    // #618: the /responses/compact endpoint is a standalone
+                    // passthrough (codex local compaction removed); it never runs
+                    // the lane. When no bili compaction item is present,
+                    // prepareResponsesCompact falls back to the raw bodyBuffer —
+                    // forwarded byte-identical.
+                    if (responsesCompact) {
+                        return prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log);
+                    }
+                    // ONE lane call. inbound = outbound = protocol (default out = in;
+                    // a future config may drive a different outbound protocol). The
+                    // protocol-specific model/stream/window/billing are derived HERE
+                    // (external parse) — runLane itself never reads the URL. The
+                    // inbound wire's toCore and the outbound wire's toWire come from
+                    // the same CONVERTERS registry, selected by these two labels.
+                    const inbound = protocol;
+                    const outbound = inbound;
+                    let laneParsed: Record<string, unknown> = work as Record<string, unknown>;
+                    let laneModel: string | undefined;
+                    let laneStream: boolean;
+                    let laneNativeWindow = nativeWindow;
+                    let laneBilling: string | undefined;
                     if (protocol === "google") {
                         // Both the model and the stream flag live in the URL path
-                        // for this wire (the body carries neither), so they are
-                        // derived here instead of read off `work`. #3280: on the
-                        // v1internal dialect the model rides in the envelope meta
-                        // instead of the path — fall back to it so Prepared carries
-                        // a real model (the loop's synthetic frames read it back).
-                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, isReprepare, incrHit);
+                        // for this wire (the body carries neither). #3280: on the
+                        // v1internal dialect the model rides in the envelope meta.
+                        laneModel = googleModel ?? v1Model;
+                        laneStream = googlePathKind(urlPath) === "stream-generate";
+                    } else if (protocol === "anthropic") {
+                        laneModel = requestModel ?? (work as AnthropicRequestBody).model ?? "";
+                        laneStream = (work as AnthropicRequestBody).stream === true;
+                        laneNativeWindow = opts.modelContextLimit ?? 0;
+                    } else if (protocol === "openai") {
+                        // #7398 perf: handle.ts may have deferred the full JSON.parse
+                        // (the conversation array is still the null marker). Materialize
+                        // it back preserving wire key order.
+                        let body = work as OpenAIRequestBody;
+                        if (bodyParseDeferred && !Array.isArray(body.messages)) {
+                            const text = bodyText !== undefined ? bodyText : incrHit !== undefined ? await incrHit.body.fullText() : undefined;
+                            if (text !== undefined) {
+                                const full = JSON.parse(text) as OpenAIRequestBody;
+                                body = materializeDeferredBody(body, Object.keys(full), full.messages);
+                            }
+                        }
+                        laneParsed = body as Record<string, unknown>;
+                        laneModel = typeof body.model === "string" ? body.model : "";
+                        laneStream = body.stream === true;
+                        laneBilling = route?.rewrittenUrl;
+                    } else {
+                        // responses
+                        laneModel = typeof (work as ResponsesRequestBody).model === "string" ? (work as ResponsesRequestBody).model : "";
+                        laneStream = (work as ResponsesRequestBody).stream === true;
+                        laneBilling = route?.rewrittenUrl;
                     }
-                    const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, isReprepare, incrHit)
-                        : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, isReprepare, incrHit)
-                          : responsesCompact
-                            // #618: when no bili compaction item is present,
-                            // prepareResponsesCompact falls back to the raw bodyBuffer —
-                            // forward it unchanged (byte-identical passthrough).
-                            ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
-                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, isReprepare, incrHit);
+                    const preparedOut = await runLane(inbound, outbound, {
+                        parsed: laneParsed, req, opts, core, config: reqConfig, prompts: reqPrompts, surface: reqSurface, log, session,
+                        pluginMode, internalFallback, nativeWindow: laneNativeWindow, model: laneModel, stream: laneStream,
+                        visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
+                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
+                    });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.

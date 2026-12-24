@@ -16,7 +16,7 @@ import { hardenOpenaiAssistantContent, systemToUser } from "../src/util.ts";
 import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
-import { serveOpenaiOutbound } from "../src/server/prepare-openai.ts";
+import { serveOpenaiOutbound } from "../src/server/lane-converters.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import * as fs from "node:fs";

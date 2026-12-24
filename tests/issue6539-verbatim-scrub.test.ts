@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import type http from "node:http";
 import { scrubMsgIdFields } from "../src/server.ts";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../src/msgid-pin.ts";
-import { prepareResponsesCompact } from "../src/server/prepare-responses.ts";
+import { prepareResponsesCompact } from "../src/server/lane-converters.ts";
 import type { CompressionCore, Config } from "acp-kernel";
 import type { ResponsesRequestBody } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";

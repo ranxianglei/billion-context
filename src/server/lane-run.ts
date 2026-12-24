@@ -1,11 +1,14 @@
 // src/server/lane-run.ts — THE single protocol-agnostic lane spine (#9174 item-4).
 //
-// ONE orchestration for all four wire lanes. A lane adapter (lane-runtime.ts)
-// supplies exactly two conversions — toCore (wire -> core) and toWire (core ->
-// complete wire body) — plus minimal metadata. Everything in between runs once
-// here: msgid strip, egress authority, the kernel pass, system-prompt assembly,
-// the nudge decision, tools, clamping, stats, the error ladder and the ack.
-// The four prepare-<wire>.ts files are thin shells over this.
+// ONE orchestration for all four wire lanes, called from ONE place (handle.ts)
+// with an inbound and an outbound protocol. The inbound adapter supplies toCore
+// (wire -> core) + conversation metadata; the outbound adapter supplies toWire
+// (core -> complete wire body) + tools/budget/decision injection. Everything in
+// between runs once here: msgid strip, egress authority, the kernel pass,
+// system-prompt assembly, the nudge decision, tools, clamping, stats, the error
+// ladder and the ack. Today handle.ts passes inbound === outbound (default
+// out = in); the two-parameter shape lets a future config drive a different
+// outbound protocol without touching this spine.
 
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { renderNudgeText } from "acp-kernel";
@@ -35,11 +38,13 @@ import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker
 import { egressPlaneGateOn } from "../knobs.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
 import { currentCalibrationFactor } from "../util.js";
+import type { WireProtocol } from "../util.js";
 import { resolveKnownOutputCeiling } from "../server.js";
 import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
+import { CONVERTERS } from "./lane-converters.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
@@ -47,11 +52,15 @@ import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAn
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
-import type { WireLaneAdapter, LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
+import type { LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
 
-/** The single lane spine. `adapter` is two conversions + metadata; everything
- *  else is protocol-agnostic and runs once for all four lanes. */
-export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Prepared> {
+/** The single lane spine. `inbound` selects the wire->core conversion +
+ *  conversation metadata; `outbound` selects the core->wire conversion +
+ *  tools/budget/decision injection. Everything else is protocol-agnostic and
+ *  runs once. handle.ts calls this once with inbound === outbound today. */
+export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: LaneArgs): Promise<Prepared> {
+    const inA = CONVERTERS[inbound];
+    const outA = CONVERTERS[outbound];
     const { parsed: parsedIn, req, opts, core, config, prompts, surface, log, session, pluginMode, internalFallback, nativeWindow, model, stream, visibilityMarkers, upstreamOrigin, decide, isReprepare, incrHit } = a;
     const sessionId = session.id;
     let parsed = parsedIn as Record<string, unknown>;
@@ -62,23 +71,23 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     delete parsed[MSG_SEQS_BODY_FIELD];
 
     // Title-gen detection is per-wire (budget field differs); defaults to max_tokens <= 200.
-    const isTitleGen = adapter.isTitleGen
-        ? adapter.isTitleGen(parsed)
+    const isTitleGen = inA.isTitleGen
+        ? inA.isTitleGen(parsed)
         : (typeof parsed.max_tokens === "number" ? parsed.max_tokens : 8192) <= 200;
 
     const zedLane = req.headers["x-bili-zed-lane"] !== undefined;
-    const shouldInject = opts.compress.injectTool && (adapter.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && !zedLane;
+    const shouldInject = opts.compress.injectTool && (outA.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && !zedLane;
     const injectTools = shouldInject && !pluginMode;
-    const laneDecisions = resolveLaneDecisions({ protocol: adapter.protocol, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
+    const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
 
-    // The conversation field is lane metadata — derive inbound conversation, count, tail key.
-    const convField = adapter.conversationField;
+    // The conversation field is inbound metadata — derive inbound conversation, count, tail key.
+    const convField = inA.conversationField;
     const inboundConversation = (body: Record<string, unknown>): unknown[] => { const c = body[convField]; return Array.isArray(c) ? c : []; };
     let inboundMessageCount = (() => { const c = parsed[convField]; return Array.isArray(c) ? c.length : 1; })();
-    const renderStrategy = adapter.renderStrategy({ isCompactionTrigger: adapter.compactionTrigger?.(parsed) ?? false });
+    const renderStrategy = inA.renderStrategy({ isCompactionTrigger: inA.compactionTrigger?.(parsed) ?? false });
 
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
-    let markerCounts = stripRawStage(parsed, adapter.protocol);
+    let markerCounts = stripRawStage(parsed, inbound);
     logRawStripCounts(markerCounts, log, sessionId);
     const egressTailKey = JSON.stringify(parsed[convField] ?? null);
     if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
@@ -113,7 +122,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
             incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
                 parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
-                markerCounts = stripRawStage(parsed, adapter.protocol);
+                markerCounts = stripRawStage(parsed, inbound);
                 contents = inboundConversation(parsed);
             } else {
                 inboundMessageCount = incrView.seedCount + incrView.tailCount;
@@ -121,17 +130,17 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
                 contents = inboundConversation(parsed);
             }
         }
-        // —— INPUT CONVERSION: wire -> core ——
+        // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
         const coreOut = incrView !== undefined
             ? { msgs: incrView.core, systemText: incrView.systemText }
-            : adapter.toCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+            : inA.toCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = coreOut.msgs;
         clientSystem = coreOut.systemText;
         // protocol-specific state (responses carries its projection here); the
         // other lanes leave it undefined.
         laneState = (coreOut as { laneState?: unknown }).laneState;
         if (opts.stableSystemAnchor && !pluginMode && !isTitleGen) {
-            const outcome = reconcileSystemAnchor(session, adapter.protocol, clientSystem, sessionId, log);
+            const outcome = reconcileSystemAnchor(session, inbound, clientSystem, sessionId, log);
             sysNotes = outcome.notes;
             clientSystem = outcome.outbound;
         }
@@ -145,7 +154,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
                 msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
                 originalMessages = msgs;
             } else {
-                log("warn", "[" + sessionId + "] [msgid] " + adapter.protocol + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+                log("warn", "[" + sessionId + "] [msgid] " + inbound + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
             }
         }
         // #8312 PRE-KERNEL AUTHORITY SEAM: resolve + swap BEFORE the kernel pass.
@@ -168,11 +177,11 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: incrView !== undefined });
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
-        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, adapter.imageReserveWire, parsed, opts, upstreamOrigin));
+        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, inA.imageReserveWire, parsed, opts, upstreamOrigin));
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const egMode = session.metadata["egressAuthority"] === true;
-        const isCompactionTrigger = adapter.compactionTrigger?.(parsed) ?? false;
+        const isCompactionTrigger = inA.compactionTrigger?.(parsed) ?? false;
         const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !egMode;
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
@@ -183,7 +192,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
         if (!isTitleGen) noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
         const foldCoveredBefore = session.stats.pendingFoldUsage === true ? coveredRealHistoryIds(session.state.blocks) : null;
-        const kopts = adapter.kernelOptions?.({ dshRebased, isCompactionTrigger, model, resolvedModel: a.resolvedModel, parsed, reasoning: a.reasoning, renderMsgs, session, upstreamOrigin, isTitleGen });
+        const kopts = inA.kernelOptions?.({ dshRebased, isCompactionTrigger, model, resolvedModel: a.resolvedModel, parsed, reasoning: a.reasoning, renderMsgs, session, upstreamOrigin, isTitleGen });
         // #9176 reasoning blanking — protocol-agnostic (config-gated kernel twin of host #651).
         const reasoningBlank = a.reasoning ? computeReasoningBlankConfig(renderMsgs, a.reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed))) : undefined;
         // #9174: protocol-agnostic middle — the kernel pass.
@@ -212,12 +221,12 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         let acpStandingPushed = false;
         if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
         else if (!isTitleGen && renderStrategy !== "none") {
-            const tagsOnly = buildAcpTagsOnlyPrompt(adapter.dialect, prompts, messageTimestampSections(surface?.promptSections));
+            const tagsOnly = buildAcpTagsOnlyPrompt(outA.dialect, prompts, messageTimestampSections(surface?.promptSections));
             if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
         }
         if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
         if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
-        if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt(adapter.dialect));
+        if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt(outA.dialect));
         outboundSystem = sysParts.join("\n\n");
 
         // #8312 POST-KERNEL RECORD + SERVE-FROM-LOG. #9174 ruling: ④write → ⑤read → ③render.
@@ -233,16 +242,16 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         if (egIncremental && serveSource !== null) processedMessages = serveSource;
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
 
-        // Tools — protocol-specific construction.
+        // Tools — outbound-protocol-specific construction.
         if (injectTools) {
-            toolsOut = adapter.buildTools({ tools: parsed.tools, session, absorbBlock: absorbBlock as { toolName?: string } | undefined, absorbActive, rulesActive, ccrOn: ccrEnabled(session), imageRescaleArmed: imageRescaleToolArmed(session), blockOpsActive, toolPrompts: surface?.toolPrompts, externalOn: externalSummaryEnabled(config) });
+            toolsOut = outA.buildTools({ tools: parsed.tools, session, absorbBlock: absorbBlock as { toolName?: string } | undefined, absorbActive, rulesActive, ccrOn: ccrEnabled(session), imageRescaleArmed: imageRescaleToolArmed(session), blockOpsActive, toolPrompts: surface?.toolPrompts, externalOn: externalSummaryEnabled(config) });
         }
 
-        // Nudge — protocol-agnostic decision; the adapter places the text.
+        // Nudge — protocol-agnostic decision; the outbound adapter places the text.
         if (willInjectNudge && turn.nudge) {
             const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
             const render = () => {
-                const rendered = renderNudgeText(turn.nudge!, prompts, surface?.nudgeSections, adapter.protocol);
+                const rendered = renderNudgeText(turn.nudge!, prompts, surface?.nudgeSections, outbound);
                 if (!rendered.text) return undefined;
                 const drained = withFirstSightDrain(rendered.text, turn.nudge!.reason, externalSummaryEnabled(config));
                 return withBreakerRescueSuffix(session, withMarkerIntegrityNote(drained, visibilityMarkers));
@@ -250,11 +259,11 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
             if (useDecide && ladderMode(session.metadata) === "fallback") {
                 consumeFallback(session.metadata);
                 try { const t = render(); if (t !== undefined) { nudgeText = t; nudgeOutcome = "injected"; } else nudgeOutcome = "skipped"; }
-                catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + adapter.protocol + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
+                catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
             } else if (useDecide) {
                 const ranges = turn.nudge.compressibleRanges ?? [];
-                const sideBody = adapter.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens });
-                const outcome = sideBody !== undefined ? await runNudgeDecision({ req, opts, protocol: adapter.protocol, sideBody, session, log }) : { kind: "failed" as const, detail: "no decide side-body" };
+                const sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens });
+                const outcome = sideBody !== undefined ? await runNudgeDecision({ req, opts, protocol: outbound, sideBody, session, log }) : { kind: "failed" as const, detail: "no decide side-body" };
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
@@ -265,7 +274,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
                 } else { nudgeOutcome = "vetoed"; log("info", "[" + sessionId + "] [acp-decide] tier-1 nudge arm not injected (" + (outcome.kind === "failed" ? "decision failed: " + outcome.detail : "model declined") + ") — nothing sent this round"); }
             } else {
                 try { const t = render(); if (t !== undefined) { nudgeText = t; nudgeOutcome = "injected"; } else nudgeOutcome = "skipped"; }
-                catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + adapter.protocol + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
+                catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
             }
         } else if (emergencyPressureHeld) {
             nudgeOutcome = "gated";
@@ -281,19 +290,19 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         log("warn", "[" + sessionId + "] kernel transform failed, forwarding unchanged: " + String(err));
         if (incrHit !== undefined && contents.length === 0) {
             const reb = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
-            stripRawStage(reb, adapter.protocol);
+            stripRawStage(reb, inbound);
             contents = inboundConversation(reb);
         }
         processedMessages = [];
     }
 
-    // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body ——
-    const rebuilt = adapter.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState });
+    // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState });
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
-    if (adapter.clampPath) {
-        const path = adapter.clampPath(parsed);
+    if (outA.clampPath) {
+        const path = outA.clampPath(parsed);
         if (path !== undefined) {
-            clampOutgoingOutput(rebuilt, path, { systemText: outboundSystem ?? clientSystem, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, adapter.imageReserveWire, rebuilt, opts, a.billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: a.billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed, opts.routes, a.billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
+            clampOutgoingOutput(rebuilt, path, { systemText: outboundSystem ?? clientSystem, tools: toolsOut, processedMessages, lastInputTokens: session.stats.lastInputTokens, lastInputTokensSource: session.stats.lastInputTokensSource, nativeWindow, headroomWindow: config.modelContextLimit, imageTokens: imageReserveFor(session, outA.imageReserveWire, rebuilt, opts, a.billingUpstream ?? upstreamOrigin), kFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel), kOrigin: session.stats.calibratedEstimateOrigin, origin: a.billingUpstream ?? upstreamOrigin, ledgerFloorTokens: dshLedgerFloorTokens(session.metadata), knownOutputCeiling: resolveKnownOutputCeiling(req.headers, parsed, opts.routes, a.billingUpstream ?? upstreamOrigin, opts.sessionHeader, modelIdOf(parsed)) }, sessionId, log, (c) => { session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
         }
     }
     if (!isTitleGen && outboundSystem !== undefined) {
@@ -302,7 +311,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     if (!isTitleGen) {
         session.stats.lastLocalTextEstimate = estimateCoreMessages(processedMessages.length > 0 ? processedMessages : originalMessages)
             + countSystemAndToolsTokens(outboundSystem ?? "", toolsOut)
-            + imageReserveFor(session, adapter.imageReserveWire, rebuilt, opts, a.billingUpstream ?? upstreamOrigin);
+            + imageReserveFor(session, outA.imageReserveWire, rebuilt, opts, a.billingUpstream ?? upstreamOrigin);
         if (upstreamOrigin) session.stats.lastLocalTextEstimateOrigin = upstreamOrigin;
     }
     getStore().ingestRowsNow(session);
@@ -321,7 +330,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
  processedMessages,
         originalMessages,
         judgeBaseline,
-        protocol: adapter.protocol,
+        protocol: outbound,
         egressPendingHandle: preparedEgressHandle,
         responseExtraHeaders: responseHeaders,
         stream,
@@ -333,6 +342,6 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
         nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined,
         prompts,
         surface,
-        ...adapter.buildPreparedExtra(extra),
+        ...outA.buildPreparedExtra(extra),
     } as Prepared;
 }
