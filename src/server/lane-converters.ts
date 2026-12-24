@@ -35,6 +35,7 @@ import {
     coreToResponses,
     extractSystem,
     googleToCore,
+    healAnthropicSystemPositions,
     injectOpenaiSystem,
     injectResponsesDeveloperMessage,
     insertBeforeTrailingSystemRun,
@@ -62,6 +63,7 @@ import {
 import { ccrLoopConfig, contentStoreOf, retrieveToolName } from "../store.js";
 import { egressPlaneGateOn, keepResponseId, renderNone as knobRenderNone } from "../knobs.js";
 import { stripDecisionReasoningFields } from "../nudge-decide.js";
+import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
 import { appendSystemText, hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
 import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
 import type { WireProtocol } from "../util.js";
@@ -82,7 +84,7 @@ import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import type { ConversationIdentity } from "../session-id.js";
 import type { ProxyOptions } from "../config.js";
-import { usageGradeInputBaseline } from "../server.js";
+import { usageGradeInputBaseline, warnAnthropicThinkingPairs } from "../server.js";
 import type { Prepared } from "../server.js";
 import type { BuildToolsArgs, CacheMarksArgs, DecideSideBodyArgs, LanePreparedExtra, ToWireArgs, WireLaneAdapter } from "./lane-runtime.js";
 
@@ -139,9 +141,15 @@ const googleAdapter: WireLaneAdapter = {
     },
     buildDecideSideBody: (a: DecideSideBodyArgs) => {
         const src = a.parsed as GoogleRequestBody;
+        // #9209 (same bug class as the anthropic lane): render the core into wire
+        // shape with coreToGoogle — casting the core directly would put core fields
+        // (contentType/text) on the wire and 400 the side call. The decision prompt
+        // rides as a trailing user turn, matching the openai/responses lanes and the
+        // pre-#9175 prepare-google side body (which used coreToGoogle output).
+        const contents = coreToGoogle(a.core as BiliMessage[], { model: a.model });
         const sideBody: Record<string, unknown> = {
             ...src,
-            contents: [...(a.core as unknown as GoogleContent[]), { role: "user", parts: [{ text: a.promptText }] }],
+            contents: [...contents, { role: "user", parts: [{ text: a.promptText }] }],
             tools: a.tools,
             systemInstruction: a.systemText,
             generationConfig: { ...(src.generationConfig ?? {}), maxOutputTokens: a.maxTokens },
@@ -275,6 +283,25 @@ const anthropicAdapter: WireLaneAdapter = {
             messages = insertBeforeTrailingSystemRun(messages, [{ role: "user", content: a.nudgeText }]);
         }
         messages = ensureUserTail(messages, (src.messages ?? []) as AnthropicWireMessage[]);
+        // [#5688] fold reconstruction (or a client that sends the shape) can
+        // leave two per-turn effort directives ({role:"system", content:[],
+        // output_config}) adjacent — OpenRouter rejects that shape with a hard
+        // 400 on every retry. Collapse to the latter before egress; the helper
+        // returns the input array unchanged on the clean path.
+        const deduped = dedupeAdjacentOutputConfig(messages);
+        if (deduped !== messages) {
+            a.log("warn", `[${a.session.id}] adjacent-output-config: collapsed duplicate effort directive(s) after fold reconstruction (#5688)`);
+        }
+        // #4570: notes, nudges and the tail nudge append AFTER coreToAnthropic's
+        // internal heal, so the position rule is enforced again on the array
+        // actually sent. This is the LAST transform: the rule is judged on the
+        // exact array the upstream receives. The pass only re-voices illegal
+        // systems in place (never reorders), so the trailing-user tail #5604
+        // established stays last.
+        messages = healAnthropicSystemPositions(deduped);
+        // [#2864] diagnostic: a signed thinking pair lost between inbound and
+        // outbound is a replayable-asset violation worth one warn per episode.
+        warnAnthropicThinkingPairs((src.messages ?? []) as unknown[], messages, a.log, a.session.id);
         // #1876/#1085: the client's system head rides byte-exact (an array
         // stays an array — never flattened, never mutated); an anchor-rewritten
         // head collapses to one block carrying the client's cache_control;
@@ -304,9 +331,18 @@ const anthropicAdapter: WireLaneAdapter = {
     },
     buildDecideSideBody: (a: DecideSideBodyArgs) => {
         const src = a.parsed as AnthropicRequestBody;
-        const messages = insertBeforeTrailingSystemRun(
-            (a.core as unknown as AnthropicWireMessage[]).map((m) => ({ ...m })),
-            [{ role: "user", content: a.promptText }],
+        // The side call shares the main request's upstream — the same egress
+        // protections the main lane applies run here too (#5688 dedupe first:
+        // un-deduped messages would 400 the decision too), then the decision
+        // prompt inserted before any trailing system run (#5432), then #4570
+        // heal on the array actually sent. coreToAnthropic renders the core
+        // into wire shape — casting the core directly would put core fields
+        // (contentType/text) on the wire and 400 the side call.
+        const messages = healAnthropicSystemPositions(
+            insertBeforeTrailingSystemRun(
+                dedupeAdjacentOutputConfig(coreToAnthropic(a.core as BiliMessage[])),
+                [{ role: "user", content: a.promptText }],
+            ),
         );
         const sideBody: Record<string, unknown> = {
             ...src,

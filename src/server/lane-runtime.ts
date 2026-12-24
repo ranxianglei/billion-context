@@ -125,6 +125,9 @@ export interface DecideSideBodyArgs {
     systemText: string;
     promptText: string;
     maxTokens: number;
+    // #9209: the google lane's side-body render needs the target model to keep
+    // Claude-family targets responses-first (see normalizeGoogleUserPartOrder).
+    model: string | undefined;
 }
 
 /** Protocol-specific kernel-pass options the shared spine cannot guess. */
