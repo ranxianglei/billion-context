@@ -513,7 +513,7 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined || (m as { ts?: unknown }).ts !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
         // wireIndex is a volatile wire-element POSITION stamp — the wire codecs
@@ -525,6 +525,16 @@ export function buildEgressViewRows(
         // fault). Drop it at WRITE time — like ledgerSeq/orphan/direction/cacheControl
         // — so recorded bytes stay pure content and bytes== means bytes==.
         delete (record as { wireIndex?: unknown }).wireIndex;
+        // ts is a volatile wall-clock sidecar — the citation renderer mints it at
+        // first sight and the stamp node re-renders it per request, and the echo
+        // comparison already drops it (EGRESS_SIDEKEY_DROP / egressEchoContentEq).
+        // The rendered time= attribute lives in text (stable content); the raw ts
+        // FIELD is not content. Persisting it re-mints the row's bytes on every
+        // incremental resend (the rebuilt message carries a re-stamped ts), which
+        // the exact bytes== comparison reads as content drift and the armed no-U
+        // gate rejects (the rid-1/44/62 U fault). Drop it at WRITE time — like
+        // wireIndex — so recorded bytes stay pure content and bytes== means bytes==.
+        delete (record as { ts?: unknown }).ts;
         // #8774: direction is a RECORDING hint like orphan/ledgerSeq — the
         // recorded bytes must stay byte-identical to what the serve path
         // rebuilds, so it never rides into bytes.
