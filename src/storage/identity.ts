@@ -31,11 +31,91 @@ function sha256Hex(bytes: string | Buffer): string {
  * splitting them costs a CAS row + a join for a few hundred bytes (#4069).
  */
 const MIN_MEDIA_URL_SPLIT_BYTES = 2048;
-/** data:<mime>;base64,<payload> with the payload swapped for its CAS hash. */
-const MEDIA_URL_MARKER_RE = new RegExp(
-    `data:([a-zA-Z0-9.+\\/-]+);base64,([A-Za-z0-9+/=]{${MIN_MEDIA_URL_SPLIT_BYTES},})`,
-    "g",
-);
+const BASE64_SEP = ";base64,";
+const DATA_PREFIX = "data:";
+
+function isMimeChar(code: number): boolean {
+    return (
+        (code >= 0x61 && code <= 0x7a) || // a-z
+        (code >= 0x41 && code <= 0x5a) || // A-Z
+        (code >= 0x30 && code <= 0x39) || // 0-9
+        code === 0x2e || // .
+        code === 0x2b || // +
+        code === 0x2f || // /
+        code === 0x2d    // -
+    );
+}
+
+function isBase64Char(code: number): boolean {
+    return (
+        (code >= 0x41 && code <= 0x5a) || // A-Z
+        (code >= 0x61 && code <= 0x7a) || // a-z
+        (code >= 0x30 && code <= 0x39) || // 0-9
+        code === 0x2b || // +
+        code === 0x2f || // /
+        code === 0x3d    // =
+    );
+}
+
+/** Zero-regex O(N) linear scanner replacing `/data:([a-zA-Z0-9.+\/-]+);base64,([A-Za-z0-9+/=]{2048,})/g`.
+ *  V8's Irregexp engine blows its recursion stack (`RangeError: Maximum call
+ *  stack size exceeded` inside `String.replace`) on multi-MiB base64 data URLs,
+ *  silently blocking SQLite persistence on image-heavy sessions. This scanner
+ *  uses O(1) stack and produces byte-for-byte identical output. */
+function splitDataUrlMedia(
+    input: string,
+    media: { hash: string; bytes: string }[],
+    byHash: Map<string, string>,
+): string {
+    let sepIdx = input.indexOf(BASE64_SEP);
+    if (sepIdx === -1) return input;
+    const len = input.length;
+    const parts: string[] = [];
+    let cursor = 0;
+
+    while (sepIdx !== -1) {
+        const payloadStart = sepIdx + BASE64_SEP.length;
+        // Walk backwards from `;base64,` over valid MIME chars to verify `data:` prefix.
+        let mimeStart = sepIdx;
+        while (mimeStart > cursor && isMimeChar(input.charCodeAt(mimeStart - 1))) {
+            mimeStart--;
+        }
+        const hasMime = mimeStart < sepIdx;
+        const dataStart = mimeStart - DATA_PREFIX.length;
+        const hasDataPrefix =
+            hasMime &&
+            dataStart >= cursor &&
+            input.startsWith(DATA_PREFIX, dataStart);
+
+        if (hasDataPrefix) {
+            let payloadEnd = payloadStart;
+            while (payloadEnd < len && isBase64Char(input.charCodeAt(payloadEnd))) {
+                payloadEnd++;
+            }
+            if (payloadEnd - payloadStart >= MIN_MEDIA_URL_SPLIT_BYTES) {
+                const mime = input.slice(mimeStart, sepIdx);
+                const payload = input.slice(payloadStart, payloadEnd);
+                const mediaHash = sha256Hex(payload);
+                if (!byHash.has(mediaHash)) {
+                    byHash.set(mediaHash, payload);
+                    media.push({ hash: mediaHash, bytes: payload });
+                }
+                if (dataStart > cursor) parts.push(input.slice(cursor, dataStart));
+                parts.push(`data:${mime};base64,{$media:${mediaHash}}`);
+                cursor = payloadEnd;
+                sepIdx = input.indexOf(BASE64_SEP, cursor);
+                continue;
+            }
+            sepIdx = input.indexOf(BASE64_SEP, payloadEnd);
+            continue;
+        }
+        sepIdx = input.indexOf(BASE64_SEP, payloadStart);
+    }
+
+    if (parts.length === 0) return input;
+    if (cursor < len) parts.push(input.slice(cursor));
+    return parts.join("");
+}
 
 export function splitMediaContent(content: string): { content: string; hash: string; media: { hash: string; bytes: string }[] } {
     const media: { hash: string; bytes: string }[] = [];
@@ -62,16 +142,9 @@ export function splitMediaContent(content: string): { content: string; hash: str
     // for image parts that means the same base64 payload a second time, as a
     // data URL. Swap every sufficiently large payload for its CAS hash, mime
     // prefix and JSON structure untouched, so hydration is byte-identical.
-    if (split.includes(";base64,")) {
+    if (split.includes(BASE64_SEP)) {
         const byHash = new Map(media.map((m) => [m.hash, m.bytes]));
-        split = split.replace(MEDIA_URL_MARKER_RE, (_all: string, mime: string, payload: string) => {
-            const mediaHash = sha256Hex(payload);
-            if (!byHash.has(mediaHash)) {
-                byHash.set(mediaHash, payload);
-                media.push({ hash: mediaHash, bytes: payload });
-            }
-            return `data:${mime};base64,{$media:${mediaHash}}`;
-        });
+        split = splitDataUrlMedia(split, media, byHash);
     }
     return { content: split, hash: sha256Hex(split), media };
 }
