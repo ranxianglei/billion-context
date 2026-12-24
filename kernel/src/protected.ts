@@ -764,15 +764,56 @@ export function isPlainTextSystemMessage(raw: unknown): boolean {
   );
 }
 
+/** Benign envelope metadata keys emitted by Codex / OpenAI Responses on
+ *  plain-text `developer`/`system` items (e.g. `id`, `status`, `phase`,
+ *  `internal_chat_message_metadata_passthrough`). Carrying these keys carries
+ *  no control-plane directives; real control-plane keys (`tools`,
+ *  `output_config`, `attachments`, `reasoning`, etc.) remain strictly blocked. */
+const BENIGN_RESPONSES_SYSTEM_KEYS = new Set([
+  "type",
+  "role",
+  "content",
+  "id",
+  "status",
+  "phase",
+  "internal_chat_message_metadata_passthrough",
+]);
+
+function isBenignResponsesTextPart(part: unknown): boolean {
+  const o = asObj(part);
+  if (!o) return false;
+  if (o.type !== "input_text" && o.type !== "output_text") return false;
+  if (typeof o.text !== "string") return false;
+  for (const k of Object.keys(o)) {
+    if (k === "type" || k === "text") continue;
+    if (k === "annotations" || k === "logprobs") {
+      const v = o[k];
+      if (v === null || v === undefined || (Array.isArray(v) && v.length === 0)) continue;
+      return false;
+    }
+    return false;
+  }
+  return true;
+}
+
 /** #4166: plain-text responses system/developer item — content is a
  *  string or an all-text parts array (input_text/output_text), so its bytes
  *  live entirely in `text` and folding loses nothing structural. */
+function isBenignResponsesItemMetadata(v: unknown): boolean {
+  if (v === undefined || v === null) return true;
+  const o = asObj(v);
+  if (!o) return false;
+  return Object.keys(o).every((k) => k === "turn_id" && typeof o[k] === "string");
+}
+
 function isPlainTextResponsesSystemItem(raw: unknown): boolean {
   const m = asObj(raw);
   if (
     !m ||
-    Object.keys(m).some(
-      (k) => k !== "type" && k !== "role" && k !== "content",
+    Object.keys(m).some((k) =>
+      k === "metadata"
+        ? !isBenignResponsesItemMetadata(m.metadata)
+        : !BENIGN_RESPONSES_SYSTEM_KEYS.has(k),
     )
   )
     return false;
@@ -780,15 +821,7 @@ function isPlainTextResponsesSystemItem(raw: unknown): boolean {
   return (
     Array.isArray(m.content) &&
     m.content.length > 0 &&
-    m.content.every((b) => {
-      const o = asObj(b);
-      return (
-        o != null &&
-        (o.type === "input_text" || o.type === "output_text") &&
-        typeof o.text === "string" &&
-        Object.keys(o).every((k) => k === "type" || k === "text")
-      );
-    })
+    m.content.every(isBenignResponsesTextPart)
   );
 }
 
