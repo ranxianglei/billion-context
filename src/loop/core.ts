@@ -43,6 +43,7 @@ import { dumpRejectedBody } from "../error-dump.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled as knobBodyDumpEnabled } from "../knobs.js";
 import { dumpsDir } from "../paths.js";
+import { SAFE_WHOLE_STRING_BYTES, serializeBodySafe } from "../large-json.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoBody } from "../strict-echo.js";
 import { log as loggerLog } from "../logger.js";
 import { promptInputTotal, type WireProtocol } from "../util.js";
@@ -608,7 +609,8 @@ export async function* runCompressLoop(
         // #6003 phase 2: widened to Buffer because a user egress-transform may
         // replace the serialized body with an opaque envelope; every downstream
         // consumer below accepts string|Buffer except noteForwardedBody (coerced).
-        let wireBodyStr: string | Buffer = scrubLoneSurrogateEscapesOnJson(JSON.stringify(wireObj));
+        const rawWire = serializeBodySafe(wireObj);
+        let wireBodyStr: string | Buffer = typeof rawWire === "string" ? scrubLoneSurrogateEscapesOnJson(rawWire) : rawWire;
         let wireShedRewrote = false;
         // #6003 phase 2: user egress-transform pipeline on the loop lane's own
         // re-request bodies — before resign, so the
@@ -636,7 +638,7 @@ export async function* runCompressLoop(
         // noteForwardedBody is a string-only forensics sink; an opaque egress
         // envelope (Buffer) is lossy-converted — advisory pairing only, and the
         // provenance judge below already skips when the body was rewritten.
-        noteForwardedBody(ctx.session, typeof wireBodyStr === "string" ? wireBodyStr : wireBodyStr.toString("utf8"), wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(wireObj));
+        noteForwardedBody(ctx.session, typeof wireBodyStr === "string" ? wireBodyStr : (wireBodyStr.length <= SAFE_WHOLE_STRING_BYTES ? wireBodyStr.toString("utf8") : ""), wireArr !== undefined ? wireArr.length : null, credentialFingerprint(requestOptions.headers), generationParamFp(wireObj));
         // #564/#2627: provenance is resolved against the array that belongs to
         // `wireBodyStr`. A rewrite makes the body opaque, so the pre-rewrite
         // `wireArr` no longer describes it; rather than map stale indexes (which

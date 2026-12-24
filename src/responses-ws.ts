@@ -9,6 +9,7 @@ import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
+import { estimateJsonBytes, parseJsonBuffer, SAFE_WHOLE_STRING_BYTES, serializeBodySafe, serializeJsonToBuffer } from "./large-json.js";
 import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
@@ -304,7 +305,7 @@ export class ResponsesWsHistory {
 
     commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; continuedId?: string; tail?: unknown[] }): void {
         if (!object(response) || response.status !== "completed" || typeof response.id !== "string" || !Array.isArray(response.output)) return;
-        if (Buffer.byteLength(JSON.stringify(request)) + Buffer.byteLength(JSON.stringify(response.output)) > this.limitBytes) {
+        if (estimateJsonBytes(request) + estimateJsonBytes(response.output) > this.limitBytes) {
             this.clear();
             return;
         }
@@ -332,11 +333,11 @@ export class ResponsesWsHistory {
 // The pipeline emits JSON bodies as strings (prepare* re-serialization) or
 // Buffers (#388 side passthrough forwards the inbound buffer verbatim) —
 // normalize both here; a string-only contract 502s every side request.
-function bodyToText(body: RequestInit["body"]): string | undefined {
-    if (typeof body === "string") return body;
-    if (Buffer.isBuffer(body)) return body.toString("utf8");
-    if (body instanceof ArrayBuffer) return Buffer.from(body).toString("utf8");
-    if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString("utf8");
+function parseBodyJson(body: RequestInit["body"]): unknown {
+    if (typeof body === "string") return JSON.parse(body);
+    if (Buffer.isBuffer(body)) return parseJsonBuffer(body);
+    if (body instanceof ArrayBuffer) return parseJsonBuffer(Buffer.from(body));
+    if (ArrayBuffer.isView(body)) return parseJsonBuffer(Buffer.from(body.buffer, body.byteOffset, body.byteLength));
     return undefined;
 }
 
@@ -442,7 +443,7 @@ export class ResponsesWsUpstream {
         const httpBody: JsonObject = { ...body, ...egressTransportFields, stream: true };
         const { response, clearTimer } = await fetchWithTimeout(
             url,
-            { method: "POST", headers, body: JSON.stringify(httpBody), dispatcher: options.dispatcher },
+            { method: "POST", headers, body: serializeBodySafe(httpBody), dispatcher: options.dispatcher },
             undefined,
             options.signal ?? undefined,
             true,
@@ -451,9 +452,11 @@ export class ResponsesWsUpstream {
     }
 
     async fetch(url: string, options: FetchOptions, rotateRetry = true): Promise<Response> {
-        const bodyText = bodyToText(options.body);
-        if (options.method !== "POST" || !new URL(url).pathname.endsWith("/responses") || bodyText === undefined) throw new Error("Unsupported request in Responses WebSocket transport");
-        const parsed: unknown = JSON.parse(bodyText);
+        if (options.method !== "POST" || !new URL(url).pathname.endsWith("/responses") || options.body === undefined || options.body === null) {
+            throw new Error("Unsupported request in Responses WebSocket transport");
+        }
+        const parsed: unknown = parseBodyJson(options.body);
+        if (parsed === undefined) throw new Error("Unsupported request in Responses WebSocket transport");
         if (!object(parsed) || !Array.isArray(parsed.input)) throw new Error("Invalid Responses WebSocket request");
         const { stream, stream_options: streamOptions, background: _background, previous_response_id: _previous, type: _type, ...body } = parsed;
         // #3063 wire fidelity (WC-017): the codex lane admits stream/stream_options from
@@ -468,6 +471,14 @@ export class ResponsesWsUpstream {
         if (this.forwardTransportFields) {
             if (stream !== undefined) egressTransportFields.stream = stream;
             if (streamOptions !== undefined) egressTransportFields.stream_options = streamOptions;
+        }
+        // undici WebSocket only sends text frames from JS strings, which V8 caps at
+        // 0x1fffffe8 (~512 MiB). If an outbound payload still exceeds SAFE_WHOLE_STRING_BYTES,
+        // stream it as a UTF-8 Buffer over HTTP/SSE instead of throwing ERR_STRING_TOO_LONG.
+        if (estimateJsonBytes(body) > SAFE_WHOLE_STRING_BYTES) {
+            this.close("ws-oversize-http-fallback");
+            this.log("warn", "upstream egress mode=http reason=payload-exceeds-v8-string-safe-cap");
+            return this.egressHttp(url, options, body, egressTransportFields);
         }
         let socket: InstanceType<typeof UpstreamWebSocket>;
         try {
@@ -800,14 +811,14 @@ export class ResponsesWsSession implements WsBridgeSession {
             peer.send(errorFrame(code, message, status));
         };
         let body: JsonObject;
-        let wire = "";
+        let wireBuf: Buffer = Buffer.alloc(0);
         let anchoredTailSig: string | undefined;
         // #4804: set ONLY on the delta short-circuit — legacy full-replay turns
         // commit flat (their body is already a complete reconstruction; chaining
         // below it would double-count history).
         let deltaContinuation: { id: string; tail: unknown[] } | undefined;
         try {
-            const rawFrame: unknown = JSON.parse(data.toString());
+            const rawFrame: unknown = parseJsonBuffer(data);
             if (!object(rawFrame) || rawFrame.type !== "response.create") {
                 refuse("invalid_request", `expected a response.create frame, got ${describeEventType(rawFrame)}`, 400);
                 return;
@@ -849,8 +860,8 @@ export class ResponsesWsSession implements WsBridgeSession {
                 // instead of the fixed 100 MiB cap that killed long sessions pre-dispatch.
                 body = { ...this.history.expand(frame), stream: true };
             }
-            wire = JSON.stringify(body);
-            if (Buffer.byteLength(wire) > this.budget) {
+            wireBuf = serializeJsonToBuffer(body);
+            if (wireBuf.length > this.budget) {
                 refuse("request_too_large", `response.create exceeds the ${Math.round(this.budget / (1024 * 1024))} MiB request limit`, 413);
                 return;
             }
@@ -948,7 +959,7 @@ export class ResponsesWsSession implements WsBridgeSession {
         if (anchoredTailSig !== undefined) {
             Object.defineProperty(req, WS_ANCHORED_REQ_PROP, { value: { tailSig: anchoredTailSig }, enumerable: false });
         }
-        req.push(Buffer.from(wire));
+        req.push(wireBuf);
         req.push(null);
         const res = new ResponsesWsResponse(req, peer);
         res.on("error", () => {});

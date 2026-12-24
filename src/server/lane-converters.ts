@@ -81,6 +81,7 @@ import { getStore } from "../persist.js";
 import { stampEgressRids } from "./egress-lane-io.js";
 import { stripBiliCompactionItems } from "../codex-compact.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
+import { serializeJsonToBuffer } from "../large-json.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import type { ConversationIdentity } from "../session-id.js";
 import type { ProxyOptions } from "../config.js";
@@ -607,7 +608,7 @@ export function prepareResponsesCompact(
     const stripped = hadMsgIdFields || (Array.isArray(parsed.input) && cleaned.length !== parsed.input.length);
     const forgeBody: ResponsesRequestBody = { ...parsed, input: cleaned };
     return {
-        body: stripped ? Buffer.from(JSON.stringify(forgeBody)) : body,
+        body: stripped ? serializeJsonToBuffer(forgeBody) : body,
         session,
         processedMessages: [],
         originalMessages: [],

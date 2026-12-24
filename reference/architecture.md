@@ -318,6 +318,7 @@ billion-context/
 │   ├── install-ref.ts            # bili install <ref>: source build from a git ref (branch/tag/PR) + auto-pin (#7806)
 │   ├── invariant-judge.ts        # Outbound-invariant judge: did bili rewrite client history this request (#3842)
 │   ├── lane-credentials.ts       # Per-lane upstream credential override (apiKeyEnv/credentialRef) (#2336)
+│   ├── large-json.ts             # Single-pass SIMD Buffer JSON parser and chunked serializer for >512 MiB payloads
 │   ├── listen-policy.ts          # EADDRINUSE decision table: same-port wait, twin exit, newer adoption (#3044)
 │   ├── liveness.ts               # Three-state alive/busy/dead liveness probing (#3654)
 │   ├── mitm-domains.ts           # Default MITM domain list + subdomain matcher (cycle-free leaf)

@@ -801,3 +801,19 @@ test("(Q) egress identity gate exempts the side lane: anonymous side traffic rid
         await h.close();
     }
 });
+
+test("(Q) demoted side-lane request serialization via serializeJsonToBuffer stays observation-transparent", async () => {
+    const h = await harness();
+    try {
+        const conv = "large-json-side-inv";
+        await h.dshSend(conv, [mainMsg(0)], "main", "MAIN OPERATING SYSTEM", 256);
+        const session = resolveConversation(conv).session!;
+        const requestsBefore = session.stats.requests;
+        const hitsBefore = h.forwarded.length;
+        await h.dshSend(conv, [mainMsg(0), { role: "user", content: "Generate a short title." }], "title", "You generate short titles.", 1024);
+        assert.equal(h.forwarded.length, hitsBefore + 1);
+        assert.equal(session.stats.requests, requestsBefore);
+    } finally {
+        await h.close();
+    }
+});

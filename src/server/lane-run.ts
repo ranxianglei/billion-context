@@ -54,6 +54,7 @@ import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } f
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
+import { parseJsonBuffer, safeJsonKey, serializeJsonToBuffer } from "../large-json.js";
 import type { Prepared } from "../server.js";
 import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
 
@@ -92,7 +93,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
     let markerCounts = stripRawStage(parsed, inbound);
     logRawStripCounts(markerCounts, log, sessionId);
-    const egressTailKey = JSON.stringify(parsed[convField] ?? null);
+    const egressTailKey = safeJsonKey(parsed[convField] ?? null);
     if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
     }
@@ -125,7 +126,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (incrHit !== undefined) {
             incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
-                parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
+                parsed = parseJsonBuffer(await incrHit.body.materialize()) as Record<string, unknown>;
                 markerCounts = stripRawStage(parsed, inbound);
                 contents = inboundConversation(parsed);
             } else {
@@ -306,7 +307,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (egressPlaneGateOn()) throw err;
         log("warn", "[" + sessionId + "] kernel transform failed, forwarding unchanged: " + String(err));
         if (incrHit !== undefined && contents.length === 0) {
-            const reb = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
+            const reb = parseJsonBuffer(await incrHit.body.materialize()) as Record<string, unknown>;
             stripRawStage(reb, inbound);
             contents = inboundConversation(reb);
         }
@@ -377,7 +378,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
     const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, systemNotes: sysNotes, renderStrategy, clientSystem, model, parsed, attachedRetrievals: undefined, attachedRetrievalNoteIds: undefined, reasoningBlank: undefined, cacheMarks };
     return {
-        body: JSON.stringify(rebuilt),
+        body: serializeJsonToBuffer(rebuilt),
         parsedBody: rebuilt,
         session,
  processedMessages,
