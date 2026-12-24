@@ -49,7 +49,8 @@
 | gemini-cli | 最接近的身份是装机级（`installationId`，机器维度而非会话维度，且随遥测开关） | 转录有 uuid 但无稳定会话级线上键 | — | 闭合备忘：待出现会话级线上键 |
 | hermes-agent | 线上零身份信号（只有品牌头），尽管 sqlite schema 很强 | id AUTOINCREMENT + active/compacted 列 | — | 闭合备忘：没有可 join 的东西，除非客户端改动 |
 | iflow | 曾有可接的会话头 + claude 式 JSONL | 双 id 空间歧义（线上 getSessionId vs `session-<hash>` 文件名） | — | 闭合备忘：产品已下线（README 停服公告；npm 最终版）——不值得加面 |
-| antigravity / qoder / copilot / zcode | 各客户端键（antigravity 线上无任何身份头） | 转录布局部分已证（#5825 各线程） | — | 需一次登录态测量才能适配 |
+| antigravity | 请求 body 内的会话 UUID（systemInstruction `<user_information>` 块，即 v1ConvId——线上没有任何身份头） | brain 转录 `<appData>/brain/<conv>/.system_generated/logs/transcript.jsonl`，按 `step_index` 编号（append-only、位置号；CHECKPOINT = 客户端压缩边界；内容截断不丢身份） | `src/identity-antigravity.ts` | 已接（**仅增量**，2026-12-07 owner ruling：agy 没有全量重发 id 模式，转录是唯一 msgid 来源；step-type→role 映射为最佳猜测，待一次登录态测量复验） |
+| qoder / copilot / zcode | 各客户端键 | 转录布局部分已证（#5825 各线程） | — | 需一次登录态测量才能适配 |
 | grok-shell / kiro | 已识别 | 模型线上无可用的消息级实体（源码证明） | 不适用 | 只有会话半程——按闭合备忘收尾 |
 | aider / jcode / kimi | 无稳定会话键 | 无可用消息 id | 不适用 | 内容哈希回退即最优——按闭合备忘收尾 |
 | codex | thread-id / x-codex-turn-metadata（0.147.0） | responses wire `input[].id`：`msg_`/`fco_` 由 codex 自铸（uuidv7，跨轮且跨 resume 稳定——实测），`rs_`/`fc_` 由 provider 签发——逐元素均稳定；bili 历史改写 id（#242/#1474）已修（provider/client id 现逐字透传） | `src/identity-codex.ts`（mode 2 wire-native：对齐投影的全有全无提取，门 `responsesWireIds`） | 已接线（responses wire：提取稳定 host id → stage0 pin；#8279） |
