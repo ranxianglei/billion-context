@@ -1219,6 +1219,15 @@ export function recordEgressTurn(args: {
         ledger: EgressBlockLedgerInput | undefined;
         projected: EgressViewRow[];
     }) => void;
+    /** #9140: allow `deferTo` to buffer a `fold: true` batch (used by in-loop
+     *  `refreshFolded` to compose fold ops onto an already-pending deferred req
+     *  batch instead of bypassing `#8970` rollback). Default false keeps steady
+     *  prepare-time folds immediately committed. */
+    deferFold?: boolean;
+    /** #9140: optional rid floor above `store.egressStateMaxRid(sessionId)` when
+     *  diffing against an uncommitted deferred `prev` view whose pending I ops
+     *  already claimed higher rids. */
+    ridHighWater?: number;
 }): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
@@ -1320,10 +1329,11 @@ export function recordEgressTurn(args: {
     // #9021: the incremental-resend arm (#8966) re-records the session's OWN
     // ledger seed rows; like the compress fold it binds by rid alone with no
     // fork cutoff (the ack watermark lags a raw-client resend that never acks).
+    const ridHighWater = Math.max(store.egressStateMaxRid?.(sessionId) ?? 0, args.ridHighWater ?? 0);
     const matchCutoffRid = (args.fold === true || args.incrementalResend === true) ? undefined : (store.getEgressBaseRid?.(sessionId) ?? undefined);
     const ops = useDiff
-        ? diffEgressView(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { reanchor, matchCutoffRid })
-        : upsertEgressRows(prev, next, store.egressStateMaxRid?.(sessionId) ?? 0, { matchCutoffRid });
+        ? diffEgressView(prev, next, ridHighWater, { reanchor, matchCutoffRid })
+        : upsertEgressRows(prev, next, ridHighWater, { matchCutoffRid });
     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
     // anchor guard. A declared chain turn whose record diff would rewrite or
     // retire existing rows fails HERE — atomically, before any write, nothing
@@ -1429,7 +1439,7 @@ export function recordEgressTurn(args: {
     // view. The batch lands in the flow at res-done (the caller flushes it
     // from save()); an interrupted turn never lands, and a restart drops the
     // in-memory buffer with the process.
-    if (args.deferTo !== undefined && args.fold !== true) {
+    if (args.deferTo !== undefined && (args.fold !== true || args.deferFold === true)) {
         const projected = ops.length === 0 ? prev : egressReplay(prev, ops, sessionId);
         args.deferTo({ ops, baseSeq, nowMs, prev, ledger: args.blockLedger, projected });
         return projected;

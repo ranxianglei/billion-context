@@ -331,6 +331,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         anchorTag(): string | null {
             return lastBookedRid === null ? null : renderAnchorTag(lastBookedRid);
         },
+        /** #9140: true once mintEarly() has emitted a wire tag for a speculative
+         *  or early-booked res rid on this reply (guards in-loop fold booking
+         *  against advancing the rid frontier underneath an already-sent tag). */
+        hasEarlyMint(): boolean {
+            return earlyRid !== null;
+        },
         // #8970: terminal hook for stream pipes that never run the kernel loop
         // (raw proxy passthrough / JSONL strip / reasoning guard / zed NDJSON /
         // reset-after-success non-SSE / forged responses) — relay's outer
@@ -352,7 +358,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             const egressStore = getStore()?.egressOpLogStore?.();
             if (egressStore == null) { deferredSuppressed = true; return; }
             try {
-                appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger });
+                const flushed = appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger });
+                pending.onFlushed?.(flushed);
             } catch (err) {
                 // #9021 (rule 0): a corrupt ledger point at finalize time is
                 // critical req-row history — propagate it (mirrors the save()
@@ -544,6 +551,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     prev: pending.prev,
                                     ledger: pending.ledger,
                                 });
+                                pending.onFlushed?.(view);
                             } catch (flushErr) {
                                 // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode
                                 // failure=failure): a failed deferred REQ flush is a real

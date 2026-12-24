@@ -346,6 +346,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         judgeBaseline,
         protocol: outbound,
         egressPendingHandle: preparedEgressHandle,
+        egressArmed,
+        egressRecordOk,
         responseExtraHeaders: responseHeaders,
         stream,
         compressInjected: injectTools,

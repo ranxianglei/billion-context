@@ -260,7 +260,7 @@ export interface LoopCtx {
      *  re-request reflects the compression the model just performed instead
      *  of the pre-compress view (stale view = model sees zero effect + a
      *  finished deliverable → wraps up and stops). */
-     refreshFolded?: (current: CoreMessage[]) => CoreMessage[] | Promise<CoreMessage[]>;
+     refreshFolded?: (current: CoreMessage[], opts?: { willReRequest?: boolean }) => CoreMessage[] | Promise<CoreMessage[]>;
     /** #564/#2627: producer-recorded ordering-separator slots for the CURRENT
      *  round's body, read fresh for each continuity check. Round 2+ bodies are
      *  built from the fold this loop just materialized, so their separators are
@@ -1710,13 +1710,14 @@ export async function* runCompressLoop(
                 // its refresh is a harmless identical-view re-fold. Falls back
                 // to the pre-compress view (previous behavior) if the host hook
                 // is absent or throws.
+                const willReRequest = proxyResults.length > 0 && realCalls === 0;
                 const absorbName = activeAbsorbToolName(ctx.session, ctx.config);
                 if (
                     ctx.refreshFolded &&
                     proxyResults.some((pr) => (pr.name === "compress" || pr.name === absorbName) && !proxyToolResultFailed(pr.result))
                 ) {
                     try {
-                        const refreshed = await ctx.refreshFolded(coreMessages);
+                        const refreshed = await ctx.refreshFolded(coreMessages, { willReRequest });
                         if (refreshed.length > 0) {
                             replaceMessages(coreMessages, refreshed);
                             // The fold has now materialized in a request the

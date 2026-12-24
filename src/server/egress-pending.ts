@@ -44,6 +44,11 @@ type EgressPendingBatch = {
     prev: EgressViewRow[];
     /** The block ledger input when the turn carries one (fold write path). */
     ledger: EgressBlockLedgerInput | undefined;
+    /** #9140: projected live view after applying `ops` onto `prev`. */
+    projected?: EgressViewRow[];
+    /** #9140: optional post-flush hook (e.g. syncing in-memory block carrierRids
+     *  only after `appendEgressTurnBatch` commits the deferred batch). */
+    onFlushed?: (view: EgressViewRow[]) => void;
 };
 
 export type EgressPendingTurn = EgressPendingBatch & {
@@ -117,10 +122,43 @@ export function migrateEgressPendingForRefold(sessionId: string, tailKey: string
             turn.nowMs = batch.nowMs;
             turn.prev = batch.prev;
             turn.ledger = batch.ledger;
+            turn.projected = batch.projected;
+            turn.onFlushed = batch.onFlushed;
             return turn;
         }
     }
     return undefined;
+}
+
+/** #9140: look up a live in-flight pending turn by handle without consuming it. */
+export function getEgressPending(handle: EgressPendingTurn | undefined): EgressPendingTurn | undefined {
+    if (handle === undefined) return undefined;
+    return pendingByHandle.get(handle);
+}
+
+/** #9140: compose an in-loop compress fold (`refreshFolded`) onto an
+ *  already-pending deferred turn IN PLACE. Refuses when `resRid !== null` so
+ *  an already-sent speculative `#8920` early-mint res tag can never collide
+ *  with new fold rids. */
+export function composeEgressPendingFold(
+    handle: EgressPendingTurn | undefined,
+    fold: {
+        foldOps: EgressOp[];
+        projected: EgressViewRow[];
+        ledger: EgressBlockLedgerInput | undefined;
+        nowMs: number;
+        onFlushed?: (view: EgressViewRow[]) => void;
+    },
+): boolean {
+    if (handle === undefined) return false;
+    const p = pendingByHandle.get(handle);
+    if (p === undefined || p.resRid !== null) return false;
+    p.ops = fold.foldOps.length > 0 ? [...p.ops, ...fold.foldOps] : p.ops;
+    p.projected = fold.projected;
+    p.ledger = fold.ledger;
+    p.nowMs = fold.nowMs;
+    if (fold.onFlushed !== undefined) p.onFlushed = fold.onFlushed;
+    return true;
 }
 
 /** save() (res done): take this turn's pending batch for flushing. The entry

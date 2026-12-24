@@ -1,5 +1,6 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
 import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
+import { bookRefreshFoldedEgress } from "./egress-lane-io.js";
 import { EgressInvariantFaultError, isEgressRecordingFault } from "../storage/egress-record.js";
 import { EgressFullTableLoadError } from "../storage/egress-state.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
@@ -2796,7 +2797,7 @@ async function forwardCapturedInner(
             // by each fold. The loop reads this through `ctx.separatorSlots` so the
             // continuity judge sees the same producer record prepare sees.
             let loopSeparatorSlots: readonly SeparatorSlot[] = [];
-            const refreshFolded = async (current: CoreMessage[]): Promise<CoreMessage[]> => {
+            const refreshFolded = async (current: CoreMessage[], refreshOpts?: { willReRequest?: boolean }): Promise<CoreMessage[]> => {
                 return withSessionLock(prepared.session, async () => {
                     // #422: mirror the prepare's fold with the post-compress state so
                     // the re-request shows the compression the model just performed.
@@ -2832,25 +2833,26 @@ async function forwardCapturedInner(
                     // threshold was being straddled (probe: cache-seam-probes).
                     const viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(prepared.session, turn.messages).tokens);
                     const records = current.filter((m) => typeof m.id === "string" && m.id.startsWith("acp_loop_"));
-                    // #9176: no host-side strip — the acp_summary anchor rides as the kernel emitted it.
-                    // The main serve leg no longer strips either, so the folded round-2 and the steady
-                    // path render the same bytes; nothing is dropped, so the #1548 byte-prefix concern
-                    // (strip dropping the only cross-turn carrier) is moot.
-                    const outBase = [...(viewed as BiliMessage[]), ...(records as BiliMessage[])] as BiliMessage[];
-                    const out = outBase;
-                    // [#1592] Mirror the steady path's per-wire post-processing EXACTLY:
-                    // the reasoning blank (#9176: the kernel's reasoning-blank node, fed
-                    // by prepared.reasoningBlank in the loopConfig above) already rode
-                    // with turn.messages, and — only on the Responses wire — the
-                    // run-ordering repair (#564). Applying the repair on
-                    // chat/anthropic/google round-2s injected acp_turn_sep_* user
-                    // messages and split assistant runs that the steady paths never
-                    // emit, so the folded re-request and the very next client turn
-                    // rendered one history with two different shapes and the byte prefix
-                    // broke mid-history on every fold.
-                    const dropped = out;
+                    // #9176: no host-side strip — the acp_summary anchor rides as the kernel emitted it,
+                    // and reasoning blanking already rode with turn.messages. Book and stamp the newly
+                    // created acp_summary_* carrier on the egress plane when a solo compress triggers
+                    // Round 2 (#9140) so Round 2 and Turn T+1 emit byte-identical leading tags.
+                    let servedBase: BiliMessage[] = viewed as BiliMessage[];
+                    if (refreshOpts?.willReRequest === true && prepared.pluginMode !== true) {
+                        const booked = bookRefreshFoldedEgress({
+                            session: prepared.session,
+                            foldBase: viewed as BiliMessage[],
+                            egressPendingHandle: prepared.egressPendingHandle,
+                            egressArmed: prepared.egressArmed,
+                            egressRecordOk: prepared.egressRecordOk,
+                            hasEarlyMint: reply?.hasEarlyMint() === true,
+                            log,
+                        });
+                        if (booked !== null) servedBase = booked;
+                    }
+                    const out = [...servedBase, ...(records as BiliMessage[])] as BiliMessage[];
                     if (prepared.protocol === "responses") {
-                        const ordered = repairResponsesAssistantOrdering(dropped, prepared.originalMessages);
+                        const ordered = repairResponsesAssistantOrdering(out, prepared.originalMessages);
                         // #564/#2627: the round-2+ body is built from THIS array, so
                         // re-minted separator positions must travel with it or the
                         // continuity judge reads a newly added marker as a mid-insertion.
@@ -2858,7 +2860,7 @@ async function forwardCapturedInner(
                         return ordered.messages;
                     }
                     loopSeparatorSlots = [];
-                    return dropped;
+                    return out;
                 });
             };
             // #1455: loop-originated upstream responses (re-request/retries) are NOT covered by the outer tee above — they were invisible to ACP_DUMP_SSE until now.
