@@ -288,7 +288,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body ——
-    const rebuilt = adapter.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, laneState });
+    const rebuilt = adapter.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState });
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
     if (adapter.clampPath) {
         const path = adapter.clampPath(parsed);

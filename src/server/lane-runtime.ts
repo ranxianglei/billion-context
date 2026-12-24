@@ -66,6 +66,7 @@ export interface ToWireArgs {
     opts: ProxyOptions;
     config: Config;
     upstreamOrigin: string;
+    log: (level: string, msg: string) => void;
     /**
      * Protocol-specific state produced by `toCore` and handed back to
      * `toWire` (the responses lane carries its full projection + original

@@ -8,6 +8,7 @@ import { ABSORB_TOOL_NAME, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool } from "./inject.js";
 import { keepResponseId, renderNone as knobRenderNone } from "../knobs.js";
 import { retrieveToolName } from "../store.js";
+import { strippedResponseIdWarning } from "../util.js";
 import type { BuildToolsArgs, DecideSideBodyArgs, LanePreparedExtra, ToWireArgs, WireLaneAdapter } from "./lane-runtime.js";
 
 /**
@@ -79,7 +80,11 @@ export const responsesLaneAdapter: WireLaneAdapter = {
         }
         const body: Record<string, unknown> = { ...src, input: rebuiltInput };
         if (a.tools !== undefined) body.tools = a.tools;
-        if (!keepResponseId()) delete body.previous_response_id;
+        if (!keepResponseId()) {
+            const chainWarn = strippedResponseIdWarning(body.previous_response_id);
+            if (chainWarn) a.log("warn", `[${a.session.id}] ${chainWarn}`);
+            delete body.previous_response_id;
+        }
         delete body.instructions;
         return body;
     },
