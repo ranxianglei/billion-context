@@ -7,7 +7,7 @@ import type {CompressReasoningConfig} from "../reasoning-drop.js";
 import {resolveAbsorbSettings} from "../compress-settings.js";
 import {effectivePromptCacheRouting, resolveCompressProtocol, type CompressSettings, type ProxyOptions} from "../config.js";
 import {currentCalibrationFactor, strippedResponseIdWarning} from "../util.js";
-import {computeReasoningBlankConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageReserveFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared} from "../server.js";
+import {computeReasoningBlankConfig, diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, imageReserveFor, isAutoInjectedNotification, reapOrphansLogged, resolveKnownOutputCeiling, runNudgeDecision, usageGradeInputBaseline, warnResponsesReasoningPairs, type Prepared} from "../server.js";
 import {isSubagentPrompt} from "../session-title.js";
 import {collectSeparatorManifest, repairResponsesAssistantOrdering, type SeparatorSlot} from "./responses-ordering.js";
 import {withoutTurnSeparators} from "../turn-separator.js";
@@ -1253,7 +1253,7 @@ export function prepareResponsesCompact(
             return base;
         }
         const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
-        const processed = repairResponsesAssistantOrdering(stripKernelSummaries(viewed, turn.state), stampedMsgs).messages;
+        const processed = repairResponsesAssistantOrdering(viewed, stampedMsgs).messages; // #9176: no host-side strip
         let output = patchResponsesInput(projection, processed);
         if (typeof output === "string") {
             session.state = prevState;

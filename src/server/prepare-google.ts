@@ -8,7 +8,7 @@ import {MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPi
 import {featureEnabled} from "../rollout.js";
 import {pluginAgentHeader, reconcilePluginFoldCallIds} from "../plugin.js";
 import {currentCalibrationFactor} from "../util.js";
-import {effectiveTokenCount, imageReserveFor, resolveKnownOutputCeiling, runNudgeDecision, stripKernelSummaries, usageGradeInputBaseline, type Prepared} from "../server.js";
+import {effectiveTokenCount, imageReserveFor, resolveKnownOutputCeiling, runNudgeDecision, usageGradeInputBaseline, type Prepared} from "../server.js";
 import {buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig} from "../nudge-decide.js";
 import {reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode} from "../fold-reconcile.js";
 import {maybeSnapshotView} from "./snapshot-render.js";
@@ -657,7 +657,7 @@ export function prepareGoogleCountTokens(
         // serve. No-op when the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
-        const stripped = stripKernelSummaries(turn.messages, turn.state);
+        const stripped = turn.messages; // #9176: no host-side strip (matches the main lane)
         const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(stripped as BiliMessage[], { model }) };
         delete (rebuilt as Record<string, unknown>).prompt_cache_key; // #9114: pck parity with the main lane
         log("info", `[${sessionId}] countTokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);

@@ -80,7 +80,7 @@ import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
-import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
+import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 import { prependAcpTagToWire, appendAnchorToWire } from "./acp-tag-wire.js";
 
 /** Retry the same input when the provider proved only its output reservation overflows. */
@@ -2832,11 +2832,11 @@ async function forwardCapturedInner(
                     // threshold was being straddled (probe: cache-seam-probes).
                     const viewed = applyAbsorbView(turn.messages, turn.state, loopConfig, effectiveTokenCount(prepared.session, turn.messages).tokens);
                     const records = current.filter((m) => typeof m.id === "string" && m.id.startsWith("acp_loop_"));
-                    // #1548: strip only when the compress call rides INBOUND history (client persists
-                    // it). Ephemeral acp_loop_* pairs are never re-sent by proxy-mode clients; stripping
-                    // against them drops the only cross-turn summary carrier and breaks the byte-prefix
-                    // at the fold anchor (post-fold cache floor reset to the stable head).
-                    const outBase = [...stripKernelSummaries(viewed as BiliMessage[], turn.state), ...(records as BiliMessage[])] as BiliMessage[];
+                    // #9176: no host-side strip — the acp_summary anchor rides as the kernel emitted it.
+                    // The main serve leg no longer strips either, so the folded round-2 and the steady
+                    // path render the same bytes; nothing is dropped, so the #1548 byte-prefix concern
+                    // (strip dropping the only cross-turn carrier) is moot.
+                    const outBase = [...(viewed as BiliMessage[]), ...(records as BiliMessage[])] as BiliMessage[];
                     const out = outBase;
                     // [#1592] Mirror the steady path's per-wire post-processing EXACTLY:
                     // the reasoning blank (#9176: the kernel's reasoning-blank node, fed

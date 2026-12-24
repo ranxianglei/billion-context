@@ -3458,7 +3458,9 @@ export function prepareCountTokens(
         // the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
-        const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
+        // #9176: no host-side strip — count what the main lane actually forwards (it no longer strips),
+        // so the returned count matches the forwarded bytes.
+        const stripped = turn.messages as BiliMessage[];
         const rebuiltMessages = coreToAnthropic(stripped, clientCacheControlsFromSidecars(stripped));
         log("info", `[${sessionId}] count_tokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);
         const rebuilt: AnthropicRequestBody = { ...parsed, messages: rebuiltMessages };
