@@ -48,7 +48,7 @@ import { log as loggerLog } from "../logger.js";
 import { rekeyWindowCores } from "./fastpath.js";
 import { stripRawStage } from "../marker/engine.js";
 import type { WireProtocol } from "../util.js";
-import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
+import { EgressFullTableLoadError, EgressStateCorruptError, type EgressViewRow } from "../storage/egress-state.js";
 
 /** Below this many wire bytes the full parse is cheap enough that the probe
  *  is not worth running (matches the pf-lane floor). */
@@ -686,6 +686,11 @@ export interface IncrAssembledView {
     readonly tailArray: unknown[];
     readonly tailCount: number;
     readonly seedCount: number;
+    /** #9214: set when this view was assembled from an Anthropic threads-continue
+     *  delta (seed = the whole ledger, tail = the client delta). The lanes use
+     *  this to render the outbound `thread` field; the ACP resend arm leaves it
+     *  undefined. */
+    readonly threads?: boolean;
 }
 
 /**
@@ -946,6 +951,7 @@ function assembleThreadsView(opts: {
         tailArray: threads.deltaMessages as unknown[],
         tailCount: threads.deltaMessages.length,
         seedCount: seed.length,
+        threads: true,
     };
 }
 
@@ -1007,6 +1013,14 @@ export function tryAssembleIncrView(opts: {
     // anchor / staleness / empty-ledger guards entirely and assembles directly.
     // An empty ledger seeds to [] (bootstrap), which assembleThreadsView handles.
     if (incrHit.threads !== undefined) {
+        // #9214 (M2): a continue against an empty ledger means bili lost the
+        // thread history (egress/reset, plane enabled mid-session, corrupt
+        // ledger). Fail loud instead of a delta-only CREATE that would truncate
+        // the upstream thread. Eg-mode only — the inbound detection is
+        // plane-gated, so this never runs in passthrough mode.
+        if (st.egressStateView(sessionId).length === 0) {
+            throw new EgressStateCorruptError(sessionId, "threads continue against an empty ledger — the thread history bili should hold is gone; refusing a delta-only create that would truncate the upstream thread (was egress/reset called, or the egress plane enabled mid-session?)");
+        }
         return assembleThreadsView({ hit: incrHit, st, sessionId, log });
     }
     // #9006 W1 bootstrap guard: an EMPTY ledger means there is no prior turn to

@@ -1065,6 +1065,7 @@ async function handleRequest(
         // machinery as an ACP resend. A threads-CREATE is the full history and
         // falls through to the normal full parse (no hit).
         if (
+            egressPlaneGateOn() &&
             protocol !== null && protocol === "anthropic" && !bodyParseDeferred &&
             parsed !== null && isThreadsBody(parsed) &&
             (parsed as { thread?: { type?: string } }).thread?.type === "continue"

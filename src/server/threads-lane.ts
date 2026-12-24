@@ -15,6 +15,10 @@
 // Thread tail bookkeeping (recordThreadTail/readThreadTail/resetThreadTailTracking)
 // lives in thread-tracking.ts and is unchanged.
 
+import { getStore } from "../persist.js";
+import type { Session } from "../session.js";
+import { readThreadTail } from "./thread-tracking.js";
+
 /** Does this request body carry an anthropic Threads `thread` field? */
 export function isThreadsBody(parsed: unknown): boolean {
     const thread = (parsed as { thread?: unknown } | null)?.thread;
@@ -41,3 +45,41 @@ export function threadsBetaToDecline(parsed: unknown, betaHeader: string | strin
 // cleared by the egress commit seam (handoff-response.ts) after a successful
 // CREATE turn lands.
 export const THREADS_REANCHOR_KEY = "threads:reanchorPending";
+
+// ---------------------------------------------------------------------------
+// #9214 outbound relay decision — the OUTBOUND half of the threads protocol.
+//
+// The ledger (egress_flow) is the single source of truth and the inbound side
+// already assembled the client delta onto it (egress-incremental.ts). What is
+// left here is the outbound question: what `thread` field do we render for the
+// upstream? The rule the owner set: a pure append (only I rows) is a CONTINUE
+// that references the tail the upstream last confirmed; anything else (a fold
+// re-anchored the ledger, or we never saw a tail) is a CREATE that re-uploads
+// the full view. The decision is pure (reads only) — the fold flag is cleared
+// later, at the res-done commit, by whoever owns the pending batch.
+// ---------------------------------------------------------------------------
+
+export interface ThreadsRelayDecision {
+    /** What `thread` field to render upstream. */
+    mode: "create" | "continue";
+    /** For a continue: the upstream message id to reference (the recorded tail). */
+    previousMessageId?: string;
+    /** True when this turn forces a CREATE because a fold re-anchor is pending
+     *  (the res-done commit must clear THREADS_REANCHOR_KEY once the forward lands). */
+    reanchored: boolean;
+}
+
+export function resolveThreadsRelay(session: Session, parsed: unknown): ThreadsRelayDecision | undefined {
+    if (!isThreadsBody(parsed)) return undefined;
+    const threadType = (parsed as { thread?: { type?: string } }).thread?.type;
+    // A client CREATE always re-uploads the full history; nothing to re-anchor.
+    if (threadType === "create") return { mode: "create", reanchored: false };
+    // A continue: re-anchor (CREATE) when a fold is pending or we never saw the
+    // upstream tail; otherwise CONTINUE referencing the recorded tail.
+    const foldPending = getStore()?.getSessionExt(session.id, THREADS_REANCHOR_KEY) === true;
+    const tailRef = readThreadTail(session)?.tail;
+    if (!foldPending && tailRef !== undefined) {
+        return { mode: "continue", previousMessageId: tailRef, reanchored: false };
+    }
+    return { mode: "create", reanchored: foldPending };
+}

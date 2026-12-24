@@ -101,6 +101,15 @@ export interface ToWireArgs {
      * orchestrator; the other lanes leave it undefined.
      */
     laneState?: unknown;
+    /**
+     * #9214: the outbound threads-relay decision for THIS turn (anthropic
+     * adapter only). When present the adapter renders the `thread` field:
+     * a `continue` references the recorded upstream tail and sends only the
+     * delta (core.slice(tailFrom)); a `create` re-uploads the full view.
+     * Undefined for every non-threads turn (the client's own `thread` field,
+     * if any, rides through `...parsed` untouched).
+     */
+    threads?: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number };
 }
 
 /** Protocol-specific tool construction (the tool OBJECTS differ per wire). */
