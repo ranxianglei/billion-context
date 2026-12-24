@@ -249,7 +249,10 @@ export function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
-        return `${element}\u0000${shape}\u0000ct:${contentType}`;
+        // #9138: include message.role so user/assistant/system rows sharing an
+        // element key (e.g. idless "" or when swapBaseView omits res rows) never
+        // collide across roles in arrival-order structural pairing.
+        return `${element}\u0000${message.role}\u0000${shape}\u0000ct:${contentType}`;
     });
 }
 
