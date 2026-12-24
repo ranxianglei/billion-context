@@ -50,10 +50,6 @@ import type { WireLaneAdapter, LaneArgs, LanePreparedExtra, LaneCacheState } fro
 export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Prepared> {
     const { parsed: parsedIn, opts, core, config, prompts, surface, log, session, pluginMode, internalFallback, nativeWindow, model, stream, visibilityMarkers, upstreamOrigin, req, decide, isReprepare, incrHit } = a;
     const sessionId = session.id;
-    // anthropic's auto-mode classifier / Threads / global-scope passthroughs
-    // short-circuit the whole spine before any msgid/marker handling (#9174).
-    const pre = adapter.preSpine?.(a);
-    if (pre !== undefined) return pre;
     // #8970/#6525: read + strip the client's msgid carriers before anything can
     // reach the real upstream; pin behind the rollout gate (shared contract).
     let parsed = parsedIn as Record<string, unknown>;
@@ -61,6 +57,13 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     let incomingMsgSeqs = parsed[MSG_SEQS_BODY_FIELD];
     delete parsed[MSG_IDS_BODY_FIELD];
     delete parsed[MSG_SEQS_BODY_FIELD];
+    // anthropic's auto-mode classifier / Threads / global-scope passthroughs
+    // short-circuit the whole spine. They run AFTER the msgid strip so the
+    // byte-forwarded body never carries bili-namespaced fields (matching the
+    // original prepare-anthropic ordering, where the strip precedes the
+    // passthroughs), and rewriteInboundThreadContinue mutates the stripped body.
+    const pre = adapter.preSpine?.(a);
+    if (pre !== undefined) return pre;
     let inboundMessageCount = adapter.inboundMessageCount(parsed);
     let clientSystem = "";
     let sysNotes: string[] = [];
