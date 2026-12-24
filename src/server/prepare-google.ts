@@ -14,7 +14,8 @@ import { recordNudgeObservation } from "../context-analysis.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
-import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { epochConfirmPending, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { carriesV1ClientCompactionSummary } from "../v1internal.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
@@ -378,6 +379,25 @@ export async function prepareGoogle(
                     if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
                     recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
                     log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
+                    markNativeCompactionBoundary(session);
+                    reconcileNativeCompactionBoundary(session);
+                }
+            }
+        }
+        if (!isTitleGen && (session.state.blocks.some((b) => b.active) || epochConfirmPending(session))) {
+            const checkpointSummary = carriesV1ClientCompactionSummary(msgs);
+            const armedAt = typeof session.metadata.v1ClientCheckpointArmedAt === "number" ? session.metadata.v1ClientCheckpointArmedAt : undefined;
+            const armed = armedAt !== undefined && Date.now() - armedAt < 15 * 60_000;
+            if (checkpointSummary || armed) {
+                const coveredBeforeV1Compact = coveredRealHistoryIds(session.state.blocks);
+                const v1Gap = foldCoverage(coveredBeforeV1Compact, msgs.map((m) => m.id));
+                const v1Missing = v1Gap ? v1Gap.expected - v1Gap.matched : 0;
+                const decimated = v1Gap !== null && v1Missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && v1Missing * 2 >= v1Gap.expected;
+                if (decimated || (epochConfirmPending(session) && checkpointSummary)) {
+                    delete session.metadata.v1ClientCheckpointArmedAt;
+                    const detail = v1Gap ? `${v1Gap.matched}/${v1Gap.expected} covered id(s) retained` : "epoch confirm pending";
+                    recordConflict(session, "native-compaction", `v1internal client checkpoint landed (${detail}); ACP state rebased onto fresh epoch`);
+                    log("info", `[${sessionId}] [v1internal] client checkpoint landed (${detail}) — rebasing ACP state onto fresh epoch`);
                     markNativeCompactionBoundary(session);
                     reconcileNativeCompactionBoundary(session);
                 }
