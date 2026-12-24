@@ -160,6 +160,12 @@ test("#9214 bootstrap sequence: create bootstraps the ledger, a delta-only conti
         const r1 = await post(h, body({ type: "create" }, "thread-e2e", [
             { role: "user", content: "hello" },
             { role: "assistant", content: "hi there" },
+            { role: "user", content: "q1" },
+            { role: "assistant", content: "a1" },
+            { role: "user", content: "q2" },
+            { role: "assistant", content: "a2" },
+            { role: "user", content: "q3" },
+            { role: "assistant", content: "a3" },
         ]));
         const r1body = await r1.text();
         assert.equal(r1.status, 200, r1body);
@@ -183,8 +189,13 @@ test("#9214 bootstrap sequence: create bootstraps the ledger, a delta-only conti
         assert.equal(thread?.previous_message_id, "msg_fixture",
             "the continue references the tail recorded on T1's response, not the client's stale id");
         const t2msgs = t2.messages as unknown[];
+        // 8-msg T1 history: a broken tail slice would send all 9, not 1.
         assert.ok(t2msgs.length <= 3,
             `T2 outbound carries the delta (+ at most a nudge), not the full re-uploaded history; got ${t2msgs.length} messages`);
+        // The delta must actually be PRESENT — a mis-slice yielding empty messages would
+        // pass a length-only check. The T2 delta is the single user "next question".
+        assert.ok(t2msgs.some((m) => JSON.stringify(m).includes("next question")),
+            `T2 outbound must carry the client's delta message; got ${JSON.stringify(t2msgs)}`);
     } finally {
         await h.close();
     }

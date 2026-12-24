@@ -902,10 +902,9 @@ export function assembleIncrementalView(opts: {
  *  cleanly; the only structural difference is the seed source (whole ledger vs
  *  ledger-prefix-up-to-anchor) and the absence of anchor validation.
  *
- *  An EMPTY ledger seeds to [] (a cold-start / forked-child continue): the
- *  assembled core is then just the delta, which the record leg bootstraps — the
- *  same bootstrap ruling as the anchor path's empty-ledger guard, reached here
- *  without the anchor machinery. */
+ *  An EMPTY ledger never reaches here — the M2 guard in tryAssembleIncrView rejects
+ *  it (a continue with no thread history fails loud); a CORRUPT ledger throws below.
+ *  So the seed is always the full, rebuildable ledger — never a silent []. */
 function assembleThreadsView(opts: {
     readonly hit: IncrProbeHit;
     readonly st: EgressOpLogStore;
@@ -925,7 +924,14 @@ function assembleThreadsView(opts: {
         if (err instanceof EgressFullTableLoadError) throw err;
         throw err;
     }
-    const seed = rebuildCoreFromLog(view) ?? [];
+    // rule 0: a CORRUPT-but-nonempty ledger must not silently degrade to an empty
+    // seed — the kernel would then run tail-only and lose the conversation context.
+    // The M2 guard in tryAssembleIncrView rejects an EMPTY ledger; this catches the
+    // corrupt one (rebuildCoreFromLog returns null when any row is unparseable).
+    const seed = rebuildCoreFromLog(view);
+    if (seed === null) {
+        throw new IncrementalResendError("threads view: the egress ledger did not rebuild into a usable seed — refusing to assemble on a corrupt base");
+    }
     const conv = convertTail(hit.protocol, threads.deltaMessages as unknown[]);
     if (conv === null) {
         throw new IncrementalResendError("threads view: the delta tail did not convert into usable core messages");
@@ -1011,7 +1017,8 @@ export function tryAssembleIncrView(opts: {
     // #9214: a Claude Code threads CONTINUE carries no <bili-anchor>. Its tail is
     // the client's delta and its seed is the ENTIRE ledger, so it bypasses the
     // anchor / staleness / empty-ledger guards entirely and assembles directly.
-    // An empty ledger seeds to [] (bootstrap), which assembleThreadsView handles.
+    // An empty ledger is rejected by the M2 guard below; a corrupt one throws in
+    // assembleThreadsView (rule 0 — never a silent empty seed).
     if (incrHit.threads !== undefined) {
         // #9214 (M2): a continue against an empty ledger means bili lost the
         // thread history (egress/reset, plane enabled mid-session, corrupt

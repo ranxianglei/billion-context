@@ -271,13 +271,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         }
         // #9214: a fold re-anchor forces CREATE; defer the flag clear to the
         // res-done commit (the pending handle carries the intent so a failed
-        // forward leaves the flag set and the retry re-CREATEs the thread).
-        if (threadsReanchor) {
-            if (preparedEgressHandle !== undefined) {
-                preparedEgressHandle.threadsReanchorClear = true;
-            } else {
-                getStore()?.setSessionExt(sessionId, THREADS_REANCHOR_KEY, false);
-            }
+        // forward leaves the flag set and the retry re-CREATEs the thread). No
+        // else branch: on a relay turn the record leg always defers, so a pending
+        // handle is always present; were it ever not, leaving the flag set is the
+        // safe direction — the next continue re-CREATEs instead of CONTINUEing stale.
+        if (threadsReanchor && preparedEgressHandle !== undefined) {
+            preparedEgressHandle.threadsReanchorClear = true;
         }
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
         if (egIncremental && serveSource !== null) processedMessages = serveSource;

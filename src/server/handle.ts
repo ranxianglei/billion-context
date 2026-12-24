@@ -4113,7 +4113,7 @@ async function handleRequest(
                     requireNudge: preparedCs?.requireNudge === true,
                     requireRecommendation: preparedCs?.requireRecommendation === true,
                     postComPressTail: preparedCs?.postComPressTail === true,
-                    modelRound: !countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane,
+                    modelRound: !countTokens && !responsesCompact && !prepared.codexForge,
                 });
                 // #6522: an ACTUAL injection re-opens the uncovered-history note
                 // latch (postCompressTail, src/stream.ts). A fresh nudge is a new
@@ -4132,7 +4132,7 @@ async function handleRequest(
                 // A locally-served codex compaction forge never reaches an
                 // upstream: preflight would burn summarization rounds for a
                 // reply that is already forged (#3008 prompt form).
-                if (!countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane) {
+                if (!countTokens && !responsesCompact && !prepared.codexForge) {
                     const outcome = await preflightCompressIfNeeded(
                         prepared,
                         runPrepare,
