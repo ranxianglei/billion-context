@@ -1,0 +1,202 @@
+/**
+ * [#9214] threads relay rendering — end-to-end through the REAL proxy.
+ *
+ * The lane-level tests (threads-relay-9214.test.ts) pin ledgerPureAppend + the
+ * record leg, and issue2701-threads-continue.test.ts pins tail recording on a
+ * create turn. Neither drives the full request path, so the runLane decision
+ * wiring (readThreadTail → reAnchor → threadsOutbound → toWire thread-field
+ * patch) was untested. These two e2e rows close that gap:
+ *
+ *   1. bootstrap sequence: T1 create (full history) bootstraps the ledger;
+ *      T2 continue (delta only) assembles base+delta, the record leg is a pure
+ *      append, and the tail recorded on T1 makes T2 a CONTINUE — the outbound
+ *      carries thread:{type:"continue", previous_message_id:<T1 response id>}
+ *      and ONLY the delta. This is the deadlock the dual review found: before
+ *      the tail-recording fix every turn was a CREATE.
+ *   2. plane off: with the egress plane off there is no ledger to re-anchor to,
+ *      so a continue passes the client's own thread field through verbatim
+ *      (toWire ...src) instead of emitting CREATE + delta-only, which would
+ *      silently truncate the client's upstream thread.
+ */
+
+import assert from "node:assert/strict";
+import http from "node:http";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+
+const root = mkdtempSync(join(tmpdir(), "bili-threads-relay-e2e-"));
+process.env.XDG_STATE_HOME = join(root, "state");
+process.env.XDG_CACHE_HOME = join(root, "cache");
+process.env.XDG_DATA_HOME = join(root, "data");
+process.env.XDG_CONFIG_HOME = join(root, "config");
+
+const { defaultConfig } = await import("acp-kernel");
+const { startServer } = await import("../src/server.ts");
+type ProxyOptions = import("../src/config.ts").ProxyOptions;
+const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
+const { _resetSessionsForTest } = await import("../src/session.ts");
+
+after(() => {
+    delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    rmSync(root, { recursive: true, force: true });
+});
+
+function anthropicSse(id: string): string {
+    const block = (event: string, data: Record<string, unknown>): string =>
+        `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    return (
+        block("message_start", { type: "message_start", message: { id, role: "assistant", usage: { input_tokens: 10 } } }) +
+        block("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+        block("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } }) +
+        block("content_block_stop", { type: "content_block_stop", index: 0 }) +
+        block("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } }) +
+        block("message_stop", { type: "message_stop" })
+    );
+}
+
+interface Harness {
+    proxyPort: number;
+    upstreamPort: number;
+    forwarded: Record<string, unknown>[];
+    close(): Promise<void>;
+}
+
+async function startHarness(): Promise<Harness> {
+    const forwarded: Record<string, unknown>[] = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            forwarded.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            res.end(anthropicSse("msg_fixture"));
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+
+    _resetSessionsForTest();
+    // A LIVE store (dir + enabled) is required: egressOpLogStore() returns null
+    // without a running sidecar (replicasAvailable), and the egress seam — the
+    // whole relay — is gated on it. {enabled:false} would silently fall back to
+    // verbatim passthrough and the relay path would never run.
+    _setStoreForTest(new SessionStore({ dir: join(root, "sessions-" + Math.random().toString(36).slice(2, 10)), enabled: true, debounceMs: 5 }));
+    setRegistryForTest({});
+    const routes: ProxyOptions["routes"] = {
+        [`http://127.0.0.1:${upstreamPort}`]: { models: { "claude-test": { context: 100_000 } } },
+    };
+    const proxy = await startServer({
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1",
+        routes,
+        modelContextLimit: 100_000,
+        kernelConfig: defaultConfig(100_000),
+        compress: { injectTool: true, injectNudge: true },
+        promptCache: { routing: "auto" },
+        log: false,
+        sessionHeader: "x-acp-session",
+        debug: false,
+        passthrough: false,
+        autoUpdate: false,
+        mitm: { enabled: false, domains: [] },
+        compat: { roles: {} }, streamErrorShape: "protocol", passthroughSource: null, autoRestartOnUpdate: false, updateTag: "latest", advisoryCheck: false, releaseNotesCheck: false,
+    });
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    return {
+        proxyPort,
+        upstreamPort,
+        forwarded,
+        close: async () => {
+            proxy.close();
+            proxy.closeIdleConnections?.();
+            await once(proxy, "close");
+            await new Promise<void>((resolve) => upstream.close(() => resolve()));
+        },
+    };
+}
+
+function post(h: Harness, body: Record<string, unknown>): Promise<Response> {
+    return fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+    });
+}
+
+function body(thread: Record<string, unknown> | undefined, promptCacheKey: string, messages: unknown[]): Record<string, unknown> {
+    return {
+        model: "claude-test",
+        max_tokens: 1024,
+        stream: true,
+        system: "You are a test assistant.",
+        prompt_cache_key: promptCacheKey,
+        ...(thread ? { thread } : {}),
+        messages,
+    };
+}
+
+test("#9214 bootstrap sequence: create bootstraps the ledger, a delta-only continue is rendered as CONTINUE from the recorded tail", async () => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    const h = await startHarness();
+    try {
+        // T1 — create: full history, bootstraps the ledger (no base yet).
+        const r1 = await post(h, body({ type: "create" }, "thread-e2e", [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: "hi there" },
+        ]));
+        const r1body = await r1.text();
+        assert.equal(r1.status, 200, r1body);
+        assert.equal(h.forwarded.length, 1);
+        assert.equal((h.forwarded[0]!.thread as { type?: string } | undefined)?.type, "create",
+            "T1 create re-anchors upstream to the full history");
+
+        // T2 — continue: delta only. The ledger holds T1's full history, so the
+        // relay assembles base+delta, records a pure append, and the tail
+        // recorded on T1 (msg_fixture) makes this a CONTINUE — not a re-create.
+        const r2 = await post(h, body({ type: "continue", previous_message_id: "stale-client-id" }, "thread-e2e", [
+            { role: "user", content: "next question" },
+        ]));
+        const r2body = await r2.text();
+        assert.equal(r2.status, 200, r2body);
+        assert.equal(h.forwarded.length, 2);
+        const t2 = h.forwarded[1]!;
+        const thread = t2.thread as { type?: string; previous_message_id?: string } | undefined;
+        assert.equal(thread?.type, "continue",
+            `T2 delta-only continue must render as CONTINUE (was CREATE — the deadlock). got ${JSON.stringify(thread)}`);
+        assert.equal(thread?.previous_message_id, "msg_fixture",
+            "the continue references the tail recorded on T1's response, not the client's stale id");
+        const t2msgs = t2.messages as unknown[];
+        assert.ok(t2msgs.length <= 3,
+            `T2 outbound carries the delta (+ at most a nudge), not the full re-uploaded history; got ${t2msgs.length} messages`);
+    } finally {
+        await h.close();
+    }
+});
+
+test("#9214 plane off: a continue passes the client's own thread field through verbatim (no CREATE + delta-only truncation)", async () => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    const h = await startHarness();
+    try {
+        const clientThread = { type: "continue", previous_message_id: "msg_client_tail" };
+        const r = await post(h, body(clientThread, "thread-plane-off", [
+            { role: "user", content: "hello" },
+            { role: "assistant", content: "hi" },
+            { role: "user", content: "next" },
+        ]));
+        const rbody = await r.text();
+        assert.equal(r.status, 200, rbody);
+        assert.equal(h.forwarded.length, 1);
+        const thread = h.forwarded[0]!.thread as { type?: string; previous_message_id?: string } | undefined;
+        assert.deepEqual(thread, clientThread,
+            "plane off leaves the client's thread field intact (verbatim passthrough) — never CREATE + delta-only");
+    } finally {
+        await h.close();
+    }
+});

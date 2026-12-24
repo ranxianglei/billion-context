@@ -202,6 +202,15 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                             msgs = [...baseCore, ...msgs];
                             originalMessages = msgs;
                             threadsBaseLen = baseCore.length;
+                            // [#9214] Route the kernel through the INCREMENTAL pass (#9160):
+                            // the ledger seed (base) is authoritative bytes the kernel must not
+                            // reprocess; the decision nodes judge on the whole view (ledgerView =
+                            // base+delta) while the transform nodes run on the fresh delta only.
+                            // The kernel then OUTPUTS the tail, so the record leg appends just the
+                            // delta — recording the whole view here would re-write the base's rids
+                            // and trip the full-duplicate guard (egress is incremental by default).
+                            egressSwapApplied = true;
+                            egTailFrom = baseCore.length;
                         }
                     }
                 } else if (egressArmed && egressAuth.swappedCore !== null) {
@@ -285,7 +294,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: outboundSystem ?? clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
+                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined || threadsBaseLen >= 0, conversation: withoutTurnSeparators(egressMessages), systemText: outboundSystem ?? clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
                 egressRecordOk = recorded !== null;
             }
         }
