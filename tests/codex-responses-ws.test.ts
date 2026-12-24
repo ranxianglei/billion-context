@@ -30,9 +30,9 @@ const user = (text: string): Item => ({ type: "message", role: "user", content: 
 // headers (no plugin marker), and every request is a full `response.create`
 // replay — a `generate: false` probe with empty input first, then one
 // full-history frame per turn. Codex never sends previous_response_id.
-async function fixture() {
+async function fixture(store = new SessionStore({ enabled: false })) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-codex-ws-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(store);
     setRegistryForTest({});
     const rows: Array<{ request: Item; headers: http.IncomingHttpHeaders }> = [];
     const upstreamConnections: http.IncomingHttpHeaders[] = [];
@@ -48,7 +48,7 @@ async function fixture() {
         rows.push({ request, headers: req.headers });
         const id = `resp_codex_${++serial}`;
         const send = (type: string, fields: Item): void => peer.send(JSON.stringify({ type, ...fields }));
-        if (Array.isArray(request.input) && request.input.length === 0) {
+        if (request.generate === false || (Array.isArray(request.input) && request.input.length === 0)) {
             // Probe: codex expects a terminal event, nothing more.
             send("response.created", { response: { id, status: "in_progress", output: [] } });
             send("response.completed", { response: { id, status: "completed", output: [], usage: { input_tokens: 0, output_tokens: 1, total_tokens: 1 } } });
@@ -108,7 +108,7 @@ async function fixture() {
     // terminal event before sending the real turn; the test must respect the
     // same ordering or the session correctly rejects it with response_in_progress.
     const probe = (client: WebSocket = peer): Promise<Item[]> => exchange(frame([], { generate: false }), client);
-    const turn = (input: Item[], client: WebSocket = peer): Promise<Item[]> => exchange(frame(input), client);
+    const turn = (input: Item[], client: WebSocket = peer, extra: Item = {}): Promise<Item[]> => exchange(frame(input, extra), client);
     const peer = await openPeer();
     peer.on("error", e => console.error("[TEST-CLIENT-ERR]", e.message));
     return { rows, upstreamConnections, sid, proxyOrigin, upstreamOrigin, proxy, peer, turn, probe, frame, openPeer,
@@ -126,6 +126,58 @@ const completed = (events: Item[]): Item => {
     assert.ok(event, JSON.stringify(events));
     return event.response as Item;
 };
+
+test("#8643: Codex WS prewarm with only developer context preserves the existing ledger", async (t) => {
+    for (const [key, value] of Object.entries({ BILI_ROLLOUT_EGRESS_PLANE: "1", BILI_STORAGE_UNIFIED: "full" })) {
+        const previous = process.env[key];
+        process.env[key] = value;
+        t.after(() => {
+            if (previous === undefined) delete process.env[key];
+            else process.env[key] = previous;
+        });
+    }
+    const store = new SessionStore({ dir: path.join(testHome, "egress-probe"), enabled: true });
+    const startup: string[] = [];
+    setLogCapture((_, message) => {
+        if (message.includes("[rollout] install")) startup.push(message);
+    });
+    t.after(() => setLogCapture(null));
+    const f = await fixture(store);
+    try {
+        assert.match(startup.join("\n"), /egressPlane=on\(gate\)/);
+        const st = store.egressOpLogStore();
+        assert.ok(st);
+        const first = completed(await f.turn([user("keep this message")]));
+        const before = st.egressStateView(f.sid);
+        assert.ok(before.some((row) => row.role === "user"));
+        const seq = st.egressStateMaxSeq(f.sid);
+        const next = await f.openPeer();
+        try {
+            completed(await f.turn([{ ...user("fresh instructions"), role: "developer" }], next, { generate: false }));
+            assert.equal(f.rows.at(-1)?.request.generate, false);
+            assert.equal(st.egressStateMaxSeq(f.sid), seq);
+            assert.deepEqual(st.egressStateView(f.sid), before);
+            // Without generate:false the upstream can still produce a reply.
+            // An appended assistant row is valid, retiring any prior row is not.
+            const probe = completed(await f.turn([], next));
+            const after = st.egressStateView(f.sid);
+            assert.deepEqual(after.slice(0, before.length), before);
+            assert.ok(after.slice(before.length).every((row) => row.role === "assistant"));
+            const afterSeq = st.egressStateMaxSeq(f.sid);
+            // #8751 records the first assistant reply at generation time.
+            // Replay the complete conversation on the fresh connection.
+            const replies = [first, probe].flatMap(r => (r.output as Item[]).filter(item => item.type === "message"));
+            completed(await f.turn([user("keep this message"), ...replies, user("resume")], next));
+            assert.ok(st.egressStateMaxSeq(f.sid) > afterSeq);
+            assert.ok(st.egressStateView(f.sid).some((row) => row.role === "user" && row.bytes.includes("resume")));
+        } finally {
+            next.terminate();
+        }
+    } finally {
+        await f.close();
+        await store.closeQuietlyAsync();
+    }
+});
 
 test("codex WS: prewarm probe plus full-replay turns ride the prefix lane through ACP", { timeout: 30000 }, async () => {
     const f = await fixture();

@@ -19,6 +19,7 @@ import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as
 import { dropWhitespaceResponsesMessageIndices, normalizeResponsesMessageItems, sanitizeResponsesInputIds, shrinkParallelMsgIds } from "../loop/adapter-responses.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
+import { currentFetchTransport } from "../fetch-transport.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { runStage0 } from "../snapshot/stage0.js";
 import { featureEnabled } from "../rollout.js";
@@ -495,7 +496,12 @@ export async function prepareResponses(
         // let the kernel eat client bytes on recorded-only turns). Compaction
         // turns and tiny-budget side requests stay record-exempt (as before).
         // Unreadable flow → hard fail (reject), never a silent legacy run.
-        const egressSide = isCompactionTrigger || egressTinyBudget(parsed);
+        // #8643: a Codex WS probe can carry developer context and still
+        // project to zero conversation rows. An empty diff would retire the ledger.
+        const wsAnchored = !pluginMode ? wsAnchoredPayload(req) : undefined;
+        const codexProbe = msgs.length === 0 && !pluginMode && !wsAnchored && !parsed.previous_response_id
+            && req.headers["x-bili-ws-lane"] === "codex-responses-ws" && currentFetchTransport() !== undefined;
+        const egressSide = isCompactionTrigger || egressTinyBudget(parsed) || codexProbe;
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
         // #9160: index into the swapped core where the fresh tail begins (-1 =
@@ -535,7 +541,6 @@ export async function prepareResponses(
                 }
             }
         }
-        const wsAnchored = !pluginMode ? wsAnchoredPayload(req) : undefined;
         let renderMsgs: BiliMessage[];
         if (wsAnchored) {
             const anchored = buildAnchoredView(session, msgs, wsAnchored.tailSig);
