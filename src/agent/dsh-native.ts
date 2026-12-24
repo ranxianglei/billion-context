@@ -58,7 +58,7 @@ import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, requestInstanceShutdown } fr
 import { isVersionNewer } from "../update.js";
 import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
-import { adminRelayEnabled, resolveResignSettings } from "../config.js";
+import { adminRelayEnabled, loadConfigFile, resolveResignSettings } from "../config.js";
 import { decodeRequestBody } from "../content-encoding.js";
 import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
@@ -217,17 +217,19 @@ export function shouldBootstrapNativeDsh(env: NodeJS.ProcessEnv): boolean {
  *  probe first (#983), stamp plugin headers, rewrite raw model URLs like
  *  spawn mode, and fall back to spawning when the attach target is dead
  *  (at startup, #983, or at runtime, #1130). */
-export function planNativeDsh(env: NodeJS.ProcessEnv): { mode: "off" | "attach" | "spawn" | "inline"; attachOrigin?: string } {
+export function planNativeDsh(env: NodeJS.ProcessEnv, fileInline: boolean | undefined = undefined): { mode: "off" | "attach" | "spawn" | "inline"; attachOrigin?: string } {
     if (env.BILLION_CONTEXT_PLUGIN === "0" || env.BILI_NATIVE_DSH === "0") return { mode: "off" };
     if (env.BILI_PROVIDER_REWRITES !== undefined) return { mode: "off" };
     // #3278 parity with the pi lane: BILI_DSH_INLINE=1 runs the compression
-    // pipeline IN-PROCESS (inline engine, no proxy process). An ANNOUNCED
-    // attach target still outranks it unless inline was asked for explicitly;
-    // an explicit 0/false keeps today's attach/spawn ladder.
+    // pipeline IN-PROCESS (inline engine, no proxy process). Same two-layer
+    // resolution as planNativePi/planNativeOpencode: env > config file
+    // (dsh.inline) > default (spawn/attach). An explicit 0/false in either
+    // layer keeps today's attach/spawn ladder; an ANNOUNCED attach target
+    // still outranks the DEFAULT posture, but not an explicit inline choice.
     const inlineEnv = env.BILI_DSH_INLINE?.trim().toLowerCase();
     const inlineOff = inlineEnv === "0" || inlineEnv === "false" || inlineEnv === "no" || inlineEnv === "off";
     const inlineOn = inlineEnv !== undefined && inlineEnv.length > 0 && !inlineOff;
-    if (inlineOn) return { mode: "inline" };
+    if (!inlineOff && (inlineOn || fileInline === true)) return { mode: "inline" };
     const attachOrigin = nativeAttachOrigin(env) ?? proxyEnvOrigin(env);
     if (attachOrigin !== undefined) return { mode: "attach", attachOrigin };
     return { mode: "spawn" };
@@ -2168,7 +2170,7 @@ async function maybeRecallBeforeSend(ctx: PluginContext, url: string, init: Requ
 }
 
 export async function apply(ctx: PluginContext): Promise<void> {
-    const plan = planNativeDsh(process.env);
+    const plan = planNativeDsh(process.env, loadConfigFile().dsh?.inline);
     if (plan.mode === "off") return;
     // A fresh activation decides the relay face from scratch (inline may have
     // been switched off by an env change between lifecycles).

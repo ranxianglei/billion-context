@@ -171,7 +171,7 @@ import { conflictRemediation } from "./conflict-watch.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins } from "./thirdparty-scan.js";
 
 export const LAUNCHER_DEFAULT_HOST = "127.0.0.1";
-export const LAUNCH_CLIENTS = ["pi", "codex", "claude", "omp", "opencode", "hermes", "dsh", "codebuddy", "qoder", "trae", "jcode", "kimi", "gemini", "iflow", "qwen", "mcode", "aider", "copilot", "amp", "crush", "zed", "goose", "antigravity", "kiro", "pi-test", "pi-inline", "opencode-inline"] as const;
+export const LAUNCH_CLIENTS = ["pi", "codex", "claude", "omp", "opencode", "hermes", "dsh", "codebuddy", "qoder", "trae", "jcode", "kimi", "gemini", "iflow", "qwen", "mcode", "aider", "copilot", "amp", "crush", "zed", "goose", "antigravity", "kiro", "pi-test", "pi-inline", "opencode-inline", "dsh-inline"] as const;
 export type ClientName = (typeof LAUNCH_CLIENTS)[number];
 type BaseClientName = "claude" | "codex" | "pi" | "omp" | "opencode" | "hermes" | "dsh" | "codebuddy" | "qoder" | "trae" | "jcode" | "kimi" | "gemini" | "iflow" | "qwen" | "mcode" | "aider" | "copilot" | "amp" | "crush" | "zed" | "goose" | "antigravity" | "kiro";
 
@@ -395,7 +395,7 @@ export function isLaunchClient(value: string): value is ClientName {
 }
 
 export function baseClientName(client: ClientName): BaseClientName {
-    return client === "pi-test" || client === "pi-inline" ? "pi" : client === "opencode-inline" ? "opencode" : client;
+    return client === "pi-test" || client === "pi-inline" ? "pi" : client === "opencode-inline" ? "opencode" : client === "dsh-inline" ? "dsh" : client;
 }
 
 /** `pi-test` injects `--no-extensions` so the billion-context-pi client extension doesn't double-compress alongside the proxy. */
@@ -7206,6 +7206,65 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
             });
         } catch (err) {
             console.error(`bili: failed to launch opencode-inline: ${err instanceof Error ? err.message : String(err)}`);
+            inlineCode = 1;
+        }
+        process.exit(inlineCode ?? 0);
+        return;
+    }
+    // `bili dsh-inline` (#9179/#8957): launch dsh on the IN-PROCESS engine —
+    // no proxy is spawned at all. BILI_DSH_INLINE outranks ambient attach envs
+    // in planNativeDsh, so the child's bili plugin arms inline mode by itself
+    // (the loopback engine serves the /__bili management face + the inline
+    // egress). The plugin must be loadable here: with no proxy there is no
+    // wire-mode fallback, so a missing plugin would silently run uncompressed.
+    // Plugin loading mirrors the proxy lane MINUS the settings.yaml URL rewrite
+    // (no proxy to route through): the resolvable shim + NODE_PATH, plus the
+    // --patch overlay when the target profile is not persistently installed.
+    if (params.client === "dsh-inline") {
+        const dshPlugin = selfDistFile("agent/dsh-native.js");
+        if (dshPlugin === undefined || !fs.existsSync(dshPlugin)) {
+            console.error(
+                "bili: dsh-inline needs the bili dsh plugin entry (dist/agent/dsh-native.js missing) — reinstall billion-context or run `bili plugin install dsh`.",
+            );
+            process.exit(2);
+            return;
+        }
+        // Clean slate for the child: a stale inherited BILLION_CONTEXT_PROXY
+        // would make planNativeDsh ATTACH instead of arming the in-process
+        // engine, and inherited proxy/MITM env has nothing to do inline (no
+        // TLS is terminated in this lane).
+        const inlineEnv = stripInheritedProxy(process.env);
+        delete inlineEnv.BILLION_CONTEXT_PROXY;
+        delete inlineEnv.BILI_MITM_HOSTS;
+        inlineEnv.BILI_DSH_INLINE = "1";
+        // Plugin resolvability + mount, same as the proxy lane minus the
+        // settings.yaml rewrite. The shim seeds <dshHome>/node_modules so the
+        // ESM walk-up from the profile resolves billion-context; NODE_PATH
+        // points dsh's CJS scanner at it. The --patch overlay mounts the
+        // bili-native entry only when the profile is not persistently
+        // installed (a persistent install already mounts it — a second entry
+        // would hard-fail dsh boot, #2360).
+        const dshHomeDir = resolveDshHome(process.env);
+        writeDshClientShim(dshHomeDir);
+        const dshNm = path.join(dshHomeDir, "node_modules");
+        const prevNodePath = inlineEnv.NODE_PATH;
+        inlineEnv.NODE_PATH = prevNodePath !== undefined && prevNodePath.length > 0 ? dshNm + path.delimiter + prevNodePath : dshNm;
+        let inlineArgs = params.clientArgs;
+        const targetProfile = dshProfileFromArgs(params.clientArgs);
+        if (!dshNativeInstalled(process.env, targetProfile)) {
+            const dshAcpPatch = writeDshAcpPatch(dshHomeDir, dshPluginEntry(dshHomeDir));
+            if (dshAcpPatch) inlineArgs = dshArgsWithPatch(inlineArgs, dshAcpPatch);
+        }
+        console.error("bili: dsh-inline — compression runs inside dsh (in-process engine); no proxy is started.");
+        const { command, prefixArgs } = resolveClientCommand("dsh", process.env, deps.platform ?? process.platform);
+        let inlineCode = 0;
+        try {
+            inlineCode = await runClient(command, [...prefixArgs, ...inlineArgs], inlineEnv, {
+                spawnImpl: deps.spawnImpl,
+                platform: deps.platform,
+            });
+        } catch (err) {
+            console.error("bili: failed to launch dsh-inline: " + (err instanceof Error ? err.message : String(err)));
             inlineCode = 1;
         }
         process.exit(inlineCode ?? 0);

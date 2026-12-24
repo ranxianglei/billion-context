@@ -189,6 +189,25 @@ test("planNativeDsh: BILI_DSH_INLINE opts into the in-process lane (#3278 parity
     assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "   " }), { mode: "spawn" });
 });
 
+test("planNativeDsh: dsh.inline config-file key resolves env > file (#9179)", () => {
+    // the file key alone opts in (env absent)
+    assert.deepEqual(planNativeDsh({}, true), { mode: "inline" });
+    // an explicit inline file choice beats an announced attach target
+    assert.deepEqual(planNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787/" }, true), { mode: "inline" });
+    // env off beats the file key — keeps today's attach/spawn ladder
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "0" }, true), { mode: "spawn" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "off", BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }, true), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    // env on beats a file false
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1" }, false), { mode: "inline" });
+    // file false / unset fall through to the attach/spawn ladder
+    assert.deepEqual(planNativeDsh({}, false), { mode: "spawn" });
+    assert.deepEqual(planNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }, false), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    // fileInline defaults to undefined — callers that pass only env are unchanged
+    assert.deepEqual(planNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    // kill-switches outrank the file key too
+    assert.deepEqual(planNativeDsh({ BILI_NATIVE_DSH: "0" }, true), { mode: "off" });
+});
+
 test("shouldBootstrapNativeDsh: spawn-gated by env shape", () => {
     assert.equal(shouldBootstrapNativeDsh({}), true);
     assert.equal(shouldBootstrapNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), false);
