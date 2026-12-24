@@ -21,6 +21,7 @@
 |------|------|----------|----------|--------------------|
 | `BILI_ANTHROPIC_THREADS_INJECT` | #2888（未合入 master 的开放 PR，分支 `2026-10-12_claude-global-scope-narrow-gate`） | #2884 CC 全局作用域直通 bug 的临时盖子：threads lane 默认逐字节直通；`=1` 才启用完整注入 | #2926 S5：真实 CC 主会话抓包证明注入后上游 200 + SQLite 统一 rebuild-fold 落地 | 未落 master（PR #2888 open）；生命周期跟踪于 #2926 |
 | `BILI_STREAM_STALL_MS` | #1706 时代的流停滞检测 | #1706 事故（陈年 400ms 误报）后由 #1714 退役；现在只读它来发一条警告（src/server.ts:594） | 已无生产意义——连警告读一起删 | 已退役（只读告警）；整体移除候选 |
+| `BILI_STABLE_SYSTEM_ANCHOR` | #1085（稳定 head-system 锚点，前缀缓存保留） | #9229 移除（flow table 的 system 行成为出站系统渲染的唯一权威）；现在只读它来发一条一次性警告（src/config.ts:1742） | 已无生产意义——连警告读一起删 | 已退役（只读告警）；整体移除候选 |
 | `BILI_SESSION_WARM_MAX` | #2803 bounded startup | 限制 boot 时预热会话数（master 当前默认 8，src/knobs.ts:230） | 在途 PR #3194 把默认翻成 0 → 本变量退化为纯 opt-back；合入后观察 dogfood 数据再决定去留 | 在用（master 默认 8）；决策等 #3194 合入后的数据 |
 | `BILI_STORAGE_UNIFIED` | #2671 存储统一重建 | dry-run 转正开关 legacy/shadow/full（当前默认 shadow，JSON 仍是唯一事实源） | shadow 跑稳后转正拍板（full 成为默认）；届时一并决定「legacy 显式值还要不要支持」 | 在用（默认 shadow）；未转正 |
 | `BILI_STORAGE_JSON_WRITER` | #2960 Phase 3 | full 模式下的 JSON writer 关闭开关（回滚通路；仅 full 模式生效，默认 on） | 与 storage.unified 转正绑定：unified 定案后退役 | 在用（仅 full 生效） |

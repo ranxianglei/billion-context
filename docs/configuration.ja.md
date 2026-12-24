@@ -456,6 +456,7 @@
 | `BILI_TEST_FORCE_FULL_DDL` | boolean-ish | unset (egress-plane creation gate applies) | — | テスト専用エスケープハッチ (KDD #25 / #7735): egressPlane がオンでは、新規データベースは通常コア3点セット (sessions/session_ext/kv_store) + 4 つの egress テーブル (7 テーブル形状) のみを作成し、12 個の legacy テーブルは作成されない。ゲート前の legacy テーブル形状 (l1_world/conversations/messages 行) をアサートするテストスイートは、これを 1 に設定して完全な DDL を強制し、ゲート前の DB をシミュレートする。本番では決して設定しない; 未設定 = egress-plane 作成ゲートが適用される (読み取り点 src/storage/shadow.ts の UnifiedShadow.maybeOpen)。 |
 | `ACP_DUMP_DIR` | string | unset | — | ワイヤダンプ出力のベースディレクトリのオーバーライド（パスの再配置）。 |
 | `BILI_STREAM_STALL_MS` | number | (built-in) | — | コミット済みアップストリームストリームのストール検出タイムアウト（中断前の無バイト沈黙）。 |
+| `BILI_STABLE_SYSTEM_ANCHOR` | string | (removed in #9229 — ignored) | — | 安定システムアンカー — #9229 で削除済み；送信側システムレンダリングの唯一の権威は現在 flow table の system 行。この環境変数を設定しても、起動時の一回限りの警告を出すだけで無視される（警告のためだけに読み取る；完全削除の候補）。 |
 | `BILI_CLIENT_BIN` | string | unset (PATH lookup) | — | 起動するクライアントの明示的なバイナリオーバーライド（PATH で解決）。 |
 | `BILI_CONVERSATION_ID` | string | unset (per-spawn UUID written by bili) | — | セッション ID を渡さないホストを持つ MCP 子プロセスに渡す、スポン時に生成される会話 UUID（ヘッドレス自己登録）。 |
 | `BILI_LAUNCHER_MODEL_MAX_OUTPUTS` | string (JSON id→maxOutput map) | unset | — | ランチャーチャネル: 出力ヘッドルームの予約のためにスポンされたプロキシに渡す、モデルごとの最大出力マップ。 |
