@@ -29,6 +29,9 @@ import {
     retrieveToolsFor,
 } from "../compress-tool.js";
 import { retrieveToolName } from "../store.js";
+import { currentCalibrationFactor } from "../util.js";
+import { imageReserveFor, resolveKnownOutputCeiling } from "../server.js";
+import { clampOutgoingOutput, dshLedgerFloorTokens } from "./budget.js";
 import type { LanePreparedExtra, WireLaneAdapter } from "./lane-runtime.js";
 
 /** #3159/#5390: Gemini rejects non-alternating roles and 400s a plain-text tail
@@ -49,8 +52,6 @@ function appendGoogleNudge(contents: GoogleContent[], text: string, model?: stri
 export const googleLaneAdapter: WireLaneAdapter = {
     protocol: "google",
     dialect: "function",
-    // google never clamped its outgoing output budget (no clampOutgoingOutput call
-    // in the original prepare-google) — no clampOutput hook.
     imageReserveWire: "google",
 
     renderStrategy() {
@@ -83,6 +84,27 @@ export const googleLaneAdapter: WireLaneAdapter = {
 
     buildBody({ parsed, contents, tools, system }) {
         return { ...(parsed as Record<string, unknown>), contents, tools, systemInstruction: system };
+    },
+
+    // #9114-era google clamped its outgoing output budget on generationConfig.maxOutputTokens
+    // (original prepare-google). Pricing uses the CLIENT system text (googleClientSystem), the
+    // request's own upstreamOrigin, and the model id — byte-identical to the pre-refactor call.
+    clampOutput(a) {
+        clampOutgoingOutput(a.rebuilt, "generationConfig.maxOutputTokens", {
+            systemText: a.clientSystem,
+            tools: a.toolsOut,
+            processedMessages: a.processedMessages,
+            lastInputTokens: a.session.stats.lastInputTokens,
+            lastInputTokensSource: a.session.stats.lastInputTokensSource,
+            nativeWindow: a.nativeWindow,
+            headroomWindow: a.config.modelContextLimit,
+            imageTokens: imageReserveFor(a.session, "google", a.rebuilt, a.opts, a.upstreamOrigin),
+            kFactor: currentCalibrationFactor(a.session.stats, a.session.metadata?.lastModel),
+            kOrigin: a.session.stats.calibratedEstimateOrigin,
+            origin: a.upstreamOrigin,
+            ledgerFloorTokens: dshLedgerFloorTokens(a.session.metadata),
+            knownOutputCeiling: resolveKnownOutputCeiling(a.req.headers, a.parsed as Record<string, unknown>, a.opts.routes, a.upstreamOrigin, a.opts.sessionHeader, a.model),
+        }, a.sessionId, a.log, (c) => { a.session.stats.lastOutputClamp = { ...c, at: Date.now() }; });
     },
 
     buildDecideSideBody({ parsed, contents, tools, system, promptText, maxTokens }) {

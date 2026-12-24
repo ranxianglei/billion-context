@@ -298,7 +298,7 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
             if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt(adapter.dialect));
             outboundSystem = sysParts.join("\n\n");
             // Keep the client's original system object byte-identical when nothing was added.
-            systemOut = adapter.buildSystem({ sysParts, clientSystem, parsed });
+            if (adapter.buildSystem) systemOut = adapter.buildSystem({ sysParts, clientSystem, parsed });
         }
         // #8312 POST-KERNEL RECORD + SERVE-FROM-LOG. #9174 ruling: ④write → ⑤read → ③render.
         let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
@@ -440,10 +440,12 @@ export async function runLane(adapter: WireLaneAdapter, a: LaneArgs): Promise<Pr
     const rebuilt = adapter.buildBody({ parsed, contents, tools: toolsOut, system: systemOut });
     // #9114: strip the proxy-injected session-id carrier the real upstream doesn't know.
     delete (rebuilt as Record<string, unknown>).prompt_cache_key;
-    // Output-budget clamp is per-lane: google/anthropic never clamped their outgoing
-    // body, openai/responses do (with lane-specific budget fields + billing upstream).
+    // Output-budget clamp is per-lane: anthropic never clamped its outgoing body; google
+    // (generationConfig.maxOutputTokens), openai (max_tokens/max_completion_tokens) and
+    // responses (max_output_tokens) do — each with its own budget field, system text, and
+    // billing upstream. The adapter owns the call so the lane picks the right field/values.
     if (adapter.clampOutput) {
-        adapter.clampOutput({ rebuilt: rebuilt as Record<string, unknown>, req, parsed, opts, config, session, systemText: outboundSystem ?? clientSystem, toolsOut, processedMessages, nativeWindow, upstreamOrigin, billingUpstream: a.billingUpstream, model, sessionId, log });
+        adapter.clampOutput({ rebuilt: rebuilt as Record<string, unknown>, req, parsed, opts, config, session, systemText: outboundSystem ?? clientSystem, clientSystem, toolsOut, processedMessages, nativeWindow, upstreamOrigin, billingUpstream: a.billingUpstream, model, sessionId, log });
     }
     // #532 / #1933 F1 + #2407: billed-caliber stats (title-gen side requests skip).
     if (adapter.recordStats) {

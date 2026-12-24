@@ -55,8 +55,9 @@ export interface WireLaneAdapter {
     /** append a text block to the wire conversation (google merges into the trailing user turn; the others push). */
     appendNudge(contents: unknown, text: string, model?: string): unknown;
     /** assemble the outbound system from the ordered sysParts (+ keep the client's original object byte-stable when nothing was added).
-     *  Used when assembleSystem is absent (the google lane's systemInstruction assembly). */
-    buildSystem(a: { sysParts: string[]; clientSystem: string; parsed: Record<string, unknown> }): unknown;
+     *  Used ONLY when assembleSystem is absent (the google lane's systemInstruction assembly).
+     *  Lanes with assembleSystem (anthropic/openai/responses) omit this. */
+    buildSystem?(a: { sysParts: string[]; clientSystem: string; parsed: Record<string, unknown> }): unknown;
     /** assemble the outbound request body from the rebuilt conversation + tools + system. */
     buildBody(a: { parsed: unknown; contents: unknown; tools: unknown; system: unknown }): Record<string, unknown>;
     /** the tier-1 nudge-decision side request body (the model is asked whether to compress). */
@@ -275,8 +276,13 @@ export interface ClampOutputCtx {
     opts: ProxyOptions;
     config: Config;
     session: Session;
-    /** lane-specific system text the clamp prices (openaiSystemText / responses systemParts join / outboundSystem). */
+    /** lane-specific system text the clamp prices. google/openai price the CLIENT system
+     *  (googleClientSystem / openaiSystemText); responses prices its projection systemParts.
+     *  Each adapter picks; runLane also hands over the raw clientSystem for the client-pricing lanes. */
     systemText: string;
+    /** the client's own system text (runLane clientSystem == googleClientSystem / openaiSystemText),
+     *  for the lanes whose clamp prices the client system rather than the outbound join. */
+    clientSystem: string;
     toolsOut: unknown;
     processedMessages: CoreMessage[];
     nativeWindow: number;
