@@ -22,9 +22,10 @@ import { insertCheckpointCarrier } from "../src/chain-checkpoint.ts";
 //
 // Triggers are chosen to be deterministic with the shared fake (its
 // usageMetadata hardcodes promptTokenCount:10, so kernel-nudge growth arming
-// can never fire here); the sysNotes drift below drives the SAME
-// appendGoogleNudge call site the nudge uses, so the host boundary is covered
-// either way.
+// can never fire here). #9229 removed the stable-system-anchor reconciler that
+// used to supply a deterministic trailing-note trigger for the
+// appendGoogleNudge call site; the rebuild-normalization and post-assembly
+// merge boundaries below still cover the WC-017/WC-018 host ordering.
 
 interface Harness {
     proxyUrl: string;
@@ -42,9 +43,6 @@ async function startHarness(fakeUrl: string): Promise<Harness> {
         modelContextLimit: 1_000_000,
         kernelConfig: defaultConfig(1_000_000),
         compress: { injectTool: true, injectNudge: true },
-        // Explicit: ProxyOptions does not inherit the file-config default, and
-        // the sysNotes trigger below requires the anchor reconciler to run.
-        stableSystemAnchor: true,
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
         log: false,
@@ -70,10 +68,6 @@ async function startHarness(fakeUrl: string): Promise<Harness> {
 }
 
 const TURN_1_CONTENTS = [{ role: "user", parts: [{ text: "What is 37 plus 29?" }] }];
-// Multi-line heads: a 1→2 line change scores 0.5 on the anchor's shared-line
-// ratio (DIFF_MIN_SHARED 0.7) and is treated as structural (no note); 10→11
-// lines scores 10/11 and stays a localized edit worth annotating.
-const BASE_SYSTEM = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n");
 const MODEL_TURN = { role: "model", parts: [{ functionCall: { name: "add", args: { a: 37, b: 29 }, id: "call_1" } }] };
 const TOOL_RESPONSE_PART = { functionResponse: { name: "add", response: { result: 66 }, id: "call_1" } };
 
@@ -86,45 +80,6 @@ async function sendTurn(h: Harness, sessionId: string, contents: unknown[], syst
     await res.text();
     return res.status;
 }
-
-test("#3159 vertex: trailing note appended after a tool response forwards with text BEFORE functionResponse", async () => {
-    const fake = await startFakeUpstream("google");
-    let h: Harness | undefined;
-    try {
-        h = await startHarness(fake.url);
-        // Turn 1 captures the system anchor silently; turn 2's localized
-        // head-system change makes reconcileSystemAnchor emit a diff note,
-        // which appendGoogleNudge appends to the trailing user content — the
-        // exact #3159 shape (plain text after the functionResponse part).
-        assert.equal(await sendTurn(h, "issue3159-note", TURN_1_CONTENTS, { parts: [{ text: BASE_SYSTEM }] }), 200, "turn 1 baseline completes");
-        const turn2Status = await sendTurn(
-            h,
-            "issue3159-note",
-            [...TURN_1_CONTENTS, MODEL_TURN, { role: "user", parts: [TOOL_RESPONSE_PART] }],
-            { parts: [{ text: `${BASE_SYSTEM}\nUPDATED LINE` }] },
-        );
-        assert.equal(turn2Status, 200, "turn 2 must complete — a WC-018 violation would relay the fake's 400");
-        assert.equal(fake.violations.length, 0, `fake upstream violations:\n${fake.violations.join("\n")}`);
-
-        const capturedBody = fake.requests[1]?.body as
-            | { contents?: Array<{ role?: string; parts?: Array<Record<string, unknown>> }> }
-            | undefined;
-        assert.ok(capturedBody?.contents, "upstream saw the turn-2 request with contents");
-        const last = capturedBody.contents[capturedBody.contents.length - 1]!;
-        assert.equal(last.role, "user");
-        const parts = last.parts ?? [];
-        assert.ok(parts.length >= 2, `expected note text + functionResponse part, got ${JSON.stringify(parts)}`);
-        assert.equal(typeof parts[0]?.text, "string", "forwarded user content leads with the NOTE TEXT part");
-        assert.ok(String(parts[0]?.text).includes("UPDATED"), "the appended text is the system-drift diff note");
-        assert.equal((parts[1]?.functionResponse as { id?: string } | undefined)?.id, "call_1", "the functionResponse trails the note text");
-
-        const wc017 = VALIDATORS.google(capturedBody).filter((v) => v.startsWith("WC-018"));
-        assert.deepEqual(wc017, [], `no WC-018 violations in the forwarded turn-2 body:\n${wc017.join("\n")}`);
-    } finally {
-        if (h) await h.close();
-        await fake.close();
-    }
-});
 
 test("#3159 vertex: defective client order (functionResponse before text) is normalized on rebuild", async () => {
     const fake = await startFakeUpstream("google");

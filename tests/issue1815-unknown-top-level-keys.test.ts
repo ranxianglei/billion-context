@@ -128,7 +128,7 @@ test("#1815: the full documented top-level surface produces no warning (#2062)",
                 upstreamProxy: "", upstreamProxyMode: "direct",
                 logFile: "", compress: { promptPack: "lean" }, promptCache: {}, mitm: {}, maskHosts: true,
                 subagentSplit: true, forkAdoption: false, resumeInheritance: true,
-                chainContentDetection: true, chainEgressStamp: false, stableSystemAnchor: false,
+                chainContentDetection: true, chainEgressStamp: false,
                 dsh: {},
                 // #5706: the opencode lane block was missing from KNOWN_TOP_LEVEL_KEYS —
                 // a documented key (CONFIGURATION.md "opencode.inline") warned as unknown.

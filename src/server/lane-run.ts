@@ -33,7 +33,6 @@ import { imageRescaleToolArmed } from "../store.js";
 import { rulesEnabled } from "../rules-feature.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
-import { reconcileSystemAnchor } from "../system-anchor.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
@@ -49,7 +48,7 @@ import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSw
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
-import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
+import { makeEgressDeferHandler, readSystemFromLedger, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
@@ -157,11 +156,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // protocol-specific state (responses carries its projection here); the
         // other lanes leave it undefined.
         laneState = (coreOut as { laneState?: unknown }).laneState;
-        if (opts.stableSystemAnchor && !pluginMode && !isTitleGen) {
-            const outcome = reconcileSystemAnchor(session, inbound, clientSystem, sessionId, log);
-            sysNotes = outcome.notes;
-            clientSystem = outcome.outbound;
-        }
         originalMessages = msgs;
         // #6525/#4491/#8804: msgid pin — egress-off plugin lanes only (shared).
         if (!egressPlaneGateOn() && pluginMode && incomingMsgIds !== undefined && featureEnabled("pluginLaneServerHistory")) {
@@ -265,7 +259,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
-                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: outboundSystem ?? clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
+                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, conversation: withoutTurnSeparators(egressMessages), systemText: clientSystem, deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
                 egressRecordOk = recorded !== null;
             }
         }
@@ -281,6 +275,15 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
         if (egIncremental && serveSource !== null) processedMessages = serveSource;
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
+
+        // #9229 READ leg: the flow table is the SOLE AUTHORITY for the outbound
+        // system. The write leg above booked the client system head into the
+        // system row; read it back and render from the table — whatever the flow
+        // table holds is what goes out, not the client bytes the lane happens to
+        // hold. Null when the turn was not recorded (title-gen / egress off) or
+        // carries no system row; the lane then renders the system text it has.
+        const flowSystem = readSystemFromLedger(recorded);
+        if (flowSystem !== null) clientSystem = flowSystem;
 
         // Tools — outbound-protocol-specific construction.
         if (injectTools) {

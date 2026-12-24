@@ -184,6 +184,20 @@ export function serveFromLedger(
     return null;
 }
 
+/** #9229 READ leg for the system block — the counterpart of serveFromLedger's
+ *  message read. The flow table is the SOLE AUTHORITY for the outbound system:
+ *  the write leg (recordEgressLaneTurn) books the client system head into the
+ *  system row (rid 0, type "system", bytes = the system text); this reads that
+ *  row back so the outbound render consumes the table, not the client bytes the
+ *  lane happens to hold. Returns null when the turn was not recorded (title-gen,
+ *  egress plane off) or carries no system row — the lane then renders the system
+ *  text it already has. */
+export function readSystemFromLedger(recorded: EgressViewRow[] | null): string | null {
+    if (recorded === null) return null;
+    const row = recorded.find(r => r.type === "system");
+    return row?.bytes ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // 2b. Native-compaction detection — the dsh (#2432) and codex (#2372/#4521)
 //     "the client compacted its own history under us" detectors, extracted
