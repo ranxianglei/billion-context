@@ -417,6 +417,9 @@ test("DSH manual compact reaches the provider once, isolated from ACP sessions",
     try {
         writeSessionGate("enabled", true);
         writeSessionGate("other-enabled", true);
+        // Open-default contract: a session rides the compressed lane unless it
+        // is explicitly excluded — the opted-out scenario must say so.
+        writeSessionGate("opted-out", false);
         await withSetup(async (handle, proxy) => {
             installNativeFetchIntercept(_nativeStateForTest());
             const { createServer } = await import("node:http");
