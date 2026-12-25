@@ -498,7 +498,18 @@ const responsesAdapter: WireLaneAdapter = {
         const projection = responsesToCore(parsed as ResponsesRequestBody, { egressPlaneOn: opts.egressPlaneOn });
         return {
             msgs: projection.msgs as BiliMessage[],
-            systemText: projection.systemParts.join("\n\n"),
+            // #9321: the responses developer head joins the client system
+            // sections (instructions + any leading developer message) with the
+            // shared section separator, NOT a plain "\n\n". The pre-refactor
+            // prepare-responses.ts built the head by expanding projection.systemParts
+            // and SEP-joining (joinResponsesSystemSections). The same-day refactor
+            // lost that: aa89b88ac introduced the plain "\n\n" pre-join, and
+            // e587da7bc folded the single string into the sysParts[0] head spine,
+            // so the developer head lost the separator between client sections and
+            // forked from the steady bytes on every fold. SEP-joining here restores
+            // byte-identical client sections and keeps steady (toWire) and fold
+            // (buildRequest) in lockstep.
+            systemText: joinResponsesSystemSections(projection.systemParts),
             laneState: { projection, originalMessages: projection.msgs as BiliMessage[] } satisfies ResponsesLaneState,
         };
     },
@@ -574,6 +585,12 @@ const responsesAdapter: WireLaneAdapter = {
         return {
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
+            // #9321: carry the hoisted client system so the compress-loop round-2
+            // rebuild (relay → pickAdapter → createResponsesAdapter) re-injects it
+            // into the developer head. Without it the fold round renders the bili
+            // sections only and the head diverges at element[0], collapsing the
+            // upstream prefix cache at every fold.
+            openaiSystemText: a.clientSystem,
         };
     },
 };

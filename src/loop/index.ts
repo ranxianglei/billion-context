@@ -26,7 +26,11 @@ export function pickAdapter(
     textProtocol?: boolean,
     responsesProjection?: ResponsesProjection,
     anthropicSystem?: AnthropicRequestBody["system"],
-    openaiSystem?: string,
+    // #9321: the hoisted client system text (openai system message / responses
+    // instructions-developer prefix). Carried to BOTH the openai and responses
+    // adapters so the compress-loop fold round can re-inject it when no flow
+    // table row is booked; the fold space drops it and the head must not.
+    clientSystemText?: string,
     absorbName?: string,
     google?: { system?: string; model?: string },
     streamErrorShape?: "protocol" | "completion",
@@ -39,8 +43,8 @@ export function pickAdapter(
     // #1455: how upstream stream failures are presented to the client —
     // protocol-native error frames (default) or legacy synthesized completion.
     const shape = streamErrorShape ?? "protocol";
-    if (protocol === "responses") return createResponsesAdapter(textProtocol, responsesProjection, absorbName, flowSystem);
-    if (protocol === "openai") return createOpenaiAdapter(requestBody, openaiSystem, absorbName, shape, flowSystem);
+    if (protocol === "responses") return createResponsesAdapter(textProtocol, responsesProjection, absorbName, flowSystem, clientSystemText);
+    if (protocol === "openai") return createOpenaiAdapter(requestBody, clientSystemText, absorbName, shape, flowSystem);
     if (protocol === "anthropic") return createAnthropicAdapter(requestBody, anthropicSystem, shape, anthropicCacheMarks, anthropicClientCacheControls, absorbArmed, flowSystem, sessionId);
     if (protocol === "google") return createGoogleAdapter(requestBody, google?.system, absorbName, google?.model, flowSystem);
     throw new Error(`[acp-loop] unknown protocol: ${protocol}`);

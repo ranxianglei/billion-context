@@ -334,7 +334,7 @@ function buildCompleted(responseObj: Record<string, unknown> | null): Buffer {
     );
 }
 
-export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, flowSystem?: string): CompressLoopAdapter {
+export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, flowSystem?: string, clientSystem?: string): CompressLoopAdapter {
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
     let responseObj: Record<string, unknown> | null = null;
@@ -384,11 +384,17 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             // #9229: flow-table authority — a booked system row renders as the
             // single developer section the steady wire sent (byte-identical head
             // across main and fold round, #6922 seam parity).
+            // #9321: legacy assembly (no booked row — egress off / no store) must
+            // re-inject the client system the fold space dropped, the way the
+            // sibling adapters do (openai/google splice [clientSystem, systemPrompt];
+            // anthropic appends to its held originalSystem). Without it the developer
+            // head renders the bili sections only and diverges at element[0],
+            // collapsing the upstream prefix cache at every fold.
             const devParts = flowSystem !== undefined
                 ? [flowSystem]
                 : projection && projection.systemParts.length > 0
                     ? [...projection.systemParts, systemPrompt]
-                    : [systemPrompt];
+                    : [clientSystem, systemPrompt].filter((p): p is string => typeof p === "string" && p.length > 0);
             const withDev = injectResponsesDeveloperMessage(inputItems, joinResponsesSystemSections(devParts), projection?.headRole ?? "developer");
             const rebuilt: Record<string, unknown> = { ...requestBody, input: withDev };
             // #1954: same as the HTTP path — warn when we strip a non-empty
