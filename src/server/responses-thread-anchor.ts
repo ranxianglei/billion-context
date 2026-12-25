@@ -45,6 +45,10 @@ export function readResponseAnchor(sessionId: string): ResponseAnchor | undefine
         const r = view[i]!;
         if (r.direction !== "res") continue;
         if (typeof r.msgid !== "string" || r.msgid === "") continue;
+        // A res row without a ledger rid is not addressable, so it cannot be
+        // the delta-cut anchor; EgressViewRow.rid is typed optional only for
+        // client-built diff inputs — live-ledger rows always carry one.
+        if (typeof r.rid !== "number") continue;
         return { resid: r.msgid, anchorRid: r.rid };
     }
     return undefined;
