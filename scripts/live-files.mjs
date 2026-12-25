@@ -191,6 +191,18 @@ export const LIVE_FILES = [
     // and SIGKILL their own tree — registered for the SPAWN_RE tripwire alone,
     // no zone band needed (nothing listens; kill targets only own children).
     "tests/ci-watchdog.test.ts",
+    // #9327: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against a mkdtemp
+    // synthetic index.db (fixed-hash PASS case + control-DB FAIL case).
+    // The child binds no ports, starts no servers — registered for the
+    // SPAWN_RE tripwire alone, like #7819's ci-watchdog rows.
+    "tests/gate-egress-db-assert-9327.test.ts",
+    // #9361: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against a mkdtemp
+    // synthetic index.db (M1 active-flip DB + M3 claim-theft DB, both
+    // PASS cases). The child binds no ports, starts no servers —
+    // registered for the SPAWN_RE tripwire alone, like the #9327 row.
+    "tests/gate-egress-db-assert-9361.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

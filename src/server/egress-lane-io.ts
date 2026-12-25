@@ -65,7 +65,7 @@ import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
-import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
+import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type FoldDeltaUpdate, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -249,7 +249,17 @@ export function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
-        return `${element}\u0000${shape}\u0000ct:${contentType}`;
+        // #9359: carry the role so an echoed assistant reply cannot consume a
+        // user row's pairing occurrence. The text shape was role-blind, so on an
+        // anchor-less full resend the echoed assistant row (role=assistant)
+        // shared the text key with the user rows and, by arrival order, stole the
+        // next user row's slot — that user row then fell to the tail and was
+        // re-booked (duplicate ledger entry + I1 mid-insertion). The role is part
+        // of BOTH sides (rebuildCoreFromLog validates it against CORE_ROLES), so
+        // user<->user pairing is unchanged; assistant echoes now key apart and
+        // fall to the tail, where reconcileEchoedOrphans absorbs them. Tools
+        // already key by toolCallId+role, so they are untouched.
+        return `${element}\u0000${shape}\u0000ct:${contentType}\u0000role:${message.role}`;
     });
 }
 
@@ -432,27 +442,29 @@ export function resolveEgressAuthority(args: {
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core };
     }
     // #8841: the swap base must NOT contain capture-time reply rows (direction
-    // "res"). They are server-generated, never echoed by the client, and share
-    // the text structural key with real conversation rows (role is not part of
-    // biliStructKeys) — so arrival-order pairing stole a fresh client row onto a
-    // capture occurrence and the client message vanished from the flow. Filter
+    // "res"). They are server-captured. biliStructKeys is role-aware (#9359), so
+    // a res row carries role:assistant and would share the assistant
+    // structural-key group with a client's echoed reply — arrival-order pairing
+    // would then consume the echo's occurrence onto a capture row instead of
+    // letting the echo fall to the tail, where the record leg absorbs it. Filter
     // them out of the REBUILD source only; the returned `base` (auth.base = the
     // record diff's `prev`) stays the full view so capture rows are still retired
     // / preserved by the diff.
     //
-    // #8841 (mid-history fork): also cap the swap base at the fork point
-    // (egress_base_rid). A fork child inherits the parent's WHOLE flow, but its
-    // branch diverges at the fork point — rows beyond it are the PARENT's
-    // continuation, never the child's lineage. Without the cap, arrival-order
-    // pairing over-pairs the child's fresh tail onto a parent row past the fork
-    // (the child's new message was replaced by the parent's: T2 child conv showed
-    // the parent's u5 where the child's message-6 belonged). For a normal session
-    // egress_base_rid == the last recorded row (buildAck sets it to currentBaseRid
-    // each turn), so the cap is a no-op; it only bites a diverged child whose
-    // seeded base rid sits behind the inherited flow's max rid. The returned
-    // `base` (the record diff's prev) stays the FULL view so the parent rows past
-    // the fork are still retired by the diff (one D-run), never copied into the
-    // child's swap identity.
+    // #8841 / #9302 (swap base cap): cap the swap base at the fork point /
+    // client ack base (egress_base_rid). The cap's original rationale (#8841) was
+    // mid-history fork children that inherited the parent's WHOLE flow — rows past
+    // the fork were the PARENT's continuation, and arrival-order pairing
+    // over-paired the child's fresh tail onto them (T2: the child's conv showed the
+    // parent's u5 where the child's message-6 belonged). #9302 CUTS the egress
+    // ledger at the fork point, so a fork child's flow no longer holds the parent's
+    // post-fork rows and the cap is no longer load-bearing for that case. It stays
+    // as the general incremental-lane guard: for a normal session egress_base_rid
+    // == the last recorded row (buildAck sets it to currentBaseRid each turn), so
+    // the cap is a no-op; it only bites a diverged session whose base rid sits
+    // behind the flow's max rid (e.g. a client echo reordered past the ack base).
+    // The returned `base` (the record diff's prev) stays the FULL view so rows past
+    // the base are still retired by the diff, never copied into the swap identity.
     const forkPointRid = st.getEgressBaseRid?.(sessionId) ?? null;
     const swapBaseView = base0.view.filter((r) => {
         if (r.direction === "res") return false;
@@ -676,6 +688,34 @@ export function reasoningBlankRidsFromRefs(refs: readonly string[] | undefined):
     for (const ref of refs ?? []) {
         const idx = refToIndex(ref);
         if (idx !== null) rids.add(idx);
+    }
+    return rids;
+}
+
+/**
+ * #9362: build the fold's reasoning-reclaim declaration — the set of reasoning
+ * rids the fold delta carries. reasoningBlankRidsFromRefs covers only the rows
+ * the kernel's blank node zeroed (over threshold); the fold re-render can also
+ * change OTHER reasoning rows' bytes (a re-stamped ts, a companion prune). The
+ * fold delta's input is the server's own egress ledger (no client input enters
+ * it), so every reasoning byte change in the delta is reclaim by provenance —
+ * the armed U-gate must exempt those U's, or the whole booking aborts and the
+ * fold's D-retirement + summary carrier leak (#9362's "born but never retired"
+ * block). Scoped to reasoning rows only; the gate stays armed for everything
+ * else and for callers that omit the declaration (#9232-2).
+ */
+export function foldReasoningReclaimRids(
+    reasoningBlankRefs: readonly string[] | undefined,
+    updated: readonly FoldDeltaUpdate[],
+): Set<number> {
+    const rids = new Set(reasoningBlankRidsFromRefs(reasoningBlankRefs));
+    for (const u of updated) {
+        if (u.message.contentType !== "reasoning") continue;
+        const rid =
+            typeof u.message.ledgerSeq === "number"
+                ? u.message.ledgerSeq
+                : Number(/^r([1-9]\d*)$/.exec(u.id)?.[1]);
+        if (Number.isInteger(rid)) rids.add(rid);
     }
     return rids;
 }
@@ -956,11 +996,11 @@ function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
  *
  *   - a row whose leading acp tag (declaredRid) or server-issued `r<rid>` id
  *     (serverRid, recovered by buildEgressViewRows) names a LIVE row binds to
- *     that rid. The same two guards upsertEgressRows uses (#8841 direction,
- *     #8841 fork cutoff — #9013 retired msgid agreement: the rid IS the
- *     identity) are applied HERE so the number the kernel sees IS the number
- *     the record leg will claim — the two legs can never diverge on which row
- *     a rid binds.
+ *     that rid. The same guard upsertEgressRows uses (#8841 direction —
+ *     #9013 retired msgid agreement and #9350 retired the #8841 fork cutoff:
+ *     the rid IS the identity) is applied HERE so the number the kernel sees
+ *     IS the number the record leg will claim — the two legs can never
+ *     diverge on which row a rid binds.
  *   - any other row is a fresh row and takes the next number above the frontier
  *     (dense, monotonic, never reused).
  *
@@ -998,34 +1038,28 @@ export function ingressEgressRows(
     // frontier starts at the store's MAX(rid) and rises over every live rid, so
     // a fresh number is always above everything ever issued.
     const liveByRid = new Map<number, EgressViewRow>();
-    // #9014: view position of each live row, so the fork cutoff is evaluated BY
-    // POSITION (a mid-view row sits earlier in the view than the tail but
-    // carries a HIGHER rid — a numeric `existing.rid <= cut` rejects it).
-    const livePosByRid = new Map<number, number>();
     let rid = Math.max(st.egressStateMaxRid?.(sessionId) ?? 0, 0);
-    for (const [vi, r] of view.entries()) {
+    for (const r of view) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
         if (typeof r.rid === "number" && r.rid >= 1) {
             if (!liveByRid.has(r.rid)) {
                 liveByRid.set(r.rid, r);
-                livePosByRid.set(r.rid, vi);
             }
             if (r.rid > rid) rid = r.rid;
         }
     }
     const forceRetire =
         opts?.reanchor === true && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
-    // #9021: the incremental-resend arm (#8966) replays the session's OWN
-    // ledger seed rows (rebuilt from the recorded bytes) — the same "server
-    // re-recording its own view" category the compress fold is exempted under
-    // (recordEgressTurn matchCutoffRid). The ack watermark (egress_base_rid)
-    // lags a raw-client resend that never acks, so the fork cutoff would
-    // reject every seed row's bind and re-mint it to a fresh rid each turn
-    // (ledger bloat -> stale anchor). Skip the cutoff for the incremental arm.
-    const cut = opts?.incrementalResend === true ? undefined : (st.getEgressBaseRid?.(sessionId) ?? undefined);
-    // #9014: the cutoff row's view position (undefined when it is not in the
-    // live view — retired — and the numeric compare is the fallback below).
-    const cutPos = cut !== undefined && cut >= 1 ? livePosByRid.get(cut) : undefined;
+    // #9350: the #8841/#9014 fork cutoff (egress_base_rid / matchCutoffRid) is
+    // REMOVED from this bind leg. #9302 made forks membership-based, so a fork
+    // child's egress_base_rid is NULL and this gate was already inert there; on
+    // a normal session buildAck pins egress_base_rid to the LAST req row, so the
+    // gate rejected every post-base row — which is exactly the res echo a raw
+    // client replays without an anchor — and re-minted it to a fresh rid each
+    // turn (duplicate ledger rows + a per-turn I1 mid-history-rewrite). Binding
+    // now relies on dirOk plus the record leg's content-confirm and armed
+    // U-gate; a forged or drifted r<rid> still fails those. The ack watermark is
+    // still written (buildAck) and still read by the swapBaseView cap.
     const consumed = new Set<number>();
     const sysOffset = next.length - msgs.length;
     let touched = false;
@@ -1040,11 +1074,12 @@ export function ingressEgressRows(
         const bindRid = forceRetire ? undefined : (row.rid ?? row.declaredRid);
         const existing = bindRid !== undefined && bindRid >= 1 ? liveByRid.get(bindRid) : undefined;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
-            // Same guards as upsertEgressRows — #9013: the rid IS the identity
+            // Same guard as upsertEgressRows — #9013: the rid IS the identity
             // (the msgid-agreement guard is retired; keeping it would re-diverge
             // the two legs on exactly the fork rows this binds): never cross
-            // directions (#8841), never bind a post-fork occurrence (#8841).
-            // A rejected bind falls through to a fresh number.
+            // directions (#8841). The #8841 fork cutoff is gone (#9350 — inert
+            // for forks since #9302, and it only rejected a booked echo's
+            // re-entry). A rejected bind falls through to a fresh number.
             const pd = existing.direction;
             // #9276: a bind keyed by the server-issued r<rid> IS the row's
             // identity (#9013) — the row explicitly claims the ledger rid. The
@@ -1058,14 +1093,9 @@ export function ingressEgressRows(
             // its own dir.
             const bindById = row.rid !== undefined;
             const dirOk = bindById || pd === undefined || row.direction === undefined || pd === row.direction;
-            // #9014: fork cutoff BY VIEW POSITION (see `cutPos` above) — a
-            // mid-view row at or before the tail binds even when its rid is above
-            // the tail's; the numeric compare is the retired-cutoff fallback.
-            // Mirrors upsertEgressRows' guard exactly.
-            const existingPos = livePosByRid.get(existing.rid!);
-            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number"
-                || (cutPos !== undefined ? existingPos !== undefined && existingPos <= cutPos : existing.rid <= cut);
-            if (dirOk && cutOk) {
+            // #9350: the fork cutoff (cutOk) is gone — see the note above. A
+            // direction-consistent bind takes the row's existing rid.
+            if (dirOk) {
                 n = existing.rid!;
                 consumed.add(n);
             } else {

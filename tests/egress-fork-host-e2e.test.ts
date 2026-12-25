@@ -9,17 +9,20 @@
 //   409 SNAPSHOT_UNAVAILABLE even though the op-log holds the full bytes; it
 //   flips to 201 when the forkSnapshot egress-on source lands.
 //
-// Invariants pinned here (from #7439/#7577 rulings):
+// Invariants pinned here (#9302 fork standardization, superseding the #7439
+// whole-table-copy ruling for mid-history forks):
 //   - a fork-to-now child inherits the parent's flow VERBATIM (numbers,
 //     retired marks, op order) in the same transaction as the session clone;
-//   - a mid-history fork self-heals: the child's first turn diffs its prefix
-//     against the copied parent view → one D-run covering the dropped tail,
-//     rid continues strictly above the parent's high water (never re-
-//     issued), and the probe passes without legacy downgrade;
-//   - the unified projection of the child is exactly the child's prefix
-//     (cloned rows beyond the branch point are retired by the completeLog
-//     historian sweep — children have no session_ext, so the sweep always
-//     runs for them).
+//   - a mid-history fork CUTS the egress ledger at the fork point's message
+//     number (rid): the child inherits only the prefix (egress_state
+//     rid <= forkRid, the egress_flow prefix, blocks up to the prefix's flow
+//     completion) and its first turn appends after the cut — no D-run, no
+//     re-anchor, no parent tail; the child's rid continues from its own
+//     frontier (forkRid + 1), never the parent's high water;
+//   - an unattributable mid-history egress fork (host-pinned id or position-0)
+//     is refused 409 FORK_POINT_UNATTRIBUTABLE instead of copying the tail;
+//   - the child is served from its own cut egress ledger (prefix + new turns);
+//     the unified leg is a full inert copy (the egress ledger is the authority).
 
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -256,7 +259,7 @@ test("#7658 T1: fork-to-now — egress-on parent, child flow is the verbatim who
     }
 });
 
-test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid never re-issues", async () => {
+test("#7658 T2: mid-history fork — child inherits the fork-point prefix, serves prefix+new with no parent tail (#9302)", async () => {
     const logs: string[] = [];
     const h = await harness(logs);
     try {
@@ -275,30 +278,31 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         // its first turn instead of being served from its own copied flow.
         assert.equal(peekSession("c2")!.metadata.egressAuthority, true, "child inherits the egressAuthority latch");
 
-        // #8841 behavioral contract: what the client observes is the child's
-        // conversation, not the internal flow layout (msgid/rid/D-run are
-        // internal mechanics left to the kernel unit tests). The child's
-        // first turn carries the fork prefix plus its new message; the
-        // dropped parent tail self-heals away.
+        // #9302 fork standardization (cut at the fork point): a fork copies the
+        // parent's ledger up to the fork point — the child inherits the PREFIX
+        // (the first messageCount messages), NOT the parent's post-branch tail.
+        // The child is served from its own copied ledger through the ordinary
+        // load path. So the host's conversation after the fork is the prefix
+        // plus its new message, and the served view is exactly that: the parent
+        // tail never enters the child, so it can never mis-pair with the child's
+        // divergent first turn (the data-loss shape a whole-table copy caused).
         const childMsgs = [...HISTORY.slice(0, 3), m("user", 6)];
-        const childIds = ["p2-id-0", "p2-id-1", "p2-id-2", "c2-new-0"];
-        await turn(h.base, "c2", childMsgs, childIds);
+        await turn(h.base, "c2", childMsgs);
+        await settle(h.store, "c2");
         const childTexts = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts, [
-            HISTORY[0]!.content, HISTORY[1]!.content, HISTORY[2]!.content, m("user", 6).content,
-        ], "the child's conversation is the fork prefix plus its new message");
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content,
+        ], "the child serves the fork-point prefix plus its new message");
 
         // Parent isolation: the child's turns must not touch the parent.
         const parentTexts = (await snapshotFull(h.origin, "p2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(parentTexts, HISTORY.map((msg) => msg.content), "the parent's conversation is untouched by the child's turns");
 
-        // Second turn: the child is served from its own flow (no legacy
-        // downgrade — a probe failure would leave the conversation exactly as
-        // the first turn left it) and grows by one cell.
-        await turn(h.base, "c2", [...childMsgs, m("assistant", 7)], [...childIds, "c2-new-1"]);
+        // Second turn: the child is served from its own flow and grows by one cell.
+        await turn(h.base, "c2", [...childMsgs, m("assistant", 7)]);
         const childTexts2 = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts2, [
-            HISTORY[0]!.content, HISTORY[1]!.content, HISTORY[2]!.content, m("user", 6).content, m("assistant", 7).content,
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content, m("assistant", 7).content,
         ], "the child's second turn adds one cell");
     } finally {
         await h.close(h.store);
