@@ -91,6 +91,12 @@ export interface ToWireArgs {
      *  forwards unchanged — no marks, no stamping). */
     cacheMarks?: CacheMarksOutcome;
     nudgeText: string | undefined;
+    /** #2372 codex echo: captured fold summaries re-injected into the head
+     *  developer message, immediately AFTER the flow-table row, on a codex turn
+     *  whose history no longer echoes the forged handoff. Still exactly ONE
+     *  head item (the table's row stays first, #9376) — never a second developer
+     *  message. Empty/undefined for every other turn. */
+    extraDeveloperSections?: string[];
     model: string | undefined;
     tools: unknown;
     parsed: Record<string, unknown>;

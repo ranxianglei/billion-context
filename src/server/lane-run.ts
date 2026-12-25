@@ -13,7 +13,7 @@
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { renderNudgeText } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
-import type { BiliMessage } from "acp-kernel/wire";
+import type { BiliMessage, ResponsesRequestBody } from "acp-kernel/wire";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
@@ -54,6 +54,8 @@ import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
 import { resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-lane.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
+import { isCodexHost } from "../codex-compact.js";
+import { buildCodexForge, codexCompactForm, codexForgedSummarySections, normalizeCodexEcho } from "./codex-forge.js";
 import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
@@ -167,6 +169,14 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let sysParts: string[] = [];
     let laneState: unknown;
     let cacheMarks: CacheMarksOutcome | undefined;
+    // #2372 codex native compaction (restored after #9174 dropped the producer):
+    // the turn's compact form, the echoed-item count, the forged success body
+    // (relay serves it without upstream), and the captured summary sections the
+    // responses adapter re-injects as a developer item.
+    let codexForm: "trigger" | "prompt" | undefined;
+    let codexEchoReplaced = 0;
+    let codexForge: Prepared["codexForge"];
+    let extraDeveloperSections: string[] | undefined;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     try {
@@ -210,6 +220,19 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             // the ledger has retired. See resolveResponsesDelta for the rationale.
             responsesToWire = resolveResponsesDelta(incrView.reconcile, relay, incrView.seedCount);
             responsesReanchor = relay.reanchored;
+        }
+        // #2372 echo: a replayed bili-forged compaction item never goes
+        // upstream (it carries our sentinel blob) — rewrite it in place into
+        // the summary handoff message (or drop a summary-less legacy record)
+        // BEFORE the core conversion, so the kernel and the wire rebuild both
+        // see the normalized history.
+        if (inbound === "responses") {
+            const echo = normalizeCodexEcho(parsed as ResponsesRequestBody);
+            codexEchoReplaced = echo.replaced;
+            if (echo.replaced + echo.dropped > 0) {
+                log("info", `[${sessionId}] codex echo: replaced ${echo.replaced} echoed bili compaction item(s) with summary handoff message(s)${echo.dropped > 0 ? `, dropped ${echo.dropped} summary-less item(s)` : ""}`);
+            }
+            codexForm = codexCompactForm((parsed as { input?: unknown }).input);
         }
         // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
         const coreOut = incrView !== undefined
@@ -304,6 +327,19 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
         nudgeStampsBefore = pipeline.nudgeStampsBefore;
+        // #2372/#332 forge producer: the gate (intercept mode + codex host +
+        // an active fold backing the summary) lives inside; undefined means
+        // forward. transformOk is true by construction here — a failed kernel
+        // pass never reaches this point (the catch below forwards unchanged).
+        if (codexForm !== undefined) {
+            codexForge = buildCodexForge({ session, config, parsed: parsed as ResponsesRequestBody, stream, form: codexForm, headers: req.headers, transformOk: true, log });
+        }
+        // #2372 echo: on a codex turn whose history no longer echoes the forged
+        // handoff, the captured summaries ride an extra developer item. The echo
+        // turn itself is suppressed — the handoff message already carries them.
+        if (inbound === "responses" && isCodexHost(req.headers)) {
+            extraDeveloperSections = codexForgedSummarySections(session, codexEchoReplaced);
+        }
         // #1637/#6861: cache-control marks — protocol-specific (anthropic only).
         // Computed against the FULL stamped inbound view (renderMsgs): the
         // sidecar harvest needs the client's per-message cacheControl, which
@@ -473,7 +509,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, extraDeveloperSections, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
     // #2218/#2645/#5079/#3813: prompt_cache_key policy is PER-LANE. #9174
     // item-4 collapsed the four prepare-* lanes into this spine and reduced
     // the gate to one unconditional strip — which silently dropped genuine
@@ -572,6 +608,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         nudge,
         nudgeOutcome,
         nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined,
+        // #2372/#332: the forged success body (served by relay without upstream)
+        // and the trigger turn's post-compact state reset.
+        codexForge,
+        resetAfterSuccess: codexForm === "trigger",
         prompts,
         surface,
         ...outA.buildPreparedExtra(extra),

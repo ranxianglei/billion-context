@@ -70,7 +70,7 @@ import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, 
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
-import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
+import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCallDecisive } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
@@ -3203,7 +3203,21 @@ async function handleRequest(
         // fallback (#2193 lesson — 0.3.0 rewrote the wording and a text-only
         // guard is silently blind on every newer dsh).
         const declaredCompactHeader = dshCompactHeaderDeclared(req.headers);
-        if (protocol !== null && (isDshCompactionCall(protocol, parsed) || declaredDshCompaction || declaredCompactHeader)) {
+        // #9389: dsh's 0.3.0 instruction wording ("You are performing a CONTEXT
+        // CHECKPOINT COMPACTION") is BYTE-IDENTICAL to codex's built-in
+        // auto-compact template (that is where dsh copied it from), and the text
+        // match is host-blind. Two consequences on the Responses wire:
+        //   • a codex host sending the template was answered with the dsh 422
+        //     refusal instead of reaching the codex forge (#2372) or forwarding
+        //     — hence the codex exemption;
+        //   • for any other Responses client the wording alone is not decisive
+        //     (isDshCompactionCallDecisive) — a real dsh >= 0.2.x always declares
+        //     with its adapter header, so nothing is lost, while a plain client
+        //     echoing that sentence is an ordinary turn.
+        // The declaration headers and the dsh UA are untouched: a real dsh host
+        // never claims the codex identity (isCodexHost honors the plugin marker).
+        const codexClaimsCompaction = protocol === "responses" && isCodexHost(req.headers);
+        if (protocol !== null && !codexClaimsCompaction && (isDshCompactionCallDecisive(protocol, parsed) || declaredDshCompaction || declaredCompactHeader)) {
             // #6880: the log must state the ACTUAL identification basis — a
             // declared compaction is recognized by declaration even when the
             // INSTRUCTION text has drifted (the exact case this declaration
