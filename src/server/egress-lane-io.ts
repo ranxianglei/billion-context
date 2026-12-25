@@ -35,10 +35,9 @@
 //      ORDER MATTERS: record BEFORE any serve-from-log — the served view
 //      must contain THIS turn's row; serving before recording hands back
 //      last turn's view and the flow freezes on a zero-op diff, review
-//      7439-deviations P1-1). recordAuthorityTurn stays for the
-//      record-only callers (the responses fast path in handle.ts: never
-//      swaps, only lands the fresh tail, armed=false). legacy skips the
-//      record entirely (never advance the flow with untrusted bytes).
+//      7439-deviations P1-1). Legacy turns differ in the record: legacy
+//      skips the record entirely (never advance the flow with untrusted
+//      bytes).
 //
 // The system row lives INSIDE the recorded view (type "system") but is
 // excluded from the served core — each lane builds its own system block
@@ -46,20 +45,27 @@
 // the lane's OUTBOUND system text (post-injection), so system drift is
 // visible as a +U op on that row.
 //
-// Rollout gate (egressPlane, default 0 — opt-in per owner ruling 2026-11-24) and each lane's arming condition
-// are owned by the caller.
+// Rollout gate (egressPlane — knobs.ts egressPlaneGateOn(), DEFAULT-ON per the
+// 2026-12-09 owner ruling; env BILI_ROLLOUT_EGRESS_PLANE=0/false or config
+// egressPlane:false to disable) and each lane's arming condition are owned by
+// the caller.
 
-import { recoverEgressBase, recordEgressTurn, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, egressEchoContentEq, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
-import { EgressConcurrentWriteError, diffEgressView, EGRESS_H_ROOT_RE } from "../storage/egress-state.js";
-import { assertEnvelopeRequiredForRecord, EnvelopeRejectError } from "./envelope.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
+import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { withoutTurnSeparators } from "../turn-separator.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
-import type { BiliMessage } from "acp-kernel/wire";
-import { acpTag, classifyType, defaultCountTokens, indexToRef, thinkingTokenValue } from "acp-kernel";
+import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
+// #8921 (source-based): refToIndex maps a kernel message ref (m<ledgerSeq>)
+// back to its rid; CompressionState carries the kernel's emergency-truncation
+// latch. Both come from the kernel's own public entry (no cycle — the kernel
+// never imports server code).
+import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -72,9 +78,11 @@ type LaneLog = (level: string, msg: string) => void;
  * reorder means the client is not echoing the server's conversation → the
  * turn degrades to legacy). Part 2 DIVERGENCE: up to 8 sampled rows compare
  * contentType + text length + (short, ≤32KB) exact text. A mismatch does NOT
- * fail the probe — the seam keeps server bytes regardless of what the client
- * sent; sampling only LOGS the divergence event (ruling: 记日志 + 警告,
- * 内容跟服务端, 出站自然收敛). */
+ * fail the probe — the swap below always serves the table's bytes at every
+ * paired slot (ruling 7439-5), so a divergence here is only an early heads-up
+ * that the client's resend differs from the served view (server-side drift: a
+ * tampered or lagging view). The sampler logs the heads-up; the swap's
+ * table-wins behavior is the authoritative one. */
 export function egressAuthorityProbe(
     base: readonly BiliMessage[],
     client: readonly BiliMessage[],
@@ -126,14 +134,14 @@ export function egressAuthorityProbe(
         if (diverged >= 4) break;
     }
     if (diverged > 0) {
-        log("warn", `[${sessionId}] egress-authority divergence: ${diverged} sampled row(s) differ client-vs-server — server bytes win (client edits do not stick until the egress update API exists; discussions/7439 ruling 5)`);
+        log("warn", `[${sessionId}] egress-authority divergence: ${diverged} sampled row(s) differ client-vs-server — the served bytes follow the TABLE (ruling 7439-5); a plugin client's resend is the host echoing the server's conversation, so a divergent slot is server-side drift (a tampered or lagging view), not a client edit`);
     }
     return true;
 }
 
 export interface EgressAuthorityOutcome {
     /** This turn's flow point (possibly empty = bootstrap) — passed to
-     * recordAuthorityTurn as the diff `prev`. */
+     * the lane's record call as the diff `prev`. */
     base: EgressViewRow[];
     /** op_seq the base was read at. recordEgressTurn refuses to append when
      * the log has moved past it since (two requests on one session). */
@@ -144,24 +152,67 @@ export interface EgressAuthorityOutcome {
     /** Flow-swapped core the lane must serve, or null = the lane keeps its
      * own core. */
     swappedCore: BiliMessage[] | null;
-    /** The core recordAuthorityTurn writes this turn, or null = the flow is
+    /** The core the lane's record call writes this turn, or null = the flow is
      * NOT advanced (legacy turn, or a record-only turn whose log is
      * unreadable). */
     recordCore: BiliMessage[] | null;
+    /** #9160: index into `swappedCore` where the client's fresh (unpaired)
+     * rows begin — the seed is [0, tailFrom), everything after is this
+     * turn's tail. Only set on the swap outcome, and only when the
+     * unpaired rows form a contiguous suffix (append-only steady state);
+     * -1 = interleaved (the arrival-order pairing misaligned, #8966) or
+     * nothing fresh — the lane must stay on the full pass. Absent on every
+     * non-swap outcome. */
+    tailFrom?: number;
 }
 
-/** #7574: the ONE arming rule of the authority seam. The server log may
- * replace the conversation only when (a) the plane is on for this install,
- * (b) the request is a plugin-lane turn, (c) that lane's msgid pin
- * succeeded (ids are stable, so "same id = same row" holds) and (d) the
- * request is not a side request (title generation and the other small
- * utility calls share the session's history but are not the conversation).
- * The OpenAI lane always used this rule; the anthropic / responses /
- * google lanes armed on (a) alone, so an unpinned turn or a plain-proxy
- * session could have its conversation replaced by the log. A turn that is
- * not armed is still recorded (the log doubles as the pin ledger). */
-export function egressAuthorityArmed(input: { pluginMode: boolean; pinned: boolean; sideRequest: boolean }): boolean {
-    return egressPlaneGateOn() && input.pluginMode && input.pinned && !input.sideRequest;
+/** The ONE arming rule of the authority seam — the plane is on for this
+ *  install, the request is not a side request (title generation and the other
+ *  small utility calls share the session's history but are not the
+ *  conversation), and the turn is NOT an internal fallback lane. Every
+ *  conversation channel of an egress-ON install — the plugin lane AND the
+ *  anonymous proxy/idle lane alike — runs this one seam end-to-end: the
+ *  kernel eats the ledger-rebuilt prefix + the client's fresh tail
+ *  (full→delta server-side), whether or not the turn carries an x-bili-env
+ *  envelope. There is a single authority mechanism; the envelope is an
+ *  optional input, not a requirement.
+ *
+ *  The INTERNAL fallback lanes are deliberately NOT armed: the degraded
+ *  zombie lane (#2155), the compression-proxy channel (#4855) and the memory
+ *  worker (zcodeMemory) — their payloads are not the session's echoed
+ *  conversation (a synthetic extraction payload, a host whose toolset is
+ *  deferred server-side), and position-pairing them against the session's log
+ *  would feed the wrong bytes to the model (PR #8854 review P0-2/P1-1). They
+ *  keep the record-only behavior: kernel input = their own bytes, record = the
+ *  permissive diff. The pi-subagent fallback channel (#2268) IS armed (#9006):
+ *  a child carries its own conversation key, session and ledger, and its host
+ *  replays the child's own accumulated history — the payload IS the session's
+ *  echoed conversation, so the pairing premise holds against the child's OWN
+ *  log. A side request or a plane-off install is likewise unarmed (recorded
+ *  when the log exists). */
+export function egressAuthorityArmed(input: { sideRequest: boolean; internalFallback: boolean }): boolean {
+    return egressPlaneGateOn() && !input.sideRequest && !input.internalFallback;
+}
+
+/** #8781 (owner task — server-issued row identity): the structural element a
+ *  core id contributes to the swap-pairing key. The kernel content hash (h_)
+ *  and the server-issued row id (r<rid>) BOTH demote to the "" sentinel, the
+ *  same demotion buildEgressViewRows applies to their msgid. The legacy #8781
+ *  flow placeholder (`acp_flow`) demotes too (server-side, not a client
+ *  identity); the post-#8949 codec "" birth handle needs no arm — it IS "".
+ *  The swap pairs the flow's rebuilt base (bytes.id = r<rid>, or legacy h_)
+ *  against the client's fresh cores (codec-minted "" on the egress plane, h_
+ *  off it); keying all of these on "" (instead of on a volatile id that drifts
+ *  with the derivation) makes the pairing survive the rewrite. #9013: the
+ *  diff-side pairing (egressStructKeys, keyed on row.msgid) is RETIRED — the
+ *  diff binds by rid alone and THIS is the only structural pairing left, for
+ *  serving fresh client bytes onto rebuilt ledger rows. A client/host id keys
+ *  on itself, untouched. */
+function structElementOf(id: string): string {
+    const element = elementOfCore(id).element;
+    return EGRESS_H_ROOT_RE.test(element) || EGRESS_R_ROOT_RE.test(element) || FLOW_PLACEHOLDER_RE.test(element)
+        ? ""
+        : element;
 }
 
 /** #8351: structural identity key for a WIRE message (BiliMessage). Positional
@@ -174,10 +225,10 @@ export function egressAuthorityArmed(input: { pluginMode: boolean; pinned: boole
  *  while a single row becoming parts changes shape and remains D+I as required
  *  by #8098-13. Split means an explicit `#pN` marker, not merely multiple rows
  *  colliding on one element id. */
-function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
+export function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
     const elements = new Map<string, BiliMessage[]>();
     for (const message of msgs) {
-        const element = elementOfCore(message.id).element;
+        const element = structElementOf(message.id);
         const existing = elements.get(element);
         if (existing) existing.push(message);
         else elements.set(element, [message]);
@@ -187,12 +238,14 @@ function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         shapeByElement.set(element, messages.some((message) => elementOfCore(message.id).ordinal > 0) ? "split" : "single");
     }
     return msgs.map((message) => {
-        const element = elementOfCore(message.id).element;
+        const element = structElementOf(message.id);
         const toolCallId = typeof message.toolCallId === "string" && message.toolCallId.length > 0
             ? message.toolCallId
             : null;
-        // Same call/result family split as egressStructKeys (the diff side)
-        // — both sides must key identity exactly the same (see its comment).
+        // #8351 family split: a call and its result are TWO messages — the
+        // toolCallId ties them, the role keeps them apart. The retired
+        // egressStructKeys carried the same guarantee (the diff side now
+        // pairs by rid alone, #9013).
         if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
@@ -212,8 +265,8 @@ export function egressTinyBudget(parsed: unknown): boolean {
 }
 
 /** #7664 (PR-A): the in-memory kernel block set for the egress block ledger.
- *  The lane passes it to recordAuthorityTurn / the inline recordEgressTurn
- *  call so the block tables get their per-turn diff (the unified-leg recorder
+ *  The lane passes it to the inline recordEgressTurnSafely call so the block
+ *  tables get their per-turn diff (the unified-leg recorder
  *  never runs for these sessions).
  *
  *  #8453: record-only egress sessions — proxy-mode clients with no pluginMode
@@ -236,13 +289,14 @@ export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput |
         : undefined;
 }
 
+
 /** #B3: the EgressIdentityInput the lane seam derives from the live Session
  *  (KDD #25). Extracted so the title-refresh re-upsert after deriveTitle
  *  (prepare-openai.ts) rebuilds the row with the freshly derived title instead
  *  of the pre-derive null that resolveEgressAuthority stored on a fresh
  *  session. The mapping must not drift from the ingest session-row mapping
  *  (src/storage/ingest.ts:627-655). */
-export function buildEgressIdentityInput(session: Session): EgressIdentityInput {
+function buildEgressIdentityInput(session: Session): EgressIdentityInput {
     return {
         sessionId: session.id,
         parentSessionId:
@@ -320,9 +374,7 @@ export function resolveEgressAuthority(args: {
         if (!wasReset) return { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null };
         // wasReset: fall through — the (now empty) log bootstraps from this turn.
     }
-    // The walk-back (and the truncation it performs) is for authority
-    // sessions only — a mirror log is never repaired by deleting rows.
-    const base0 = recoverEgressBase(st, sessionId, { walk: armed });
+    const base0 = recoverEgressBase(st, sessionId);
     if (base0 === null) {
         if (!armed) {
             log("error", `[${sessionId}] egress: the op log is damaged — turn not recorded (the log is not this session's authority; POST /__bili/egress/reset { sessionId } drops it)`);
@@ -356,15 +408,15 @@ export function resolveEgressAuthority(args: {
     // refreshing the row forever: title/origin/label never land or go stale
     // (the field report: a pi thinking session whose title stayed NULL while
     // its flow rows accumulated). Idempotent upsert = self-healing +
-    // updated_at keeps the sessions row fresh. Best-effort: a failure
-    // degrades to the existing fallback (isEgressOnSession probes
-    // egress_flow directly) — it never fails the request.
+    // updated_at keeps the sessions row fresh. 2026-12-22 (rule 0): NO
+    // best-effort degrade — a failed upsert propagates and fails the request
+    // loudly; the isEgressOnSession egress_flow probe is not a fallback.
     if (armed || session.metadata["egressAuthority"] === true) {
-        try {
+        // 2026-12-22 (rule 0 — 兜底移除): a failed identity upsert is a loud
+        // fault, not a best-effort degrade. It propagates and fails the request
+        // so broken persistence surfaces immediately, instead of leaving the
+        // session invisible to list/GC/load after a restart behind a warn.
         st.ensureEgressIdentity?.(buildEgressIdentityInput(session));
-        } catch (err) {
-            log("warn", `[${sessionId}] egress: identity row upsert failed (best-effort; the egress_flow probe still covers identity): ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
-        }
     }
     if (!armed) {
         // Record-only turn: the lane's own core is written as-is and served
@@ -373,14 +425,56 @@ export function resolveEgressAuthority(args: {
     }
     if (base0.view.length === 0) {
         // Turn-1 cold start (ruling 7439-5): the client bytes are the
-        // content source EXACTLY ONCE — recordAuthorityTurn puts them in
+        // content source EXACTLY ONCE — the turn-1 record puts them in
         // the flow; from turn 2 this branch never runs again for a
         // healthy session.
         log("info", `[${sessionId}] egress-authority: bootstrap — empty flow, client bytes recorded once (turn 1 of the op-log)`);
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core };
     }
-    const base = rebuildCoreFromLog(base0.view) ?? [];
+    // #8841: the swap base must NOT contain capture-time reply rows (direction
+    // "res"). They are server-generated, never echoed by the client, and share
+    // the text structural key with real conversation rows (role is not part of
+    // biliStructKeys) — so arrival-order pairing stole a fresh client row onto a
+    // capture occurrence and the client message vanished from the flow. Filter
+    // them out of the REBUILD source only; the returned `base` (auth.base = the
+    // record diff's `prev`) stays the full view so capture rows are still retired
+    // / preserved by the diff.
+    //
+    // #8841 (mid-history fork): also cap the swap base at the fork point
+    // (egress_base_rid). A fork child inherits the parent's WHOLE flow, but its
+    // branch diverges at the fork point — rows beyond it are the PARENT's
+    // continuation, never the child's lineage. Without the cap, arrival-order
+    // pairing over-pairs the child's fresh tail onto a parent row past the fork
+    // (the child's new message was replaced by the parent's: T2 child conv showed
+    // the parent's u5 where the child's message-6 belonged). For a normal session
+    // egress_base_rid == the last recorded row (buildAck sets it to currentBaseRid
+    // each turn), so the cap is a no-op; it only bites a diverged child whose
+    // seeded base rid sits behind the inherited flow's max rid. The returned
+    // `base` (the record diff's prev) stays the FULL view so the parent rows past
+    // the fork are still retired by the diff (one D-run), never copied into the
+    // child's swap identity.
+    const forkPointRid = st.getEgressBaseRid?.(sessionId) ?? null;
+    const swapBaseView = base0.view.filter((r) => {
+        if (r.direction === "res") return false;
+        if (forkPointRid !== null && forkPointRid > 0 && (r.rid ?? 0) > forkPointRid) return false;
+        return true;
+    });
+    const base = rebuildCoreFromLog(swapBaseView) ?? [];
     if (base.length === 0 || !egressAuthorityProbe(base, core, sessionId, log)) {
+        // 2026-12-22 (rule 0 — owner ruling "eg mode: failure is failure";
+        // "a3 不要回退，eg 模式不能回退到其他模式"): in eg mode a probe failure
+        // (client echo reordered OR the view failed to rebuild) is a LOUD fault —
+        // the turn fails, the flow is NOT advanced, and we NEVER fall back to
+        // legacy client bytes. The non-eg best-effort degrade below (serve client
+        // bytes, re-attempt next turn) is retained ONLY outside eg mode. NO
+        // egressFlowUnreadable latch here: a probe failure is a per-turn
+        // divergence (the flow itself is healthy and a later conforming turn can
+        // still swap), unlike the "no healthy flow point" case above, which is
+        // whole-flow-unreadable and latches for an operator reset.
+        if (egressPlaneGateOn()) {
+            log("error", `[${sessionId}] egress-authority: probe/rebuild failed — flow NOT advanced; eg mode refuses the legacy fallback (turn fails; a later turn re-attempts if the client echo converges)`);
+            throw new EgressAuthorityRejectError(`egress-authority: session ${sessionId} conversation flow failed the probe (reordered echo or unrebuildable view) — eg mode refuses to fall back to legacy bytes`);
+        }
         if (base.length > 0) {
             log("warn", `[${sessionId}] egress-authority: probe failed — flow NOT advanced this turn; legacy bytes served (re-attempts next turn)`);
         }
@@ -407,107 +501,206 @@ export function resolveEgressAuthority(args: {
         else baseByKey.set(k, [base[i]]);
     }
     const baseCursor = new Map<string, number>();
-    const swapped = core.map((c, i) => {
-        const k = coreKeys[i];
+    const swapped: BiliMessage[] = [];
+    // #9160: track where the client's fresh (unpaired) rows begin. Steady
+    // state is append-only — paired (seed) rows first, fresh rows after. A
+    // paired row AFTER the first fresh row means the arrival-order pairing
+    // misaligned (#8966): no clean seed/tail boundary — report tailFrom -1
+    // so the lane stays on the full pass instead of guessing.
+    let tailFrom = -1;
+    let tailInterleaved = false;
+    for (let i = 0; i < core.length; i++) {
+        const c = core[i]!;
+        const k = coreKeys[i]!;
         const group = baseByKey.get(k);
-        if (!group) return c;
+        if (!group) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
         const occ = baseCursor.get(k) ?? 0;
-        if (occ >= group.length) return c;
+        if (occ >= group.length) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
+        if (tailFrom >= 0) tailInterleaved = true;
         baseCursor.set(k, occ + 1);
-        return group[occ]!;
-    });
+        const b = group[occ]!;
+        // Ruling 7439-5: the served bytes follow the TABLE at every paired
+        // slot. The divergence sampler above (egressAuthorityProbe) already
+        // warned if the client's resend differs — a plugin client's resend is
+        // the host echoing the server's conversation, so a divergent slot is
+        // server-side drift (a tampered or lagging view), not a client edit.
+        swapped.push(b);
+    }
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
-    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped };
+    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, tailFrom: tailInterleaved ? -1 : tailFrom };
 }
 
-/** Record THIS turn per the outcome (see the ORDER MATTERS note above):
- * swapped → the swapped core (flow bytes + new client rows),
- * bootstrapping → the client core exactly once, legacy / unreadable
- * record-only turn → skip (the flow must not advance with untrusted or
- * unverifiable bytes). A corrupt log point or a concurrent writer skips
- * this turn (warn); the next turn re-derives from the stored view. Returns
- * the core the lane should serve (the swapped core, or the client core on a
- * bootstrap turn), or null = keep the lane's own core. */
-export function recordAuthorityTurn(
-    st: EgressOpLogStore,
-    sessionId: string,
-    outcome: EgressAuthorityOutcome,
-    systemText: string,
-    log: LaneLog,
-    blockLedger?: EgressBlockLedgerInput,
-    armed = false,
-    // #8349 review (Finding A): the envelope `create` command is the
-    // client's fresh truth — the D gate's designed reanchor exemption
-    // (assertEgressOpsInvariants' `if (reanchor) return`). The openai lane
-    // passes `reanchor: envDebug?.cmd === "create"` on its two direct
-    // recordEgressTurn calls; without the same passthrough here, an armed
-    // anthropic/google/responses session whose create view structurally
-    // diverges from the ledger (rows retiring with no fold carrier) hits
-    // EgressInvariantFaultError → 500 WITHOUT x-bili-env-fault → the client
-    // drops its ack → the next create replays the SAME diff → a permanent,
-    // deterministic 500 loop on exactly the recovery path the protocol
-    // exists for. (Since the 2026-12-15 create fence a mid-session create
-    // never reaches the recorder at all — this passthrough is defense in
-    // depth for the first-message create and for concurrent-create races.)
-    // The identity-twin check still runs (it precedes the
-    // reanchor return), so 400-class identity faults are unaffected.
-    reanchor = false,
-    // #8514 defense (capability tier): the caller's pluginMode — a client
-    // that declares msgid capability is held to real ids from its first turn
-    // (the host-id guard fires on an h_ turn even before any msgid row exists).
-    capabilityDeclared = false,
-): BiliMessage[] | null {
-    if (outcome.recordCore === null) return null;
-    try {
-        recordEgressTurn({
-            store: st,
-            sessionId,
-            prev: outcome.base.length > 0 ? outcome.base : undefined,
-            baseSeq: outcome.baseSeq,
-            conversation: outcome.recordCore,
-            systemText,
-            nowMs: Date.now(),
-            blockLedger,
-            armed,
-            reanchor,
-            capabilityDeclared,
+/** #8921 (source-based): map the kernel's OWN emergency-truncation latch to the
+ *  set of ledger rids it declared clipped. The latch (session.state.emergency
+ *  TruncateLatch) is the kernel's authoritative record of every message it
+ *  clipped this session — {ref: m<ledgerSeq>, text: post-clip text}. On the
+ *  egress plane a message's ref IS its rid (m<rid>, #4316 layer 3), so
+ *  refToIndex(clip.ref) gives the rid. The armed U-gate then exempts a U on
+ *  such a rid BY PROVENANCE (the kernel said it clipped this row), never by
+ *  inspecting the bytes. Exported so each prepare lane can pass
+ *  `egressTruncationRids(session.state)` into its record call. */
+/**
+ * #9160: whether an openai-lane turn takes the incremental kernel pass. All
+ * four conjuncts are load-bearing — each direction is pinned in
+ * tests/egress-authority-ladder.test.ts:
+ *  - egressArmed && egressSwapApplied: the kernel input was ledger bytes
+ *    (authoritative); only then is a tail-only pass sound;
+ *  - egTailFrom >= 0: the swap found a contiguous fresh suffix. A fold-covered
+ *    echo (a stateless client resending a folded original) arrives unpaired
+ *    but MID-VIEW — paired ledger rows follow it, so the swap reports -1 and
+ *    the full pass (whose prune drops the echoes) stays in control. The
+ *    protected zone (preserveRecentTokens) is what guarantees folds never
+ *    cover the recent tail, so a covered echo can never form a contiguous
+ *    suffix. egTailFrom = 0 (whole view fresh) stays eligible and degenerates
+ *    to a full input;
+ *  - snapshotRenderTailStart === undefined: a D-lane render rewrote the view
+ *    with a synthetic summary anchor — no clean boundary, stay full.
+ */
+export function egressIncrementalPassEligible(args: {
+    egressArmed: boolean;
+    egressSwapApplied: boolean;
+    egTailFrom: number;
+    snapshotRenderTailStart: unknown;
+}): boolean {
+    return args.egressArmed && args.egressSwapApplied && args.egTailFrom >= 0
+        && args.snapshotRenderTailStart === undefined;
+}
+
+/** #9160 follow-up: consume a resolveEgressAuthority outcome into the lane's
+ *  swap state and derive the incremental tail boundary. ONE function shared by
+ *  all four prepare lanes — the openai lane grew the inline version first
+ *  (#9160) and anthropic/google/responses were still full-pass; this is the
+ *  shared shape so the boundary derivation cannot drift between lanes.
+ *
+ *  - swappedCore === null: no swap happened (bootstrap / probe-fail legacy /
+ *    non-armed). Nothing consumed; boundary -1 (full pass).
+ *  - incrActive (#8966): the core is ALREADY authoritative — the incremental
+ *    assembly (seed = ledger bytes, tail = fresh client bytes) replaced it
+ *    upstream, so there is nothing to byte-swap. The boundary is the seed
+ *    prefix length (incrSeedCount).
+ *  - otherwise: byte-replace the client core with the ledger-paired core
+ *    (table-wins, ruling 7439-5); the fresh rows are the contiguous unpaired
+ *    suffix the swap reported (tailFrom), -1 when the swap found them
+ *    interleaved (no contiguous suffix).
+ *
+ *  The lane assigns originalMessages = the returned msgs in BOTH consumed
+ *  branches (the pre-swap core in the incr branch, the swapped core
+ *  otherwise) and sets egressSwapApplied — identical to the pre-refactor
+ *  inline blocks. */
+export function egressSwapConsume(args: {
+    swappedCore: BiliMessage[] | null;
+    tailFrom: number | undefined;
+    incrActive: boolean;
+    incrSeedCount: number;
+    msgs: BiliMessage[];
+}): { consumed: boolean; msgs: BiliMessage[]; egTailFrom: number } {
+    if (args.swappedCore === null) return { consumed: false, msgs: args.msgs, egTailFrom: -1 };
+    if (args.incrActive) return { consumed: true, msgs: args.msgs, egTailFrom: args.incrSeedCount };
+    return { consumed: true, msgs: args.swappedCore, egTailFrom: args.tailFrom ?? -1 };
+}
+
+/** #9160: run the kernel for one turn — the incremental tail pass when the
+ *  turn is egress-authoritative with a contiguous fresh tail, the full pass
+ *  otherwise. The ONLY place the two kernel entry points are chosen; all four
+ *  prepare lanes call it so the gate, the tail slice, the ledger view and the
+ *  protection snapshot can never drift between lanes.
+ *
+ *  The incremental pass feeds the kernel ONLY the fresh tail
+ *  (renderMsgs.slice(egTailFrom)); the seed is ledger bytes whose
+ *  refs/blocks were reconstructed from the log (#9151). The global modules
+ *  (prune / absorb) are skipped between folds; the decision nodes (recommend,
+ *  sync-blocks, emergency-truncate) judge on the FULL ledger view via
+ *  ledgerView, and the protection set rides a snapshot computed on that same
+ *  view (the stage-1 piggyback — no persistence).
+ *
+ *  NOTE: this returns the RAW kernel result. The seed is NOT spliced back
+ *  here — on the incremental pass the kernel output IS the tail and the
+ *  ledger is the only full view (#9176). The lane mutates turn.messages
+ *  (applyAbsorbView, attachSubagentSessions) after this call. */
+export function egressKernelPass(args: {
+    core: CompressionCore;
+    renderMsgs: BiliMessage[];
+    egTailFrom: number;
+    egressArmed: boolean;
+    egressSwapApplied: boolean;
+    snapshotRenderTailStart: unknown;
+    state: CompressionState;
+    config: Config;
+    tokenCount: number;
+    tokenCountSource?: "usage" | "estimate";
+    renderTags?: RenderStrategy;
+}): { turn: ProcessTurnResult; egIncremental: boolean } {
+    const egIncremental = egressIncrementalPassEligible({
+        egressArmed: args.egressArmed,
+        egressSwapApplied: args.egressSwapApplied,
+        egTailFrom: args.egTailFrom,
+        snapshotRenderTailStart: args.snapshotRenderTailStart,
+    });
+    const turn = egIncremental
+        ? args.core.processTurnIncremental({
+            messages: args.renderMsgs.slice(args.egTailFrom),
+            ledgerView: args.renderMsgs,
+            protectedSnapshot: computeProtectedSetSnapshot(args.renderMsgs, args.config),
+            state: args.state, config: args.config, tokenCount: args.tokenCount,
+            tokenCountSource: args.tokenCountSource,
+            renderTags: args.renderTags,
+        })
+        : args.core.processTurn({
+            messages: args.renderMsgs, state: args.state, config: args.config,
+            tokenCount: args.tokenCount, tokenCountSource: args.tokenCountSource,
+            renderTags: args.renderTags,
         });
-    } catch (err) {
-        // #8098: the hard-assertion faults must NOT be swallowed. An identity
-        // fault is the client's fault (it lost its ids) → 400 + x-bili-env-fault
-        // so the envelope client keeps its ack and the fault recurs visibly
-        // (#8738 — no silent re-anchor; a create on a live ledger is fenced). An
-        // invariant fault is a server-side regression → loud 500.
-        if (err instanceof EgressIdentityFaultError) {
-            throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
-        }
-        if (err instanceof EgressInvariantFaultError) {
-            throw err;
-        }
-        if (err instanceof EgressConcurrentWriteError) {
-            log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
-        } else {
-            log("warn", `[${sessionId}] egress op-log recording skipped this turn (record failed — the log will not advance until the corruption is resolved; this turn serves the memory-swapped core from the last healthy base, NOT the raw client resend): ${String(err)}`);
-        }
+    return { turn, egIncremental };
+}
+
+export function egressTruncationRids(state: CompressionState | undefined): ReadonlySet<number> {
+    const rids = new Set<number>();
+    for (const clip of state?.emergencyTruncateLatch ?? []) {
+        const idx = refToIndex(clip.ref);
+        if (idx !== null) rids.add(idx);
     }
-    if (outcome.bootstrapping) return outcome.recordCore;
-    return outcome.swappedCore;
+    return rids;
+}
+
+/**
+ * #9176: map the refs the KERNEL's reasoning-blank node declared it blanked in a
+ * fold to ledger rids. The fold booking's processTurn re-renders the full ledger
+ * view and blanks the closed-compress-round reasoning it can finally see (the
+ * cross-boundary rounds the incremental arm never sees). refToIndex gives the rid
+ * (m<ledgerSeq> = m<rid> on the egress plane); the armed U-gate then exempts a U
+ * on those rids — the fold blanking an already-booked reasoning row is server-side
+ * reclaim by provenance, never client drift. Mirrors egressTruncationRids.
+ */
+export function reasoningBlankRidsFromRefs(refs: readonly string[] | undefined): ReadonlySet<number> {
+    const rids = new Set<number>();
+    for (const ref of refs ?? []) {
+        const idx = refToIndex(ref);
+        if (idx !== null) rids.add(idx);
+    }
+    return rids;
 }
 
 /** #8312 (the table-as-input-domain flip): the RECORD half of the seam in
  *  its post-flip shape. The flipped lanes swap PRE-kernel (resolveEgress
  * Authority above), so what gets recorded is the KERNEL'S OUTPUT — and the
  * return is the stamped view the tables now hold (the lane serves it back
- * through rebuildCoreFromLog), not a core. Same ladder as recordAuthority
- * Turn: identity fault → 400 envelope reject (the client lost its ids);
- * invariant fault → loud 500 (server-side regression); concurrent write /
- * corrupt point → warn + skip this turn (null = the lane keeps its own
- * core; the flow does not advance). ORDER MATTERS: record BEFORE any
- * serve-from-log — the served view must contain THIS turn's row.
- *
- *  recordAuthorityTurn stays for the record-only callers (the responses
- *  fast path in handle.ts, which never swaps and only lands the fresh
- *  tail) and its tests. */
+ * through rebuildCoreFromLog), not a core. The ladder: identity fault → 400
+ * envelope reject (the client lost its ids); invariant / corrupt /
+ * concurrent-write / any other recording fault → rethrown loudly (rule 0,
+ * 2026-12-22: there is NO warn-and-skip-this-turn any more — the turn's rows
+ * are never dropped behind a warn). Whether a rethrown fault becomes a loud
+ * 500 or a lane-level warn-and-forward depends on the CALLING lane's outer
+ * catch (named record faults are rethrown there; the generic tail is still a
+ * lane fallback pending the batch-2 owner decision). ORDER MATTERS: record
+ * BEFORE any serve-from-log — the served view must contain THIS turn's row. */
+// #9275: the ledger's established RAW client system (system row `sys_in`);
+// "" when nothing is established (egress off / no row / no sys_in).
+export function establishedSystemFor(sessionId: string): string {
+    const st = getStore().egressOpLogStore();
+    if (st === null || st === undefined) return "";
+    return st.egressSystemInput?.(sessionId) ?? "";
+}
+
 export function recordEgressTurnSafely(
     st: EgressOpLogStore,
     sessionId: string,
@@ -520,46 +713,71 @@ export function recordEgressTurnSafely(
         /** The kernel's OUTPUT this turn (post-rescale, post-inject). */
         conversation: readonly BiliMessage[];
         systemText: string;
+        /** #9275: the client's RAW system for the system row's `sys_in` (see
+         *  recordEgressTurn systemInput). Omitted = legacy single-text stamp. */
+        systemInput?: string;
         log: LaneLog;
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
         /** #8349 review (Finding A): envelope cmd=create is the client's fresh
-          *  truth — forward it so the D gate's reanchor exemption applies (the
-          *  openai lane passes the same; recordAuthorityTurn forwards it too). */
+          *  truth — forward it so recordEgressTurn re-anchors the session. #9298:
+          *  the reanchor retirement is now explicit — an UNTAGGED create emits ONE
+          *  D+range over the non-system prev rows (buildCreateReanchorOps); a
+          *  rid-TAGGED create keeps cited rows' identity (buildFoldOps). The old
+          *  diffEgressView force-retire is gone; the openai lane passes the same. */
         reanchor?: boolean;
-        /** #8514 defense (capability tier): the caller's pluginMode — held to
-          *  real ids from the first turn (see recordEgressTurn capabilityDeclared). */
-        capabilityDeclared?: boolean;
         /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
           *  caller's chain declaration (the responses lane passes it when the body
           *  carries a non-empty previous_response_id) — see recordEgressTurn
           *  chainDeclared. An unverifiable chain declaration whose record would
           *  rewrite or retire ledger rows faults 400 + chain_anchor_unresolved. */
         chainDeclared?: boolean;
-        /** #8552 (owner ruling 2026-12-14): the client-identity channel state of
-          *  THIS turn, so the record catch can refine an egress_identity fault to
-          *  the clear `envelope_required` when the turn carried NO id channel
-          *  (no x_bili_env envelope, no biliMsgIds). `pluginMode` is the lane's
-          *  plugin flag (proxy mode is exempt); hasEnvelope/hasMsgIds are computed
-          *  by the lane from its envRaw/incomingMsgIds. Undefined = the caller did
-          *  not provide it → keep egress_identity (backward compatible). */
-        idChannel?: { pluginMode: boolean; hasEnvelope: boolean; hasMsgIds: boolean };
+        /** #8921 (source-based): the ledger rids the kernel's emergency-truncation
+          *  latch declared it clipped this session (from session.state via
+          *  egressTruncationRids). Forwarded to recordEgressTurn so the armed
+          *  U-gate exempts the kernel's own truncation by provenance. */
+        truncatedRids?: ReadonlySet<number>;
+        /** #9021: the incremental-resend arm re-records ledger seed rows the
+          *  session already owns; forwarded to recordEgressTurn so the fork
+          *  cutoff does not reject them (which re-mints each seed row every
+          *  turn and bloats the ledger). */
+        incrementalResend?: boolean;
+        /** #9301: the client's anchor rid this turn reconciles FROM — set iff the
+          * turn is a RECONCILE (the client's anchor was BEHIND the last anchor the
+          * server issued and the reply's delivery was lost). Forwarded to
+          * recordEgressTurn so the record leg retires ONLY the orphan rows booked
+          * after it (buildReconcileOps) and keeps the prefix the client still
+          * holds — instead of a whole-round re-anchor that would drop the prefix. */
+        reconcileAnchorRid?: number;
+        /** #8970: passed straight to recordEgressTurn — when present, the
+          * append is DEFERRED (the batch is buffered as the turn's pending;
+          * save() flushes it at res-done). */
+        deferTo?: Parameters<typeof recordEgressTurn>[0]["deferTo"];
     },
-): EgressViewRow[] | null {
+): EgressViewRow[] {
     try {
-        return recordEgressTurn({
+        // #9232 (turn-delta half): the per-turn seam records the DELTA
+        // contract — fresh rows → I, bound-and-changed rows → U (provenance
+        // or fault, unchanged), byte-identical survivors → no op, never D.
+        // The armed full-duplicate VIEW assertion belongs to the
+        // view-recording contract, which this seam no longer produces.
+        return recordEgressTurnDelta({
             store: st,
             sessionId,
             prev: args.prev,
             baseSeq: args.baseSeq,
             conversation: args.conversation,
             systemText: args.systemText,
+            systemInput: args.systemInput,
             nowMs: Date.now(),
             blockLedger: args.blockLedger,
             armed: args.armed,
             reanchor: args.reanchor,
-            capabilityDeclared: args.capabilityDeclared,
             chainDeclared: args.chainDeclared,
+            truncatedRids: args.truncatedRids,
+            incrementalResend: args.incrementalResend,
+            reconcileAnchorRid: args.reconcileAnchorRid,
+            deferTo: args.deferTo,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -568,12 +786,6 @@ export function recordEgressTurnSafely(
         // (#8738 — no silent re-anchor; a create on a live ledger is fenced). An
         // invariant fault is a server-side regression → loud 500.
         if (err instanceof EgressIdentityFaultError) {
-            // #8552: refine to envelope_required when this turn carried NO client
-            // id channel (no envelope, no biliMsgIds) — the host id seam bailed. A
-            // turn that offered a channel keeps egress_identity (id lost, not absent).
-            if (args.idChannel) {
-                assertEnvelopeRequiredForRecord(sessionId, { gateOn: egressPlaneGateOn(), pluginMode: args.idChannel.pluginMode, hasEnvelope: args.idChannel.hasEnvelope, hasMsgIds: args.idChannel.hasMsgIds }, err.message);
-            }
             throw new EnvelopeRejectError(sessionId, "egress_identity", err.message);
         }
         // 2026-12-10 (owner ruling — previous_response_id as anchor): the chain
@@ -587,81 +799,85 @@ export function recordEgressTurnSafely(
         if (err instanceof EgressInvariantFaultError) {
             throw err;
         }
-        if (err instanceof EgressConcurrentWriteError) {
-            args.log("warn", `[${sessionId}] egress op-log recording skipped this turn (another request on this session recorded first): ${String(err)}`);
-        } else {
-            args.log("warn", `[${sessionId}] egress op-log recording skipped this turn (record failed — the log will not advance until the corruption is resolved; this turn keeps the lane's own outbound): ${String(err)}`);
+        // #9021 (rule 0): a corrupt ledger point is a server-side record
+        // regression — propagate it loudly (500). A warn-and-keep-going here
+        // would silently drop the turn rows from the ledger.
+        if (err instanceof EgressStateCorruptError) {
+            throw err;
         }
-        return null;
+        // 2026-12-22 (rule 0 — 兜底移除): NO silent skip. A concurrent write or
+        // any other recording failure propagates OUT of this function instead of
+        // dropping this turn's rows and leaving the flow unadvanced. NOTE: this
+        // function no longer swallows; whether the caller turns the throw into a
+        // loud 500 or logs-and-forwards is the CALLING lane's outer-catch policy
+        // (see prepare-{google,anthropic,responses}.ts) — a batch-2 owner call.
+        throw err;
     }
 }
 
-/**
- * #7439 follow-up (C6): egress-on sequence authority. For a session the
- * op log records, the FLOW is the transcript: each core carries its
- * canonical message number — 2026-11-28 (discussions/7903): that number
- * IS the row's rid (one-shot, dense per session, the model-visible tag is
- * "m" + rid) — as `ledgerSeq`, the same display space the kernel's
- * refs/prune/sync/compress consume (CoreMessage .ledgerSeq, refs #4316 L3).
- * Block coordinates resolved from the same flow (ingestSession) live in
- * the identical space, so seq coverage, block pruning and the ref ledger
- * all line up without any conversion.
+/** #9052: stamp the flow's STRUCTURED rid onto a rebuilt conversation.
+ *  Every flow row carries its number as a structured field — `row.rid`, the
+ *  one-shot dense per-session number that IS the row's identity (#9013) —
+ *  and this stamps that number onto the core as `ledgerSeq`, the same space
+ *  the kernel's refs/prune/compress consume (CoreMessage .ledgerSeq, refs
+ *  #4316 L3). The coverage intervals the kernel later proves from these
+ *  stamps (CompressionBlock.coveredRanges — #9120, "recorded only when the
+ *  fold can prove the claim exact") therefore live in the identical flow space:
+ *  no conversion, no view lookup, no id parsing.
  *
- * A core not yet in the flow (fresh this turn) is left un-stamped — its
- * number exists only after recordEgressTurn assigns it, and the id path
- * stays authoritative for it until then. Never fails: an absent store, the
- * flag off, an empty/corrupt view returns the input untouched (the id path
- * keeps working — a sequence stamp is an optimization, not an authority).
- */
-export function stampEgressSeqs(
-    st: EgressOpLogStore | undefined | null,
-    sessionId: string,
-    msgs: readonly BiliMessage[],
+ *  The rid is read from the ROW, never parsed out of an id string. The id
+ *  parse this replaces (the first #9052 attempt) read `r<rid>` back out of
+ *  the message id with a regex — the owner ruled that out: identity must
+ *  never be recovered by parsing a string, because it silently degrades
+ *  every id that is not already `r<rid>` (host element ids, h_ content
+ *  hashes) to unattested, a rule-0 fallback. The row's rid is exact for
+ *  EVERY row — h_ and host rows included — because the record leg numbers
+ *  every row at record time (#8908) and the number travels WITH the row.
+ *
+ *  Non-carrier rows are re-keyed to their kernel-space id `r<rid>` so the
+ *  kernel's ref map (byRaw) agrees with the flow; the carrier
+ *  (acp_summary_bN) keeps its kernel identity — it has no rid-backed ref,
+ *  and re-keying would mint a fake identity forkSnapshot's byRaw check
+ *  rejects — but still carries its booked rid, so it never re-enters the
+ *  flow fresh and drifts (#9004/#9010). A row with no usable rid (none on
+ *  a healthy flow — rid is mandatory at record time) passes through
+ *  untouched, element by element. */
+export function stampFlowNumbers(
+    rebuilt: readonly BiliMessage[],
+    rows: readonly EgressViewRow[],
 ): BiliMessage[] {
-    if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
-    let view: EgressViewRow[];
-    try {
-        view = st.egressStateView(sessionId);
-    } catch {
-        return msgs as BiliMessage[];
-    }
-    if (view.length === 0) return msgs as BiliMessage[];
-    const byId = new Map<string, number>();
-    for (const row of view) {
-        if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid > 0) {
-            if (row.msgid !== "") {
-                byId.set(row.msgid, row.rid);
-                continue;
-            }
-            // 2026-12-10 (server-issued identity): a "" row carries no client
-            // id — the core id recorded in its BYTES is the only handle the
-            // compress face has (deterministic content hash; a resend matches
-            // byte-for-byte). First-wins: duplicate-content rows share one
-            // hash (ClusterCounter gives the _N variants distinct hashes), so
-            // the map stays injective; the live lane stamps positionally.
-            try {
-                const parsed = JSON.parse(row.bytes) as { id?: unknown };
-                if (typeof parsed.id === "string" && parsed.id.length > 0 && !byId.has(parsed.id)) byId.set(parsed.id, row.rid);
-            } catch { /* not core JSON — the row stays unkeyed here */ }
-        }
-    }
-    if (byId.size === 0) return msgs as BiliMessage[];
+    // Alignment contract: `rebuilt` comes from rebuildCoreFromLog, which
+    // skips system rows (and returns null on ANY unparseable row), so on
+    // success rebuilt is 1:1 with the NON-SYSTEM rows, in order. Mirror that
+    // skip so the pairing stays correct even if a future caller hands us an
+    // un-filtered view — the production caller (egressOpLogSource) pre-filters,
+    // so this is a no-op there. Never pair positionally against rows that
+    // still contain system rows: that would silently shift every stamp.
+    const numbered = rows.filter((r) => r.type !== "system");
     let touched = false;
-    const out = msgs.map((m) => {
-        const n = byId.get(m.id);
-        if (n === undefined || m.ledgerSeq === n) return m;
-        touched = true;
-        return { ...m, ledgerSeq: n };
+    const out = rebuilt.map((m, i) => {
+        const row = numbered[i];
+        if (row === undefined || typeof row.rid !== "number" || row.rid < 1) return m;
+        let next = m;
+        if (row.type !== "acp_summary") {
+            const kernelId = `r${row.rid}`;
+            if (next.id !== kernelId) next = { ...next, id: kernelId };
+        }
+        if (next.ledgerSeq !== row.rid) next = { ...next, ledgerSeq: row.rid };
+        if (next !== m) touched = true;
+        return next;
     });
-    // The SAME reference is returned whenever nothing was stamped, so the
-    // lanes' reference-inequality discriminators (snapshot-view replacement)
-    // keep their exact meaning; a stamped view is a genuine replacement.
-    return touched ? out : (msgs as BiliMessage[]);
+    // The SAME reference is returned whenever nothing was baked, so the
+    // lanes' reference-inequality discriminators keep their exact meaning
+    // (the same contract the positional stamper and the retired msgid table
+    // both honoured).
+    return touched ? out : (rebuilt as BiliMessage[]);
 }
 
 /** Live-rid stamping (2026-11-29 owner ruling; supersedes the msgid→rid
- * lookup in stampEgressSeqs for the prepare lanes — that one stays for the
- * kernel compress face, which stamps from the existing view only).
+ * lookup that the compress face used to run — retired outright (#9052):
+ * the compress face now bakes the row's structured rid at source
+ * (stampFlowNumbers), with no view and no table).
  *
  * WHY: the kernel mints `mNNNNN` from a per-process in-memory counter for
  * messages that arrive UNstamped, and a message that already has a ref is
@@ -688,89 +904,207 @@ export function stampEgressSeqs(
  * (#8774 review F2: without the flag here, a re-prepare round would stamp
  * the OLD rids into the response while the record force-retires them —
  * every citation the client echoes back would anchor on a retired row).
- *
  * Same reference returned whenever nothing changed (reference-inequality
- * discriminators, like stampEgressSeqs). Returns the input untouched when
- * the plane is off / the store is unavailable / the view cannot be read.
+ * discriminators). Returns the input untouched when
+ * the plane is off / the store is unavailable; a view that cannot be read
+ * (corrupt or transient IO) fails closed rather than passing un-stamped rows
+ * to the kernel (#9029).
  */
 export function stampEgressRids(
     st: EgressOpLogStore | undefined | null,
     sessionId: string,
     msgs: readonly BiliMessage[],
     systemText: string | undefined,
-    opts?: { reanchor?: boolean },
+    opts?: { reanchor?: boolean; incrementalResend?: boolean },
+): BiliMessage[] {
+    // #8908: the speculative full structural diff that used to live here is
+    // retired. rid allocation is now the per-row pass in ingressEgressRows —
+    // each row binds BY RID against the live view (declared acp tag, else the
+    // server-issued r<rid>), everything else takes the next number above the
+    // frontier. Same two guards as the record leg's upsertEgressRows (#9013:
+    // rid-only binding), so the number the kernel sees IS the number the record
+    // leg claims. Kept as a
+    // named seam so the prepare lanes and their suites read as one entry point.
+    return ingressEgressRows(st, sessionId, msgs, systemText, opts);
+}
+
+/** #8949 (retires the #8781 transport placeholder; owner task — server-issued
+ *  row identity): rewrite the kernel's message id to the server-issued row id
+ *  `r<rid>`. On the egress plane the codec mints NO id for id-less rows ("" =
+ *  no identity yet, see kernel deriveCanonicalMessageId) — the "" is what gets
+ *  stamped here. `h_` roots and the legacy `acp_flow` placeholder (#8781,
+ *  retired; FLOW_PLACEHOLDER_RE) are rewritten too as defense-in-depth for
+ *  pre-retirement stored bytes / any off-plane path that reaches the egress
+ *  plane. ONLY those shapes are rewritten — a client/host id is the client's
+ *  own identity and passes through byte-identical. Returns the SAME reference
+ *  when there is nothing to rewrite (the reference-inequality discriminators in
+ *  the lanes keep their meaning). The rid is the row's flow message number,
+ *  minted by the per-row pass in ingressEgressRows — "the number minted here IS
+ *  the number recorded". */
+function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
+    const { element, ordinal } = elementOfCore(m.id);
+    if (element !== "" && !EGRESS_H_ROOT_RE.test(element) && !FLOW_PLACEHOLDER_RE.test(element)) return m;
+    const id = ordinal > 0 ? `r${rid}#p${ordinal}` : `r${rid}`;
+    if (m.id === id) return m;
+    return { ...m, id };
+}
+
+/** #8908 (owner task — 增量入 flow → 拿 rid → 再进内核): the per-row rid
+ *  ingress that REPLACES stampEgressRids' full structural diff on the pre-kernel
+ *  leg. Each row is given its number BY ROW against the live view — there is no
+ *  whole-flow structural pass:
+ *
+ *   - a row whose leading acp tag (declaredRid) or server-issued `r<rid>` id
+ *     (serverRid, recovered by buildEgressViewRows) names a LIVE row binds to
+ *     that rid. The same two guards upsertEgressRows uses (#8841 direction,
+ *     #8841 fork cutoff — #9013 retired msgid agreement: the rid IS the
+ *     identity) are applied HERE so the number the kernel sees IS the number
+ *     the record leg will claim — the two legs can never diverge on which row
+ *     a rid binds.
+ *   - any other row is a fresh row and takes the next number above the frontier
+ *     (dense, monotonic, never reused).
+ *
+ * The rid is then stamped onto the message (ledgerSeq + `r<rid>` id via
+ * withServerRowId) so the kernel renders m<rid> citations and the record leg
+ * binds the row back by rid. Returns the SAME reference whenever nothing
+ * changed; returns the input untouched when the plane is off / the store is
+ * unavailable. A view that cannot be read (corrupt or transient IO) fails
+ * closed rather than passing un-stamped rows to the kernel (#9029).
+ *
+ * `reanchor` mirrors the diff's force-retire (#8774 review F2): a reanchor
+ * round with no row declaring a rid binds NOTHING and mints fresh rids, so a
+ * re-prepare round never stamps the old rids the record leg is force-retiring. */
+export function ingressEgressRows(
+    st: EgressOpLogStore | undefined | null,
+    sessionId: string,
+    msgs: readonly BiliMessage[],
+    systemText: string | undefined,
+    opts?: { reanchor?: boolean; incrementalResend?: boolean },
 ): BiliMessage[] {
     if (st === null || st === undefined || !egressPlaneGateOn()) return msgs as BiliMessage[];
-    let view: EgressViewRow[];
-    try {
-        view = st.egressStateView(sessionId);
-    } catch {
-        return msgs as BiliMessage[];
-    }
-    // Prospective allocation (see WHY above). The diff mutates rid fields
-    // on the FRESH `next` rows only — never on `view` (which holds the
-    // stored rows' rids) — so this read path writes nothing.
+    // #9029: fail closed when the view cannot be read. A view that cannot be
+    // read — corrupt state, or a transient IO error — must not silently
+    // de-authority numbering; the egress plane has no id-path fallback (rid is
+    // the sole address, #9013, and the kernel ref allocator now faults on
+    // ledgerSeq-less rows, #9029), so returning these rows un-stamped would
+    // only defer the failure into a misleading kernel fault. Let the real cause
+    // propagate instead. (The compress face no longer reads the view at all —
+    // since #9052 it bakes the row's structured rid at source
+    // (stampFlowNumbers), so there is no view read here to fail open or
+    // closed.)
+    const view = st.egressStateView(sessionId);
     const next = buildEgressViewRows(msgs, systemText);
-    const ops = diffEgressView(view, next, st.egressStateMaxRid?.(sessionId) ?? 0, { reanchor: opts?.reanchor === true });
+    // Live rid → row (first-wins), mirroring upsertEgressRows' prevByRid. The
+    // frontier starts at the store's MAX(rid) and rises over every live rid, so
+    // a fresh number is always above everything ever issued.
+    const liveByRid = new Map<number, EgressViewRow>();
+    // #9014: view position of each live row, so the fork cutoff is evaluated BY
+    // POSITION (a mid-view row sits earlier in the view than the tail but
+    // carries a HIGHER rid — a numeric `existing.rid <= cut` rejects it).
+    const livePosByRid = new Map<number, number>();
+    let rid = Math.max(st.egressStateMaxRid?.(sessionId) ?? 0, 0);
+    for (const [vi, r] of view.entries()) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+        if (typeof r.rid === "number" && r.rid >= 1) {
+            if (!liveByRid.has(r.rid)) {
+                liveByRid.set(r.rid, r);
+                livePosByRid.set(r.rid, vi);
+            }
+            if (r.rid > rid) rid = r.rid;
+        }
+    }
+    const forceRetire =
+        opts?.reanchor === true && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
+    // #9021: the incremental-resend arm (#8966) replays the session's OWN
+    // ledger seed rows (rebuilt from the recorded bytes) — the same "server
+    // re-recording its own view" category the compress fold is exempted under
+    // (recordEgressTurn matchCutoffRid). The ack watermark (egress_base_rid)
+    // lags a raw-client resend that never acks, so the fork cutoff would
+    // reject every seed row's bind and re-mint it to a fresh rid each turn
+    // (ledger bloat -> stale anchor). Skip the cutoff for the incremental arm.
+    const cut = opts?.incrementalResend === true ? undefined : (st.getEgressBaseRid?.(sessionId) ?? undefined);
+    // #9014: the cutoff row's view position (undefined when it is not in the
+    // live view — retired — and the numeric compare is the fallback below).
+    const cutPos = cut !== undefined && cut >= 1 ? livePosByRid.get(cut) : undefined;
+    const consumed = new Set<number>();
     const sysOffset = next.length - msgs.length;
     let touched = false;
     const out = msgs.map((m, i) => {
         const row = next[i + sysOffset];
-        const n = row?.rid;
-        if (typeof n !== "number" || n < 1 || m.ledgerSeq === n) return m;
-        touched = true;
-        return { ...m, ledgerSeq: n };
-    });
-    return touched ? out : (msgs as BiliMessage[]);
-}
-
-// #8732 native review lane (R5): the citation-tag stamper.
-//
-// The kernel's render strategies tag only the cores a lane asks for —
-// "text-plus-tool-result" covers contentType text + tool-result, so a
-// REASONING core and a TOOL-CALL core reach the ledger WITHOUT their
-// `<acp ...>ref</acp>` tag. The native review lane's R5 requires EVERY
-// recorded row's bytes text to carry its own row's ref tag; the stamper
-// closes that gap for exactly the cores the kernel skipped.
-//
-// Identity comes from stampEgressRids' prospective stamp: ledgerSeq IS the
-// rid this core's row will get (same diffEgressView the record runs —
-// "the number minted here IS the number recorded"), and indexToRef(ledgerSeq)
-// is the ref the kernel's own assignRefs ledgerSeq path would have minted
-// (refs.ts), so request rows and stamped rows stay consistent.
-//
-// Idless rows are exempt and stay byte-identical: "" and h_-root elements
-// never reach a pinned host lane, and the proxy/idless lanes golden-pin
-// their bytes (R5-proxy checks bytes.id, not tags).
-// #8774: LEADING_ACP_TAG_RE lives in egress-record.ts now — the storage layer
-// owns the declared-rid reading (the diff's rid-first pass and this stamp
-// share ONE definition; a storage→server import would be a cycle).
-
-export function stampEgressCitations(msgs: readonly BiliMessage[]): BiliMessage[] {
-    let touched = false;
-    const out = msgs.map((m) => {
-        const stamped = stampEgressCitation(m);
-        if (stamped !== m) touched = true;
+        // System row (sentinel rid 0) and any row buildEgressViewRows did not
+        // produce a row for are left untouched.
+        if (!row || row.msgid === EGRESS_SYSTEM_MSGID) return m;
+        let n: number;
+        // #9021: server-issued r<rid> first (sole numbering authority, #9030),
+        // declared tag only as the id-less fallback — mirrors upsertEgressRows.
+        const bindRid = forceRetire ? undefined : (row.rid ?? row.declaredRid);
+        const existing = bindRid !== undefined && bindRid >= 1 ? liveByRid.get(bindRid) : undefined;
+        if (existing !== undefined && !consumed.has(existing.rid!)) {
+            // Same guards as upsertEgressRows — #9013: the rid IS the identity
+            // (the msgid-agreement guard is retired; keeping it would re-diverge
+            // the two legs on exactly the fork rows this binds): never cross
+            // directions (#8841), never bind a post-fork occurrence (#8841).
+            // A rejected bind falls through to a fresh number.
+            const pd = existing.direction;
+            // #9276: a bind keyed by the server-issued r<rid> IS the row's
+            // identity (#9013) — the row explicitly claims the ledger rid. The
+            // direction DERIVED from its bytes (an untagged row defaults to
+            // "req") is a recording hint, not evidence; it must never reject
+            // that claim (res tool-call rows are never tagged — #8856 — so
+            // their echo always derives "req"). A genuinely fresh row never
+            // carries a prev rid; a forged or drifted r<rid> still meets
+            // reconcile's content-confirm and the armed U-gate. A declaredRid-
+            // only bind (tag without r<rid> id) stays strict — the tag declares
+            // its own dir.
+            const bindById = row.rid !== undefined;
+            const dirOk = bindById || pd === undefined || row.direction === undefined || pd === row.direction;
+            // #9014: fork cutoff BY VIEW POSITION (see `cutPos` above) — a
+            // mid-view row at or before the tail binds even when its rid is above
+            // the tail's; the numeric compare is the retired-cutoff fallback.
+            // Mirrors upsertEgressRows' guard exactly.
+            const existingPos = livePosByRid.get(existing.rid!);
+            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number"
+                || (cutPos !== undefined ? existingPos !== undefined && existingPos <= cutPos : existing.rid <= cut);
+            if (dirOk && cutOk) {
+                n = existing.rid!;
+                consumed.add(n);
+            } else {
+                n = ++rid;
+            }
+        } else {
+            // Fresh row (no live counterpart, or a stale/retired rid): next
+            // number above the frontier.
+            n = ++rid;
+        }
+        let stamped: BiliMessage = m;
+        if (stamped.ledgerSeq !== n) {
+            stamped = { ...stamped, ledgerSeq: n };
+            touched = true;
+        }
+        const rekeyed = withServerRowId(stamped, n);
+        if (rekeyed !== stamped) {
+            stamped = rekeyed;
+            touched = true;
+        }
         return stamped;
     });
     return touched ? out : (msgs as BiliMessage[]);
 }
 
-function stampEgressCitation(m: BiliMessage): BiliMessage {
-    const seq = m.ledgerSeq;
-    if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1) return m;
-    const element = elementOfCore(m.id).element;
-    if (element === "" || EGRESS_H_ROOT_RE.test(element)) return m;
-    const ref = indexToRef(seq);
-    const text = m.text ?? "";
-    // Already tagged with this row's ref (the kernel tagged it, or an earlier
-    // stamp) → leave it. A foreign leading tag is left in place: the new tag
-    // prepends ahead of it, so the row's own ref stays the first match.
-    const leading = LEADING_ACP_TAG_RE.exec(text);
-    if (leading !== null && leading[1] === ref) return m;
-    const tokens = defaultCountTokens(text) + thinkingTokenValue(m.thinkingTokens);
-    return { ...m, text: `${acpTag(ref, tokens, classifyType(m))}\n${text}` };
-}
+// #8856 (owner ruling 2026-12-18): the citation-tag stamper lived here
+// (stampEgressCitations / stampEgressCitation, the #8732 native review lane's
+// R5 tagger) and is REMOVED — the tag is now minted at record time in the
+// storage layer (stampEgressOpCitations in egress-record.ts), from the same
+// diff that issues the row's rid. The server-side stamper was wrong by
+// construction on three counts (issue #8856): it tagged from a look-ahead
+// ledgerSeq a later-inserted turn separator could shift (the rid-29/30
+// off-by-one between the stamped rid and the recorded rid); its idless-row
+// exemption (#8781) covered EVERY row after #8804 removed the pin, so the
+// stamping was dead; and it ran on the req path only — the res records
+// (recordEgressReply / recordEgressGenerationOrphan) never saw it. The record
+// layer sees every lane and every direction, and the owner's two assertions
+// (the flow-table bytes carry a tag; the tag's rid IS the row's rid) are
+// checked there before any write.
 
 /**
  * 2026-12-10 (server-issued identity): record the assistant REPLY into the
@@ -827,12 +1161,15 @@ export function recordEgressReply(
         // view-based check alone would wrongly record a "" reply onto such a
         // session and collide with the idless sentinel — the exact corruption
         // this skip exists to prevent).
-        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
+        // #9293: res rows are server-issued; their msgid carries the upstream
+        // response id (resid), never a client identity — exclude them from the
+        // host check so a stamped resid can't flip an idless session to host.
+        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && r.direction !== "res" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
             || (st.egressHasHostMsgid?.(sessionId) ?? false);
         if (ledgerIsHost) return false;
         // Idempotency / degenerate-continuation guard (review M3/M1): a reply
         // SEQUENCE identical to the ledger's current tail (same count, same role
-        // + same kernel id at every position) is a re-continuation or a retry —
+        // + same CONTENT at every position) is a re-continuation or a retry —
         // the ledger already holds it, and recording it again would duplicate
         // the rows (an empty-input continuation whose mock/upstream reply
         // matches the previous one). This generalizes the original single-message
@@ -841,7 +1178,18 @@ export function recordEgressReply(
         // history) would otherwise accumulate duplicates PERMANENTLY — no later
         // request diff can remove them (the client never re-sends the history),
         // and a restart/cold load shows the reply twice to the model. Real
-        // continuations differ in content → differ in kernel id → record.
+        // continuations differ in content → record.
+        // #9271: the comparison is CONTENT, never the id field. The recorded
+        // row's bytes.id is the server-issued r<rid> (the record leg rewrites
+        // it, #8908), while the incoming reply carries the kernel's own id
+        // ("" on the plane since #8949) — the two id spaces never agree, so
+        // the old `tailId !== msg.id` comparison was dead the moment a reply
+        // was recorded and every retry duplicated the tail.
+        // egressEchoContentEq strips the server-managed id class (h_ /
+        // r<rid> / acp_flow / ""), the citation tag layer and the volatile
+        // sidecars, then compares the content JSON. The probe drops exactly
+        // the fields buildEgressViewRows drops from a recorded row, so both
+        // sides reduce to the same content shape.
         {
             const n = replyMessages.length;
             if (view.length >= n) {
@@ -850,9 +1198,9 @@ export function recordEgressReply(
                     const tail = view[view.length - n + i]!;
                     const msg = replyMessages[i]!;
                     if (tail.msgid === EGRESS_SYSTEM_MSGID || msg.role !== tail.role) { allMatch = false; break; }
-                    let tailId: string | undefined;
-                    try { tailId = (JSON.parse(tail.bytes) as { id?: unknown }).id as string | undefined; } catch { tailId = undefined; }
-                    if (tailId === undefined || tailId !== msg.id) { allMatch = false; break; }
+                    const probe: Record<string, unknown> = { ...(msg as unknown as Record<string, unknown>) };
+                    for (const k of ["id", "ledgerSeq", "orphan", "direction", "cacheControl", "wireIndex"]) delete probe[k];
+                    if (!egressEchoContentEq(tail.bytes ?? "", JSON.stringify(probe))) { allMatch = false; break; }
                 }
                 if (allMatch) return false;
             }
@@ -863,6 +1211,11 @@ export function recordEgressReply(
         // the reply tail.
         const requestCore = rebuildCoreFromLog(view);
         if (requestCore === null) return false;
+        // #9121: legacy ledgers may still carry acp_turn_sep_* rows booked
+        // before the record seam started stripping them. The flow writer now
+        // refuses separator rows outright (EgressInvariantFaultError), so heal
+        // the rebuilt view at read time; new sessions have none — no-op.
+        const requestHistory = withoutTurnSeparators(requestCore);
         const baseSeq = st.egressStateMaxSeq(sessionId);
         const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
         const before = view.length;
@@ -875,20 +1228,55 @@ export function recordEgressReply(
             // with the explicit 'res' direction, the same direction the
             // record-at-generation capture path gives them, so both recorders
             // agree on a row's source direction without any diff inference.
-            conversation: [...requestCore, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
+            conversation: [...requestHistory, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
             systemText,
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,
             // and an append never trips the armed U/D/I invariants. Since
-            // #8751 this runs for EVERY mode (host included) — the request
-            // re-base guard in recordEgressTurn reconciles the reply's h_ ids
-            // against the orphan rows the record-at-generation pass already
-            // landed (bytes.id carry the canonical base), so a captured reply
-            // never faults a host ledger; the idempotency guard above usually
+            // #8751 this runs for EVERY mode (host included) — the record-at-generation
+            // orphan reconcile in recordEgressTurn matches the reply against the
+            // orphan rows already landed (bytes.id carry the canonical base), and
+            // #8804's demote keeps any self-hashed h_ off the log, so a captured
+            // reply never faults a host ledger; the idempotency guard above usually
             // short-circuits this call anyway (the orphan pass recorded first).
         });
         return recorded.length > before;
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
+        // #8856 (review P1): the owner's citation-tag assertion is a hard fault —
+        // never degrade it to a warn line on the response path. Same rule as
+        // recordEgressTurnSafely's rethrow ladder: the row must not land untagged.
+        // Log it first, then rethrow — the throw silences every downstream warn,
+        // and a silent invariant fault is the one thing we must not ship (review
+        // P1-1: observability must not regress when the fault is loud).
+        if (err instanceof EgressInvariantFaultError) {
+            log?.("error", `[egress] reply record FAILED the citation-tag assertion (session=${sessionId}): ${err.message}`);
+            throw err;
+        }
+        // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is
+        // failure", #9061 batch-3 review MAJOR-1): in eg mode a reply-record
+        // failure is a hard fault — mark + rethrow so the caller's eg block
+        // (handoff-response.ts, the "reply record fallback FAILED" catch) surfaces
+        // it loudly, instead of the best-effort swallow below letting the turn
+        // "succeed" with a missing reply row. The caller logs the surfacing
+        // decision, so this throws without a duplicate log line. EXCEPTION:
+        // EgressConcurrentWriteError is the #8970 benign CAS guard (a concurrent
+        // writer won the flush; nothing was written; the dangling wire tag
+        // self-heals via the client's echo re-record) — it falls through to the
+        // best-effort path in BOTH modes, consistent with handoff-response.ts:706.
+        // Non-eg keeps the best-effort ladder below (shadow lane, out of scope).
+        if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) {
+            markEgressRecordingFault(err);
+            throw err;
+        }
+        // #9021 (rule 0) + #8920 (non-eg best-effort): a corrupt ledger point on
+        // the reply shadow lane is observable but best-effort — the reply path
+        // never breaks the response. (In eg mode the gate above rethrows first.)
+        if (err instanceof EgressStateCorruptError) {
+            log?.("error", `[egress] reply record: corrupt ledger point (session=${sessionId}) — reply row dropped (best-effort, #8920): ${err.message}`);
+            return false;
+        }
         log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
         return false;
     }

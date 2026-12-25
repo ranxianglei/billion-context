@@ -1,4 +1,4 @@
-import { defaultConfig, DEFAULT_CCR_CONFIG, type Config, type Prompts } from "acp-kernel";
+import { defaultConfig, type Config, type Prompts } from "acp-kernel";
 import { parse as parseJsonc, printParseErrorCode, type ParseError } from "jsonc-parser";
 import { readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -68,6 +68,17 @@ export type ProviderRoute = {
      *  body must still parse as the declared protocol or it relays verbatim
      *  (#1284). Invalid values reject the config load loudly. */
     protocol?: WireProtocol;
+    /** #9258: v1internal egress dialect for requests matching this key.
+     *  "cloudcode" (default) re-wraps the outbound body into the Antigravity
+     *  CloudCode envelope and forwards the /v1internal:* path verbatim — the
+     *  dialect a real CloudCode upstream (daily-cloudcode-pa.googleapis.com)
+     *  speaks (#3129). "standard" is the cross-protocol arm: a v1internal
+     *  CLIENT (agy) still gets its response enveloped, but the upstream is a
+     *  standard Google Generative Language endpoint, so the egress body is sent
+     *  UNWRAPPED and the path is rewritten /v1internal:{method} →
+     *  /v1beta/models/{model}:{method}. Invalid values reject the config load
+     *  loudly (#1909 stance). */
+    v1internalEgress?: "cloudcode" | "standard";
     /** Per-provider compression overrides (level 2 of 3). See CompressSettings. */
     compress?: CompressSettings;
     /** Per-provider wire-compat overrides. `roles` maps message roles to the
@@ -627,32 +638,6 @@ export type CompressSettings = {
         /** Enable the block-lifecycle tools for this scope. Absent/false = off. */
         enabled?: boolean;
     };
-    /** [#1097] Kernel CCR content store (kernel `Config.ccr`, acp-kernel
-     *  0.0.84). When `enabled`, oversized tool results (>= minToolTokens) are
-     *  ID-referenced at arrival by the kernel's ccr-store node (prune →
-     *  ccr-store → absorb): the wire keeps a deterministic `[acp-stored` …
-     *  placeholder and the original goes into the session's kernel
-     *  `MessageContentStore`, retrievable via the injected retrieve tool.
-     *  Lossless by default — a retrieve not made costs one cheap tool call,
-     *  whereas a distilled-away detail is gone for good. ID-reference wins
-     *  over absorb (kernel ordering). Off unless explicitly enabled at some
-     *  level. Merged sub-field-wise across the three levels like `absorb`. */
-    ccr?: {
-        /** Enable CCR for this scope. Absent/false = off (kernel semantics). */
-        enabled?: boolean;
-        /** Tool results smaller than this many tokens stay verbatim
-         *  (kernel default 4000). */
-        minToolTokens?: number;
-        /** Tool-name patterns (glob suffix allowed) never CCR-stored
-         *  (kernel default: none). */
-        excludeTools?: string[];
-        /** Rename the retrieve tool (default "acp_retrieve"). Must stay unique
-         *  against the client's own tool names. */
-        toolName?: string;
-        /** Max characters for the placeholder head/command preview (kernel
-         *  default 96). */
-        maxHeadChars?: number;
-    };
     /** [#1336] Planning-aware retrieval: when `planAware` is true,
      *  search_context re-ranks its candidate blocks against the session's
      *  current todo/task state (the latest protectedLatestTools snapshot in
@@ -662,7 +647,7 @@ export type CompressSettings = {
      *  are all reused unchanged. Disabled or no plan state in context ⇒
      *  byte-identical output to the plain lexical ranking. Off by default;
      *  measure before enabling in shared configs. Merged sub-field-wise across
-     *  the three levels like `absorb`/`ccr`. See src/decompress-shared.ts. */
+     *  the three levels like `absorb`. See src/decompress-shared.ts. */
     search?: {
         /** Enable plan-aware re-ranking + steering for search_context.
          *  Absent/false = off (byte-identical output). */
@@ -1052,6 +1037,25 @@ export function resolveDeclaredProtocol(routes: ProviderRoutes, url: string | un
     return best;
 }
 
+/** #9258: resolve the v1internal egress dialect for an upstream URL — the
+ *  deepest route key that explicitly declares `v1internalEgress` wins
+ *  (longest-prefix, mirroring resolveDeclaredProtocol); default "cloudcode"
+ *  preserves the #3129 round-trip for every existing deployment. */
+export function resolveV1EgressDialect(routes: ProviderRoutes, url: string | undefined): "cloudcode" | "standard" {
+    if (!url) return "cloudcode";
+    const path = url.split("?", 2)[0];
+    let best: "cloudcode" | "standard" = "cloudcode";
+    let bestLen = -1;
+    for (const key of Object.keys(routes)) {
+        const dialect = routes[key].v1internalEgress;
+        if (dialect === undefined) continue;
+        if (path === key || path.startsWith(key + "/")) {
+            if (key.length > bestLen) { bestLen = key.length; best = dialect; }
+        }
+    }
+    return best;
+}
+
 export type ProxyOptions = {
     port: number;
     host: string;
@@ -1223,7 +1227,7 @@ export type ProxyOptions = {
      *  request carries ACP artifacts / a `<bili-chain …/>` checkpoint in the
      *  BODY but no x-bili-hop header, record an advisory observation and/or apply
      *  first-processor-wins passthrough (#1086/#1421). OFF by default (#1683
-     *  follow-up): scanning the body can false-positive on CCR/file-introduced
+     *  follow-up): scanning the body can false-positive on file-introduced
      *  text and model-echoed tags, so by default ONLY the x-bili-hop header drives
      *  chain recognition. Re-enable via env BILI_CHAIN_CONTENT=1 or
      *  `chainContentDetection: true` in the config file (env wins). The
@@ -1242,13 +1246,6 @@ export type ProxyOptions = {
      *  chainContentDetection (inbound body-detection is also default OFF); the
      *  x-bili-hop passthrough is unaffected either way. */
     chainEgressStamp?: boolean;
-    /** #1085: freeze the client's head-system text into a per-session sticky
-     *  anchor and append detected changes to the conversation as trailing
-     *  notes, keeping the forwarded prefix byte-stable for the provider's
-     *  prefix cache when instruction files (AGENTS.md & co.) change mid-
-     *  session. Default OFF; enable with env BILI_STABLE_SYSTEM_ANCHOR=1 or
-     *  `stableSystemAnchor: true` in the config file (env wins). */
-     stableSystemAnchor?: boolean;
  };
 
 /** #2028/#3651/#3723: dsh client-lane settings namespace. The former
@@ -1280,6 +1277,13 @@ interface DshFileSettings {
      *  rename exists for machines where another plugin occupies the same name
      *  (dsh-context ships its own "上下文"). */
     contextTabLabel?: string;
+    /** Built-in dsh-lane inline switch (#9179/#8957, OPT-IN — default stays
+     *  the spawned proxy/attach, same posture as opencode.inline): run the dsh
+     *  lane's compression IN-PROCESS — no proxy server spawned. Enable with
+     *  `true` (or env `BILI_DSH_INLINE=1/on/yes/TRUE`). Resolved env > file;
+     *  an explicit inline choice beats an announced attach target, when unset
+     *  the lane behaves exactly as before (attach/spawn). */
+    inline?: boolean;
 }
 
 /** The routing fields a provider entry can carry — exactly what
@@ -1680,62 +1684,6 @@ function warnAbsorbPluginDivergences(routes: ProviderRoutes, baseAbsorb?: Compre
 }
 
 
-/** [#1345] A provider/model-level `ccr` field that diverges from what plugin
- *  sessions actually execute. In plugin mode the static manifest is the ONLY
- *  declaration of the retrieve surface, so the whole ccr block follows the base
- *  config; such overrides only take effect on proxy-mode sessions. */
-interface CcrOverrideDivergence {
-    /** Where the override lives, e.g. "provider https://api.x.com" or "provider https://api.x.com model gpt-4". */
-    level: string;
-    field: "enabled" | "toolName" | "minToolTokens" | "excludeTools" | "maxHeadChars";
-    value: unknown;
-    effective: unknown;
-}
-
-const CCR_FIELDS = ["enabled", "toolName", "minToolTokens", "excludeTools", "maxHeadChars"] as const;
-
-/** Pure: list every provider/model ccr field that would be ignored in plugin
- *  sessions (base config governs there). Empty when base ccr is not enabled —
- *  no plugin session can arm then, so nothing diverges (#1273 keeps
- *  route-scoped-only enablement proxy-mode-only by design). */
-export function findCcrPluginDivergences(routes: ProviderRoutes, globalCompress?: CompressSettings): CcrOverrideDivergence[] {
-    const base = globalCompress?.ccr;
-    if (base?.enabled !== true) return [];
-    const out: CcrOverrideDivergence[] = [];
-    const report = (level: string, ccr?: CompressSettings["ccr"]): void => {
-        if (!ccr) return;
-        for (const f of CCR_FIELDS) {
-            if (!(f in ccr)) continue;
-            const value = ccr[f];
-            const effective = base[f] ?? DEFAULT_CCR_CONFIG[f];
-            const differs = Array.isArray(value) && Array.isArray(effective)
-                ? JSON.stringify(value) !== JSON.stringify(effective)
-                : value !== effective;
-            if (differs) out.push({ level, field: f, value, effective });
-        }
-    };
-    for (const [url, route] of Object.entries(routes)) {
-        report(`provider ${url}`, route.compress?.ccr);
-        for (const [model, entry] of Object.entries(route.models ?? {})) {
-            report(`provider ${url} model ${model}`, entry.compress?.ccr);
-        }
-    }
-    return out;
-}
-
-function formatCcrValue(v: unknown): string {
-    return typeof v === "string" ? `"${v}"` : JSON.stringify(v);
-}
-
-/** Log every #1345 divergence once per config load (called from loadOptions;
- *  hot-reload funnels through it too — see handleConfigReload). */
-function warnCcrPluginDivergences(routes: ProviderRoutes, globalCompress?: CompressSettings): void {
-    for (const dv of findCcrPluginDivergences(routes, globalCompress)) {
-        loggerLog("warn", `[acp-config] ccr override ignored in plugin sessions: ${dv.level} ccr.${dv.field}=${formatCcrValue(dv.value)} — plugin sessions use ${formatCcrValue(dv.effective)} (base config governs the plugin manifest surface, #1345); proxy-mode sessions honor the override`);
-    }
-
-}
-
 // #2578: MCP-lane hosts (Kimi Code, Claude Code, zcode) expose bili tools
 // under mcp__bili__<name> — "bili" is the fixed shim server name (mcp.ts).
 // The kernel's hard protection matches bare names only (ALWAYS_PROTECTED_TOOLS
@@ -1789,6 +1737,13 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         loggerLog("warn", "[acp-config] env BILI_ALLOW_DSH_COMPACTION was removed (#3651, superseding #2028) — ignored; dsh native compaction is now refused unconditionally by the wire guard");
     }
 
+    // #9229: BILI_STABLE_SYSTEM_ANCHOR no longer exists — surface a stale value
+    // once instead of silently ignoring it (§7.3 honest output).
+    if (env.BILI_STABLE_SYSTEM_ANCHOR !== undefined && !removedStableSystemAnchorEnvWarned) {
+        removedStableSystemAnchorEnvWarned = true;
+        loggerLog("warn", "[acp-config] env BILI_STABLE_SYSTEM_ANCHOR was removed (#9229) — ignored; the flow table's system row is now the sole outbound system render authority");
+    }
+
     // --- Source 2: env vars (highest priority) ---
     const port = parseInt(env.ACP_PORT ?? env.PORT ?? `${fileConfig.port ?? 8787}`, 10);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -1800,7 +1755,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
     const routes = loadRoutes(env);
     const namedProviders = loadNamedProviders(env);
     warnAbsorbPluginDivergences(routes, fileConfig.compress?.absorb);
-    warnCcrPluginDivergences(routes, fileConfig.compress);
     const modelEndpoints = parseModelEndpointPatterns(fileConfig.modelEndpointPatterns);
     const passthrough = passthroughState(env);
     const modelContextLimit = parseInt(env.ACP_MODEL_CONTEXT_LIMIT ?? `${fileConfig.modelContextLimit ?? 200000}`, 10);
@@ -1945,7 +1899,6 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         resumeInheritance: (env.BILI_RESUME_INHERITANCE ?? (fileConfig.resumeInheritance === false ? "0" : "1")) !== "0",
         chainContentDetection: (env.BILI_CHAIN_CONTENT ?? (fileConfig.chainContentDetection === true ? "1" : "0")) !== "0",
         chainEgressStamp: (env.BILI_CHAIN_STAMP ?? (fileConfig.chainEgressStamp === true ? "1" : "0")) !== "0",
-        stableSystemAnchor: (env.BILI_STABLE_SYSTEM_ANCHOR ?? (fileConfig.stableSystemAnchor === true ? "1" : "0")) !== "0",
         // #6003 phase 2: file-only (not one of the six env categories); parsed +
         // validated here so a malformed entry warns once at boot instead of at
         // first request. Absent → [] → every call site short-circuits (no-op).
@@ -2210,8 +2163,8 @@ type FileConfig = {
     resumeInheritance?: boolean;
     /** Set `true` to enable body-content detection of the bili→bili chain
      *  awareness (#1086/#1421); OFF by default — by default only x-bili-hop drives
-     *  chain recognition, since body scanning can false-positive on CCR/file-
-     *  introduced text and model-echoed tags (#1683). Env BILI_CHAIN_CONTENT=1
+     *  chain recognition, since body scanning can false-positive on
+     *  file-introduced text and model-echoed tags (#1683). Env BILI_CHAIN_CONTENT=1
      *  wins over the file. */
     chainContentDetection?: boolean;
     /** Set `true` to enable egress emission of the model-visible
@@ -2219,9 +2172,6 @@ type FileConfig = {
      *  BILI_CHAIN_STAMP=1 wins over the file). Independent of
      *  chainContentDetection. */
     chainEgressStamp?: boolean;
-    /** Set `true` to enable the sticky head-system anchor (#1085, default
-     *  OFF; env BILI_STABLE_SYSTEM_ANCHOR wins). */
-    stableSystemAnchor?: boolean;
     /** dsh client-lane settings — see {@link DshFileSettings}. The former
      *  `allowDshCompaction` escape hatch was removed (#3651); the one live key
      *  is `authoredCompaction` (#3723/#3901). Leftover removed keys stay
@@ -2354,9 +2304,10 @@ type FileConfig = {
          attachUrl?: string;
      };
     /** Unified SQLite storage sidecar (#2671). `storage.unified` selects the
-     *  whole-lane mode ("legacy" | "shadow" | "full"); env
-     *  BILI_STORAGE_UNIFIED wins over this file value, absent/invalid falls
-     *  back to "legacy". Resolved at store construction (lane boot) — hot
+     *  whole-lane mode ("shadow" | "full" | "sqlite"); env
+     *  BILI_STORAGE_UNIFIED wins over this file value, absent falls back to the
+     *  pure-SQLite default; a retired "legacy" spelling or garbage REFUSES
+     *  the lane (throw, #9272). Resolved at store construction (lane boot) — hot
      *  edits apply on the next restart, not mid-session. */
     storage?: {
         unified?: string;
@@ -2368,7 +2319,7 @@ type FileConfig = {
         /** SQLite engine self-download (#2833): when unified storage is
          *  requested but neither builtin node:sqlite nor a host-installed
          *  better-sqlite3 exists, bili downloads a pinned N-API prebuilt at
-         *  startup instead of degrading to legacy-only. Default true; env
+         *  startup instead of serving without the unified store. Default true; env
          *  BILI_SQLITE_AUTO_DOWNLOAD wins. A cached copy is still used when
          *  this is false — the switch gates the network fetch only. */
         sqliteAutoDownload?: boolean;
@@ -2384,10 +2335,9 @@ type FileConfig = {
          *  wins. The proxy hot path stays on sqlite until the step-3 async
          *  swap; the boot notice names that boundary. */
         mysql?: { dsn?: string };
-        /** Phase 3 (#2960): "off" stops writing the legacy JSON envelope AND
-         *  the per-session CCR content-store sidecar while storage.unified is
-         *  "full" — the SQLite index (session row + ccr mirror) becomes the
-         *  only persistent copy (reads were already unified-first; boot
+        /** Phase 3 (#2960): "off" stops writing the legacy JSON envelope while
+         *  storage.unified is "full" — the SQLite index becomes the only
+         *  persistent copy (reads were already unified-first; boot
          *  enumerates the index union). Ignored with a one-time warning under
          *  shadow/legacy, where the JSON file remains the sole source of
          *  truth. Env BILI_STORAGE_JSON_WRITER wins; default "on". Rollback =
@@ -2539,8 +2489,8 @@ type FileConfig = {
      *  from pool eviction. Surviving bytes re-materialize via narrow disk reads.
      *  Default: same value as `residentMaxBytes` above. */
     sessions?: {
-        /** Relocate the sessions directory (where index.db, session JSON and
-         *  the CCR content stores live) off a capacity-constrained drive —
+        /** Relocate the sessions directory (where index.db and session JSON
+         *  live) off a capacity-constrained drive —
          *  e.g. a Windows C: that cannot hold a growing index.db — without
          *  touching the shell environment. env BILI_SESSIONS_DIR wins (the
          *  #2030 override tier); absent/invalid falls back to the XDG data
@@ -2626,8 +2576,6 @@ type FileConfig = {
         repetition?: boolean | { enabled?: boolean; warn?: number; abort?: number; recovery?: boolean };
         textRunThreshold?: number;
     };
-    /** CCR retrieval TTL in ms (#2030) — was BILI_CCR_RETRIEVAL_TTL_MS (default 600000). */
-    ccrRetrievalTtlMs?: number;
     /** Large-decompress temp-file cap (#2030) — was BILI_DECOMPRESS_TMP_CAP (default 50). */
     decompressTmpCap?: number;
     /** Image rescale egress pass on/off (#3400) — env BILI_IMAGE_RESCALE (default: on). */
@@ -2679,7 +2627,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "upstreamProxy", "upstreamProxyMode",
     "logFile", "compress", "promptCache", "mitm", "maskHosts",
     "subagentSplit", "personaSplit", "forkAdoption", "affinitySimhash", "resumeInheritance",
-    "chainContentDetection", "chainEgressStamp", "stableSystemAnchor",
+    "chainContentDetection", "chainEgressStamp",
     "rollout",
     "dsh",
     "compat", "imageBilling", "imageTokenCap", "claude", "native", "resign",
@@ -2689,7 +2637,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "billing",
     // #2030 subsystem blocks:
     "network", "persist", "sessions", "plugin", "update", "diagnostics",
-    "fakeCompletion", "codexCompact", "ccrRetrievalTtlMs", "decompressTmpCap",
+    "fakeCompletion", "codexCompact", "decompressTmpCap",
     "autoModeForge", "imageRescale", "guardrails",
     // #3376:
     "cacheKeepalive",
@@ -2710,7 +2658,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
     "neverPreserveRecentTools", "preserveRecentTools",
     "visibilityMarkers", "messageTimestamps", "rules", "injectTool", "injectNudge",
-    "acknowledgePromptsRisk", "absorb", "blockOps", "ccr", "search",
+    "acknowledgePromptsRisk", "absorb", "blockOps", "search",
     "prompts", "promptPack", "reasoningGuard", "outputSteering", "priceProfile",
     "reconcile", "streamSummary", "externalSummary",
     // #3635: summary-length caps — previously accepted nowhere, silently dropped.
@@ -2725,13 +2673,14 @@ const COMPRESS_SETTING_FIELDS = new Set([
 const seenUnknownTopLevelKeySignatures = new Set<string>();
 
 export function warnUnknownTopLevelKeys(obj: Record<string, unknown>): void {
-    // #3651: the removed top-level allowDshCompaction key gets its own deprecation
-    // note (warnRemovedDshAllowKey) — exclude it here so it isn't named twice.
+    // #3651/#9229: the removed top-level keys (allowDshCompaction,
+    // stableSystemAnchor) get their own deprecation notes — exclude them here
+    // so they aren't named twice.
     // #6132: the experimental fold-point relocation keys were REMOVED entirely
     // (v1 #5471 + unreleased v2 #5949) — they parse nowhere and are inert at
     // every level. Named here (not in the generic unknown-key warning) with
     // the removal reason, like allowDshCompaction (#3651).
-    const unknown = Object.keys(obj).filter((key) => !KNOWN_TOP_LEVEL_KEYS.has(key) && key !== "allowDshCompaction" && !(INERT_REMOVED_COMPRESS_KEYS as readonly string[]).includes(key));
+    const unknown = Object.keys(obj).filter((key) => !KNOWN_TOP_LEVEL_KEYS.has(key) && key !== "allowDshCompaction" && key !== "stableSystemAnchor" && !(INERT_REMOVED_COMPRESS_KEYS as readonly string[]).includes(key));
     if (unknown.length === 0) return;
     const signature = [...unknown].sort().join("\u0000");
     if (seenUnknownTopLevelKeySignatures.has(signature)) return;
@@ -2802,6 +2751,7 @@ export function loadConfigFile(): FileConfig {
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             const obj = parsed as Record<string, unknown>;
             warnRemovedDshAllowKey(obj);
+            warnRemovedStableSystemAnchor(obj);
             warnUnknownTopLevelKeys(obj);
             warnInertResignPassthrough(obj);
             warnInertStripImages(obj);
@@ -2864,9 +2814,9 @@ function warnRemovedDshAllowKey(obj: Record<string, unknown>): void {
     const d = obj.dsh;
     if (d !== null && typeof d === "object" && !Array.isArray(d)) {
         // authoredCompaction (#3723/#3901), contextTab + contextTabLabel
-        // (#4237) are the LIVE keys in the section — everything else found
-        // here is removed/unknown and gets named.
-        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel"]);
+        // (#4237) and inline (#9179) are the LIVE keys in the section —
+        // everything else found here is removed/unknown and gets named.
+        const live = new Set(["authoredCompaction", "contextTab", "contextTabLabel", "inline"]);
         for (const key of Object.keys(d as Record<string, unknown>)) if (!live.has(key)) hits.push(`dsh.${key}`);
     }
     hits.sort();
@@ -2874,6 +2824,21 @@ function warnRemovedDshAllowKey(obj: Record<string, unknown>): void {
     if (sig === "" || sig === removedDshAllowKeySignature) return;
     removedDshAllowKeySignature = sig;
     loggerLog("warn", `[acp-config] ${hits.join(", ")} was removed (#3651, superseding #2028) — value(s) ignored: dsh native compaction is now refused unconditionally by the wire guard on every lane. Delete it from your config to silence this.`);
+}
+
+// #9229: the stable-system anchor wire patch is GONE — the flow table's
+// system row is the sole outbound render authority (「flow 表是啥渲染啥」).
+// Old top-level keys are IGNORED (never relocated or rewritten, §7.3) and
+// named once per process, like the #3651 removal.
+let removedStableSystemAnchorWarned = false;
+let removedStableSystemAnchorEnvWarned = false;
+function warnRemovedStableSystemAnchor(obj: Record<string, unknown>): void {
+    if (removedStableSystemAnchorWarned) return;
+    if (!Object.prototype.hasOwnProperty.call(obj, "stableSystemAnchor")) return;
+    const v = obj.stableSystemAnchor;
+    if (v === null || v === undefined) return;
+    removedStableSystemAnchorWarned = true;
+    loggerLog("warn", `[acp-config] top-level "stableSystemAnchor" was removed (#9229) — value ignored: the flow table's system row is now the sole outbound system render authority; the stable-system-anchor wire patch no longer exists. Delete it from your config to silence this.`);
 }
 /** File shape of ONE scheme's `resign` block (see FileConfig.resign). */
 interface ResignFileSettings {
@@ -2984,11 +2949,12 @@ function warnInertRemovedNetworkKeys(obj: Record<string, unknown>): void {
 // #6132 + #3266: removed `compress.*` keys that may still sit in old configs.
 // They parse nowhere and do nothing at any level — named once per distinct
 // shape (deduped like warnUnknownTopLevelKeys) with the removal reason.
-const INERT_REMOVED_COMPRESS_KEYS = ["imageCompression", "compressAtFoldPoint", "compressAtFoldPointClearThinking"] as const;
+const INERT_REMOVED_COMPRESS_KEYS = ["imageCompression", "compressAtFoldPoint", "compressAtFoldPointClearThinking", "ccr"] as const;
 const INERT_REMOVED_COMPRESS_KEY_REASON: Record<(typeof INERT_REMOVED_COMPRESS_KEYS)[number], string> = {
     imageCompression: "compress.imageCompression was removed and no longer does anything at any level (image pre-compression + image_full restore channel, #3266); images pass through byte-identical",
     compressAtFoldPoint: "compress.compressAtFoldPoint (the experimental fold-point relocation, #5470) was removed in #6132 — the resent layout is the long-standing baseline and the flag no longer changes anything",
     compressAtFoldPointClearThinking: "compress.compressAtFoldPointClearThinking (the companion opt-in of the removed fold-point relocation) was removed in #6132",
+    ccr: "compress.ccr (the CCR content store / acp_retrieve lossless tool-result retrieval, #1097) was removed in #9228 — oversized tool results are no longer ID-referenced into a content store; the key does nothing at any level",
 };
 let seenInertRemovedCompressKeysSignature = "";
 function warnInertRemovedCompressKeys(obj: Record<string, unknown>): void {
@@ -3272,12 +3238,14 @@ export function parseRouteEntry(v: unknown): ProviderRoute | undefined {
     // is the KEY in the providers map (identical to the /bili/<url> string),
     // so it is NOT repeated inside the value.
     if (v && typeof v === "object" && !Array.isArray(v)) {
-        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
+        const obj = v as { models?: Record<string, ModelEntry>; proxy?: string; compressProtocol?: string; protocol?: unknown; v1internalEgress?: unknown; compress?: CompressSettings; cacheKeepalive?: unknown; compat?: { roles?: unknown; dropFields?: unknown }; passthrough?: boolean; direct?: boolean; imageBilling?: unknown; imageTokenCap?: unknown; calibration?: unknown; baseUrl?: unknown; api?: unknown; apiKeyEnv?: unknown; credentialRef?: unknown };
         const route: ProviderRoute = { models: obj.models };
         if (typeof obj.proxy === "string") route.proxy = obj.proxy;
         if (obj.compressProtocol === "marker" || obj.compressProtocol === "tools") route.compressProtocol = obj.compressProtocol;
         const declaredProtocol = parseDeclaredWireProtocol(obj.protocol);
         if (declaredProtocol !== undefined) route.protocol = declaredProtocol;
+        const v1Egress = parseV1InternalEgress(obj.v1internalEgress);
+        if (v1Egress !== undefined) route.v1internalEgress = v1Egress;
         if (obj.compress) route.compress = obj.compress;
         const cacheKeepalive = parseCacheKeepaliveSettings(obj.cacheKeepalive);
         if (cacheKeepalive) route.cacheKeepalive = cacheKeepalive;
@@ -3342,6 +3310,17 @@ function parseDeclaredWireProtocol(v: unknown): WireProtocol | undefined {
     if (v === undefined) return undefined;
     if (v === "anthropic" || v === "openai" || v === "responses" || v === "google") return v;
     throw new Error(`[acp-config] providers.protocol must be one of: anthropic, openai, responses, google (got ${JSON.stringify(v)})`);
+}
+
+/** Strict #1909 validation for the #9258 v1internal egress dialect: an invalid
+ *  value THROWS (config-load failure) instead of being silently dropped — a
+ *  dropped "standard" would leave agy traffic re-wrapped toward a standard
+ *  Google upstream that 404s on the /v1internal:* path, with no signal about
+ *  why the config had no effect. */
+function parseV1InternalEgress(v: unknown): "cloudcode" | "standard" | undefined {
+    if (v === undefined) return undefined;
+    if (v === "cloudcode" || v === "standard") return v;
+    throw new Error(`[acp-config] providers.v1internalEgress must be one of: cloudcode, standard (got ${JSON.stringify(v)})`);
 }
 
 /** #1843 L3: per-image token ceiling — positive integer only (lenient like
@@ -3708,33 +3687,6 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
                 cleaned.enabled = v;
             }
             if (ok) out.blockOps = cleaned;
-        }
-    }
-    if ("ccr" in obj && obj.ccr !== undefined) {
-        const c = obj.ccr;
-        if (!c || typeof c !== "object" || Array.isArray(c)) {
-            ok = false;
-        } else {
-            const co = c as Record<string, unknown>;
-            const cleaned: NonNullable<CompressSettings["ccr"]> = {};
-            for (const key of ["enabled", "minToolTokens", "excludeTools", "toolName", "maxHeadChars"] as const) {
-                if (!(key in co)) continue;
-                const v = co[key];
-                if (key === "enabled") {
-                    if (typeof v !== "boolean") { ok = false; continue; }
-                    cleaned.enabled = v;
-                } else if (key === "minToolTokens" || key === "maxHeadChars") {
-                    if (typeof v !== "number" || !Number.isFinite(v)) { ok = false; continue; }
-                    cleaned[key] = v;
-                } else if (key === "excludeTools") {
-                    if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) { ok = false; continue; }
-                    cleaned.excludeTools = [...v] as string[];
-                } else {
-                    if (typeof v !== "string" || v.trim().length === 0) { ok = false; continue; }
-                    cleaned.toolName = v.trim();
-                }
-            }
-            if (ok) out.ccr = cleaned;
         }
     }
     if ("search" in obj && obj.search !== undefined) {

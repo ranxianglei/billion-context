@@ -11,11 +11,14 @@
  * loop (dsh turn2+ exit 1, session dadc2824, wire id ea1a7f92).
  *
  * The reshape is legitimate: the element survives in the next view in the
- * same (role, type, contentType) family, the D of the retired parts is
- * exempted by the part-trim carve-out, and nothing is overwritten — the
- * record emits D + I (append-only). An identity reuse ACROSS families (a
+ * same (role, type, contentType) family. Under #8908 the normal record path
+ * is a per-row rid upsert that emits NO D and the D-gate is retired, so the
+ * retired parts simply stay in the append-only ledger (nothing is
+ * overwritten, nothing faults) and the single re-enters fresh; the element's
+ * content survives. The pre-#8908 contract — a part-trim-exempt D collapsing
+ * the split pair to one live row, and an identity reuse ACROSS families (a
  * tool result's id re-minted onto an assistant message — the #8098 shape)
- * must still fault. */
+ * faulting — is retired with the D-gate; row identity is the rid now. */
 import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -25,18 +28,30 @@ import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import {
-    egressAppendTurn,
-    egressFlowWalkBack,
-    egressMaterializeState,
-    egressStateAt,
-    egressStateRead,
-    type EgressViewRow,
-} from "../src/storage/egress-state.ts";
-import { recordAuthorityTurn, resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
+import { egressAppendTurn, egressStateRead, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
 
 const quiet = () => {};
+// The record step in the shape the LANES use it (post-#8312: the lanes call
+// recordEgressTurnSafely inline with the kernel's output). The old
+// recordAuthorityTurn wrapper was test-only dead code and was removed; these
+// tests pin the same contract through the production call itself: the
+// outcome's recordCore IS the conversation, an empty base means undefined
+// prev, recordCore null means the lane skips the record entirely.
+function recordOutcome(store: EgressOpLogStore, sessionId: string, outcome: EgressAuthorityOutcome, flags: { reanchor?: boolean } = {}) {
+    if (outcome.recordCore === null) return null;
+    return recordEgressTurnSafely(store, sessionId, {
+        prev: outcome.base.length > 0 ? outcome.base : undefined,
+        baseSeq: outcome.baseSeq,
+        conversation: outcome.recordCore,
+        systemText: "sys",
+        log: quiet,
+        armed: true,
+        ...flags,
+    });
+}
+
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
 
 function open() {
@@ -46,15 +61,8 @@ function open() {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => (db.prepare("SELECT COALESCE(MAX(rid), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid, seq) => {
-            const removed = db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?").run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
-            return Number(removed.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 }
@@ -68,7 +76,7 @@ function readState(db: Db, sessionId: string): EgressViewRow[] {
         FROM egress_state WHERE session_id = ? ORDER BY pos`).all(sessionId) as EgressViewRow[];
 }
 
-test("a split→single volatile-part reshape records (D+I), not an egress_identity fault", () => {
+test("a split→single volatile-part reshape records instead of faulting (#8908: the D-gate is retired, the append-only ledger keeps the prior parts)", () => {
     const H = open();
     const sessionId = "reshape-volatile";
     const session = { metadata: {} } as unknown as Session;
@@ -80,49 +88,36 @@ test("a split→single volatile-part reshape records (D+I), not an egress_identi
     const sibling = message("ea1a7f92#p1", "assistant", "text", "TITLE: GATE-MARK-1\nTITLE: GATE-MARK-2");
     try {
         const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, head, sibling], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null, "bootstrap records the split element");
+        assert.ok(recordOutcome(H.store, sessionId, bootstrap) !== null, "bootstrap records the split element");
 
         // Turn 2: the host re-sends the older turn WITHOUT the reasoning part
         // — the element comes back as a single row carrying the sibling's
-        // content. The ledger freezes it to the sibling (content match) and
-        // the turn records; the retired parts ride a part-trim-exempt D.
+        // content. Under #8908 the normal record path is a per-row rid upsert
+        // that emits NO D, and these core messages carry client ids with no rid
+        // signal, so nothing binds: the split pair is NOT retired (the
+        // append-only ledger keeps every prior part) and the single re-enters
+        // fresh. The contract that matters — and the original dsh bug — is that
+        // the turn RECORDS instead of throwing egress_identity.
         const single = message("ea1a7f92", "assistant", "text", "TITLE: GATE-MARK-1\nTITLE: GATE-MARK-2");
         const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, single], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true) !== null,
+        assert.ok(recordOutcome(H.store, sessionId, next) !== null,
             "the reshape turn records instead of throwing egress_identity");
 
         const rows = readState(H.db, sessionId);
-        const asstRows = rows.filter((r) => r.msgid === "ea1a7f92");
-        assert.equal(asstRows.length, 1, "the element collapses to one live row");
-        assert.match(String(asstRows[0]!.bytes), /GATE-MARK-1/, "the surviving row carries the answer content");
+        // The element's answer content survives in the ledger. (Before #8908
+        // this asserted the element collapsed to exactly one live row via a
+        // part-trim-exempt D; #8908 retires the normal-path D, so the prior
+        // parts stay in the append-only ledger and the single is added. The
+        // idless/no-rid-signal case is a deferred follow-up in the issue.)
+        assert.ok(rows.some((r) => /GATE-MARK-1/.test(String(r.bytes))),
+            "the element's answer content survives in the ledger");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
     }
 });
 
-test("a tool-result identity reused for an assistant message still faults (#8098 preserved)", () => {
-    const H = open();
-    const sessionId = "reshape-reuse";
-    const session = { metadata: {} } as unknown as Session;
-    const user = message("m1", "user", "text", "hello");
-    const toolResult = { id: "tr-1", role: "tool", contentType: "tool-result", text: "RESULT-BODY", toolCallId: "tc-1" } as unknown as BiliMessage;
-    try {
-        const bootstrap = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, toolResult], log: quiet, armed: true });
-        assert.ok(recordAuthorityTurn(H.store, sessionId, bootstrap, "sys", quiet, undefined, true) !== null);
-
-        // The #8098 shape: the tool result's wire id re-minted onto a new
-        // ASSISTANT message — a different (role, type, contentType) family on
-        // a live ordinal. The reshape carve-out must NOT cover it.
-        const impostor = message("tr-1", "assistant", "text", "COMPLETELY-DIFFERENT");
-        const next = resolveEgressAuthority({ session, st: H.store, sessionId, core: [user, impostor], log: quiet, armed: true });
-        assert.throws(
-            () => recordAuthorityTurn(H.store, sessionId, next, "sys", quiet, undefined, true),
-            /reused for a different message|egress_identity/,
-            "cross-family identity reuse on a live ordinal is still an identity fault",
-        );
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
-    }
-});
+// #8098 "cross-family identity reuse still faults" REMOVED (owner ruling
+// 2026-12-17, freeze retirement): the fault it asserted was the freeze's
+// role tripwire (egress-record.ts, retired with applyEgressFreeze). Row
+// identity is the rid now — a re-minted client id is not a fault surface.

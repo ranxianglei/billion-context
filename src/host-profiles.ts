@@ -75,10 +75,18 @@ export interface HostProfile {
      * not a name comparison in each adapter (#3417).
      */
     readonly compactsClientSide: boolean;
+    /**
+     * Declared: this host applies the shared envelope truncation at its
+     * FETCH-chokepoint beforeSend hook (opencode-native, dsh-native, omp),
+     * so the createBiliPlugin before_provider_request layer must NOT also
+     * truncate (#9078 F2 — double-cut / id-source drift). false for every
+     * host that truncates in the plugin layer instead (pi).
+     */
+    readonly envelopeAtFetchLayer: boolean;
 }
 
 const PROFILES: Record<string, HostProfile> = {
-    dsh: { identity: "dsh", toolsHostScopedByDefault: true, wantsBillingBlock: true, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: true },
+    dsh: { identity: "dsh", toolsHostScopedByDefault: true, wantsBillingBlock: true, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: true, envelopeAtFetchLayer: false },
     // #4344: zcode reaches the ACP tools ONLY through its MCP bridge
     // (mcp__bili__* names), and bridge delivery is environmental — zcode's
     // agent modes gate MCP tools, and the degraded shim path serves an EMPTY
@@ -89,16 +97,16 @@ const PROFILES: Record<string, HostProfile> = {
     // and the surface goes silent instead of advertising a tool the model
     // cannot call (the #4344 shape: nudges armed at 21-29% usage, 0
     // compressions — #3177's "unknown tool" discipline, applied to zcode).
-    zcode: { identity: "zcode", toolsHostScopedByDefault: true, wantsBillingBlock: false, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: false },
-    pi: { identity: "pi", toolsHostScopedByDefault: false, wantsBillingBlock: false, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: false },
-    omp: { identity: "omp", toolsHostScopedByDefault: false, wantsBillingBlock: false, stampsBodyPromptCacheKey: true, coworkTransportPossible: true, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: false },
-    opencode: { identity: "opencode", toolsHostScopedByDefault: false, wantsBillingBlock: false, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: false },
+    zcode: { identity: "zcode", toolsHostScopedByDefault: true, wantsBillingBlock: false, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: false, envelopeAtFetchLayer: false },
+    pi: { identity: "pi", toolsHostScopedByDefault: false, wantsBillingBlock: false, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: false, envelopeAtFetchLayer: false },
+    omp: { identity: "omp", toolsHostScopedByDefault: false, wantsBillingBlock: false, stampsBodyPromptCacheKey: true, coworkTransportPossible: true, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: false, envelopeAtFetchLayer: true },
+    opencode: { identity: "opencode", toolsHostScopedByDefault: false, wantsBillingBlock: false, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: false, envelopeAtFetchLayer: false },
 };
 
 /** No declared defaults at all — unknown agents and header-less proxy-lane
  * clients resolve here (lane-decisions re-identifies them by name or wire
  * signals). Exported because the wire-client table spreads it. */
-export const ANONYMOUS: HostProfile = { identity: "", toolsHostScopedByDefault: false, wantsBillingBlock: false, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: false };
+export const ANONYMOUS: HostProfile = { identity: "", toolsHostScopedByDefault: false, wantsBillingBlock: false, stampsBodyPromptCacheKey: false, coworkTransportPossible: false, instructionsFingerprintKeyed: false, personaOrderKeyed: false, compactsClientSide: false, envelopeAtFetchLayer: false };
 
 /** Resolve the declared profile for a plugin agent header value. Trimmed
  * exact match — the historical shape of every pluginAgent comparison.

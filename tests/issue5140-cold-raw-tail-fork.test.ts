@@ -103,9 +103,11 @@ async function harness(mode: "shadow" | "legacy", dir?: string): Promise<Handle>
         close: async () => {
             proxy.close();
             proxy.closeIdleConnections?.();
+            proxy.closeAllConnections?.();
             await once(proxy, "close");
             upstream.close();
             upstream.closeIdleConnections?.();
+            upstream.closeAllConnections?.();
             await once(upstream, "close");
             store.closeQuietly();
             if (prevMode === undefined) delete process.env.BILI_STORAGE_UNIFIED; else process.env.BILI_STORAGE_UNIFIED = prevMode;
@@ -217,20 +219,8 @@ test("#5140 shadow: an over-cap raw tail fails closed after a cold restart (no u
     }
 });
 
-test("#5140 legacy: with no unified source the cold parent stays 409 (fail closed)", async () => {
-    const h1 = await harness("legacy");
-    const dir = h1.dir;
-    try {
-        await seedParent(h1);
-    } finally {
-        await h1.close();
-    }
-    const h2 = await harness("legacy", dir);
-    try {
-        const cold = await getSnapshot(h2, PARENT);
-        assert.equal(cold.status, 409, `no unified store to reconstruct from, got ${JSON.stringify(cold.body)}`);
-        assert.equal(cold.body.code, "SNAPSHOT_UNAVAILABLE");
-    } finally {
-        await h2.close();
-    }
-});
+// The "#5140 legacy" cold-parent test was removed: it drove the pure-JSON
+// (legacy) storage lane via harness("legacy"), but that mode is retired (#9272,
+// "there is no JSON-only lane anymore") — SessionStore now throws on it, which
+// leaked the already-listening stub upstream and hung the file. The two shadow
+// tests above cover the current cold-restore path.

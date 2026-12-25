@@ -262,6 +262,13 @@ function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     // off) — this suite asserts the legacy JSON persistence surface, so pin
     // the dual-write writer explicitly.
     env.BILI_STORAGE_JSON_WRITER = "on";
+    // This suite asserts the NON-egress path (model-driven compress fold over
+    // WS/SSE). The egress plane is ON by default since 3da8707ea; when on,
+    // content is booked into the egress flow ledger and the blind-view
+    // compress sees "max compressible 0", so the fold never happens (the
+    // #9103 preflight skip also fires). Pin it OFF so the suite tests what it
+    // asserts. Egress has its own coverage: tests/egress-*.test.ts.
+    env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     // NODE_TEST_CONTEXT stands down pi-native inside node:test; the spawned pi
     // is a real client, not a test context (same rationale as e2e-native-pi).
     for (const key of ["NODE_EXTRA_CA_CERTS", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "NODE_OPTIONS", "NODE_TEST_CONTEXT"]) delete env[key];

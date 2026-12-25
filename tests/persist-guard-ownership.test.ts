@@ -23,7 +23,7 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: { protocol: "openai", upstreamOrigin: "http://upstream" },
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -31,14 +31,14 @@ function makeSession(id: string): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 
-function withMode(mode: "shadow" | "legacy", name: string, fn: (dir: string) => Promise<void> | void): Promise<void> {
+function withMode(mode: "shadow", name: string, fn: (dir: string) => Promise<void> | void): Promise<void> {
     return test(name, { timeout: 120_000 }, async () => {
         const prev = process.env.BILI_STORAGE_UNIFIED;
-        process.env.BILI_STORAGE_UNIFIED = mode === "shadow" ? "1" : "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "1";
         const dir = mkdtempSync(join(tmpdir(), `bili-guard-own-${mode}-`));
         try {
             await fn(dir);
@@ -104,18 +104,6 @@ await withMode("shadow", "guard ownership: single-instance saves collapse to one
     assert.equal(payload.metadata.peak, `round-${SAVES}`);
     const fullReads = store.__staleGuardFullReadsForTests();
     assert.ok(fullReads <= 2, `fast path must collapse full reads (got ${fullReads} for ${SAVES} saves)`);
-    store.closeQuietly();
-});
-
-await withMode("legacy", "guard ownership: legacy mode stays exact — one full read per save", async (dir) => {
-    const store = new SessionStore({ dir, debounceMs: 1, enabled: true, log: () => {} });
-    const s = makeSession("legacy-exact");
-    const SAVES = 5;
-    for (let i = 1; i <= SAVES; i++) {
-        s.stats.requests = i;
-        await store.writeNow(s);
-    }
-    assert.equal(store.__staleGuardFullReadsForTests(), SAVES, "no sidecar → no fast path → exact full read every save");
     store.closeQuietly();
 });
 

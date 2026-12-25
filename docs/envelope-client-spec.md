@@ -1,5 +1,7 @@
 # Envelope client spec (discussions/7978)
 
+> **⚠️ RETIRED WIRE (#8994).** This spec describes the `x_bili_env` envelope wire protocol, which #8994 retired: the plugin channel now sends an ORDINARY body whose conversation is cut client-side to [anchor+delta] (anchor = the last `dir="res"` element), riding the same incremental server path as the proxy channel (rid de-dup + tailKey + deferred booking). The `x_bili_env` field, the minimal-body swap, the create/append/base handshake and the client ack state machine are all gone. This page is kept as a historical record of the retired contract — do NOT implement against it. The current client contract lives in `src/agent/envelope-attach.ts` (attach → [anchor+delta]) and `src/agent/envelope-client.ts` (res-tag anchor finder + fault observability).
+
 > **Status: normative, v5 (2026-11-30, owner ruling).** The single id protocol:
 > one conversation, one id space, one protocol — no parallel id channels, no
 > silent degrade. Server side: `docs/egress-plane.md` §envelope +
@@ -80,6 +82,42 @@ That is the whole integration. No storage, no state of the server, no
 fallback logic — the SDK holds all of it.
 
 ## 2. Wire contract (host-agnostic)
+
+### Assistant reply anchor (#8932)
+
+For a captured reply with eligible assistant prose, the first prose carries the ledger's leading
+ACP citation tag inline. Read the reference in that tag as the reply's `rid`.
+On SSE the first prose arrives with the tag before the upstream finishes; its
+`tokens` value describes the text at mint time. Responses also carries the
+same prefix in replacement snapshots of that text, for SDKs that replace
+accumulated deltas with a done or completed event. A missing tag gives no rid.
+
+Keep the tagged text in the SDK message/history used to build the next
+envelope. The **host's renderer** should hide the leading tag on a display
+copy, including during streaming. A transport hook or history sanitizer
+must not remove it. Bili's upstream echo filter runs before insertion of the
+new tag; it does not implement the host's display behavior.
+
+Host display audit: Pi exposes an assistant-only Markdown transformer;
+OMP exposes an assistant text renderer (subject to its extension renderer
+setting). dsh owns the assistant Markdown rendering in its chat UI. OpenCode
+does not expose a general assistant-prose renderer in its documented plugin
+API. Hosts without a display hook must do this in their own UI; the transport
+must keep returning the tag. These hooks identify where to implement the
+display contract, not which releases already hide the tag.
+
+| Relay path | JSON | Streaming |
+| --- | --- | --- |
+| Plugin/envelope, and prepared proxy without injected tools | `pipePluginJson`, including Google's streaming JSON array | `pipePluginChatWithStrip` (OpenAI, Anthropic, Google); `pipePluginResponsesWithStrip` (Responses) |
+| Prepared proxy with injected tools | `prependAcpTagToWire` after reply capture | `emitTextFrameLive` and the protocol adapters |
+| Prepared Responses proxy with reasoning guard active | Not applicable | Separate guard output path; currently no captured prose citation |
+| Raw bypass, side requests without capture, non-success bodies, Command Code JSONL | No captured prose citation | No captured prose citation |
+
+These paths do not tag reasoning or tool arguments. Gemini parts with a
+thought signature are opaque and must not be modified to carry a citation. A reply
+with only signed prose may therefore have a ledger row and no inline citation.
+
+中文：有账本记录的回复，客户端从首段正文的 ACP 标签读取 `rid`，并在构造下一封信封所用的消息历史中保留标签。流式首段不等上游结束；Responses 的完成事件若携带该段全文，也带同一个标签。**宿主渲染层只在显示副本隐藏标签**，网络层、SDK 消息和持久历史不要删。没有标签就没有从这份响应读到 rid。推理、执行参数和 Gemini 签名内容不用于承载标签。
 
 **Scope: all four wire lanes** (2026-12-04 owner ruling 四个协议都接入,
 #8225 — 接入就是接入: a gate-on session never falls back to the legacy
@@ -213,7 +251,7 @@ Headers:
 | Direction | Header | Meaning |
 |---|---|---|
 | req | `x-bili-plugin: <host>` | plugin identity marker (trust boundary) |
-| resp | `x-bili-ack: <base_rid>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it). #8753 ④ REMOVED the `count` field (it was a server view observation the client only format-checked, never consumed; #8756's rid-tag rendering supersedes element counting) — the ack is the bare base rid; the client's tail boundary is its own branch length, which a fold cannot shrink (#8718) |
+| resp | `x-bili-ack: <base_rid>` | server acked the tail: `base_rid` = the SERVER-ISSUED message number (rid) of the last non-system ledger element **in view order** (the next append's `anchorRid`; dense, one-shot, never re-issued — NOT the max rid, a fold carrier can hold the max while sitting at the view's front). Since #8753 ① the server also PERSISTS `base_rid` on `sessions.egress_base_rid` on every ack — the stored value is the single source of truth for the next handshake and the base-echo fence (explicit storage, not derived, so a future retract can re-point it). #8753 ④ REMOVED the `count` field (it was a server view observation the client only format-checked, never consumed; #8756's rid-tag rendering supersedes element counting) — the ack is the bare base rid; the client's tail boundary is its own branch length, which a fold cannot shrink (#8718). Since #8821 the server emits this ack for **proxy (non-plugin) turns too** — a proxy full resend is split server-side into the same create+append record shape, so the ack (and the `sessions.egress_base_rid` it persists) keeps the base current for every mode; the proxy client just ignores the header |
 | resp | `x-bili-env-fault: <code>` | hard 400 reason |
 
 400 codes: `envelope_reanchor` (the anchor is not in the server's live

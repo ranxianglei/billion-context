@@ -8,6 +8,10 @@ import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SNAPSHOT_PAYLOAD, journalDirOf } from "../src/snapshot-journal.js";
 
+// The affinity file is written only with the egress plane off (KDD #25), and the
+// plane is on by default. Children inherit this.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 /**
  * Concurrent snapshot publication. The defect these cover: both state
  * snapshots (prefix-affinity, session-order) rewrote ONE shared

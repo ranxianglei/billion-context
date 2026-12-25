@@ -11,21 +11,18 @@
 // RETIRE (#8279 §8.3, deferred): `biliMsgIds` (and the x-bili-msg-ids header,
 // pf-channel.ts) is the LEGACY carrier for the eg-on-off installs. Once the
 // envelope is the id protocol (eg-on GA), these carriers are removed and the
-// envelope's envelopePinHandoff is the sole transport. Removal is deferred
+// envelope is the sole transport. Removal is deferred
 // because deleting them now would yank identity out from under every default
 // (eg-on-off) install; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.3.
 //
-// RETIRE POINTER (#8552 envelope_required rebuild, 2026-12-14): the
-// envelope_required refinement (src/server/envelope.ts
-// assertEnvelopeRequiredForRecord + src/server/egress-lane-io.ts) exempts a
-// turn from the 400 when it carries ANY client id channel — the envelope
-// (`hasEnvelope`) OR `biliMsgIds` (`hasMsgIds`). `biliMsgIds` is therefore a
-// LIVE input to that exemption while the legacy carrier exists. When this
-// carrier is retired, drop the `hasMsgIds` input (and its lane wiring in
-// prepare-*.ts) so the exemption keys on the envelope alone — do NOT delete
-// the refinement itself, and do NOT let the retirement silently turn the
-// exemption into "must have envelope" for the transitional installs that still
-// stamp biliMsgIds (that would 400 every incremental-lane re-entry turn).
+// RETIRE POINTER (#8964, 2026-12-20): the envelope_required refinement
+// (#8552, assertEnvelopeRequiredForRecord + its hasMsgIds/hasEnvelope
+// exemption) was REMOVED. A plugin/proxy turn carrying no envelope is no
+// longer 400'd ("envelope_required"); it is served through the same
+// seam/record path as every other turn. `biliMsgIds` (MSG_IDS_BODY_FIELD)
+// is still a LIVE identity carrier (incremental-lane.ts / prepare-google.ts /
+// identity-harvest.ts), but it no longer keys a 400 gate — retiring it has
+// no interaction with one.
 
 import type { BiliMessage } from "acp-kernel/wire";
 
@@ -379,20 +376,6 @@ export function incomingMsgIdsHeader(headerValue: string | string[] | undefined)
 
 type SeqValidation = { ok: true; seqs: number[] } | { ok: false; reason: string };
 
-// #5874 2×2 (brief 19544722, Part A): the SEQS half of the dual-channel
-// identity (biliLedgerSeqs, #4316 layer 3 transport). Lenient read like
-// incomingMsgIdsOf — absent/malformed → undefined → callers take exactly
-// the pre-2×2 path (the strict pin stays with validateMsgSeqs).
-export function incomingSeqsOf(body: unknown): number[] | undefined {
-    if (typeof body !== "object" || body === null) return undefined;
-    const raw = (body as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
-    if (!Array.isArray(raw) || raw.length === 0) return undefined;
-    for (const v of raw) {
-        if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) return undefined;
-    }
-    return raw as number[];
-}
-
 /** #7064 §8: the pin-mode signal the server stamps on the response — tells
  *  the client what it may send NEXT turn: "incremental" (the ledger pins the
  *  prefix; ride only x-bili-pf-tail-ids, suppress the full list) or "full"
@@ -405,7 +388,7 @@ export const MSGID_MODE_HEADER = "x-bili-msgid-mode";
  *  ACCEPTED on purpose — the branch pointers pick arbitrary row subsets
  *  (rewind/fork views), and the kernel's interval math only ever reasons
  *  about the values themselves, never their density. */
-export function validateMsgSeqs(raw: unknown, expectedLen: number): SeqValidation {
+function validateMsgSeqs(raw: unknown, expectedLen: number): SeqValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
     if (raw.length !== expectedLen) return { ok: false, reason: "length-mismatch" };
     for (const v of raw) {
@@ -414,6 +397,3 @@ export function validateMsgSeqs(raw: unknown, expectedLen: number): SeqValidatio
     return { ok: true, seqs: raw as number[] };
 }
 
-export function applyMsgSeqStamps(msgs: BiliMessage[], seqs: number[]): BiliMessage[] {
-    return msgs.map((m, i) => ({ ...m, ledgerSeq: seqs[i] }));
-}

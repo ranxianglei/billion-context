@@ -79,7 +79,7 @@ export const NOTICES: readonly NoticeEntry[] = [
 /** Is the NEW default posture actually in effect? Pure-sqlite selection
  *  (storage.unified absent or "sqlite"), no explicit jsonWriter choice at
  *  either tier (an explicit on/off means the user made the call), the sqlite
- *  backend open, no encryption, persistence enabled. Never throws. */
+ *  backend open, persistence enabled. Never throws. */
 export function sqliteDefaultNoticeActive(env: NodeJS.ProcessEnv = process.env): boolean {
     try {
         const fileUnified = fileStorageUnified();
@@ -87,7 +87,6 @@ export function sqliteDefaultNoticeActive(env: NodeJS.ProcessEnv = process.env):
         if (resolveJsonWriterChoice(env, fileJson) !== "unset") return false;
         if (!unifiedSelectionIsSqlite(env, fileUnified)) return false;
         if (resolveStorageMode(env, fileUnified) !== "full") return false;
-        if (env.BILI_ENCRYPTION_KEY !== undefined && env.BILI_ENCRYPTION_KEY !== "") return false;
         if (resolveBackendName(env, fileStorageBackend()) !== "sqlite") return false;
         return persistEnabled();
     } catch {

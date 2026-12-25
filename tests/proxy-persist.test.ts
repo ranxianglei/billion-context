@@ -2,11 +2,11 @@ import { test } from "node:test";
 // #4004/#4242: this file pins the LEGACY envelope layer (guard semantics,
 // directory shape). Full mode adds index.db to the dir and serves
 // unified-first — both would make these assertions nondeterministic.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "shadow";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { SessionStore } from "../src/persist.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { dirname, join, relative, sep } from "node:path";
@@ -31,11 +31,19 @@ function jsonFilesUnder(dir: string): string[] {
     return out;
 }
 
+/** Top-level entries of the sessions dir EXCLUDING the unified-index artifacts
+ *  (index.db + its -shm/-wal/.lock/.chk sidecars) and transient .tmp-* files.
+ *  These tests pin the JSON envelope layer's directory shape; the sidecar index
+ *  is an orthogonal artifact that shadow/full modes also drop in the dir. */
+function envelopeTopEntries(dir: string): string[] {
+    return readdirSync(dir).filter(n => !n.startsWith("index.db") && !n.startsWith(".tmp-"));
+}
+
 function makeSession(id: string): Session {
     return {
         id,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -43,7 +51,7 @@ function makeSession(id: string): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 
@@ -135,7 +143,7 @@ await withTempStore("scheduleSave debounces and eventually writes", async (store
     // land well past the 5ms debounce. Deadline covers the retry ladder
     // (~1.5s) with headroom.
     const loaded = await waitFor(() => store.loadSync("debounce-1"), 5000, "debounced write to land");
-    assert.equal(readdirSync(dir).length, 1, "exactly one top-level entry (the _unknown subdir) happened");
+    assert.equal(envelopeTopEntries(dir).length, 1, "exactly one top-level entry (the _unknown subdir) happened");
     assert.equal(loaded!.stats.requests, 3, "latest value persisted");
 });
 
@@ -152,7 +160,7 @@ await withTempStore("flushSync writes immediately (for eviction)", async (store,
     const s = makeSession("evict-1");
     s.stats.tokensSaved = 555;
     store.flushSync(s);
-    assert.equal(readdirSync(dir).length, 1);
+    assert.equal(envelopeTopEntries(dir).length, 1);
     assert.equal(store.loadSync("evict-1")!.stats.tokensSaved, 555);
 });
 
@@ -265,19 +273,21 @@ await withTempStore("writeNow rejection does not leak an unhandled rejection", a
     // Deterministic failure: point the store at a path whose parent is a
     // regular FILE, so mkdir(recursive) cannot recreate the directory and
     // the tmp-file write fails with ENOENT.
-    const blocker = join(tmpdir(), `bili-persist-blocker-${Date.now()}-${process.pid}`);
-    writeFileSync(blocker, "x");
-    const dead = new SessionStore({ dir: join(blocker, "sessions"), debounceMs: 5, enabled: true });
+    const dir = mkdtempSync(join(tmpdir(), `bili-persist-blocker-`));
+    // Block the JSON namespace so the envelope write fails with ENOTDIR at
+    // write time (an invalid dir would refuse-to-start at construction now).
+    writeFileSync(join(dir, "_unknown"), "x");
+    const dead = new SessionStore({ dir, debounceMs: 5, enabled: true });
     const unhandled: unknown[] = [];
     const onUnhandled = (e: unknown) => unhandled.push(e);
     process.on("unhandledRejection", onUnhandled);
     try {
         const s = makeSession("orphan-check");
-        await assert.rejects(dead.writeNow(s), /ENOENT|ENOTDIR/);
+        await assert.rejects(dead.writeNow(s), /ENOENT|ENOTDIR|EEXIST/);
         await settle(50); // give any orphan a chance to surface
     } finally {
         process.off("unhandledRejection", onUnhandled);
-        rmSync(blocker, { force: true });
+        rmrf(dir);
     }
     assert.equal(unhandled.length, 0, `orphan rejection leaked: ${unhandled.map(String).join("; ")}`);
 });
@@ -465,8 +475,13 @@ await withTempStore("migration leaves anonymous pfa sessions untouched (#499)", 
 
 test("SessionStore routes write failures through the EPERM detector (no false alert on non-lock error)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-eperm-wire-"));
-    rmrf(dir);
-    writeFileSync(dir, "block", "utf8");
+    // Block the JSON envelope namespace (dir/_unknown as a regular file) so a
+    // session write fails with ENOTDIR at WRITE time. An invalid DIR would now
+    // refuse-to-start at construction in shadow/full (owner policy 2026-10-30:
+    // a sidecar-open failure refuses rather than silently degrading), so we
+    // need a write-time, non-lock failure that leaves the sidecar (dir/index.db)
+    // healthy — that is what the EPERM detector must NOT false-alert on.
+    writeFileSync(join(dir, "_unknown"), "block", "utf8");
     const store = new SessionStore({ dir, debounceMs: 5, enabled: true });
     const captured: { level: string; msg: string }[] = [];
     setLogCapture((level, msg) => captured.push({ level, msg }));
@@ -488,6 +503,6 @@ test("SessionStore routes write failures through the EPERM detector (no false al
     } finally {
         setLogCapture(null);
         store.cancelAll();
-        rmSync(dir, { force: true });
+        rmrf(dir);
     }
 });
