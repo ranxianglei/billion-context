@@ -1,4 +1,5 @@
 import type { CompressionState,  CoreMessage, MessageRefMap } from "./types.js";
+import { isSummaryMessageId } from "./prune.js";
 
 // Ref tags render zero-padded to REF_WIDTH digits up to 99,999 ("m00001");
 // above that they widen naturally ("m100000" … "m9999999") so every tag ever
@@ -112,6 +113,15 @@ export function assignRefs(
 
   for (const message of messages) {
     if (!message.id || options.shouldSkip?.(message)) continue;
+
+    // #9321: summary carriers are fold ANCHORS, not foldable content — they
+    // never get a ref. Rendering them bare matches the non-egress ground
+    // truth (prune-rendered anchors carry no tag), keeps refs out of the
+    // served body's foldable set (a trigger picking the anchor's ref as a
+    // range endpoint resolved INVERTED ranges that consumed the previous
+    // block), and removes the carrier from the #9029 numbering collision
+    // class entirely.
+    if (isSummaryMessageId(message.id)) continue;
 
     // #8797 tripwire: while the egress plane is ON, a row's identity is the
     // rid/ledger number stamped by the egress lane, never a content hash. An

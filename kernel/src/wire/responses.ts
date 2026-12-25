@@ -1,6 +1,7 @@
 import type { CoreMessage } from "../types.js";
 import { splitDemotedThinking } from "./demoted-thinking.js";
 import { ClusterCounter } from "./message-id.js";
+import { isSummaryMessageId } from "../prune.js";
 import {
   CANONICAL_IMAGE_TEXT,
   canonicalOpaqueSeed,
@@ -1004,6 +1005,17 @@ export function coreToResponses(
   let userRun: CoreMessage[] = [];
   for (const message of messages) {
     if (message.role === "user") {
+      // #9321: a re-voiced summary carrier must NOT join the user run —
+      // merging it with an adjacent user message into one parts-array item
+      // diverges from the projection path's per-item emission (patchResponsesInput
+      // inserts every unmatched core standalone), breaking round-2 vs next-turn
+      // byte parity (#1548 cache-collapse shape). Emit it standalone.
+      if (isSummaryMessageId(message.id)) {
+        flushUserRun(userRun);
+        userRun = [];
+        out.push({ type: "message", role: "user", content: message.text ?? "" });
+        continue;
+      }
       userRun.push(message);
       continue;
     }

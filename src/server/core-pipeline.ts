@@ -16,7 +16,7 @@
 //   - the fault ladder (per-lane: the typed-fault sets genuinely differ by
 //     what each lane can reach, and the F-C re-decode tail is protocol-specific).
 
-import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, readIssuedAnchorRid, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
 import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -25,7 +25,7 @@ import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING 
 import { recordConflict, dshNativeCompactionWitness } from "../conflict-watch.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { type EgressViewRow } from "../storage/egress-state.js";
-import { EgressInvariantFaultError } from "../storage/egress-record.js";
+import { EgressInvariantFaultError, recordEgressFoldDelta } from "../storage/egress-record.js";
 import {
     anthropicToCore, coreToAnthropic,
     openaiToCore, coreToOpenai,
@@ -155,9 +155,67 @@ export function recordEgressLaneTurn(args: {
 }): EgressViewRow[] | null {
     const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
+    // #9321: book any WIRE-LANE fold this turn committed before the turn's
+    // batch is buffered. The booking advances the log (D-run + carrier + U);
+    // the turn batch then re-reads prev/baseSeq (prev: undefined) so its CAS
+    // stays valid at flush, and the in-flight row stamps — which STAND at
+    // record — never collide with the carrier (ridFloor).
+    const pendingFold = session.transient?.pendingEgressFoldDelta;
+    let foldBooked = false;
+    if (pendingFold !== undefined) {
+        // Recompute the in-flight floor NOW (the stash may belong to a dead
+        // request): what matters is the refs map as it stands.
+        let inFlightMaxRid = 0;
+        const byRef = session.state.messageRefs.byRef;
+        for (const ref of Object.keys(byRef)) {
+            const v = byRef[ref] ?? "";
+            if (v.length > 1 && v.startsWith("r")) {
+                const n = Number(v.slice(1));
+                if (Number.isFinite(n)) inFlightMaxRid = Math.max(inFlightMaxRid, n);
+            }
+        }
+        const foldView = recordEgressFoldDelta({
+            store: st,
+            sessionId,
+            foldSrc: pendingFold.foldSrc,
+            deletedIds: pendingFold.deletedIds,
+            inserted: pendingFold.inserted,
+            updated: pendingFold.updated,
+            systemText: pendingFold.systemText,
+            nowMs: Date.now(),
+            blockLedger: egressBlockLedgerFor(session),
+            truncatedRids: egressTruncationRids(session.state),
+            reasoningBlankRids: pendingFold.reasoningBlankRids,
+            ridFloor: inFlightMaxRid,
+            // #9321: retire ONLY kernel-computed deletedIds — absence-retirement
+            // would eat rows foldSrc legitimately missed (ref-less recent tail,
+            // incl. the row the client's anchor points at) and the next probe
+            // would 500 on the dead anchor.
+            absenceDeletion: false,
+            // #9321: never retire the client's fork point (the row the current
+            // anchor names) — retiring delivered history wedges every later
+            // incremental resend on a dead anchor (#9301 deadlock class).
+            anchorRid: readIssuedAnchorRid(sessionId),
+        });
+        // #9321: NO syncCarrierRidsFromLedger here. The wire lane's anchor must
+        // render EXACTLY as it did before booking existed: untagged. Syncing
+        // carrierRid would give the anchor a ledgerSeq → a ref tag
+        // (<acp>m000NN</acp>) appears in the NEXT turn's body but not in the
+        // fold turn's round-2 body → byte divergence at the summary anchor =
+        // the #1548 cache collapse. The ledger carrier row keeps its own rid
+        // (record-side stamp); the kernel-side anchor stays a bare marker,
+        // matching non-egress and pre-booking wire behavior. The plugin lane
+        // keeps its sync (bookEgressFoldDelta immediate path) — its receipt
+        // anchor (#9076) is the citation contract there.
+        void foldView;
+        if (session.transient !== undefined) delete session.transient.pendingEgressFoldDelta;
+        foldBooked = true;
+    }
     const recorded = recordEgressTurnSafely(st, sessionId, {
-        prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
-        baseSeq: egressAuth?.baseSeq ?? 0,
+        // #9321: after a fold booking the log moved — re-read prev/baseSeq
+        // (prev: undefined) so the batch's CAS is valid at flush.
+        prev: foldBooked ? undefined : (egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined),
+        baseSeq: foldBooked ? 0 : (egressAuth?.baseSeq ?? 0),
         incrementalResend,
         reanchor,
         reconcileAnchorRid,

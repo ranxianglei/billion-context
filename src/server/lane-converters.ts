@@ -506,9 +506,16 @@ const responsesAdapter: WireLaneAdapter = {
             core = repairResponsesAssistantOrdering(a.core, laneState.originalMessages).messages;
         }
         // core -> responses wire input (projection rebuild, or the bare form).
+        // #9321: the bare form must re-voice rendered summary carriers exactly
+        // like the projection form does inside patchResponsesInputWithToolImages
+        // (#4166/#377 contract): the egress incremental-resend arm (#8966)
+        // hands toWire NO laneState, so every anchored turn takes the bare
+        // branch; without the re-voicing the anchor flips role (user ->
+        // developer) between the fold round and the next turn — the #1548
+        // byte-divergence shape.
         let rebuiltInput: string | ResponseInputItem[] = projection
             ? patchResponsesInput(projection, core)
-            : coreToResponses(core, new Set<string>());
+            : coreToResponses(systemToUser(core as BiliMessage[], (m) => isRenderedSummaryMessage(m)), new Set<string>());
         if (typeof rebuiltInput === "string") {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }

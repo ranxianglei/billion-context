@@ -1544,6 +1544,23 @@ export function buildFoldDeltaOps(args: {
     inserted: ReadonlyArray<{ afterId: string | null; message: EgressSourceMsg }>;
     updated: ReadonlyArray<{ id: string; message: EgressSourceMsg }>;
     ridHighWater: number;
+    /** #9321: D-by-absence is OPT-OUT. The absence rule (prev row with no
+     *  foldSrc counterpart -> retired) assumes foldSrc is the COMPLETE
+     *  conversation view. On the deferred wire-lane booking it is not: the
+     *  ref filter drops un-echoed captures and recent rows, so absence
+     *  retirement would eat the protected tail - including the row the
+     *  client's anchor points at (the next incremental probe then 500s with
+     *  "anchor rid N is not a live ledger row"). The wire lane passes false
+     *  and retires ONLY kernel-computed deletedIds; the plugin lane keeps
+     *  the historical absence semantics (default true). */
+    absenceDeletion?: boolean;
+    /** #9321: the client's fork point — the rid of the last anchor the server
+     *  issued (EGRESS_LAST_ANCHOR_KEY). The D-run must NOT retire that row:
+     *  retiring DELIVERED history wedges every later incremental resend (the
+     *  client keeps citing the dead anchor, the probe 500s forever — the
+     *  #9301 deadlock class). The row stays live until a newer anchor
+     *  supersedes it, then later folds may retire it. */
+    anchorRid?: number;
 }): EgressOp[] {
     const deletedIdSet = new Set(args.deletedIds);
     // The fold's input id space (egressOpLogSource output). A prev row maps
@@ -1598,7 +1615,7 @@ export function buildFoldDeltaOps(args: {
         const isSystem = r.msgid === EGRESS_SYSTEM_MSGID;
         const flowId = `r${r.rid}`;
         const rowFoldSrcId = foldSrcIds.has(flowId) ? flowId : foldSrcIds.has(r.msgid) ? r.msgid : undefined;
-        const deleted = !isSystem && (rowFoldSrcId === undefined ? true : deletedIdSet.has(rowFoldSrcId));
+        const deleted = !isSystem && args.anchorRid !== r.rid && (rowFoldSrcId === undefined ? args.absenceDeletion !== false : deletedIdSet.has(rowFoldSrcId));
         if (deleted) {
             if (runStart === null) { runStart = r.rid as number; runEnd = r.rid as number; }
             else runEnd = r.rid as number;
@@ -1693,13 +1710,24 @@ export function recordEgressFoldDelta(args: {
     truncatedRids?: ReadonlySet<number>;
     /** #9176: reasoning-blank rids — U provenance exemption. */
     reasoningBlankRids?: ReadonlySet<number>;
+    /** #9321: floor for the carrier's rid allocation — the record leg passes
+     *  the session's highest IN-FLIGHT stamped rid so the carrier never
+     *  collides with rows the kernel already published as refs (stamped rids
+     *  STAND at record: upsertEgressRows honours them). */
+    ridFloor?: number;
+    /** #9321: passed through to buildFoldDeltaOps — the wire lane opts OUT
+     *  of D-by-absence (see the flag's doc there). */
+    absenceDeletion?: boolean;
+    /** #9321: the client's fork point (readIssuedAnchorRid) — the D-run never
+     *  retires it (see buildFoldDeltaOps). */
+    anchorRid?: number;
 }): EgressViewRow[] {
     // Cursor first, view second (recordEgressTurn's contract): a concurrent
     // writer landing between the reads makes the CAS guard refuse this batch
     // instead of stacking ops on a moved log.
     const baseSeq = args.store.egressStateMaxSeq(args.sessionId);
     const prev = args.store.egressStateView(args.sessionId);
-    const ridHighWater = args.store.egressStateMaxRid?.(args.sessionId) ?? 0;
+    const ridHighWater = Math.max(args.store.egressStateMaxRid?.(args.sessionId) ?? 0, args.ridFloor ?? 0);
     const ops = buildFoldDeltaOps({
         sessionId: args.sessionId,
         prev,
@@ -1708,6 +1736,8 @@ export function recordEgressFoldDelta(args: {
         inserted: args.inserted,
         updated: args.updated,
         ridHighWater,
+        absenceDeletion: args.absenceDeletion,
+        anchorRid: args.anchorRid,
     });
     // The gated chain (recordEgressTurn's armed shape): tag-only-U filter →
     // citation stamp+invariant → armed per-op U-gate. The view-level
