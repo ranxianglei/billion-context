@@ -1449,13 +1449,15 @@ function flowRowToOp(row: {
  *  serving read (egressStateView) and the twin invariant (state.op_seq ==
  *  MAX(flow I/U op_seq per rid)) both hold without any special-casing.
  *
- *  For a fork the caller has REBUILT the child's flow first (one fresh I op per
- *  prefix row in view order, op_seq reissued dense 1..N via ROW_NUMBER), so the
- *  flow it replays here is already a clean, contiguous, view-ordered log — every
- *  I anchor resolves (each row's `after` is the previous row's rid, re-anchored
- *  by the fork's LAG). Applying the ops with firstOpSeq=1 lands each state row
- *  the op_seq of the I/U op that last wrote it. The caller must have cleared the
- *  child's egress_state first (the fork DELETEs it); this builds it from nothing. */
+ *  For a fork the caller has copied the parent's flow prefix VERBATIM (the
+ *  parent's op_seq values preserved, no renumbering). The density invariant
+ *  (#7574: no gaps, no single-row deletes - the only DELETE FROM egress_flow is
+ *  whole-session cleanup) guarantees the prefix is contiguous 1..W, so applying
+ *  the ops with firstOpSeq=1 lands each state row back on the parent's op_seq of
+ *  the I/U op that last wrote it. If the prefix ever had a gap, the child's twin
+ *  check (assertStateTwinOfFlow) throws loudly on the next serving read - never
+ *  silent (rule 0). The caller must have cleared the child's egress_state first
+ *  (the fork DELETEs it); this builds it from nothing. */
 export function rebuildEgressStateFromFlow(db: SqliteDatabase, sessionId: string, nowMs: number): void {
     const rows = db
         .prepare(
@@ -1479,6 +1481,87 @@ export function rebuildEgressStateFromFlow(db: SqliteDatabase, sessionId: string
     // applyOpsToState applies the ops straight to egress_state (its `stamped`
     // argument is unused by the function — it applies, it does not read back).
     applyOpsToState(db, sessionId, ops, [], 1, nowMs);
+}
+
+/** #9355 op_seq fork: resolve the fork-point watermark (op_seq) from a
+ *  client-supplied anchor {rid?, time?}. rid WINS when both are present
+ *  (a rid is the ledger's exact one-shot identity; a timestamp only
+ *  approximates a position). Returns the op_seq to fork at, or null when
+ *  the anchor matches nothing (stale - the caller fails loud, never
+ *  silently repositions).
+ *
+ *  rid -> the message's BIRTH I-op op_seq (the single I row that created
+ *  it; a rid is immutable and is never renumbered, #9013). Birth - not the
+ *  last write - is the correct watermark: a U edit on the anchor (reasoning
+ *  reclaim, a system change) can land at an op_seq ABOVE later tail rows,
+ *  so MAX(op_seq WHERE rid) would inflate the watermark past the tail and
+ *  leak it into the child (the #9302 review-B1 shape). The birth op_seq is
+ *  a clean historical point: flow <= birth reproduces the conversation as
+ *  it stood when the anchor arrived, excluding the anchor's own later edits
+ *  and everything after it. (To fork at a LATER state, pass a higher
+ *  op_seq / time, or fork-to-now.)
+ *  time -> MAX(op_seq) of flow rows with created_at <= time. */
+export function egressResolveForkOpSeq(
+    db: SqliteDatabase,
+    sessionId: string,
+    anchor: { rid?: number; time?: number },
+): number | null {
+    if (anchor.rid !== undefined) {
+        // Birth I-op: each rid has exactly one I row (immutable, never
+        // renumbered). ORDER BY op_seq LIMIT 1 is defensive; the I row is
+        // unique per rid in a well-formed ledger.
+        const row = db
+            .prepare(
+                `SELECT op_seq AS m FROM egress_flow
+                  WHERE session_id = ? AND rid = ? AND row_type = 'I'
+                  ORDER BY op_seq LIMIT 1`,
+            )
+            .get(sessionId, anchor.rid) as { m: number | null } | undefined;
+        return row?.m ?? null;
+    }
+    if (anchor.time !== undefined) {
+        const row = db
+            .prepare(
+                `SELECT MAX(op_seq) AS m FROM egress_flow
+                  WHERE session_id = ? AND created_at <= ?`,
+            )
+            .get(sessionId, anchor.time) as { m: number | null } | undefined;
+        return row?.m ?? null;
+    }
+    return null;
+}
+
+/** #9355 op_seq fork: replay the parent's flow PREFIX (op_seq <= watermark)
+ *  into a view - the conversation as it stood at the fork point. Pure
+ *  in-memory replay from an empty view (egressReplay); the contiguous prefix
+ *  keeps every I's anchor resolvable. This is the IN-MEMORY source for the
+ *  fork route's child construction; the DB-level child state is rebuilt
+ *  separately by egressForkAtOpSeq. */
+export function egressConversationAtOpSeq(
+    db: SqliteDatabase,
+    sessionId: string,
+    watermark: number,
+): EgressViewRow[] {
+    const rows = db
+        .prepare(
+            `SELECT op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes
+               FROM egress_flow
+              WHERE session_id = ? AND op_seq <= ?
+              ORDER BY op_seq ASC`,
+        )
+        .all(sessionId, watermark) as {
+        row_type: "I" | "D" | "U";
+        rid: number | null;
+        msgid: string | null;
+        part_num: number | null;
+        type: string | null;
+        direction: string | null;
+        payload: string;
+        bytes: string | null;
+    }[];
+    if (rows.length === 0) return [];
+    const ops: EgressOp[] = rows.map(flowRowToOp);
+    return egressReplay([], ops, sessionId);
 }
 
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that

@@ -587,11 +587,7 @@
   "runtimeInfoEndpoint": "/__bili/plugin/runtime-info",
   "capabilities": {
     "fork": {
-      "protocolVersion": 2,
-      "acceptsProtocolVersions": [
-        1,
-        2
-      ],
+      "protocolVersion": 3,
       "endpoint": "/__bili/plugin/fork",
       "snapshotEndpoint": "/__bili/plugin/snapshot"
     }
