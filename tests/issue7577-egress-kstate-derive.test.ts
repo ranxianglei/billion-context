@@ -16,7 +16,8 @@
  *     undefined — a stale frozen-column value can never survive either);
  *   - messageRefs is still derived from the live rows (msgid/bytes.id keyed,
  *     ref = "m" + rid); folded rows drop out;
- *   - the ""-row server-id seeding is unchanged.
+ *   - the ""-row server-id seeding is unchanged;
+ *   - part rows (#pN) keep their wire-id keying but derive no stamps either.
  */
 
 import { test } from "node:test";
@@ -114,6 +115,30 @@ test("folded rows drop out of the derived messageRefs; stamps stay cleared", () 
         assert.deepEqual(overlay["messageRefs"], {
             byRaw: { rawC: "m00003" },
             byRef: { m00003: "rawC" },
+        });
+    } finally { closeH(h); }
+});
+
+test("part rows (#pN) keep their wire-id keying but derive no stamps", () => {
+    const h = openStore();
+    try {
+        const sid = "egress-on-parts";
+        // one client message split in two parts: the head (ordinal 0, no
+        // partNum field) and the second part (partNum 1 -> wire id "rawP#p1").
+        h.store.egressAppendTurn(sid, [
+            { type: "I", rid: 1, msgid: "rawP", after: null, tokens: 3, typeTag: "text", bytes: "head", ts: 1_730_000_000_000 },
+            { type: "I", rid: 2, msgid: "rawP", after: 1, tokens: 4, typeTag: "text", bytes: "tail", ts: 1_730_000_001_500, partNum: 1 },
+        ], 0, 1_730_000_001_500);
+        const overlay = rebuildEgressKstateOverlay(new Map(), egressStateView(h.db, sid));
+        // the removed #7577 (b) derivation stamped the part's wire id
+        // (tsStamps["rawP#p1"] = row.ts) — parts must not resurrect the map.
+        assert.ok("tsStamps" in overlay, "the key is present (cleared, not omitted)");
+        assert.equal(overlay["tsStamps"], undefined, "part rows derive no stamps either");
+        // the head key keeps the head row (first wins); each part keeps its
+        // own wire-id key so the kernel's knownIds lookup resolves every part.
+        assert.deepEqual(overlay["messageRefs"], {
+            byRaw: { rawP: "m00001", "rawP#p1": "m00002" },
+            byRef: { m00001: "rawP", m00002: "rawP#p1" },
         });
     } finally { closeH(h); }
 });

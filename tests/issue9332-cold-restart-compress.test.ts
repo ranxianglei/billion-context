@@ -24,6 +24,14 @@
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_CONFIG_FILE = process.env.BILI_CONFIG_FILE ?? "/nonexistent-hermetic-9332.json";
 process.env.BILI_STORAGE_UNIFIED = "full";
+// The rollout gate stays OFF here: this test drives the storage layer
+// directly (not the plugin session lifecycle), and with the gate ON the
+// synthetic session's restart load does not go through the production
+// envelope/skeleton write path. Consequence: the save-time shadow verifier
+// runs on this egress-on session and logs one harmless DIGEST DRIFT error
+// line per save — pre-existing on the base branch, identical there. It does
+// not affect any assertion below. (Production egress-on sessions run with
+// the gate ON, where the verifier skips them — #7439 R-C.)
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import { test } from "node:test";
