@@ -344,6 +344,12 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
     // crashes strict clients (codex) — same class as the anthropic gap (#413).
     let createdForwarded = false;
     let createdRespId: string | null = null;
+    // #9382: wire response-id tracking for the responses delta lane. Each
+    // upstream `response.created` carries the server-minted response id; the
+    // last one of a turn is what the next client turn CONTINUEs from
+    // (previous_response_id). Collected ONLY from real upstream events — the
+    // ensureCreated() fallback id (resp-proxy-*) is never a valid wire tail.
+    const wireResponseIds: string[] = [];
     // m00885: the client request bytes as shipped (user messages included,
     // kernel prompt section excluded) — buildRequest runs before parseStream,
     // so the filters below can echo-check an emission-shaped span against it.
@@ -537,7 +543,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 if (type === "response.created" || type === "response.in_progress") {
                     if (type === "response.created") {
                         const resp = obj.response as Record<string, unknown> | undefined;
-                        if (resp && typeof resp.id === "string") createdRespId = resp.id;
+                        if (resp && typeof resp.id === "string") {
+                            createdRespId = resp.id;
+                            wireResponseIds.push(resp.id);
+                        }
                         if (round === 1) createdForwarded = true;
                     }
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
@@ -924,6 +933,18 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
 
         extractTextTriggers(text) {
             return extractResponsesTextTriggers(text);
+        },
+
+        // #9382: wire response-id tracking for the responses delta lane (mirrors
+        // the anthropic adapter's threadTailId/threadResponseIds). The proxy
+        // records the last observed upstream response id as the session wire
+        // tail; the next client turn's CONTINUE references it via
+        // previous_response_id. Only real upstream ids (see wireResponseIds).
+        threadTailId() {
+            return wireResponseIds.length > 0 ? wireResponseIds[wireResponseIds.length - 1] : undefined;
+        },
+        threadResponseIds() {
+            return [...wireResponseIds];
         },
     };
 }
