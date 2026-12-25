@@ -180,8 +180,8 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
         // Always tear the servers/store down — even when an assertion above
         // threw — or their listening sockets keep the event loop alive and this
         // file hangs instead of reporting the failure.
-        if (srv) { srv.closeAllConnections?.(); await new Promise((r) => srv.close(() => r(undefined))); }
-        if (upstream) { upstream.closeAllConnections?.(); await new Promise((r) => upstream.close(() => r(undefined))); }
+        if (srv) { const closingSrv = srv; closingSrv.closeAllConnections?.(); await new Promise((r) => closingSrv.close(() => r(undefined))); }
+        if (upstream) { const closingUpstream = upstream; closingUpstream.closeAllConnections?.(); await new Promise((r) => closingUpstream.close(() => r(undefined))); }
         store?.closeQuietly();
         if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
