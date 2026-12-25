@@ -10,6 +10,7 @@ import { nativeInterceptInstalled, _resetForTest as _resetFetchInterceptForTest,
 import { nativeWebSocketInterceptInstalled, _resetForTest as _resetWsInterceptForTest } from "../src/agent/native-ws-intercept.ts";
 import { __resetIncrementalClientForTests } from "../src/agent/incremental-client.ts";
 import { isDshCompactionActive, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
+import { configureSessionGate, writeSessionGate } from "../src/agent/dsh-session-gate.ts";
 import { once } from "node:events";
 import { startServer } from "../src/server.ts";
 import { defaultConfig } from "acp-kernel";
@@ -173,6 +174,41 @@ test("planNativeDsh: kill-switches > attach > spawn precedence (#941)", () => {
     assert.deepEqual(planNativeDsh({ BILI_NATIVE_DSH: "0", BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), { mode: "off" });
 });
 
+test("planNativeDsh: BILI_DSH_INLINE opts into the in-process lane (#3278 parity)", () => {
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1" }), { mode: "inline" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "true" }), { mode: "inline" });
+    // an explicit inline request outranks an announced attach target
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1", BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787/" }), { mode: "inline" });
+    // off spellings keep today's attach/spawn ladder
+    for (const off of ["0", "false", "no", "off", " OFF "]) {
+        assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: off }), { mode: "spawn" });
+        assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: off, BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    }
+    // kill-switches outrank inline; a blank value is not an opt-in
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1", BILI_NATIVE_DSH: "0" }), { mode: "off" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1", BILLION_CONTEXT_PLUGIN: "0" }), { mode: "off" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "   " }), { mode: "spawn" });
+});
+
+test("planNativeDsh: dsh.inline config-file key resolves env > file (#9179)", () => {
+    // the file key alone opts in (env absent)
+    assert.deepEqual(planNativeDsh({}, true), { mode: "inline" });
+    // an explicit inline file choice beats an announced attach target
+    assert.deepEqual(planNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787/" }, true), { mode: "inline" });
+    // env off beats the file key — keeps today's attach/spawn ladder
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "0" }, true), { mode: "spawn" });
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "off", BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }, true), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    // env on beats a file false
+    assert.deepEqual(planNativeDsh({ BILI_DSH_INLINE: "1" }, false), { mode: "inline" });
+    // file false / unset fall through to the attach/spawn ladder
+    assert.deepEqual(planNativeDsh({}, false), { mode: "spawn" });
+    assert.deepEqual(planNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }, false), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    // fileInline defaults to undefined — callers that pass only env are unchanged
+    assert.deepEqual(planNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), { mode: "attach", attachOrigin: "http://127.0.0.1:8787" });
+    // kill-switches outrank the file key too
+    assert.deepEqual(planNativeDsh({ BILI_NATIVE_DSH: "0" }, true), { mode: "off" });
+});
+
 test("shouldBootstrapNativeDsh: spawn-gated by env shape", () => {
     assert.equal(shouldBootstrapNativeDsh({}), true);
     assert.equal(shouldBootstrapNativeDsh({ BILLION_CONTEXT_PROXY: "http://127.0.0.1:8787" }), false);
@@ -281,6 +317,9 @@ function channelRunner(home: string, calls: string[][]): { sync: (p: DshPlan) =>
 }
 
 async function withEnv<T>(env: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
+    // A machine-level BILI_DSH_INLINE=1 must not flip these attach/spawn
+    // scenarios into the inline arm: neutralized unless the case sets it.
+    if (!Object.prototype.hasOwnProperty.call(env, 'BILI_DSH_INLINE')) env = { ...env, BILI_DSH_INLINE: undefined };
     const saved: Record<string, string | undefined> = {};
     for (const k of Object.keys(env)) {
         saved[k] = process.env[k];
@@ -2121,6 +2160,57 @@ test("#1117 apply() installs takeoverGate keyed on currentInitiator attribution"
             assert.equal(await rawNoneGate, false);
             // attributed (the host's own agent chain) → claimed
             ctx.setInitiator({ session: { id: "s1117" } });
+            assert.equal(gate("https://api.anthropic.com/v1/messages"), true);
+        });
+    } finally {
+        proxy.close();
+        rmrf(stateHome);
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+test("#9180: an opted-out session's attributed dispatch is NOT claimed (server-backed per-session gate)", async () => {
+    const proxy = await startMockProxy([]);
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-gate-state-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-gate-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, XDG_STATE_HOME: stateHome }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "initial attach tool registration");
+            // Point the plugin-side gate cache at a stubbed server answer —
+            // the real store lives server-side; the plugin relays over the
+            // engine's HTTP surface (configureSessionGate's getBase).
+            let serverEnabled = false;
+            configureSessionGate({
+                getBase: () => proxy.origin,
+                fetchImpl: (async (url: string, init?: RequestInit) => {
+                    const sid = new URL(String(url), "http://gate.test").searchParams.get("sessionId") ?? "";
+                    const enabled = init?.method === "POST" && typeof init.body === "string"
+                        ? (JSON.parse(init.body) as { enabled?: unknown }).enabled === true
+                        : serverEnabled;
+                    return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: sid, enabled }) } as unknown as Response;
+                }) as unknown as typeof fetch,
+            });
+            const gate = _stateTakeoverGateForTest();
+            assert.ok(gate !== undefined, "takeoverGate installed");
+            ctx.setInitiator({ session: { id: "s-gate-off" } });
+            // First sight fails open (the historical default) while the cache
+            // revalidates; once the server's "off" lands, the attributed
+            // dispatch is NOT claimed => DIRECT, uncompressed.
+            assert.equal(gate("https://api.anthropic.com/v1/messages"), true);
+            const deadline = Date.now() + 5000;
+            let verdict: unknown;
+            do {
+                verdict = gate("https://api.anthropic.com/v1/messages");
+                if (verdict === false) break;
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            } while (Date.now() < deadline);
+            assert.equal(verdict, false, "the opted-out session stops being claimed once the server answer lands");
+            // The write path flips it back immediately — synchronous, no wait.
+            await writeSessionGate("s-gate-off", true);
             assert.equal(gate("https://api.anthropic.com/v1/messages"), true);
         });
     } finally {

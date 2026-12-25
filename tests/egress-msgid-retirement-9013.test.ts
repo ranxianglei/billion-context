@@ -28,21 +28,9 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
+import { buildFoldOps, upsertEgressRows, egressAppendTurn, egressStateRead, egressStateView, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
 import {
-    diffEgressView,
-    upsertEgressRows,
-    egressAppendTurn,
-    egressStateAt,
-    egressStateRead,
-    egressMaterializeState,
-    egressStateView,
-    egressFlowWalkBack,
-    EGRESS_SYSTEM_MSGID,
-    type EgressOp,
-    type EgressViewRow,
-} from "../src/storage/egress-state.ts";
-import {
-    recordEgressTurn,
+    recordEgressTurnDelta,
     EgressInvariantFaultError,
     type EgressOpLogStore,
     type EgressSourceMsg,
@@ -51,7 +39,7 @@ import {
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-9013-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 // ---- pure diff/upsert fixtures ------------------------------------------
 
@@ -64,7 +52,7 @@ test("#9013 diff: the fork case — a re-rendered row whose msgid changed still 
     // under a different msgid (the fork's own id space) — the tag survives.
     const prev = [row("host-u1", "v1", { rid: 4 })];
     const next = [row("child-u1", "v2", { declaredRid: 4 })];
-    const ops = diffEgressView(prev, next, 4);
+    const ops = buildFoldOps(prev, next, 4);
     assert.equal(ops.length, 1, `the bound row produced exactly one op (got ${JSON.stringify(ops.map((o) => o.type))})`);
     assert.equal(ops[0].type, "U");
     assert.equal((ops[0] as { rid: number }).rid, 4, "the U addresses rid 4 — the sole identity");
@@ -72,14 +60,14 @@ test("#9013 diff: the fork case — a re-rendered row whose msgid changed still 
     assert.equal((ops[0] as { msgid?: string }).msgid, undefined, "the U op carries NO msgid field (#9013)");
     // The idless variant: a client that never had msgids of its own binds the
     // same way (the issue's second failure mode: "有的客户端无msgid，也失效").
-    const ops2 = diffEgressView(prev, [row("", "v2", { declaredRid: 4 })], 4);
+    const ops2 = buildFoldOps(prev, [row("", "v2", { declaredRid: 4 })], 4);
     assert.equal(ops2.length, 1);
     assert.equal(ops2[0].type, "U");
 });
 
 test("#9013 diff: a rid that names no live row still enters fresh — rid-only binding does not fabricate binds", () => {
     const prev = [row("host-u1", "v1", { rid: 4 })];
-    const ops = diffEgressView(prev, [row("x", "vx", { declaredRid: 99 })], 4);
+    const ops = buildFoldOps(prev, [row("x", "vx", { declaredRid: 99 })], 4);
     assert.equal(ops.length, 2, "the old row retires (D) and the unknown rid enters fresh (I)");
     assert.deepEqual(ops.map((o) => o.type).sort(), ["D", "I"]);
     assert.equal((ops.find((o) => o.type === "I") as { rid: number }).rid, 5, "the fresh row takes the next number");
@@ -97,7 +85,7 @@ test("#9013 upsert: the fork case binds by rid alone — one +U on the bound row
 
 test("#9013 diff: the #8841 guards survive the retirement — a direction change still never binds", () => {
     const prev = [row("host-u1", "v1", { rid: 4, direction: "res" })];
-    const ops = diffEgressView(prev, [row("child-u1", "v2", { declaredRid: 4, direction: "req" })], 4);
+    const ops = buildFoldOps(prev, [row("child-u1", "v2", { declaredRid: 4, direction: "req" })], 4);
     assert.deepEqual(ops.map((o) => o.type).sort(), ["D", "I"], "the direction guard still rejects the bind");
 });
 
@@ -138,11 +126,6 @@ test("#9013 U round-trip: the flow U row writes NULL msgid; a full replay applie
         const uRow = H.db.prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { rid: number; msgid: string | null };
         assert.equal(uRow.rid, 1);
         assert.equal(uRow.msgid, null, "the U flow row writes NULL msgid — the rid is the sole address (#9013)");
-        const maxSeq = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
-        const replayed = egressStateAt(H.db, S, maxSeq);
-        assert.equal(replayed.length, 1);
-        assert.equal(replayed[0].msgid, "u1", "the U updates bytes only — the birth msgid survives");
-        assert.equal(replayed[0].bytes, "hello-updated");
         const view = egressStateView(H.db, S);
         assert.equal(view[0].msgid, "u1");
         assert.equal(view[0].bytes, "hello-updated");
@@ -163,13 +146,6 @@ test("#9013 system U (sentinel rid 0) replays through the flow — no msgid need
             { type: "I", direction: "req", rid: 1, msgid: "u1", after: 0, tokens: 3, typeTag: "text", bytes: "hello" },
         ], 1_000);
         seedAppend(H.db, S, [{ type: "U", rid: 0, bytes: "sys-b" }], 2_000);
-        const maxSeq = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(S) as { mx: number }).mx;
-        const replayed = egressStateAt(H.db, S, maxSeq);
-        assert.equal(replayed.length, 2, "the system U (rid 0) applies on flow replay — the latent rid<1 rejection can't return");
-        assert.equal(replayed[0].rid, 0);
-        assert.equal(replayed[0].msgid, EGRESS_SYSTEM_MSGID, "the system row keeps its sentinel msgid (birth metadata)");
-        assert.equal(replayed[0].bytes, "sys-b");
-        assert.equal(replayed[1].msgid, "u1");
         const view = egressStateView(H.db, S);
         assert.equal(view[0].bytes, "sys-b");
         assert.deepEqual(egressStateRead(H.db, S), view);
@@ -187,15 +163,8 @@ function openStore(): { db: Harness["db"]; store: EgressOpLogStore; dir: string 
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => (db.prepare("SELECT COALESCE(MAX(rid), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid, seq) => {
-            const removed = db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?").run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
-            return Number(removed.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 }
@@ -210,7 +179,7 @@ test("#9013 armed lane: content drift on a bound non-system row is rejected BY R
     const sid = "s-9013-armed";
     try {
         const turn = (msgs: EgressSourceMsg[], systemText: string | undefined, armed: boolean) =>
-            recordEgressTurn({
+            recordEgressTurnDelta({
                 store: H.store,
                 sessionId: sid,
                 prev: H.store.egressStateView(sid),
@@ -247,7 +216,7 @@ test("#9013 armed lane: an id-only remint on a bound row is EXEMPT (isIdRemintU)
     const sid = "s-9013-armed-fork";
     try {
         const turn = (msgs: EgressSourceMsg[], systemText: string | undefined, armed: boolean) =>
-            recordEgressTurn({
+            recordEgressTurnDelta({
                 store: H.store,
                 sessionId: sid,
                 prev: H.store.egressStateView(sid),

@@ -48,7 +48,7 @@ import { log as loggerLog } from "../logger.js";
 import { rekeyWindowCores } from "./fastpath.js";
 import { stripRawStage } from "../marker/engine.js";
 import type { WireProtocol } from "../util.js";
-import type { EgressViewRow } from "../storage/egress-state.js";
+import { EgressFullTableLoadError, EgressStateCorruptError, type EgressViewRow } from "../storage/egress-state.js";
 
 /** Below this many wire bytes the full parse is cheap enough that the probe
  *  is not worth running (matches the pf-lane floor). */
@@ -211,6 +211,13 @@ export interface IncrProbeHit {
      *  anthropic/responses keep their live system in their own prepare leg and
      *  ignore this. */
     readonly bodySystemText: string;
+    /** #9214: Claude Code threads CONTINUE marker. A threads body carries NO
+     *  <bili-anchor> (the client never echoes bili's anchor), so the anchor
+     *  fields above are dummies and assembleThreadsView ignores them. The tail
+     *  is `deltaMessages` (the client's incremental messages, verbatim wire) and
+     *  the seed is the ENTIRE ledger. Present only on a threads hit built by
+     *  threadsProbeHit. */
+    readonly threads?: { readonly deltaMessages: readonly unknown[]; readonly systemText: string };
 }
 
 /** The synthetic top-level body the probe hands back in place of a full
@@ -219,6 +226,27 @@ export interface IncrProbeHit {
 export interface IncrProbeResult {
     readonly hit: IncrProbeHit;
     readonly synth: Record<string, unknown>;
+}
+
+/** #9214: build the probe hit for a Claude Code threads CONTINUE. Unlike the
+ *  anchor path, the threads body is already fully parsed by the caller (handle
+ *  .ts) — there is no span-slicing and no synth body, so the delta is handed
+ *  over verbatim and the anchor fields are dummies that assembleThreadsView
+ *  ignores. `systemText` is the body's current system prompt (the continue body
+ *  may omit it; the ledger system row is authoritative on the egress plane). */
+export function threadsProbeHit(deltaMessages: readonly unknown[], systemText: string, protocol: WireProtocol): IncrProbeHit {
+    return {
+        anchorRid: 0,
+        anchorIndex: -1,
+        total: deltaMessages.length,
+        arrayKey: incrArrayKey(protocol),
+        elementSpans: [],
+        body: legacyIncrBodySource(""),
+        imageProbeHit: false,
+        protocol,
+        bodySystemText: systemText,
+        threads: { deltaMessages, systemText },
+    };
 }
 
 /** Coarse gate inputs the caller (handle) resolves; the probe itself stays
@@ -236,18 +264,40 @@ export interface IncrGate {
     readonly responsesCompact: boolean;
 }
 
-/** The anchor element must BE the server reply itself. Wire anchors are minted
+/** The anchor element must BE the server reply itself OR a tool_result element
+ *  carrying the compress receipt anchor (#9076). Wire anchors are minted
  *  only on server replies (assistant on openai/anthropic/responses, model on
- *  google). A later element carrying a copy of the same anchor - a user quoting
- *  the bot's latest response, a tool_result whose content opens with the echoed
- *  tag - would otherwise steal the fork point and silently drop every message
- *  between the real reply and the quote (reviewer A#F2 / B#2). Require the
- *  anchored element's role to be the protocol's server-reply role. */
+ *  google) and now also on compress tool receipts. A later element carrying a
+ *  copy of the same anchor - a user quoting the bot's latest response - would
+ *  otherwise steal the fork point and silently drop every message between the
+ *  real reply and the quote (reviewer A#F2 / B#2). Require the anchored
+ *  element's role to be the protocol's server-reply role OR a tool_result. */
 function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
     try {
-        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
         if (el === null || typeof el !== "object") return false;
-        return el.role === (protocol === "google" ? "model" : "assistant");
+        // Server reply: assistant (openai/anthropic/responses) or model (google)
+        if (el.role === (protocol === "google" ? "model" : "assistant")) return true;
+        // #9076: tool_result element (anthropic) or tool message (openai)
+        if (el.role === "tool") return true;
+        // #9076: anthropic tool_result block in content array
+        if (Array.isArray(el.content)) {
+            return el.content.some((block: unknown) =>
+                block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+            );
+        }
+        // #9076: google functionResponse part - a tool-result carrier on the
+        // user side (role "user", parts not content); the receipt anchor rides
+        // response.output, so this element must qualify as a server reply.
+        if (Array.isArray(el.parts)) {
+            return el.parts.some((p: unknown) =>
+                p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+            );
+        }
+        // #9076: responses function_call_output / custom_tool_call_output - a
+        // typed item with no role; the receipt anchor rides `output`.
+        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
+        return false;
     } catch {
         return false;
     }
@@ -313,8 +363,10 @@ function extractBodySystemText(
         }
         return texts.join("\n\n");
     }
-    // anthropic + responses: the prepare leg keeps the live system (parsed.system
-    // / full-wire instructions); incrView.systemText is unused there.
+    // anthropic + responses: the prepare leg keeps the live system
+    // (parsed.system / full-wire instructions), so this returns "" — lane-run
+    // still consumes it (clientSystem = coreOut.systemText), it is just empty
+    // for these two wires; the live head rides via the prepare leg, not the body.
     return "";
 }
 
@@ -402,16 +454,14 @@ export function probeFromScan(opts: {
     // conversation header (gate) OR a prompt_cache_key — a scanned top-level
     // string that neither depends on the conversation array.
     if (!gate.hasIdentity) {
-        // B3#F1: googleIdentity (handle.ts) does NOT promote prompt_cache_key to
-        // identity the way openai/anthropic/responses do (they call
-        // preferPromptCacheKeyIdentity; google uses v1ConvId ?? googleSignal only).
-        // A google request armed by pck alone gets a CONSTANT content-fingerprint
-        // sessionId (the synth body's contents is a null marker -> hashId("default")),
-        // so two such conversations would collide onto one shared egress ledger
-        // (cross-conversation read). Require a real conversation header for google
-        // so the probe gate stays in sync with googleIdentity; pck-alone google
-        // falls back to the byte-exact legacy full parse.
-        if (gate.protocol === "google") return null;
+        // #9114: googleIdentity (handle.ts) now promotes prompt_cache_key like
+        // openai/anthropic/responses do (preferPromptCacheKeyIdentity), so a
+        // pck-alone google body is accepted here the same way — the probe gate
+        // stays in sync with googleIdentity. The old B3#F1 rejection existed
+        // only because a pck-only google identity was a CONSTANT content-
+        // fingerprint (synth contents null marker -> hashId("default")), which
+        // would collide two conversations onto one shared egress ledger; with
+        // the pck promoted, the identity is the client's own stable session id.
         const pckSpan = view.fieldSpans.get("prompt_cache_key");
         let pck = "";
         if (pckSpan !== undefined) {
@@ -638,6 +688,23 @@ export interface IncrAssembledView {
     readonly tailArray: unknown[];
     readonly tailCount: number;
     readonly seedCount: number;
+    /** #9214: set when this view was assembled from an Anthropic threads-continue
+     *  delta (seed = the whole ledger, tail = the client delta). The lanes use
+     *  this to render the outbound `thread` field; the ACP resend arm leaves it
+     *  undefined. */
+    readonly threads?: boolean;
+    /** #9301: true when the client's anchor was BEHIND the last anchor the server
+     *  issued (a reply's delivery was lost) and this view reconciles it — the turn
+     *  is served from the client's anchor and the orphan rows booked after it are
+     *  retired. The lane records this turn through buildReconcileOps so the
+     *  orphans are D-retired; see assembleIncrementalView. Undefined for the threads
+     *  arm and for a normal (anchor-equal) continue. */
+    readonly reconcile?: boolean;
+    /** #9301: the client's anchor rid this view reconciled FROM (set iff
+     *  `reconcile`). The lane threads it to the record leg as the scoped-retire
+     *  boundary so buildReconcileOps retires ONLY the orphan rows booked after it
+     *  and keeps the prefix the client still holds. */
+    readonly reconcileAnchorRid?: number;
 }
 
 /**
@@ -645,10 +712,13 @@ export interface IncrAssembledView {
  * incremental path is ENGAGED (a probe hit), EVERY checkpoint must hold or this
  * THROWS IncrementalResendError — there is NO silent full-parse fallback (#8966
  * / rule 0); the caller never gets a null to fall back on:
- *   - the anchor rid is a res row in the ledger, and
+ *   - the anchor rid is a live ledger row, and
  *   - it is the last anchor the server ISSUED (egress:lastAnchorRid; pre-fix
- *     sessions fall back to the ledger's last res row) — a stale, forged, or
- *     older anchor is rejected, and
+ *     sessions fall back to the ledger's last res row) — a forged (ahead) anchor
+ *     is rejected, and (#9301) a BEHIND-but-live anchor with a known issued anchor
+ *     is RECONCILED (served from the client's anchor, the orphan rows booked after
+ *     it are retired) rather than rejected; a behind anchor on a pre-fix session
+ *     (no issued anchor) is still rejected, and
  *   - the ledger prefix rebuilds to a non-empty core, and
  *   - the tail decodes, is non-empty, and carries no system content.
  *
@@ -731,43 +801,86 @@ export function assembleIncrementalView(opts: {
     try {
         view = st.egressStateView(sessionId);
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion keeps its identity — no conversion.
+        if (err instanceof EgressFullTableLoadError) throw err;
         log("error", "[incr] egress state view failed — hard fail");
         throw new IncrementalResendError(`incremental resend: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    // Locate the anchor res row + the ledger's last res rid (view is op_seq ASC).
+    // Locate the anchor row + the ledger's last res rid (view is op_seq ASC).
     // The systemText is NOT read from the ledger's system row here: that row is
     // the previous turn's post-injection outbound, and serving it would freeze a
     // stale system prompt and double-inject (A#F1 / B#3). The probe decoded the
     // CURRENT body system into hit.bodySystemText; that is what we serve.
+    //
+    // #9076 review: the anchor row is matched on ANY direction, not just "res".
+    // The compress fold mints its receipt anchor on the LAST LIVE ledger row
+    // (plugin.ts), which is the REQ (user) row that triggered compress when the
+    // fold retires every res row above it — a res-only match would reject that
+    // anchor ("is not a res row") and re-create the #9076 wedge. lastResRid is
+    // still tracked from res rows ONLY: it is the staleness fallback for pre-fix
+    // sessions and must keep naming a server reply, never a req row.
     let anchorRowIdx = -1;
     let lastResRid = -1;
     for (let i = 0; i < view.length; i++) {
         const r = view[i];
-        if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) {
-            lastResRid = r.rid;
+        if (typeof r.rid === "number" && r.rid >= 1) {
+            if (r.direction === "res") lastResRid = r.rid;
             if (r.rid === hit.anchorRid) anchorRowIdx = i;
         }
     }
     if (anchorRowIdx < 0) {
-        log("error", `[incr] anchor rid ${hit.anchorRid} not a res row in ledger — hard fail`);
-        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a res row in the egress ledger`);
+        log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
+        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
     }
     // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to
     // the scanned last res rid for pre-fix sessions. The anchorRowIdx>=0 check
-    // above still requires the anchor to be a LIVE res row (tail replay needs it),
-    // so a fold that retired the anchored row still fails loud here.
+    // above still requires the anchor to be a LIVE row, so a fold that retired the
+    // anchored row still fails loud here.
     const lastAnchoredRid = lastAnchorRid ?? lastResRid;
-    if (hit.anchorRid !== lastAnchoredRid) {
-        // #9076 review: name the comparison source + show BOTH numbers. Pre-fix the
-        // message said "the ledger's last res rid", but lastAnchoredRid is now the
-        // PERSISTED issued anchor — an operator inspecting the ledger would see a
-        // different number and be misled (the exact confusion that made #9076 hard).
-        const src = lastAnchorRid !== undefined
-            ? `egress:lastAnchorRid=${lastAnchorRid}`
-            : `no persisted anchor — pre-fix session, falling back to the ledger`;
-        log("error", `[incr] anchor rid ${hit.anchorRid} ≠ last anchor issued (${src}; ledger last res rid=${lastResRid}) — stale anchor, hard fail`);
-        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the last anchor the server issued (${src}; ledger last res rid=${lastResRid}) — stale anchor`);
+    // #9076 review: name the comparison source + show BOTH numbers. Pre-fix the
+    // message said "the ledger's last res rid", but lastAnchoredRid is now the
+    // PERSISTED issued anchor — an operator inspecting the ledger would see a
+    // different number and be misled (the exact confusion that made #9076 hard).
+    const anchorSrc = lastAnchorRid !== undefined
+        ? `egress:lastAnchorRid=${lastAnchorRid}`
+        : `no persisted anchor — pre-fix session, falling back to the ledger`;
+    // #9301: a BEHIND but LIVE anchor is a RECONCILIATION, not a hard fail. The
+    // client's anchor is a live ledger row (anchorRowIdx>=0 above) yet sits BEHIND
+    // the last anchor the server issued — a reply was generated and booked (which
+    // advanced the issued anchor) but its DELIVERY was lost, so the client never
+    // saw it and keeps resending the older anchor. Pre-fix every retry re-hit this
+    // mismatch and hard-500'd forever (the #9301 deadlock: the session is
+    // permanently stuck, no self-heal). Reconcile: serve from the client's anchor
+    // (the ledger prefix up to it) and retire the orphan rows booked after it — the
+    // reply the client never received is regenerated. Reconcile fires ONLY when the
+    // issued anchor is known (lastAnchorRid set): a pre-fix session (no persisted
+    // anchor) keeps the #9076 migration shim's hard fail, and an AHEAD anchor (the
+    // client carries one the server never issued — forged / forked) still hard-fails.
+    let reconcile = false;
+    let reconcileAnchorRid: number | undefined;
+    if (lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) {
+        // Orphan band = the live rows strictly AFTER the client's anchor (the view
+        // is op_seq ASC; the anchor sits at anchorRowIdx). These are the rows booked
+        // after the last reply the client received — the lost reply's rows. The
+        // record leg retires them: the reconcile turn records through
+        // buildReconcileOps, which D-retires exactly the orphan band after the anchor
+        // and chains the regenerated tail after it. The seed below already stops at the
+        // client's anchor, so the lost reply never re-enters the model input.
+        const orphanRids: number[] = [];
+        for (let i = anchorRowIdx + 1; i < view.length; i++) {
+            const r = view[i];
+            if (typeof r.rid === "number" && r.rid >= 1) orphanRids.push(r.rid);
+        }
+        reconcile = true;
+        reconcileAnchorRid = hit.anchorRid;
+        log("warn", `[incr] anchor rid ${hit.anchorRid} is BEHIND the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — a reply's delivery was lost; reconciling: regenerating from the client's anchor and retiring ${orphanRids.length} orphan row(s) [${orphanRids.join(",") || "none"}] (no hard fail — #9301)`);
+    } else if (hit.anchorRid !== lastAnchoredRid) {
+        // Ahead anchor (> the last issued), or a behind anchor with no issued anchor
+        // (pre-fix session — the #9076 migration shim keeps its old hard fail). Hard
+        // fail (rule 0: no silent full-parse fallback).
+        log("error", `[incr] anchor rid ${hit.anchorRid} ≠ last anchor issued (${anchorSrc}; ledger last res rid=${lastResRid}) — stale anchor, hard fail`);
+        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the last anchor the server issued (${anchorSrc}; ledger last res rid=${lastResRid}) — stale anchor`);
     }
 
     const seed = rebuildCoreFromLog(view.slice(0, anchorRowIdx + 1));
@@ -828,6 +941,79 @@ export function assembleIncrementalView(opts: {
         tailArray,
         tailCount: tailSpans.length,
         seedCount: seed.length,
+        // #9301: true when this view was assembled from a BEHIND-but-live anchor
+        // that the server is reconciling (regenerating from the client's anchor and
+        // retiring the orphan rows booked after it). The lane records the turn
+        // through buildReconcileOps so the orphans are D-retired.
+        reconcile,
+        reconcileAnchorRid,
+    };
+}
+
+/** #9214: assemble a Claude Code threads CONTINUE view. A threads body carries
+ *  NO <bili-anchor> (the client never echoes bili's anchor), so there is no
+ *  anchor to validate and no staleness check — the seed is the ENTIRE ledger
+ *  (rebuilt as-is) and the tail is the client's delta messages, verbatim. This
+ *  mirrors assembleIncrementalView's rekey so the tail rides converted.msgs
+ *  cleanly; the only structural difference is the seed source (whole ledger vs
+ *  ledger-prefix-up-to-anchor) and the absence of anchor validation.
+ *
+ *  An EMPTY ledger never reaches here — the M2 guard in tryAssembleIncrView rejects
+ *  it (a continue with no thread history fails loud); a CORRUPT ledger throws below.
+ *  So the seed is always the full, rebuildable ledger — never a silent []. */
+function assembleThreadsView(opts: {
+    readonly hit: IncrProbeHit;
+    readonly st: EgressOpLogStore;
+    readonly sessionId: string;
+    readonly log: (level: string, msg: string) => void;
+}): IncrAssembledView {
+    const { hit, st, sessionId, log } = opts;
+    const threads = hit.threads;
+    if (threads === undefined) {
+        throw new IncrementalResendError("threads view: hit carries no threads payload");
+    }
+    let view: EgressViewRow[];
+    try {
+        view = st.egressStateView(sessionId);
+    } catch (err) {
+        // #9130: a full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
+        throw err;
+    }
+    // rule 0: a CORRUPT-but-nonempty ledger must not silently degrade to an empty
+    // seed — the kernel would then run tail-only and lose the conversation context.
+    // The M2 guard in tryAssembleIncrView rejects an EMPTY ledger; this catches the
+    // corrupt one (rebuildCoreFromLog returns null when any row is unparseable).
+    const seed = rebuildCoreFromLog(view);
+    if (seed === null) {
+        throw new IncrementalResendError("threads view: the egress ledger did not rebuild into a usable seed — refusing to assemble on a corrupt base");
+    }
+    const conv = convertTail(hit.protocol, threads.deltaMessages as unknown[]);
+    if (conv === null) {
+        throw new IncrementalResendError("threads view: the delta tail did not convert into usable core messages");
+    }
+    if (conv.systemText !== "") {
+        // anthropic's Flat carries no systemText from the messages array; a
+        // non-empty value means a system core rode in the delta (mis-placed).
+        throw new IncrementalResendError("threads view: the delta carried system content — a threads delta must be messages only");
+    }
+    // k = the seed's CORE count. A threads delta is the WHOLE messages array (no
+    // leading system/developer element is hoisted out of it — the system rides a
+    // top-level field, handled separately), so the wire-element count and the core
+    // count diverge only by anthropic multi-core elements (tool_use blocks), which
+    // makes k slightly OVER-offset the tail. Over-offsetting leaves harmless gaps
+    // in wireIndex; under-offsetting would collide with the seed, so this is the
+    // safe direction (contrast assembleIncrementalView, where k must be exact).
+    const rekeyed = rekeyWindowCores(conv.msgs, seed.length, seed);
+    log("debug", `[threads] session ${sessionId} assembled ${seed.length}-row ledger seed + ${threads.deltaMessages.length}-element delta`);
+    return {
+        core: [...seed, ...rekeyed],
+        seed,
+        systemText: threads.systemText,
+        tailArray: threads.deltaMessages as unknown[],
+        tailCount: threads.deltaMessages.length,
+        seedCount: seed.length,
+        threads: true,
     };
 }
 
@@ -884,6 +1070,22 @@ export function tryAssembleIncrView(opts: {
     // assembling it from the session ledger would be wrong, so its full-parse skip
     // is preserved (when the body is not discarded; a discarded body re-assembles).
     if (internalFallback && incrHit.body.discardedBody !== true) return undefined;
+    // #9214: a Claude Code threads CONTINUE carries no <bili-anchor>. Its tail is
+    // the client's delta and its seed is the ENTIRE ledger, so it bypasses the
+    // anchor / staleness / empty-ledger guards entirely and assembles directly.
+    // An empty ledger is rejected by the M2 guard below; a corrupt one throws in
+    // assembleThreadsView (rule 0 — never a silent empty seed).
+    if (incrHit.threads !== undefined) {
+        // #9214 (M2): a continue against an empty ledger means bili lost the
+        // thread history (egress/reset, plane enabled mid-session, corrupt
+        // ledger). Fail loud instead of a delta-only CREATE that would truncate
+        // the upstream thread. Eg-mode only — the inbound detection is
+        // plane-gated, so this never runs in passthrough mode.
+        if (st.egressStateView(sessionId).length === 0) {
+            throw new EgressStateCorruptError(sessionId, "threads continue against an empty ledger — the thread history bili should hold is gone; refusing a delta-only create that would truncate the upstream thread (was egress/reset called, or the egress plane enabled mid-session?)");
+        }
+        return assembleThreadsView({ hit: incrHit, st, sessionId, log });
+    }
     // #9006 W1 bootstrap guard: an EMPTY ledger means there is no prior turn to
     // assemble against — a cold-start, or a forked child that inherited the
     // parent's history (and its anchors) on its FIRST turn. The probe can fire
@@ -904,7 +1106,9 @@ export function tryAssembleIncrView(opts: {
     let ledgerEmpty = false;
     try {
         ledgerEmpty = st.egressStateView(sessionId).length === 0;
-    } catch {
+    } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         // fall through — assembleIncrementalView reads the same view and throws loudly.
     }
     if (ledgerEmpty) return undefined;

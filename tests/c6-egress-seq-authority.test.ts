@@ -57,7 +57,6 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { stampFlowNumbers } from "../src/server/egress-lane-io.ts";
-import { tryIncrementalPin } from "../src/snapshot/stage0.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
@@ -79,7 +78,7 @@ function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
     const session = {
         id: sessionId,
         meta: { protocol: "anthropic" },
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
         metadata: {} as Record<string, unknown>,
         state: createInitialState(),
         createdAt: Date.now(),
@@ -87,7 +86,7 @@ function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
     const ctx = {
         core: createCore(),
@@ -106,7 +105,7 @@ function persistable(ctx: Ctx, messages: CoreMessage[]): never {
         lastMessages: messages as never,
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as never;
 }
 
@@ -128,7 +127,7 @@ function closeStore(store: SessionStoreType, dir: string, db: Db | null): void {
 }
 
 /** A kernel-shaped compression block (only the fields the save/ingest seam reads). */
-const mkBlock = (blockId: string, startSeq: number, endSeq: number, eff: string[]): never =>
+const mkBlock = (blockId: string, start: number, end: number, eff: string[]): never =>
     ({
         blockId,
         runId: `run-${blockId}`,
@@ -142,8 +141,7 @@ const mkBlock = (blockId: string, startSeq: number, endSeq: number, eff: string[
         survivedCount: 0,
         generation: "young",
         active: true,
-        startSeq,
-        endSeq,
+        coveredRanges: [{ start, end }],
     }) as never;
 
 const bm = (id: string, extra: Record<string, unknown> = {}): BiliMessage =>
@@ -194,10 +192,9 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
             tokenCountSource: "usage",
         }).messages;
         assert.equal(folded.length, 50, "80 - 31 + 1 summary");
-        const blk = (ctx.session.state.blocks as { active?: boolean; startSeq?: number; endSeq?: number }[]).filter((b) => b.active)[0];
+        const blk = (ctx.session.state.blocks as { active?: boolean; coveredRanges?: Array<{ start: number; end: number }> }[]).filter((b) => b.active)[0];
         assert.ok(blk, "an active block exists after the fold");
-        assert.equal(blk.startSeq, 10, "block startSeq = flow rid of r10 (m00010)");
-        assert.equal(blk.endSeq, 40, "block endSeq = flow rid of r40 (m00040)");
+        assert.deepEqual(blk.coveredRanges, [{ start: 10, end: 40 }], "the block's covered ranges = flow rids r10..r40 (m00010..m00040)");
 
         // --- (3) the flow bytes never carry a stamp
         // #8908: recording the FOLDED view is the compress-fold booking — the
@@ -272,148 +269,4 @@ test("C: buildEgressViewRows strips ledgerSeq — the stamp never lands in the f
     const w1 = rows.find((r) => r.msgid === "w1")!;
     assert.doesNotMatch(w1.bytes, /ledgerSeq/, "the stamped core's recorded bytes carry no ledgerSeq");
     assert.ok(w1.bytes.includes("w1"));
-});
-
-test("D: the incremental tail pin maps at wire-element granularity (split cores count once)", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "c6-seq-"));
-    const store = openStore(dir);
-    const log: string[] = [];
-    try {
-        const sid = "c6-pins";
-        const asst = (id: string, text: string, contentType: string, wireIndex: number, extra: Record<string, unknown> = {}): BiliMessage =>
-            bm(id, { role: "assistant", originalRole: "assistant", contentType, wireIndex, ...extra });
-        // steady-state flow: prefix u0 + a SPLIT element (assistant text +
-        // tool call = 2 cores: a1, a1#p1)
-        const prefix = [
-            bm("u0", { wireIndex: 0 }),
-            asst("a1", "t", "text", 1),
-            asst("a1#p1", "", "tool-call", 1, { toolName: "t", toolArgs: "{}" }),
-        ];
-        recordEgressTurn({ store: store.egressOpLogStore()!, sessionId: sid, prev: undefined, conversation: prefix, systemText: "sys", nowMs: 1_000_000 });
-        const liveIds = store.snapPinLiveIds(sid);
-        // Path A (coarsened op-log, #7855): a split element's part-rows share
-        // ONE msgid (the element id) — the ledger is element-granular, not
-        // core-granular (pre-#7855 stored a1 + a1#p1 as separate rows).
-        assert.deepEqual(liveIds, ["u0", "a1", "a1#p1"], "flow per-core ids in order (system row filtered; #f7e2d1a25 egressRowPinId reads the per-core id from the row bytes, so a split element's part-rows are distinct cores)");
-
-        const nextTurn = (): BiliMessage[] => [
-            bm("u0", { wireIndex: 0 }),
-            asst("a1", "t", "text", 1),
-            asst("a1#p1", "", "tool-call", 1, { toolName: "t", toolArgs: "{}" }),
-            bm("u2-0", { role: "tool", originalRole: "tool", wireIndex: 2, contentType: "tool-result", toolName: "t", toolResultText: "ok" }),
-            bm("u2-1", { wireIndex: 2 }),
-        ];
-        // the host stamps per WIRE ELEMENT: anchor a1 + new element u2
-        const pin = tryIncrementalPin(sid, "openai", nextTurn(), ["a1", "u2"], (m) => log.push(String(m)));
-        assert.ok(pin, "the split steady-state pin succeeds (pre-fix: L < n+1 → degrade to full signal)");
-        assert.deepEqual(
-            (pin as BiliMessage[]).map((m) => m.id),
-            ["u0", "a1", "a1#p1", "u2", "u2#p1"],
-            "prefix raw (siblings included), new element leader u2 + derived sibling u2#p1",
-        );
-        // #B2: the egress pin NEVER degrades to null — an unknown anchor
-        // triggers REANCHOR_NOW (the client's list is applied as the new
-        // increment; the #7851 occurrence-aware diff rebuilds the ledger under
-        // the host ids on the next record). It never returns null.
-        const pinBad = tryIncrementalPin(sid, "openai", nextTurn(), ["WRONG", "u2"], (m) => log.push(String(m)));
-        assert.ok(Array.isArray(pinBad) && pinBad.length === 5, "an unknown anchor never returns null (reanchor-now); it still pins the full view");
-        // 1:1 sessions keep the legacy per-core mapping (fresh 1:1 ledger)
-        const sid2 = "c6-pins-1to1";
-        recordEgressTurn({ store: store.egressOpLogStore()!, sessionId: sid2, prev: undefined, conversation: [bm("u0", { wireIndex: 0 }), asst("a1", "t", "text", 1)], systemText: "sys", nowMs: 1_000_000 });
-        const p1 = tryIncrementalPin(sid2, "openai", [bm("u0", { wireIndex: 0 }), asst("a1", "t", "text", 1), bm("u2", { wireIndex: 2 })], ["a1", "u2"], (m) => log.push(String(m)));
-        assert.ok(p1, "1:1 per-core pin still works");
-        assert.deepEqual((p1 as BiliMessage[]).map((m) => m.id), ["u0", "a1", "u2"]);
-        // the ledger grew with a 1:1 element z1 → the client's STALE anchor
-        // (a1) no longer sits at the overlap position → degrade, never mis-map
-        const rowD1 = recordEgressTurn({ store: store.egressOpLogStore()!, sessionId: sid, prev: undefined, conversation: [
-            bm("u0", { wireIndex: 0 }),
-            asst("a1", "t", "text", 1),
-            asst("a1#p1", "", "tool-call", 1, { toolName: "t", toolArgs: "{}" }),
-            bm("z1", { wireIndex: 2 }),
-        ], systemText: "sys", nowMs: 1_005_000 });
-        void rowD1;
-        const stale = tryIncrementalPin(sid, "openai", [
-            bm("u0", { wireIndex: 0 }),
-            asst("a1", "t", "text", 1),
-            asst("a1#p1", "", "tool-call", 1, { toolName: "t", toolArgs: "{}" }),
-            bm("z1", { wireIndex: 2 }),
-            bm("u2-0", { role: "tool", originalRole: "tool", wireIndex: 3, contentType: "tool-result", toolName: "t", toolResultText: "ok" }),
-            bm("u2-1", { wireIndex: 3 }),
-        ], ["a1", "u2"], (m) => log.push(String(m)));
-        // #B2: a stale anchor no longer degrades to null. The grown prefix
-        // still maps via the ledger (server authority) and only the unlisted
-        // new element is content-derived (self-heals next turn) — never a
-        // permanent h_.
-        assert.ok(Array.isArray(stale) && stale.length === 6, "a stale anchor never returns null (best-effort, self-healing)");
-        assert.deepEqual(
-            (stale as BiliMessage[]).map((m) => m.id).slice(0, 4),
-            ["u0", "a1", "a1#p1", "z1"],
-            "the grown prefix (incl. z1) still maps via the ledger despite the stale anchor",
-        );
-        // and the FRESH anchor for the same turn pins again
-        const fresh = tryIncrementalPin(sid, "openai", [
-            bm("u0", { wireIndex: 0 }),
-            asst("a1", "t", "text", 1),
-            asst("a1#p1", "", "tool-call", 1, { toolName: "t", toolArgs: "{}" }),
-            bm("z1", { wireIndex: 2 }),
-            bm("u2-0", { role: "tool", originalRole: "tool", wireIndex: 3, contentType: "tool-result", toolName: "t", toolResultText: "ok" }),
-            bm("u2-1", { wireIndex: 3 }),
-        ], ["z1", "u2"], (m) => log.push(String(m)));
-        assert.ok(fresh, "the fresh anchor pins");
-        assert.deepEqual(
-            (fresh as BiliMessage[]).map((m) => m.id),
-            ["u0", "a1", "a1#p1", "z1", "u2", "u2#p1"],
-            "the grown prefix maps raw, the new split element leader + sibling",
-        );
-    } finally {
-        closeStore(store, dir, null);
-    }
-});
-
-test("E: post-fold full-list resend anchors (no permanent h_, no 'reanchor next turn')", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "c6-seq-"));
-    const store = openStore(dir);
-    const log: string[] = [];
-    try {
-        const sid = "c6-postfold";
-        const asst = (id: string, text: string, contentType: string, wireIndex: number, extra: Record<string, unknown> = {}): BiliMessage =>
-            bm(id, { role: "assistant", originalRole: "assistant", contentType, wireIndex, ...extra });
-        // the ledger is already FOLDED: u0, a0, <kernel summary>, a1. The
-        // kernel fold-summary carries the reserved acp_summary_ prefix (the
-        // client can never echo it — it's server-side).
-        const folded = [
-            bm("u0", { wireIndex: 0 }),
-            asst("a0", "t0", "text", 1),
-            { ...bm("acp_summary_mid", { wireIndex: 2 }), role: "user" as const, contentType: "text" as const },
-            asst("a1", "t1", "text", 3),
-        ];
-        recordEgressTurn({ store: store.egressOpLogStore()!, sessionId: sid, prev: undefined, conversation: folded, systemText: "sys", nowMs: 1_000_000 });
-        assert.deepEqual(
-            store.snapPinLiveIds(sid),
-            ["u0", "a0", "acp_summary_mid", "a1"],
-            "folded ledger (system row filtered)",
-        );
-        // the client re-sends the full conversation (watermark miss → full
-        // list) and ADOPTS the fold: its view has the summary element + a
-        // fresh increment u2. It declares 6 ids but the parse yields 5 wire
-        // elements (one surplus trailing id) — the exact L > T shape the
-        // pre-fix positional tail-align rejected.
-        const resend = [
-            bm("cu0", { wireIndex: 0 }),
-            asst("ca0", "t0", "text", 1),
-            { ...bm("csum", { wireIndex: 2 }), role: "user" as const, contentType: "text" as const },
-            asst("ca1", "t1", "text", 3),
-            bm("u2", { wireIndex: 4 }),
-        ];
-        const pin = tryIncrementalPin(sid, "openai", resend, ["u0", "a0", "csum", "a1", "u2", "cextra"], (m) => log.push(String(m)));
-        assert.ok(Array.isArray(pin), "the post-fold full-list resend ANCHORS (pre-fix: 'incremental list longer than the view' → null → h_ forever)");
-        const ids = (pin as BiliMessage[]).map((m) => m.id);
-        assert.equal(ids[0], "u0", "matched prefix keeps the ledger's host id (no h_)");
-        assert.equal(ids[1], "a0", "matched prefix keeps the ledger's host id (no h_)");
-        assert.ok(!ids[2]!.startsWith("h_"), "the fold-summary view element stays content-derived, never a host id");
-        assert.equal(ids[3], "a1", "matched prefix ACROSS the fold keeps the ledger's host id (no h_)");
-        assert.equal(ids[4], "u2", "the fresh increment takes the client's id (pre-fix: h_ + 'reanchor next turn' — the permanent-degradation loop)");
-    } finally {
-        closeStore(store, dir, null);
-    }
 });

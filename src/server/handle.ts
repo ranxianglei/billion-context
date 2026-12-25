@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
-import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
+import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, extractSystem, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
@@ -50,8 +50,7 @@ import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../p
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
-import { executeThreadsReforge, threadsBetaToDecline } from "./threads-lane.js";
-import { resetThreadTailTracking } from "./thread-tracking.js";
+import { isThreadsBody, threadsBetaToDecline } from "./threads-lane.js";
 import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
@@ -71,23 +70,21 @@ import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, 
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
-import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
+import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
-import { prepareAnthropic } from "./prepare-anthropic.js";
+import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { DeltaReanchorError } from "./fastpath.js";
 import { synthesizeTopLevel } from "./fastpath-scan.js";
-import { probeIncrResend, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
-import { prepareOpenai } from "./prepare-openai.js";
-import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
+import { materializeDeferredBody, prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
 import { adminGateDenial, handleAdminRoute, isManagementPath } from "./admin.js";
@@ -95,7 +92,7 @@ import { handleIncrementalTurn, handleIncrementalProbe, incrementalTurnBodyShape
 import { handlePluginRender, PLUGIN_RENDER_PATH } from "../plugin-render.js";
 import { inspectProtocolHeaders, protocolGuardApplies } from "./protocol-guard.js";
 import { inspectEnvelopeRetirement } from "./envelope.js";
-import { ccrPluginWireOk, storeEffectiveCcr, storeEffectiveImageRescale, type CcrSettings } from "../store.js";
+import { storeEffectiveImageRescale } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
 import { BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubBiliEnvelopeFields, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
@@ -816,8 +813,19 @@ async function handleRequest(
         // direction — relay verbatim, today's behavior). The check decodes only
         // a COPY: the relay still forwards the original bytes with content-
         // encoding intact.
-        if (protocol !== null && req.method === "POST" && bodyBuffer.length > 0
-            && await detectPassthroughDshCompactionCall(protocol, bodyBuffer, headerValue(req, "content-encoding"), async (enc, buf) => (await decodeRequestBody(enc, buf, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) })).body)) {
+        // Declared-field first (dsh 0.3.0+ fix): dsh's OWN adapter header
+        // (x-deepseek-harness-compact: 1 — stamped OUTSIDE bili's reach, so the
+        // client-side x-bili-* strip never touches it) or the post-#6880
+        // purpose declaration identifies the call WITHOUT reading the body.
+        // The INSTRUCTION text is now only the fallback: dsh rewrote it in
+        // 0.3.0 and a wording-only guard goes silently blind (the #2193
+        // lesson, re-armed by the 0.3.0 reword on every un-upgraded reader).
+        const passthroughDeclaredCompact = dshCompactHeaderDeclared(req.headers);
+        const passthroughDeclaredPurpose = pluginPurposeHeader(req.headers) === "compaction";
+        if (protocol !== null && req.method === "POST"
+            && (passthroughDeclaredCompact || passthroughDeclaredPurpose
+                || (bodyBuffer.length > 0
+                    && await detectPassthroughDshCompactionCall(protocol, bodyBuffer, headerValue(req, "content-encoding"), async (enc, buf) => (await decodeRequestBody(enc, buf, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) })).body)))) {
             dshPassthroughGuardStats.refusals += 1;
             // #3013/#3022 (A3): first refusal warns; then every
             // DSH_REFUSAL_STORM_LOG_EVERY-th refusal logs an info so an
@@ -826,7 +834,7 @@ async function handleRequest(
             // would have written thousands of lines). This log line, not the
             // #2490 ledger, is the only record on this lane.
             if (dshPassthroughGuardStats.refusals === 1 || dshPassthroughGuardStats.refusals % DSH_REFUSAL_STORM_LOG_EVERY === 0) {
-                log(dshPassthroughGuardStats.refusals === 1 ? "warn" : "info", `[passthrough] dsh native compaction call identified on the unattributed passthrough lane (#1117/#2709) — REFUSED, not forwarded: bili owns compression on this lane; a landed dsh checkpoint would durably shadow the raw history (#1729, cf. #1772/#1206). No session exists on this lane, so this log line (not the #2490 ledger) is the record; passthrough refusals so far: ${dshPassthroughGuardStats.refusals}` + (dshPassthroughGuardStats.refusals === 1 ? "" : ` — retrying will keep failing (terminal, bili_final; #3013): disable dsh auto-compaction (#2474)`));
+                log(dshPassthroughGuardStats.refusals === 1 ? "warn" : "info", `[passthrough] dsh native compaction call identified on the unattributed passthrough lane (#1117/#2709, basis: ${passthroughDeclaredCompact ? `declared ${DSH_COMPACT_HEADER} header` : passthroughDeclaredPurpose ? "declared purpose=compaction (#6880)" : "final user message = COMPACTION_INSTRUCTION"}) — REFUSED, not forwarded: bili owns compression on this lane; a landed dsh checkpoint would durably shadow the raw history (#1729, cf. #1772/#1206). No session exists on this lane, so this log line (not the #2490 ledger) is the record; passthrough refusals so far: ${dshPassthroughGuardStats.refusals}` + (dshPassthroughGuardStats.refusals === 1 ? "" : ` — retrying will keep failing (terminal, bili_final; #3013): disable dsh auto-compaction (#2474)`));
             }
             const refusal = dshCompactionRefusal(protocol);
             if (!res.headersSent && !res.writableEnded && !res.destroyed) {
@@ -1060,6 +1068,22 @@ async function handleRequest(
                 parsed = null;
             }
         }
+        // #9214: an Anthropic threads-continue carries ONLY the turn's delta
+        // (the upstream holds the thread history). It has no <bili-anchor> tag,
+        // so the ACP incremental probe above misses it. Detect it here and route
+        // it to the threads assembly path (seed = the whole ledger, tail = the
+        // delta), so the seam / kernel / record legs reuse the same incremental
+        // machinery as an ACP resend. A threads-CREATE is the full history and
+        // falls through to the normal full parse (no hit).
+        if (
+            egressPlaneGateOn() &&
+            protocol !== null && protocol === "anthropic" && !bodyParseDeferred &&
+            parsed !== null && isThreadsBody(parsed) &&
+            (parsed as { thread?: { type?: string } }).thread?.type === "continue"
+        ) {
+            const anth = parsed as AnthropicRequestBody;
+            incrHit = threadsProbeHit(((anth.messages ?? []) as unknown[]), extractSystem(anth.system) ?? "", protocol);
+        }
         }
     } else if (streamed) {
         // protocol resolved null (unknown wire) or the body is empty: the request
@@ -1082,7 +1106,11 @@ async function handleRequest(
     // as the deferred override.
     let incrComparable: boolean | undefined;
     if (incrHit !== undefined) {
-        try {
+        if (incrHit.threads !== undefined) {
+            // #9214: a threads delta IS the parsed messages array — there are no
+            // wire spans to slice.
+            incrComparable = comparableHistory(incrHit.threads.deltaMessages as unknown[]);
+        } else try {
             const deltaEls: unknown[] = [];
             for (const span of incrHit.elementSpans.slice(incrHit.anchorIndex + 1)) {
                 deltaEls.push(JSON.parse(incrHit.body.sliceText(span.start, span.end)));
@@ -1380,10 +1408,6 @@ async function handleRequest(
     let reqSurface: PackSurface = {};
     let reqSurfacePack = "default";
     let wsSourceForLog: string | undefined;
-    // [#1097] host-only CCR policy for this request scope (three-level
-    // merge); resolved before the session is bound, then stamped onto it below so
-    // every view / injection / execution site reads one value.
-    let resolvedCcrCfg: CcrSettings | undefined;
     // [#1336] host-only plan-aware search flag for this request scope (three-
     // level merge); stamped onto the session below like the other per-request
     // policies. Off unless compress.search.planAware=true at some level.
@@ -1574,12 +1598,6 @@ async function handleRequest(
                 windowShrinkReason = "operator";
             }
             const compressCfg = resolveCompress(opts.routes, embeddedUrl, model, opts.compress);
-            // [#1207 owner decision] CCR is opt-in on every lane: the raw
-            // three-level merge IS the arming decision — no `ccr` key at any
-            // level leaves resolvedCcrCfg undefined and the session never
-            // arms. Turn it on only by setting compress.ccr.enabled=true at
-            // some config level, after local verification.
-            resolvedCcrCfg = compressCfg.ccr;
             resolvedSearchPlanAware = compressCfg.search?.planAware === true;
             reqPrompts = resolveCompressPrompts(compressCfg);
             const surfaceRes = resolveCompressSurfaceDetailed(compressCfg);
@@ -1722,11 +1740,14 @@ async function handleRequest(
                   zedThreadId,
               )
             : undefined;
-        // Gemini native wire: no conversation-header convention, and no
-        // prompt_cache_key to promote (a Gemini body has no such field, so the
-        // omp plugin cannot stamp one). Identity therefore rests on the
-        // client's own conversation header when it sends one, and on content
-        // prefix affinity over `contents` otherwise (anonymous branch, #309).
+        // Gemini native wire: identity rests on the client's own conversation
+        // header when it sends one. #9114 adds prompt_cache_key promotion — the
+        // omp plugin now stamps a pck onto google `contents` bodies too (a
+        // Gemini body has no NATIVE pck field, so prepareGoogle strips it before
+        // the real upstream, mirroring prepareAnthropic #268). Without the
+        // promotion a pck-bearing google turn keyed on the content fingerprint
+        // while its next truncated turn keyed on the header/pck — the ledger
+        // would fork and the incremental anchor could never resolve.
         const googleSignal = protocol === "google"
             ? conversationSignalGoogle(parsed as GoogleRequestBody, convHeader)
             : "";
@@ -1736,11 +1757,14 @@ async function handleRequest(
         // collides on the constant FNV-1a sessionId / empty-prefix affinity.
         const googleIdentity = protocol === "google"
             ? preferZedThreadIdIdentity(
-                  {
-                      value: v1ConvId ?? googleSignal,
-                      source: v1ConvId || convHeader ? ("header" as const) : ("content-fingerprint" as const),
-                      clientProvided: !!v1ConvId || !!convHeader,
-                  },
+                  preferPromptCacheKeyIdentity(
+                      {
+                          value: v1ConvId ?? googleSignal,
+                          source: v1ConvId || convHeader ? ("header" as const) : ("content-fingerprint" as const),
+                          clientProvided: !!v1ConvId || !!convHeader,
+                      },
+                      parsed as { prompt_cache_key?: unknown },
+                  ),
                   zedThreadId,
               )
             : undefined;
@@ -2110,9 +2134,7 @@ async function handleRequest(
                    // #2203: parity with the anthropic/openai lanes —
                    // dsh-over-Responses consults the same resolver; #7525 GA:
                    // the stamped id rides verbatim (the |sub:<fp> auto-review
-                   // fork retired with the content ladder). Must sit BEFORE the
-                   // stableSystemAnchor branch below so a plugin request never
-                   // takes the plain-proxy verbatim anchor.
+                   // fork retired with the content ladder).
                    // Empty instructions = non-anchoring (verbatim id).
                     ? personaConversationOrder(
                           responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader),
@@ -2120,18 +2142,7 @@ async function handleRequest(
                           undefined,
                           onSessionResolveEvent,
                       )
-                 : opts.stableSystemAnchor && pluginAgentHeader(req.headers) === undefined
-                   // #1085: with anchoring on (plain-proxy mode only — see the
-                   // prepare* gates), instruction drift is the expected event —
-                   // the sticky head-system anchor absorbs it (trailing update
-                   // notes), so keying a changed-instructions request into a
-                   // `|sub:<fp>` session would orphan the anchor state and
-                   // defeat the feature. Plugin requests keep default identity
-                   // derivation because they never get anchored. Same
-                   // verbatim-identity treatment as the trusted codexTurn
-                   // branch above.
-                   ? (responsesIdentity?.value ?? conversationSignalResponses(parsed as ResponsesRequestBody, convHeader))
-                   : instructionsFingerprintApplies(req.headers, opts.personaSplit === false)
+                 : instructionsFingerprintApplies(req.headers, opts.personaSplit === false)
                      // #1106: the instructions fingerprint is an inverted
                      // allowlist — it applies ONLY to codex traffic (root
                      // threads / older builds; subagent threads key by thread-id
@@ -2373,8 +2384,8 @@ async function handleRequest(
             const pluginAnnounced = pluginAgentHeader(req.headers) !== undefined;
             if (artifactKind !== null && !pluginAnnounced && !hasProcessedState(sessionId, { protocol })) {
                 // #1357 Phase 1: historical ACP content is ADVISORY, never
-                // decisive. It can be user-authored (AGENTS.md / docs / CCR
-                // lossless originals / pastes), so judging it a foreign chain
+                // decisive. It can be user-authored (AGENTS.md / docs
+                // pastes), so judging it a foreign chain
                 // and forwarding verbatim here permanently locked FRESH sessions
                 // into passthrough — the decision returned before any session was
                 // created, so no ownership state ever existed to clear the next
@@ -2980,16 +2991,16 @@ async function handleRequest(
                 log("warn", `[${session.id}] [derived] parent link from ${derivedParent} failed (${String(err)}); continuing fresh (#1333)`);
             }
         }
-        // Responses, OpenAI-chat AND Anthropic-wire clients that send their
-        // own session id as `prompt_cache_key` (omp) get that conversation
-        // recorded even WITHOUT the x-bili-plugin header, so the /acp command
-        // — which looks the session up by the client's session id — can find
-        // it. The session id itself now ALSO derives from prompt_cache_key (the
-        // preferPromptCacheKeyIdentity calls above, which only kick in when the
-        // kernel would have fallen to a per-request content fingerprint) — this
-        // lookup binding remains for clients that send a real conversation
-        // header or session_id.
-        if (zcodeMemory === undefined && (protocol === "responses" || protocol === "openai" || protocol === "anthropic")) {
+        // Responses, OpenAI-chat, Anthropic-wire AND Google-wire clients that
+        // send their own session id as `prompt_cache_key` (omp) get that
+        // conversation recorded even WITHOUT the x-bili-plugin header, so the
+        // /acp command — which looks the session up by the client's session id —
+        // can find it. The session id itself now ALSO derives from
+        // prompt_cache_key (the preferPromptCacheKeyIdentity calls above, which
+        // only kick in when the kernel would have fallen to a per-request
+        // content fingerprint) — this lookup binding remains for clients that
+        // send a real conversation header or session_id.
+        if (zcodeMemory === undefined && (protocol === "responses" || protocol === "openai" || protocol === "anthropic" || protocol === "google")) {
             const pck = (parsed as { prompt_cache_key?: unknown }).prompt_cache_key;
             if (typeof pck === "string" && pck.trim().length > 0) {
                 recordPluginSession(pck.trim(), session.id);
@@ -3071,50 +3082,11 @@ async function handleRequest(
             degraded: pluginLaneDegraded(session),
             compressionProxy,
         });
-        // [#1097/#1271] Stamp the resolved CCR policy. acp_retrieve needs a tool
-        // channel that can round-trip the full original, so CCR arms only where
-        // that channel exists and is resolvable: proxy mode always (the proxy
-        // executes compress/retrieve server-side), and — #1271 — plugin mode on
-        // the anthropic/openai wires (the agent advertises acp_retrieve from the
-        // manifest and rides the full text back via the request-only injection in
-        // prepare*). Every processTurn site strips `ccr` from the loop config
-        // unless this stamp says armed — the kernel's ccr-store node must never
-        // substitute placeholders the wire cannot resolve (we must never emit a
-        // placeholder the model cannot retrieve = silent loss).
-        // The responses wire stays out even in plugin mode: its developer-message /
-        // strict-alternation injection mechanics have no proven request-only carrier
-        // here (and no real plugin lane uses it), so arming it would risk silent loss.
-        // The responses text/marker protocol has no native tool channel either
-        // (absorb/rules strip themselves there for the same reason), and
-        // ACP_NO_INJECT_TOOL disables all injection on that wire — both would
-        // leave placeholders unretrievable.
+        // #3400: structural tool-channel gate for acp_read_original_image
+        // registration (the responses wire / codex host / marker protocol have no
+        // injectable tool channel). Consumed by imageRescaleArmed below.
         const storeChannelOk = protocol !== "responses" ||
             (!knobNoInjectTool() && !FORCE_TEXT_PROTOCOL && resolveCompressProtocol(opts.routes, upstreamOrigin) !== "marker");
-        // [#1345/#1273] Plugin mode: the static manifest (handlePluginManifest
-        // sees opts.compress.ccr, never the route/model-scoped merge) is the ONLY
-        // declaration of the retrieve surface, so the executed policy must be the
-        // base block verbatim — arm iff base enabled=true, whole block
-        // (toolName + thresholds) from base. Any provider/model ccr.* override
-        // splits declared from dispatched: toolName renames the session gate away
-        // from the registered name (calls 400 as unknown), enabled=false disarms
-        // a session whose manifest advertises (stored content unreachable,
-        // placeholders dangling). Provider/model ccr.* overrides are therefore
-        // proxy-lane-only (the proxy declares+dispatches per request under the
-        // merged block, per-route renames intact); findCcrPluginDivergences warns
-        // at config load about every divergent level/field.
-        const pluginCcrStamp = pluginMode
-            ? (ccrPluginWireOk(protocol) && opts.compress.ccr?.enabled === true ? opts.compress.ccr : undefined)
-            : (resolvedCcrCfg?.enabled === true ? resolvedCcrCfg : undefined);
-        // [#3272/#3266] Same structural gate as the removed image_full restore channel (#3270):
-        // the codex host rejects bili-injected tools at its tool router and records a
-        // synthetic "unsupported call" output in its own resent history — every
-        // acp_retrieve round-trip permanently forks that history from ours (prefix-cache
-        // collapse) and leaves placeholderized content unretrievable (silent loss). Disarm
-        // CCR on that host so neither an unreachable tool declaration nor a dangling
-        // placeholder is ever emitted; regular compress/decompress folding is unaffected
-        // (the codex lane simply keeps large tool results verbatim until they are folded).
-        // #3686: host policy, not wire profile — declared plugin hosts register bili's tools natively.
-        storeEffectiveCcr(session, opts.compress.injectTool && storeChannelOk && !(protocol === "responses" && isCodexHost(req.headers)) ? pluginCcrStamp : undefined);
         // #3400: acp_read_original_image arms where the model can actually reach
         // it — the injection lanes (proxy owns tool execution) or the plugin
         // lanes (the agent registers it natively from handlePluginManifest,
@@ -3244,7 +3216,13 @@ async function handleRequest(
         // installs; dsh-only, like the text path's trust domain.
         const declaredDshCompaction = pluginAgentHeader(req.headers) === "dsh"
             && declaredPurpose === "compaction";
-        if (protocol !== null && (isDshCompactionCall(protocol, parsed) || declaredDshCompaction)) {
+        // Declared-field identification (dsh 0.3.0+): dsh's OWN adapter header
+        // covers installs that stamp no purpose (pre-#6880) and calls the
+        // plugin never annotated; the INSTRUCTION text stays the last-resort
+        // fallback (#2193 lesson — 0.3.0 rewrote the wording and a text-only
+        // guard is silently blind on every newer dsh).
+        const declaredCompactHeader = dshCompactHeaderDeclared(req.headers);
+        if (protocol !== null && (isDshCompactionCall(protocol, parsed) || declaredDshCompaction || declaredCompactHeader)) {
             // #6880: the log must state the ACTUAL identification basis — a
             // declared compaction is recognized by declaration even when the
             // INSTRUCTION text has drifted (the exact case this declaration
@@ -3252,7 +3230,9 @@ async function handleRequest(
             // operator reading the lane.
             const identifiedAs = declaredDshCompaction
                 ? "declared purpose=compaction (#6880)"
-                : "final user message = COMPACTION_INSTRUCTION";
+                : declaredCompactHeader
+                    ? `declared ${DSH_COMPACT_HEADER} header`
+                    : "final user message = COMPACTION_INSTRUCTION";
             // #3733: AUTHORED compaction — when the knob is on and the session
             // holds active fold blocks, answer the call LOCALLY with our folded
             // snapshot instead of refusing: zero egress (autoModeForge #2740
@@ -3276,7 +3256,7 @@ async function handleRequest(
                 ? buildDshCompactionForgeBody(protocol as "openai" | "anthropic" | "responses", forgeText, { inputTokens: Math.max(1, estimateCjkTokens(forgeText)), outputTokens: 0 }, (parsed as { stream?: unknown }).stream === true)
                 : null;
             if (authored !== null) {
-                log("info", `[${session.id}] dsh compaction call identified (${identifiedAs}, ${inboundMsgs} msgs) — ANSWERED LOCALLY with the bili snapshot (#3733 authored checkpoint): upstream not contacted, dsh records our tagged checkpoint; originals stay recoverable via CCR/export`);
+                log("info", `[${session.id}] dsh compaction call identified (${identifiedAs}, ${inboundMsgs} msgs) — ANSWERED LOCALLY with the bili snapshot (#3733 authored checkpoint): upstream not contacted, dsh records our tagged checkpoint; originals stay recoverable via export`);
             } else if (session.metadata.dshCompactionRefused !== true) {
                 session.metadata.dshCompactionRefused = true;
                 const shapeDrift = inboundMsgs !== null && inboundMsgs > DSH_COMPACTION_SHAPE_MSGS ? `, shape drifted from the ≤${DSH_COMPACTION_SHAPE_MSGS}-msg rc.1 envelope — rc.2 replays the full shadowed region (#2193)` : "";
@@ -3923,25 +3903,66 @@ async function handleRequest(
                             ? prepareGoogleCountTokens(work as GoogleRequestBody, core, reqConfig, log, session, googleModel ?? v1Model)
                             : prepareCountTokens(work as AnthropicRequestBody, core, reqConfig, log, session);
                     }
+                    // #618: the /responses/compact endpoint is a standalone
+                    // passthrough (codex local compaction removed); it never runs
+                    // the lane. When no bili compaction item is present,
+                    // prepareResponsesCompact falls back to the raw bodyBuffer —
+                    // forwarded byte-identical.
+                    if (responsesCompact) {
+                        return prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log);
+                    }
+                    // ONE lane call. inbound = outbound = protocol (default out = in;
+                    // a future config may drive a different outbound protocol). The
+                    // protocol-specific model/stream/window/billing are derived HERE
+                    // (external parse) — runLane itself never reads the URL. The
+                    // inbound wire's toCore and the outbound wire's toWire come from
+                    // the same CONVERTERS registry, selected by these two labels.
+                    const inbound = protocol;
+                    const outbound = inbound;
+                    let laneParsed: Record<string, unknown> = work as Record<string, unknown>;
+                    let laneModel: string | undefined;
+                    let laneStream: boolean;
+                    let laneNativeWindow = nativeWindow;
+                    let laneBilling: string | undefined;
                     if (protocol === "google") {
                         // Both the model and the stream flag live in the URL path
-                        // for this wire (the body carries neither), so they are
-                        // derived here instead of read off `work`. #3280: on the
-                        // v1internal dialect the model rides in the envelope meta
-                        // instead of the path — fall back to it so Prepared carries
-                        // a real model (the loop's synthetic frames read it back).
-                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide, isReprepare, incrHit);
+                        // for this wire (the body carries neither). #3280: on the
+                        // v1internal dialect the model rides in the envelope meta.
+                        laneModel = googleModel ?? v1Model;
+                        laneStream = googlePathKind(urlPath) === "stream-generate";
+                    } else if (protocol === "anthropic") {
+                        laneModel = requestModel ?? (work as AnthropicRequestBody).model ?? "";
+                        laneStream = (work as AnthropicRequestBody).stream === true;
+                        laneNativeWindow = opts.modelContextLimit ?? 0;
+                    } else if (protocol === "openai") {
+                        // #7398 perf: handle.ts may have deferred the full JSON.parse
+                        // (the conversation array is still the null marker). Materialize
+                        // it back preserving wire key order.
+                        let body = work as OpenAIRequestBody;
+                        if (bodyParseDeferred && !Array.isArray(body.messages)) {
+                            const text = bodyText !== undefined ? bodyText : incrHit !== undefined ? await incrHit.body.fullText() : undefined;
+                            if (text !== undefined) {
+                                const full = JSON.parse(text) as OpenAIRequestBody;
+                                body = materializeDeferredBody(body, Object.keys(full), full.messages);
+                            }
+                        }
+                        laneParsed = body as Record<string, unknown>;
+                        laneModel = typeof body.model === "string" ? body.model : "";
+                        laneStream = body.stream === true;
+                        laneBilling = route?.rewrittenUrl;
+                    } else {
+                        // responses
+                        laneModel = typeof (work as ResponsesRequestBody).model === "string" ? (work as ResponsesRequestBody).model : "";
+                        laneStream = (work as ResponsesRequestBody).stream === true;
+                        laneBilling = route?.rewrittenUrl;
                     }
-                    const preparedOut = protocol === "anthropic"
-                        ? await prepareAnthropic(work as AnthropicRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, reasoningCfg, visibilityMarkers, requestModel, decide, isReprepare, incrHit)
-                        : protocol === "openai"
-                          ? await prepareOpenai(work as OpenAIRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, bodyText, bodyParseDeferred, isReprepare, incrHit)
-                          : responsesCompact
-                            // #618: when no bili compaction item is present,
-                            // prepareResponsesCompact falls back to the raw bodyBuffer —
-                            // forward it unchanged (byte-identical passthrough).
-                            ? prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log)
-                            : await prepareResponses(work as ResponsesRequestBody, req, opts, core, reqConfig, reqPrompts, reqSurface, log, session, responsesIdentity!, pluginMode, internalFallback, upstreamOrigin, nativeWindow, reasoningCfg, visibilityMarkers, route?.rewrittenUrl, decide, isReprepare, incrHit);
+                    const preparedOut = await runLane(inbound, outbound, {
+                        parsed: laneParsed, req, opts, core, config: reqConfig, prompts: reqPrompts, surface: reqSurface, log, session,
+                        pluginMode, internalFallback, nativeWindow: laneNativeWindow, model: laneModel, stream: laneStream,
+                        visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
+                        reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
+                        identity: responsesIdentity,
+                    });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
@@ -4014,38 +4035,6 @@ async function handleRequest(
                 // during it are served before the (possibly multi-round)
                 // compression pass starts.
                 await yieldToEventLoop();
-                // [#2926] anthropic Threads lane: prepare mirrored the turn and
-                // may have armed a reforge (mirror estimate crossed the window
-                // on a continue, rollout flag on). Execute it now — one summary
-                // side-call on the client's auth, then swap the continue for a
-                // fresh create. Runs inside the same session lock so no
-                // interleaved turn can race the mirror. Fail-open: on failure
-                // `body` keeps the original continue and the forward proceeds.
-                if (prepared.threadsReforge !== undefined) {
-                    const route0 = route;
-                    // #3569: the side-call must hit the SAME endpoint as the
-                    // main forward — full URL incl. path/query plus the same
-                    // proxy decision. The bare origin 404s on real providers,
-                    // so the fold never completed.
-                    const reforgeTarget = buildForwardTarget(req, opts, route0);
-                    const outcome = await executeThreadsReforge(
-                        prepared.threadsReforge,
-                        session,
-                        req,
-                        reforgeTarget.upstreamUrl,
-                        reforgeTarget.proxyUrl,
-                        parsed as { model?: unknown; stream?: unknown; max_tokens?: unknown; temperature?: unknown; top_p?: unknown; messages?: unknown },
-                        prepared.anthropicBillingBlock,
-                        log,
-                    );
-                    if (outcome.ok && outcome.body !== undefined) {
-                        prepared.body = outcome.body;
-                        // The old thread is dead: no id in it can ever be a
-                        // useful retarget again (#2701 tail tracking).
-                        resetThreadTailTracking(session);
-                    }
-                    prepared.threadsReforge = undefined;
-                }
                 // #2607: prepare just assigned numeric refs to this turn's new
                 // messages (archivable media folds by default) — archive their
                 // pixels before preflight or the model can fold them away.
@@ -4118,7 +4107,7 @@ async function handleRequest(
                     requireNudge: preparedCs?.requireNudge === true,
                     requireRecommendation: preparedCs?.requireRecommendation === true,
                     postComPressTail: preparedCs?.postComPressTail === true,
-                    modelRound: !countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane,
+                    modelRound: !countTokens && !responsesCompact && !prepared.codexForge,
                 });
                 // #6522: an ACTUAL injection re-opens the uncovered-history note
                 // latch (postCompressTail, src/stream.ts). A fresh nudge is a new
@@ -4137,7 +4126,7 @@ async function handleRequest(
                 // A locally-served codex compaction forge never reaches an
                 // upstream: preflight would burn summarization rounds for a
                 // reply that is already forged (#3008 prompt form).
-                if (!countTokens && !responsesCompact && !prepared.codexForge && !prepared.threadsLane) {
+                if (!countTokens && !responsesCompact && !prepared.codexForge) {
                     const outcome = await preflightCompressIfNeeded(
                         prepared,
                         runPrepare,

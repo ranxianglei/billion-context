@@ -7,13 +7,14 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
-import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
+import { dropCompressReasoningIds, resolveReasoningDrop, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
 export type { ProxyOptions } from "./config.js";
 import { loadNamedProviders, loadOptions, loadRoutes } from "./config.js";
 import { resetProxyCache } from "./upstream-proxy.js";
 import { withExitDeadline } from "./exit-deadline.js";
-import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings } from "./config.js";
+import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveMessageTimestamps, resolveResignSettings, resolveV1EgressDialect } from "./config.js";
+import { rewriteV1InternalPathToGoogle } from "./v1internal.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
 import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
 import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
@@ -48,17 +49,13 @@ import {
     conversationSignalResponses,
 } from "acp-kernel/wire";
 import { responsesToCoreWithToolImages as responsesToCore, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "./responses-tool-output.js";
-import { prepareAnthropic } from "./server/prepare-anthropic.js";
-import { prepareOpenai } from "./server/prepare-openai.js";
-import { prepareGoogle, prepareGoogleCountTokens } from "./server/prepare-google.js";
-import { prepareResponses, prepareResponsesCompact } from "./server/prepare-responses.js";
 import { FORCE_TEXT_PROTOCOL } from "./server/inject.js";
 import { stampEgressRids } from "./server/egress-lane-io.js";
 import { type EgressPendingTurn } from "./server/egress-pending.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, MSGID_MODE_HEADER } from "./msgid-pin.js";
-export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, shouldInjectPromptCacheKey } from "./server/prepare-responses.js";
+export { isChatGptCodexUpstream, isCodexResponsesLite, resolvePromptCacheKey, shouldInjectPromptCacheKey } from "./server/lane-converters.js";
 import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudgeSuppressed, pluginLaneDegraded, pluginLaneRestore } from "./session-self-heal.js";
-import { getSession, hasProcessedState, listSessions, peekSession, type PendingRetrieval, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
+import { getSession, hasProcessedState, listSessions, peekSession, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
 import type { SeparatorManifest } from "./server/responses-ordering.js";
 import { detectStaleInstall, isVersionNewer } from "./update.js";
 import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
@@ -78,9 +75,8 @@ import {
     type GoogleSystemInstruction,
     type GoogleTool,
 } from "acp-kernel/wire";
-import { ABSORB_TOOL_NAME, COMPRESS_TOOL, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_GOOGLE_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, BILI_ACP_READONLY_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE, COMPRESS_TOOL_NAME, RULE_TOOL, RULE_TOOL_GOOGLE, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, absorbToolsFor, retrieveToolsFor, buildAcpTagsOnlyPrompt } from "./compress-tool.js";
+import { ABSORB_TOOL_NAME, COMPRESS_TOOL, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_GOOGLE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_RESPONSES, BILI_ACP_READONLY_TOOLS_RESPONSES, COMPRESS_TOOL_NAME, RULE_TOOL, RULE_TOOL_GOOGLE, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, absorbToolsFor, buildAcpTagsOnlyPrompt } from "./compress-tool.js";
 import { absorbEnabled, storeEffectiveAbsorb } from "./absorb.js";
-import { ccrEnabled, ccrLoopConfig, ccrPluginWireOk, contentStoreOf, executeRetrieve, pruneExpiredRetrievals, reconcileReloadedRetrievals, renderRetrievalNotes, retrieveToolName, snapshotPendingRetrievals, snapshotRetrievalNotes, storeEffectiveCcr, type CcrSettings } from "./store.js";
 import { buildIncomingImageIndex, pruneRetrieveImgExports } from "./image-restore.js";
 import { rulesEnabled, storeEffectiveRules } from "./rules-feature.js";
 import { storeEffectiveSearchPlanAware } from "./decompress-shared.js";
@@ -112,8 +108,7 @@ import { holderProbeOrigin, mayClobberPointer, probeHolderForHint, probeOwnerInf
 import { armEventLoopWatchdog } from "./event-loop-watchdog.js";
 import { tcpConnectable } from "./liveness.js";
 import { hoistTrappedToolItems } from "./tool-pair-order.js";
-import { computeAnthropicMessageMarks, stampAnthropicSystemCacheControl, anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars } from "./loop/cache-control.js";
-import { reconcileSystemAnchor } from "./system-anchor.js";
+import { clientCacheControlsFromSidecars } from "./loop/cache-control.js";
 import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "./strict-echo.js";
 export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput };
 import { sanitizeResponsesInputIds, dropWhitespaceResponsesMessages, normalizeResponsesMessageItems } from "./loop/adapter-responses.js";
@@ -175,6 +170,7 @@ import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snap
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { DiscardedBodyError, IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
 
@@ -960,6 +956,20 @@ export async function startServer(opts: ProxyOptions, heldListener?: net.Server)
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "recording" });
                     res.end(JSON.stringify({ error: { message: err instanceof Error ? err.message : String(err), type: "egress_recording_fault" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #9130 (owner ruling "不要留活口"): a full-table load of egress_flow /
+            // egress_block_flow is forbidden — the assertion is a hard fault, answered
+            // loudly with egress attribution instead of the generic 502 below that would
+            // misattribute it to upstream/transport. Mirrors the sibling branches.
+            if (err instanceof EgressFullTableLoadError) {
+                loggerLog("error", "[egress] full-table-load assertion: " + err.message);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "full-table-load" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_full_table_load" } }));
                 } else {
                     res.end();
                 }
@@ -2268,6 +2278,14 @@ export type Prepared = {
      *  openai hoist (0.0.37). The fold space no longer carries it, so every
      *  rebuilt payload and compress-loop round must re-inject it. */
     openaiSystemText?: string;
+    /** #9229: the flow table's system row text booked for this turn — the
+     *  assembled outbound system, rendered AS-IS to the wire. When defined,
+     *  the compress-loop round-2 rebuild renders THIS text instead of
+     *  re-assembling the head, so the main request and every fold round emit
+     *  byte-identical system elements (#6922 seam parity). Undefined = no
+     *  booked row (egress off / title-gen / record gate) => round-2 keeps the
+     *  legacy assembly. */
+    flowSystem?: string;
     /** The route's resolved model — read off the body on most wires, off the
      *  URL path where the body carries none (Gemini, and Anthropic-on-Vertex
      *  whose `publishers/anthropic/models/<model>:rawPredict` path is the only
@@ -2279,20 +2297,6 @@ export type Prepared = {
      *  rebuild `systemInstruction` and to synthesize chunks on every compress
      *  loop round. */
     google?: { system?: string; model?: string };
-    /** #1085: stable-system-anchor update notes for this turn — re-injected
-     *  as trailing user messages so compress-loop rounds see the same
-     *  updated-instructions context the main request did. */
-    systemNotes?: string[];
-    /** [#1343] Plugin-lane retrievals snapshotted onto THIS request's body.
-     *  Carried so forward() commits them on upstream success or drops them
-     *  (logged + corrective note) on failure — the ack is already out, so the
-     *  full text must never vanish silently. */
-    attachedRetrievals?: PendingRetrieval[];
-    /** [#1457] ids of the corrective notes snapshotted onto THIS request's body.
-     *  Committed ONLY when upstream accepts (2xx); on any failure they stay
-     *  pending for the next request — a note must never be consumed before the
-     *  correction actually reaches the model. */
-    attachedRetrievalNoteIds?: string[];
     nudge?: NudgeDecision;
     /** #3004: post-gate delivery fact for this round's armed nudge — what
      * ACTUALLY reached the payload, not the pre-gate intent. The model-decided
@@ -2317,13 +2321,13 @@ export type Prepared = {
      *  strategy so the re-request renders tags exactly like the request that
      *  produced it. */
     renderTags?: RenderStrategy;
-    /** [#1592] The exact reasoning-drop closure this wire's steady path applied
+    /** #9176: the kernel reasoning-blank gate this wire's steady path computed
      *  (prepareAnthropic/prepareOpenai/prepareResponses capture theirs; google
-     *  serializes thinking itself and leaves it unset). refreshFolded must
-     *  apply the SAME drop the steady path used, or the folded re-request and
-     *  the next client turn render one history with two shapes (mid-history
-     *  byte-prefix break on every fold). */
-    dropReasoning?: (msgs: BiliMessage[]) => BiliMessage[];
+     *  serializes thinking itself and leaves it unset). refreshFolded injects
+     *  the SAME fragment into its round-2 kernel config, so the folded re-request
+     *  and the next client turn render one history with one shape (the kernel
+     *  blanks the reasoning; no host closure needed). */
+    reasoningBlank?: { enabled: boolean; threshold: number; tail: boolean };
      /** Effective compression prompts for this request (three-level cascade,
       *  defaults to the kernel's defaultPrompts). Carried so the compress loop
       *  in forward() rebuilds the SAME system prompt the request was prepared
@@ -2364,19 +2368,6 @@ export type Prepared = {
      *  locally (BILI_AUTO_MODE_FORGE, default on). forward() serves `body`
      *  without contacting upstream — zero egress, zero billing for the lane. */
     autoModeForge?: { variant: "severity" | "block"; body: string; contentType: string };
-    /** [#2926] anthropic Threads lane: `thread` bodies hold server-side
-     *  state the proxy cannot rewrite in place — prepare forwarded the turn
-     *  byte-faithfully after mirroring it into the unified store
-     *  (`session_ext` threads:mirror:*). Preflight must skip these turns:
-     *  the wire body (a delta-only continue) says nothing about the real
-     *  thread size, and the lane owns the budget via the mirror. */
-    threadsLane?: boolean;
-    /** [#2926] armed by prepare when the mirror estimate crossed the window
-     *  on a continue and the rollout flag is on. handle.ts executes it
-     *  (summary side-call with the client's auth, then swaps the continue
-     *  for a fresh create) before the forward. Fail-open: an unsuccessful
-     *  execution leaves `body` (the original continue) untouched. */
-    threadsReforge?: import("./server/threads-lane.js").ThreadsReforgePlan;
 };
 
 
@@ -2668,6 +2659,24 @@ function hasSignedThinkingBlock(m: BiliMessage): boolean {
     if (m.contentType === "reasoning") return typeof m.thinkingSignature === "string" && m.thinkingSignature.length > 0;
     const raw = m.rawAnthropicBlock as { type?: unknown } | undefined;
     return raw?.type === "redacted_thinking";
+}
+
+/** #9176: kernel-side reasoning-blank gate. The kernel's reasoning-blank node
+ *  (the in-kernel twin of this host's #651 drop pass) blanks the oversized
+ *  reasoning runs on closed rounds (text -> ""). The host computes the
+ *  per-request GATE here because the strict-echo and signed-thinking signals
+ *  are host-side (the kernel CoreMessage does not carry rawAnthropicBlock).
+ *  Returns the Config fragment the lane injects into the kernel Config; an
+ *  `enabled: false` leaves the kernel node dormant (strict-echo / signed
+ *  thinking / kill-switch). */
+export function computeReasoningBlankConfig(
+    msgs: BiliMessage[],
+    reasoning: CompressReasoningConfig | undefined,
+    strictEcho: boolean,
+): { enabled: boolean; threshold: number; tail: boolean } {
+    const resolved = resolveReasoningDrop(reasoning);
+    const enabled = resolved.drop !== false && !strictEcho && !msgs.some(hasSignedThinkingBlock);
+    return { enabled, threshold: resolved.threshold, tail: resolved.tail };
 }
 
 /** [#3222] Compute #651's drop set BEFORE core.processTurn runs: the kernel's
@@ -3259,7 +3268,7 @@ export function effectiveTokenCount(session: Session, msgs: CoreMessage[], inbou
     // ghosts enter: #1569 first tried min(est, raw) — the char-count upper
     // bound, ~3.5× high on code/JSON — then the calibrated estimate of the
     // INBOUND msgs; but msgs is the client's FULL resubmitted history, which
-    // carries unfolded raw content that server-side folding/CCR never shrank
+    // carries unfolded raw content that server-side folding never shrank
     // (#1839: one aborted turn armed 719521 and this branch re-amplified it to
     // 2939167 in the same decision — 20.5× above the real 143419). The only
     // number available without inflation is the last REAL usage report
@@ -3438,8 +3447,10 @@ export function prepareCountTokens(
         // row sits in the r<rid> citation space the kernel renders. No-op when
         // the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
-        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result", contentStore: contentStoreOf(session) });
-        const stripped = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: { ...config, egressPlaneOn: egressPlaneGateOn() }, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-plus-tool-result" });
+        // #9176: no host-side strip — count what the main lane actually forwards (it no longer strips),
+        // so the returned count matches the forwarded bytes.
+        const stripped = turn.messages as BiliMessage[];
         const rebuiltMessages = coreToAnthropic(stripped, clientCacheControlsFromSidecars(stripped));
         log("info", `[${sessionId}] count_tokens pruned: ${stampedMsgs.length} → ${stripped.length} msgs`);
         const rebuilt: AnthropicRequestBody = { ...parsed, messages: rebuiltMessages };
@@ -3456,6 +3467,8 @@ export function prepareCountTokens(
             compressInjected: false,
         };
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         log("warn", `[${sessionId}] count_tokens prune failed, forwarding unchanged: ${String(err)}`);
         const fallback: AnthropicRequestBody = { ...parsed };
         delete (fallback as Record<string, unknown>).prompt_cache_key;
@@ -4816,7 +4829,17 @@ export async function preflightCompressIfNeeded(
     log("warn", `[${session.id}] context ${tokenCount} tokens reached preflight target ${compressionTarget}${growthArmed ? " (auto-fold growth floor)" : ""}${completionReserve > 0 ? ` (window ${config.modelContextLimit} minus proven completion reservation ${completionReserve})` : ""} (model window ${limit}, model=${model}; usage-baseline=${baselineFloor > 0 ? baselineFloor : "none"} local-est=${Math.round(calibratedText)}${kFactor !== undefined ? ` raw=${Math.round(textEstimate + overheadEstimate)} k̂=${kFactor.toFixed(2)}` : ""}); preflight compressing before forward`);
     // #300: stamp the chain marker so a downstream bili skips these
     // summarization calls too (preflight always processes).
-    const { upstreamUrl, headers, proxyUrl } = buildForwardTarget(req, opts, route, affinity, instanceId);
+    const { upstreamUrl: clientUpstreamUrl, headers, proxyUrl } = buildForwardTarget(req, opts, route, affinity, instanceId);
+    // #9258: preflight summaries egress with the SAME dialect as the main forward
+    // path. On a `v1internalEgress: "standard"` route, rewrite the path to standard
+    // Google and drop the v1internal envelope; cloudcode (default) keeps
+    // upstreamUrl === clientUpstreamUrl. Rewriting here — not just at the fetch
+    // site — keeps resign / imageReserve / url consistently addressing the egress.
+    const v1EgressStandard = v1Meta !== undefined
+        && resolveV1EgressDialect(opts.routes, clientUpstreamUrl) === "standard";
+    const upstreamUrl = v1EgressStandard
+        ? rewriteV1InternalPathToGoogle(clientUpstreamUrl, v1Meta && typeof v1Meta.model === "string" ? v1Meta.model : undefined)
+        : clientUpstreamUrl;
     const clientAbort = new AbortController();
     registerRequestAbort(res, clientAbort);
     res.on("close", () => {
@@ -4854,7 +4877,9 @@ export async function preflightCompressIfNeeded(
         surface: prepared.surface,
         protocol: prepared.protocol,
         billingBlock: prepared.anthropicBillingBlock,
-        v1Meta,
+        // #9258: standard egress sends the un-enveloped summary body (preflight.ts
+        // wraps only when v1Meta is present); cloudcode passes v1Meta through.
+        v1Meta: v1EgressStandard ? undefined : v1Meta,
         url: upstreamUrl,
         headers,
         resign: preflightResignCtx !== undefined ? (hdrs: Record<string, string>, bodyStr: string) => {

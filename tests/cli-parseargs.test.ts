@@ -79,10 +79,12 @@ test("parseArgs: doctor is a command and --json sets doctorJson (#1235)", () => 
 // #5428: -i/--inline and -s/--server posture flags precede the client name.
 // `-i pi` IS `bili pi-inline` (same lane remap); `-s pi` pins the proxy
 // posture on the child so an inherited inline env can't flip it.
-test("parseArgs: -i/--inline remaps pi/opencode onto their inline lanes (#5428)", () => {
+test("parseArgs: -i/--inline remaps pi/opencode/dsh onto their inline lanes (#5428)", () => {
     assert.equal(parseArgs(["-i", "pi"]).client, "pi-inline");
     assert.equal(parseArgs(["--inline", "pi"]).client, "pi-inline");
     assert.equal(parseArgs(["-i", "opencode"]).client, "opencode-inline");
+    assert.equal(parseArgs(["-i", "dsh"]).client, "dsh-inline");
+    assert.equal(parseArgs(["-i", "dsh-inline"]).client, "dsh-inline", "-i on the inline lane is a no-op");
     assert.equal(parseArgs(["-i", "pi-inline"]).client, "pi-inline", "-i on the inline lane is a no-op");
     // client args after the client token stay verbatim
     const r = parseArgs(["-i", "pi", "--foo", "bar"]);
@@ -90,19 +92,22 @@ test("parseArgs: -i/--inline remaps pi/opencode onto their inline lanes (#5428)"
     assert.deepEqual(r.clientArgs, ["--foo", "bar"]);
 });
 
-test("parseArgs: -s/--server pins BILI_PI_INLINE=0 / BILI_OPENCODE_INLINE=0 on the child (#5428)", () => {
+test("parseArgs: -s/--server pins BILI_PI_INLINE=0 / BILI_OPENCODE_INLINE=0 / BILI_DSH_INLINE=0 on the child (#5428)", () => {
     const pi = parseArgs(["-s", "pi"]);
     assert.equal(pi.client, "pi");
     assert.equal(pi.overrides.BILI_PI_INLINE, "0");
     const oc = parseArgs(["--server", "opencode"]);
     assert.equal(oc.client, "opencode");
     assert.equal(oc.overrides.BILI_OPENCODE_INLINE, "0");
+    const dsh = parseArgs(["-s", "dsh"]);
+    assert.equal(dsh.client, "dsh");
+    assert.equal(dsh.overrides.BILI_DSH_INLINE, "0");
 });
 
 test("parseArgs: -i/-s misuse exits 2 with a pointed message (#5428)", () => {
     const cases: Array<[string[], RegExp]> = [
-        [["-i", "codex"], /only apply to the pi and opencode lanes/],
-        [["-s", "codex"], /only apply to the pi and opencode lanes/],
+        [["-i", "codex"], /only apply to the pi, opencode and dsh lanes/],
+        [["-s", "codex"], /only apply to the pi, opencode and dsh lanes/],
         [["-s", "pi-inline"], /pi-inline IS the inline lane/],
         [["-i", "-s", "pi"], /mutually exclusive/],
         [["-s", "-i", "pi"], /mutually exclusive/],

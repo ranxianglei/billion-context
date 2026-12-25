@@ -14,7 +14,7 @@ import { imageTokensInParsedBody } from "../src/image-tokens.js";
 import { estimateRawBodyTokens } from "../src/preflight.js";
 import type { ProxyOptions } from "../src/config.js";
 import { _setForTest as setRegistryForTest } from "../src/registry.js";
-import { createStorageCodec, parseEncryptionKey } from "../src/encrypt.js";
+import { createStorageCodec } from "../src/encrypt.js";
 import { _resetSessionsForTest, getSession, markDirty, peekSession } from "../src/session.js";
 import type { Session } from "../src/session.js";
 import { contentStoreTokens, gcConfigFromEnv, gcSessionFiles, isGcEligible, viewFromParsed } from "../src/session-gc.js";
@@ -318,35 +318,20 @@ test("gcSessionFiles: disabled unless explicitly enabled (opt-in)", async () => 
     });
 });
 
-test("gcSessionFiles: decodes encrypted (BILIENC1) files before judging eligibility", async () => {
-    const keyHex = "ab".repeat(32);
-    await withEnv({ BILI_ENCRYPTION_KEY: keyHex, BILI_SESSION_GC: "1" }, async () => {
-        const dir = tmpDir("bili-gc-enc-");
-        const store = new SessionStore({ dir, debounceMs: 500 });
-        const codec = createStorageCodec({ key: parseEncryptionKey(keyHex) })!;
-        const oldSavedAt = Date.now() - 10 * DAY;
-        const fEnc = writeFile(dir, "anthropic/host_enc.json", codec.encode(JSON.stringify(envelope("gc-enc", oldSavedAt, { metadata: { rawInputTokens: 1234 } }))), 10);
-        const res = await gcSessionFiles({ dir, store, now: Date.now() });
-        assert.equal(res.removed, 1, JSON.stringify(res));
-        assert.ok(!existsSync(fEnc));
-    });
-});
-
 test("readRawFile: format-agnostic — plain JSON parses, codec frames decode, garbage is null (GC keeps)", async () => {
-    const keyHex = "cd".repeat(32);
-    await withEnv({ BILI_ENCRYPTION_KEY: keyHex, BILI_SESSION_GC: "1" }, async () => {
+    await withEnv({ BILI_SESSION_GC: "1" }, async () => {
         const dir = tmpDir("bili-gc-raw-");
         const store = new SessionStore({ dir, debounceMs: 500 });
-        const codec = createStorageCodec({ key: parseEncryptionKey(keyHex) })!;
+        const codec = createStorageCodec({ compress: true })!;
 
         const plain = writeFile(dir, "anthropic/host_plain.json", JSON.stringify(envelope("gc-raw-plain", 1, {})), 10);
-        const framed = writeFile(dir, "anthropic/host_framed.json", codec.encode(JSON.stringify(envelope("gc-raw-framed", 1, {}))), 10);
+        const framed = writeFile(dir, "anthropic/host_framed.json", codec.encode(JSON.stringify(envelope("gc-raw-framed", 1, { metadata: { fill: "x".repeat(20000) } }))), 10);
         const garbage = writeFile(dir, "anthropic/host_garbage.json", "BILIZSTD1\u0000not-really-zstd", 10);
 
         const a = await store.readRawFile(plain);
         assert.ok(a && typeof a === "object", "plain JSON reads without codec framing");
         const b = await store.readRawFile(framed);
-        assert.ok(b && typeof b === "object", "codec-framed file decodes via fallback (any future frame, not just BILIENC1)");
+        assert.ok(b && typeof b === "object", "codec-framed (BILIZSTD1) file decodes via the read codec");
         const c = await store.readRawFile(garbage);
         assert.equal(c, null, "unknown frame that the codec cannot decode → null, never a wrong parse");
 
@@ -450,8 +435,8 @@ test("gcSessionFiles: stale duplicate keeps its companion while a namespaced twi
         const store = new SessionStore({ dir, debounceMs: 500 });
         // Meta fill-once migrated the session _unknown/ -> namespaced without
         // cleaning the old path; the store was never re-saved since the move
-        // (saveContentStore only writes when dirty), so the _unknown/ sibling
-        // is still the LIVE store — loadContentStore falls back to it when
+        // (the legacy content-store writer only wrote when dirty), so the _unknown/ sibling
+        // is still the LIVE companion — the legacy content-store reader fell back to it when
         // the namespaced one is absent.
         const stem = "twinbeefcafe1234";
         const fDup = writeFile(dir, `_unknown/${stem}.json`, JSON.stringify(envelope(`gc-twin-${stem}`, Date.now() - 10 * DAY, { metadata: { rawInputTokens: 5000 } })), 10);
@@ -471,7 +456,7 @@ test("gcSessionFiles: stale duplicate's companion IS co-deleted once the twin ow
     await withEnv({ BILI_SESSION_GC: "1" }, async () => {
         const store = new SessionStore({ dir, debounceMs: 500 });
         // The store was re-saved after the namespace move: the namespaced copy
-        // shadows the flat one (loadContentStore stops at the first existing
+        // shadows the flat one (the legacy content-store reader stopped at the first existing
         // candidate), so the flat sibling is dead bytes and co-deletion is safe.
         const stem = "twincafedeadbeef";
         const fDup = writeFile(dir, `_unknown/${stem}.json`, JSON.stringify(envelope(`gc-twinown-${stem}`, Date.now() - 10 * DAY, { metadata: { rawInputTokens: 5000 } })), 10);

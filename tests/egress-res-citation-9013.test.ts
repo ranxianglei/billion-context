@@ -25,7 +25,7 @@ import { rebuildEgressKstateOverlay } from "../src/storage/egress-block.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
 
 function byRawOf(view: EgressViewRow[]): Record<string, string> {
-    const out = rebuildEgressKstateOverlay({ blocks: new Map(), kstate: null }, view) as {
+    const out = rebuildEgressKstateOverlay(new Map(), view) as {
         messageRefs?: { byRaw?: Record<string, string> };
     };
     return out.messageRefs?.byRaw ?? {};

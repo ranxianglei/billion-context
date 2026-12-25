@@ -25,7 +25,7 @@ import { readLastAnchorRid, EGRESS_LAST_ANCHOR_KEY } from "../src/server/egress-
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-9076-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 /** Inject a mock SessionStore whose session_ext rides a Map with the SAME JSON
  *  round-trip the real store uses (serializeExtValue = JSON.stringify, read =

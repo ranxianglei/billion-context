@@ -21,6 +21,7 @@
 |------|------|----------|----------|--------------------|
 | `BILI_ANTHROPIC_THREADS_INJECT` | #2888（未合入 master 的开放 PR，分支 `2026-10-12_claude-global-scope-narrow-gate`） | #2884 CC 全局作用域直通 bug 的临时盖子：threads lane 默认逐字节直通；`=1` 才启用完整注入 | #2926 S5：真实 CC 主会话抓包证明注入后上游 200 + SQLite 统一 rebuild-fold 落地 | 未落 master（PR #2888 open）；生命周期跟踪于 #2926 |
 | `BILI_STREAM_STALL_MS` | #1706 时代的流停滞检测 | #1706 事故（陈年 400ms 误报）后由 #1714 退役；现在只读它来发一条警告（src/server.ts:594） | 已无生产意义——连警告读一起删 | 已退役（只读告警）；整体移除候选 |
+| `BILI_STABLE_SYSTEM_ANCHOR` | #1085（稳定 head-system 锚点，前缀缓存保留） | #9229 移除（flow table 的 system 行成为出站系统渲染的唯一权威）；现在只读它来发一条一次性警告（src/config.ts:1742） | 已无生产意义——连警告读一起删 | 已退役（只读告警）；整体移除候选 |
 | `BILI_SESSION_WARM_MAX` | #2803 bounded startup | 限制 boot 时预热会话数（master 当前默认 8，src/knobs.ts:230） | 在途 PR #3194 把默认翻成 0 → 本变量退化为纯 opt-back；合入后观察 dogfood 数据再决定去留 | 在用（master 默认 8）；决策等 #3194 合入后的数据 |
 | `BILI_STORAGE_UNIFIED` | #2671 存储统一重建 | dry-run 转正开关 legacy/shadow/full（当前默认 shadow，JSON 仍是唯一事实源） | shadow 跑稳后转正拍板（full 成为默认）；届时一并决定「legacy 显式值还要不要支持」 | 在用（默认 shadow）；未转正 |
 | `BILI_STORAGE_JSON_WRITER` | #2960 Phase 3 | full 模式下的 JSON writer 关闭开关（回滚通路；仅 full 模式生效，默认 on） | 与 storage.unified 转正绑定：unified 定案后退役 | 在用（仅 full 生效） |
@@ -46,13 +47,14 @@
 | `BILI_AFFINITY_SIMHASH` | #2265 | simhash adoption kill-switch（`=0` 禁用） | adoption 成为既定行为后移 §2 | 默认 ON |
 | `BILI_CHAIN_CONTENT` | chain 识别 | chain 内容检测（#1683 背景；默认 off，文件可开） | 实验结论出来转正或删 | 默认 off |
 | `BILI_CHAIN_STAMP` | egress stamp | stripped-middlebox 场景的出口戳（默认 off） | 同上 | 默认 off |
-| `BILI_STABLE_SYSTEM_ANCHOR` | stable-system-anchor 实验 | 每会话 system 锚点实验（默认 OFF） | 稳定性评估后转正或删 | opt-in（默认 OFF） |
 | `BILI_FORK_ADOPTION` | fork-adoption 特性 | fork 继承实验（opt-in；禁用时提示从零开始，fork-adoption.ts:300） | 稳定后转正或退役 | opt-in（默认 off） |
 | `BILI_ALLOW_DSH_COMPACTION` | dsh compaction | dsh compaction opt-in（env 语义同 BILI_PERSIST 家族） | 转正后移 §2 | opt-in（`=1`） |
 | `BILI_SNAPSHOT_SHADOW` | #3756 | snapshot-render 影子观测：每个 armed turn 计算快照视图但**不使用**（出站仍走 legacy 路径），与实际发送对比记 per-session 计数（面板 + `snapshot-shadow` 诊断话题）——render 引擎在 rollout 翻转前用真实流量证明健康（dry-run-then-flip，同存储 #2815 shadow→#3818 full 纪律） | render 车道转正（rollout 100% 且影子计数归稳）后退役 | 默认 on（render lane 本身 rollout 0%，纯观测） |
 | `BILI_DSH_AUTHORED_COMPACTION` | #3733 | dsh 原生 compaction summarize 调用由 #1729 guard 拒绝改为**本地应答折叠快照**（零出账；dsh 记 checkpoint、会话文件收缩） | adoption 后按 #2028 模式转 file/web 开关，env 退役（file 键 `dsh.authoredCompaction` 已镜像） | 0.1.203 dogfood 站稳后默认 on；`=0` 回 #1729 拒绝路径 |
 | `BILI_PI_INLINE` | #3278（#4669 默认翻转，#4687 收回） | pi inline 模式（需手动开启，默认保持旧行为，owner 禁改默认值）：不起 proxy 进程，fetch 链在 intercept 之下的一个环节把伪 origin 流量路由进进程内引擎（inline-engine.ts，跑同 startServer 的每请求管线）；`=1/on/yes/TRUE` 或 file 家 `"pi": {"inline": true}` 显式开启（显式开启压过 attach 目标）；`bili pi-inline` 一键车道预置该变量 | inline 车道稳定一个版本周期后转 §2 常设 | opt-in（不设置时 attach/spawn 行为与旧版完全一致） |
 | `BILI_OPENCODE_INLINE` | #3278 opencode 移植（#4687） | opencode inline 模式（需手动开启，默认保持旧行为 spawn，owner 决定不改默认）：与 pi 同构——不起 proxy 进程，模型 URL 被 V2 route/intercept 改写成伪 origin 后由进程内引擎接住（bun 宿主已验：引擎 boot/dispatch 全绿）；`=1/on/yes/TRUE` 或 file 家 `"opencode": {"inline": true}` 显式开启（显式开启压过 attach 目标）；`bili opencode-inline` 一键车道 | 同 pi inline 车道节奏 | opt-in（不设置时 attach/spawn 行为与旧版完全一致） |
+| `BILI_DSH_INLINE` | #3278 dsh 对齐 | dsh inline 模式（需手动开启，默认保持旧行为 attach/spawn）：与 pi/opencode 同构——不起 proxy 进程，`BILI_DSH_INLINE=1/true/on/yes` 显式开启，inline 引擎在本进程内运行压缩管线（伪 origin `http://billion-context.inline`，fetch 链在 intercept 之下的环节服务它）；显式 inline 压过 `BILLION_CONTEXT_PROXY` attach 目标，kill-switch `BILI_NATIVE_DSH=0`/`BILLION_CONTEXT_PLUGIN=0` 仍优先；inline 模式下浏览器侧管理面是引擎的仅回环 web 监听（启动后发布），`security.adminRelay` 仍 opt-in。读点 src/agent/dsh-native.ts `planNativeDsh` | inline 车道稳定一个版本周期后转 §2 常设 | opt-in（不设置时 attach/spawn 行为与旧版完全一致） |
+| `BILI_DSH_NATIVE_COMPACTION` | #8957 | dsh 原生 /compact 恢复（需手动开启，默认保持旧行为 = bili 拥有车道上 /compact 被拒绝）：开启时挂载 command-compact 命令 + 手动 /compact 摘要经引擎路由（对该次调用绕过 #1729 wire guard），自动压缩监听仍被抑制（auto:false）；读点 src/agent/dsh-compaction-disable.ts `nativeCompactionEnabled` | 原生 /compact 车道稳定一个版本周期后转 §2 常设 | opt-in（不设置时 /compact 拒绝行为与旧版完全一致） |
 | `BILI_INLINE_DEBUG` | #4669 | 仅 inline 车道：引擎 stderr 日志腿默认静默（stderr 是 pi 的交互终端，日志会挤掉输入框；默认只写 bili.log），设 1 恢复 stderr 输出用于排查 | 随 inline 车道（#3278）走 | 排查逃生口 |
 | 测试钩子：`BILI_DSH_RECOVERY_INTERVAL_MS` / `BILI_DSH_RETRY_INTERVAL_MS` / `BILI_MODEL_INFO_RETRY_MS` | #2082 等 | 缩短测试/运维节奏（dsh-native.ts；NODE_TEST_CONTEXT 感知，避免生产误缩） | 永久测试设施，随宿主代码走 | 测试钩子 |
 | `BILI_PF_RENDER_WINDOW` / `BILI_PF_RENDER_AUDIT_EVERY` | #5664 v6 render-snapshot plane | 实验性渲染快照车道可调项（默认 OFF，嵌套于 watermarkV6MsgId cohort）：W = 稳态轮回放的冻结核数（默认 8）；N = 计划全量审计节奏（默认 8）；读点 src/server/fastpath-v6-render.ts:50-60 | render 平面转正（rollout 100% 且审计计数归稳）后移 §2 常设面，或随车道退役删除 | opt-in（默认 OFF；仅由显式 rollout 开启） |
@@ -104,7 +106,6 @@
 | `BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS` | 300000 |
 | `BILI_POST_RESPONSE_LINGER_MS` | 5000（#1982，曾为纯 env） |
 | `BILI_PROXY_KEEPALIVE_MAX_MS` | 55000（0 = 一次性连接） |
-| `BILI_CCR_RETRIEVAL_TTL_MS` | 600000 |
 | `BILI_DECOMPRESS_TMP_CAP` | 50 |
 | `BILI_PUBLIC_SNAPSHOT_CAP_BYTES` | 100 MiB（#2017；0 完全禁用留存） |
 | `BILI_MITM_HANDSHAKE_TIMEOUT_MS` | 10000 |
@@ -131,7 +132,6 @@
 | `BILI_SESSION_GC_INTERVAL_MS` / `BILI_SESSION_GC_MAX_AGE_DAYS` / `BILI_SESSION_GC_MAX_TOKENS` | 会话 GC 参数（默认 1h / 7d / 1M tokens） |
 | `BILI_SESSION_RESIDENT_MAX_BYTES` | sessions.residentMaxBytes，4 GiB 软上限（#2803；#5779 从 512 MiB 提高） |
 | `BILI_SESSION_RESIDENT_HARD_MAX_BYTES` | sessions.hardMaxBytes，单会话驻留字节硬上限（#4788 D1-A）；默认同 residentMaxBytes（4 GiB），设 0 关闭——补软上限对唯一活跃会话的盲区 |
-| `BILI_SESSION_CONTENT_STORE_PIN` | `=1/true` 保持单会话 CCR 内容存储（byRef/byHash 原文）常驻内存不折叠（#4788 phase 2 / #3916-E；首次触摸时从 unified ccr 镜像或 .content-store.json 侧车重建）；缺省/0/false = 落盘后折叠（默认） |
 | `BILI_SESSION_WARM_MAX_BYTES` | warm 解码字节上限，64 MiB（#2803） |
 | `BILI_PERSIST` | `=0` 关闭持久化（ephemeral/test） |
 | `BILI_PERSIST_DEBOUNCE_MS` | persist.debounceMs，500 |
@@ -169,7 +169,7 @@
 
 | 变量 | 一句话用途 |
 |------|-----------|
-| `BILI_ENCRYPTION_KEY` | sidecar 加密密钥（hex/base64 恰好 32 字节，#708；设置期间 sidecar 拒绝打开明文） |
+| `BILI_ENCRYPTION_KEY` | 已退役（#9272）：设置会让 store 启动时抛错（信封加密随 legacy 存储模式移除）；详见 docs/deprecations.md |
 | `BILI_CONFIG_FILE` | `--config` 等价物 |
 | `BILI_CLIENT_BIN` | native 可执行文件覆盖（probe 契约同 launcher） |
 | `BILI_CONVERSATION_ID` | codex spawn 期会话注册（CLAUDE_CODE_SESSION_ID 优先） |

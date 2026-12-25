@@ -124,6 +124,7 @@ export interface UnitProjection {
   withdrawnIds: Set<string>;
   splitTurnCount: number;
   splitPairCount: number;
+  splitRunCount: number;
   targetTier: CompressionTier;
   outputTier: CompressionTier;
   isBlockBoundary: boolean;
@@ -139,6 +140,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   let withdrawnIds = new Set<string>();
   let splitTurnCount = 0;
   let splitPairCount = 0;
+  let splitRunCount = 0;
 
   // #5337 option A: optional per-pass derivations (see buildProjectionShared).
   // Every use site below falls back to the legacy inline computation when the
@@ -531,13 +533,25 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     );
     splitTurnCount = initial.splitTurnCount;
     splitPairCount = initial.splitPairCount;
+    splitRunCount = initial.splitRunCount;
     if (initial.withdrawn.size > 0) {
       const splitDesc = [
         splitTurnCount > 0 ? `${splitTurnCount} turn(s)` : null,
         splitPairCount > 0 ? `${splitPairCount} tool call/result pair(s)` : null,
+        splitRunCount > 0 ? `${splitRunCount} assistant run boundary(ies)` : null,
       ]
         .filter((part): part is string => part !== null)
         .join(" and ");
+      // Cause-aware description: cite only the integrity rules this fold
+      // actually threatens (a turn/pair split vs. an assistant-run merge), so
+      // the fatal and warning never name a cause that did not trigger.
+      const turnOrPair = splitTurnCount > 0 || splitPairCount > 0;
+      const causeText = [
+        turnOrPair ? "a visible tool-call must keep its reasoning run and its results" : null,
+        splitRunCount > 0 ? "two assistant turns may never merge into one run" : null,
+      ]
+        .filter((c): c is string => c !== null)
+        .join(", and ");
       if (!isMerge) {
         withdrawnIds = initial.withdrawn;
         for (const id of initial.withdrawn) effectiveMessageIds.delete(id);
@@ -549,13 +563,13 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
               kind: "split",
               degradable: true,
               error: new Error(
-                `Range would split ${splitDesc} at the protected-zone boundary: a visible tool-call must keep its reasoning run and its results (strict providers reject a rebuilt request that lost either). Shrink the range to end before the turn starts, or wait until the whole turn ages out of the protected zone.`,
+                `Range would split ${splitDesc}: ${causeText} (strict providers reject a rebuilt request that breaks these). ${turnOrPair ? "Shrink the range to end before the turn starts, or wait until the whole turn ages out of the protected zone." : "Fold a range that keeps the two assistant turns apart instead."}`,
               ),
             },
           });
         }
         warnings.push(
-          `Withdrawn ${beforeWithdraw - filteredIds.length} message(s) from compression range to keep ${splitDesc} intact (visible tool-call would lose its reasoning run or its results).`,
+          `Withdrawn ${beforeWithdraw - filteredIds.length} message(s) from compression range to keep ${splitDesc} intact (${causeText}).`,
         );
       } else {
         const unfoldable = new Set<string>(
@@ -880,6 +894,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       withdrawnIds,
       splitTurnCount,
       splitPairCount,
+      splitRunCount,
       targetTier,
       outputTier,
       isBlockBoundary,

@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as zlib from "node:zlib";
 import { SessionStore } from "../src/persist.ts";
-import { createStorageCodec, ENCRYPT_MAGIC, ZSTD_MAGIC, _setZstdAvailableForTest } from "../src/encrypt.ts";
+import { createStorageCodec, ZSTD_MAGIC, _setZstdAvailableForTest } from "../src/encrypt.ts";
 import type { Session } from "../src/session.ts";
 import { createInitialState } from "acp-kernel";
 import { rmrf } from "./tmp-rm.ts";
@@ -18,7 +18,6 @@ import { rmrf } from "./tmp-rm.ts";
 process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_STORAGE_JSON_WRITER = "1";
 
-const KEY = randomBytes(32).toString("hex");
 
 // Static zstd frame produced by node:zlib zstdCompressSync; decoding it with
 // the hook forced off exercises the bundled fzstd fallback for good.
@@ -33,7 +32,7 @@ function makeSession(id: string, fill = 0, fillRandom = false): Session {
     return {
         id,
         meta: { protocol: "openai", upstreamOrigin: "http://upstream" },
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0 , compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0 , compressCreditTokens: 0},
         metadata: fill > 0 ? { fill: fillRandom ? randomBytes(fill).toString("hex") : "x".repeat(fill) } : {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -41,7 +40,7 @@ function makeSession(id: string, fill = 0, fillRandom = false): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 
@@ -105,40 +104,20 @@ test("codec: plain roundtrip is deterministic and carries the BILIZSTD1 header",
     assert.deepEqual(Buffer.from(codec.encode(json)), enc, "no nonce -> deterministic bytes");
 });
 
-test("codec: config matrix — plain JSON by default, key or opt-in produce a codec", () => {
-    assert.equal(createStorageCodec({}), undefined, "default opts: no key, no compression -> plain JSON");
+test("codec: config matrix — plain JSON by default, opt-in compression produces a codec", () => {
+    assert.equal(createStorageCodec({}), undefined, "default opts: no compression -> plain JSON");
     assert.equal(createStorageCodec({ compress: false }), undefined);
-    assert.equal(createStorageCodec({ key: null, compress: false }), undefined);
-    assert.ok(createStorageCodec({ key: randomBytes(32) }), "key alone");
-    assert.ok(createStorageCodec({ compress: true }), "compression alone");
+    assert.ok(createStorageCodec({ compress: true }), "compression opt-in");
 });
 
-test("codec: legacy plaintext passthrough + magic dispatch across trees", () => {
-    const plain = createStorageCodec({ compress: true })!;
-    const keyed = createStorageCodec({ key: Buffer.from(KEY, "hex") })!;
-    const json = JSON.stringify({ a: 1 });
-    assert.equal(plain.decode(Buffer.from(json, "utf8")), json, "legacy plaintext passes through");
-    const zBuf = Buffer.from(plain.encode(json));
-    assert.equal(keyed.decode(zBuf), json, "keyed codec still reads unencrypted BILIZSTD1 files");
-    const eBuf = Buffer.from(keyed.encode(json));
-    assert.ok(eBuf.subarray(0, 8).equals(ENCRYPT_MAGIC));
-    assert.throws(() => plain.decode(eBuf), /BILI_ENCRYPTION_KEY/, "reading encrypted without a key says exactly that");
-});
-
-test("codec: key + explicit compression keeps BILIENC1 in zstd mode (#708 behavior)", () => {
-    if (!NATIVE_ZSTD) return;
-    const keyed = createStorageCodec({ key: Buffer.from(KEY, "hex"), compress: true })!;
-    const json = JSON.stringify({ a: "value ".repeat(500) });
-    const enc = Buffer.from(keyed.encode(json));
-    assert.ok(enc.subarray(0, ENCRYPT_MAGIC.length).equals(ENCRYPT_MAGIC));
-    assert.equal(enc[8], 0x01, "format version");
-    assert.equal(enc[9], 0x01, "mode byte records the zstd body");
-    assert.equal(keyed.decode(enc), json);
-    // Key alone defaults to an unframed raw body (compression is opt-in).
-    const keyedDefault = createStorageCodec({ key: Buffer.from(KEY, "hex") })!;
-    const encRaw = Buffer.from(keyedDefault.encode(json));
-    assert.equal(encRaw[9], 0x00, "key alone -> raw body mode byte");
-    assert.equal(keyedDefault.decode(encRaw), json);
+test("codec: legacy plaintext passthrough + BILIZSTD1 dispatch", () => {
+    const codec = createStorageCodec({ compress: true })!;
+    const plainJson = JSON.stringify({ a: 1 });
+    assert.equal(codec.decode(Buffer.from(plainJson, "utf8")), plainJson, "legacy plaintext passes through");
+    const bigJson = JSON.stringify({ a: "value ".repeat(500) });
+    const zBuf = Buffer.from(codec.encode(bigJson));
+    assert.ok(zBuf.subarray(0, ZSTD_MAGIC.length).equals(ZSTD_MAGIC), "compressible payload is framed BILIZSTD1");
+    assert.equal(codec.decode(zBuf), bigJson, "roundtrip");
 });
 
 test("fzstd fallback decodes node:zlib frames (static fixture)", () => {
@@ -267,49 +246,6 @@ withTempDir("mixed tree: legacy plaintext and BILIZSTD1 coexist until boot", asy
     assert.ok(loaded.has("s-old") && loaded.has("s-new"), "both formats readable in one tree");
     assert.ok(readFileSync(filePath(h.dir, "s-old"))[0] === 0x7b, "legacy side stays plaintext (no boot rewrite)");
     assert.ok(readFileSync(filePath(h.dir, "s-new")).subarray(0, 9).equals(ZSTD_MAGIC));
-});
-
-withTempDir("keyed boot leaves BILIZSTD1 files untouched and readable", async (h) => {
-    process.env.BILI_PERSIST_ZSTD = "1";
-    const store = newStore(h);
-    await store.writeNow(makeSession("s-z"));
-    store.cancelAll();
-    const before = readFileSync(filePath(h.dir, "s-z"));
-    process.env.BILI_ENCRYPTION_KEY = KEY;
-    const loaded = await newStore(h).boot();
-    assert.ok(loaded.has("s-z"), "unencrypted file loads fine under an encryption-enabled boot");
-    assert.deepEqual(readFileSync(filePath(h.dir, "s-z")), before, "migration never rewrites what it can already read");
-});
-
-withTempDir("no-key boot reports BILIENC1 files as unreadable instead of corrupt garbage", async (h) => {
-    process.env.BILI_PERSIST_ZSTD = "1";
-    process.env.BILI_ENCRYPTION_KEY = KEY;
-    const writer = newStore(h);
-    await writer.writeNow(makeSession("s-secret"));
-    writer.cancelAll();
-    delete process.env.BILI_ENCRYPTION_KEY;
-    const reader = newStore(h);
-    const loaded = await reader.boot();
-    assert.equal(loaded.has("s-secret"), false, "undecodable file is skipped");
-    assert.ok(
-        h.logs.some((l) => l.level === "warn" && l.msg.includes("BILI_ENCRYPTION_KEY")),
-        h.logs.map((l) => l.level + " " + l.msg).join("\n"),
-    );
-    assert.ok(readFileSync(filePath(h.dir, "s-secret")).subarray(0, 8).equals(ENCRYPT_MAGIC), "file left untouched");
-});
-
-withTempDir("decoupling: key + BILI_PERSIST_ZSTD=0 keeps BILIENC1 with a raw body", async (h) => {
-    process.env.BILI_ENCRYPTION_KEY = KEY;
-    process.env.BILI_PERSIST_ZSTD = "0";
-    const store = newStore(h);
-    await store.writeNow(makeSession("s-rawenc"));
-    store.cancelAll();
-    const buf = readFileSync(filePath(h.dir, "s-rawenc"));
-    assert.ok(buf.subarray(0, 8).equals(ENCRYPT_MAGIC));
-    assert.equal(buf[8], 0x01, "format version");
-    assert.equal(buf[9], 0x00, "mode byte records the raw body");
-    const reloaded = newStore(h).loadSync("s-rawenc", { protocol: "openai", upstreamOrigin: "http://upstream" });
-    assert.ok(reloaded, "raw-body encrypted file roundtrips");
 });
 
 test("codec: payloads that do not shrink stay unframed plain JSON (size guard)", () => {

@@ -351,13 +351,14 @@ for (const wire of ["anthropic", "openai", "responses", "google"] as const) {
     }
 }
 
-// #3417 Step 3 structural guard: the four wire prepares must not compare
-// pluginAgent against lane names — gating flows through lane-decisions
+// #3417 Step 3 structural guard: the wire converters + runLane spine must not
+// compare pluginAgent against lane names — gating flows through lane-decisions
 // (resolveLaneDecisions). Header-evidence helpers (isCodexClient: codex sends
-// no x-bili-plugin header) are exempt by design.
-test("lane matrix: prepares carry no raw pluginAgent name comparisons (#3417)", { timeout: 60_000 }, async () => {
+// no x-bili-plugin header) are exempt by design. The four per-protocol prepares
+// were consolidated into lane-converters.ts (CONVERTERS) + lane-run.ts (runLane).
+test("lane matrix: converters carry no raw pluginAgent name comparisons (#3417)", { timeout: 60_000 }, async () => {
     const root = new URL("../src/server/", import.meta.url);
-    for (const f of ["prepare-anthropic.ts", "prepare-openai.ts", "prepare-google.ts", "prepare-responses.ts"]) {
+    for (const f of ["lane-converters.ts", "lane-run.ts"]) {
         const src = await readFile(new URL(f, root), "utf8");
         // Name-literal comparisons only (the typeof-cast feeding
         // resolveLaneDecisions is input plumbing, not a gate).

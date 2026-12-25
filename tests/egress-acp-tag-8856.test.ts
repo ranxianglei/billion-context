@@ -12,7 +12,7 @@
  *  - issue 2 (idless-row exemption starved the stamper): the record-layer
  *    stamper keys on the op's rid — an idless row's empty msgid is irrelevant.
  *  - issue 3 (stamped rid vs recorded rid off-by-one): the tag is minted from
- *    the SAME diffEgressView that issued the row's rid — a message's
+ *    the SAME buildFoldOps that issued the row's rid — a message's
  *    lookahead ledgerSeq can never leak into the tag.
  *
  * The system row (sentinel rid 0, raw text bytes, not addressable — the
@@ -189,11 +189,23 @@ test("#8856-3: the tag's rid comes from the RECORD diff, never a message's looka
     }
 });
 
-test("#8856-4: separator-shaped rows are tagged like any row", () => {
+test("#8856-4 → #9121: separator-shaped rows never reach the ledger — the record seam refuses them loudly", () => {
     const st = openStore();
     const sid = "s-8856-sep";
-    turn(st, sid, [M("u1", "q"), M("acp_turn_sep_1", "───", "user"), M("a1", "a", "assistant")]);
-    for (const r of stateRows(st, sid).filter((x) => x.rid > 0)) assertRowTagged(r, "sep");
+    // #9121 (owner ruling 2026-12-22): turn separators are OUTBOUND-ONLY
+    // ordering markers (src/turn-separator.ts). Booking one into the flow
+    // re-minted the same positional id (acp_turn_sep_1) under a fresh rid
+    // every turn — the rid-inflation / #9029-collision / ts-drift class.
+    // This test's OLD premise ("separator rows tag like any row") encoded
+    // that bug; the record seam now refuses separator rows before any write
+    // (rule 0 — loud fault, nothing booked). The tagging generality it used
+    // to pin stays covered by #8856-3/-6 (drift ledgerSeq, empty text).
+    assert.throws(
+        () => turn(st, sid, [M("u1", "q"), M("acp_turn_sep_1", "───", "user"), M("a1", "a", "assistant")]),
+        (err: unknown) => err instanceof EgressInvariantFaultError && /turn separator row acp_turn_sep_1 reached the flow writer/.test(String(err)),
+        "the guard names the offending row and the contract it broke",
+    );
+    assert.deepEqual(flowRows(st, sid), [], "the refused turn wrote NOTHING — not even the system row");
 });
 
 test("#8856-5: the system row (sentinel rid 0) is exempt — raw bytes, no tag, no fault", () => {

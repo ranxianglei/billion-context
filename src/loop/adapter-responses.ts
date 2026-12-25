@@ -334,7 +334,7 @@ function buildCompleted(responseObj: Record<string, unknown> | null): Buffer {
     );
 }
 
-export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, notes?: string[]): CompressLoopAdapter {
+export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, flowSystem?: string): CompressLoopAdapter {
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
     let responseObj: Record<string, unknown> | null = null;
@@ -381,14 +381,16 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 inputItems = coreToResponses(coreMessages, customToolCallIds);
             }
             inputItems = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(inputItems));
-            const devParts = projection && projection.systemParts.length > 0
-                ? [...projection.systemParts, systemPrompt]
-                : [systemPrompt];
+            // #9229: flow-table authority — a booked system row renders as the
+            // single developer section the steady wire sent (byte-identical head
+            // across main and fold round, #6922 seam parity).
+            const devParts = flowSystem !== undefined
+                ? [flowSystem]
+                : projection && projection.systemParts.length > 0
+                    ? [...projection.systemParts, systemPrompt]
+                    : [systemPrompt];
             const withDev = injectResponsesDeveloperMessage(inputItems, joinResponsesSystemSections(devParts), projection?.headRole ?? "developer");
-            const finalInput = notes && notes.length > 0
-                ? [...withDev, ...notes.map((text) => ({ type: "message" as const, role: "user" as const, content: text }))]
-                : withDev;
-            const rebuilt: Record<string, unknown> = { ...requestBody, input: finalInput };
+            const rebuilt: Record<string, unknown> = { ...requestBody, input: withDev };
             // #1954: same as the HTTP path — warn when we strip a non-empty
             // chain ref, since a delta continuation then loses its history silently.
             if (!knobKeepResponseId()) {

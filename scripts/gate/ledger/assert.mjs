@@ -667,14 +667,16 @@ function h8Eval(roots, cell) {
 }
 
 // ------------------------------------- H9: block coord immutability (#8242)
-// 坐标结转门禁 — a block's coords (startMsgid/startSeq/endMsgid/endSeq) are a
-// BIRTH fact: resolved once at the I row, then carried forward from storage on
-// every later turn (#8242 owner ruling). In egress_block_flow that contract is
-// directly observable: ANY U (or terminal D) whose coord fields differ from the
-// block's I row means the derivation ran AGAIN against the (shrinking) view —
-// the covered rids are one-shot, so a re-derivation after a fold collapses the
-// coords (0/0, or a regression when the pinned head survives), emits a spurious
-// U per turn, and clobbers the stored birth value. C-A (legacy) cells: the
+// 坐标结转门禁 — a block's coverage (coveredRanges, the kernel's multi-interval
+// rid proof; pre-#9120 rows carry a startSeq/endSeq span lifted by the read
+// shim) is a BIRTH fact: resolved once at the I row, then carried forward from
+// storage on every later turn (#8242 owner ruling). In egress_block_flow that
+// contract is directly observable: ANY U (or terminal D) whose coveredRanges
+// differ from the block's I row means the derivation ran AGAIN against the
+// (shrinking) view — the covered rids are one-shot, so a re-derivation after a
+// fold collapses the ranges (to [] — the unproven shape — or a regression when
+// the pinned head survives), emits a spurious U per turn, and clobbers the
+// stored birth value. C-A (legacy) cells: the
 // egress block ledger is not their storage → skip. Plane not armed (no
 // egress_block_flow table) → skip. Block table present but empty (lazy) →
 // collect. Unreadable → collect (never a false red).
@@ -772,15 +774,18 @@ function h9Eval(roots, cell) {
     if (orphans != null && Number(orphans[0]?.n ?? 0) > 0)
       recon.push(`${orphans[0].n} egress_block_flow row(s) point at a flow_op_seq that does not exist in egress_flow — cross-plane watermark broken`);
   }
+  // #9120: the coord IS the coverage proof — multiple rid intervals
+  // (coveredRanges). A payload without the field is not a coord verdict
+  // (fresh lanes only ever write the new shape). Unproven blocks carry []
+  // and compare equal to [] — only DRIFT between an I row and its U/D
+  // rows is a violation.
   const coordsOf = (row) => {
     let o = null;
     try { o = JSON.parse(row.payload); } catch { return null; }
-    return o && typeof o === "object"
-      ? { startMsgid: o.startMsgid ?? null, startSeq: o.startSeq ?? null, endMsgid: o.endMsgid ?? null, endSeq: o.endSeq ?? null }
-      : null;
+    if (!o || typeof o !== "object" || !Array.isArray(o.coveredRanges)) return null;
+    return o.coveredRanges.map((r) => ({ start: r?.start ?? null, end: r?.end ?? null }));
   };
-  const same = (a, b) => a.startMsgid === b.startMsgid && a.startSeq === b.startSeq
-    && a.endMsgid === b.endMsgid && a.endSeq === b.endSeq;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const violations = [];
   let uRows = 0, dRows = 0;
   for (const g of byBlock.values()) {

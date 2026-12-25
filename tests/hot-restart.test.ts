@@ -127,6 +127,8 @@ function setup(t: TestContext) {
         TMP: tmp,
         BILI_MITM: "0",
         ACP_AUTO_UPDATE: "0",
+        // The production default; the runner baseline is "shadow".
+        BILI_STORAGE_UNIFIED: "sqlite",
     };
     delete env.NODE_TEST_CONTEXT;
     const ownStateHome = process.env.XDG_STATE_HOME;

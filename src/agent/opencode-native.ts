@@ -82,6 +82,7 @@ import { clearIncrementalProbe, createPrepareDirectSend, incrementalCacheRetouch
 import * as pfChannel from "./pf-channel.js";
 import { createOpencodeV2Setup, type V2HttpRequestEvent, type V2State } from "./opencode-v2.js";
 import { alignedMsgIdsForWire, alignedMsgIdsForWireAuto, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { detectWireFormat } from "acp-kernel/wire";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { asciiHeaderValue, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, waitForProxyVersion, type ForwardedToolResult } from "./shared.js";
 import { callLegacyAcpConfig, isLegacyAcpSession, loadLegacyAcp, type LegacyAcpModule } from "./opencode-legacy.js";
@@ -330,14 +331,19 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
         if (headers.has(INCREMENTAL_TURN_MARKER_HEADER) || headers.has(V1_ENVELOPE_MSG_IDS_HEADER)) return;
         const parsed: unknown = JSON.parse(init.body);
         if (parsed === null || typeof parsed !== "object") return;
-        const b = parsed as { model?: unknown; messages?: unknown };
-        if (typeof b.model !== "string" || !Array.isArray(b.messages)) return;
-        // #8187 was anthropic-wire-only because alignedMsgIdsForWire was the
-        // only prover this lane had; the openai lowering (alignedMsgIdsForOpenAiWire,
-        // reached via alignedMsgIdsForWireAuto) now exists too, so V1 covers the
-        // openai-compatible wire on its own instead of relying on a V2 twin.
-        // google (`contents`) / responses (`input`) bodies never reach here —
-        // the messages-array guard above already excludes them.
+        const b = parsed as Record<string, unknown>;
+        // #9114: wire-shape guard, not vendor-shape. detectWireFormat names the
+        // conversation key per wire (google `contents` / responses `input` /
+        // anthropic+openai `messages`); a body it cannot name is not a
+        // conversation body this lane may rewrite. The old `model`+`messages`
+        // guard excluded the google/responses wires entirely — every google/
+        // responses V1 turn full-resent, and the server re-stamped the resent
+        // old messages onto frozen ledger rows (egress_invariant_fault).
+        // The model requirement stays for the messages wire only: a google
+        // body carries no `model` field (the model rides the URL path).
+        const wire = detectWireFormat(parsed);
+        if (wire === undefined) return;
+        if (wire !== "google" && typeof b.model !== "string") return;
         const sid = headers.get("x-bili-plugin-conversation");
         if (typeof sid !== "string" || sid.trim().length === 0) return;
         const ids = alignedMsgIdsForWireAuto(sid.trim(), b);
@@ -369,7 +375,7 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
             init.body = JSON.stringify(env);
             if (!v1EnvelopeStampedSids.has(sid)) {
                 v1EnvelopeStampedSids.add(sid);
-                logHostEvent("info", "[native-client]", `[bili-opencode] incremental: forwarding [anchor+delta] (anthropic/openai wire) — legacy x-bili-msg-ids stamp disabled for this conversation`);
+                logHostEvent("info", "[native-client]", `[bili-opencode] incremental: forwarding [anchor+delta] (all wires) — legacy x-bili-msg-ids stamp disabled for this conversation`);
             }
             return;
         }

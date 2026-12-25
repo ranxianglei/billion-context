@@ -18,7 +18,7 @@ import * as path from "node:path";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressFlowWalkBack, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { egressPlaneGateOn } from "../src/knobs.ts";
@@ -43,22 +43,10 @@ function openStore(): { store: UnifiedStore; adapter: EgressOpLogStore; db: Retu
     const adapter: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => {
-            const rows = db
-                .prepare("SELECT op_seq, rid, row_type, msgid, payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC")
-                .all(sid, seq) as unknown as { op_seq: number; rid: number | null; row_type: "I" | "D" | "U"; msgid: string | null; payload: string; bytes: string | null }[];
-            void rows;
-            throw new Error("unused in this suite");
-        },
         egressStateMaxSeq: (sid) => {
             void egressStateView(db, sid);
             return (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx;
         },
-        egressStateTruncateAfter: (sid, seq) => {
-            const b = db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?").run(sid, seq);
-            return Number(b.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
     };
     return { store, adapter, db, dir };
 }
