@@ -144,3 +144,38 @@ test("#9301 reconcile: TAIL-ONLY record (production shape) keeps the prefix, ret
         rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });
+
+// B-minor-3: a reconcile turn on a CHAIN-DECLARED session. A client-driven chain turn
+// that retires rows trips the #8774 chain-anchor guard (400). A reconcile sets
+// reanchor=true (server-side repair of a lost delivery, not a client-driven chain
+// record), so the guard is exempt and the scoped retire still runs — pin the exemption.
+test("#9301 reconcile on a chain-declared session: reanchor=true exempts the #8774 chain-anchor guard, orphans still retire", () => {
+    const dir = mkdtempSync(join(tmpdir(), "9301-chain-"));
+    const store = openStore(dir);
+    let db: Db | null = null;
+    try {
+        const sid = "9301-chain";
+        const ustore = () => store.egressOpLogStore()!;
+
+        recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: TURN1, systemText: "sys", nowMs: 1_000_000 });
+        store.setSessionExt(sid, EGRESS_LAST_ANCHOR_KEY, 4);
+
+        const tailOnlyConv = [
+            { id: "u3-retry", role: "user", text: "tool-result-3-retry" },
+            { id: "a4-regen", role: "assistant", text: "regenerated-reply", direction: "res" },
+        ] as unknown as CoreMessage[];
+        // chainDeclared:true would 400 a client-driven retire; reanchor:true (set by the
+        // reconcile path) exempts it. If the exemption were lost this would throw.
+        recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: tailOnlyConv, systemText: "sys", nowMs: 1_005_000, reanchor: true, incrementalResend: true, reconcileAnchorRid: 2, chainDeclared: true });
+
+        const view2 = ustore().egressStateView(sid);
+        const order2 = view2.map((r) => r.rid).filter((rid): rid is number => typeof rid === "number" && rid >= 1);
+        console.log("[chain reconcile] live rids after =", order2.join(","));
+        assert.ok(!order2.includes(3) && !order2.includes(4), "orphans retired even on a chain-declared session");
+        assert.deepEqual(order2.slice(0, 2), [1, 2], "the prefix is kept");
+        assert.ok(view2.some((r) => r.msgid === EGRESS_SYSTEM_MSGID), "the rid-0 system row survives");
+    } finally {
+        closeStore(store, dir, db);
+        rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});

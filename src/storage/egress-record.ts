@@ -1388,8 +1388,10 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     const createIsUntagged = !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
     // #9301: a RECONCILE turn retires ONLY the orphan band (the rows booked after the
     // client's stale anchor) and keeps the prefix — an explicit, caller-shaped retire,
-    // checked BEFORE the reanchor/fold/upsert paths. It sets reanchor=true too (chain
-    // guard exempt + D-gate armed), so reconcileAnchorRid must be tested first.
+    // checked BEFORE the reanchor/fold/upsert paths. It sets reanchor=true too, which
+    // exempts the chain-anchor guard below — a reconcile is a server-side repair of a
+    // lost delivery, not a client-driven chain record. (The D-gate that once keyed on
+    // reanchor was retired in #8908; reconcileAnchorRid must be tested first.)
     const ops: EgressOp[] = args.reconcileAnchorRid !== undefined
         ? buildReconcileOps(prev, next, ridHigh, args.reconcileAnchorRid)
         : reanchor

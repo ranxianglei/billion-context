@@ -30,7 +30,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressStateView, egressFork, egressStateRead, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, buildFoldOps, egressReplay, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateView, egressFork, egressStateRead, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, buildFoldOps, buildReconcileOps, egressReplay, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
 
 
 // egressStateAppend (the unguarded legacy append primitive) was deleted in the
@@ -610,6 +610,38 @@ test("diff: empty views and empty diff (both directions)", () => {
     ]);
     const toEmpty = buildFoldOps(stamped([V("a"), V("b")]), []);
     assert.deepEqual(toEmpty, [{ type: "D", start: 1, end: 2 }]);
+});
+
+// ---- buildReconcileOps (#9301: anchor-scoped retire of a lost-delivery reply) ----
+
+const recSys = (): EgressViewRow => ({ msgid: EGRESS_SYSTEM_MSGID, rid: 0, tokens: 3, type: "text", bytes: "h_sys", direction: "req" });
+const recPrev = (msgid: string, rid: number, direction: "req" | "res" = "req"): EgressViewRow => ({ msgid, rid, tokens: 3, type: "text", bytes: "h_" + msgid, direction });
+const recFresh = (msgid: string, direction: "req" | "res" = "req"): EgressViewRow => ({ msgid, tokens: 3, type: "text", bytes: "h_" + msgid, direction });
+const recLive = (rows: EgressViewRow[]): number[] => rows.map((r) => r.rid).filter((rid): rid is number => typeof rid === "number" && rid >= 1).sort((a, b) => a - b);
+
+test("buildReconcileOps: retires only the orphan band after the anchor, keeps prefix + system row", () => {
+    const prev = [recSys(), recPrev("a", 1), recPrev("b", 2, "res"), recPrev("c", 3), recPrev("d", 4, "res")];
+    const next = [recFresh("e"), recFresh("f", "res")];
+    const ops = buildReconcileOps(prev, next, 4, 2);
+    assert.deepEqual(ops[0], { type: "D", start: 3, end: 4 }, "one D over the orphan band [rid3, rid4]");
+    const replayed = egressReplay(prev, ops);
+    assert.deepEqual(recLive(replayed), [1, 2, 5, 6], "prefix rid1,2 kept; regenerated tail fresh above the frontier");
+    assert.ok(replayed.some((r) => r.msgid === EGRESS_SYSTEM_MSGID), "the rid-0 system row survives the scoped retire");
+});
+
+test("buildReconcileOps: anchor is the last live row (empty orphan band) — no D, tail still regenerates", () => {
+    const prev = [recSys(), recPrev("a", 1), recPrev("b", 2, "res")];
+    const next = [recFresh("c"), recFresh("d", "res")];
+    const ops = buildReconcileOps(prev, next, 2, 2);
+    assert.ok(!ops.some((op) => op.type === "D"), "an empty orphan band emits no D");
+    const replayed = egressReplay(prev, ops);
+    assert.deepEqual(recLive(replayed), [1, 2, 3, 4], "prefix kept + regenerated tail fresh");
+});
+
+test("buildReconcileOps: anchor is not a live ledger row — throws loud (rule 0, no silent fallback)", () => {
+    const prev = [recSys(), recPrev("a", 1), recPrev("b", 2)];
+    const next = [recFresh("c")];
+    assert.throws(() => buildReconcileOps(prev, next, 2, 99), /anchor rid 99 is not a live ledger row/);
 });
 
 test("diff property: 300 random sparse mutations — replay(prev, diff) ≡ next, ops apply to the DB state too", () => {
