@@ -5249,7 +5249,7 @@ export class UnifiedStore {
      *  so neither ledger rows nor a half-initialized child survive failure.
      *  An unmirrored parent with initial still creates that snapshot and
      *  returns true, without inventing ledger lineage or copied rows. */
-    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput): boolean {
+    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, forkTimestamp?: number): boolean {
         if (initial && initial.session.sessionId !== childId) throw new Error("cloneSessionRows: initial session does not match child");
         if (parentId === childId) throw new Error("cloneSessionRows: conflicting fork lineage (child equals parent)");
         return this.db.transaction(() => {
@@ -5359,13 +5359,16 @@ export class UnifiedStore {
             // view order, egress_state replayed from it, egress_block_* on the prefix's
             // flow completion point.
             const parentEgressMax = this.egressStateMaxSeq(parentId);
-            this.egressPointForkSession(parentId, childId, parentEgressMax);
+            const forkWm = forkTimestamp !== undefined
+                ? (this.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ? AND created_at <= ?").get(parentId, forkTimestamp) as { m: number }).m
+                : parentEgressMax;
+            this.egressPointForkSession(parentId, childId, forkWm);
             // #7658: record the egress fork point next to the (often NULL) unified
             // fork_point_seq — the FLOW op_seq at which the copied prefix completes
             // (the fork point for a point cut; the parent's high water for a
             // whole-copy). NULL when the parent has no egress rows. For a point cut
             // the child's own flow I-MAX(op_seq) IS that completion point.
-            const forkWatermark = parentEgressMax;
+            const forkWatermark = forkTimestamp !== undefined ? forkWm : parentEgressMax;
             const egressWatermark = parentEgressMax > 0 ? forkWatermark : null;
             this.db
                 .prepare(

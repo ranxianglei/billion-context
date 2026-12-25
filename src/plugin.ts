@@ -1326,6 +1326,10 @@ type ForkRequest = {
     // Where the byte-verified prefix stopped and the identity track extended it.
     // Only rides WITH prefixMsgIds; >= messageCount normalizes to "no drift".
     driftFrom?: number;
+    // #9303: optional epoch-ms timestamp. The wiring layer converts it to an
+    // op_seq watermark (MAX(op_seq) WHERE created_at <= forkTimestamp) for the
+    // egress ledger cut. Absent = fork-to-now (max op_seq).
+    forkTimestamp?: number;
 };
 
 function stableJson(value: unknown): string {
@@ -1888,7 +1892,12 @@ function parseForkRequest(payload: string): ForkRequest {
         if (prefixMsgIds === undefined || !Number.isSafeInteger(b.driftFrom) || (b.driftFrom as number) < 0 || (b.driftFrom as number) > (point.messageCount as number)) throw new Error("invalid driftFrom");
         driftFrom = (b.driftFrom as number) < (point.messageCount as number) ? (b.driftFrom as number) : undefined;
     }
-    return { protocolVersion: b.protocolVersion, parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}) };
+    let forkTimestamp: number | undefined;
+    if (b.forkTimestamp !== undefined) {
+        if (!Number.isSafeInteger(b.forkTimestamp) || (b.forkTimestamp as number) < 0) throw new Error("invalid forkTimestamp");
+        forkTimestamp = b.forkTimestamp as number;
+    }
+    return { protocolVersion: b.protocolVersion, parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}), ...(forkTimestamp !== undefined ? { forkTimestamp } : {}) };
 }
 
 /** [#2399 stage 2] omp/pi identity-register their session ids at session_start
@@ -2082,7 +2091,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.stats.localInputEstimate = child.stats.contextTokens;
             const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
-            await publishForkSession(child, parent.id);
+            await publishForkSession(child, parent.id, request.forkTimestamp);
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the
