@@ -218,7 +218,11 @@ function systemPromptBytes(dbPath, sessionId) {
 }
 
 function systemUCount(dbPath, sessionId) {
-  const rows = dbAll(dbPath, "SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND msgid = 'egress-system'", [sessionId]);
+  // #9013: a U row carries no msgid (identity is the rid); the system row is
+  // sentinel rid 0. The old msgid='egress-system' key could never match a U,
+  // so this always returned 0 and the restart-cycle "no system U rows" check
+  // passed vacuously. Key on rid=0, matching the R7 sysSentinel fix.
+  const rows = dbAll(dbPath, "SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND rid = 0", [sessionId]);
   return rows.length > 0 ? Number(rows[0].n) : 0;
 }
 
@@ -1065,8 +1069,8 @@ async function runLane(agent, recipe) {
   // Only when the plane was armed (GATE_SNAPBASE): the old gate stays
   // byte-identical. Runs AFTER killInstances so the WAL is settled (a hot
   // WAL right after a kill reads torn rows). Verdict = scripts/gate/
-  // egress-db-assert.mjs: >= marathonMinFolds folds booked, block coords
-  // join real flow rids (#8098), each D batch stays inside its fold target,
+  // egress-db-assert.mjs: >= marathonMinFolds folds booked, coveredRanges
+  // join real flow rids (#8098/#9120), each D batch stays inside its fold target,
   // summaries survive, zero U including system rows, no h_ ids, state ==
   // flow replay (#8152 brick class).
   if (recipe.marathon && snapbaseOn()) {

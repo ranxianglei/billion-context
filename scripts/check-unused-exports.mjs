@@ -130,6 +130,14 @@ const WAIVERS = new Map([
     // itself), so the export stays for declaration emit. Remove when IdRun
     // gains a nominal cross-file import.
     ["src/msgid-pin.ts", new Set(["IdRun"])],
+    // #9258: ThreadsRelayDecision is the decision shape returned by the
+    // EXPORTED resolveThreadsRelay() (lane-run.ts imports it and consumes the
+    // result structurally off the return value); no nominal import of the
+    // interface itself exists in src/, so the export stays for declaration
+    // emit — same pattern as IdRun / EnvelopeLane above. Pre-existing since
+    // #9240; waived here to unblock the gate. Remove if the interface gains a
+    // nominal cross-file import.
+    ["src/server/threads-lane.ts", new Set(["ThreadsRelayDecision"])],
 ]);
 
 const findings = [];

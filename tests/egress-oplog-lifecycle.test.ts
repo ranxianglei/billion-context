@@ -38,7 +38,7 @@ function seedAppend(db: SqliteDatabase, sid: string, ops: EgressOp[], nowMs: num
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = mkdtempSync(join(tmpdir(), "bili-egress-lifecycle-hermetic-"));
 process.env.BILI_CONFIG_FILE = join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const M = (id: string, text: string, role: string = "user") => ({ id, role, contentType: "text", text });
 
@@ -53,10 +53,7 @@ test("recording is content-table-free: rows carry bytes, content stays empty, re
         const ops: EgressOpLogStore = {
             egressAppendTurn: (s, o, baseSeq, nowMs) => store.egressAppendTurn(s, o, baseSeq, nowMs),
             egressStateView: (s) => store.egressStateView(s),
-            egressStateViewAt: (s, x) => store.egressStateViewAt(s, x),
             egressStateMaxSeq: (s) => store.egressStateMaxSeq(s),
-            egressStateTruncateAfter: (s, x) => store.egressStateTruncateAfter(s, x),
-            egressFlowWalkBack: (s) => store.egressFlowWalkBack(s),
         };
         // turn 1: two messages; turn 2: tail append + fold shape; turn 3: an
         // edit — FROZEN by the 2026-12-16 no-U ruling: an accepted row's bytes

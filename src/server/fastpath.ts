@@ -43,7 +43,7 @@ import { type RawStripCounts, stripRawStage } from "../marker/engine.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "../incremental-lane.js";
 import { watermarkGateAllowed } from "./lane-decisions.js";
 import { scanMessagesSpans, type RawSpan } from "./fastpath-scan.js";
-import type { EgressViewRow } from "../storage/egress-state.js";
+import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 
 export const PF_COUNT_HEADER = "x-bili-pf-count";
@@ -168,7 +168,7 @@ export interface FastpathHit {
     readonly markerCounts: RawStripCounts;
 }
 
-export interface FastpathOutcome {
+interface FastpathOutcome {
     readonly hit: FastpathHit | null;
     /** Measured T whenever the structural scan succeeded (stampable regardless of verdict). */
     readonly measuredT: number | undefined;
@@ -213,9 +213,6 @@ function parseTailIds(raw: string): string[] | null {
 
 /** Test-only accessor (#5826 review): pins tests/msgid-rule-parity.test.ts.
  *  Production callers use parseTailIds directly. */
-/** #7064 §8: the INCREMENTAL pin (stage0) parses the same header it pins
- *  from — one parser, one rule, parity-pinned via _parseTailIdsForTest. */
-export function parseTailIdsForPin(raw: string): string[] | null { return parseTailIds(raw); }
 export function _parseTailIdsForTest(raw: string): string[] | null { return parseTailIds(raw); }
 
 function readSaved(sessionId: string): PFSavedState | null {
@@ -572,10 +569,10 @@ function noteCreditedMiss(sessionId: string, decision: string, log: (level: stri
 /**
  * Call ONCE per EVALUATED turn (scan succeeded), AFTER the pipeline ran.
  * `legacyCores` must be this turn's canonical cores over the REAL bytes
- * (originalMessages) and `rawSystemText`/`turnStripCounts` the pre-anchor,
- * full-body values captured by the caller (openaiToCore output BEFORE
- * reconcileSystemAnchor mutates it; the full-body stripRawStage result for
- * legacy turns, or the hit's combined ledger) — together they are the next
+ * (originalMessages) and `rawSystemText`/`turnStripCounts` the full-body
+ * values captured by the caller (the openaiToCore output; the full-body
+ * stripRawStage result for legacy turns, or the hit's combined ledger) —
+ * together they are the next
  * turn's seed truth on both hit (view reuse) and miss (reseed) outcomes.
  * Returns extra success-response headers (the x-bili-pf-seq stamp for client
  * convergence; empty when the breaker holds the lane or nothing was measurable).
@@ -739,7 +736,9 @@ export function evaluateDeltaResend(
     let viewRows: EgressViewRow[];
     try {
         viewRows = st.egressStateView(session.id);
-    } catch {
+    } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         return reanchor("flow-corrupt");
     }
     const prefixCores = rebuildCoreFromLog(viewRows);

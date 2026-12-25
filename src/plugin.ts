@@ -1,4 +1,4 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, isRenderedSummaryMessage, parseStoredPlaceholder, prune } from "acp-kernel";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type ToolPrompts, applyAcpToolOverrides, countMessageTokens, isRenderedSummaryMessage, prune } from "acp-kernel";
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
@@ -8,13 +8,17 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressTurn, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault, type EgressSourceMsg } from "./storage/egress-record.js";
-import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids } from "./server/egress-lane-io.js";
-import { cloneStoreForRefs } from "./store.js";
+import { EgressInvariantFaultError, recordEgressFoldDelta, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
+import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
+import { EgressFullTableLoadError } from "./storage/egress-state.js";
+import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, reasoningBlankRidsFromRefs } from "./server/egress-lane-io.js";
+import { renderAnchorTag } from "./server/egress-anchor.js";
+import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
+import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
-import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
+import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_RESPONSES, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
 import { blockOpsEnabled, effectiveBlockOpsConfig } from "./acp-block-ops.js";
 import { externalSummaryEnabled, externalSummaryMaxToolDurationMs, withExternalSummaryTools } from "./external-summary-surface.js";
 import { salvageCompressArgs } from "./plugin-compress-salvage.js";
@@ -27,7 +31,6 @@ import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
 import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
-import { ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "./store.js";
 import { formatProtectedMass, uncoveredAudit, type ProtectedMassLedger } from "./uncovered.js";
 import { emitStreamError, emitUpstreamTruncation } from "./stream-error.js";
 import type { TruncationDiag } from "./stream-error.js";
@@ -372,7 +375,7 @@ const MAX_PLUGIN_CONVERSATIONS = 1024;
 // #5753: the routing table rides the UNIFIED storage (kv_store namespace
 // "plugin-conversations", single row "table" holding id→{sessionId,lastSeen})
 // under the #5548 carrier rules: kv primary once hydrated, the legacy file
-// kept as pre-hydration fallback + sole carrier on legacy-only instances,
+// kept as pre-hydration fallback + sole carrier on instances without a unified store,
 // one-time migration on first hydration. Side benefit vs the file: sqlite
 // atomicity removes the torn-write class that spawned the .corrupt backups.
 const CONV_NS = "plugin-conversations";
@@ -403,13 +406,6 @@ function parseConvTable(value: unknown): Record<string, ConversationEntry> | nul
 }
 
 const conversations = new Map<string, ConversationEntry>();
-// #2077: which content-store object each session's stored-refs list was last
-// evaluated against. Store updates are immutable (storeOriginal returns a new
-// object), so a changed object identity is the exact signal that the refs
-// list needs re-evaluation — an unchanged-view resend can skip even the refs
-// walk. Restored sessions are fresh objects, so their first remember
-// re-evaluates automatically.
-const snapshotRefsEvaluatedStore = new WeakMap<Session, unknown>();
 
 // #1158: one-shot "no model requests arrived" warnings, keyed by conversation
 // id. A tool call proves the model already answered, so an id with ZERO model
@@ -755,22 +751,6 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
                 changed = true;
             }
         }
-        // The refs list must re-evaluate whenever the store object changed —
-        // CCR can gain entries between remembers without any history change,
-        // and the fork-time fail-closed check reads this list against the
-        // CURRENT store.
-        const storeChanged = snapshotRefsEvaluatedStore.get(session) !== session.contentStore;
-        if (changed || storeChanged) {
-            const previousRefs = session.metadata.publicSnapshotStoredRefs;
-            session.metadata.publicSnapshotStoredRefs = [...new Set([
-                ...(Array.isArray(previousRefs) ? previousRefs : []),
-                ...(session.pluginSnapshot ?? []).flatMap((m) => {
-                    const ref = session.state.messageRefs.byRaw[m.id];
-                    return ref && session.contentStore?.byRef[ref] ? [ref] : [];
-                }),
-            ])];
-            snapshotRefsEvaluatedStore.set(session, session.contentStore);
-        }
         if (rawWire !== undefined) {
             // The handler captures this evidence before forwarding so it need
             // not retain the raw body. Buffer callers keep the hash-gated parse.
@@ -805,7 +785,7 @@ export function rememberPluginMessages(sessionId: string, processed: CoreMessage
                 }
             }
         }
-        if (changed || storeChanged) markDirty(session);
+        if (changed) markDirty(session);
     }
 }
 
@@ -1208,25 +1188,13 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
     const blockOpsOn = blockOpsEnabled(config);
     const blockOps = blockOpsOn ? blockOpsTools() : undefined;
     const rulesOn = rulesEnabled(config);
-    // [#1271] acp_retrieve is advertised only while the base config enables CCR (same
-    // #1192 conservative rule as absorb/acp_rule). The proxy wires it on the anthropic/
-    // openai lanes in plugin mode; the responses wire is deliberately NOT advertised —
-    // that proxy disarms CCR there, so advertising would break #1192.
-    const ccrOn = config.ccr?.enabled === true;
-    const ccrName = config.ccr?.toolName ?? RETRIEVE_TOOL_NAME;
-    const ccrTools = ccrOn ? retrieveToolsFor(ccrName) : undefined;
     // #3400: acp_read_original_image restores the full-resolution original of a
     // downscaled image from local session storage. Same conservative #1192
-    // rule as acp_retrieve: advertised only while the base knob enables the
+    // rule as absorb: advertised only while the base knob enables the
     // rescale pass (disabled ⇒ no [bili] note ever names it, so a registered
     // copy could only be dead weight). Execution stays always-allowed: it is
     // an idempotent local read, never a state mutation.
     const rescaleOn = imageRescaleEnabled();
-    // #1712: decompress's startId/endId (range restore) executes only on CCR-armed
-    // sessions, so the manifest advertises them only when the base config enables
-    // CCR (#1345 plugin policy = base block verbatim) — same conservative #1192
-    // rule as acp_retrieve above. CCR-off manifests serve the no-range variants so
-    // a registered agent never sees range fields execution would refuse.
     const externalSummary = externalSummaryEnabled(config);
     // #3252: the manifest serves code-mode harnesses too (dsh registers the
     // dsh-bili plugin and its "PTC" preset renders these descriptions as the
@@ -1235,13 +1203,11 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
     // harness will reject nor dodges the direct call native hosts expect.
     // #3243: the pack surface's tool descriptions (toolPrompts) override the
     // stock descriptions where a promptPack declares its own.
-    const acpAnthropic = withAcpNotes(withExternalSummaryTools(applyAcpToolOverrides(ccrOn ? BILI_ACP_TOOLS_ANTHROPIC : BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, toolPrompts), externalSummary), "binding");
-    const acpOpenai = withAcpNotesOpenAI(withExternalSummaryTools(applyAcpToolOverrides(ccrOn ? BILI_ACP_TOOLS_OPENAI : BILI_ACP_TOOLS_OPENAI_NO_RANGE, toolPrompts), externalSummary), "binding");
-    // Responses wire: plugin mode structurally disarms CCR there (#1271 —
-    // PLUGIN_CCR_WIRES excludes it), so range restore can never execute for a
-    // registered agent on that wire — always the no-range variant, mirroring
-    // how ccrTools above is never spread into the responses array.
-    const acpResponses = withAcpNotes(withExternalSummaryTools(applyAcpToolOverrides(BILI_ACP_TOOLS_RESPONSES_NO_RANGE, toolPrompts), externalSummary), "binding");
+    const acpAnthropic = withAcpNotes(withExternalSummaryTools(applyAcpToolOverrides(BILI_ACP_TOOLS_ANTHROPIC, toolPrompts), externalSummary), "binding");
+    const acpOpenai = withAcpNotesOpenAI(withExternalSummaryTools(applyAcpToolOverrides(BILI_ACP_TOOLS_OPENAI, toolPrompts), externalSummary), "binding");
+    // Range restore (startId/endId) was removed with CCR (#9228); decompress now
+    // carries image-restore only (no startId/endId) on every wire.
+    const acpResponses = withAcpNotes(withExternalSummaryTools(applyAcpToolOverrides(BILI_ACP_TOOLS_RESPONSES, toolPrompts), externalSummary), "binding");
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
         ok: true,
@@ -1249,10 +1215,10 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
         proxy: "billion-context",
         version: VERSION,
         commit: BUILD_COMMIT,
-        toolNames: [...PROXY_TOOL_NAMES, ...(absorbTools ? [absorbName] : []), ...(rulesOn ? [RULE_TOOL_NAME] : []), ...(ccrOn ? [ccrName] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_NAME] : []), ...(blockOpsOn ? [ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME] : [])],
+        toolNames: [...PROXY_TOOL_NAMES, ...(absorbTools ? [absorbName] : []), ...(rulesOn ? [RULE_TOOL_NAME] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_NAME] : []), ...(blockOpsOn ? [ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME] : [])],
         tools: {
-            anthropic: [...acpAnthropic, ...(absorbTools ? [absorbTools.anthropic] : []), ...(rulesOn ? [RULE_TOOL] : []), ...(ccrTools ? [ccrTools.anthropic] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL] : []), ...(blockOps ? blockOps.anthropic : [])],
-            openai: [...acpOpenai, ...(absorbTools ? [absorbTools.openai] : []), ...(rulesOn ? [RULE_TOOL_OPENAI] : []), ...(ccrTools ? [ccrTools.openai] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOps ? blockOps.openai : [])],
+            anthropic: [...acpAnthropic, ...(absorbTools ? [absorbTools.anthropic] : []), ...(rulesOn ? [RULE_TOOL] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL] : []), ...(blockOps ? blockOps.anthropic : [])],
+            openai: [...acpOpenai, ...(absorbTools ? [absorbTools.openai] : []), ...(rulesOn ? [RULE_TOOL_OPENAI] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOps ? blockOps.openai : [])],
             responses: [...acpResponses, ...(absorbTools ? [absorbTools.responses] : []), ...(rulesOn ? [RULE_TOOL_RESPONSES] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []), ...(blockOps ? blockOps.responses : [])],
         },
         headers: { agent: PLUGIN_AGENT_HEADER, conversation: PLUGIN_CONVERSATION_HEADER, contextWindow: PLUGIN_CONTEXT_WINDOW_HEADER, maxOutput: PLUGIN_MAX_OUTPUT_HEADER, model: PLUGIN_MODEL_HEADER, instructionsMutable: PLUGIN_INSTRUCTIONS_MUTABLE_HEADER, compression: PLUGIN_COMPRESSION_HEADER },
@@ -1488,7 +1454,7 @@ export function publicForkInputCheck(session: Session, protocol: WireProtocol, p
 
 /** Cheap, cache-backed read of the fork parentRevision. forkSnapshot() is a
  *  pure function of the session content and status polling would otherwise
- *  re-hash the entire history (plus the CCR store, payload by payload) on
+ *  re-hash the entire history on
  *  every call (#2017 review item E); revisionEpoch — bumped by markDirty on
  *  every mutation — keys the cache, so an unchanged session costs O(1).
  *  Same fail-closed errors as forkSnapshot itself propagate to the caller. */
@@ -1589,7 +1555,7 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
  *  from. Last resort after the raw snapshot and the raw-tail
  *  reconstruction, so sessions where those still work keep today's
  *  behavior. */
-function egressOpLogSource(session: Session): CoreMessage[] | null {
+export function egressOpLogSource(session: Session): CoreMessage[] | null {
     if (session.metadata.egressAuthority !== true) return null;
     const st = getStore().egressOpLogStore();
     if (!st) return null;
@@ -1603,6 +1569,8 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     try {
         view = st.egressStateView(session.id);
     } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
         return null;
     }
@@ -1626,10 +1594,14 @@ function egressOpLogSource(session: Session): CoreMessage[] | null {
     const byRaw = session.state.messageRefs.byRaw;
     // #8887: a rendered summary carrier (flow type "acp_summary", id acp_summary_bN) is a
     // first-class member of a folded conversation, but assignRefs never issues it a ref
-    // (kernel ccr: "no ref is ever assigned"), so it has NO r<rid> entry in byRaw. Keep it
+    // (kernel assignRefs: "no ref is ever assigned"), so it has NO r<rid> entry in byRaw. Keep it
     // beside the ref-backed rows, else a folded parent loses its summary on the fork
     // identity path (the carrier row would be filtered out and the fold invisible to fork).
-    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
+    // #9121: legacy ledgers may carry acp_turn_sep_* rows (booked before the
+    // flow writer refused them). They are OUTBOUND-ONLY artifacts — drop them
+    // at the source so every consumer (fold/fork/compress) replays a clean
+    // conversation and the fold's full diff force-retires the stale rows.
+    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
     if (conversation.length === 0) return null;
     const rebuilt = rebuildCoreFromLog(conversation);
     if (!rebuilt) return null;
@@ -1684,15 +1656,9 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // identity hash, so only genuinely uncomparable content (images, audio,
     // publicSnapshotTextComparable === false) still refuses.
     if (session.metadata.publicSnapshotTextComparable === false) throw new Error("multimodal or opaque content cannot be compared by text");
-    const store = contentStoreOf(session);
-    const expectedStoredRefs = session.metadata.publicSnapshotStoredRefs;
-    if (Array.isArray(expectedStoredRefs) && expectedStoredRefs.some((ref) => typeof ref !== "string" || !store.byRef[ref])) throw new Error("CCR original index unavailable");
-    const indexedHashes = new Set(Object.values(store.byRef).map((entry) => entry.hash));
-    if (Object.entries(store.byHash).some(([hash, text]) => !indexedHashes.has(hash) || typeof text !== "string" || createHash("sha256").update(text, "utf8").digest("hex") !== hash)) throw new Error("CCR original payload/index inconsistent");
-    if (Object.entries(store.byRef).some(([ref, entry]) => typeof store.byHash[entry.hash] !== "string" || (session.state.messageRefs.byRaw[entry.rawId] !== undefined && (session.state.messageRefs.byRaw[entry.rawId] !== ref || session.state.messageRefs.byRef[ref] !== entry.rawId)))) throw new Error("CCR original alias inconsistent");
     const orderedMessages = messages.map((m, i): ForkIdentity => {
         // #8887: a rendered summary carrier (acp_summary_bN, role "system") is a kernel
-        // view artifact — assignRefs never issues it a ref (kernel ccr), so it is not
+        // view artifact — assignRefs never issues it a ref, so it is not
         // citable and has no byRaw entry. It is a first-class member of a folded
         // conversation; carry it with a null ref exactly like the BLOCKED_REF case.
         if (isRenderedSummaryMessage(m)) {
@@ -1705,16 +1671,13 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
         // #2676: name the offending message in the error — a bare invariant string gave no
         // clue which of hundreds of snapshot entries broke the mapping.
         if (!ref || (ref !== BLOCKED_REF && session.state.messageRefs.byRef[ref] !== m.id)) throw new Error(`raw/ref mapping inconsistent (msg ${i + 1}/${messages.length} role=${m.role} tool=${m.toolName ?? "-"} ref=${ref ?? "MISSING"} rawId=${m.id.slice(0, 16)})`);
-        const entry = store.byRef[ref];
-        const placeholder = m.text ? parseStoredPlaceholder(m.text) : null;
-        if ((entry && (entry.rawId !== m.id || typeof store.byHash[entry.hash] !== "string")) || (placeholder && (placeholder.ref !== ref || !entry))) throw new Error("CCR original unavailable or alias inconsistent");
         return { rawId: m.id, ref: ref === BLOCKED_REF ? null : ref, identityHash: forkMessageIdentityHash(m) };
     });
     // #2671 Phase 2b (fork protocol v2): the revision token is now
     // {sessionId, seq, active block set} — stable across any churn that does
     // not move the ordered snapshot or the active blocks (v1 hashed the whole
-    // state incl. every CCR payload, so unrelated store activity flipped it;
-    // see forkParentRevisionLegacy). The deep fork checks (orderHash +
+    // state, so unrelated activity flipped it; see forkParentRevisionLegacy).
+    // The deep fork checks (orderHash +
     // byte-exact prefix comparison below) remain the correctness boundary;
     // the revision is only the cheap early-exit token.
     const activeBlockSet = session.state.blocks.filter((b) => b.active).map((b) => b.blockId).sort();
@@ -1723,20 +1686,20 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
 }
 
 /** #2671 Phase 2b transition digest: fork protocol v1 hashed the ENTIRE
- *  snapshot ({sessionId, messages, state, blockContents, contentStore}) so
- *  any unrelated store churn (post-snapshot CCR activity, stats nudges,
- *  image-restore rewrites) flipped parentRevision and forced spurious 409s.
- *  v2 hashes only {sessionId, seq, active block set}. The POST handler still
- *  ACCEPTS a v1 hash for one transition version (clients that snapshotted
- *  under an older proxy); this legacy digest is recomputed ONLY on that
- *  fallback path — GET snapshot and status polling never pay O(store)
- *  hashing. Drop this (and the fallback) once no v1 client can exist. */
+ *  snapshot ({sessionId, messages, state, blockContents, contentStore}) so any
+ *  unrelated churn (stats nudges, image-restore rewrites) flipped
+ *  parentRevision and forced spurious 409s.
+ *  v2 hashes only {sessionId, seq, active block set}. CCR removal (#9228)
+ *  dropped contentStore from the store, so this legacy digest — now 4 fields —
+ *  can no longer reproduce a v1-era token: the POST fallback below is
+ *  effectively dead (a stale v1 revision always conflicts). Kept only to make
+ *  the transition explicit; drop it (and the fallback) once no v1 client can
+ *  exist. */
 export function forkParentRevisionLegacy(session: Session): string {
     const messages = session.pluginSnapshot;
     if (!messages) throw new Error("raw snapshot unavailable");
-    const store = contentStoreOf(session);
     const state = { ...session.state };
-    return forkHash({ sessionId: session.id, messages, state, blockContents: Object.fromEntries(session.blockContents), contentStore: store });
+    return forkHash({ sessionId: session.id, messages, state, blockContents: Object.fromEntries(session.blockContents) });
 }
 
 // #4942: async — on network storage backends the existence probes must be
@@ -2083,16 +2046,8 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 )) ?? []);
             child.lastMessages = structuredClone(child.pluginSnapshot);
             child.lastMessagesFolded = false;
-            const parentStore = contentStoreOf(parent);
-            for (const { ref, rawId } of prefix) {
-                if (ref === null) continue;
-                const entry = parentStore.byRef[ref];
-                if (entry && (entry.rawId !== rawId || typeof parentStore.byHash[entry.hash] !== "string")) return forkReply(res, 409, { ok: false, status: "unavailable", code: "PARENT_STATE_INCOMPLETE", error: "CCR original unavailable or alias inconsistent" });
-            }
-            child.contentStore = cloneStoreForRefs(parentStore, new Set(prefix.filter((m) => m.ref !== null).map((m) => m.ref!))) ?? undefined;
             child.metadata.publicSnapshotTextComparable = true;
-            child.metadata.publicSnapshotStoredRefs = Object.keys(child.contentStore?.byRef ?? {});
-            for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveCcr", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
+            for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
             child.metadata.parentRevision = request.parentRevision;
             child.stats.contextTokens = prune(child.pluginSnapshot, child.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
@@ -2114,15 +2069,6 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // takes precedence immediately (#728 invariant), and every prepare*
             // overwrites it with the measured outbound each turn.
             child.stats.localInputEstimate = child.stats.contextTokens;
-            // #4805: the child inherits the parent's membership needle — its
-            // resent history IS the parent's, so the probe must not
-            // cold-start (an auxiliary persona striking the fork child first
-            // would sail through an unplanted needle and pollute the fresh
-            // anchor before any guard has evidence).
-            if (parent.transient?.latestKnownMsgId) {
-                (child.transient ??= {}).latestKnownMsgId = parent.transient.latestKnownMsgId;
-                child.transient.needlePayloadUpper = parent.transient.needlePayloadUpper;
-            }
             const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
             await publishForkSession(child, parent.id);
@@ -2135,8 +2081,8 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // shorter than the rebuilt prefix -> 400 envelope_base_mismatch
             // ("prefix has N element(s) but branch has only M id-run(s)"). Seed
             // the child's stored base at the last forked row so the handshake
-            // rebuilds exactly the fork prefix (egressFlowRowsUpToRid returns the
-            // 'req' rows up to it) and the child's first turn retires the dropped
+            // rebuilds exactly the fork prefix (the 'req' rows up to
+            // it) and the child's first turn retires the dropped
             // tail — the self-heal the fork e2e describes. The fork point rid is
             // read off the aligned source id (r<rid>, the kernel-numbered flow rid);
             // a non-aligned fallback source (h_/host id) simply does not match and
@@ -2158,11 +2104,18 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                     } catch (err) {
                         loggerLog("warn", `fork ${request.childConversationId}: seeding child egress_base_rid at the fork point failed: ${err instanceof Error ? err.message : String(err)} — the child's first envelope handshake will fall back to the live view walk`);
                     }
-                    // #8908: mark the child so its FIRST record leg re-anchors
-                    // (force-retires the copied parent tail). Self-limiting: the
-                    // record leg honours it only while egress_base_rid still equals
-                    // this fork point (the first ack moves it on).
-                    markForkReanchorPending(request.childConversationId, Number(ridMatch[1]));
+                    // #9298: the child's first record leg no longer re-anchors — #8908's
+                    // forkFirstTurn reanchor is removed with the diff engine. It retired
+                    // the dropped tail lazily on the first turn, but it retired EVERY
+                    // untagged row, destroying the inherited prefix too (#7658 T2's
+                    // child-texts=[message-6] on master). Retiring just the tail is NOT
+                    // a blunt "rid > fork point" range: the fork point is the last PREFIX
+                    // conversation row, while the flow interleaves req/res rows, so a
+                    // mid-history fork's child would also drop the branch row's own res
+                    // (and fork-to-now would drop the parent's last answer). The egress
+                    // tail retirement the fork needs is a #9298 follow-up — the sweep
+                    // (completeLog) covers the UNIFIED leg only; the egress flow's post-
+                    // branch tail is still served to the child until it is folded away.
                 }
             }
             recordPluginSession(request.childConversationId, child.id);
@@ -2202,7 +2155,6 @@ function disabledOptionalToolNote(tool: string, session: Session, config: Config
     const absorbName = effectiveAbsorbConfig(session, config)?.toolName ?? ABSORB_TOOL_NAME;
     if (tool === absorbName) return `${tool} is not enabled on this bili proxy (compress.absorb.enabled is not true) — nothing was absorbed.`;
     if (tool === RULE_TOOL_NAME) return `${tool} is not enabled on this bili proxy (compress.rules.enabled is not true) — nothing was recorded.`;
-    if (!ccrEnabled(session) && tool === retrieveToolName(session)) return `${tool} is not enabled on this bili proxy (compress.ccr.enabled is not true) — nothing was retrieved.`;
     // #5765: block-lifecycle tools — per-session effective config (a manifest
     // served while enabled may outlive a config change).
     if (BLOCK_OP_TOOL_NAMES.has(tool) && effectiveBlockOpsConfig(session, config)?.enabled !== true) {
@@ -2363,10 +2315,9 @@ export async function handlePluginStatus(conversationId: string, res: import("no
             nudge = deps.core.processTurn({
                 messages,
                 state: session.state,
-                config: ccrLoopConfig(session, pluginCfg),
+                config: pluginCfg,
                 tokenCount: statusInputBaseline(session),
                 renderTags: "none",
-                contentStore: contentStoreOf(session),
                 // #3236: screen advertised ranges on the apply class — the raw
                 // history, not this panel's processed view (#2627 split).
                 applyView: mem && mem.original.length > 0 ? mem.original : undefined,
@@ -2395,9 +2346,8 @@ export async function handlePluginStatus(conversationId: string, res: import("no
                 core: deps.core,
                 messages,
                 state: session.state,
-                config: ccrLoopConfig(session, pluginCfg),
+                config: pluginCfg,
                 tokenCount: statusInputBaseline(session),
-                contentStore: contentStoreOf(session),
                 applyView: mem && mem.original.length > 0 ? mem.original : undefined,
                 normalRanges: nudge?.compressibleRanges,
             });
@@ -2424,9 +2374,9 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         // isolates pruned originals on one scale.
         panel = buildStatusPanel({
             version: `billion-context@${PROXY_VERSION}${BUILD_COMMIT && BUILD_COMMIT !== "unknown" ? ` (${BUILD_COMMIT})` : ""} · pack: ${session.meta.activePack ?? "default"}${deps.inlineLane ? " · inline" : ""}${deps.webOrigin ? ` · via ${deps.webOrigin}` : ""}`,
-            // #2671: effective storage mode — legacy/shadow/full, including
-            // the encryption-blocked downgrade. Display-only, from the env the
-            // store actually resolved.
+            // #2671: effective storage mode — shadow/full, or the "legacy"
+            // posture when there is no unified store (persistence disabled /
+            // sidecar closed). Display-only, from the env the store resolved.
             storage: storageStatusLabel(),
             // ⚡ext marker: blocks whose summaries the external summary
             // chain wrote. Display-only set, computed from compressCallId.
@@ -2765,7 +2715,6 @@ export async function handlePluginTool(
     const callId = typeof parsed.toolCallId === "string" ? parsed.toolCallId : `${PLUGIN_FOLD_CALLID_PREFIX}${Date.now().toString(36)}`;
     acquireInFlight(session);
     let result: ProxyToolResult | undefined;
-    let retrievalExport: RetrievalExport | undefined;
     try {
         result = await withSessionLock(session, async () => {
             if (parsed.expectedRevision !== undefined) {
@@ -2794,7 +2743,6 @@ export async function handlePluginTool(
             const before = currentContextObservation(session);
             const creditBefore = session.stats.compressCreditTokens ?? 0;
             const compressBefore = session.lastCompress;
-            const pendingBefore = new Set(session.pendingRetrievals.map((p) => p.ref));
             const toolResult = await executeProxyToolAsync(tool, args, {
                 core: deps.core,
                 // #833: run proxy tools under the session's last resolved Config
@@ -2844,28 +2792,23 @@ export async function handlePluginTool(
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);
-            if (nativeCaller && tool === retrieveToolName(session) && typeof args.ref === "string") {
-                // Preserve the session's export before a same-ref concurrent lookup.
-                const retrieved = applyRetrieve({ store: contentStoreOf(session), ref: args.ref, exportDir: path.join(stateDir(), "retrieve") });
-                if (retrieved.ok && retrieved.toolResultText === toolResult.text) retrievalExport = retrieved.export;
-            }
             const creditDelta = (session.stats.compressCreditTokens ?? 0) - creditBefore;
-            const restoredInjections = session.pendingRetrievals.filter((p) => !pendingBefore.has(p.ref));
-            // The string tool protocol has distinct success headers for whole/derived and range restores.
+            // The string tool protocol has distinct success headers for whole/derived restores.
             const restored = tool === "decompress" && (/^\[Block [^\n]+ content /.test(toolResult.text) || /^\[decompress [^\n]+: restored \d+ item\(s\)/.test(toolResult.text));
             if (before && (creditDelta !== 0 || session.lastCompress !== compressBefore || restored)) {
                 // Credit was already applied to lastInputTokens by the tool; do not net it twice.
-                const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) + restoredInjections.reduce((sum, p) => sum + countMessageTokens(p.injection), 0) : 0;
+                const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) : 0;
                 recordContextObservation(session, Math.max(0, before.tokens - creditDelta) + restoredTokens, "estimate");
             }
             // #8887: a compress on an egress-plane session folds the branch, but the fold must be
             // booked into the flow table HERE — not deferred to the next model turn. The kernel
-            // updates session.state (applyCompression); re-render the folded conversation from the
-            // same dense op-log source the fold ran against, and record it now, atomically with the
-            // eg block ledger. compress produces the D-run (retired cells) + the fresh summary I; U
-            // is never produced by compress — the diff turns an I into a U only when a row's bytes
-            // change. Without this the fold is invisible to the flow until a later turn resends the
-            // folded branch (which an envelope client never does), so the summary never lands.
+            // updates session.state (applyCompression); #9232: the fold's ledger product is a
+            // DELTA computed from the same dense op-log source the fold ran against
+            // (computeFoldDelta — the full view is never rebuilt), landed now, atomically with the
+            // eg block ledger. The delta declares the D-run (retired cells) + the fresh summary I;
+            // U appears only when a row's bytes change. Without this the fold is invisible to the
+            // flow until a later turn resends the folded branch (which an envelope client never
+            // does), so the summary never lands.
             if (session.metadata.egressAuthority === true
                 && (toolResult.outcome === "applied" || toolResult.outcome === "partial")
                 && (toolResult.blocksCreated ?? 0) > 0) {
@@ -2876,53 +2819,142 @@ export async function handlePluginTool(
                     // flow's STRUCTURED rid at source (stampFlowNumbers) — the
                     // kernel attests the fold block from those stamps, no table
                     // and no id parsing.
-                    const foldMessages = foldSrc;
-                    const turn = deps.core.processTurn({
-                        messages: foldMessages,
+                    // #9121: egressOpLogSource already drops legacy acp_turn_sep_*
+                    // rows at the source, so foldSrc is a clean replay.
+                    // #9176: reasoning reclamation rides the fold — enable the kernel's
+                    // reasoning-blank node for THIS compress-time render so the closed-round
+                    // oversized reasoning is reclaimed here (the per-turn pass no longer
+                    // blanks; the incremental arm runs every turn and must not reclaim).
+                    const foldReasoningBlank = session.metadata.reasoningBlank as
+                        | { enabled?: boolean; threshold?: number; tail?: boolean }
+                        | undefined;
+                    // #9235: declare the egress plane on the fold-time kernel render —
+                    // SESSION-derived, not the rollout flag: this branch only runs for
+                    // egressAuthority sessions, and that stamp is set once at first
+                    // record and never re-evaluated, so a rollout flip-off must not
+                    // silently un-gate a committed plane session. Without this the fold
+                    // re-render could still clip (mid-history prefix-cache breaker) and
+                    // book a latch the #8921 U-gate has to exempt. foldSrc is
+                    // stampFlowNumbers-stamped (ledgerSeq on every row, legacy rows
+                    // dropped at source), so the #9029/#8797 tripwires pass by
+                    // construction — pinned in tests/egress-fold-booking-no-truncate.test.ts.
+                    const foldConfig = { ...effectiveConfig(session, deps.config), egressPlaneOn: true };
+                    // #9232: the fold's product is a DELTA, not a view.
+                    // computeFoldDelta runs the same all-phase pipeline the old
+                    // re-render ran and diffs its output against foldSrc in ID
+                    // space; the full view never crosses the boundary, so the
+                    // armed full-duplicate assertion (which inspects a full
+                    // VIEW) has nothing to reject here — and stays armed for
+                    // every view-producing path.
+                    const foldDelta = deps.core.computeFoldDelta({
+                        messages: foldSrc,
                         state: session.state,
-                        config: ccrLoopConfig(session, effectiveConfig(session, deps.config)),
+                        config: foldReasoningBlank !== undefined ? { ...foldConfig, reasoningBlank: foldReasoningBlank } : foldConfig,
                         tokenCount: statusInputBaseline(session),
                         renderTags: "none",
-                        contentStore: contentStoreOf(session),
                     });
-                    session.state = turn.state;
+                    session.state = foldDelta.state;
                     const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
-                    // armed: the booking is guarded by the D-gate, not record-only — an unguarded
-                    // write path defeats the gate's whole purpose (owner ruling 2026-12-19: a write
-                    // path that skips the invariant check is no write path). The booking's op shape
-                    // passes the D-gate's PER-OP exemptions that fire BEFORE any msgid matching: a
-                    // middle D-run with the carrier I inserted exactly where the run retired is
-                    // exempt (b) flanked-by-carrier, and a tail fold is exempt (a) suffix-run. The
-                    // #8804 msgid="" demoted-row concern (h_-root demotion blanks the msgid, and the
-                    // coverage exemption matches by msgid) never reaches those rows here — (a)/(b)
-                    // continue the op before the per-row msgid loop. End-to-end proof: the fork e2e
-                    // suite (T12 + the passing T's) runs armed and stays green.
-                    // No try/catch here: a booking failure (including a genuine D-gate fault) propagates
-                    // to the handler's outer catch and surfaces as a 500. Degrading to the old deferred
-                    // booking would hide a broken receipt behind a warn — the fold is already committed
-                    // in session.state, so the error must be loud, not swallowed (owner ruling
-                    // 2026-12-19, AGENTS.md rule 0).
-                    const foldView = recordEgressTurn({
+                    // #9232: the booking lands the delta through the gated
+                    // append — the armed U-gate (accepted bytes frozen except
+                    // provenance-exempt U) runs UNCHANGED; the view-level
+                    // full-duplicate assertion has no view to inspect and is
+                    // NOT skipped anywhere (it stays armed for every
+                    // view-producing path; #9244's skip-the-assertion approach
+                    // was closed for exactly this reason).
+                    // No try/catch here: a booking failure propagates to the
+                    // handler's outer catch and surfaces as a 500. Degrading
+                    // to the old deferred booking would hide a broken receipt
+                    // behind a warn — the fold is already committed in
+                    // session.state, so the error must be loud, not swallowed
+                    // (owner ruling 2026-12-19, AGENTS.md rule 0).
+                    const foldView = recordEgressFoldDelta({
                         store: foldStore,
                         sessionId: session.id,
-                        prev: undefined,
-                        conversation: turn.messages as unknown as EgressSourceMsg[],
+                        foldSrc,
+                        deletedIds: foldDelta.deletedIds,
+                        inserted: foldDelta.inserted,
+                        updated: foldDelta.updated,
                         systemText,
                         nowMs: Date.now(),
-                        armed: true,
-                        fold: true,
                         blockLedger: egressBlockLedgerFor(session),
-                        // #8921: the fold booking re-renders the conversation through the
-                        // kernel, whose emergency-truncation latch clips old large tool
-                        // outputs — a clipped row's U is server-side rendering, exempt by
-                        // provenance (the latch's rids), never by bytes. Without this the
-                        // armed U-gate 500s on the issue's own reproduction path.
+                        // #8921: a clipped row's U is server-side rendering,
+                        // exempt by provenance (the latch's rids), never by
+                        // bytes. (#9235 gates emergency truncation OFF on the
+                        // egress plane, so this set is usually empty — the
+                        // exemption machinery stays for the latch's provenance
+                        // contract.)
                         truncatedRids: egressTruncationRids(session.state),
+                        // #9176: the kernel's reasoning-blank node declared
+                        // which reasoning rows it blanked at fold time
+                        // (refs -> rids); the armed U-gate exempts exactly
+                        // those rows' U (fold reclaim provenance), so the
+                        // reclaimed reasoning's bytes change doesn't trip the
+                        // freeze.
+                        reasoningBlankRids: reasoningBlankRidsFromRefs(foldDelta.reasoningBlankRefs),
                     });
                     // #9004: persist the booked carrier rid onto the block so the
                     // kernel stamps it as ledgerSeq on every re-render — the record
                     // leg then binds the carrier by rid, retiring its msgid lookup.
                     syncCarrierRidsFromLedger(session, foldView);
+                    // #9214: a threads session's ledger was just re-anchored by the
+                    // fold — stamp the re-anchor flag so the next threads-continue
+                    // re-CREATEs (re-uploads the folded view) instead of CONTINUEing a
+                    // stale upstream thread. The relay clears it at the CREATE's
+                    // res-done (handoff-response.ts); a failed forward leaves it set.
+                    // #9270: guarded like the anchor write below — on an instance with
+                    // no unified sidecar (persistence disabled, the sidecar closed, or
+                    // a proven-corrupt boot) setSessionExt throws
+                    // through liveShadow() and 500s the WHOLE fold. A failed stamp
+                    // costs the next continue its forced re-CREATE (it falls back to
+                    // the recorded tail / CREATE decision); the fold itself must never
+                    // die on it. Loud log, never silent (rule 0).
+                    try {
+                        getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+                    } catch (reanchorErr) {
+                        deps.log("error", `[${session.id}] [plugin] threads re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next threads-continue decides from the recorded tail instead of a forced re-CREATE`);
+                    }
+                    // #9076: the compress fold retires the ledger row the client's
+                    // incremental anchor points at, and the receipt below is the next
+                    // thing the client sees — so mint a fresh anchor ON the receipt and
+                    // persist it as the issued anchor. This deliberately breaks the
+                    // "an anchor is only ever written by save()" invariant
+                    // (handoff-response.ts): a fold happens mid-turn and the folding
+                    // turn never reaches save(), so without this the client keeps its
+                    // dead anchor and every resend 500s ("anchor rid N is not a res
+                    // row in the egress ledger"). The anchor rides the receipt text
+                    // (render-invisible HTML, "echoed never booked"); the client scans
+                    // tool-result elements for it (envelope-client findLastAnchorIndex).
+                    //
+                    // #9076 review: anchor on the LAST LIVE ledger row (any direction),
+                    // NOT the last RES row. The message that triggered compress is a REQ
+                    // (user) row booked AFTER the last res row; anchoring on the last res
+                    // row cuts the seed below it and the model silently loses the user's
+                    // message. The last live row is always at or after the triggering
+                    // message (that message is live), so it is the safe cut. Re-read the
+                    // view (op_seq ASC) so the anchor is chosen from exactly the rows
+                    // assembleIncrementalView will scan — never from a stale in-memory list.
+                    const postFoldView = foldStore.egressStateView(session.id);
+                    const liveRows = postFoldView.filter((row) => typeof row.rid === "number" && row.rid >= 1);
+                    if (liveRows.length > 0) {
+                        const anchorRid = liveRows[liveRows.length - 1]!.rid as number;
+                        try {
+                            getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, anchorRid);
+                            toolResult.text = `${toolResult.text}\n${renderAnchorTag(anchorRid)}`;
+                        } catch (anchorErr) {
+                            // Mirror save()'s contract (handoff-response.ts): a failed ext
+                            // write suppresses THIS turn's anchor instead of half-committing
+                            // — the client keeps its previous anchor, which stays consistent
+                            // with the persisted ext value. Never silently best-effort
+                            // (AGENTS.md rule 0); the next fold/save re-mints.
+                            deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: ext write failed (${String(anchorErr)})`);
+                        }
+                    } else {
+                        // Degenerate fold retired every numbered row — nothing live to
+                        // anchor. Loud, never silent (rule 0): the client keeps its
+                        // previous anchor; the next fold/save re-mints.
+                        deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: fold left no live ledger row to anchor`);
+                    }
                 }
             }
             return toolResult;
@@ -2941,7 +2973,7 @@ export async function handlePluginTool(
     // (sticky) — the next model request stops injecting the duplicate ephemeral wire
     // tools. Guarded: only flips a session with NO existing agent binding, never
     // overriding a pi/omp/opencode plugin or a launcher-registered agent.
-    if (typeof session.metadata.pluginAgent !== "string" && tool !== retrieveToolName(session)) {
+    if (typeof session.metadata.pluginAgent !== "string") {
         session.metadata.pluginAgent = "mcp";
     }
     markDirty(session);
@@ -2962,7 +2994,6 @@ export async function handlePluginTool(
     if (result.outcome !== undefined) body.outcome = result.outcome;
     if (result.blocksCreated !== undefined) body.blocksCreated = result.blocksCreated;
     body.result = sentResult;
-    if (retrievalExport !== undefined) body.retrievalExport = retrievalExport;
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
 }
@@ -4626,6 +4657,10 @@ export async function pipePluginChatWithStrip(
         // as "upstream read failed" and would send an in-band truncation signal).
         // The top-level handler answers the fault loudly instead.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // #9130 ruling: the full-table-load assertion is a hard fault — rethrow it
+        // before the misattribution branches below, which would read it as "upstream
+        // read failed" and emit an in-band truncation signal over HTTP 200.
+        if (e instanceof EgressFullTableLoadError) throw e;
         // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
         // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
         // rethrow it (same rule as the citation-tag assertion above) so the top-level
@@ -5979,6 +6014,9 @@ export async function pipePluginResponsesWithStrip(
         // #8856 (review P1-1): same rule as the chat pipe — the owner's
         // citation-tag assertion is a hard fault, never an upstream-read failure.
         if (e instanceof EgressInvariantFaultError) throw e;
+        // #9130 ruling: the full-table-load assertion is a hard fault — same rule as
+        // the chat lane, never an in-band "stream error" frame over HTTP 200.
+        if (e instanceof EgressFullTableLoadError) throw e;
         // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is failure",
         // #9061 batch-3): an eg-mode egress recording fault is a hard fault —
         // rethrow it (same rule as the citation-tag assertion above) so the top-level

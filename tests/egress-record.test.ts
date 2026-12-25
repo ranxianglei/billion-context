@@ -24,15 +24,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import {
-    egressAppendTurn,
-    egressFlowWalkBack,
-    egressMaterializeState,
-    egressStateAt,
-    egressStateRead,
-    egressStateView,
-    type EgressOp,
-} from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, egressStateView, type EgressOp } from "../src/storage/egress-state.ts";
 import { EGRESS_SYSTEM_MSGID, buildEgressViewRows, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { egressPlaneGateOn } from "../src/knobs.ts";
@@ -40,7 +32,7 @@ import { egressPlaneGateOn } from "../src/knobs.ts";
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-record-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 interface Harness {
     db: ReturnType<typeof openSqliteDatabase>["db"];
@@ -55,14 +47,7 @@ function open(): Harness {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid, seq) => {
-            const b = db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
-            return Number(b.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 }

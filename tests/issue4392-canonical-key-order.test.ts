@@ -31,7 +31,7 @@ import type { CoreMessage } from "acp-kernel";
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-canonical-order-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 function tmpdir(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

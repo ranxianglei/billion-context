@@ -17,7 +17,7 @@ const cfgPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "notice-reg-cfg-
 process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "notice-reg-dsh-"));
 process.env.XDG_STATE_HOME = stateDir;
 process.env.BILI_CONFIG_FILE = cfgPath;
-// #6547: the global baseline pins BILI_STORAGE_UNIFIED=legacy, but this suite
+// #6547: the global baseline pins BILI_STORAGE_UNIFIED=shadow, but this suite
 // asserts on the NEW default posture (the sqlite-default notice is active
 // only when no storage mode is pinned) — clear the inherited storage knobs,
 // same discipline as tests/sqlite-default-notice.test.ts.

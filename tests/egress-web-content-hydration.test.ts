@@ -50,7 +50,7 @@ function makeSession(sessionId: string, messages: BiliMessage[]): object {
     return {
         id: sessionId,
         meta: { protocol: "anthropic" },
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
         metadata: {} as Record<string, unknown>,
         state,
         createdAt: Date.now(),
@@ -58,7 +58,7 @@ function makeSession(sessionId: string, messages: BiliMessage[]): object {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 
@@ -69,7 +69,7 @@ function persistable(session: object, messages: BiliMessage[]): never {
         lastMessages: messages as never,
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as never;
 }
 
@@ -77,10 +77,7 @@ const FULL_TEXT = "[user]\nm00004 — archived turn body\n\n[user]\nm00005 — a
 
 const SNAPSHOT: EgressBlockSnapshot = {
     tier: 1,
-    startMsgid: "u4",
-    startSeq: 4,
-    endMsgid: "u5",
-    endSeq: 5,
+    coveredRanges: [{ start: 4, end: 5 }],
     supersedesBlockId: null,
     active: true,
     reaped: false,

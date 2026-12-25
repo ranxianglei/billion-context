@@ -25,7 +25,7 @@ import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { imageTokensInRawBody } from "../src/image-tokens.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressFlowWalkBack, egressMaterializeState, egressStateAt, egressStateRead } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurnSafely } from "../src/server/egress-lane-io.ts";
 import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
 import type { WireProtocol } from "../src/util.ts";
@@ -96,15 +96,8 @@ const openStore = () => {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => (db.prepare("SELECT COALESCE(MAX(rid), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid, seq) => {
-            const removed = db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?").run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
-            return Number(removed.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 };
@@ -466,7 +459,7 @@ test("zstd (non-streamable coding): never discards, full off-heap as today", { s
     streamed.dispose();
 });
 
-test("google + prompt_cache_key only: NEVER discards (probe refuses pck-alone; B3#F1)", async () => {
+test("google + prompt_cache_key only: DISCARDS and arms (#9114: pck promotes google identity; probe accepts pck-alone)", async () => {
     const contents = [
         { role: "user", parts: [{ text: "x".repeat(INCR_MIN_BODY_BYTES) }] },
         { role: "model", parts: [{ text: resContent(7, "world") }] },
@@ -474,11 +467,12 @@ test("google + prompt_cache_key only: NEVER discards (probe refuses pck-alone; B
     ];
     const bodyStr = JSON.stringify({ model: "test-model", prompt_cache_key: "sess-google", contents });
     const streamed = await streamOnceReq(chunkedReq(bodyStr, {}), "google");
-    assert.equal(streamed.body.discardedBody, undefined, "google+pck never activates the discard (MAJOR-2)");
-    assert.equal(streamed.residentBytes, streamed.decompressedBytes, "google+pck: full retention");
+    assert.equal(streamed.body.discardedBody, true, "google+pck activates the discard (#9114: identity via pck)");
+    assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "google+pck: resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
     const scan = scanStreamed(streamed);
     const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google", hasIdentity: false }));
-    assert.equal(probe, null, "google+pck-alone probe refusal (unchanged)");
+    assert.ok(probe !== null, "google pck-alone probe arms (#9114: B3#F1 refusal retired)");
+    assert.equal(probe!.hit.anchorRid, 7);
     streamed.dispose();
 });
 

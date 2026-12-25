@@ -1,6 +1,5 @@
 import { activeBlocks, blockById } from "./state.js";
 import { isRenderedSummaryMessage, summaryMessageId } from "./prune.js";
-import { isRetrievedMessage } from "./ccr.js";
 import { BLOCKED_REF, highestUsedIndex, refToIndex } from "./refs.js";
 import type {
   CompressionBlock,
@@ -154,15 +153,10 @@ export function resolveBoundaries(
   const messageIds: string[] = [];
   for (let index = startIndex; index <= endIndex; index++) {
     const message = input.messages[index];
-    // Synthetic summary and retrieval-injection messages are transient view
-    // representations, not compressible content: exclude them so they never
-    // leak into a new block's effectiveMessageIds/directMessageIds.
-    if (
-      message &&
-      !isRenderedSummaryMessage(message) &&
-      !isRetrievedMessage(message)
-    )
-      messageIds.push(message.id);
+    // Synthetic summary messages are transient view representations, not
+    // compressible content: exclude them so they never leak into a new
+    // block's effectiveMessageIds/directMessageIds.
+    if (message && !isRenderedSummaryMessage(message)) messageIds.push(message.id);
   }
 
   const boundaryKind: BoundaryKind =
@@ -424,7 +418,7 @@ function inheritedContentIds(
 
 // Ref numbers are assigned in session order and never recycled, so the visible
 // list is an order-preserving subsequence: nearest-by-ref-number ==
-// nearest-by-position. Synthetic summary/retrieved messages carry no ref and
+// nearest-by-position. Synthetic summary messages carry no ref and
 // protected ones hold BLOCKED_REF, so both are skipped here. Returns the
 // anchor's stored ref text as well: the phantom-frontier clamp needs it to
 // record the effective endpoint instead of the phantom request.

@@ -80,7 +80,9 @@ test("inspectProtocolHeaders rejects every legacy x-bili transport carrier", () 
     // Each of these is a superseded transport / id channel, not the envelope.
     // (The x-bili-pf-* watermark family was re-allowlisted — it is a live
     // feature-gated path consumed by src/server/fastpath.ts, see the pf/zcode
-    // tolerance test below — so it is no longer a rejected carrier.)
+    // tolerance test below — so it is no longer a rejected carrier. Same for
+    // x-bili-turn-id, deliberately walked INTO the prefix allowlist in
+    // 7c8cc0e36 — pinned by the flip assertion below.)
     const carriers = [
         "x-bili-msg-ids",
         "x-bili-plugin-turn",
@@ -97,14 +99,17 @@ test("inspectProtocolHeaders rejects every legacy x-bili transport carrier", () 
             `${carrier} alone must be flagged`,
         );
     }
+    // 7c8cc0e36 pinned the flip: x-bili-turn-id (the #5658 incremental-lane
+    // turn correlation id, stripped at egress) is tolerated, not rejected.
+    assert.deepEqual(inspectProtocolHeaders({ "x-bili-turn-id": "5" }), []);
 });
 
 test("inspectProtocolHeaders is case-insensitive and surfaces every offender", () => {
     // Header names are case-insensitive on the wire; the guard lowercases them.
     // A legacy carrier in any casing is still flagged under its lowercased name.
     assert.deepEqual(
-        inspectProtocolHeaders({ "X-Bili-Msg-Ids": "a", Accept: "*/*", "X-Bili-Plugin-Turn": "b" }),
-        ["x-bili-msg-ids", "x-bili-plugin-turn"],
+        inspectProtocolHeaders({ "X-Bili-Msg-Ids": "a", Accept: "*/*", "X-Bili-Turn-Id": "b" }),
+        ["x-bili-msg-ids"],
     );
 });
 
@@ -142,7 +147,6 @@ test("allowlist keeps the consumed identity + plugin surfaces", () => {
         "x-bili-plugin-conversation",
         "x-bili-plugin-agent",
         "x-bili-host-recovery-owner",
-        "x-bili-turn-id",
         "x-session-id",
         "x-session-affinity",
         "x-opencode-session",
@@ -156,6 +160,27 @@ test("allowlist keeps the consumed identity + plugin surfaces", () => {
     for (const h of mustKeep) {
         assert.ok(PROTOCOL_HEADER_ALLOWLIST.has(h), `${h} must stay allowlisted`);
     }
+});
+
+test("inspectProtocolHeaders tolerates the dsh llm-adapter declaration headers", () => {
+    // The real header surface of a dsh compaction call through bili's native
+    // relay: the adapter's own x-deepseek-harness-* declarations ride under the
+    // bili plugin stamps. Rejecting them 400'd EVERY dsh request under
+    // egress-on (the dsh e2e lanes run egress OFF, so CI never saw it).
+    const rejected = inspectProtocolHeaders({
+        "content-type": "application/json",
+        "x-bili-plugin": "dsh",
+        "x-bili-plugin-conversation": "ses_dsh1",
+        "x-bili-plugin-purpose": "compaction",
+        "x-deepseek-harness-session-id": "session-3",
+        "x-deepseek-harness-compact": "1",
+    });
+    assert.deepEqual(rejected, [], "a real dsh compaction call's header surface is on-protocol");
+});
+
+test("allowlist keeps the dsh llm-adapter declaration headers", () => {
+    assert.ok(PROTOCOL_HEADER_ALLOWLIST.has("x-deepseek-harness-compact"), "the declared-compaction signal");
+    assert.ok(PROTOCOL_HEADER_ALLOWLIST.has("x-deepseek-harness-session-id"), "stamped on every dsh call (not consumed for identity, audit #8310)");
 });
 
 test("inspectProtocolHeaders tolerates auto-attached client-runtime families", () => {
@@ -179,18 +204,18 @@ test("inspectProtocolHeaders tolerates auto-attached client-runtime families", (
 
 test("inspectProtocolHeaders prefix tolerance does not widen the allowlist", () => {
     // Negative direction of #3617: the prefix tolerance is exactly the runtime
-    // families — a legacy turn carrier, an unrelated unknown header, and a header
-    // that merely CONTAINS a family name but does not START with it all still
-    // fail loudly.
+    // families — an unrelated unknown header, and a header that merely CONTAINS
+    // a family name but does not START with it, still fail loudly.
+    // (x-bili-turn-id itself was deliberately allowlisted in 7c8cc0e36 — the
+    // carrier test above pins that flip; it is no longer a rejected name.)
     assert.deepEqual(
         inspectProtocolHeaders({
             "sec-fetch-mode": "cors",
             "x-stainless-arch": "arm64",
-            "x-bili-plugin-turn": "5",
             "xsec-fetch-mode": "evil",
             "x-random-thing": "r",
         }),
-        ["x-bili-plugin-turn", "x-random-thing", "xsec-fetch-mode"],
+        ["x-random-thing", "xsec-fetch-mode"],
     );
 });
 

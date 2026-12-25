@@ -16,17 +16,16 @@ function session(id: string, model?: string): Session {
   return {id, meta:{protocol:'anthropic',upstreamOrigin:'http://synthetic.invalid'},
     stats:{requests:3,tokensSaved:0,inputTokens:10,cachedTokens:0,outputTokens:5,
       cacheSamples:0,lastInputTokens:10,contextTokens:1000,compressCreditTokens:0,
-      retrieveCalls:0,retrieveHits:0,retrieveMisses:0,storedBytes:0,storeBytesSaved:0,rangeRestores:0,
       calibratedEstimate:0.8,calibratedEstimateOrigin:'http://synthetic.invalid',
       calibratedEstimateModel:model,
       // #5952: the seeded factor is text-only evidence, so it may decide.
       calibratedEstimateProvenance:CALIBRATION_PROVENANCE_TEXT_ONLY,
       calibrationRing:{origin:'http://synthetic.invalid',...(model === undefined ? {} : {model}),values:[0.8,0.8]}},
     metadata:{},createdAt:1700000000000,lastSeen:1700000001000,state:createInitialState(),
-    blockContents:new Map(),inFlight:0,persisted:false,pendingRetrievals:[]};
+    blockContents:new Map(),inFlight:0,persisted:false};
 }
 
-for (const mode of ['legacy','full']) {
+for (const mode of ['shadow','full']) {
   for (const model of ['synthetic-model-a', undefined]) {
     test(`calibration provenance survives ${mode} cold load (${model ?? 'legacy unknown model'})`, async () => {
       process.env.BILI_STORAGE_UNIFIED = mode;
@@ -53,7 +52,7 @@ for (const mode of ['legacy','full']) {
 
 for (const invalid of [123,'   ',{},null]) {
   test(`invalid persisted model provenance is rejected (${JSON.stringify(invalid)})`, async () => {
-    process.env.BILI_STORAGE_UNIFIED = 'legacy';
+    process.env.BILI_STORAGE_UNIFIED = 'shadow';
     const dir = mkdtempSync(path.join(tmpdir(),'bili-calibration-invalid-model-'));
     const original = session('invalid-provenance','synthetic-model-a');
     let store = new SessionStore({dir,enabled:true,debounceMs:1});

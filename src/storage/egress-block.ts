@@ -28,7 +28,7 @@
  * design was rejected because it broke egress_flow's density invariant: a
  * fold's block rows were written AFTER the same turn's message rows, so the
  * next message append started two op_seqs past the last flow row and
- * applyOps' `op_seq === prevSeq + 1` check threw on every subsequent read).
+ * the flow density check (`op_seq === prevSeq + 1`) threw on every subsequent read).
  *   - The block tables number THEMSELVES: egress_block_flow.op_seq is dense
  *     within its own table (1,2,3,…), issued from MAX(egress_block_flow)+1.
  *     What the block table does internally (compress, transform, renumber)
@@ -55,9 +55,9 @@
  *                                          terminal-U is now a D row, and the
  *                                          state replica deletes its row)
  *
- * Every I/U/D row ALSO carries kstate_json — the bounded kstate residual
- * snapshot (D4) at write time. Replay takes the last sidecar with
- * op_seq <= wm (else the caller uses a fresh default).
+ * Block rows carry NO kstate residual — the block tables are pure history
+ * (snapshots only). The bounded kernel constants live in the sessions table's
+ * session_ext (key "kstate:constants"), written once at fold time (#9151).
  *
  * Any duplicate I, U with a missing target, or D with a missing target is a
  * HARD ERROR (EgressBlockCorruptError) — the caller propagates it loudly
@@ -66,26 +66,59 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { egressMaterializeState, egressStateAt, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
-import { egressUsageForkCopy, egressUsageForkCopyPrefix } from "./egress-usage.js";
-import type { CompressionState, CompressionBlock } from "acp-kernel";
+import { egressUsageForkCopy } from "./egress-usage.js";
+import { coveredRangesOf } from "acp-kernel";
+import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kernel";
 
-/**
- * The bounded kstate residual (D4): the CompressionState fields that are NOT
- * derivable from the egress message flow + block flow. These ride on every
- * I/U/B row as `kstate_json` so a fork/rollback reconstructs the full kstate
- * from (message flow → messageRefs/tokenSnapshot/tsStamps) + (block flow →
- * blocks) + (this sidecar → the residual). `lastPassIds` is deliberately
- * EXCLUDED — it is a self-heal field (one pass of 0.0.95 semantics on a
- * restart, then rewritten) and was 652.5KB of the measured 674KB kstate_json.
- * The residual is <2KB in practice (latches/records are small and bounded).
- */
-export const KSTATE_RESIDUAL_FIELDS = [
-    "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "nudge",
-    "stats", "terminalStreak", "nextRuleId", "deadRefs", "sweptOrphanCallIds",
-    "renderDeferredRefs", "refLedgerAligned", "timestampsHighWaterRefSeq",
+/** #9151: the small, bounded CONSTANTS that survive an egress-on restart.
+ *  They ride the `session_ext` KV store (one row per session) instead of the
+ *  block-table sidecar, so the block tables stay pure history. refLedgerAligned
+ *  is here (not retired) per review M2: it is a one-shot boolean latch that
+ *  kernel contract #4797 (refs.ts) requires to survive — clearing it re-arms
+ *  restampRefsToLedger on every restart. */
+export const KSTATE_CONSTANTS_KEY = "kstate:constants";
+export const KSTATE_SESSION_CONSTANTS = [
+    "nudge", "stats", "terminalStreak", "nextRuleId", "timestampsHighWaterRefSeq",
+    "refLedgerAligned",
 ] as const;
+
+/** #9151: the retired sets dropped from egress-on persistence. On an egress-on
+ *  session these are either force-disabled features (absorbed, rules) or
+ *  structurally empty (the rest); the cold rebuild clears any stale value so a
+ *  retired field can never resurrect. None is fused (throws if the live kernel
+ *  populates it): the persistent flow ops already durably record the underlying
+ *  behavior — an emergency-truncation clip becomes a U op on the same rid, an
+ *  orphan-sweep becomes a D op — so the in-memory fields are transient and a
+ *  throw would only fault healthy egress-on turns. */
+export const KSTATE_RETIRED_FIELDS = [
+    "viewLatches", "emergencyTruncateLatch", "absorbed", "rules", "deadRefs",
+    "sweptOrphanCallIds", "renderDeferredRefs",
+] as const;
+
+/** #9151: serialize the bounded constants (from the in-memory kernel state)
+ *  for the `session_ext` KV row. Only defined fields are written. */
+export function serializeKstateConstants(state: CompressionState): Record<string, unknown> {
+    const constants: Record<string, unknown> = {};
+    for (const field of KSTATE_SESSION_CONSTANTS) {
+        const value = (state as unknown as Record<string, unknown>)[field];
+        if (value !== undefined) constants[field] = value;
+    }
+    return constants;
+}
+
+/** #9151 follow-up (owner ruling): the block tables KEEP a `kstate_json`
+ *  column as a WRITE-ONLY historical snapshot. serializeKstateResidual
+ *  captures the full kernel residual (the bounded constants + the retired
+ *  growth sets) at each fold, so a past session state can be reconstructed
+ *  from the block log ("还原历史上的一个状态"). The cold rebuild does NOT
+ *  read it (constants come from `session_ext`, retired fields stay cleared) —
+ *  it is pure history for future inspection / restore tooling. */
+const KSTATE_RESIDUAL_FIELDS: readonly string[] = [
+    ...KSTATE_SESSION_CONSTANTS,
+    ...KSTATE_RETIRED_FIELDS,
+];
 
 export function serializeKstateResidual(state: CompressionState): string {
     const residual: Record<string, unknown> = {};
@@ -96,44 +129,53 @@ export function serializeKstateResidual(state: CompressionState): string {
     return JSON.stringify(residual);
 }
 
-/** Serialize the kstate residual from the persisted `kstateJson` (the
- *  SessionRow's serialized kernel-state fields, EXCLUDING
- *  blocks/messageRefs/deadRefs/nextBlockId/nextRunId which come from
- *  dedicated tables). `deadRefs` is not in kstateJson (it has its own table),
- *  so it is skipped here — the sidecar carries the 12 in-kstateJson residual
- *  fields. Used by the block recorder (store.ts ingest) which only has the
- *  SessionRow, not the in-memory CompressionState. */
-export function serializeKstateResidualFromKstateJson(kstateJson: string): string {
-    // #9072-A7: an EMPTY column is a legitimate "no kstate" (residual "{}"); a
-    // non-empty UNPARSEABLE column is corruption — silently writing "{}" drops
-    // the kstate residual and the next cold rebuild synthesizes it from the
-    // flow (wrong token accounting). Fail loud on corruption only.
-    if (kstateJson.trim().length === 0) return "{}";
+/** #9151: extract the bounded constants from a persisted `kstateJson` string
+ *  (the SessionRow path — the store.ts block recorder there only has the
+ *  SessionRow, not the in-memory CompressionState). Corrupt non-empty JSON
+ *  fails loud (#9072-A7 discipline). */
+export function extractKstateConstants(kstateJson: string): Record<string, unknown> {
+    if (kstateJson.trim().length === 0) return {};
     let parsed: unknown;
     try {
         parsed = JSON.parse(kstateJson);
     } catch (err) {
         throw new Error(
-            `[egress-block] corrupt kstate_json: ${err instanceof Error ? err.message : String(err)} (#9072-A7: refusing to silently residualize to {})`,
+            `[egress-block] corrupt kstate_json: ${err instanceof Error ? err.message : String(err)} (#9072-A7: refusing to silently drop the constants)`,
         );
     }
-    // #9072-A7: a non-object JSON (null / array / number / string) parses but
-    // is not a residual map — reading fields off it would be a TypeError or
-    // silently yield {}. Require a real object.
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
         throw new Error(
-            `[egress-block] corrupt kstate_json: not a JSON object (#9072-A7: refusing to silently residualize to {})`,
+            `[egress-block] corrupt kstate_json: not a JSON object (#9072-A7: refusing to silently drop the constants)`,
         );
     }
     const kstate = parsed as Record<string, unknown>;
-    const residual: Record<string, unknown> = {};
-    for (const field of KSTATE_RESIDUAL_FIELDS) {
-        if (field === "deadRefs") continue; // not in kstateJson (dedicated table)
+    const constants: Record<string, unknown> = {};
+    for (const field of KSTATE_SESSION_CONSTANTS) {
         const value = kstate[field];
-        if (value !== undefined) residual[field] = value;
+        if (value !== undefined) constants[field] = value;
     }
-    return JSON.stringify(residual);
+    return constants;
 }
+
+/** #9151: parse the constants back out of a `session_ext` value at cold load.
+ *  A missing/empty value yields {} (the caller falls back to the stored
+ *  kstate column / defaults); a present non-object is corruption → fail loud. */
+export function parseKstateConstants(value: unknown): Record<string, unknown> {
+    if (value === undefined || value === null) return {};
+    if (typeof value !== "object" || Array.isArray(value)) {
+        throw new Error(
+            `[egress-block] corrupt session_ext ${KSTATE_CONSTANTS_KEY}: not a JSON object (#9151: refusing to silently ignore the constants)`,
+        );
+    }
+    const parsed = value as Record<string, unknown>;
+    const constants: Record<string, unknown> = {};
+    for (const field of KSTATE_SESSION_CONSTANTS) {
+        const v = parsed[field];
+        if (v !== undefined) constants[field] = v;
+    }
+    return constants;
+}
+
 
 /** The in-memory kernel block set + its contents — the inputs the
  *  egress-on block recorder needs (PR #7664 A). Structurally typed so the
@@ -146,19 +188,21 @@ export type EgressBlockLedgerInput = {
 /** #7664 (PR-A): build the block set for the ledger from the IN-MEMORY
  *  kernel state — the unified-leg recorder's twin (store.ts ingest builds
  *  the same snapshots from its incoming rows). Coordinates are the
- *  kernel's OWN proof of a fold's coverage — CompressionBlock.startSeq /
- *  endSeq, recorded ONLY when the fold could prove the claim exact (every
+ *  kernel's OWN proof of a fold's coverage — CompressionBlock.coveredRanges
+ *  (#9120: MULTIPLE rid(seq) intervals per fold — a protected message or a
+ *  host-deleted stretch inside the fold range stays a HOLE, never a
+ *  swallowed span), recorded ONLY when the fold could prove the claim exact (every
  *  direct folded message carried a ledgerSeq; kernel compress.ts). #9052
  *  reads those structured fields directly: no id parsing, no view index.
  *  The old msgid-keyed index (msgid + bytes-id fallback + pre-turn
  *  retired-view union — #8098/#8242/audit-F8 history) is gone with it. A
- *  block the kernel did NOT prove (startSeq/endSeq absent — an unattested
- *  fold) keeps the 0/0 "unknown bounds" shape (ingest uses it for
- *  unresolvable coverage; the msgids remain the self-contained keys —
- *  ruling 7439-2). Seqs are best-effort evidence on the egress clock.
+ *  block the kernel did NOT prove (no coveredRanges — an unattested fold)
+ *  keeps the empty-ranges "unknown coverage" shape (ingest uses it for
+ *  unresolvable coverage; the message ids remain the self-contained keys —
+ *  ruling 7439-2). Ranges are best-effort evidence on the egress clock.
  *  2026-12-04 (#8242, owner ruling: coords computed ONCE at birth): when
  *  `prev` (the materialized block table) holds the block and it is not
- *  reaped, its four coord fields are CARRIED FORWARD from storage — the
+ *  reaped, its coveredRanges are CARRIED FORWARD from storage — the
  *  resolution does not run for it. A block's covered rids are one-shot:
  *  the first turn after a fold they D-retire, and re-deriving every turn
  *  would emit a spurious U per turn and write the collapsed value back —
@@ -195,37 +239,27 @@ export function buildEgressBlockSnapshots(
             full = b.summary === undefined ? { count: 0 } : { text: b.summary, count: 0 };
             one = null;
         }
-        let startMsgid: string | null = null;
-        let endMsgid: string | null = null;
-        let startSeq = 0;
-        let endSeq = 0;
+        // #9120: coverage is the kernel's OWN proof — multiple rid(seq)
+        // intervals (coveredRangesOf reads CompressionBlock.coveredRanges and
+        // keeps a compat shim for pre-#9120 persisted states). A hole inside
+        // the fold range stays a hole: the intervals are exact, never a
+        // min/max span. The msgid coords (startMsgid/endMsgid) are retired
+        // with them — the rid IS the address on this plane (#9013).
+        let coveredRanges: CoverageRange[];
         if (carried !== undefined && !carried.reaped) {
             // #8242: coords are a birth fact — carry the stored ones forward,
             // never re-resolve against the (shrinking) views.
-            startMsgid = carried.startMsgid;
-            startSeq = carried.startSeq;
-            endMsgid = carried.endMsgid;
-            endSeq = carried.endSeq;
+            coveredRanges = carried.coveredRanges;
         } else {
-            // #9052: the seqs are the kernel's OWN proof of the fold's
-            // coverage (CompressionBlock.startSeq/endSeq — recorded ONLY
-            // when every direct folded message carried a ledgerSeq), read
-            // as structured fields. No id parsing, no view. A block the
-            // kernel did not prove keeps the 0/0 unknown-bounds shape (the
-            // msgids remain the self-contained keys — ruling 7439-2).
-            for (const id of b.effectiveMessageIds) {
-                if (startMsgid === null) startMsgid = id;
-                endMsgid = id;
-            }
-            startSeq = typeof b.startSeq === "number" ? b.startSeq : 0;
-            endSeq = typeof b.endSeq === "number" ? b.endSeq : 0;
+            // #9052/#9120: structured kernel proof, no id parsing, no view.
+            // A block the kernel did not prove carries NO ranges (empty =
+            // unknown bounds; the effectiveMessageIds remain the self-
+            // contained identity — ruling 7439-2).
+            coveredRanges = coveredRangesOf(b);
         }
         out.set(b.blockId, {
             tier: b.tier,
-            startMsgid,
-            startSeq,
-            endMsgid,
-            endSeq,
+            coveredRanges,
             supersedesBlockId: null,
             active: b.active,
             reaped: false,
@@ -252,14 +286,15 @@ export function buildEgressBlockSnapshots(
     return out;
 }
 
-/** #7658 PR-B: the egress-on LOAD REBUILD overlay. Returns only the fields
+/** #7658 PR-B / #9151: the egress-on LOAD REBUILD overlay. Returns the fields
  *  the op log can reconstruct — the caller Object.assigns the result onto the
- *  stored state, so every field NOT covered here keeps its stored value (the
- *  stored column remains the fallback of last resort; a failed REPLAY never
- *  reaches here — the caller catches and keeps the stored state verbatim):
- *  - the kstate residual sidecar from the LAST block-ledger row at/before the
- *    watermark (only the fields the sidecar actually carries — a corrupt or
- *    absent sidecar keeps the stored fields);
+ *  stored state, so every field NOT covered here keeps its stored value (a
+ *  failed REPLAY never reaches here — the caller catches and keeps the stored
+ *  state verbatim):
+ *  - the retired growth sets (KSTATE_RETIRED_FIELDS) are CLEARED to
+ *    undefined (#9151): the block-table sidecar is pure history and is no
+ *    longer read, so a retired field can never resurrect from a stale frozen
+ *    kstate column / state_fields value;
  *  - state.blocks from the ledger replay (the self-contained snapshots incl.
  *    the PR-B rebuild fields; pre-PR-B rows rebuild with empty coverage —
  *    inert but present, same as the #3573 no-persisted-blocks shape);
@@ -267,43 +302,29 @@ export function buildEgressBlockSnapshots(
  *    kernel raw id, row.ref the padded ref; num 0 = not numbered yet);
  *  - tsStamps from the flow rows' first-observed ts (#7577 D3, the same
  *    derivation as store.egressTsStamps).
- *  lastPassIds is deliberately NOT rebuilt — it is a self-heal field
- *  (excluded from the sidecar by design; one 0.95-semantics pass on restart
- *  rewrites it). */
+ *  The bounded CONSTANTS (KSTATE_SESSION_CONSTANTS) are NOT touched here —
+ *  they ride session_ext and are applied by the caller after this overlay.
+ *  lastPassIds is deliberately
+ *  NOT rebuilt — it is a self-heal field (one 0.95-semantics pass on restart
+ *  rewrites it). The block-table `kstate_json` sidecar is a WRITE-ONLY
+ *  historical snapshot (#9151 follow-up owner ruling): this rebuild NEVER
+ *  reads it — constants ride session_ext, retired fields stay cleared. */
 export function rebuildEgressKstateOverlay(
-    blockReplay: { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null },
+    blocks: Map<string, EgressBlockSnapshot>,
     view: readonly EgressViewRow[],
 ): Record<string, unknown> {
     const out: Record<string, unknown> = {};
-    if (blockReplay.kstate !== null) {
-        // #9072-A8: an empty sidecar is a legitimate "no kstate residual"
-        // (restore nothing); a non-empty UNPARSEABLE sidecar is corruption —
-        // silently keeping the stored (possibly stale) kstate lets a restart
-        // serve the wrong token accounting. Fail loud.
-        if (blockReplay.kstate.trim().length > 0) {
-            let parsed: unknown;
-            try {
-                parsed = JSON.parse(blockReplay.kstate);
-            } catch (err) {
-                throw new Error(
-                    `[egress-block] corrupt kstate sidecar: ${err instanceof Error ? err.message : String(err)} (#9072-A8: refusing to keep a stale kstate on corruption)`,
-                );
-            }
-            // #9072-A8: a non-object JSON sidecar (null / array / number /
-            // string) parses but is not a residual map — require a real object.
-            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-                throw new Error(
-                    `[egress-block] corrupt kstate sidecar: not a JSON object (#9072-A8: refusing to keep a stale kstate on corruption)`,
-                );
-            }
-            const sidecar = parsed as Record<string, unknown>;
-            for (const field of KSTATE_RESIDUAL_FIELDS) {
-                if (sidecar[field] !== undefined) out[field] = sidecar[field];
-            }
-        }
+    // #9151 follow-up: the block-table kstate_json column is WRITE-ONLY
+    // (a historical snapshot for future restore tooling); this rebuild does
+    // NOT read it. The retired growth sets are CLEARED here (never restored;
+    // a resurrected growth set is a cache-breaking bug, owner ruling). The
+    // bounded CONSTANTS ride session_ext, applied by the caller AFTER this
+    // overlay.
+    for (const field of KSTATE_RETIRED_FIELDS) {
+        out[field] = undefined;
     }
-    if (blockReplay.blocks.size > 0) {
-        out["blocks"] = [...blockReplay.blocks.entries()].map(([blockId, s]) => {
+    if (blocks.size > 0) {
+        out["blocks"] = [...blocks.entries()].map(([blockId, s]) => {
             // #8312 (B2, owner-approved): new rows carry the kernel
             // CompressionBlock VERBATIM — the rebuild is the identity map, so
             // no behavioral field drifts across a restart. compressCallId
@@ -321,6 +342,11 @@ export function rebuildEgressKstateOverlay(
                 runId: s.runId ?? "",
                 tier: s.tier,
                 topic: undefined,
+                // #9120: pre-#8312 rows rebuild their coverage from the
+                // payload's ranges (the parseSnapshot shim lifts the retired
+                // single startSeq/endSeq interval when present; 0/0 or absent
+                // reads as [] — the field is ALWAYS present, [] = unproven).
+                coveredRanges: s.coveredRanges,
                 summary: s.summaryText ?? "",
                 directMessageIds: s.directMessageIds ?? [],
                 effectiveMessageIds: s.effectiveMessageIds ?? [],
@@ -451,10 +477,14 @@ export class EgressBlockCorruptError extends Error {
  *  (D2: zero content-CAS refs — replay/fork need nothing but this log). */
 export interface EgressBlockSnapshot {
     tier: number;
-    startMsgid: string | null;
-    startSeq: number;
-    endMsgid: string | null;
-    endSeq: number;
+    /** #9120: the block's coverage as MULTIPLE rid(seq) intervals — one
+     *  compression call can cover several disjoint segments (a protected or
+     *  host-deleted stretch inside the fold range is a HOLE, never swallowed
+     *  by a min/max span). Canonical form: sorted, adjacent/overlapping
+     *  merged. Empty = the kernel proved nothing (unknown bounds). Retired
+     *  with the msgid coords: startMsgid/endMsgid/startSeq/endSeq are gone
+     *  (#9120, msgid retired as identity by #9013). */
+    coveredRanges: CoverageRange[];
     supersedesBlockId: string | null;
     active: boolean;
     reaped: boolean;
@@ -507,17 +537,6 @@ interface EgressBlockDeleteOp {
 }
 export type EgressBlockOp = EgressBlockInsertOp | EgressBlockUpdateOp | EgressBlockDeleteOp;
 
-type EgressBlockRowType = "I" | "U" | "D";
-
-interface EgressBlockRow {
-    op_seq: number;
-    flow_op_seq: number;
-    row_type: EgressBlockRowType;
-    block_id: string | null;
-    payload: string;
-    kstate_json: string | null;
-}
-
 interface EgressBlockStateRow {
     pos: number;
     op_seq: number;
@@ -530,6 +549,7 @@ const INSERT_BLOCK_STATE = `INSERT INTO egress_block_state (session_id, block_id
 const UPDATE_BLOCK_STATE = `UPDATE egress_block_state SET op_seq = ?, flow_op_seq = ?, payload = ?, kstate_json = ?, created_at = ? WHERE session_id = ? AND block_id = ?`;
 const DELETE_BLOCK_STATE = `DELETE FROM egress_block_state WHERE session_id = ? AND block_id = ?`;
 const INSERT_BLOCK_FLOW = `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+
 
 /** The block table's OWN next op_seq: dense within egress_block_flow
  *  (dual-clock ruling — the flow number pool is NOT consulted). Must be read
@@ -558,10 +578,7 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean {
     return a.tier === b.tier
-        && a.startMsgid === b.startMsgid
-        && a.startSeq === b.startSeq
-        && a.endMsgid === b.endMsgid
-        && a.endSeq === b.endSeq
+        && sameJson(a.coveredRanges, b.coveredRanges)
         && a.supersedesBlockId === b.supersedesBlockId
         && a.active === b.active
         && a.reaped === b.reaped
@@ -608,12 +625,29 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
     if (typeof p.tier !== "number" || typeof p.active !== "boolean" || typeof p.reaped !== "boolean" || typeof p.full !== "string") {
         throw new EgressBlockCorruptError(sessionId, `malformed snapshot at op_seq=${opSeq}`);
     }
+    // #9120: coverage reads as multiple rid(seq) intervals. Pre-#9120 rows
+    // carry the retired single startSeq/endSeq interval (or the 0/0 unknown
+    // shape) — the shim lifts them to a one-element ranges array; a 0/0 row
+    // reads as [] (unknown bounds, same meaning as before). The msgid coords
+    // (startMsgid/endMsgid) are ignored on read — retired, not migrated
+    // (pre-GA tables are drop-rebuilt).
+    let coveredRanges: CoverageRange[] = [];
+    if (Array.isArray(p.coveredRanges)) {
+        coveredRanges = (p.coveredRanges as unknown[])
+            .filter((r): r is CoverageRange =>
+                typeof r === "object" && r !== null
+                && typeof (r as CoverageRange).start === "number"
+                && typeof (r as CoverageRange).end === "number"
+                && (r as CoverageRange).start >= 0
+                && (r as CoverageRange).end >= (r as CoverageRange).start)
+            .map((r) => ({ start: r.start, end: r.end }));
+    } else if (typeof p.startSeq === "number" && typeof p.endSeq === "number"
+        && p.startSeq >= 1 && p.endSeq >= p.startSeq) {
+        coveredRanges = [{ start: p.startSeq, end: p.endSeq }];
+    }
     return {
         tier: p.tier,
-        startMsgid: typeof p.startMsgid === "string" ? p.startMsgid : null,
-        startSeq: typeof p.startSeq === "number" ? p.startSeq : 0,
-        endMsgid: typeof p.endMsgid === "string" ? p.endMsgid : null,
-        endSeq: typeof p.endSeq === "number" ? p.endSeq : 0,
+        coveredRanges,
         supersedesBlockId: typeof p.supersedesBlockId === "string" ? p.supersedesBlockId : null,
         active: p.active,
         reaped: p.reaped,
@@ -797,151 +831,58 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
     return blocks;
 }
 
-/** Replay the FLOW table up to (and including) op_seq x — the fork/rollback
- *  reconstruction (full history from 1 — there is no base row to start
- *  from). I/U rows set the block's snapshot; a D row removes it (its payload
- *  is the terminal snapshot, kept in the flow for the record). Returns the
- *  LIVE block set AND the kstate sidecar from the last row (I/U/D) with
- *  op_seq <= x (null = no sidecar yet — the caller uses a fresh default).
- *  Throws like egressBlockView. */
-export function egressBlockReplay(
-    db: SqliteDatabase,
-    sessionId: string,
-    x: number,
-): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
-    const rows = db
-        .prepare(
-            "SELECT op_seq, flow_op_seq, row_type, block_id, payload, kstate_json FROM egress_block_flow WHERE session_id = ? AND op_seq <= ? ORDER BY op_seq ASC",
-        )
-        .all(sessionId, x) as unknown as EgressBlockRow[];
-    const blocks = new Map<string, EgressBlockSnapshot>();
-    let kstate: string | null = null;
-    let prevSeq = 0;
-    for (const row of rows) {
-        // Dual clocks: the block table numbers itself — its own op_seq must
-        // be dense (1,2,3,…). A gap means a missing row (corruption); unlike
-        // the flow table (whose rows can legally be truncated by compaction
-        // bases), the block flow is append-only with no row deletion, so the
-        // prefix is always complete. A point-forked child inherits a prefix
-        // (watermarks are non-decreasing, so flow_op_seq <= X is a prefix),
-        // hence dense too.
-        if (row.op_seq !== prevSeq + 1) {
-            throw new EgressBlockCorruptError(sessionId, `op_seq jumps from ${prevSeq} to ${row.op_seq}`);
-        }
-        prevSeq = row.op_seq;
-        if (row.kstate_json !== null) kstate = row.kstate_json;
-        if (row.row_type === "I") {
-            if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `insert at op_seq=${row.op_seq} has no block_id`);
-            if (blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `duplicate block ${row.block_id} at op_seq=${row.op_seq}`);
-            blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
-        } else if (row.row_type === "U") {
-            if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `update at op_seq=${row.op_seq} has no block_id`);
-            if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `update target ${row.block_id} missing at op_seq=${row.op_seq}`);
-            blocks.set(row.block_id, parseSnapshot(sessionId, row.op_seq, row.payload));
-        } else if (row.row_type === "D") {
-            if (typeof row.block_id !== "string") throw new EgressBlockCorruptError(sessionId, `delete at op_seq=${row.op_seq} has no block_id`);
-            if (!blocks.has(row.block_id)) throw new EgressBlockCorruptError(sessionId, `delete target ${row.block_id} missing at op_seq=${row.op_seq}`);
-            blocks.delete(row.block_id);
-        } else {
-            throw new EgressBlockCorruptError(sessionId, `unknown row_type ${String(row.row_type)} at op_seq=${row.op_seq}`);
-        }
-    }
-    return { blocks, kstate };
-}
-
-/** Point fork (#7577 D5, dual-clock ruling): wm is a FLOW watermark
- *  (egress_flow's op_seq space). Copy the parent's egress op logs with
- *  op_seq <= wm and the block op logs with flow_op_seq <= wm (the pointer
- *  column — block rows carry their own op_seq clock, so filtering them by
- *  their op_seq would align two unrelated clocks) to the child session_id,
- *  inside ONE transaction. op_seq/rid are preserved verbatim, so the
- *  child inherits the parent's number space (nothing re-issued across the
- *  fork). wm >= the parent's flow MAX is the whole-copy special case (the
- *  existing egressFork path). Pre-existing child rows are replaced (an
- *  idempotent re-fork of the same parent pair). Returns the number of
- *  egress_flow rows copied. */
+/** Point fork (#7577 D5, dual-clock ruling; owner ruling 2026-12-23 — a fork is
+ *  a pure SQL insert...select): copy the parent's four egress tables
+ *  (egress_flow, egress_block_flow, egress_state, egress_block_state) and its
+ *  whole usage stream to the child session_id inside ONE transaction. op_seq/rid
+ *  are preserved verbatim, so the child inherits the parent's number space
+ *  (nothing re-issued across the fork). `wm` must cover the parent's flow high
+ *  water (the fork-to-now shape — the only one production uses); a true point
+ *  fork (wm < flow high water) would need the child's state materialized by
+ *  replaying the flow, and that replay path was removed (no in-JS
+ *  materialization on the fork path). Pre-existing child rows are replaced (an
+ *  idempotent re-fork of the same parent pair). Returns the number of egress_flow
+ *  rows copied. */
 export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSessionId: string, wm: number): number {
     if (fromSessionId === toSessionId) throw new Error("egressPointFork: conflicting fork lineage (child equals parent)");
     return db.transaction(() => {
-        // #7577 (a): fork-to-now fast path. The flow clock is the reference
-        // clock: when wm covers the parent's flow high water, every block row
-        // (whose flow_op_seq pointer <= flow MAX by construction) is in
-        // scope, and BOTH state replicas are already the parent's exact
-        // materialized views — copy all four tables straight by SQL. The replay
-        // below would instead materialize the child's egress_state as the
-        // FULL uncompacted flow (every historical B base row is a whole-view
-        // snapshot — ~8MB at 100k messages), making the fork transaction
-        // O(total history) and every later turn's prev-read a full-history
-        // JS replay until the child's first fold. Only a true point fork
-        // (wm < flow high water) needs the replay.
+        // Fork-to-now (the only supported shape): when wm covers the parent's
+        // flow high water, every block row (whose flow_op_seq pointer <= flow
+        // MAX by construction) is in scope, and BOTH state replicas are already
+        // the parent's exact materialized views — copy all four tables straight
+        // by SQL. A true point fork (wm < flow high water) would need the
+        // child's egress_state materialized by replaying the flow; that replay
+        // path was removed (owner ruling: a fork is a pure insert...select, no
+        // in-JS materialization), so it is an explicit error, not a silent
+        // full copy.
         const parentFlowMax = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(fromSessionId) as { m: number }).m;
-        const forkToNow = wm >= parentFlowMax;
-        const n = db
-            .prepare(forkToNow
-                ? "SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?"
-                : "SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq <= ?")
-            .get(...(forkToNow ? [fromSessionId] : [fromSessionId, wm])) as { c: number };
+        if (wm < parentFlowMax) {
+            throw new Error(`egressPointFork: true point fork (wm=${wm} < flow high water=${parentFlowMax}) is not supported — the state-materialization replay was removed; fork-to-now only`);
+        }
+        const n = db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(fromSessionId) as { c: number };
         db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_flow WHERE session_id = ?").run(toSessionId);
-        // Usage stream (8th egress table): the child inherits the parent's
-        // analytics prefix — fork-to-now copies the WHOLE stream (owner
-        // ruling: one usage stream per session), a true point fork copies
-        // the at <= watermark prefix. The boundary is the parent flow's
-        // MAX(created_at) at op_seq <= wm: the S events of exactly the
-        // settlements the child inherited.
-        if (forkToNow) {
-            egressUsageForkCopy(db, fromSessionId, toSessionId);
-        } else {
-            const usageWm = (
-                db.prepare("SELECT COALESCE(MAX(created_at), 0) AS m FROM egress_flow WHERE session_id = ? AND op_seq <= ?").get(fromSessionId, wm) as { m: number }
-            ).m;
-            egressUsageForkCopyPrefix(db, fromSessionId, toSessionId, usageWm);
-        }
-        if (forkToNow) {
-            db.prepare(
-                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
-                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
-            ).run(toSessionId, fromSessionId);
-            db.prepare(
-                `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
-                 SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ?`,
-            ).run(toSessionId, fromSessionId);
-            db.prepare(
-                `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at)
-                 SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at FROM egress_state WHERE session_id = ?`,
-            ).run(toSessionId, fromSessionId);
-            db.prepare(
-                `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
-                 SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
-            ).run(toSessionId, fromSessionId);
-            return Number(n.c);
-        }
-        // True point fork: copy the FLOW tables (append-only, op_seq <= wm).
+        // Usage stream (8th egress table): the child inherits the parent's WHOLE
+        // usage stream (owner ruling: one usage stream per session).
+        egressUsageForkCopy(db, fromSessionId, toSessionId);
         db.prepare(
             `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
-             SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
-        ).run(toSessionId, fromSessionId, wm);
-        // Block rows align on the FLOW clock via their pointer column
-        // (dual clocks: their own op_seq is unrelated to wm).
+             SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
+        ).run(toSessionId, fromSessionId);
         db.prepare(
             `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
-             SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ? AND flow_op_seq <= ?`,
-        ).run(toSessionId, fromSessionId, wm);
-        // Materialize the STATE replicas by replaying the flow tables up to
-        // wm (a direct copy filtered by op_seq would not be the live view at
-        // wm — e.g. a message a later D removed, or a block whose terminal
-        // row is past wm).
-        const nowMs = Date.now();
-        egressMaterializeState(db, toSessionId, egressStateAt(db, toSessionId, wm), nowMs);
-        const blockX = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_block_flow WHERE session_id = ? AND flow_op_seq <= ?").get(toSessionId, wm) as { m: number }).m;
-        const blockReplay = egressBlockReplay(db, toSessionId, blockX);
-        let pos = 0;
-        for (const [blockId, snapshot] of blockReplay.blocks) {
-            const last = db.prepare("SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ? AND block_id = ? AND flow_op_seq <= ? ORDER BY op_seq DESC LIMIT 1").get(toSessionId, blockId, wm) as { op_seq: number; flow_op_seq: number } | undefined;
-            db.prepare(INSERT_BLOCK_STATE).run(toSessionId, blockId, pos++, last ? last.op_seq : 0, last ? last.flow_op_seq : 0, JSON.stringify(snapshot), blockReplay.kstate, nowMs);
-        }
+             SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ?`,
+        ).run(toSessionId, fromSessionId);
+        db.prepare(
+            `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at)
+             SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at FROM egress_state WHERE session_id = ?`,
+        ).run(toSessionId, fromSessionId);
+        db.prepare(
+            `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
+             SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
+        ).run(toSessionId, fromSessionId);
         return Number(n.c);
     });
 }

@@ -10,7 +10,7 @@ import {
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
-import { buildEgressViewRows, recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { buildEgressViewRows, recordEgressTurnDelta, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { renderCoreId, elementOfCore } from "../src/msgid-pin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
@@ -54,7 +54,9 @@ const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user
     ({ id, role, contentType, text }) as EgressSourceMsg;
 let now = 1_000;
 function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: { systemText?: string; armed?: boolean } = {}): void {
-    recordEgressTurn({
+    // delta contract (recordEgressTurnDelta) — same ops the seam lands in production;
+    // skips the view-mode full-duplicate assertion (#9260: the seam feeds a fresh tail, not a full view).
+    recordEgressTurnDelta({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),

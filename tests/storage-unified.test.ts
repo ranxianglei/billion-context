@@ -49,9 +49,9 @@ process.env.BILI_CONFIG_FILE = path.join(
 // the #2815 rollout
 // flip), but this suite loads the REPO corpus IN PLACE (loadCase) and asserts
 // index.db presence/absence per test — an implicit shadow sidecar would
-// pollute the golden corpus dirs. Pin the env tier to an explicit legacy
+// pollute the golden corpus dirs. Pin the env tier to an explicit full
 // baseline; per-test legs override it and restore this value.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 
@@ -65,7 +65,6 @@ const CASE_META: Record<string, { protocol: string; id: string }> = {
     "fork-receipt": { protocol: "chat", id: "corpus-fork-receipt" },
     "fork-retained": { protocol: "chat", id: "corpus-fork-retained" },
     "image": { protocol: "anthropic", id: "corpus-image" },
-    "ccr": { protocol: "responses", id: "corpus-ccr" },
     "twinfile": { protocol: "openai", id: "corpus-twin" },
     "zstd": { protocol: "anthropic", id: "corpus-folded" },
 };
@@ -105,7 +104,7 @@ function sessionDigest(view: ReturnType<typeof loadLegacyView>): string {
         lastMessages: view.lastMessages,
         lastMessagesFolded: view.lastMessagesFolded,
         pluginSnapshot: view.pluginSnapshot,
-        contentStore: view.contentStore,
+
     })));
 }
 
@@ -131,7 +130,7 @@ function recordDigest(record: Record<string, unknown>): string {
         lastMessages: record["messages"],
         lastMessagesFolded: record["messagesFolded"] === true,
         pluginSnapshot: record["pluginSnapshot"],
-        contentStore: record["forkContentStore"],
+
     })));
 }
 
@@ -179,7 +178,7 @@ function runCase(engine: SqliteEngineName, name: string): void {
                 deadRefs: store.getDeadRefs(loaded.id),
                 refs: store.getRefs(loaded.id),
             };
-            const view = loadLegacyView(rows, store.getCcrEntries(loaded.id), store.getStateFields(loaded.id));
+            const view = loadLegacyView(rows, store.getStateFields(loaded.id));
             assert.equal(sessionDigest(view), manifest[name]!.digest, `${engine}/${name}: unified round-trip digest drift`);
         } finally {
             store.close();
@@ -243,7 +242,7 @@ test("storage unified: re-ingest is idempotent across the whole corpus (digest s
                     deadRefs: store.getDeadRefs(loaded.id),
                     refs: store.getRefs(loaded.id),
                 };
-                assert.equal(sessionDigest(loadLegacyView(rows, store.getCcrEntries(loaded.id), store.getStateFields(loaded.id))), manifest[name]!.digest, `${name}: digest drift after re-ingest`);
+                assert.equal(sessionDigest(loadLegacyView(rows, store.getStateFields(loaded.id))), manifest[name]!.digest, `${name}: digest drift after re-ingest`);
             } finally {
                 store.close();
             }
@@ -257,7 +256,7 @@ test("storage shadow (BILI_STORAGE_UNIFIED=1): real persist path double-writes a
     const prev = process.env.BILI_STORAGE_UNIFIED;
     process.env.BILI_STORAGE_UNIFIED = "1";
     try {
-        for (const name of ["folded", "fork-receipt", "deadrefs", "ccr"]) {
+        for (const name of ["folded", "fork-receipt", "deadrefs"]) {
             const meta = CASE_META[name]!;
             // Copy the corpus case out first: loading in place would converge
             // lastSeen and save back into the golden corpus (and open a shadow
@@ -310,7 +309,7 @@ test("storage shadow (BILI_STORAGE_UNIFIED=1): real persist path double-writes a
                     // what the override received, whichever that is.
                     const overridePresent = !!liveTail && liveTail.length > 0 && liveFolded !== true;
                     assert.equal(
-                        sessionDigest(loadLegacyView(rows, unified.getCcrEntries(loaded.id), unified.getStateFields(loaded.id))),
+                        sessionDigest(loadLegacyView(rows, unified.getStateFields(loaded.id))),
                         overridePresent
                             ? recordDigest({ ...written, messages: liveTail, messagesFolded: liveFolded })
                             : recordDigest(written),
@@ -356,20 +355,23 @@ test("resolveStorageMode maps every env spelling", () => {
     const cases: Array<[string | undefined, string]> = [
         [undefined, "full"], // absent everywhere: the full default (#3818 flip)
         ["", "full"],
-        ["0", "legacy"],
-        ["false", "legacy"],
-        ["legacy", "legacy"],
-        ["garbage", "legacy"],
         ["1", "shadow"],
         ["true", "shadow"],
         ["shadow", "shadow"],
         ["full", "full"],
         ["unified", "full"],
+        ["sqlite", "full"],
     ];
     for (const [raw, want] of cases) {
         const env: NodeJS.ProcessEnv = {};
         if (raw !== undefined) env.BILI_STORAGE_UNIFIED = raw;
         assert.equal(resolveStorageMode(env), want, `BILI_STORAGE_UNIFIED=${JSON.stringify(raw)}`);
+    }
+    // Retired legacy spellings and garbage THROW (#9272) — the lane refuses
+    // instead of silently degrading onto a mode that no longer exists.
+    for (const raw of ["0", "false", "legacy", "garbage"]) {
+        const env: NodeJS.ProcessEnv = { BILI_STORAGE_UNIFIED: raw };
+        assert.throws(() => resolveStorageMode(env), /#9272/, `BILI_STORAGE_UNIFIED=${JSON.stringify(raw)}`);
     }
 });
 
@@ -377,21 +379,22 @@ test("resolveStorageMode file tier: storage.unified applies when the env is abse
     const fileCases: Array<[string | undefined, string]> = [
         [undefined, "full"], // absent everywhere: the full default (#3818 flip)
         ["", "full"],
-        ["legacy", "legacy"],
         ["shadow", "shadow"],
         ["full", "full"],
         ["Full", "full"],
-        ["unified", "legacy"], // file tier is strict: env-only spellings are garbage here
-        ["1", "legacy"],
-        ["true", "legacy"],
-        ["garbage", "legacy"],
+        ["sqlite", "full"],
     ];
     for (const [file, want] of fileCases) {
         assert.equal(resolveStorageMode({}, file), want, `storage.unified=${JSON.stringify(file)}`);
     }
-    // Env tier always wins, including explicit legacy-vs-full.
+    // Retired + garbage + env-only spellings THROW in the file tier too (#9272).
+    for (const file of ["legacy", "unified", "1", "true", "garbage"]) {
+        assert.throws(() => resolveStorageMode({}, file), /#9272/, `storage.unified=${JSON.stringify(file)}`);
+    }
+    // Env tier always wins.
     assert.equal(resolveStorageMode({ BILI_STORAGE_UNIFIED: "full" }, "shadow"), "full");
-    assert.equal(resolveStorageMode({ BILI_STORAGE_UNIFIED: "legacy" }, "full"), "legacy");
+    // A retired env spelling refuses even against a file tier (env checked first).
+    assert.throws(() => resolveStorageMode({ BILI_STORAGE_UNIFIED: "legacy" }, "full"), /#9272/);
 });
 
 test("resolveStorageWalJournalSizeLimit: env wins, garbage falls through, file tier, default (#3250 → #7674)", () => {
@@ -431,7 +434,7 @@ function alignedLegacyDigest(caseDir: string, meta: { protocol: string; id: stri
             if (f.startsWith("index.db") || f.endsWith(".lock")) fs.rmSync(path.join(path.join(legacyDir, "case"), f), { force: true });
         }
         const prev = process.env.BILI_STORAGE_UNIFIED;
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         let store: InstanceType<typeof SessionStore> | null = null;
         try {
             store = new SessionStore({ dir: path.join(legacyDir, "case"), debounceMs: 1, enabled: true });
@@ -531,22 +534,17 @@ test("storage unified FULL mode: boot() walks files, imports, and #286 rekey rem
     }
 });
 
-test("storage unified: encryption guard keeps the sidecar closed", () => {
-    const meta = CASE_META["folded"]!;
+test("storage unified: BILI_ENCRYPTION_KEY refuses the store (encryption retired, #9272)", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-enc-"));
     const prevMode = process.env.BILI_STORAGE_UNIFIED;
     const prevKey = process.env.BILI_ENCRYPTION_KEY;
     process.env.BILI_STORAGE_UNIFIED = "full";
     process.env.BILI_ENCRYPTION_KEY = "a".repeat(64); // 32 bytes hex
     try {
-        fs.cpSync(path.join(CORPUS_ROOT, "folded"), path.join(dir, "folded"), { recursive: true });
-        const caseDir = path.join(dir, "folded");
-        const store = new SessionStore({ dir: caseDir, debounceMs: 1, enabled: true });
-        const session = store.loadSync(meta.id, { protocol: meta.protocol, upstreamOrigin: "http://127.0.0.1:8199" });
-        assert.ok(session, "encrypted legacy loadSync returned null");
-        assert.equal(sessionDigest(toLegacyLike(session)), manifest["folded"]!.digest, "encrypted legacy read digest drift");
-        store.closeQuietly();
-        assert.ok(!fs.existsSync(path.join(caseDir, "index.db")), "index.db must NOT exist while encryption is active");
+        assert.throws(
+            () => new SessionStore({ dir, debounceMs: 1, enabled: true }),
+            /envelope encryption was retired/,
+        );
     } finally {
         if (prevMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
         else process.env.BILI_STORAGE_UNIFIED = prevMode;
@@ -558,8 +556,8 @@ test("storage unified: encryption guard keeps the sidecar closed", () => {
 
 // ---------------------------------------------------------------------------
 // #2671 config-file tier: storage.unified=full with NO env must open the
-// unified sidecar (same read path as BILI_STORAGE_UNIFIED=full), and an
-// explicit env legacy must win over file full.
+// unified sidecar (same read path as BILI_STORAGE_UNIFIED=full), and a retired
+// env spelling must refuse over file full.
 
 test("storage unified: file-config storage.unified selects the mode; env tier still wins", () => {
     const meta = CASE_META["folded"]!;
@@ -591,18 +589,17 @@ test("storage unified: file-config storage.unified selects the mode; env tier st
         }
         assert.equal(sessionDigest(toLegacyLike(session)), fileTierDigest, "file-tier full read digest drift");
         assert.ok(fs.existsSync(path.join(caseDir, "index.db")), "file-tier full did not create index.db");
-        // Env tier wins: explicit env legacy overrides file full on a fresh
-        // dir — a file-tier full would have opened the sidecar and imported,
-        // leaving index.db behind.
+        // Env tier wins: a retired env spelling refuses to start even though
+        // the file tier says full — the env tier is checked first and rejects
+        // the whole lane (#9272).
         process.env.BILI_STORAGE_UNIFIED = "legacy";
         const caseDir2 = path.join(dir, "folded2");
         fs.cpSync(path.join(CORPUS_ROOT, "folded"), caseDir2, { recursive: true });
-        store = new SessionStore({ dir: caseDir2, debounceMs: 1, enabled: true });
-        session = store.loadSync(meta.id, { protocol: meta.protocol, upstreamOrigin: "http://127.0.0.1:8199" });
-        assert.ok(session, "env-legacy override loadSync returned null");
-        assert.equal(sessionDigest(toLegacyLike(session)), manifest["folded"]!.digest, "env-legacy read digest drift");
-        store.closeQuietly();
-        assert.ok(!fs.existsSync(path.join(caseDir2, "index.db")), "env legacy must beat file full (index.db was created)");
+        assert.throws(
+            () => new SessionStore({ dir: caseDir2, debounceMs: 1, enabled: true }),
+            /#9272/,
+            "retired env spelling must refuse even against file-tier full",
+        );
     } finally {
         if (prevMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
         else process.env.BILI_STORAGE_UNIFIED = prevMode;
@@ -650,7 +647,7 @@ test("storage: sliding folded tail replays the latest turn, not the first", () =
                 lastMessages: [msg],
                 lastMessagesFolded: true,
                 pluginSnapshot: undefined,
-                contentStore: undefined,
+
             };
             return legacy;
         };
@@ -714,7 +711,7 @@ test("storage: block ids are per-session — no cross-session steal in one db", 
                 lastMessages: undefined,
                 lastMessagesFolded: undefined,
                 pluginSnapshot: undefined,
-                contentStore: undefined,
+
             };
         };
         store.ingestSession(planIngest(mkSession("sess-A", 3)));
@@ -982,7 +979,7 @@ test("#6325: unchanged large session columns are not rewritten on delta ingest",
             lastMessages: [{ id: "m1", role: "user", contentType: "text", text } as unknown as CoreMessage],
             lastMessagesFolded: false,
             pluginSnapshot: undefined,
-            contentStore: undefined,
+
         } as unknown as LegacySessionLike);
         const session = makeSession("sess-6325", "hello");
         const before = store.ingestSession(planIngest(session));

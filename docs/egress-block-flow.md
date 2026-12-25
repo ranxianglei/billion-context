@@ -41,10 +41,7 @@ would start two op_seqs past the last flow row and every egress read's
 ```json
 {
   "tier": 1,
-  "startMsgid": "m00001",
-  "startSeq": 1,
-  "endMsgid": "m00005",
-  "endSeq": 5,
+  "coveredRanges": [{ "start": 1, "end": 5 }],
   "supersedesBlockId": null,
   "active": true,
   "reaped": false,
@@ -54,6 +51,8 @@ would start two op_seqs past the last flow row and every egress read's
 ```
 
 Self-contained bytes (D2): zero content-CAS refs in both tables.
+
+Coverage is the kernel's multi-interval rid proof (#9120): `coveredRanges` holds one `{start, end}` rid interval per contiguous covered stretch — a protected message or a host-deleted stretch inside the fold range stays a HOLE, never a swallowed span. `[]` = the fold could not prove its coverage (the kernel's honest gap). Pre-#9120 rows carrying the retired `startMsgid`/`startSeq`/`endMsgid`/`endSeq` shape lift to a one-element array on read; a `0/0` row reads as `[]`.
 
 ## kstate sidecar
 

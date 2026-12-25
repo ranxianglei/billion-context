@@ -380,11 +380,11 @@ test("persistence invariant: remembered session view keeps ORIGINAL image bytes 
         assert.equal(res.status, 200);
         await res.text();
 
-        // Egress half: the forwarded body carried the SHRUNKEN image.
+        // Egress half (#9176): the forwarded body carries the ORIGINAL image — image rescale was removed from the egress path.
         const fwdBody = fake.requests[0]?.body as { messages?: Array<{ content?: Array<{ type?: string; source?: { data?: string } }> }> } | undefined;
         const fwdImage = fwdBody?.messages?.flatMap((m) => m.content ?? []).find((c) => c.type === "image");
         assert.ok(fwdImage, "forwarded body carries the image block");
-        assert.notEqual(fwdImage.source?.data, BIG.b64, "egress copy must be downscaled");
+        assert.equal(fwdImage.source?.data, BIG.b64, "egress copy carries the original bytes (#9176: image rescale removed)");
 
         // Storage half: the remembered view keeps the ORIGINAL bytes byte-exact.
         const session = peekSession("wc-persist-pin");

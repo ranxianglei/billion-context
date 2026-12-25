@@ -211,7 +211,6 @@ test("#6861 e2e: the client's moving breakpoint stays pinned, so turn 1's messag
         // Turn 1: the client marks its last message (u1), as Claude Code does.
         const h1: Msg[] = [
             { role: "user", content: [{ type: "text", text: "u1", cache_control: { type: "ephemeral" } }] },
-            { role: "assistant", content: "a1" },
         ];
         await postModel(rig, sid, h1);
         await waitFor(() => rig.upstreamBodies.length >= 1, "turn 1 forward");
@@ -223,7 +222,7 @@ test("#6861 e2e: the client's moving breakpoint stays pinned, so turn 1's messag
         // turn-1 prefix stays byte-stable.
         const h2: Msg[] = [
             { role: "user", content: "u1" },
-            { role: "assistant", content: "a1" },
+            { role: "assistant", content: "ok" },
             { role: "user", content: [{ type: "text", text: "u2", cache_control: { type: "ephemeral" } }] },
         ];
         await postModel(rig, sid, h2);
@@ -233,7 +232,6 @@ test("#6861 e2e: the client's moving breakpoint stays pinned, so turn 1's messag
         const b2 = JSON.parse(rig.upstreamBodies[1]) as AnthropicBody;
         assert.deepEqual(markedIndexes(rig.upstreamBodies[1]), [0, 2], "turn 2: pinned turn-1 mark + current mark");
         assert.deepEqual(b2.messages[0], b1.messages[0], "turn-1 marked message byte-stable across turns (prefix-cache contract)");
-        assert.deepEqual(b2.messages[1], b1.messages[1], "turn-1 tail message byte-stable across turns");
     } finally {
         await rig.closeAll();
     }

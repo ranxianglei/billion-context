@@ -21,6 +21,8 @@
 
 **输入。** canonical cores（宿主无关消息形态）+ `CompressionState`——blocks / refs / dead_refs / checkpoints / nudge / tokenSnapshot。判定运行在 `applyCompression` 实际执行的那个数组类上（`applyView`，KDD #12）。
 
+**两个入口（#9160）。** `processTurn` 对全量视图跑完整管线——折叠 pass，以及所有无账本权威的车道。`processTurnIncremental` 只对新 tail 跑 TRANSFORM 节点；决策节点读完整账本视图（`ledgerView`）与宿主算好的保护集（`protectedSnapshot`），全局模块（prune、absorb）只在折叠 pass 运行。openai 车道从第 2 轮起喂它 tail；seed 前缀由账本判定、永不重处理。
+
 **单元投影。** `projectUnit`（`kernel/src/unit-projection.ts`）是**唯一**的可折叠定义（#3236）：边界扩张 → 载体/覆盖/媒体剥离 → 保护区剥离 → turn-integrity → 空判定；返回结构化投影，或返回与 apply 侧逐字节一致的待抛致命错误。推荐侧对最终单元再过一遍、把致命单元降级为 gap——没有 advertise→reject 振荡。
 
 **判定与产出。** fold / archive / dead-refs；摘要文本遵循 4 条承重提示规则（金钉锁在 `tests/golden/wire-contract/kernel.json`）；ref 编号 `mNNNNN` 一次铸造；nudge 节拍是 flat 50K 增长步——**刻意不**随上下文窗口缩放（#379/#380；用户逃生阀 `compress.nudgeGrowthTokens`）。
