@@ -65,6 +65,12 @@ ENV GATE_REPO_URL=https://github.com/ranxianglei/billion-context.git
 ENV GATE_REV=master
 # opencode v1 lives at /opt (bin name clash with the v2 global)
 ENV GATE_OC1_BIN=opencode-v1
+# opencode2 (v2 line) IS the global @opencode/cli install. Point the opencode2
+# lanes at the baked-in `opencode2` bin so oc2Turn never falls back to
+# `npx --yes @opencode/cli@2` (a runtime registry download that is slow and
+# fails the whole lane when the network is blocked). The binary is already in
+# the image — just wire the lane to it.
+ENV GATE_OC2_BIN=opencode2
 
 # gate-tools = the orchestrator + container-only lanes (COPY'd, not cloned)
 RUN mkdir -p /gate /gate-tools /work
