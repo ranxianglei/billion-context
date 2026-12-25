@@ -300,8 +300,14 @@ export function buildEgressBlockSnapshots(
  *    inert but present, same as the #3573 no-persisted-blocks shape);
  *  - messageRefs derived from the LIVE message-flow rows (row.msgid IS the
  *    kernel raw id, row.ref the padded ref; num 0 = not numbered yet);
- *  - tsStamps from the flow rows' first-observed ts (#7577 D3, the same
- *    derivation as store.egressTsStamps).
+ *  - tsStamps is NOT rebuilt (#9332): deriving it from row.ts — the LEDGER
+ *    clock (#7577 D3, the append's nowMs), not the kernel's render clock
+ *    frozen into the row's bytes — made the kernel's stamp node see stamps
+ *    disagree with the bytes and rewrite every row above the persisted
+ *    high-water mark (byte drift on frozen rows → the U gate rejected the
+ *    cold restart's first fold). The stamp node's carried branch re-fills
+ *    every stamp from the message's own frozen bytes.ts (byte-identical), so
+ *    the load leaves the field CLEARED and the kernel restores it.
  *  The bounded CONSTANTS (KSTATE_SESSION_CONSTANTS) are NOT touched here —
  *  they ride session_ext and are applied by the caller after this overlay.
  *  lastPassIds is deliberately
@@ -323,6 +329,17 @@ export function rebuildEgressKstateOverlay(
     for (const field of KSTATE_RETIRED_FIELDS) {
         out[field] = undefined;
     }
+    // #9332: tsStamps is CLEARED here, never rebuilt. The old #7577 (b)
+    // derivation keyed stamps by row.ts (the ledger clock), so the kernel's
+    // stamp node re-stamped every live row above the persisted high-water
+    // mark with a clock that disagrees with the frozen bytes — a byte-changing
+    // U on rows the gate freezes, faulting the cold restart's first fold. The
+    // stamp node re-fills each stamp from the message's own bytes.ts on the
+    // first pass (carried branch, byte-identical), so the load restores the
+    // runtime state directly from the frozen tables and leaves stamps to the
+    // kernel. Clearing (not omitting) also wipes any stale value from a
+    // frozen legacy column — same discipline as the retired fields above.
+    out["tsStamps"] = undefined;
     if (blocks.size > 0) {
         out["blocks"] = [...blocks.entries()].map(([blockId, s]) => {
             // #8312 (B2, owner-approved): new rows carry the kernel
@@ -362,7 +379,6 @@ export function rebuildEgressKstateOverlay(
     }
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
-    const tsStamps: Record<string, number> = {};
     // 2026-12-21 (#9013 follow-up): every "" row — capture-time reply rows
     // (assistant text/reasoning) and tool-continuation rows alike — is keyed by
     // the core id recorded in its BYTES. #8751 used to hold a host session's
@@ -453,13 +469,8 @@ export function rebuildEgressKstateOverlay(
             if (!(serverId in byRaw)) byRaw[serverId] = ref;
             byRef[ref] = serverId;
         }
-        if (row.ts !== undefined) {
-            if (!(idKey in tsStamps)) tsStamps[idKey] = row.ts;
-            if (row.partNum !== undefined) tsStamps[wireId] = row.ts;
-        }
     }
     if (Object.keys(byRaw).length > 0) out["messageRefs"] = { byRaw, byRef };
-    if (Object.keys(tsStamps).length > 0) out["tsStamps"] = tsStamps;
     return out;
 }
 
