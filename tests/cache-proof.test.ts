@@ -91,7 +91,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { getSession } from "../src/session.ts";
 import { conflictEventsOf } from "../src/conflict-watch.ts";
 import type { ProxyOptions } from "../src/config.ts";
@@ -99,6 +99,17 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { DEGENERATE_RETRY_NUDGE } from "../src/degenerate-retry.ts";
 import { TAG_OPEN } from "../src/chain-checkpoint.ts";
 import { rmrf } from "./tmp-rm.ts";
+
+// #9321: this suite runs under the DEFAULT egress plane. A disabled
+// SessionStore leaves the egress oplog unable to stamp message rids, the
+// kernel ref allocator then skips id-less rows, no <acp> refs render and
+// folds never fire — so the harness opens a real store per scenario (the
+// useStore helper below), exactly like tests/egress-*.test.ts do.
+function useStore(dir: string): SessionStore {
+    const store = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
+    _setStoreForTest(store);
+    return store;
+}
 
 type Item = Record<string, unknown>;
 type Wire = "responses" | "chat" | "anthropic" | "google";
@@ -813,12 +824,13 @@ async function driveProof(wire: Wire, sessionId: string, ctx: number): Promise<{
         const state: JudgeState = { wire, bodies, urls: [], turn: 0, destroyOnNext: false, tagOnlyNext: false, suppressTrigger: false };
     let upstream: http.Server | undefined;
     let proxy: http.Server | undefined;
+    let store: SessionStore | undefined;
     try {
         upstream = startJudgeUpstream(state, trigger);
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        store = useStore(tmp);
         setRegistryForTest({});
         proxy = await startServer(proofProxyOptions(upstreamPort, ctx, true));
         await listen(proxy);
@@ -957,6 +969,8 @@ async function driveProof(wire: Wire, sessionId: string, ctx: number): Promise<{
         else process.env.XDG_STATE_HOME = prevXdg;
         if (prevBase === undefined) delete process.env.BILI_REPLAY_RETRY_BASE_MS;
         else process.env.BILI_REPLAY_RETRY_BASE_MS = prevBase;
+        store?.closeQuietly();
+        _resetStoreForTest();
         rmrf(tmp);
     }
 }
@@ -1088,12 +1102,13 @@ test("cache proof (degenerate refetch, chat wire): re-request is a pure tail app
     const trigger = makeProofTrigger(THRESHOLD, MIN_FOLD_T);
     let upstream: http.Server | undefined;
     let proxy: http.Server | undefined;
+    let store: SessionStore | undefined;
     try {
         upstream = startJudgeUpstream(state, trigger);
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        store = useStore(tmp);
         setRegistryForTest({});
         proxy = await startServer(proofProxyOptions(upstreamPort, 200_000, false));
         await listen(proxy);
@@ -1125,6 +1140,8 @@ test("cache proof (degenerate refetch, chat wire): re-request is a pure tail app
         await closeServer(upstream);
         if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
         else process.env.XDG_STATE_HOME = prevXdg;
+        store?.closeQuietly();
+        _resetStoreForTest();
         rmrf(tmp);
     }
 });
@@ -1156,12 +1173,13 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
     const HOST_COMPACT = "HOST-COMPACTION: earlier work covered modules 0-9; harness built, folds landed.";
     let upstream: http.Server | undefined;
     let proxy: http.Server | undefined;
+    let store: SessionStore | undefined;
     try {
         upstream = startJudgeUpstream(state, trigger);
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        store = useStore(tmp);
         setRegistryForTest({});
         // Not proofProxyOptions: this scenario needs the aggressive nudge
         // cadence (nudgeGrowthTokens 500, as the plugin suite drives) so the
@@ -1423,6 +1441,8 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
         await closeServer(upstream);
         if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
         else process.env.XDG_STATE_HOME = prevXdg;
+        store?.closeQuietly();
+        _resetStoreForTest();
         rmrf(tmp);
     }
 }
@@ -1503,12 +1523,13 @@ async function driveRefoldChain(wire: Wire, ctx: number): Promise<void> {
     const GEN2_TEXT = "Rooted re-fold summary";
     let upstream: http.Server | undefined;
     let proxy: http.Server | undefined;
+    let store: SessionStore | undefined;
     try {
         upstream = startJudgeUpstream(state, trigger);
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        store = useStore(tmp);
         setRegistryForTest({});
         proxy = await startServer({
             ...proofProxyOptions(upstreamPort, ctx, true),
@@ -1664,6 +1685,8 @@ async function driveRefoldChain(wire: Wire, ctx: number): Promise<void> {
         await closeServer(upstream);
         if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
         else process.env.XDG_STATE_HOME = prevXdg;
+        store?.closeQuietly();
+        _resetStoreForTest();
         rmrf(tmp);
     }
 }

@@ -4,6 +4,7 @@ import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
 import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
+import { bookEgressFoldDelta } from "./server/egress-lane-io.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
 import { recordCompressCommit } from "./context-analysis.js";
@@ -2069,6 +2070,27 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         ctx.log(`[acp-proxy: ${logMsg}]`);
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
         // errors is a PARTIAL fold — neither clean applied nor refused.
+        // #9321: wire-lane fold — book it into the egress flow HERE, not later.
+        // The kernel state above is committed; this is the ledger-side twin the
+        // plugin lane always ran: retire the covered flow rows, book the summary
+        // carrier (wire lane = compressChannel "proxy", so the carrier is kept —
+        // #9373), sync the carrier rids, and mint the fresh #9076 receipt anchor.
+        // Without it a mid-stream fold is invisible to the flow until the client
+        // resends the folded branch (which an envelope client never does), and
+        // the next turn's swap serves unfolded rows against folded kernel state —
+        // the #1548 upstream-cache-collapse shape the cache suites pin down.
+        // #9321: the PLUGIN lane books at its own gate (immediate booking —
+        // its endpoint has no deferred batch); this hook covers the wire
+        // lane, whose booking defers to the record leg (collision-free).
+        if ((r.blocksCreated ?? 0) > 0 && ctx.session.metadata.compressChannel !== "plugin") {
+            const booking = bookEgressFoldDelta({
+                session: ctx.session,
+                core: ctx.core,
+                config: ctx.config,
+                log: (m) => ctx.log(`[acp-proxy: egress-fold ${m}]`),
+            });
+            if (booking !== null && booking.anchorTag !== null) msg += `\n${booking.anchorTag}`;
+        }
         return compressResult(msg, dropped !== "" || r.errors.length > 0 ? "partial" : "applied", r.blocksCreated);
     } catch (err) {
         ctx.log(`[acp-proxy: compress failed: ${String(err)}]`);

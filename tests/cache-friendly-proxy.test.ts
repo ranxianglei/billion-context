@@ -35,12 +35,23 @@ import path from "node:path";
 import { once } from "node:events";
 import { defaultConfig, buildBlockOpsSystemPrompt } from "acp-kernel";
 import { startServer } from "../src/server.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { rmrf } from "./tmp-rm.ts";
 import { buildAbsorbSystemPrompt, ABSORB_TOOL_NAME } from "../src/compress-tool.ts";
 import { GENERATION_BOUNDARY_NOTE } from "../src/generation-boundary.ts";
+
+// #9321: this suite runs under the DEFAULT egress plane. A disabled
+// SessionStore leaves the egress oplog unable to stamp message rids, the
+// kernel ref allocator then skips id-less rows, no <acp> refs render and
+// folds never fire — so the harness opens a real store per scenario (the
+// useStore helper below), exactly like tests/egress-*.test.ts do.
+function useStore(dir: string): SessionStore {
+    const store = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
+    _setStoreForTest(store);
+    return store;
+}
 
 type Item = Record<string, unknown>;
 type Wire = "responses" | "chat" | "anthropic" | "google";
@@ -539,12 +550,13 @@ async function driveWire(wire: Wire, sessionId: string, model: string, ctx: numb
     const trigger = makeCompressTrigger(THRESHOLD, opts?.plan, opts?.gapless, (body) => conversationRefs(wire, body));
     let upstream: http.Server | undefined;
     let proxy: http.Server | undefined;
+    let store: SessionStore | undefined;
     try {
         upstream = startUpstream(wire, captured, trigger);
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        store = useStore(tmp);
         setRegistryForTest({});
         const options = proxyOptions(upstreamPort, model, ctx);
         if (opts?.sections) {
@@ -645,6 +657,8 @@ async function driveWire(wire: Wire, sessionId: string, model: string, ctx: numb
         await closeServer(upstream);
         if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
         else process.env.XDG_STATE_HOME = prevXdg;
+        store?.closeQuietly();
+        _resetStoreForTest();
         rmrf(tmp);
     }
 }
@@ -737,15 +751,33 @@ for (const sections of [false, true]) test(`Responses generation-boundary develo
     const developer = (body: Item): Item | undefined => asArr(body.input).find(item => item.role === "developer");
     const first = developer(parsed[0]!);
     assert.ok(first, "real Responses encoder emitted the developer head");
-    assert.ok(JSON.stringify(first).includes(JSON.stringify(GENERATION_BOUNDARY_NOTE).slice(1, -1)), "standing note was actually detected");
     const content = typeof first.content === "string" ? first.content : asArr(first.content).map(part => part.text).join("");
     assert.ok(content.includes("repo at /workspace.\n\nAdditional client instructions."), "client sections join on the flat table-head separator (#9376)");
-    const noteAt = content.indexOf(GENERATION_BOUNDARY_NOTE);
-    assert.equal(content.slice(noteAt - 2, noteAt), "\n\n", "generation note sits on the flat join (#9376)");
+    // #9321: the #4305 standing note rides non-egress sessions ONLY — #8372
+    // (fd7dc07af) makes egress-on take the database as the sole authority:
+    // the text scanner never fires and the note is absent by design (pinned
+    // by tests/generation-boundary.test.ts "#8372"). Under egress this test's
+    // stability contract is the CLIENT head: flat join + byte-identical
+    // across every body (asserted below). The note-specific assertions apply
+    // only when the note is actually present.
+    const notePresent = content.includes(GENERATION_BOUNDARY_NOTE);
+    if (notePresent) {
+        const noteAt = content.indexOf(GENERATION_BOUNDARY_NOTE);
+        assert.equal(content.slice(noteAt - 2, noteAt), "\n\n", "generation note sits on the flat join (#9376)");
+    }
+    // note absent (#8372 under egress authority): nothing further to pin —
+    // the note mechanism itself is covered by tests/generation-boundary.test.ts.
     if (sections) {
-        assert.ok(JSON.stringify(first).includes("[ACP absorb]"), "absorb section enabled");
         assert.ok(JSON.stringify(first).includes("BLOCK-LIFECYCLE MANAGEMENT"), "block-ops section enabled");
-        assert.ok(content.endsWith([GENERATION_BOUNDARY_NOTE, buildAbsorbSystemPrompt(ABSORB_TOOL_NAME), buildBlockOpsSystemPrompt("function")].join("\n\n")), "generation, absorb and block-ops sections sit on the flat table-head join (#9376)");
+        if (notePresent) {
+            assert.ok(JSON.stringify(first).includes("[ACP absorb]"), "absorb section enabled");
+            assert.ok(content.endsWith([GENERATION_BOUNDARY_NOTE, buildAbsorbSystemPrompt(ABSORB_TOOL_NAME), buildBlockOpsSystemPrompt("function")].join("\n\n")), "generation, absorb and block-ops sections sit on the flat table-head join (#9376)");
+        } else {
+            // absorb is egress-gated OFF (lane-run.ts absorbActive !egMode);
+            // the head tail under egress is block-ops alone.
+            assert.ok(!JSON.stringify(first).includes("[ACP absorb]"), "absorb stays off under egress (lane-run.ts !egMode)");
+            assert.ok(content.endsWith(buildBlockOpsSystemPrompt("function")), "block-ops section sits on the flat table-head join (#9376)");
+        }
     }
     for (const body of parsed) assert.deepEqual(developer(body), first, "complete developer item must remain identical, including separators (steady AND round-2)");
     runChecks("responses", bodies);

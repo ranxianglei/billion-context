@@ -47,8 +47,19 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
             return null;
         }
         if (typeof m !== "object" || m === null) return null;
-        const c = m as { id?: unknown; role?: unknown; [k: string]: unknown };
+        const c = m as { id?: unknown; role?: unknown; text?: unknown; [k: string]: unknown };
         if (typeof c.id !== "string" || typeof c.role !== "string" || !(CORE_ROLES as readonly string[]).includes(c.role)) return null;
+        // #9321: the carrier row's stored bytes carry the record-side citation
+        // tag (<acp ...>mNNNN</acp>) minted by stampEgressOpCitations. On the
+        // wire the fold turn's round-2 anchor was rendered BEFORE any booking
+        // existed, so it is bare; the replayed carrier must byte-match it or
+        // the next turn diverges at the anchor element and the upstream cache
+        // match collapses (#1548). The stamp belongs to the envelope ledger,
+        // not the wire — strip it here, at the single ledger->core seam.
+        if (r.type === "acp_summary" && typeof c.text === "string") {
+            const bare = c.text.replace(/^<acp\b[^>]*>m\d+<\/acp>\n?/, "");
+            if (bare !== c.text) (m as { text?: unknown }).text = bare;
+        }
         msgs.push(m as BiliMessage);
     }
     return msgs;
