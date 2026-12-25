@@ -21,9 +21,10 @@
  */
 
 process.env.BILI_PERSIST_ZSTD = "0";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 const hermetic = mkdtempSync(join(tmpdir(), "bili-9373-hermetic-"));
 process.env.BILI_CONFIG_FILE = join(hermetic, "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "full";
@@ -165,6 +166,36 @@ test("#9373 helper unit: structural filter pins (mixed array, order, non-string-
     assert.equal(dropRedundantFoldCarriers(arr, "proxy").length, 4);
     assert.equal(dropRedundantFoldCarriers(arr, undefined).length, 4);
     assert.deepEqual(dropRedundantFoldCarriers([], "plugin"), []);
-    // an empty inserted set is a no-op on every channel
+    // from a mixed set, plugin drops exactly the carriers (4 → 2)
     assert.equal(dropRedundantFoldCarriers(arr, "plugin").length, 2);
+});
+
+test("#9373 wiring tripwire: the fold booking filters through the channel stamp, and the model lane writes it", () => {
+    // The behavior tests above call dropRedundantFoldCarriers directly. This pin
+    // closes the silent-regression gap a reviewer flagged: a refactor that drops
+    // the one-line wiring (or the stamp) would keep every behavior test green
+    // while silently resurrecting #9373. Source-text pins force such a refactor
+    // to consciously update this tripwire. The regexes tolerate reformatting
+    // (\s* absorbs the multi-line call) — they pin the MECHANISM, not the layout.
+    const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
+    const plugin = read("../src/plugin.ts");
+    const handle = read("../src/server/handle.ts");
+
+    // the fold booking filters the delta's inserts through the channel helper ...
+    assert.match(
+        plugin,
+        /dropRedundantFoldCarriers\(\s*foldDelta\.inserted,\s*session\.metadata\.compressChannel/,
+        "handlePluginTool's fold booking must call dropRedundantFoldCarriers(foldDelta.inserted, session.metadata.compressChannel)",
+    );
+    // ... and books the FILTERED set, never the raw delta (the raw set resurrects the duplicate carrier)
+    assert.match(plugin, /inserted:\s*foldInserted/, "recordEgressFoldDelta must receive inserted: foldInserted (the filtered set)");
+    assert.doesNotMatch(plugin, /inserted:\s*foldDelta\.inserted/, "the raw foldDelta.inserted must not be booked directly");
+
+    // the model lane derives the channel from pluginMode and persists it onto the session
+    assert.match(
+        handle,
+        /compressChannel:\s*"plugin"\s*\|\s*"proxy"\s*=\s*pluginMode\s*\?\s*"plugin"\s*:\s*"proxy"/,
+        "handle.ts must derive compressChannel from the pluginMode predicate",
+    );
+    assert.match(handle, /session\.metadata\.compressChannel\s*=\s*compressChannel/, "handle.ts must persist the stamp onto session.metadata");
 });
