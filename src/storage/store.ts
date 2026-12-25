@@ -5252,7 +5252,7 @@ export class UnifiedStore {
      *  so neither ledger rows nor a half-initialized child survive failure.
      *  An unmirrored parent with initial still creates that snapshot and
      *  returns true, without inventing ledger lineage or copied rows. */
-    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, forkTimestamp?: number): boolean {
+    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, forkTimestamp?: number, forkPoint?: { rid: number; timestamp: number }, forkPointPrevious?: { rid: number; timestamp: number }): boolean {
         if (initial && initial.session.sessionId !== childId) throw new Error("cloneSessionRows: initial session does not match child");
         if (parentId === childId) throw new Error("cloneSessionRows: conflicting fork lineage (child equals parent)");
         return this.db.transaction(() => {

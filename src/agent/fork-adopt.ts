@@ -554,13 +554,34 @@ export async function tryForkAdoption(opts: {
             orderedMessages: prefix,
             idempotencyKey: `fork:${opts.childConversationId}`,
         };
-        // #9303: send forkTimestamp instead of prefixMsgIds/driftFrom
-        // Get the timestamp of the branch point message (the last message in the prefix)
-        if (branchPoint > 0 && snapshot.timestamps) {
-            const branchPointIdentity = snapshot.orderedMessages[branchPoint - 1];
-            const timestamp = branchPointIdentity ? snapshot.timestamps[branchPointIdentity.rawId] : undefined;
-            if (timestamp !== undefined) {
-                payload.forkTimestamp = timestamp;
+        // #9303: send fork point with rid + timestamp for precise positioning
+        // Send the branch point message and optionally one more to handle compression updates
+        if (branchPoint > 0 && snapshot.timestamps && snapshot.orderedRids) {
+            const branchPointIdx = branchPoint - 1;
+            const branchPointIdentity = snapshot.orderedMessages[branchPointIdx];
+            const branchPointRid = snapshot.orderedRids[branchPointIdx];
+            const branchPointTs = branchPointIdentity ? snapshot.timestamps[branchPointIdentity.rawId] : undefined;
+            
+            if (branchPointRid !== undefined && branchPointTs !== undefined) {
+                // Send the branch point message's rid and timestamp
+                payload.forkPoint = {
+                    rid: branchPointRid,
+                    timestamp: branchPointTs
+                };
+                
+                // Optionally send one more message (before or after) to handle edge cases
+                // This helps prevent issues with compression updates
+                if (branchPointIdx > 0) {
+                    const prevIdentity = snapshot.orderedMessages[branchPointIdx - 1];
+                    const prevRid = snapshot.orderedRids[branchPointIdx - 1];
+                    const prevTs = prevIdentity ? snapshot.timestamps[prevIdentity.rawId] : undefined;
+                    if (prevRid !== undefined && prevTs !== undefined) {
+                        payload.forkPointPrevious = {
+                            rid: prevRid,
+                            timestamp: prevTs
+                        };
+                    }
+                }
             }
         }
         let res: Response;

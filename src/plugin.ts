@@ -1330,6 +1330,18 @@ type ForkRequest = {
     // op_seq watermark (MAX(op_seq) WHERE created_at <= forkTimestamp) for the
     // egress ledger cut. Absent = fork-to-now (max op_seq).
     forkTimestamp?: number;
+    // #9303: improved fork point with rid + timestamp for precise positioning.
+    // Uses both rid and timestamp to determine the exact fork point, preventing
+    // issues with compression updates that might change rid values.
+    forkPoint?: {
+        rid: number;
+        timestamp: number;
+    };
+    // #9303: optional previous message for edge case handling (max 2 messages total).
+    forkPointPrevious?: {
+        rid: number;
+        timestamp: number;
+    };
 };
 
 function stableJson(value: unknown): string {
@@ -1899,7 +1911,22 @@ function parseForkRequest(payload: string): ForkRequest {
         if (!Number.isSafeInteger(b.forkTimestamp) || (b.forkTimestamp as number) < 0) throw new Error("invalid forkTimestamp");
         forkTimestamp = b.forkTimestamp as number;
     }
-    return { protocolVersion: b.protocolVersion, parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}), ...(forkTimestamp !== undefined ? { forkTimestamp } : {}) };
+    // #9303: validate improved fork point with rid + timestamp
+    let forkPoint: { rid: number; timestamp: number } | undefined;
+    if (b.forkPoint !== undefined) {
+        const fp = b.forkPoint;
+        if (!Number.isSafeInteger(fp.rid) || fp.rid < 0) throw new Error("invalid forkPoint.rid");
+        if (!Number.isSafeInteger(fp.timestamp) || fp.timestamp < 0) throw new Error("invalid forkPoint.timestamp");
+        forkPoint = { rid: fp.rid, timestamp: fp.timestamp };
+    }
+    let forkPointPrevious: { rid: number; timestamp: number } | undefined;
+    if (b.forkPointPrevious !== undefined) {
+        const fp = b.forkPointPrevious;
+        if (!Number.isSafeInteger(fp.rid) || fp.rid < 0) throw new Error("invalid forkPointPrevious.rid");
+        if (!Number.isSafeInteger(fp.timestamp) || fp.timestamp < 0) throw new Error("invalid forkPointPrevious.timestamp");
+        forkPointPrevious = { rid: fp.rid, timestamp: fp.timestamp };
+    }
+    return { protocolVersion: b.protocolVersion, parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}), ...(forkTimestamp !== undefined ? { forkTimestamp } : {}), ...(forkPoint !== undefined ? { forkPoint } : {}), ...(forkPointPrevious !== undefined ? { forkPointPrevious } : {}) };
 }
 
 /** [#2399 stage 2] omp/pi identity-register their session ids at session_start
@@ -2093,7 +2120,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.stats.localInputEstimate = child.stats.contextTokens;
             const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
-            await publishForkSession(child, parent.id, request.forkTimestamp);
+            await publishForkSession(child, parent.id, request.forkTimestamp, request.forkPoint, request.forkPointPrevious);
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the
