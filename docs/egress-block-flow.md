@@ -69,9 +69,9 @@ For egress-on sessions:
 
 ## kstate trim (D4)
 
-For egress-on sessions, `tsStamps`, `tokenSnapshot`, and `lastPassIds` are excluded from the `sessions.kstate_json` column (derivable from the egress log). The legacy path is byte-identical.
+For egress-on sessions, `tsStamps`, `tokenSnapshot`, and `lastPassIds` are excluded from the `sessions.kstate_json` column. The legacy path is byte-identical. `tsStamps` in particular is a growth set (#9332): never persisted, never re-derived from the ledger clock — the kernel re-fills it from each row's carried `bytes.ts` on the first pass.
 
-On load, the store re-derives `tsStamps` for an egress-on session whose column has no value: each I row's `msgid` is the kernel raw id (the `tsStamps` key) and its `ts` is the first-seen wall clock. A persisted value always wins — the derive only fills the gap the trim left.
+On load, the store derives no `tsStamps` at all (#9332). The old re-derivation keyed each I row's `msgid` to its `ts` — the ledger clock (the append's `nowMs`), which disagrees with the render clock frozen into the row's `bytes.ts`. The kernel's stamp node then re-stamped every live row above the persisted high-water mark, emitting byte-changing U ops on frozen rows: the first compress after every restart died on the egress invariant gate. The load now leaves the field cleared, and the kernel's carried branch re-fills each stamp from the message's own frozen `bytes.ts` (byte-identical) on the first pass.
 
 ## Gating
 
