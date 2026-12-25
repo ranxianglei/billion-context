@@ -180,8 +180,12 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
         // Always tear the servers/store down — even when an assertion above
         // threw — or their listening sockets keep the event loop alive and this
         // file hangs instead of reporting the failure.
-        if (srv) { srv.closeAllConnections?.(); await new Promise((r) => srv.close(() => r(undefined))); }
-        if (upstream) { upstream.closeAllConnections?.(); await new Promise((r) => upstream.close(() => r(undefined))); }
+        // Narrow via local consts: `srv`/`upstream` are mutable `let`s, so TS
+        // refuses to keep the truthiness narrowing alive inside the callbacks.
+        const teardownSrv = srv;
+        if (teardownSrv) { teardownSrv.closeAllConnections?.(); await new Promise((r) => teardownSrv.close(() => r(undefined))); }
+        const teardownUpstream = upstream;
+        if (teardownUpstream) { teardownUpstream.closeAllConnections?.(); await new Promise((r) => teardownUpstream.close(() => r(undefined))); }
         store?.closeQuietly();
         if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
