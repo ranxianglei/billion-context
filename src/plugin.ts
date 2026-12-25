@@ -37,7 +37,7 @@ import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
-import { prependAcpTagToWire, prependResponsesTextTag, shiftResponsesCitation } from "./server/acp-tag-wire.js";
+import { appendAnchorToWire, prependAcpTagToWire, prependResponsesTextTag, shiftResponsesCitation } from "./server/acp-tag-wire.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -6258,6 +6258,14 @@ export async function pipePluginJson(
         reply?.save();
         const tag = reply?.citation();
         if (tag && prependAcpTagToWire(json, protocol, tag)) mutated = true;
+        // #9336: the non-streaming twin of the streaming pipe's terminal write
+        // (and of relay.ts's non-streaming branch) must append the wire anchor too.
+        // Without it a non-streaming plugin-lane client never gets a fork point:
+        // its warm resend has nothing to echo, so it can never take the
+        // incremental path — on affected server versions this 500s and wedges
+        // the session (on master it falls back to full parse instead).
+        const anchor = reply?.anchorTag();
+        if (anchor != null && appendAnchorToWire(json, protocol, anchor)) mutated = true;
     }
     if (mutated && json) {
         res.end(Buffer.from(JSON.stringify(json), "utf8"));
