@@ -2741,13 +2741,19 @@ async function forwardCapturedInner(
             // rebuild exactly like the steady prepare* paths (hybrid lane on
             // text protocol — it is a function tool there).
             const blockOpsActive = effectiveBlockOpsEnabled(prepared.pluginMode === true, config, opts.compress.blockOps) && opts.compress.injectTool;
-            // #9235: the round-2 re-render is a plane feed too — but it CANNOT arm
-            // egressPlaneOn: prepared.originalMessages may carry pre-upgrade log
-            // rows without ledgerSeq stamps, and arming would 500 the re-request on
-            // them via the #9029 tripwire. emergencyTruncateDisabled gates the
-            // truncate node ALONE (no clip, no latch replay) without the tripwires;
-            // egMode is the same session-level signal the absorb guard above uses.
-            const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, reasoningBlank: prepared.reasoningBlank, emergencyTruncateDisabled: egMode ? true : undefined };
+            // #9272 (problem 2): the round-2 re-render is a plane feed and now ARMS
+            // egressPlaneOn — mirroring the main lane (lane-run loopConfig arms
+            // egressPlaneOn: egressPlaneGateOn() over renderMsgs) and the count_tokens
+            // preview (server.ts prepareCountTokens). The old #9235 hazard was arming
+            // over RAW originalMessages, which may carry pre-upgrade / idless rows with
+            // no ledgerSeq; the feed below now carries prepared.judgeBaseline — the same
+            // stampEgressRids view the main lane renders — so every row already carries
+            // its rid and the kernel resolves refs through path 1 (read rid). It never
+            // mints a counter ref (path 2 / allocateFreeRef), which is what the off-plane
+            // write-back used to persist and collide with the next turn's m<rid> (#9029).
+            // emergencyTruncateDisabled gates the truncate node ALONE (no clip, no latch
+            // replay); egMode is the session-level signal the absorb guard above uses.
+            const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, reasoningBlank: prepared.reasoningBlank, emergencyTruncateDisabled: egMode ? true : undefined, egressPlaneOn: egressPlaneGateOn() };
             // Cache-seam: the compress<->absorb join must be byte-identical to
             // the steady prepare* paths. The Responses wire joins its system
             // sections with the "---" divider (see joinResponsesSystemSections,
@@ -2806,7 +2812,17 @@ async function forwardCapturedInner(
                     // Records from this loop round (acp_loop_* namespace) ride on top
                     // so the model still sees its own compress call + result.
                     const turn = core.processTurn({
-                        messages: prepared.originalMessages,
+                        // #9272 (problem 2): feed the rid-STAMPED judgeBaseline view (the
+                        // same stampEgressRids output the main lane renders), NOT raw
+                        // originalMessages. On the egress plane originalMessages carries
+                        // idless / pre-upgrade rows with no ledgerSeq; feeding it made the
+                        // kernel fall to path 2 (allocateFreeRef) and mint a counter ref
+                        // that the write-back below persisted, colliding with the next
+                        // turn's rid-stamped m<rid> (#9029). judgeBaseline is rid-consistent,
+                        // so the persisted refs ARE the rid refs. Cast is sound: the
+                        // underlying array is mutable (stampEgressRids returns BiliMessage[])
+                        // and the kernel never mutates its input messages.
+                        messages: (prepared.judgeBaseline ?? prepared.originalMessages) as CoreMessage[],
                         state: prepared.session.state,
                         config: loopConfig,
                         // #1492 doctrine (secondary processTurn feeds): the round-2
