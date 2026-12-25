@@ -117,7 +117,12 @@ test("#8098 responses: one entry splits into message + K function_call items →
         { type: "function_call_output", call_id: "c2", output: "b" },
         { type: "message", role: "user", content: [{ type: "input_text", text: "n" }] },
     ];
-    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["u1", "a2", "a2", "a2", "t3", "t4", "u5"]);
+    const ids = laneMsgIdsForResponsesWire(wire, branch)!;
+    assert.deepEqual(ids.slice(0, 2), ["u1", "a2"]);
+    assert.match(ids[2], /^bilisrv-[0-9a-f]{24}$/);
+    assert.match(ids[3], /^bilisrv-[0-9a-f]{24}$/);
+    assert.deepEqual(ids.slice(4), ["t3", "t4", "u5"]);
+    assert.equal(new Set(ids).size, ids.length);
 });
 
 test("#8098 responses: call-only assistant entry → first function_call consumes the entry", () => {
@@ -154,20 +159,28 @@ test("#8098 dsh: flat host entries (no nested pi shape quirks) walk the openai w
 
 // --- T1 review findings (regression) ------------------------------------
 
-test("#8098 responses: signed thinking+text entry splits into reasoning+message items → bail (unstampable by design — both id channels reject duplicate ids; T1 review finding 2)", () => {
+test("#8098 responses: signed thinking+text entry splits into reasoning+message items → message rides a derived id, no bail (issue-26 / #IR-CB fcx)", () => {
     // pi-stable-ai splits one signed assistant entry into a reasoning item
-    // AND a message item. Two items for one journal entry can never map to
-    // unique ids (coreAlignEnvelopeIds and validateMsgIds both reject
-    // duplicates), so the lane bails — same as the fingerprint era. The
-    // server's hard gates then decide the turn's fate; the session is never
-    // silently re-hashed.
+    // AND a message item. The #8098 era bailed here ("two items for one
+    // journal entry can never map to unique ids; T1 review finding 2"), but
+    // that bail is exactly what the #8452 egress gate then rejects — the turn
+    // degrades to h_ and bricks the dsh-responses lane (issue-26). The #IR-CB
+    // srv / fc-continuation contract gives the trailing message a DERIVED
+    // stable id (unique per item, content-stable, NOT a re-hash): the entry
+    // stamps once (reasoning → a1) and the message rides its own derived id —
+    // no duplicate, no bail, no silent re-hash.
     const signed = mAsst("a1", [{ type: "thinking", thinking: "t", thinkingSignature: "sig" }, txt("ok")]);
     const wire = [
         { type: "message", role: "user", content: [{ type: "input_text", text: "q" }] },
         { type: "reasoning", summary: [] },
         { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] },
     ];
-    assert.equal(laneMsgIdsForResponsesWire(wire, [mUser("u1", "q"), signed]), undefined);
+    const ids = laneMsgIdsForResponsesWire(wire, [mUser("u1", "q"), signed]);
+    assert.ok(Array.isArray(ids), "must not bail — the trailing message rides a derived id");
+    assert.strictEqual(ids[0], "u1", "the user message keeps its store id");
+    assert.strictEqual(ids[1], "a1", "the reasoning stamps the assistant's store id");
+    assert.match(ids[2], /^bilisrv-[0-9a-f]{24}$/, "the trailing message gets a derived stable id");
+    assert.strictEqual(new Set(ids).size, ids.length, "no duplicate ids");
 });
 
 test("#8098 degen: a thinking-only assistant entry (no text, no tool call) produces NO candidate (the openai-completions converter skips it — the t1-final silent h_ rebase)", () => {
@@ -274,7 +287,11 @@ test("#8452-restart responses: orphaned toolCall → function_call_output rides 
         { type: "function_call", name: "read", call_id: "c1" },
         { type: "function_call_output", call_id: "c1", output: "No result provided" },
     ];
-    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["u1", "a2", "a2", "a2-sr0"]);
+    const ids = laneMsgIdsForResponsesWire(wire, branch)!;
+    assert.deepEqual(ids.slice(0, 2), ["u1", "a2"]);
+    assert.match(ids[2], /^bilisrv-[0-9a-f]{24}$/);
+    assert.match(ids[3], /^a2-sr0$/);
+    assert.equal(new Set(ids).size, ids.length);
 });
 
 test("#8452-restart anthropic: orphaned toolCall → merged tool_result element stamps the derived synthetic id", () => {

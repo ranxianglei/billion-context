@@ -65,3 +65,99 @@ test("guard: an ordinary user message is still a hard norm slot (no regression)"
     const ids = resolve(wire, [sys("SYS"), user("u1", "hello")]);
     assert.deepStrictEqual(ids, ["u1"]);
 });
+
+// issue-26 turn-2+ shape: an assistant entry that carries BOTH unsigned
+// thinking (a reasoning item) AND tool calls (function_call items). The
+// reasoning item consumes the assistant candidate and stamps its id; the
+// function_call items used to re-stamp that SAME id via the fc budget, so the
+// assistant id appeared N+1 times → coreAlignEnvelopeIds' uniqueness floor
+// refused the whole envelope → the turn degraded to h_ → the #8452 egress gate
+// rejected it (the dsh-responses red). Fix: continuation fc items get a derived
+// unique id instead of colliding with the owner's stamp.
+test("fix: reasoning + multiple function_calls → no duplicate ids, no bail (issue-26)", () => {
+    const host = [
+        sys("SYS"),
+        user("u1", "task"),
+        user("u2", "<system-reminder>runtime-context</system-reminder>"),
+        {
+            id: "a1",
+            role: "assistant",
+            content: [
+                { type: "reasoning", text: "thinking" },
+                { type: "tool-call", id: "call1", name: "f1" },
+                { type: "tool-call", id: "call2", name: "f2" },
+                { type: "tool-call", id: "call3", name: "f3" },
+            ],
+            timestamp: 1,
+        },
+        { id: "t1", role: "tool", content: "r1", toolCallId: "call1", timestamp: 1 },
+        { id: "t2", role: "tool", content: "r2", toolCallId: "call2", timestamp: 1 },
+        { id: "t3", role: "tool", content: "r3", toolCallId: "call3", timestamp: 1 },
+    ];
+    const wire = {
+        model: "fake-model",
+        input: [
+            { type: "message", role: "developer", content: "SYS" },
+            { type: "message", role: "user", content: [{ type: "input_text", text: "task" }] },
+            { type: "message", role: "user", content: [{ type: "input_text", text: "<system-reminder>runtime-context</system-reminder>" }] },
+            { type: "reasoning", id: "rs1", summary: [] },
+            { type: "function_call", call_id: "call1", name: "f1", arguments: "{}" },
+            { type: "function_call", call_id: "call2", name: "f2", arguments: "{}" },
+            { type: "function_call", call_id: "call3", name: "f3", arguments: "{}" },
+            { type: "function_call_output", call_id: "call1", output: "r1" },
+            { type: "function_call_output", call_id: "call2", output: "r2" },
+            { type: "function_call_output", call_id: "call3", output: "r3" },
+        ],
+    };
+    const ids = resolve(wire, host);
+    assert.ok(Array.isArray(ids), "must not bail on reasoning + multiple function_calls");
+    assert.strictEqual(ids[0], "u1", "the real user message keeps its store id");
+    assert.strictEqual(ids[1], "u2", "the durable reminder carrier keeps its store id");
+    assert.strictEqual(ids[2], "a1", "the reasoning item stamps the assistant's store id");
+    for (let i = 3; i <= 5; i++) {
+        assert.match(ids[i], /^bilisrv-[0-9a-f]{24}$/, `continuation fc item ${i} gets a derived unique id`);
+    }
+    assert.strictEqual(ids[6], "t1");
+    assert.strictEqual(ids[7], "t2");
+    assert.strictEqual(ids[8], "t3");
+    assert.strictEqual(new Set(ids).size, ids.length, "no duplicate ids");
+});
+
+// issue-26 FINAL-ANSWER shape: the responses converter splits one assistant
+// entry's thinking+text into a `reasoning` item followed by a `message`
+// (role=assistant) item. The reasoning consumes the asst candidate; the
+// trailing text message used to classify norm:1:asst and demand a SECOND asst
+// candidate that does not exist → null slot → the whole turn bailed to h_ →
+// the #8452 egress gate rejected it (the dsh-responses red; diagnostics
+// nulls@=[13] on every request wire >= 15). Fix: a message item immediately
+// following a reasoning item is the SAME assistant entry → derived stable id.
+test("fix: final answer reasoning + assistant message → message gets derived id, no bail (issue-26)", () => {
+    const host = [
+        sys("SYS"),
+        user("u1", "task"),
+        {
+            id: "a1",
+            role: "assistant",
+            content: [
+                { type: "reasoning", text: "thinking" },
+                { type: "text", text: "final answer" },
+            ],
+            timestamp: 1,
+        },
+    ];
+    const wire = {
+        model: "fake-model",
+        input: [
+            { type: "message", role: "developer", content: "SYS" },
+            { type: "message", role: "user", content: [{ type: "input_text", text: "task" }] },
+            { type: "reasoning", id: "rs1", summary: [] },
+            { type: "message", role: "assistant", content: [{ type: "output_text", text: "final answer" }] },
+        ],
+    };
+    const ids = resolve(wire, host);
+    assert.ok(Array.isArray(ids), "must not bail on the final answer (reasoning + assistant message)");
+    assert.strictEqual(ids[0], "u1", "the real user message keeps its store id");
+    assert.strictEqual(ids[1], "a1", "the reasoning item stamps the assistant's store id");
+    assert.match(ids[2], /^bilisrv-[0-9a-f]{24}$/, "the final-answer message gets a derived id (no second asst candidate demanded)");
+    assert.strictEqual(new Set(ids).size, ids.length, "no duplicate ids");
+});
