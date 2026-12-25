@@ -1791,8 +1791,21 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     // (ctx.ledgerView) — the tail-only input is never foldable on its own.
     // undefined = judge on the input (the full pass, byte-identical).
     const scan = ctx.ledgerView ?? io.messages;
+    // #9316: when the host hands us an applyView (the advisory / status
+    // recompute lanes), BUILD on it too — not only screen on it. Building on
+    // the larger `scan` produced units whose boundary refs fall OUTSIDE the
+    // applyView → BoundaryNotFoundError at the screen → silently dropped. The
+    // #9316 incident: scan=40, applyView=15, every unit died at the screen and
+    // the session never folded (usage overflowed to 510%). With no applyView set
+    // — today's incremental #9160 pass and the plain full pass both leave it
+    // unset — build falls back to `scan` exactly as before, byte-identical,
+    // including the #2663 pre-prune integritySource split (screenArray may still
+    // be the pre-prune original; build stays on the post-prune view, a superset
+    // relationship that never strands a ref). An incremental caller that does set
+    // applyView builds on it too — the #3236-consistent behavior, not a new path.
+    const buildArray = io.effects.applyView ?? scan;
     const protectedRefs = computeProtectedRefs(
-      scan,
+      buildArray,
       io.state,
       ctx.config,
       ctx.countTokens,
@@ -1803,7 +1816,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     const screenArray =
       io.effects.applyView ?? io.effects.originalMessages ?? scan;
     const contextRanges = buildCompressibleRanges(
-      scan,
+      buildArray,
       io.state,
       ctx.config,
       protectedRefs,
