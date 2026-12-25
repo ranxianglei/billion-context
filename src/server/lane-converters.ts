@@ -46,9 +46,7 @@ import {
 import {
     ABSORB_TOOL_NAME,
     BILI_ACP_READONLY_TOOLS_RESPONSES,
-    BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE,
     BILI_ACP_TOOLS_RESPONSES,
-    BILI_ACP_TOOLS_RESPONSES_NO_RANGE,
     READ_ORIGINAL_IMAGE_TOOL,
     READ_ORIGINAL_IMAGE_TOOL_GOOGLE,
     READ_ORIGINAL_IMAGE_TOOL_OPENAI,
@@ -59,9 +57,7 @@ import {
     RULE_TOOL_RESPONSES,
     absorbToolsFor,
     blockOpsTools,
-    retrieveToolsFor,
 } from "../compress-tool.js";
-import { ccrLoopConfig, contentStoreOf, retrieveToolName } from "../store.js";
 import { egressPlaneGateOn, keepResponseId, renderNone as knobRenderNone } from "../knobs.js";
 import { stripDecisionReasoningFields } from "../nudge-decide.js";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
@@ -122,23 +118,23 @@ const googleAdapter: WireLaneAdapter = {
     },
     toWire: (a: ToWireArgs) => {
         let contents: GoogleContent[] = coreToGoogle(a.core as BiliMessage[], { model: a.model });
-        // #1876: system anchor notes merge into the trailing user turn.
-        if (a.systemNotes.length > 0) contents = appendGoogleNudge(contents, a.systemNotes.join("\n\n---\n\n"), a.model);
         if (a.nudgeText !== undefined) contents = appendGoogleNudge(contents, a.nudgeText, a.model);
         const src = a.parsed as GoogleRequestBody;
+        // #9229: flow-table authority — the booked system row renders as-is;
+        // the legacy path re-stitches client head + bili parts (unchanged).
         const extraParts = a.systemParts.slice(a.clientSystem ? 1 : 0);
-        const systemInstruction = extraParts.length > 0 ? { parts: a.systemParts.map((text) => ({ text })) } : src.systemInstruction;
+        const legacyInstruction = extraParts.length > 0 ? { parts: a.systemParts.map((text) => ({ text })) } : src.systemInstruction;
+        const systemInstruction = a.flowSystem !== undefined ? { parts: [{ text: a.flowSystem }] } : legacyInstruction;
         return { ...src, contents, tools: a.tools, systemInstruction };
     },
     buildTools: (a: BuildToolsArgs) => {
         const specs = [
             ...(a.absorbActive ? [absorbToolsFor((a.absorbBlock as { toolName?: string })?.toolName ?? ABSORB_TOOL_NAME).google] : []),
             ...(a.rulesActive ? [RULE_TOOL_GOOGLE] : []),
-            ...(a.ccrOn ? [retrieveToolsFor(retrieveToolName(a.session)).google] : []),
             ...(a.imageRescaleArmed ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []),
             ...(a.blockOpsActive ? blockOpsTools().google : []),
         ];
-        return injectGoogleTool(a.tools as GoogleTool[] | undefined, specs, a.toolPrompts, a.ccrOn, a.externalOn) as unknown[];
+        return injectGoogleTool(a.tools as GoogleTool[] | undefined, specs, a.toolPrompts, a.externalOn) as unknown[];
     },
     buildDecideSideBody: (a: DecideSideBodyArgs) => {
         const src = a.parsed as GoogleRequestBody;
@@ -161,7 +157,6 @@ const googleAdapter: WireLaneAdapter = {
     },
     buildPreparedExtra: (a: LanePreparedExtra) => ({
         google: { system: a.clientSystem, model: a.model },
-        systemNotes: a.systemNotes,
         renderTags: a.renderStrategy,
     }),
 };
@@ -190,7 +185,7 @@ export function prepareGoogleCountTokens(
         // prospective r<rid> first so the preview counts what the plane would actually
         // serve. No-op when the plane is off.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
-        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: ccrLoopConfig(session, { ...config, egressPlaneOn: egressPlaneGateOn() }), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: { ...config, egressPlaneOn: egressPlaneGateOn() }, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only" });
         const stripped = turn.messages; // #9176: no host-side strip (matches the main lane)
         const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(stripped as BiliMessage[], { model }) };
         delete (rebuilt as Record<string, unknown>).prompt_cache_key; // #9114: pck parity with the main lane
@@ -253,7 +248,7 @@ const anthropicAdapter: WireLaneAdapter = {
     // sessions (their own marks on message blocks or tools entries — WC-010's
     // combined budget) pass through untouched; otherwise bili computes its own
     // marks against the exact core toWire renders. Ephemeral tail count is 0:
-    // the record leg no longer appends CCR injections (#9175 egress ruling).
+    // the record leg no longer appends store-side injections (#9175 egress ruling).
     computeCacheMarks: (a: CacheMarksArgs) => {
         const src = a.parsed as AnthropicRequestBody;
         const clientControls = clientCacheControlsFromSidecars(a.core);
@@ -274,12 +269,15 @@ const anthropicAdapter: WireLaneAdapter = {
     toWire: (a: ToWireArgs) => {
         const src = a.parsed as AnthropicRequestBody;
         const cm = a.cacheMarks;
-        let messages: AnthropicWireMessage[] = coreToAnthropic(a.core as BiliMessage[], cm ? (cm.marks ?? cm.clientControls) : undefined);
-        // #1876: system anchor notes ride as user messages before the trailing
-        // run (the anchor-rewritten head itself goes out via `system` below).
-        if (a.systemNotes.length > 0) {
-            messages = insertBeforeTrailingSystemRun(messages, a.systemNotes.map((text) => ({ role: "user" as const, content: text })));
-        }
+        // #9214: threads relay — a continue sends only the delta (the ledger
+        // seed prefix is already upstream and referenced by previous_message_id);
+        // a create re-uploads the full view. The tail slice skips the cache marks
+        // (they are computed for the full view and would misalign on the tail).
+        const threads = a.threads;
+        const renderCore = threads?.mode === "continue" && threads.tailFrom !== undefined
+            ? (a.core as BiliMessage[]).slice(threads.tailFrom)
+            : (a.core as BiliMessage[]);
+        let messages: AnthropicWireMessage[] = coreToAnthropic(renderCore, threads?.mode === "continue" ? undefined : (cm ? (cm.marks ?? cm.clientControls) : undefined));
         if (a.nudgeText !== undefined) {
             messages = insertBeforeTrailingSystemRun(messages, [{ role: "user", content: a.nudgeText }]);
         }
@@ -308,32 +306,58 @@ const anthropicAdapter: WireLaneAdapter = {
         // [#2864] diagnostic: a signed thinking pair lost between inbound and
         // outbound is a replayable-asset violation worth one warn per episode.
         warnAnthropicThinkingPairs((src.messages ?? []) as unknown[], messages, a.log, a.session.id);
-        // #1876/#1085: the client's system head rides byte-exact (an array
-        // stays an array — never flattened, never mutated); an anchor-rewritten
-        // head collapses to one block carrying the client's cache_control;
-        // bili's parts append as a trailing block.
-        const fresh = extractSystem(src.system) ?? "";
-        const head = a.clientSystem === fresh ? src.system : buildSystem(a.clientSystem, src.system);
-        const biliParts = a.systemParts.length > 0 && a.clientSystem !== "" && a.systemParts[0] === a.clientSystem
-            ? a.systemParts.slice(1)
-            : a.systemParts;
-        let system: AnthropicRequestBody["system"] = appendSystemText(biliParts.join("\n\n"), head);
+        // #9229: flow-table authority — when the booked view carries the system
+        // row, its text IS the outbound head, rendered as-is. The table holds
+        // ONE flat string, so a client array head collapses to a single text
+        // block carrying the FIRST client cache_control (later blocks'
+        // breakpoints are not preserved — inherent to "render what the table
+        // says"). Without a booked row the legacy path applies: the client's
+        // head rides byte-exact (an array stays an array — never flattened,
+        // never mutated); bili's parts append as a trailing block.
+        let system: AnthropicRequestBody["system"];
+        if (a.flowSystem !== undefined) {
+            system = buildSystem(a.flowSystem, src.system);
+        } else {
+            const fresh = extractSystem(src.system) ?? "";
+            const head = a.clientSystem === fresh ? src.system : buildSystem(a.clientSystem, src.system);
+            const biliParts = a.systemParts.length > 0 && a.clientSystem !== "" && a.systemParts[0] === a.clientSystem
+                ? a.systemParts.slice(1)
+                : a.systemParts;
+            system = appendSystemText(biliParts.join("\n\n"), head);
+        }
         // #1637/#1876: stamp bili's fallback breakpoint — only when the client
         // does not manage its own caching (client marks win, never doubled).
         system = stampAnthropicSystemCacheControl(system, cm !== undefined && cm.marks !== undefined);
         const body: Record<string, unknown> = { ...src, messages, system, tools: a.tools };
         delete body.prompt_cache_key;
+        // #9214: render the threads `thread` field. The relay decision (create vs
+        // continue + the recorded tail) comes from the orchestrator; a non-threads
+        // turn leaves the client's own `thread` field (if any) in `...src`.
+        if (threads !== undefined) {
+            if (threads.mode === "continue") {
+                body.thread = { type: "continue", previous_message_id: threads.previousMessageId };
+                // #9214: the Anthropic message-threads API fixes `system` AND `tools`
+                // at thread creation — a continue carries ONLY the delta messages
+                // (upstream rejects a continue carrying either with
+                // `thread_unsupported_request: system` / `: tools`). The thread already
+                // holds the system + tool surface from its create turn, so strip bili's
+                // assembled system and injected tools from a continue.
+                delete body.system;
+                delete body.tools;
+            } else {
+                body.thread = { type: "create" };
+            }
+        }
         return body;
     },
     buildTools: (a: BuildToolsArgs) => {
         const specs = [
             ...(a.absorbActive ? [absorbToolsFor((a.absorbBlock as { toolName?: string })?.toolName ?? ABSORB_TOOL_NAME).anthropic] : []),
             ...(a.rulesActive ? [RULE_TOOL] : []),
-            ...(a.ccrOn ? [retrieveToolsFor(retrieveToolName(a.session)).anthropic] : []),
             ...(a.imageRescaleArmed ? [READ_ORIGINAL_IMAGE_TOOL] : []),
             ...(a.blockOpsActive ? blockOpsTools().anthropic : []),
         ];
-        return injectTool(a.tools as unknown[] | undefined, specs, a.toolPrompts, a.ccrOn, a.externalOn) as unknown[];
+        return injectTool(a.tools as unknown[] | undefined, specs, a.toolPrompts, a.externalOn) as unknown[];
     },
     buildDecideSideBody: (a: DecideSideBodyArgs) => {
         const src = a.parsed as AnthropicRequestBody;
@@ -363,20 +387,17 @@ const anthropicAdapter: WireLaneAdapter = {
         return sideBody;
     },
     buildPreparedExtra: (a: LanePreparedExtra) => {
-        // #2499: the round-2 rebuild must see the SAME head toWire rendered —
-        // an anchor-rewritten head collapses exactly like the outbound (the
-        // spine must not mutate parsed, so recompute the same value).
+        // #2499: the round-2 rebuild must see the SAME client head toWire
+        // rendered (the spine must not mutate parsed, so recompute the same
+        // value from the raw client system).
         const raw = (a.parsed as AnthropicRequestBody).system;
         const fresh = extractSystem(raw) ?? "";
         return {
             anthropicSystem: a.clientSystem === fresh ? raw : buildSystem(a.clientSystem, raw),
             anthropicCacheMarks: a.cacheMarks?.marks,
             anthropicClientCacheControls: a.cacheMarks?.clientControls,
-            systemNotes: a.systemNotes,
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
-            attachedRetrievals: a.attachedRetrievals,
-            attachedRetrievalNoteIds: a.attachedRetrievalNoteIds,
         };
     },
 };
@@ -404,9 +425,8 @@ const openaiAdapter: WireLaneAdapter = {
     toWire: (a: ToWireArgs) => {
         const src = a.parsed as OpenAIRequestBody;
         let messages: OpenAIMessage[] = coreToOpenai(systemToUser(a.core as BiliMessage[], (m) => isRenderedSummaryMessage(m)));
-        messages = injectOpenaiSystem(messages, a.systemParts);
-        // #1876: system anchor notes ride as trailing user messages.
-        if (a.systemNotes.length > 0) messages = [...messages, ...a.systemNotes.map((text) => ({ role: "user" as const, content: text }))];
+        // #9229: flow-table authority — the booked system row renders as-is.
+        messages = injectOpenaiSystem(messages, a.flowSystem !== undefined ? [a.flowSystem] : a.systemParts);
         if (a.nudgeText !== undefined) messages = [...messages, { role: "user", content: a.nudgeText }];
         messages = hardenOpenaiAssistantContent(messages);
         const body: Record<string, unknown> = { ...src, messages, tools: a.tools };
@@ -417,11 +437,10 @@ const openaiAdapter: WireLaneAdapter = {
         const specs = [
             ...(a.absorbActive ? [absorbToolsFor((a.absorbBlock as { toolName?: string })?.toolName ?? ABSORB_TOOL_NAME).openai] : []),
             ...(a.rulesActive ? [RULE_TOOL_OPENAI] : []),
-            ...(a.ccrOn ? [retrieveToolsFor(retrieveToolName(a.session)).openai] : []),
             ...(a.imageRescaleArmed ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []),
             ...(a.blockOpsActive ? blockOpsTools().openai : []),
         ];
-        return injectOpenaiTool(a.tools as OpenAITool[] | undefined, specs, a.toolPrompts, a.ccrOn, a.externalOn) as unknown[];
+        return injectOpenaiTool(a.tools as OpenAITool[] | undefined, specs, a.toolPrompts, a.externalOn) as unknown[];
     },
     buildDecideSideBody: (a: DecideSideBodyArgs) => {
         const src = a.parsed as OpenAIRequestBody;
@@ -439,7 +458,6 @@ const openaiAdapter: WireLaneAdapter = {
     },
     buildPreparedExtra: (a: LanePreparedExtra) => ({
         openaiSystemText: a.clientSystem,
-        systemNotes: a.systemNotes,
         renderTags: a.renderStrategy,
         reasoningBlank: a.reasoningBlank,
     }),
@@ -511,15 +529,12 @@ const responsesAdapter: WireLaneAdapter = {
         }
         rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
         // developer message: the assembled system parts joined responses-style
-        // and injected at the head role.
-        const devParts = a.systemParts.filter((s) => s && s.length > 0);
+        // and injected at the head role. #9229: the booked flow-table system
+        // row renders as-is when present.
+        const devParts = a.flowSystem !== undefined ? [a.flowSystem] : a.systemParts.filter((s) => s && s.length > 0);
         if (devParts.length > 0) {
             const devContent = joinResponsesSystemSections(devParts);
             rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], devContent, projection?.headRole ?? "developer");
-        }
-        // #1876: system anchor notes ride as trailing user messages.
-        if (a.systemNotes.length > 0) {
-            rebuiltInput = [...(rebuiltInput as ResponseInputItem[]), ...a.systemNotes.map((text) => ({ type: "message", role: "user", content: text } as ResponseInputItem))];
         }
         // nudge (decided by runLane, appended to the wire as a user turn).
         if (a.nudgeText) {
@@ -538,18 +553,16 @@ const responsesAdapter: WireLaneAdapter = {
 
     buildTools(a: BuildToolsArgs): unknown[] | undefined {
         const responsesTextProtocol = FORCE_TEXT_PROTOCOL;
-        const ccrOn = a.ccrOn;
         const blockOps = blockOpsTools();
         const respExtra = [
             ...(a.absorbActive ? [absorbToolsFor((a.absorbBlock as { toolName?: string })?.toolName ?? ABSORB_TOOL_NAME).responses] : []),
             ...(a.rulesActive ? [RULE_TOOL_RESPONSES] : []),
-            ...(ccrOn ? [retrieveToolsFor(retrieveToolName(a.session)).responses] : []),
             ...(a.imageRescaleArmed ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []),
             ...(a.blockOpsActive ? blockOps.responses : []),
         ];
         return responsesTextProtocol
-            ? injectResponsesTool(a.tools as unknown[] | undefined, [...(ccrOn ? BILI_ACP_READONLY_TOOLS_RESPONSES : BILI_ACP_READONLY_TOOLS_RESPONSES_NO_RANGE), ...(a.blockOpsActive ? blockOps.responses : [])], a.toolPrompts, a.externalOn)
-            : injectResponsesTool(a.tools as unknown[] | undefined, respExtra.length > 0 ? [...(ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), ...respExtra] : (ccrOn ? BILI_ACP_TOOLS_RESPONSES : BILI_ACP_TOOLS_RESPONSES_NO_RANGE), a.toolPrompts, a.externalOn);
+            ? injectResponsesTool(a.tools as unknown[] | undefined, [...BILI_ACP_READONLY_TOOLS_RESPONSES, ...(a.blockOpsActive ? blockOps.responses : [])], a.toolPrompts, a.externalOn)
+            : injectResponsesTool(a.tools as unknown[] | undefined, respExtra.length > 0 ? [...BILI_ACP_TOOLS_RESPONSES, ...respExtra] : BILI_ACP_TOOLS_RESPONSES, a.toolPrompts, a.externalOn);
     },
 
     buildDecideSideBody(a: DecideSideBodyArgs): Record<string, unknown> {
@@ -565,7 +578,6 @@ const responsesAdapter: WireLaneAdapter = {
 
     buildPreparedExtra(a: LanePreparedExtra) {
         return {
-            systemNotes: a.systemNotes,
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
         };

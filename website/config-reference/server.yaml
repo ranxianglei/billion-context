@@ -345,9 +345,9 @@ entries:
     group: behavior
     id: tt.chain
     site_group: beh
-    desc_en: "Body-content detection of bili→bili chains (off: body scanning can false-positive on CCR/model-echoed text); by default only x-bili-hop drives chain recognition."
-    desc_zh: "按请求体内容识别 bili→bili 链（默认关：正文扫描会对 CCR/模型回声文本误报）；默认仅 x-bili-hop 驱动链识别。"
-    desc_ja: "bili→bili チェーンのボディコンテンツ検出（オフ：ボディスキャンは CCR/モデルエコーテキストで誤検出する可能性がある）；デフォルトでは x-bili-hop のみでチェーン認識を駆動します。"
+    desc_en: "Body-content detection of bili→bili chains (off: body scanning can false-positive on model-echoed text); by default only x-bili-hop drives chain recognition."
+    desc_zh: "按请求体内容识别 bili→bili 链（默认关：正文扫描会对模型回声文本误报）；默认仅 x-bili-hop 驱动链识别。"
+    desc_ja: "bili→bili チェーンのボディコンテンツ検出（オフ：ボディスキャンはモデルエコーテキストで誤検出する可能性がある）；デフォルトでは x-bili-hop のみでチェーン認識を駆動します。"
     site_en: "<code>chainContentDetection</code> — recognize bili-owned traffic by body content (off; false-positive risk)."
     site_zh: "<code>chainContentDetection</code> —— 按请求体内容识别 bili 自有流量（默认关；有误报风险）。"
   - key: chainEgressStamp
@@ -362,18 +362,6 @@ entries:
     desc_ja: "送信時にモデル可視の <bili-chain/> チェックポイントキャリアを発行します（オフ：モデルはこれを幻覚入力として扱い、トークンを消費します）。"
     site_en: "<code>chainEgressStamp</code> — model-visible stamp on egress messages (off; burns tokens)."
     site_zh: "<code>chainEgressStamp</code> —— 在出口消息上打模型可见的标记（默认关；消耗 token）。"
-  - key: stableSystemAnchor
-    type: boolean
-    default: "false"
-    env: BILI_STABLE_SYSTEM_ANCHOR
-    group: behavior
-    id: tt.anchor
-    site_group: beh
-    desc_en: "Best-effort wire-layer prefix-cache anchor: re-sends the first-seen head system bytes even when the client changes them (plain-proxy lanes only)."
-    desc_zh: "线路层尽力而为的前缀缓存锚点：客户端改动头部 system 时仍重发首次见到的字节（仅纯代理通道）。"
-    desc_ja: "ベストエフォートのワイヤーレイヤープレフィックスキャッシュアンカー：クライアントが変更した場合でも、最初に確認されたヘッドシステムバイトを再送信します（プレーンプロキシレーンのみ）。"
-    site_en: "<code>stableSystemAnchor</code> — best-effort wire-layer prefix-cache anchor (off; plain-proxy lanes)."
-    site_zh: "<code>stableSystemAnchor</code> —— 线路层尽力而为的前缀缓存锚点（默认关；纯代理通道）。"
   - key: compat
     type: "{ roles?, dropFields?, streamErrorShape?, noCacheControl?, keepResponseId? }"
     default: "{} (disabled)"

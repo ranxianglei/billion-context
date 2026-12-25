@@ -1,6 +1,6 @@
 /**
  * #8908 — the record path's per-row upsert (upsertEgressRows) replaces
- * diffEgressView's full structural diff on the persistence leg. These tests pin
+ * buildFoldOps's full structural diff on the persistence leg. These tests pin
  * the CONTRACT:
  *   - a bound row (declared acp tag rid, else the ingress-stamped r<rid>) whose
  *     bytes are unchanged emits NO op; changed bytes emit U (never I, never a
@@ -10,7 +10,7 @@
  *   - a prev row the client trimmed is NEVER traversed and emits NO D — D is
  *     produced only by the compress fold (#8896), so the D-gate's "client
  *     deleted history it was told to keep" fault is retired (issue #8908 pt 5);
- *   - the three binding guards mirror diffEgressView exactly (msgid agreement,
+ *   - the three binding guards mirror buildFoldOps exactly (msgid agreement,
  *     #8841 direction, #8841 fork cutoff) — a rejected bind enters fresh, it
  *     does not corrupt the state;
  *   - reply rows allocated after the kernel start above the request-row rids
@@ -24,7 +24,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
     upsertEgressRows,
-    diffEgressView,
+    buildFoldOps,
     egressReplay,
     EGRESS_SYSTEM_MSGID,
     type EgressOp,
@@ -249,7 +249,7 @@ test("ingress-stamped request rids PRESERVE their numbers over a NON-EMPTY prev 
 
 test("fold-owned carrier (acp_summary, no rid) is NOT re-entered by the record-leg upsert (#9003) — the fold (#8896) booked it once; re-entry minted a fresh rid every turn and forked the upstream prefix (the gate's 266-carrier / 0-D prompt-cache death)", () => {
     const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
-    // The fold booked the carrier at rid 5 (diffEgressView — the only D path).
+    // The fold booked the carrier at rid 5 (buildFoldOps — the only D path).
     const prev: EgressViewRow[] = [
         stampedRow(4, '{"id":"r4","role":"user","text":"a"}'),
         carrierRow("acp_summary_b1", carrierBytes, { rid: 5 }),
@@ -388,7 +388,7 @@ test("an UNBOOKED carrier (a fold path that does not book: preflight / loop-core
     assert.equal(ledger.filter(r => r.type === "text").length, 3, "the 3 new messages");
 });
 
-test("a fold booking AFTER the upsert already booked an unbooked carrier converges to ONE carrier row — diffEgressView retires the upsert-booked row and enters the fold's own; no duplicate ever lands on the wire (#9003 follow-up)", () => {
+test("a fold booking AFTER the upsert already booked an unbooked carrier converges to ONE carrier row — buildFoldOps retires the upsert-booked row and enters the fold's own; no duplicate ever lands on the wire (#9003 follow-up)", () => {
     const carrierBytes = '{"id":"acp_summary_b1","role":"system","text":"[Compressed conversation section] kept"}';
     // The upsert booked the carrier (fresh I) on a path where the fold did not.
     const ops1 = upsertEgressRows([], [
@@ -396,13 +396,13 @@ test("a fold booking AFTER the upsert already booked an unbooked carrier converg
         carrierRow("acp_summary_b1", carrierBytes),
     ], 0);
     let ledger = egressReplay([], ops1, "s");
-    // Later the MCP compress fold books the SAME carrier (fold:true → diffEgressView).
+    // Later the MCP compress fold books the SAME carrier (fold:true → buildFoldOps).
     const next: EgressViewRow[] = [
         stampedRow(4, '{"id":"r4","role":"user","text":"a"}', { declaredRid: 4 }),
         carrierRow("acp_summary_b1", carrierBytes),
     ];
     const frontier = Math.max(...ledger.map(r => r.rid ?? 0));
-    const ops2 = diffEgressView(ledger, next, frontier, {});
+    const ops2 = buildFoldOps(ledger, next, frontier, {});
     ledger = egressReplay(ledger, ops2, "s");
     assert.equal(ledger.filter(r => r.type === "acp_summary").length, 1, `exactly ONE carrier after the fold converges, got ${ledger.filter(r => r.type === "acp_summary").length}: ${JSON.stringify(ledger.map(r => [r.type, r.rid, r.msgid]))}`);
     assert.equal(countType(ops2, "I"), 1, "the fold enters its own carrier");

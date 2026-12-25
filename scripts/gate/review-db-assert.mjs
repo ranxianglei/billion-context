@@ -15,7 +15,7 @@
 //       host msgid on any non-sentinel, non-carrier row is a leak (FAIL). A
 //       fully idless flow reconciles VACUOUSLY with a loud note — identity
 //       is validated by R4 (rid density), R5 (acp tag == m+rid), R2 (state
-//       replay) and R7 (no-U). The system sentinel (msgid='egress-system')
+//       replay) and R7 (no-U). The system sentinel (msgid='egress-system' / rid 0, #9013)
 //       and acp_summary_* / acp_turn_sep_* (ordering-repair carriers) rows
 //       are non-host kernel artifacts — excluded and reported by count.
 //   R2  egress_flow <-> egress_state: faithful applyOpsToState replay
@@ -191,7 +191,11 @@ const blockState = bili.prepare("SELECT block_id, pos, op_seq, flow_op_seq FROM 
 
 const flowI = flowRows.filter((r) => r.row_type === "I");
 const dRows = flowRows.filter((r) => r.row_type === "D");
-const sysSentinel = (r) => r.msgid === "egress-system";
+// #9013: U rows carry no msgid by design — identity is the rid, and the
+// system row is the sentinel rid 0. A system-row U (cache-anchor refresh) must
+// be recognised as the system row, so key the sentinel on rid 0 too (U rows
+// never carry the msgid constant, so the old check misclassified every system U).
+const sysSentinel = (r) => r.msgid === "egress-system" || r.rid === 0;
 
 // Kernel-minted carrier msgids — never host identity, never in the host ledger:
 // the fold's acp_summary_<blockId> summary carrier AND the Responses ordering

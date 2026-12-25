@@ -33,12 +33,12 @@ import {
     type EgressBlockSnapshot,
 } from "../src/storage/egress-block.ts";
 import { egressAppendTurn, egressStateView } from "../src/storage/egress-state.ts";
-import type { CompressionBlock, CompressionState } from "acp-kernel";
+import type { CompressionBlock } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-block-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 interface Harness {
     db: ReturnType<typeof openSqliteDatabase>["db"];
@@ -412,8 +412,8 @@ test("#9151 follow-up: block-table kstate_json is a WRITE-ONLY historical snapsh
             stats: { turns: 3, calls: 1 },
             nudge: { atRefSeq: 5, atRawId: 2 },
             nextRuleId: 7,
-        } as unknown as CompressionState;
-        const kstateJson = serializeKstateResidual(state);
+        };
+        const kstateJson = serializeKstateResidual(state as unknown as Parameters<typeof serializeKstateResidual>[0]);
         egressBlockAppend(H.db, S, ops, kstateJson, 1_000);
         // the snapshot landed on BOTH block tables, byte-identical to the residual
         const stateRow = H.db.prepare("SELECT kstate_json FROM egress_block_state WHERE session_id = ? AND block_id = ?").get(S, "blk_a") as { kstate_json: string } | undefined;

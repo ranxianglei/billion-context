@@ -17,7 +17,7 @@ import { promptMassOfWireBody } from "./prompt-mass.js";
 import * as pfChannel from "./pf-channel.js";
 import { probeLiveness, type LivenessVerdict } from "../liveness.js";
 import { BILI_PASSTHROUGH_HEADER, CALIBRATED_TEXT_TOKEN_RATIO, MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
-import { DSH_COMPACTION_MARKER_SNIFF, isDshCompactionCall } from "../server/dsh-compaction-guard.js";
+import { DSH_COMPACT_HEADER, DSH_COMPACTION_MARKER_SNIFFS, dshCompactHeaderDeclared, isDshCompactionCall } from "../server/dsh-compaction-guard.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusal, encodeApigCredential, inboundSignedScheme, recordSignedRefusal, resignEnabled, resignPassthroughEnabled, signedRefusal } from "../apig-resign.js";
 
 /** #2924: takeover-gate verdict. `true` claims the request; `false` keeps the
@@ -642,8 +642,9 @@ function hostExemptedByNoProxy(host: string, env: NodeJS.ProcessEnv): boolean {
 }
 
 /** #2592/#2709: client-side mirror of the passthrough lane's cheap ASCII
- *  prefilter — true when the dispatch body contains DSH_COMPACTION_MARKER_SNIFF
- *  (the exact bytes the server sniffs; imported, not re-derived). A hit is NOT
+ *  prefilter — true when the dispatch body contains ANY tracked
+ *  DSH_COMPACTION_MARKER_SNIFFS wording (the exact bytes the server sniffs;
+ *  imported, not re-derived). A hit is NOT
  *  decisive (a conversation that merely quotes the directive matches too); the
  *  diverted request lands on the proxy's unattributed passthrough lane, where
  *  detectPassthroughDshCompactionCall runs the marker-decisive
@@ -656,7 +657,17 @@ function hostExemptedByNoProxy(host: string, env: NodeJS.ProcessEnv): boolean {
  *  input's own body (spec: init overrides), mirroring fetchMethodOf. */
 async function dshCompactionMarkerInBody(input: string | URL | Request, init?: RequestInit): Promise<boolean> {
     const text = await readableModelBodyText(input, init);
-    return text !== undefined && text.includes(DSH_COMPACTION_MARKER_SNIFF);
+    return text !== undefined && DSH_COMPACTION_MARKER_SNIFFS.some((sniff) => text.includes(sniff));
+}
+
+/** Declared-field identification (dsh 0.3.0+): dsh's own adapter header
+ *  x-deepseek-harness-compact: 1 on the dispatch — read through
+ *  outgoingHeadersOf (#3329 normalization: init.headers wins over a Request's
+ *  own, lowercase record). Declarations do NOT need a readable body: a stream
+ *  body that the text marker cannot peek still declares itself here. */
+function dshCompactionDeclaredInDispatch(input: string | URL | Request, init?: RequestInit): boolean {
+    const headers = outgoingHeadersOf(input, init);
+    return headers !== undefined && dshCompactHeaderDeclared(headers);
 }
 
 /** #5686: readable plain-text form of a dispatch body for marker probing.
@@ -1851,10 +1862,12 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // raw history (compression substrate destroyed, identity fork
             // follows — the #5517/#5656 report cluster). "Either compress,
             // or refuse" (#3651 ruling): with no usable proxy, refusal is the
-            // only legal outcome for THIS call class. Only a MARKER-DECISIVE
-            // call refuses (final user message starts with COMPACTION_
-            // INSTRUCTION via isDshCompactionCall — quoting the directive
-            // mid-body, Google/custom wires, and unreadable/stream bodies keep
+            // only legal outcome for THIS call class. A DECLARED call (dsh's
+            // own x-deepseek-harness-compact: 1 adapter header) refuses with no
+            // body read at all; otherwise only a MARKER-DECISIVE call refuses
+            // (final user message starts with a tracked COMPACTION_INSTRUCTION
+            // via isDshCompactionCall — quoting the directive mid-body,
+            // Google/custom wires, and UNdeclared unreadable/stream bodies keep
             // today's direct semantics exactly; fail-open per #2496/#4912).
             // Routed /bili/ dispatches are excluded — they still reach a bili
             // instance whose own guards (#2043 lane) handle the call with full
@@ -1868,20 +1881,36 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 fetchMethodOf(defaultInput, init) === "POST" &&
                 isModelApiUrl(dispatchUrl)
             ) {
-                const bodyText = prep.outcome === "restored" ? prep.body : await readableModelBodyText(defaultInput, init);
-                if (bodyText !== undefined && bodyText.includes(DSH_COMPACTION_MARKER_SNIFF)) {
+                // Declared-field first (dsh 0.3.0+): dsh's own adapter header
+                // identifies the call with NO body read — an unreadable/stream
+                // body (the text path's fail-open case) still refuses here, and
+                // a reworded INSTRUCTION can no longer blind the lane. The
+                // marker-decisive text path stays as the fallback for installs
+                // that stamp nothing (#2193 lesson).
+                const declaredCompact = dshCompactionDeclaredInDispatch(defaultInput, init);
+                // A declared call refuses WITHOUT reading the body — skip the
+                // read entirely (a stream body is unreadable anyway: the text
+                // path's fail-open case).
+                const bodyText = declaredCompact ? undefined : (prep.outcome === "restored" ? prep.body : await readableModelBodyText(defaultInput, init));
+                const markerHit = bodyText !== undefined && DSH_COMPACTION_MARKER_SNIFFS.some((sniff) => bodyText.includes(sniff));
+                if (declaredCompact || markerHit) {
                     const hint = modelProtocolHintFromUrl(dispatchUrl);
                     if (hint !== null) {
-                        let parsed: unknown;
-                        try {
-                            parsed = JSON.parse(bodyText);
-                        } catch {
-                            parsed = undefined;
+                        let decisive = declaredCompact;
+                        if (!decisive) {
+                            let parsed: unknown;
+                            try {
+                                parsed = JSON.parse(bodyText ?? "");
+                            } catch {
+                                parsed = undefined;
+                            }
+                            decisive = parsed !== undefined && isDshCompactionCall(hint, parsed);
                         }
-                        if (parsed !== undefined && isDshCompactionCall(hint, parsed)) {
+                        if (decisive) {
+                            const basis = declaredCompact ? `declared ${DSH_COMPACT_HEADER} header` : "final user message = COMPACTION_INSTRUCTION";
                             state.onDispatch?.(dispatchUrl, "refused");
-                            if (degradeLog !== undefined) noteDispatchMode("refused", `bili-native: ${degradeLog} — dsh native compaction summarize call refused locally (#5686)`);
-                            logHostEvent("error", "[native-client]", `bili-native: dsh native compaction summarize call refused LOCALLY (422) instead of a direct send — no usable bili proxy at this moment, and forwarding would let the checkpoint land upstream and durably shadow this session's raw history (#1729/#5686); dsh logs 'step compaction failed' and continues the turn: ${dispatchUrl}`);
+                            if (degradeLog !== undefined) noteDispatchMode("refused", `bili-native: ${degradeLog} — dsh native compaction summarize call refused locally (#5686, ${basis})`);
+                            logHostEvent("error", "[native-client]", `bili-native: dsh native compaction summarize call refused LOCALLY (422) instead of a direct send (${basis}) — no usable bili proxy at this moment, and forwarding would let the checkpoint land upstream and durably shadow this session's raw history (#1729/#5686); dsh logs 'step compaction failed' and continues the turn: ${dispatchUrl}`);
                             return compactionDirectRefusal(dispatchUrl);
                         }
                     }
@@ -2192,14 +2221,20 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 // RAW provider URL (no settings overlay → nothing routed it) rode
                 // this branch direct and landed — the 4/49 field-report shape, with
                 // only the post-hoc rebase floor (#2742) to catch it. Divert JUST
-                // marker-sniffed POSTs into the proxy's unattributed passthrough
+                // marker-sniffed (or declared-header) POSTs into the proxy's unattributed passthrough
                 // lane (same stamp the overlay-routed case above uses), where the
                 // #2709 guard runs the decisive check: refused (422; dsh logs
                 // "step compaction failed" and continues the turn) — the former
                 // allowDshCompaction opt-out was removed (#3666), so the refusal
                 // is unconditional. Everything else — plain traffic, stream bodies that
                 // cannot be peeked, a dead proxy — keeps #1117's direct semantics.
-                if (fetchMethodOf(input, init) === "POST" && await dshCompactionMarkerInBody(input, init)) {
+                // Declared-field first (dsh 0.3.0+): a dispatch carrying dsh's
+                // own x-deepseek-harness-compact: 1 diverts EVEN when the body
+                // cannot be peeked (stream bodies fail the text marker open) —
+                // the server-side passthrough guard refuses it from the
+                // declaration alone, no body read needed.
+                if (fetchMethodOf(input, init) === "POST"
+                    && (dshCompactionDeclaredInDispatch(input, init) || await dshCompactionMarkerInBody(input, init))) {
                     const compactionOrigin = await readyOrigin(state);
                     if (compactionOrigin !== undefined) {
                         const diverted = `${compactionOrigin}/bili/${url}`;

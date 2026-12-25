@@ -10,6 +10,7 @@ import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, EgressStateCorruptError, appendEgressTurnBatch, mintEgressResTag, markEgressRecordingFault } from "../storage/egress-record.js";
 import { EgressConcurrentWriteError, EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
+import { THREADS_REANCHOR_KEY } from "./threads-lane.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { renderAnchorTag } from "./egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./egress-incremental.js";
@@ -34,18 +35,26 @@ export type HandoffReply = ReturnType<typeof createHandoffReply>;
  * content types. Callers skip nulls: an under-count can only shift a cluster
  * SUFFIX for an identical repeated identity, never mint a wrong bare id.
  */
-function baseIdOfCore(m: BiliMessage): string | null {
+export function baseIdOfCore(m: BiliMessage): string | null {
     const text = m.text ?? "";
+    // #9271: on the egress plane the codec mints NO id — rows are born "" and
+    // the record leg issues the server-issued r<rid> (KDD #28). baseIdOfCore
+    // was the one place still deriving the off-plane content-hash identity on
+    // the plane: the h_ it handed to ClusterCounter leaked into the reply
+    // bytes and faulted the record leg's identity guard. Passing egressPlaneOn
+    // keeps it in the plane's identity space ("" births through ClusterCounter
+    // unchanged, #8949); off-plane the bytes are identical to before.
+    const plane = { egressPlaneOn: egressPlaneGateOn() };
     switch (m.contentType) {
         case "text":
             if (m.imagePart) return null;
-            return deriveCanonicalMessageId(m.originalRole ?? m.role, "text", text);
+            return deriveCanonicalMessageId(m.originalRole ?? m.role, "text", text, plane);
         case "reasoning":
-            return deriveCanonicalMessageId("assistant", "reasoning", text);
+            return deriveCanonicalMessageId("assistant", "reasoning", text, plane);
         case "tool-call":
-            return deriveCanonicalMessageId("assistant", "tool-call", canonicalToolArgs(text), { toolName: m.toolName });
+            return deriveCanonicalMessageId("assistant", "tool-call", canonicalToolArgs(text), { ...plane, toolName: m.toolName });
         case "tool-result":
-            return deriveCanonicalMessageId("tool", "tool-result", text, { toolName: m.toolName });
+            return deriveCanonicalMessageId("tool", "tool-result", text, { ...plane, toolName: m.toolName });
         default:
             return null;
     }
@@ -353,6 +362,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             if (egressStore == null) { deferredSuppressed = true; return; }
             try {
                 appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger });
+                // #9214: the threads fold re-anchor landed — clear the flag.
+                if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
             } catch (err) {
                 // #9021 (rule 0): a corrupt ledger point at finalize time is
                 // critical req-row history — propagate it (mirrors the save()
@@ -544,6 +555,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     prev: pending.prev,
                                     ledger: pending.ledger,
                                 });
+                                // #9214: the threads fold re-anchor landed — clear the flag.
+                                if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
                             } catch (flushErr) {
                                 // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode
                                 // failure=failure): a failed deferred REQ flush is a real
@@ -863,9 +876,12 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // / no store / empty view → captureRid === null). Running it anyway
             // double-records: on a folded re-render the ledger seed below already
             // contains the capture orphan, so the reply is counted twice and
-            // mints a `_1` duplicate id that slips past recordEgressReply's
-            // idempotency guard (it compares bytes.id, and `base_1` !== `base`),
-            // appending a second identical reply row. Gate on captureRid === null.
+            // appended a second time as an identical row. (PRE-#9271 this note
+            // claimed the duplicate "slips past recordEgressReply's idempotency
+            // guard (it compares bytes.id, and `base_1` !== `base`)" — the guard
+            // now compares CONTENT via egressEchoContentEq (#9271), so an
+            // identical re-render WOULD be caught there; the gate stays because
+            // the capture pass already owns the row.) Gate on captureRid === null.
             // #8970: a deferred turn whose flush failed (or whose pending was
             // lost) must NOT fall through to recordEgressReply -- a res row
             // never books without its req batch.

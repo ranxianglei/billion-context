@@ -522,9 +522,9 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && req.url === "/__bili/plugin/manifest") {
         // [#1271/#1278] kernelConfig carries no file/global compress settings; resolve the
         // GLOBAL view exactly like the request path does (applyCompressSettings) so every
-        // opt-in tool — acp_retrieve (#1271), absorb (#1278) — is advertised exactly when the
+        // opt-in tool — absorb (#1278) — is advertised exactly when the
         // operator enabled it at the global level. Unset fields floor to kernel defaults
-        // (DEFAULT_CCR_CONFIG et al. inside applyCompressSettings); per-request/route overrides
+        // inside applyCompressSettings; per-request/route overrides
         // are still enforced at execution time, so the manifest stays conservative as #1192
         // requires. Do not "simplify" this back to `config`.
         // #3243: pass the pack surface's tool descriptions too — resolved from the SAME
@@ -1399,7 +1399,7 @@ function replicaIdFromUrl(url: string, suffix = ""): string | null {
 
 /** GET /__bili/memory — resident-pool diagnostics (#R3): process numbers plus
  * the per-session resident breakdown (lastMessages / pluginSnapshot /
- * blockContents / contentStore / state / other). Read-only, loopback-gated
+ * blockContents / state / other). Read-only, loopback-gated
  * with the rest of /__bili. Top 25 sessions by bytes. */
 async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
     let peakRssBytes: number | null = null;
@@ -1499,8 +1499,6 @@ function sendStats(res: http.ServerResponse): void {
             // `blocks` (same definition as the web list) is the fold-count
             // denominator so the restore:fold ratio is computable from one endpoint.
             wholeBlockRestores: s.stats.wholeBlockRestores ?? 0,
-            wholeBlockRestoresPreciseAvailable: s.stats.wholeBlockRestoresPreciseAvailable ?? 0,
-            rangeRestores: s.stats.rangeRestores,
             blocks: s.state.blocks.length,
             // #901: window credibility — trusted (configured/registry) window vs the
             // largest input recent successful turns actually got through. A wide gap

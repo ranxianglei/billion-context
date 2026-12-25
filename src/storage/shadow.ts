@@ -19,9 +19,11 @@
  *     the unified layer must replay legacy bytes exactly, and production
  *     traffic becomes the migration test corpus. The JSON envelope stays
  *     the sole source of truth at this level.
- *   - `legacy`: the one-line escape hatch — no sidecar at all.
+ *   - `legacy` is RETIRED (#9272): there is no JSON-only lane anymore — a
+ *     legacy or garbage spelling refuses the lane (knobs.ts throws) instead
+ *     of silently running without a sidecar.
  *
- * Failure policy: sidecar problems must NEVER break the legacy write path.
+ * Failure policy: sidecar problems must NEVER break the JSON envelope write path.
  * All work is try/catch'd. The sidecar NEVER gives up on index writes
  * (2026-10-30 owner policy): an ingest failure is recorded loudly — one warn
  * per DISTINCT error message, so a stuck failure mode does not spam every
@@ -32,7 +34,6 @@
 
 import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
-import type { CcrLedgerRow } from "./slim.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, parseKstateConstants, KSTATE_CONSTANTS_KEY } from "./egress-block.ts";
 import { EgressFullTableLoadError } from "./egress-state.ts";
@@ -47,7 +48,7 @@ import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
 import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
-import type { CoreMessage, MessageContentStore } from "acp-kernel";
+import type { CoreMessage } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
 // alarm-only by design (files stay put; the operator repairs/moves them by
@@ -90,7 +91,6 @@ export function storageStancePureSqlite(
     fileBackend?: string,
 ): boolean {
     if (resolveStorageMode(env, fileUnified) !== "full") return false;
-    if ((env.BILI_ENCRYPTION_KEY ?? "").trim() !== "") return false; // encryption blocks the sidecar → legacy-only, envelope IS the source of truth
     if (resolveBackendName(env, fileBackend) !== "sqlite") return false; // network backends keep the envelope as the sync read path
     return effectiveJsonWriterOff(env, fileJsonWriter, fileUnified);
 }
@@ -116,8 +116,8 @@ export function legacyDegradeAllowed(env: NodeJS.ProcessEnv = process.env): bool
  *     hatch). This stance historically degraded, which served a near-empty
  *     non-persistent JSON view over the only durable copy — strictly worse
  *     than refusing.
- *   - every other stance (explicit dual-write full, shadow, legacy,
- *     network backends, encryption) → fall through; the caller keeps the
+ *   - every other stance (explicit dual-write full, shadow, network
+ *     backends) → fall through; the caller keeps the
  *     historical 2026-10-30 contract (loud alarm + start WITHOUT the index). */
 function applyProvenCorruptionPolicy(
     dir: string,
@@ -136,7 +136,7 @@ function applyProvenCorruptionPolicy(
     recordSidecarOpenFailure(`REFUSING TO START (pure-sqlite stance): ${detail}`);
     loggerLog(
         "error",
-        `[storage] REFUSING TO START — the SQLite index (${path.join(dir, "index.db")}) is PROVEN CORRUPT (${detail}) and this process runs in the PURE-SQLITE stance, so the JSON envelopes are NOT a durable copy of your sessions — degrading to them would serve a near-empty, non-persistent view while your only durable history sits in the corrupt index. Refusing beats losing (2026-11-21 owner policy, #7156 incident). Fix it by hand: 1) back up ${path.join(dir, "index.db")}{,-wal,-shm}; 2) MOVE those files aside; 3) start again — the fresh index re-imports the JSON envelopes written since; 4) restore/recover what the backup can give (sqlite3 .recover is your friend). Set BILI_STORAGE_ALLOW_LEGACY_DEGRADE=1 only if you consciously accept serving the near-empty legacy view instead.`,
+        `[storage] REFUSING TO START — the SQLite index (${path.join(dir, "index.db")}) is PROVEN CORRUPT (${detail}) and this process runs in the PURE-SQLITE stance, so the JSON envelopes are NOT a durable copy of your sessions — degrading to them would serve a near-empty, non-persistent view while your only durable history sits in the corrupt index. Refusing beats losing (2026-11-21 owner policy, #7156 incident). Fix it by hand: 1) back up ${path.join(dir, "index.db")}{,-wal,-shm}; 2) MOVE those files aside; 3) start again — the fresh index re-imports the JSON envelopes written since; 4) restore/recover what the backup can give (sqlite3 .recover is your friend). Set BILI_STORAGE_ALLOW_LEGACY_DEGRADE=1 only if you consciously accept serving the near-empty JSON-only view instead.`,
     );
     throw err;
 }
@@ -329,8 +329,8 @@ export class UnifiedShadow {
     private queueTail: Promise<void> = Promise.resolve();
     private readonly legacyLoad: (record: unknown) => LegacySessionLike | null;
     /** #5103: the sqlite file behind this shadow (null on network backends).
-     *  Ingest-failure warnings must name it — "staying legacy-only" without a
-     *  path left users hunting %TEMP% logs for which file said what. */
+     *  Ingest-failure warnings must name it — a warning without a path left
+     *  users hunting %TEMP% logs for which file said what (#5103). */
     private readonly dbPath: string | null;
     /** Streak gauge for diagnostics/wire only — it never disables anything
      *  (the breaker was removed, 2026-10-30 owner policy); resets on the next
@@ -440,7 +440,6 @@ export class UnifiedShadow {
         fileJsonWriter?: string,
     ): UnifiedShadow | null {
         const mode = resolveStorageMode(env, fileUnified);
-        if (mode === "legacy") return null;
         const walLimit = resolveStorageWalJournalSizeLimit(env, fileWalLimit);
         // #3931: the backend seam. Step 1 keeps sqlite as the only real
         // implementation; a non-sqlite selection (e.g. "mysql", step 2)
@@ -616,7 +615,6 @@ export class UnifiedShadow {
         const backendName = resolveBackendName(env, fileBackend);
         if (backendName !== "mysql") return UnifiedShadow.maybeOpen(dir, env, legacyLoad, fileUnified, fileWalLimit, fileBackend, fileJsonWriter);
         const mode = resolveStorageMode(env, fileUnified);
-        if (mode === "legacy") return null;
         const dsn = (env.BILI_MYSQL_DSN ?? fileMysqlDsn ?? "").trim();
         if (!dsn) {
             const msg = "[storage] storage.backend=mysql selected but no DSN is configured (BILI_MYSQL_DSN or storage.mysql.dsn) — REFUSING TO START; configure the DSN or unset storage.backend (see the CONFIGURATION storage section)";
@@ -664,11 +662,11 @@ export class UnifiedShadow {
      *  message log authoritatively, so the ingest uses the raw tail whenever
      *  available; both digest legs go through the same override, so parity
      *  accounting stays honest. */
-    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
+    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }): void {
         // #3931 step 3: network backend — the ingest runs on the serial
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
-            this.enqueueAsyncRecord(record, rawTail, liveCcr);
+            this.enqueueAsyncRecord(record, rawTail);
             return;
         }
         // #5627: which stage is running — the failure forensics must name
@@ -692,12 +690,6 @@ export class UnifiedShadow {
                 hasRawTail = true;
                 legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
             }
-            // #2960 ③: the live kernel content store when the caller has one
-            // materialized — the envelope only serializes it for fork-receipt
-            // sessions, so without this override the unified ccr mirror would
-            // stay empty for every plain compressed session. Both digest legs
-            // flow through the same override.
-            if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
             // #3133 watermark: pay the full O(log) ingest only when the
             // trusted-prefix probe cannot vouch for the stored prefix —
             // steady-state saves stringify+hash+INSERT just the NEW tail.
@@ -791,7 +783,7 @@ export class UnifiedShadow {
                 this.stats.verifySamples++;
                 const sessionRow = this.sync.getSessionRow(legacy.id);
                 if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                const verifier = new BatchedViewVerification(legacy, sessionRow, this.sync.getRefs(legacy.id), this.sync.getDeadRefs(legacy.id), this.sync.getCcrEntries(legacy.id), this.sync.getStateFields(legacy.id), this.sync.getOrphanViews(legacy.id) ?? {});
+                const verifier = new BatchedViewVerification(legacy, sessionRow, this.sync.getRefs(legacy.id), this.sync.getDeadRefs(legacy.id), this.sync.getStateFields(legacy.id), this.sync.getOrphanViews(legacy.id) ?? {});
                 for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
                     const rows = this.sync.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
                     verifier.addBlocks(rows);
@@ -969,9 +961,6 @@ export class UnifiedShadow {
                 for (let offset = 0; offset < builder.messageSeqs.length; offset += VIEW_READ_BATCH_SIZE) {
                     builder.addMessages(store.getMessages(id, { seqs: builder.messageSeqs.slice(offset, offset + VIEW_READ_BATCH_SIZE) }));
                 }
-                // #6785 step 6: slim ccr envelopes hydrate from the CAS-backed
-                // ledger; full legacy envelopes ignore these rows.
-                builder.addCcrEntries(store.getCcrEntries(id));
                 // #6785 step 7: the orphan journal now lives in orphan_blocks;
                 // getOrphanViews also unions any legacy column entries.
                 builder.addOrphanViews(store.getOrphanViews(id) ?? {});
@@ -1473,15 +1462,9 @@ export class UnifiedShadow {
         return this.sync.sessionSummaries();
     }
 
-    /** #2960 ③: whole-store CCR read from the sessions row's ccr mirror. */
-    getCcr(sessionId: string): MessageContentStore | null {
-        if (this.sync === null) return null;
-        return this.sync.getCcr(sessionId);
-    }
-
     /** #4316 PR3/3: raw id → canonical seq (single-row ids only) for the
      *  one-time ledger re-stamp. Shadow mode's index may lag files it has
-     *  not re-recorded, so like getCcr this is full-trust only: sync store
+     *  not re-recorded, so this is full-trust only: sync store
      *  or nothing — a stale map would re-bind citations wrongly. */
     seqByRaw(sessionId: string): Map<string, number> | null {
         if (this.sync === null) return null;
@@ -1584,7 +1567,7 @@ export class UnifiedShadow {
      *  above (orphan guard + #3841 reap journal, #3133 watermark delta,
      *  full ingest, #3133 sampled verify + drift latch). Serialized by the
      *  shadow queue; failures feed the same per-message warn — nothing disables (#2432-era breaker removed 2026-10-30). */
-    private enqueueAsyncRecord(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }, liveCcr?: MessageContentStore): void {
+    private enqueueAsyncRecord(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }): void {
         void this.enqueue(async () => {
             // #5627: same failing-stage forensics as the sync record() above.
             let phase = "legacy-load";
@@ -1600,12 +1583,11 @@ export class UnifiedShadow {
                     hasRawTail = true;
                     legacy = { ...legacy, lastMessages: rawTail.lastMessages, lastMessagesFolded: rawTail.lastMessagesFolded === true };
                 }
-                if (liveCcr) legacy = { ...legacy, contentStore: liveCcr };
                 // #8239: freeze the view BEFORE the first await. The async
                 // twin runs plan/write/watermark/verify across several SQL
                 // awaits, but the view's fields are LIVE REFERENCES into the
                 // in-memory session (toLegacyLike passes them through; the
-                // rawTail/liveCcr overrides above splice in live objects
+                // rawTail override above splices in a live object
                 // too). Session activity during those awaits — appended tail
                 // messages, nested metadata mutation — mutates the very view
                 // verify compares against the plan-time DB write, producing a
@@ -1682,7 +1664,7 @@ export class UnifiedShadow {
                     this.stats.verifySamples++;
                     const sessionRow = await backend.getSessionRow(legacy.id);
                     if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
-                    const verifier = new BatchedViewVerification(legacy, sessionRow, await backend.getRefs(legacy.id), await backend.getDeadRefs(legacy.id), await backend.getCcrEntries(legacy.id), await backend.getStateFields(legacy.id), (await backend.getOrphanViews(legacy.id)) ?? {});
+                    const verifier = new BatchedViewVerification(legacy, sessionRow, await backend.getRefs(legacy.id), await backend.getDeadRefs(legacy.id), await backend.getStateFields(legacy.id), (await backend.getOrphanViews(legacy.id)) ?? {});
                     for (let offset = 0; ; offset += VERIFY_BATCH_SIZE) {
                         const rows = await backend.getBlocks(legacy.id, { limit: VERIFY_BATCH_SIZE, offset });
                         verifier.addBlocks(rows);
@@ -1731,9 +1713,6 @@ export class UnifiedShadow {
                     for (let offset = 0; offset < builder.messageSeqs.length; offset += VIEW_READ_BATCH_SIZE) {
                         builder.addMessages(await reader.getMessages(id, { seqs: builder.messageSeqs.slice(offset, offset + VIEW_READ_BATCH_SIZE) }));
                     }
-                    // #6785 step 6: same slim-envelope hydration on the async
-                    // (MySQL seam) leg — one source, both legs.
-                    builder.addCcrEntries(await reader.getCcrEntries(id));
                     // #6785 step 7: same orphan-journal union on the async leg.
                     builder.addOrphanViews(await reader.getOrphanViews(id) ?? {});
                     builder.addStateFields(await reader.getStateFields(id) ?? {});
@@ -1940,10 +1919,6 @@ export class UnifiedShadow {
         });
     }
 
-    getCcrAsync(sessionId: string): Promise<MessageContentStore | null> {
-        return this.viaAsync(null, () => this.getCcr(sessionId), () => this.backend!.getCcr(sessionId));
-    }
-
     setSessionExtAsync(sessionId: string, key: string, value: unknown): Promise<void> {
         return this.viaAsync(undefined, () => this.setSessionExt(sessionId, key, value), () => this.enqueue(() => this.backend!.setSessionExt(sessionId, key, value)).then(() => undefined));
     }
@@ -2052,8 +2027,8 @@ class BatchedViewVerification {
     private tailGaps = 0;
     private tailSlot: DriftDiagnostics["tailSlot"];
 
-    constructor(private readonly legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[], ccrRows: readonly CcrLedgerRow[] = [], stateFieldsRows: Record<string, string> | null = null, orphanViews: Record<string, { one: unknown; full: unknown }> | null = null, private readonly skipLastMessages = false) {
-        const header = loadLegacyView({ session, refs, deadRefs, messages: [], blocks: [] }, ccrRows, stateFieldsRows, orphanViews ?? undefined);
+    constructor(private readonly legacy: LegacySessionLike, session: SessionRow, refs: RefRow[], deadRefs: { ord: number; ref: string }[], stateFieldsRows: Record<string, string> | null = null, orphanViews: Record<string, { one: unknown; full: unknown }> | null = null, private readonly skipLastMessages = false) {
+        const header = loadLegacyView({ session, refs, deadRefs, messages: [], blocks: [] }, stateFieldsRows, orphanViews ?? undefined);
         this.orphans = header.blockContents;
         this.remainingContents = new Map(completeBlockContents(legacy.blockContents, legacy.state.blocks));
         this.tail = JSON.parse(session.tailJson);

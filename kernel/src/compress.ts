@@ -16,12 +16,8 @@ import { truncateLargeToolOutputs } from "./truncate-tools.js";
 import { scrubLoneSurrogates } from "./truncate.js";
 import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
-import { applyRetrieve, ccrStoreNode, RETRIEVED_ID_PREFIX } from "./ccr.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
-import type { ApplyRetrieveResult, CcrEffect } from "./ccr.js";
 import type { CoverageRange, EmergencyTruncateLatchEntry } from "./types.js";
-import { createContentStore } from "./content-store.js";
-import type { MessageContentStore } from "./content-store.js";
 import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
 import { activeBlockSpans } from "./block-map.js";
 import { createRenderRefsNode } from "./render-refs.js";
@@ -106,10 +102,9 @@ export interface CompressionCore {
   processTurn(input: ProcessTurnInput): ProcessTurnResult;
   /** #9160: incremental entry — see ProcessTurnIncrementalInput. */
   processTurnIncremental(input: ProcessTurnIncrementalInput): ProcessTurnResult;
-  /** Kernel primitive behind acp_retrieve: resolve a ref to its stored
-   *  original plus the wire-safe injection pair (see ccr.ts). */
-  retrieve(store: MessageContentStore, ref: string): ApplyRetrieveResult;
   applyCompression(input: ApplyCompressionInput): ApplyCompressionResult;
+  /** #9232: the fold booking's product — delta declarations, not a view. */
+  computeFoldDelta(input: FoldDeltaInput): FoldDeltaResult;
   defaultNodes(): PipelineNode[];
   decompress(
     blockId: string,
@@ -160,9 +155,6 @@ export interface ProcessTurnInput {
    *     directly from result.state.messageRefs.
    */
   renderTags?: RenderStrategy;
-  /** Per-session CCR content store (pass result.contentStore back here).
-   *  Omit for pre-CCR sessions — an empty store is used. */
-  contentStore?: MessageContentStore;
   /** #3236: the EXACT message array class applyCompression will run on for
    * this lane. Hosts whose render view (`messages`) differs from the fold
    * view (pruned separators, host-side compaction tails) pass the unpruned
@@ -170,6 +162,52 @@ export interface ProcessTurnInput {
    * the same class execute will — advertised and applied can't diverge.
    * Omit when `messages` already IS that class. */
   applyView?: CoreMessage[];
+}
+
+/** #9232: the fold-booking product. computeFoldDelta runs the SAME
+ *  pipeline the old fold re-render ran, then diffs its output against its
+ *  input in ID space. The product is the DELTA — the view itself never
+ *  crosses this boundary (owner ruling 2026-12-24: 从根源断绝全量产出).
+ *  The host maps the declarations onto ledger ops (D-runs / I / U) and
+ *  lands them through the gated append chain; the armed full-duplicate
+ *  assertion keeps guarding every VIEW-producing path. */
+export interface FoldDeltaInsertion {
+  /** id of the output message immediately BEFORE this insertion in the
+   *  output view; `null` = first output row. The host resolves it to the
+   *  anchor rid (a survivor's ledger rid, an earlier insertion's fresh
+   *  rid, or the system row's sentinel 0). */
+  afterId: string | null;
+  message: CoreMessage;
+}
+export interface FoldDeltaUpdate {
+  /** A message that SURVIVED the fold, by input id. Bytes may or may not
+   *  have changed — the host emits U only on a real bytes difference
+   *  (diffEgressView's bytes-equal rule). */
+  id: string;
+  message: CoreMessage;
+}
+export interface FoldDeltaInput {
+  messages: CoreMessage[];
+  state: CompressionState;
+  config: Config;
+  tokenCount: number;
+  /** Render strategy for the internal pass; defaults to "none" — the fold
+   *  booking never re-renders acp tags (tags are ingress stamps). */
+  renderTags?: RenderStrategy;
+}
+export interface FoldDeltaResult {
+  /** Post-fold state — the same mutation surface the old re-render
+   *  committed (viewLatches, lastPassIds, nudge stamps, survival
+   *  advance, ...). */
+  state: CompressionState;
+  /** Input ids that disappeared from the output view (folded, hidden or
+   *  retired), in input order. */
+  deletedIds: string[];
+  /** New output rows (summary carriers, absorb prompts), in output order. */
+  inserted: FoldDeltaInsertion[];
+  /** Surviving output rows, in output order. */
+  updated: FoldDeltaUpdate[];
+  reasoningBlankRefs?: string[];
 }
 
 /** #9160: the incremental pass input. `messages` is the FRESH TAIL only —
@@ -1090,13 +1128,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
         `[acp-kernel] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
       );
     }
-    const contentStore = input.contentStore ?? createContentStore();
     const ctx: PipelineContext = {
       config: input.config,
       tokenCount: input.tokenCount,
       tokenCountSource: input.tokenCountSource,
       countTokens,
-      contentStore,
     };
     const initial: NodeIO = {
       messages: input.messages,
@@ -1114,7 +1150,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const inboundIds = input.messages.map((m) => m.id);
     const result = runPipeline(nodes, initial, ctx);
     const state = finalizePassState(result.state, inboundIds);
-    const ccrEffect = result.effects.ccr as CcrEffect | undefined;
     // #6928: the #4521 armed-but-silent refresh line ("[ACP status: …]",
     // emitted on turns where a nudge plan is armed but its banner is not
     // delivered) is removed. It fired precisely when the banner was withheld,
@@ -1130,7 +1165,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
       reasoningBlankRefs: result.effects.reasoningBlankRefs,
-      contentStore: ccrEffect?.store ?? contentStore,
     };
   }
 
@@ -1171,13 +1205,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
         `[acp-kernel] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
       );
     }
-    const contentStore = input.contentStore ?? createContentStore();
     const ctx: PipelineContext = {
       config: input.config,
       tokenCount: input.tokenCount,
       tokenCountSource: input.tokenCountSource,
       countTokens,
-      contentStore,
       ledgerView: input.ledgerView,
       protectedSnapshot: input.protectedSnapshot,
     };
@@ -1194,7 +1226,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const inboundIds = input.messages.map((m) => m.id);
     const result = runPipeline(nodes, initial, ctx);
     const state = finalizePassState(result.state, inboundIds);
-    const ccrEffect = result.effects.ccr as CcrEffect | undefined;
     return {
       messages: result.messages,
       state,
@@ -1202,17 +1233,9 @@ export function createCore(ports: Ports = {}): CompressionCore {
       terminalEscape: result.effects.terminalEscape,
       truncationSkipped: result.effects.truncationSkipped,
       reasoningBlankRefs: result.effects.reasoningBlankRefs,
-      contentStore: ccrEffect?.store ?? contentStore,
     };
   }
 
-  function retrieve(
-    store: MessageContentStore,
-    ref: string,
-    opts?: { exportDir?: string; inlineTokenLimit?: number },
-  ): ApplyRetrieveResult {
-    return applyRetrieve({ store, ref, ...opts });
-  }
 
   function decompress(blockId: string, state: CompressionState) {
     return blockById(state, blockId);
@@ -1252,9 +1275,51 @@ export function createCore(ports: Ports = {}): CompressionCore {
       breakdown: {
         active: active.length,
         total: state.blocks.length,
-        storedMessages: state.stats.storedCount ?? 0,
-        retrievals: state.stats.retrievalCount ?? 0,
       },
+    };
+  }
+
+  /** #9232: the fold booking runs the FULL all-phase pipeline (the exact
+   *  node list the old re-render ran — processTurn with renderTags "none")
+   *  and then diffs its output against its input IN ID SPACE. The delta IS
+   *  the product: deleted ids become retire ops, insertions/survivors
+   *  become I/U ops. The full view is never produced — that is the
+   *  structural fix for #9232: the armed full-duplicate assertion inspects
+   *  a full VIEW, and a fold that re-renders one can never satisfy it, so
+   *  the fold stops producing views and the host lands the declared delta
+   *  through the gated append chain instead (the assertion itself is
+   *  untouched — it keeps guarding every view-producing path). */
+  function computeFoldDelta(input: FoldDeltaInput): FoldDeltaResult {
+    const result = processTurn({
+      messages: input.messages,
+      state: input.state,
+      config: input.config,
+      tokenCount: input.tokenCount,
+      renderTags: input.renderTags ?? "none",
+    });
+    const inputIdSet = new Set(input.messages.map((m) => m.id));
+    const outputIdSet = new Set(result.messages.map((m) => m.id));
+    const deletedIds: string[] = [];
+    for (const id of inputIdSet) {
+      if (!outputIdSet.has(id)) deletedIds.push(id);
+    }
+    const inserted: FoldDeltaInsertion[] = [];
+    const updated: FoldDeltaUpdate[] = [];
+    let prevOutId: string | null = null;
+    for (const m of result.messages) {
+      if (inputIdSet.has(m.id)) {
+        updated.push({ id: m.id, message: m });
+      } else {
+        inserted.push({ afterId: prevOutId, message: m });
+      }
+      prevOutId = m.id;
+    }
+    return {
+      state: result.state,
+      deletedIds,
+      inserted,
+      updated,
+      reasoningBlankRefs: result.reasoningBlankRefs,
     };
   }
 
@@ -1284,7 +1349,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       assignRefsNode,
       syncBlocksNode,
       ...(phase === "incremental" ? [] : [pruneNode, preTransformSnapshotNode]),
-      ccrStoreNode,
       ...(phase === "incremental" ? [] : [absorbHideNode, absorbPromptNode]),
       filterNode,
       reasoningBlankNode,
@@ -1301,8 +1365,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
   return {
     processTurn,
     processTurnIncremental,
-    retrieve,
     applyCompression,
+    computeFoldDelta,
     defaultNodes,
     decompress,
     search,
@@ -1364,7 +1428,7 @@ function createStampTimestampsNode(enabled: boolean): PipelineNode {
     // #5608-B: the host arms this one-shot from a fresh-child-from-parent path.
     const suppressed = io.state.suppressMintingOnce === true;
     const messages = io.messages.map((m) => {
-      if (!m.id || m.id.startsWith(RETRIEVED_ID_PREFIX)) return m;
+      if (!m.id) return m;
       const stamped = stamps[m.id];
       if (stamped !== undefined) {
         if (m.ts === stamped) return m;
@@ -1405,11 +1469,10 @@ function createStampTimestampsNode(enabled: boolean): PipelineNode {
 // #8878: the outbound-only turn separator (host src/turn-separator.ts,
 // prefix "acp_turn_sep_") is a wire ordering marker, never a referenceable
 // message — the model must not be able to cite it, and it must not consume a
-// ref slot (mirrors the RETRIEVED_ID_PREFIX treatment in ccr.ts). It still
+// ref slot. It still
 // occupies a flow rid (owner principle: anything sent on the wire is in the
 // flow and recorded); it simply carries no kernel ref and no <acp> tag. The
-// prefix is mirrored here (kernel stays host-independent) exactly as
-// RETRIEVED_ID_PREFIX mirrors the host's acp_retrieved_ injection id.
+// prefix is mirrored here (kernel stays host-independent).
 const RESPONSES_TURN_SEPARATOR_ID_PREFIX = "acp_turn_sep_";
 
 const assignRefsNode: PipelineNode = {
@@ -1478,16 +1541,28 @@ const assignRefsNode: PipelineNode = {
             : isMessageProtected(m, ctx.config, failedCompressCallIds)) ||
           (latest ? isMessageLatestProtected(m, latest) : false)
         : false);
-    const refResult = assignRefs(io.messages, {
+    // #9310: the ref map MUST cover the same array the recommendation engine
+    // scans. In the incremental pass that array is ctx.ledgerView (the FULL
+    // ledger), not io.messages (the fresh tail). Assigning refs to the tail only
+    // left every seed message — above all the server-recorded res rows (assistant
+    // reasoning / tool-call / text), which are recorded after the kernel pass and
+    // re-enter as seed on the next turn — permanently ref-less. buildCompressibleRanges
+    // then skipped every one of them ("no ref" gate) and the session reported
+    // "nothing compressible" even at 500%+ usage (issue #9310). Off the incremental
+    // pass ctx.ledgerView is undefined, so this falls back to io.messages and the
+    // full pass is byte-identical. assignRefs is idempotent — an id that already
+    // holds a ref is skipped (refs.ts `if (prev) ... continue`) — so rescanning the
+    // ledger never churns existing refs; seed rows carry ledgerSeq=rid and take the
+    // #4316 ledgerSeq channel, reproducing m<rid> byte-for-byte (== the flow table
+    // and the #9151 cold-rebuild overlay).
+    const refResult = assignRefs(ctx.ledgerView ?? io.messages, {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
       egressPlaneOn: ctx.config.egressPlaneOn,
       isProtected: protectedFn,
-      // Ephemeral retrieval injections never consume a ref slot. #8878: the
-      // outbound turn separator is likewise never referenceable — it rides the
-      // flow (occupies a rid) but carries no ref and no tag.
+      // #8878: the outbound turn separator is never referenceable — it rides
+      // the flow (occupies a rid) but carries no ref and no tag.
       shouldSkip: (m) =>
-        m.id.startsWith(RETRIEVED_ID_PREFIX) ||
         m.id.startsWith(RESPONSES_TURN_SEPARATOR_ID_PREFIX),
     });
     // #3939 ②/#3805: a BLOCKED→numeric migration mints the ref NOW but the
@@ -1889,6 +1964,19 @@ const nudgeNode: PipelineNode = {
 
 const emergencyTruncateNode: PipelineNode = {
   name: "emergency-truncate",
+  // #9235 (owner ruling 2026-12-24): the egress plane never emergency-truncates.
+  // Clips rewrite mid-history bytes — a prefix-cache breaker the #3939 latch
+  // could only stabilize, never undo — and reclaim on this plane is fold's
+  // job (boundary-preserving, ledger-sanctioned). True overflow surfaces
+  // upstream and the host force-refolds (overflowRefold). Non-egress planes
+  // keep the node unchanged. Two levers, one ruling: egressPlaneOn (the main
+  // lane + the fold booking — which also arm the assignRefs tripwires) and
+  // emergencyTruncateDisabled (node-only — for plane feeds not stamped at
+  // source, where arming would #9029-throw: the round-2 re-render).
+  enabled:
+    (_io, ctx) =>
+      ctx.config.egressPlaneOn !== true &&
+      ctx.config.emergencyTruncateDisabled !== true,
   run(io, ctx) {
     const usage =
       ctx.config.modelContextLimit > 0

@@ -13,15 +13,15 @@ import { UnifiedStore } from "../src/storage/store.ts";
  * With `foreign_keys = ON`, deleting a parent `content` row must prove no
  * child row still references it. SQLite proves that by scanning each child
  * table BY ITS REF COLUMN — an index lookup when the column is indexed, a
- * FULL TABLE SCAN when it is not. Six columns reference content(hash)
+ * FULL TABLE SCAN when it is not. Five columns reference content(hash)
  * (messages.content_hash, blocks.one_hash, blocks.summary_hash,
- * ccr_entries.content_hash, message_media.media_hash, checkpoints.state_hash)
- * and none carried an index, so one parent delete cost six full scans.
+ * message_media.media_hash, checkpoints.state_hash)
+ * and none carried an index, so one parent delete cost five full scans.
  * releaseContent() removes one parent per released hash (~3K/turn on a busy
  * session): field report #5539 measured 20–35 s/turn at ~18K messages,
  * 4–5 s after adding these keys.
  *
- * Fix: schema v11 creates the six indexes (fresh DDL + idempotent migration
+ * Fix: schema v11 creates the five indexes (fresh DDL + idempotent migration
  * block), mirrored in the MySQL backend's DDL and probe-first ALTERs. These
  * tests pin: fresh installs carry them, v10-era libraries gain them on
  * reopen, the DELETE plan actually uses them (both directions: scans before,
@@ -39,12 +39,11 @@ const FK_CHILD_INDEXES = [
     "idx_messages_content_hash",
     "idx_blocks_one_hash",
     "idx_blocks_summary_hash",
-    "idx_ccr_entries_content_hash",
     "idx_message_media_media_hash",
     "idx_checkpoints_state_hash",
 ] as const;
 
-const CHILD_TABLES = ["messages", "blocks", "ccr_entries", "message_media", "checkpoints"] as const;
+const CHILD_TABLES = ["messages", "blocks", "message_media", "checkpoints"] as const;
 
 /** EXPLAIN QUERY PLAN for the exact parent-delete releaseContent issues.
  *  With foreign_keys=ON the plan carries one step per child table: a full
@@ -82,7 +81,7 @@ function assertPlanIndexed(details: string[], label: string): void {
     }
 }
 
-test("#5539 v11: fresh install carries all six FK-child indexes and the DELETE plan uses them", () => {
+test("#5539 v11: fresh install carries all five FK-child indexes and the DELETE plan uses them", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-5539-fresh-"));
     const dbPath = path.join(dir, "index.db");
     try {

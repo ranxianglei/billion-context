@@ -41,6 +41,7 @@ import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import { egressBlockAppend, egressBlockView, EgressBlockCorruptError, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import {
     recordEgressTurn,
+    recordEgressTurnDelta,
     LEADING_ACP_TAG_RE,
     type EgressOpLogStore,
     type EgressSourceMsg,
@@ -52,7 +53,7 @@ import type { BiliMessage } from "acp-kernel/wire";
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-destructive-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 interface Harness {
     db: ReturnType<typeof openSqliteDatabase>["db"];
@@ -144,7 +145,9 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         assert.equal(textOf(outcome.swappedCore[2]), "second question");
 
         // The kernel's output is recorded; the SERVE follows the table.
-        const recorded = recordEgressTurn({
+        // delta contract (#9260): the seam records the swapped core via the delta API — the
+        // view-mode full-duplicate assertion does not apply to a swapped/re-recorded core.
+        const recorded = recordEgressTurnDelta({
             store: H.store, sessionId: S,
             prev: outcome.base, baseSeq: outcome.baseSeq,
             conversation: outcome.swappedCore,
@@ -202,7 +205,9 @@ test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (si
 
         // The record keeps the table bytes (no re-anchor): the next faithful
         // echo of the TABLE view must serve it unchanged.
-        const recorded = recordEgressTurn({
+        // delta contract (#9260): swapped core recorded via the delta API; view-mode
+        // full-duplicate assertion does not apply.
+        const recorded = recordEgressTurnDelta({
             store: H.store, sessionId: S,
             prev: outcome.base, baseSeq: outcome.baseSeq,
             conversation: outcome.swappedCore as BiliMessage[],

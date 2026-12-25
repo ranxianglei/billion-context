@@ -10,9 +10,6 @@ export interface PipelineContext {
    */
   readonly tokenCountSource?: "usage" | "estimate";
   readonly countTokens: (text: string) => number;
-  /** Per-session CCR content store for this turn (ccr-store node updates it
-   *  via effects.ccr; processTurn echoes it back in the result). */
-  readonly contentStore: import("./content-store.js").MessageContentStore;
   /** #9160: the FULL authoritative view (ledger seed + tail) that decision
    *  nodes (recommend) judge foldability on — set by processTurnIncremental
    *  only. undefined = judge on the node's own input (the full pass). */

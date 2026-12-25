@@ -83,6 +83,12 @@
 import { execFileSync, spawn } from "node:child_process";
 import { LIVE_FILES } from "./live-files.mjs";
 import { classifyPhaseFailure, describeDrainPass, describeRetryOutcome, extractDrainCancelledTests, shouldDrainPass } from "./ci-failure-shapes.mjs";
+import {
+    DEFAULT_SILENCE_MS,
+    DEFAULT_TEST_TIMEOUT_MS,
+    armInactivityWatchdog,
+    parseMsEnv,
+} from "./ci-watchdog.mjs";
 import { partitionAll as partitionFiles } from "./ci-shard-partition.mjs";
 import { readdirSync, readFileSync } from "node:fs";
 import { freemem, loadavg, totalmem } from "node:os";
@@ -187,20 +193,66 @@ const PRELOAD_ARGS = ["--import", "./tests/preload-storage-baseline.mjs", "--imp
 
 const MAX_CAPTURE = 32 * 1024 * 1024; // bound in-memory capture; real runs are MB-scale
 
+// #7819 stopgap knobs (env-overridable for local experiments; CI runs the
+// 15-minute defaults). TEST_TIMEOUT_MS bounds any SINGLE test via
+// --test-timeout (node cancels the stuck test itself; the failureType lands
+// on the test entry on 24+, on the file entry on 22.24.0 — both handled),
+// paired with --test-force-exit (flag verified on node 22/24/25) so the
+// runner exits right after the timeout entry instead of lingering on leaked
+// handles — the hang tail collapses from ~30min to ~15min. The silence
+// watchdog stays as the backstop for hangs the per-test bound cannot see
+// (module load, pre-test hooks, runner-level stalls).
+// WATCHDOG_SILENCE_MS bounds a SILENT phase: zero
+// output for the whole window => the shard is hung, not slow (#7819 shows
+// TAP stopping 3-6min in while every other leg finishes in 7-23min) =>
+// snapshot the process tree, name the stuck shard file(s) from the live
+// worker cmdlines, kill, hard-fail WITHOUT retry (the hang reproduces).
+const TEST_TIMEOUT_MS = parseMsEnv(process.env.CI_TEST_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, "CI_TEST_TIMEOUT_MS");
+const WATCHDOG_SILENCE_MS = parseMsEnv(
+    process.env.CI_TEST_WATCHDOG_MS,
+    DEFAULT_SILENCE_MS,
+    "CI_TEST_WATCHDOG_MS",
+);
+
 function runNodeTest(files, concurrency, label) {
     const t0 = Date.now();
     console.log(`[ci-tests] ${label}: ${files.length} files, concurrency=${concurrency}`);
     return new Promise((resolve) => {
         const child = spawn(
             process.execPath,
-            [...PRELOAD_ARGS, "--test", "--test-concurrency", String(concurrency), "--test-reporter=tap", ...files],
+            [
+                ...PRELOAD_ARGS,
+                "--test",
+                "--test-concurrency",
+                String(concurrency),
+                "--test-timeout",
+                String(TEST_TIMEOUT_MS),
+                // #7819 review: a cancelled-by-timeout test can leave a leaked
+                // handle that keeps the worker (and runner) alive forever; this
+                // makes the runner exit right after the timeout entry instead.
+                "--test-force-exit",
+                "--test-reporter=tap",
+                ...files,
+            ],
             { cwd: root },
         );
         const out = [];
         const err = [];
         let outLen = 0;
         let errLen = 0;
+        // #7819: the silence watchdog runs for the whole phase. Any output
+        // (stdout OR stderr) re-arms it; when it fires it snapshots the tree,
+        // names the stuck file(s), kills, and writes the diagnosis to the job
+        // log. state.stalled is the verdict the caller reads at close time.
+        const watchdog = armInactivityWatchdog({
+            label,
+            child,
+            files,
+            silenceMs: WATCHDOG_SILENCE_MS,
+            getOutLines: () => Buffer.concat(out).toString("utf8").split(/\r?\n/),
+        });
         child.stdout.on("data", (d) => {
+            watchdog.markOutput();
             if (outLen < MAX_CAPTURE) {
                 out.push(d);
                 outLen += d.length;
@@ -208,6 +260,7 @@ function runNodeTest(files, concurrency, label) {
             process.stdout.write(d);
         });
         child.stderr.on("data", (d) => {
+            watchdog.markOutput();
             if (errLen < MAX_CAPTURE) {
                 err.push(d);
                 errLen += d.length;
@@ -215,16 +268,20 @@ function runNodeTest(files, concurrency, label) {
             process.stderr.write(d);
         });
         child.on("error", (e) => {
+            watchdog.stop();
             console.error(`[ci-tests] ${label}: spawn error: ${e.message}`);
-            resolve({ code: -1, signal: null, out: "", err: "", ms: Date.now() - t0 });
+            resolve({ code: -1, signal: null, out: "", err: "", ms: Date.now() - t0, watchdog: { stalled: false } });
         });
-        child.on("close", (code, signal) => {
+        child.on("close", async (code, signal) => {
+            watchdog.stop();
+            await watchdog.done(); // never resolve before the diagnosis has landed
             resolve({
                 code,
                 signal,
                 out: Buffer.concat(out).toString("utf8"),
                 err: Buffer.concat(err).toString("utf8"),
                 ms: Date.now() - t0,
+                watchdog: watchdog.state,
             });
         });
     });
@@ -243,19 +300,52 @@ function runIsolated(fileRel) {
     const t0 = Date.now();
     console.log(`[ci-tests] DIAGNOSTIC isolated re-run (serial): ${fileRel} — full output below`);
     return new Promise((resolve) => {
-        const child = spawn(process.execPath, [...PRELOAD_ARGS, "--test", "--test-reporter=tap", fileRel], { cwd: root });
-        child.stdout.on("data", (d) => process.stdout.write(d));
-        child.stderr.on("data", (d) => process.stderr.write(d));
-        child.on("error", (e) => {
-            console.error(`[ci-tests] isolated re-run ${fileRel}: spawn error: ${e.message}`);
-            resolve({ code: -1, signal: null, ms: Date.now() - t0 });
+        const child = spawn(process.execPath, [...PRELOAD_ARGS, "--test", "--test-timeout", String(TEST_TIMEOUT_MS), "--test-force-exit", "--test-reporter=tap", fileRel], { cwd: root });
+        const watchdog = armInactivityWatchdog({
+            label: `isolated re-run ${fileRel}`,
+            child,
+            files: [fileRel],
+            silenceMs: WATCHDOG_SILENCE_MS,
+            getOutLines: () => [],
         });
-        child.on("close", (code, signal) => resolve({ code, signal, ms: Date.now() - t0 }));
+        child.stdout.on("data", (d) => {
+            watchdog.markOutput();
+            process.stdout.write(d);
+        });
+        child.stderr.on("data", (d) => {
+            watchdog.markOutput();
+            process.stderr.write(d);
+        });
+        child.on("error", (e) => {
+            watchdog.stop();
+            console.error(`[ci-tests] isolated re-run ${fileRel}: spawn error: ${e.message}`);
+            resolve({ code: -1, signal: null, ms: Date.now() - t0, watchdog: { stalled: false } });
+        });
+        child.on("close", async (code, signal) => {
+            watchdog.stop();
+            await watchdog.done();
+            resolve({ code, signal, ms: Date.now() - t0, watchdog: watchdog.state });
+        });
     });
 }
 
 (async () => {
     const first = await runNodeTest(selectedFiles, 4, "all");
+    // #7819: the silence watchdog killed a HUNG shard (zero output for the
+    // whole window; the diagnosis above names the stuck shard file(s)). A hang
+    // is deterministic (#7819: same files, same shards, days apart, both
+    // OSes) — retrying would burn another full window to reproduce it, so
+    // this fails hard WITHOUT the bounded retry. Checked BEFORE the exit-code
+    // branch (review finding): a watchdog fire that races a legitimate exit-0
+    // must NOT go green with a misleading ::error:: WATCHDOG annotation.
+    if (first.watchdog?.stalled === true) {
+        console.error(
+            "[ci-tests] HUNG SHARD: the silence watchdog (#7819) killed this phase — zero output for " +
+                `${Math.round(WATCHDOG_SILENCE_MS / 1000)}s; see the diagnosis above for the stuck shard file(s). ` +
+                "Failing WITHOUT auto-retry: the hang reproduces, a retry only burns another window.",
+        );
+        process.exit(1);
+    }
     if (first.code === 0) {
         console.log(`[ci-tests] all ok in ${(first.ms / 1000).toFixed(1)}s`);
         return;
@@ -274,11 +364,24 @@ function runIsolated(fileRel) {
         );
     }
     const verdict = classifyPhaseFailure(first.out, baseToFile);
+    // #7819: the per-test bound (--test-timeout) fired — a test hung and node
+    // cancelled it. Same logic: deterministic, never retried, and read BEFORE
+    // any drain-shape logic so a timeout's cancelled tail (fail=0/cancelled>0
+    // — the #3665 drain signature) can never be drained green by #4212's
+    // DRAIN-PASS on a merge gate.
+    if (verdict.kind === "test-timeout") {
+        console.error(
+            `[ci-tests] HUNG TEST (#7819): ${verdict.count} test(s) exceeded --test-timeout (${Math.round(
+                TEST_TIMEOUT_MS / 1000,
+            )}s): ${verdict.names.join(", ")}. A hang is deterministic — failing WITHOUT auto-retry.`,
+        );
+        process.exit(1);
+    }
     if (verdict.kind === "concrete") {
         console.error(
             "[ci-tests] failure carries concrete sub-test assertions (not the #3029 swallowed 'test failed' shape, " +
                 "not the #3665 fail-0/cancelled>0 drain shape, not the #4347 teardown-lock shape, " +
-                "not the #4161 timing-window shape) -> failing WITHOUT " +
+                "not the #4161 timing-window shape, not the #7819 test-timeout shape) -> failing WITHOUT " +
                 "auto-retry so a real regression is never masked.",
         );
         process.exit(first.code ?? 1);
@@ -292,9 +395,11 @@ function runIsolated(fileRel) {
             const r = await runIsolated(rel);
             console.error(
                 `[ci-tests] isolated re-run ${rel}: exit=${r.code} signal=${r.signal} (${(r.ms / 1000).toFixed(1)}s) -> ` +
-                    (r.code === 0
-                        ? "PASSED in isolation (transient / concurrency flake likely)"
-                        : "REPRODUCED in isolation (deterministic break)"),
+                    (r.watchdog?.stalled === true
+                        ? "HUNG in isolation too — the watchdog killed it (#7819)"
+                        : r.code === 0
+                          ? "PASSED in isolation (transient / concurrency flake likely)"
+                          : "REPRODUCED in isolation (deterministic break)"),
             );
         }
     } else if (verdict.kind === "cancelled-drain") {
@@ -323,6 +428,15 @@ function runIsolated(fileRel) {
     const retryIssue = { swallowed: "#3029", "cancelled-drain": "#3665", "cleanup-lock": "#4347", "timing-window": "#4161" }[verdict.kind];
     console.error(`[ci-tests] retrying full phase once to confirm flake (${retryIssue})`);
     const retry = await runNodeTest(selectedFiles, 4, "all (retry)");
+    // #7819: same hard-fail as the first phase — a watchdog-killed retry is a
+    // reproduced hang, not a flake.
+    if (retry.watchdog?.stalled === true) {
+        console.error(
+            "[ci-tests] HUNG SHARD on the retry too: the silence watchdog (#7819) killed this phase — the " +
+                "hang reproduces on this runner AND this code. See the diagnosis above; failing without further retry.",
+        );
+        process.exit(1);
+    }
     if (retry.code === 0) {
         const firstSummary =
             verdict.kind === "swallowed"

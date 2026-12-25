@@ -15,7 +15,7 @@ import { parseLegacyEnvelopeToWindow } from "../snapshot/identity.js";
  *
  * Phase 1 representation discipline ("verbatim fact + verified projection"):
  *  - blocks.payload_json / messages.content / sessions.{meta,stats,metadata,
- *    kstate,ccr}_json hold the VERBATIM serialized facts (exact bytes the
+ *    kstate}_json hold the VERBATIM serialized facts (exact bytes the
  *    legacy reader would parse back).
  *  - Every scalar column is a PROJECTION extracted from those facts for
  *    querying. The dry-run verifier asserts projection == fact, so the
@@ -26,7 +26,7 @@ import { parseLegacyEnvelopeToWindow } from "../snapshot/identity.js";
  * Deltas from the public design sketch, all documented in the PR:
  *  - dead_refs table: tombstones are ledger family (kernel state carries
  *    them; #2370) — the sketch omitted them.
- *  - sessions.meta_json/stats_json/metadata_json/kstate_json/ccr_json and
+ *  - sessions.meta_json/stats_json/metadata_json/kstate_json and
  *    blocks.payload_json: single-column carry for kernel internals and
  *    legacy bags. One column = the #2388 "cloner drops a field" bug class
  *    is structurally impossible; column-level normalization is deferred
@@ -72,8 +72,7 @@ import { parseLegacyEnvelopeToWindow } from "../snapshot/identity.js";
 //        compatibility as v5 (older build ignores, newer build ALTERs).
 //      - v11: FK child indexes on content.hash (#5539) — every column that
 //        REFERENCES content(hash) gains its own index: messages(content_hash),
-//        blocks(one_hash), blocks(summary_hash), ccr_entries(content_hash),
-//        message_media(media_hash), checkpoints(state_hash). With
+//        blocks(one_hash), blocks(summary_hash), message_media(media_hash), checkpoints(state_hash). With
 //        foreign_keys=ON, deleting a parent content row must prove no child
 //        row still references it; without an index on the child column
 //        SQLite full-scans the whole child table once PER deleted parent row.
@@ -207,7 +206,6 @@ const STORAGE_DDL_V1_CORE = `CREATE TABLE IF NOT EXISTS sessions (
     metadata_json       TEXT NOT NULL DEFAULT '{}',
     kstate_json         TEXT NOT NULL DEFAULT '{}',
     tail_json           TEXT NOT NULL DEFAULT '{}',
-    ccr_json            TEXT,
     last_ingested_seq   INTEGER,
     orphans_json        TEXT,
     r3_latched_at       INTEGER
@@ -324,18 +322,6 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     state_hash      TEXT NOT NULL REFERENCES content(hash)
 );
 
-CREATE TABLE IF NOT EXISTS ccr_entries (
-    session_id      TEXT NOT NULL,
-    ord             INTEGER NOT NULL,
-    ccr_key         TEXT NOT NULL,
-    content_hash    TEXT NOT NULL REFERENCES content(hash),
-    -- #6785 step 6: the ORIGINAL text behind entry.hash (byHash half of the
-    -- content store). NULL only on pre-step-6 rows — their full ccr_json
-    -- envelope still carries the text. See src/storage/slim.ts.
-    orig_hash       TEXT REFERENCES content(hash),
-    PRIMARY KEY (session_id, ord)
-);
-
 -- Identity index (#2960 R2.1): the (namespace, conversation_id) pair is the
 -- durable identity of a conversation; sessions.session_id is the row key it
 -- currently resolves to. While the v1 mapping is the identity (row key ==
@@ -380,11 +366,6 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, cr
 CREATE INDEX IF NOT EXISTS idx_messages_content_hash ON messages(content_hash);
 CREATE INDEX IF NOT EXISTS idx_blocks_one_hash ON blocks(one_hash);
 CREATE INDEX IF NOT EXISTS idx_blocks_summary_hash ON blocks(summary_hash);
-CREATE INDEX IF NOT EXISTS idx_ccr_entries_content_hash ON ccr_entries(content_hash);
--- #6785 step 6: orig_hash is the SECOND FK child column of content(hash) —
--- #5539's discipline applies to it too, or every parent delete full-scans
--- ccr_entries (MySQL twin: idx_ccr_entries_orig_hash).
-CREATE INDEX IF NOT EXISTS idx_ccr_entries_orig_hash ON ccr_entries(orig_hash);
 CREATE INDEX IF NOT EXISTS idx_message_media_media_hash ON message_media(media_hash);
 CREATE INDEX IF NOT EXISTS idx_checkpoints_state_hash ON checkpoints(state_hash);
 -- v9's refcount sweep index (#4796) rides the legacy group too, so an
@@ -452,7 +433,7 @@ CREATE INDEX IF NOT EXISTS idx_l1_ledger ON l1_world(ledger_id);
  *  accumulate in sessions.orphans_json — an ever-growing JSON blob re-merged
  *  and re-written on every save of the session. It is now ONE ROW PER BLOCK
  *  (immutable content; a refreshed view for the same id is an UPDATE), the
- *  same table-ization as #6325's kstate/ccr columns. The column becomes a
+ *  same table-ization as #6325's kstate column. The column becomes a
  *  one-time migration source (legacy rows move onto the table on first
  *  ingest, then the column is cleared). Probed separately (probe-first,
  *  no version bump). */
@@ -750,7 +731,7 @@ export function migrateSchema(db: {
     // open must recreate the WHOLE missing group in one pass. The probe
     // asks for every table of the group; one exec converges any partial
     // state too (pure CREATE IF NOT EXISTS, #5874 discipline).
-    const hasAllLegacyTables = ["content", "messages", "blocks", "dead_refs", "refs", "checkpoints", "ccr_entries", "conversations", "message_media"].every(
+    const hasAllLegacyTables = ["content", "messages", "blocks", "dead_refs", "refs", "checkpoints", "conversations", "message_media"].every(
         (name) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined,
     );
     if (legacy && !hasAllLegacyTables) db.exec(STORAGE_DDL_V1_LEGACY);
@@ -852,7 +833,7 @@ export function migrateSchema(db: {
     // #9127 (streaming rewrite): the paged serving read walks egress_state in
     // pos order (keyset: WHERE session_id = ? AND pos > ? ORDER BY pos LIMIT
     // ?) — the pos index turns each page into an index range scan. PROBE-
-    // FIRST (the ccr discipline): a db that already carries the new-shape
+    // FIRST (the probe-first discipline): a db that already carries the new-shape
     // tables never re-runs EGRESS_STATE_DDL, so the index needs its own
     // idempotent step here; a fresh db gets it from the DDL above.
     if (egressCols.length > 0) {
@@ -957,29 +938,10 @@ export function migrateSchema(db: {
         if (!blocksCols.includes("start_msgid")) db.exec("ALTER TABLE blocks ADD COLUMN start_msgid TEXT");
         if (!blocksCols.includes("end_msgid")) db.exec("ALTER TABLE blocks ADD COLUMN end_msgid TEXT");
     }
-    // #6785 step 6: ccr_entries.orig_hash — PROBE-FIRST, not version-gated:
-    // a db whose user_version is already at the current version (the #5855
-    // field build wrote v12/v13 into shared databases) takes the early
-    // return below and would never pick the column up if the probe sat
-    // inside the transaction. Every pre-existing db must get it, so probe
-    // unconditionally; a fresh db's table does not exist yet at this point
-    // (PRAGMA table_info → empty) and the base DDL above already carries
-    // the column. Pre-step-6 rows keep NULL; their full ccr_json envelope
-    // remains the read authority (slim.ts). The index rides the same probe
-    // (#5539 FK-child discipline; a lib that already carried the column but
-    // not the key converges on the idempotent CREATE).
-    const ccrCols = (db.prepare("PRAGMA table_info(ccr_entries)").all() as unknown as { name?: unknown }[])
-        .map((c) => (typeof c?.name === "string" ? c.name : ""));
-    if (ccrCols.length > 0) {
-        if (!ccrCols.includes("orig_hash")) {
-            db.exec("ALTER TABLE ccr_entries ADD COLUMN orig_hash TEXT REFERENCES content(hash)");
-        }
-        db.exec("CREATE INDEX IF NOT EXISTS idx_ccr_entries_orig_hash ON ccr_entries(orig_hash)");
-    }
     // 身份表收拢 (discussions/7591): the R3 breaker latch moves onto the
     // sessions row — the l1_world row it used to latch is a dead carrier
     // once egress-on stops writing that table. PROBE-FIRST, not version-
-    // gated (same discipline as the ccr/blocks probes above): a db whose
+    // gated (same probe-first discipline as the blocks probe above): a db whose
     // user_version already sits at the current version still picks the
     // column up here; a fresh db already carries it from the base DDL.
     // NULL/0 = not latched, else the epoch-ms of the latch.
@@ -1113,10 +1075,6 @@ export function migrateSchema(db: {
                 db.exec("ALTER TABLE messages ADD COLUMN ts INTEGER");
             }
         }
-        // #6785 step 6: ccr_entries.orig_hash — probe-first, moved ABOVE the
-        // version early return (a #5855-era db already at user_version 12
-        // must pick the column up; the in-transaction probe it was at never
-        // ran there). See the probe-first note before the early return.
         if (from < 11 && legacy) {
             // v11 (#5539): FK child indexes on content.hash — see the header
             // note and the DDL comment above for the mechanism and field
@@ -1125,7 +1083,6 @@ export function migrateSchema(db: {
             db.exec("CREATE INDEX IF NOT EXISTS idx_messages_content_hash ON messages(content_hash)");
             db.exec("CREATE INDEX IF NOT EXISTS idx_blocks_one_hash ON blocks(one_hash)");
             db.exec("CREATE INDEX IF NOT EXISTS idx_blocks_summary_hash ON blocks(summary_hash)");
-            db.exec("CREATE INDEX IF NOT EXISTS idx_ccr_entries_content_hash ON ccr_entries(content_hash)");
             db.exec("CREATE INDEX IF NOT EXISTS idx_message_media_media_hash ON message_media(media_hash)");
             db.exec("CREATE INDEX IF NOT EXISTS idx_checkpoints_state_hash ON checkpoints(state_hash)");
         }

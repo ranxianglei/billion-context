@@ -36,7 +36,7 @@ import * as path from "node:path";
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-incr-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const LOG = (): ((level: string, msg: string) => void) => () => {};
 type Proto = "openai" | "anthropic" | "google" | "responses";
@@ -495,6 +495,72 @@ test("assemble: #9076 — a later res row booked WITHOUT an anchor (interrupted 
     assert.ok(v !== null, "the last issued anchor (2) wins over the un-anchored res rid4 — no stale-anchor deadlock");
     assert.equal(v.tailCount, 1);
     assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
+    // #3617 two-directional: an EQUAL-anchor normal continue (client anchor 2 ==
+    // issued anchor 2) must NOT reconcile. A misfired reconcile would route the
+    // turn through buildReconcileOps and — being a reanchor — silently exempt the
+    // #8908 chain-anchor guard (egress-record.ts), so this is the cheap guard.
+    assert.equal(v.reconcile, false, "an equal-anchor continue is a normal turn, not a reconcile");
+    assert.equal(v.reconcileAnchorRid, undefined, "no reconcile boundary on an equal-anchor continue");
+});
+
+test("assemble: #9301 — a BEHIND-but-live anchor (a reply's delivery was lost) reconciles instead of hard-500ing", () => {
+    // The #9301 deadlock: the client's anchor (rid2) is a LIVE ledger row but sits
+    // BEHIND the last anchor the server issued (rid4) — the server booked a reply
+    // (rid3 req + rid4 res) whose DELIVERY was lost, so the client never saw it and
+    // keeps resending rid2. Pre-fix this hard-500'd on EVERY retry (the session is
+    // permanently wedged, no self-heal). Now it reconciles: serve from the client's
+    // anchor (the seed stops at rid2) and flag the turn so the record leg retires
+    // the orphan rows booked after it (rid3, rid4) — the lost reply is regenerated.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),     // the client's anchor (last reply it RECEIVED)
+        coreRow(3, "u3", "user", "tool-result", "req"),     // orphan: booked after, never delivered
+        coreRow(4, "a4", "assistant", "lost-reply", "res"), // orphan: the lost reply itself
+    ];
+    // body: the client resends its conversation — anchor at rid2, tail = its new message.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 2);
+    const logs: string[] = [];
+    const v = assembleIncrementalView({
+        hit, st: mockStore(rows), sessionId: "s",
+        log: (_lvl, msg) => { logs.push(msg); },
+        lastAnchorRid: 4, // the server ISSUED anchor 4 (save() ran after the lost reply)
+    });
+    assert.ok(v !== null, "a behind-but-live anchor must reconcile, NOT hard-fail");
+    assert.equal(v.reconcile, true, "the view is flagged for reconcile (the record leg retires the orphans)");
+    assert.equal(v.seedCount, 2, "seed = ledger rows up to the CLIENT's anchor (rid2): u1 + a2");
+    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"], "seed (up to the client anchor) + tail — the lost reply (rid4) is NOT in the model input");
+    assert.ok(logs.some((m) => m.includes("reconciling") && m.includes("orphan")), "the reconcile is logged loudly (rule 0 observability)");
+});
+
+test("assemble: #9301 — an AHEAD anchor (the client carries one past the last issued) still hard-fails", () => {
+    // Reconcile is for BEHIND anchors only. An anchor AHEAD of the last issued one is
+    // forged / forked — it must still hard-fail (rule 0, no silent full-parse fallback).
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(4, "a4", "assistant", "newer", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(4, "newer") }, // the client claims anchor 4
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 4);
+    // The server only ever issued anchor 2. The client claiming 4 is AHEAD — forged.
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 }),
+        IncrementalResendError,
+        "an anchor ahead of the last issued one is forged — hard fail (reconcile is behind-only)",
+    );
 });
 
 test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalResendError", () => {

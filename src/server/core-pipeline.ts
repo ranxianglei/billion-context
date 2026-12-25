@@ -18,7 +18,7 @@
 
 import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
-import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type PendingRetrieval, type Session } from "../session.js";
+import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
@@ -37,7 +37,6 @@ import {
 import { viableRanges } from "acp-kernel";
 import type { CompressionCore, Config, CoreMessage, RenderStrategy, ProcessTurnResult, NudgeDecision } from "acp-kernel";
 import { reapOrphansLogged, diagNudge, diagTagSummary, deriveTitle, isAutoInjectedNotification } from "../server.js";
-import { adoptContentStore, contentStoreOf } from "../store.js";
 import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
 import { storeEffectiveBlockOps } from "../acp-block-ops.js";
 import { storeEffectiveRules } from "../rules-feature.js";
@@ -128,22 +127,43 @@ export function recordEgressLaneTurn(args: {
     egressArmed: boolean;
     egressSwapApplied: boolean;
     incrementalResend: boolean;
+    /** #9301: true when this turn reconciles a BEHIND-but-live anchor (the client
+     *  never received a reply the server booked, so it keeps resending an older
+     *  anchor). The turn is served from the client's anchor and the orphan rows
+     *  booked after it must be RETIRED — so the record runs through diffEgressView
+     *  (reanchor), the only no-fold path that emits the D-run. Set from
+     *  incrView.reconcile in the lane; undefined/false on every other turn (which
+     *  records through the no-D per-row upsert). */
+    reanchor?: boolean;
+    /** #9301: the client's anchor rid when this turn reconciles a BEHIND-but-live
+     *  anchor (set iff `reanchor`). Threaded to the record leg as the scoped-retire
+     *  boundary: diffEgressView retires ONLY orphan rows booked after it, keeping
+     *  the prefix the client still holds. Undefined on every other turn. */
+    reconcileAnchorRid?: number;
     /** The kernel's OUTPUT this turn, in the shape recordEgressTurn expects
      *  (the caller applies withoutTurnSeparators when its core still carries
      *  turn separators; the responses core is pre-cleaned). */
     conversation: readonly BiliMessage[];
     systemText: string;
+    /** #9275: the client's RAW system this turn (what the client declared, or
+     *  the re-injected established system — never the assembled outbound).
+     *  Persisted to the system row's `sys_in`; `systemText` stays in
+     *  `bytes`. Required: the lane always holds the split. */
+    systemInput: string;
     chainDeclared?: boolean;
     deferTo: EgressDeferHandler;
 }): EgressViewRow[] | null {
-    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, conversation, systemText, chainDeclared, deferTo } = args;
+    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
         baseSeq: egressAuth?.baseSeq ?? 0,
         incrementalResend,
+        reanchor,
+        reconcileAnchorRid,
         conversation,
         systemText,
+        systemInput,
         log,
         blockLedger: egressBlockLedgerFor(session),
         armed: egressArmed,
@@ -332,7 +352,6 @@ interface RunCorePipelineResult {
     readonly processedMessages: BiliMessage[];
     readonly egressMessages: BiliMessage[];
     readonly snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
-    readonly attachedRetrievals: PendingRetrieval[];
     readonly willInjectNudge: boolean;
     readonly decideTier1Arm: boolean;
     readonly decideFallbackOverride: boolean;
@@ -364,12 +383,11 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
         // per-turn pass — the incremental arm runs every turn and blanking there
         // was the review MAJOR-1. Config stays plain loopConfig.
         state: session.state, config: loopConfig, tokenCount, tokenCountSource,
-        renderTags: renderStrategy, contentStore: contentStoreOf(session),
+        renderTags: renderStrategy,
     });
     session.state = turn.state;
     const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
     if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
-    adoptContentStore(session, turn.contentStore);
 
     // --- snapshot + flush ---
     snapshotMessages(session, inp.snapshotTarget ?? originalMessages);
@@ -443,16 +461,10 @@ export async function runCorePipeline(inp: RunCorePipelineInputs): Promise<RunCo
     // --- reap orphans ---
     reapOrphansLogged(session, msgs, log, sessionId);
 
-    // (#9176) CCR retrieval injection removed. CCR is force-off while the egress
-    // plane is armed (ccrEnabled gates on the authority latch), so nothing is
-    // queued to attach on the eg-on path; attachedRetrievals stays empty for the
-    // lanes' mark/drop compat.
-    const attachedRetrievals: PendingRetrieval[] = [];
-
     // (#9176) image rescale removed — the record leg writes the kernel view as-is.
     const egressMessages = processedMessages;
 
-    return { turn, egIncremental, nudge, processedMessages, egressMessages, snapFlush, attachedRetrievals, willInjectNudge, decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, nudgeStampsBefore };
+    return { turn, egIncremental, nudge, processedMessages, egressMessages, snapFlush, willInjectNudge, decideTier1Arm, decideFallbackOverride, emergencyPressureHeld, nudgeStampsBefore };
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +566,6 @@ export function composeCrossProtocol(args: {
         tokenCount,
         tokenCountSource: "estimate",
         renderTags: args.renderTags,
-        contentStore: undefined,
     });
     const outbound = coreToWire(args.outboundProtocol, turn.messages as BiliMessage[], { model: args.model });
     return { outbound, turn };

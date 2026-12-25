@@ -24,7 +24,7 @@ import { openSqliteDatabase } from "../src/storage/driver.js";
 import { UnifiedStore } from "../src/storage/store.js";
 
 process.env.BILI_PERSIST_ZSTD = "0";
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_CONFIG_FILE = join(mkdtempSync(join(tmpdir(), "sf-pin-")), "missing.json");
 
 /** Every row-backed field DEFINED with a non-empty representative value. */
@@ -112,7 +112,7 @@ test("T2: all nine row-backed fields round-trip through planIngest → state_fie
             deadRefs: store.getDeadRefs("sf-pin"),
             refs: store.getRefs("sf-pin"),
         };
-        const view = loadLegacyView(rows, undefined, store.getStateFields("sf-pin"));
+        const view = loadLegacyView(rows, store.getStateFields("sf-pin"));
         const st = view.state as Record<string, unknown>;
         for (const f of ROW_BACKED_KSTATE_FIELDS) {
             assert.deepEqual(st[f], fullState()[f], `view.state["${f}"] lost in hydration`);

@@ -32,7 +32,7 @@ import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-r
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-blocks-selfcontained-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 // msgid coordinates are taken from the op log only while the plane is on (#7574)
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 
@@ -88,13 +88,11 @@ function ingestInput(sessionId: string, covered: string[]): IngestSessionInput {
             metadataJson: "{}",
             kstateJson: "{}",
             tailJson: "{}",
-            ccrJson: null,
         },
         messages: [],
         blocks: [blockRow(covered)],
         deadRefs: [],
         refs: [],
-        ccrEntries: [],
     };
 }
 
@@ -123,7 +121,6 @@ test("fresh db: base DDL carries the self-contained columns and the first fold l
         for (const want of ["summary_bytes", "start_msgid", "end_msgid"]) {
             assert.ok(names.has(want), `fresh blocks table must carry ${want}`);
         }
-        assert.ok(store.ingestSession(ingestInput("sess-fresh", ["h_msg1", "h_msg2"]), undefined, { completeLog: true }), "first fold ingest must apply");
         const row = blockRowRaw(db, "sess-fresh");
         assert.ok(row.summary_bytes !== null, "the folded block stores its summary bytes inline");
         assert.equal(Buffer.isBuffer(row.summary_bytes) ? row.summary_bytes.toString("utf8") : String(row.summary_bytes), SUMMARY_TEXT);

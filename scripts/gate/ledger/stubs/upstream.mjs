@@ -243,6 +243,17 @@ function headRefsOf(lane, body) {
   const msgs = lane === "ir" ? (body?.input ?? []) : (lane === "ga" ? (body?.contents ?? []) : (body?.messages ?? []));
   const nums = [];
   for (const m of msgs) {
+    if (lane === "ir") {
+      // responses wire: tool results are function_call_output items whose
+      // tagged bytes live in `output`, NOT in a content field — scanning
+      // content alone misses the whole read-result ref space (IR-CB folds=0:
+      // the stub saw only 3 message tags, picked a 14-ref range under the
+      // 5000-char floor, and the fold was rejected; the output-field refs
+      // 5..754 were the real compressible head all along).
+      const n = first(m?.content) ?? first(m?.output);
+      if (n != null) nums.push(n);
+      continue;
+    }
     const n = first(lane === "ga" ? m?.parts : m?.content);
     if (n != null) nums.push(n);
   }

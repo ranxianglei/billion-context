@@ -15,7 +15,7 @@ import type http from "node:http";
 import type { CompressionCore, Config, CoreMessage, PackSurface, Prompts, RenderStrategy, ToolPrompts } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { ProxyOptions } from "../config.js";
-import type { PendingRetrieval, Session } from "../session.js";
+import type { Session } from "../session.js";
 import type { Prepared } from "../server.js";
 import type { DecideConfig } from "../nudge-decide.js";
 import type { IncrProbeHit } from "./egress-incremental.js";
@@ -23,6 +23,7 @@ import type { WireProtocol } from "../util.js";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { LaneDecisions } from "./lane-decisions.js";
 import type { OutputBudgetField } from "./budget.js";
+import type { ConversationIdentity } from "../session-id.js";
 
 /** Per-request inputs to runLane. */
 export interface LaneArgs {
@@ -48,6 +49,10 @@ export interface LaneArgs {
     incrHit?: IncrProbeHit;
     reasoning?: CompressReasoningConfig;
     resolvedModel?: string;
+    /** #2218 restoration: the ingress-computed conversation identity for this
+     *  request (responses lane only — the outbound pck gate consults it for
+     *  the stateless-codex injection; undefined for every other lane). */
+    identity?: ConversationIdentity;
 }
 
 /** #1637/#6861: protocol-specific cache-control mark computation. Only the
@@ -73,11 +78,12 @@ export interface CacheMarksOutcome {
  *  the lane only places it (google merges the trailing user turn, the rest append). */
 export interface ToWireArgs {
     core: BiliMessage[];
-    /** System anchor notes (#1876): the anchor-rewritten outbound system head
-     *  produced this turn — the lane places them (anthropic: user messages
-     *  before the trailing run; openai/responses: trailing user messages;
-     *  google: merged into the trailing user turn). */
-    systemNotes: string[];
+    /** #9229 flow-authority: the flow table's system row as booked this turn
+     *  (the outbound system text). Defined ⇒ the lane renders it as the whole
+     *  system head — the table is the authority, nothing is re-stitched.
+     *  Undefined ⇒ no booked system row (egress off / title-gen / record
+     *  gate): the lane renders its legacy client-head assembly. */
+    flowSystem?: string;
     /** #1637/#6861: cache-control mark outcome (anthropic only). Undefined
      *  when the lane manages no marks or the kernel pass failed (the body
      *  forwards unchanged — no marks, no stamping). */
@@ -101,6 +107,15 @@ export interface ToWireArgs {
      * orchestrator; the other lanes leave it undefined.
      */
     laneState?: unknown;
+    /**
+     * #9214: the outbound threads-relay decision for THIS turn (anthropic
+     * adapter only). When present the adapter renders the `thread` field:
+     * a `continue` references the recorded upstream tail and sends only the
+     * delta (core.slice(tailFrom)); a `create` re-uploads the full view.
+     * Undefined for every non-threads turn (the client's own `thread` field,
+     * if any, rides through `...parsed` untouched).
+     */
+    threads?: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number };
 }
 
 /** Protocol-specific tool construction (the tool OBJECTS differ per wire). */
@@ -110,7 +125,6 @@ export interface BuildToolsArgs {
     absorbBlock: { toolName?: string } | undefined;
     absorbActive: boolean;
     rulesActive: boolean;
-    ccrOn: boolean;
     imageRescaleArmed: boolean;
     blockOpsActive: boolean;
     toolPrompts: ToolPrompts | undefined;
@@ -131,7 +145,7 @@ export interface DecideSideBodyArgs {
 }
 
 /** Protocol-specific kernel-pass options the shared spine cannot guess. */
-export interface KernelOptionsArgs {
+interface KernelOptionsArgs {
     dshRebased: boolean;
     isCompactionTrigger: boolean;
     model: string | undefined;
@@ -143,7 +157,7 @@ export interface KernelOptionsArgs {
     upstreamOrigin: string;
     isTitleGen: boolean;
 }
-export interface KernelOptions {
+interface KernelOptions {
     detectRewrite?: { shouldRun: boolean; dshWitness: boolean };
     retrievals?: boolean;
     modelForDiag?: string;
@@ -163,13 +177,10 @@ export interface LanePreparedExtra {
     compressInjected: boolean;
     pluginMode: boolean;
     laneDecisions: LaneDecisions;
-    systemNotes: string[];
     renderStrategy: RenderStrategy;
     clientSystem: string;
     model: string | undefined;
     parsed: Record<string, unknown>;
-    attachedRetrievals: PendingRetrieval[] | undefined;
-    attachedRetrievalNoteIds: string[] | undefined;
     reasoningBlank: { enabled: boolean; threshold: number; tail: boolean } | undefined;
     /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
      *  round-2 compress-loop rebuild (anthropic only). */
