@@ -749,13 +749,26 @@ test("endpoint forge: transform failure restores state and passes through (#9389
         } as unknown as Session;
         const prevState = session.state;
         const req = { headers: { "user-agent": CODEX_UA } } as unknown as http.IncomingMessage;
-        const core = { processTurn: () => { throw new Error("boom"); } } as unknown as CompressionCore;
+        // Review D1: the fake MUST mutate session.state before throwing — a fold
+        // that committed and then failed mid-turn is the only case the catch's
+        // restore line can be wrong about; a throw with no prior mutation makes
+        // the restore assertion vacuous.
+        const mutatedState = { blocks: [], messageRefs: { byRaw: {} } };
+        const core = {
+            processTurn: () => {
+                (session as unknown as { state: unknown }).state = mutatedState;
+                throw new Error("boom");
+            },
+        } as unknown as CompressionCore;
         const config = { modelContextLimit: 15_000 } as unknown as Config;
         const parsed = { model: "m", stream: false, input: [{ type: "message", role: "user", content: "hi" }] } as unknown as ResponsesRequestBody;
         const buf = Buffer.from(JSON.stringify(parsed), "utf8");
-        const prepared = prepareResponsesCompact(buf, parsed, session, req, core, config, () => {});
+        const logCalls: Array<{ level: string; msg: string }> = [];
+        const prepared = prepareResponsesCompact(buf, parsed, session, req, core, config, (level, msg) => { logCalls.push({ level: String(level), msg: String(msg) }); });
         assert.equal((prepared as { codexForge?: unknown }).codexForge, undefined, "no forge after transform failure");
         assert.equal(session.state, prevState, "state restored to pre-forge value");
+        assert.notEqual(session.state, mutatedState, "the mid-turn mutation did not survive");
+        assert.ok(logCalls.some((c) => c.level === "error" && c.msg.includes("boom")), "failure logged at error level with the cause");
     } finally {
         delete process.env.BILI_CODEX_COMPACT;
     }

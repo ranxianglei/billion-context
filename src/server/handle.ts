@@ -3890,11 +3890,11 @@ async function handleRequest(
                             ? prepareGoogleCountTokens(work as GoogleRequestBody, core, reqConfig, log, session, googleModel ?? v1Model)
                             : prepareCountTokens(work as AnthropicRequestBody, core, reqConfig, log, session);
                     }
-                    // #618: the /responses/compact endpoint is a standalone
-                    // passthrough (codex local compaction removed); it never runs
-                    // the lane. When no bili compaction item is present,
-                    // prepareResponsesCompact falls back to the raw bodyBuffer —
-                    // forwarded byte-identical.
+                    // #9389: /responses/compact re-forges locally — when the codex
+                    // gate passes, prepareResponsesCompact answers with a forged
+                    // {output} JSON (endpoint form); on every decline or transform
+                    // failure it falls back to the raw bodyBuffer, forwarded
+                    // byte-identical (#332 native backstop).
                     if (responsesCompact) {
                         return prepareResponsesCompact(bodyBuffer, work as ResponsesRequestBody, session, req, core, reqConfig, log);
                     }
@@ -3982,7 +3982,7 @@ async function handleRequest(
                                 // as an empty context: fall back to estimating the
                                 // payload itself when lastInputTokens is stale/zero.
                                 // The reply honors the request's stream flag.
-                                const est = defaultCountTokens(typeof forgeInput === "string" ? forgeInput : JSON.stringify(forgeInput ?? ""));
+                                const est = defaultCountTokens(JSON.stringify(forgeInput ?? ""));
                                 const total = Math.max(session.stats.lastInputTokens, est, 1);
                                 preparedOut.codexForge = compactForm === "trigger"
                                     ? { kind: "trigger", ...buildTriggerForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, laneStream) }

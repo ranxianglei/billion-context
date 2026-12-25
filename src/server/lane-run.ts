@@ -125,9 +125,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     const convField = inA.conversationField;
     const inboundConversation = (body: Record<string, unknown>): unknown[] => { const c = body[convField]; return Array.isArray(c) ? c : []; };
     let inboundMessageCount = (() => { const c = parsed[convField]; return Array.isArray(c) ? c.length : 1; })();
-    // #9389: hoisted so sysParts assembly gates the compress prompt on the same
-    // flag the render strategy uses — pre-regression gated BOTH on
-    // isCompactionTrigger (prepare-responses.ts:267 renderTags, :790 compress prompt).
+    // #9389: PRE-echo flag — renderStrategy is computed before toCore's echo
+    // normalization runs (toCore mutates parsed.input in place), so this is the
+    // pre-regression renderTags gate (prepare-responses.ts:267) modulo ordering.
+    // The compress-prompt gate in sysParts assembly keys on the POST-echo twin
+    // instead (review D2 — pre-regression computed ONE post-echo flag, :244, for
+    // both gates; the post-echo twin is also what absorb/nudge/reconcile use).
     const isCompactionTriggerTurn = inA.compactionTrigger?.(parsed) ?? false;
     const renderStrategy = inA.renderStrategy({ isCompactionTrigger: isCompactionTriggerTurn });
 
@@ -323,7 +326,9 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         sysParts = [];
         if (clientSystem) sysParts.push(clientSystem);
         let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn && !isCompactionTriggerTurn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
+        // #9389 (review D2): the POST-echo twin — matches pre-regression's compress
+        // gate exactly (prepare-responses.ts:790 keyed on the post-echo flag).
+        if (laneDecisions.compressSurfaceOn && !isCompactionTrigger) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
         else if (!isTitleGen && renderStrategy !== "none") {
             const tagsOnly = buildAcpTagsOnlyPrompt(outA.dialect, prompts, messageTimestampSections(surface?.promptSections));
             if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
