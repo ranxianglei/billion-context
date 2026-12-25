@@ -421,7 +421,6 @@ export interface ParseStreamOpts {
 export interface CompressLoopAdapter {
     buildRequest(
         coreMessages: CoreMessage[],
-        systemPrompt: string,
         requestBody: Record<string, unknown>,
     ): Record<string, unknown>;
     parseStream(upstream: ReadableStream<Uint8Array>, round: number, opts?: ParseStreamOpts): AsyncGenerator<ParsedStreamEvent>;
@@ -556,7 +555,6 @@ export async function* runCompressLoop(
     requestBody: Record<string, unknown>,
     requestOptions: RequestOptions,
     adapter: CompressLoopAdapter,
-    systemPrompt: string,
     signal?: AbortSignal,
 ): AsyncGenerator<Buffer> {
     let replyPart = 0;
@@ -783,9 +781,9 @@ export async function* runCompressLoop(
 
     // #2701: anthropic Threads continue-turns. On these the conversation
     // lives server-side behind `thread.previous_message_id`; the request body
-    // carries only this turn's delta messages. The legacy round-2 rebuild —
-    // `adapter.buildRequest(coreMessages, ...)` re-stamping system from
-    // appendSystemText(systemPrompt, originalSystem) — is a full-history
+    // carries only this turn's delta messages. The round-2 rebuild —
+    // `adapter.buildRequest(coreMessages, ...)` re-stamping system from the
+    // flow-table head (the adapter's flowSystem) — is a full-history
     // CREATE: resent on a continue turn it (a) re-sends the client's already-
     // consumed continue target → upstream 400 "previous_message_id has
     // already been continued", and (b) writes different system/tools bytes
@@ -839,7 +837,7 @@ export async function* runCompressLoop(
             const body = await buildThreadBody(extra);
             if (body !== undefined) return body;
         }
-        return withStrictEchoRepair(adapter.buildRequest([...coreMessages, ...extra] as BiliMessage[], systemPrompt, requestBody));
+        return withStrictEchoRepair(adapter.buildRequest([...coreMessages, ...extra] as BiliMessage[], requestBody));
     };
     // The blind truncation retry re-sends roundBody byte-identical — on a
     // threads turn that re-continues the body's target. Allowed only while
@@ -1522,7 +1520,7 @@ export async function* runCompressLoop(
             }
 
             // Per-round hygiene (fixes the injection-persistence 炸锅): the
-            // philosophy systemPrompt is transient (passed fresh to buildRequest,
+            // system head is transient (carried by the adapter's flowSystem,
             // never in coreMessages), and hideConsumedCompressCalls runs each
             // round so consumed compress records cannot re-prime the model.
             if (proxyResults.length > 0) {

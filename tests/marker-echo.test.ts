@@ -98,7 +98,7 @@ function makePipeSession(protocol: string): Session {
 async function drain(stream: ReadableStream<Uint8Array>, adapter: Parameters<typeof runCompressLoop>[4]): Promise<string> {
     const ctx = makeCtx("marker-echo-test");
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, {}, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(stream, ctx, {}, { url: "http://mock", headers: {} }, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");

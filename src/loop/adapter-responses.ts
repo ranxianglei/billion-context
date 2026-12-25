@@ -1,7 +1,6 @@
 import type { CoreMessage } from "acp-kernel";
 import { injectResponsesDeveloperMessage, type ResponseInputItem, type ResponsesProjection } from "acp-kernel/wire";
 import { keepResponseId as knobKeepResponseId } from "../knobs.js";
-import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { coreToResponsesWithToolImages as coreToResponses, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "../responses-tool-output.js";
 import { buildVisibilityMarker } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
@@ -334,7 +333,7 @@ function buildCompleted(responseObj: Record<string, unknown> | null): Buffer {
     );
 }
 
-export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, flowSystem?: string): CompressLoopAdapter {
+export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, flowSystem: string = ""): CompressLoopAdapter {
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
     let responseObj: Record<string, unknown> | null = null;
@@ -360,7 +359,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
     };
 
     return {
-        buildRequest(coreMessages, systemPrompt, requestBody) {
+        buildRequest(coreMessages, requestBody) {
             shippedRequestText = JSON.stringify(requestBody);
             const customToolCallIds = new Set<string>();
             for (const m of coreMessages) {
@@ -381,15 +380,13 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 inputItems = coreToResponses(coreMessages, customToolCallIds);
             }
             inputItems = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(inputItems));
-            // #9229: flow-table authority — a booked system row renders as the
-            // single developer section the steady wire sent (byte-identical head
-            // across main and fold round, #6922 seam parity).
-            const devParts = flowSystem !== undefined
-                ? [flowSystem]
-                : projection && projection.systemParts.length > 0
-                    ? [...projection.systemParts, systemPrompt]
-                    : [systemPrompt];
-            const withDev = injectResponsesDeveloperMessage(inputItems, joinResponsesSystemSections(devParts), projection?.headRole ?? "developer");
+            // #9229/#9376: flow-table authority — the system head renders as
+            // the single developer section the steady wire sent (byte-identical
+            // head across main and fold round, #6922 seam parity). No dynamic
+            // fallback: "" (the table's truth: no system) injects nothing.
+            const withDev = flowSystem.length > 0
+                ? injectResponsesDeveloperMessage(inputItems, flowSystem, projection?.headRole ?? "developer")
+                : inputItems;
             const rebuilt: Record<string, unknown> = { ...requestBody, input: withDev };
             // #1954: same as the HTTP path — warn when we strip a non-empty
             // chain ref, since a delta continuation then loses its history silently.

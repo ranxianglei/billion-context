@@ -90,9 +90,10 @@ test("#3159 vertex: a changed head system forwards verbatim — no sticky anchor
         h = await startHarness(fake.url);
         // #9229: the head-system anchor is retired — the client's own
         // systemInstruction is the head; turn 2 changes it and the forwarded
-        // body carries the new text as-is. Nothing is appended to the trailing
-        // user turn (the old diff-note producer created this test's WC-018
-        // trigger shape; the pass-through pin covers the same host boundary).
+        // body carries the new text (leading the flow-table head byte-exact,
+        // #9376). Nothing is appended to the trailing user turn (the old
+        // diff-note producer created this test's WC-018 trigger shape; the
+        // head pin covers the same host boundary).
         assert.equal(await sendTurn(h, "issue3159-note", TURN_1_CONTENTS, { parts: [{ text: BASE_SYSTEM }] }), 200, "turn 1 baseline completes");
         const UPDATED_SYSTEM = `${BASE_SYSTEM}\nUPDATED LINE`;
         const turn2Status = await sendTurn(
@@ -115,10 +116,12 @@ test("#3159 vertex: a changed head system forwards verbatim — no sticky anchor
 
         const wc017 = VALIDATORS.google(capturedBody).filter((v) => v.startsWith("WC-018"));
         assert.deepEqual(wc017, [], `no WC-018 violations in the forwarded turn-2 body:\n${wc017.join("\n")}`);
-        // The changed head system rides as the client sent it — byte-exact, no
-        // anchor diff-note marker anywhere.
+        // #9376: the head renders from the flow table as ONE flat string —
+        // the client's changed text leads it byte-exact, bili's own additions
+        // (the compression philosophy section and friends) follow as joined
+        // sections. No anchor diff-note marker anywhere.
         const head = capturedBody.systemInstruction?.parts?.[0]?.text ?? "";
-        assert.equal(head, UPDATED_SYSTEM, "the forwarded head is the client's updated system text");
+        assert.ok(head.startsWith(UPDATED_SYSTEM), `the forwarded head leads with the client's updated system text byte-exact (got: ${JSON.stringify(head.slice(0, 60))}…)`);
         assert.ok(!JSON.stringify(capturedBody).includes("System context update"), "no anchor diff-note marker in the forwarded body");
     } finally {
         if (h) await h.close();

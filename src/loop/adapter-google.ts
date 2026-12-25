@@ -464,10 +464,9 @@ function createTurnBleedBreaker(): {
 
 export function createGoogleAdapter(
     requestBody: Record<string, unknown>,
-    clientSystem?: string,
     absorbName?: string,
     model?: string,
-    flowSystem?: string,
+    flowSystem: string = "",
 ): CompressLoopAdapter {
     // Gemini carries the model in the URL path, not the body, so the server
     // hands it in; the body lookup only covers hand-built requests.
@@ -495,7 +494,7 @@ export function createGoogleAdapter(
     };
 
     return {
-        buildRequest(coreMessages, systemPrompt, body) {
+        buildRequest(coreMessages, body) {
             const contents = coreToGoogle(coreMessages, { model: modelVersion });
             const rebuilt: Record<string, unknown> = { ...body, contents };
             // The model lives in the URL path, `alt=sse` in the query, and the
@@ -504,15 +503,12 @@ export function createGoogleAdapter(
             delete rebuilt.model;
             delete rebuilt.stream;
             delete rebuilt.max_tokens;
-            // #9229: flow-table authority — a booked system row renders as the
-            // single systemInstruction part the steady wire sent (byte-identical
-            // head across main and fold round, #6922 seam parity).
-            const parts = flowSystem !== undefined
-                ? [{ text: flowSystem }]
-                : [clientSystem, systemPrompt]
-                    .filter((p): p is string => typeof p === "string" && p.length > 0)
-                    .map((text) => ({ text }));
-            if (parts.length > 0) rebuilt.systemInstruction = { parts };
+            // #9229/#9376: flow-table authority — the system head renders as
+            // the single systemInstruction part the steady wire sent
+            // (byte-identical head across main and fold round, #6922 seam
+            // parity). No dynamic fallback: "" (the table's truth: no system)
+            // leaves the request without one.
+            if (flowSystem.length > 0) rebuilt.systemInstruction = { parts: [{ text: flowSystem }] };
             return rebuilt;
         },
 

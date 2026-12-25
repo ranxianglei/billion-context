@@ -3324,6 +3324,7 @@ async function handleRequest(
                     protocol: "anthropic",
                     stream: amParsed.stream === true,
                     compressInjected: false,
+                    flowSystem: "",
                     autoModeForge: { variant, body: forgeBody, contentType },
                 };
                 logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
@@ -3452,6 +3453,7 @@ async function handleRequest(
                       ? urlPath.includes(":streamRawPredict")
                       : requestStream,
                 compressInjected: false,
+                flowSystem: "",
                 sidePassthrough: true,
             };
             logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);

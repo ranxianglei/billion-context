@@ -2260,29 +2260,24 @@ export type Prepared = {
      *  must re-stamp its own breakpoint on the trigger turn or the post-fold
      *  prefix is never written to the prefix cache. */
     anthropicClientCacheControls?: Map<string, unknown>;
-    /** Original leading system/developer prefix text captured by the kernel's
-     *  openai hoist (0.0.37). The fold space no longer carries it, so every
-     *  rebuilt payload and compress-loop round must re-inject it. */
-    openaiSystemText?: string;
-    /** #9229: the flow table's system row text booked for this turn — the
-     *  assembled outbound system, rendered AS-IS to the wire. When defined,
-     *  the compress-loop round-2 rebuild renders THIS text instead of
-     *  re-assembling the head, so the main request and every fold round emit
-     *  byte-identical system elements (#6922 seam parity). Undefined = no
-     *  booked row (egress off / title-gen / record gate) => round-2 keeps the
-     *  legacy assembly. */
-    flowSystem?: string;
+    /** #9229/#9376: the ONE system head for this turn, rendered AS-IS to the
+     *  wire — the flow table's system row when the table served the turn,
+     *  else this turn's own assembled head (egress off / title-gen / record
+     *  gate). ALWAYS defined (#9376): the compress-loop round-2 rebuild
+     *  renders THIS text, so the main request and every fold round emit
+     *  byte-identical system elements (#6922 seam parity) with no dynamic
+     *  fallback. "" = the table's truth: this session has no system. */
+    flowSystem: string;
     /** The route's resolved model — read off the body on most wires, off the
      *  URL path where the body carries none (Gemini, and Anthropic-on-Vertex
      *  whose `publishers/anthropic/models/<model>:rawPredict` path is the only
      *  source). The relay's compress-loop rebuild keys its system prompt on it,
      *  so a wire without this field would rebuild against `undefined`. */
     model?: string;
-    /** Google wire: the client's own `systemInstruction` text (the kernel hoists
-     *  it out of the fold space) and the path-derived model. Both are needed to
-     *  rebuild `systemInstruction` and to synthesize chunks on every compress
-     *  loop round. */
-    google?: { system?: string; model?: string };
+    /** Google wire: the path-derived model — needed to synthesize chunks on
+     *  every compress loop round. (#9376: the system head rides flowSystem,
+     *  not this field.) */
+    google?: { model?: string };
     nudge?: NudgeDecision;
     /** #3004: post-gate delivery fact for this round's armed nudge — what
      * ACTUALLY reached the payload, not the pre-gate intent. The model-decided
@@ -3451,6 +3446,7 @@ export function prepareCountTokens(
             protocol: "anthropic",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
@@ -3468,6 +3464,7 @@ export function prepareCountTokens(
             protocol: "anthropic",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     }
 }

@@ -84,7 +84,6 @@ async function drain(
         { model: "claude-test", stream: true, messages: [] },
         { url: "http://mock", headers: {} },
         adapter,
-        buildCompressSystemPrompt(),
     )) {
         chunks.push(chunk);
     }

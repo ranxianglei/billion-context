@@ -186,7 +186,7 @@ test("#564 path 2: compress re-request keeps Responses assistant run ordering va
     try {
         const adapter = createResponsesAdapter(false, projection);
         const out: Buffer[] = [];
-        for await (const c of runCompressLoop(new Response(round1, { status: 200 }).body!, ctx, body(), { url: "http://mock", headers: {} }, adapter, SYS_PROMPT)) {
+        for await (const c of runCompressLoop(new Response(round1, { status: 200 }).body!, ctx, body(), { url: "http://mock", headers: {} }, adapter)) {
             out.push(c);
         }
         void Buffer.concat(out);
