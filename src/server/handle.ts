@@ -1796,7 +1796,13 @@ async function handleRequest(
         // sentinel: dsh leaves purpose unset for ordinary conversation and
         // the plugin only stamps the real value).
         const rawDeclaredPurpose = pluginPurposeHeader(req.headers);
-        const declaredPurpose = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION ? undefined : rawDeclaredPurpose;
+        // Guardian can carry inspection tools, so body heuristics alone treat
+        // reviews as main turns. Use the same purpose for isolation and dispatch.
+        const codexGuardian = protocol === "responses"
+            && (req.headers["x-openai-subagent"] === "guardian" || req.headers["x-codex-guardian"] === "reviewer");
+        const declaredPurpose = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION
+            ? undefined
+            : rawDeclaredPurpose ?? (codexGuardian ? "codex-guardian" : undefined);
         // #6884 (pi's leg of the #6880 declaration; cross-agent session-id
         // audit in discussions/6884): the "conversation" sentinel means
         // DIFFERENT things per client. dsh derives it ("dsh left
@@ -3354,11 +3360,10 @@ async function handleRequest(
         // truth-table-tested); demotedSide ⊆ lane==="side" by construction.
         const sideLane = resolveSideLane({ countTokens, responsesCompact, protocol, stripApplied: demotedSide, sideIntent, requestAgent, sideLabel: declaredPurpose !== undefined ? `declared purpose=${declaredPurpose} (#6880)` : serverToolUtility ? "server-tool utility call (#2500)" : structuredOutputUtility ? "structured-output utility call (#5073)" : audioOutputUtility ? "audio-output utility call (#6636)" : dshTitleSidecar ? "dsh title-gen sidecar (#2503)" : dshReviewSidecar ? "dsh auto-review sidecar (#4438)" : dshSingleShotSidecar ? "dsh single-shot sidecar (#5656)" : ccTitleSidecar ? "claude-code title-gen sidecar (#5135)" : grokAuxSidecar ? "grok auxiliary sidecar (#6884)" : mcodeTitleSidecar ? "mcode title sidecar (#6884)" : mcodeOneShotSidecar ? "mcode one-shot aux sidecar (#6884)" : gooseSingleShotSidecar ? "goose single-shot sidecar (#6884)" : codebuddyCompactionSidecar ? "codebuddy compaction sidecar (#6884)" : codebuddyAuxSidecar ? "codebuddy aux sidecar (#8982)" : opencodeTitleSidecar ? "opencode title-gen sidecar (#6884)" : zcodeAuxSidecar ? "zcode aux sidecar (#8974)" : undefined });
         if (sideLane.lane === "side") {
-            // #554: the passthrough below skips EVERY input-side guard by design
-            // (#388) — a full-history side request over the window is a
-            // guaranteed upstream 400 (and title-gen/probe clients re-issue it,
-            // hammering the upstream). Gate on the raw body estimate and fail
-            // fast locally instead of forwarding (#301 precedent).
+            // Codex budgets and compacts Guardian history against the reviewer's
+            // own window. A smaller proxy window can reject it before then.
+            // Require both the review header and the resolved purpose.
+            const guardianReview = codexGuardian && declaredPurpose === "codex-guardian";
             const reqModel = requestModel;
             // #1110: only a genuine overflow arm bounds the guard — never the
             // nudge baseline (lastInputTokens). A healthy compressed host turn
@@ -3367,8 +3372,15 @@ async function handleRequest(
             // model's real window. overflowArmTokens is set ONLY by an upstream
             // context-overflow 400 and cleared by the next real usage report.
             const armedForGuard = typeof session.stats.overflowArmTokens === "number" && session.stats.overflowArmTokens > 0 ? session.stats.overflowArmTokens : 0;
-            const guard = sideRequestGuard(parsed, protocol, reqConfig.modelContextLimit, imageBillingFor(opts, route?.rewrittenUrl ?? upstreamOrigin), imageTokenCapFor(opts, route?.rewrittenUrl ?? upstreamOrigin), headroomCap, armedForGuard, imageReserveFor(session, protocol, parsed, opts, route?.rewrittenUrl ?? upstreamOrigin), shouldReserveOutputHeadroom(protocol, normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin), requestModel));
-            if (guard.blocked) {
+            const guard = guardianReview ? undefined : sideRequestGuard(
+                parsed, protocol, reqConfig.modelContextLimit,
+                imageBillingFor(opts, route?.rewrittenUrl ?? upstreamOrigin),
+                imageTokenCapFor(opts, route?.rewrittenUrl ?? upstreamOrigin),
+                headroomCap, armedForGuard,
+                imageReserveFor(session, protocol, parsed, opts, route?.rewrittenUrl ?? upstreamOrigin),
+                shouldReserveOutputHeadroom(protocol, normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin), requestModel),
+            );
+            if (guard?.blocked) {
                 log("warn", `[${session.id}] side request (~${guard.estimate} tokens) ≥ effective window ${guard.limit} (model=${reqModel ?? "?"}) — NOT forwarded: guaranteed upstream 400 (side requests bypass preflight by design, #388)`);
                 if (!res.headersSent && !res.writableEnded && !res.destroyed) {
                     res.writeHead(413, { "content-type": "application/json" });
