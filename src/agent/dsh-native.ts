@@ -78,6 +78,7 @@ import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
 
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
 import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap, nativeCompactionEnabled } from "./dsh-compaction-disable.js";
+import { integrateMarketIndex } from "./integrate-market.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
@@ -2175,6 +2176,9 @@ async function maybeRecallBeforeSend(ctx: PluginContext, url: string, init: Requ
 }
 
 export async function apply(ctx: PluginContext): Promise<void> {
+    // 集成 SkillPie 插件索引：即使 compression lane 被关掉也照常启用官方「发现」tab
+    // 并添加索引源（独立于 plan.mode 的一次性幂等动作）。
+    integrateMarketIndex(ctx, "billion-context");
     const plan = planNativeDsh(process.env, loadConfigFile().dsh?.inline);
     if (plan.mode === "off") return;
     // A fresh activation decides the relay face from scratch (inline may have
