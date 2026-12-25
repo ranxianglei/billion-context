@@ -37,7 +37,7 @@ import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
-import { prependAcpTagToWire, prependResponsesTextTag, shiftResponsesCitation } from "./server/acp-tag-wire.js";
+import { appendAnchorToWire, prependAcpTagToWire, prependResponsesTextTag, shiftResponsesCitation } from "./server/acp-tag-wire.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -5701,7 +5701,8 @@ export async function pipePluginResponsesWithStrip(
                     if (typeof ev["type"] === "string") diagPushType(ev["type"] as string);
                     const sample = usageFromSseEvent(ev);
                     if (sample) mergeUsageSample(acc, sample);
-                    const type = ev["type"];
+                    // #9320: event-line wins, data JSON type is the fallback (#549).
+                    const type = sseEventLine(rawEvent) ?? ev["type"];
                     // #9054: track the highest output_index seen so the synthesized
                     // anchor message item lands AFTER every upstream item (next slot).
                     const outputIndexMeta = ev["output_index"];
@@ -6054,6 +6055,24 @@ export async function pipePluginResponsesWithStrip(
     }
 }
 
+// #9320: the Responses SSE frame parser must read the `event:` line. The
+// OpenAI Responses wire signals every frame (including the terminal) via the
+// SSE `event:` field, and the data JSON on those frames carries NO `type`
+// field. Reading only `data:` (the old behavior) made every event-line-only
+// upstream invisible: response.completed was never recognized, reply.save()
+// never fired, the deferred req batch was discarded by finalizeStream(false),
+// and the egress flow stayed empty — so the next turn's compress window fell
+// back to the raw pre-record (id="") rows and every range "cannot be anchored".
+// Mirrors the kernel loop's precedence (adapter-responses.ts extractEventType):
+// the explicit `event:` line wins; the data JSON `type` is the fallback for
+// pure-data frames (#549).
+function sseEventLine(rawEvent: string): string | null {
+    for (const l of rawEvent.split("\n")) {
+        if (l.startsWith("event:")) return l.slice(6).trim();
+    }
+    return null;
+}
+
 // The pipes can release a batch of synthetic tails, held snapshots and raw
 // events at once. Splice only at the final write, after filtering and retry
 // reframing, without changing the captured text or counting the tag as prose.
@@ -6261,6 +6280,14 @@ export async function pipePluginJson(
         reply?.save();
         const tag = reply?.citation();
         if (tag && prependAcpTagToWire(json, protocol, tag)) mutated = true;
+        // #9336: the non-streaming twin of the streaming pipe's terminal write
+        // (and of relay.ts's non-streaming branch) must append the wire anchor too.
+        // Without it a non-streaming plugin-lane client never gets a fork point:
+        // its warm resend has nothing to echo, so it can never take the
+        // incremental path — on affected server versions this 500s and wedges
+        // the session (on master it falls back to full parse instead).
+        const anchor = reply?.anchorTag();
+        if (anchor != null && appendAnchorToWire(json, protocol, anchor)) mutated = true;
     }
     if (mutated && json) {
         res.end(Buffer.from(JSON.stringify(json), "utf8"));

@@ -7,7 +7,7 @@
 | 面 | 状态 | 被什么替代 | 最后移除的门槛 | 出处 |
 |---|---|---|---|---|
 | egress-on 会话的 checkpoint / replica fork(`fork_base`、自动 replica) | **已退役**(点式 fork:flow 水位处 4 表复制) | `egressPointFork` / `forkEgressSnapshot`;`POST /__bili/replicas` 201/503/400 契约 | egress-on 侧无遗留;非 egress 的 checkpoint 路径不动 | #7581(讨论 #7577) |
-| egress-on 会话 kstate 里的 `tsStamps` / `tokenSnapshot` / `lastPassIds` | **已退役**(落盘时从 `sessions.kstate_json` 裁掉) | 加载时从 flow 回放派生(`shadow.ts`) | egress-on 侧无遗留;legacy 会话字节不变 | #7581 |
+| egress-on 会话 kstate 里的 `tsStamps` / `tokenSnapshot` / `lastPassIds` | **已退役**(落盘时从 `sessions.kstate_json` 裁掉) | `tsStamps`：首轮由内核从携带的 `bytes.ts` 回填（#9332——绝不从 ledger 时钟重新派生）；其余由内核重算 | egress-on 侧无遗留;legacy 会话字节不变 | #7581 |
 | `compress-at-fold-point` kernel 模式 | **早已退役** | fold = op log 里 D×n + I(摘要);kernel 不再原地截断 | —(已移除) | #7439 系列 |
 | **l1_world 占位行**(R3 latch 载体、身份游标) | **已降级**:egress-on 会话不再用载体(改用 `sessions.r3_latched_at`),stage-0 无状态(无游标) | `sessions.r3_latched_at` + op log 前沿(`MAX(op_seq)` / `egressMessageHighWater`) | 全量到 egressPlane GA + 一个稳定版本期间双载体回读零触发 → 物理 DROP 批次(先列后表) | #7617(讨论 #7591) |
 | **conversations** 宿主身份认领表 | 对 egress-on **已降级**(身份无状态化,无需认领) | flow 的服务端身份 | 与 l1_world 同批(一次 DDL 迁移) | #7617 |

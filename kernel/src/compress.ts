@@ -1541,7 +1541,21 @@ const assignRefsNode: PipelineNode = {
             : isMessageProtected(m, ctx.config, failedCompressCallIds)) ||
           (latest ? isMessageLatestProtected(m, latest) : false)
         : false);
-    const refResult = assignRefs(io.messages, {
+    // #9310: the ref map MUST cover the same array the recommendation engine
+    // scans. In the incremental pass that array is ctx.ledgerView (the FULL
+    // ledger), not io.messages (the fresh tail). Assigning refs to the tail only
+    // left every seed message — above all the server-recorded res rows (assistant
+    // reasoning / tool-call / text), which are recorded after the kernel pass and
+    // re-enter as seed on the next turn — permanently ref-less. buildCompressibleRanges
+    // then skipped every one of them ("no ref" gate) and the session reported
+    // "nothing compressible" even at 500%+ usage (issue #9310). Off the incremental
+    // pass ctx.ledgerView is undefined, so this falls back to io.messages and the
+    // full pass is byte-identical. assignRefs is idempotent — an id that already
+    // holds a ref is skipped (refs.ts `if (prev) ... continue`) — so rescanning the
+    // ledger never churns existing refs; seed rows carry ledgerSeq=rid and take the
+    // #4316 ledgerSeq channel, reproducing m<rid> byte-for-byte (== the flow table
+    // and the #9151 cold-rebuild overlay).
+    const refResult = assignRefs(ctx.ledgerView ?? io.messages, {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
       egressPlaneOn: ctx.config.egressPlaneOn,

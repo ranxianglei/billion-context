@@ -1490,9 +1490,10 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // append — writeOps persists op.ts into the I row's payload. A msgid is
     // inserted exactly once (kernel ids are one-shot), so the I row IS the
     // message's birth: ts is fixed at first observation and spine rows inherit
-    // it through the replay. This is what lets tsStamps be derived from a
-    // flow replay (keyed by the I row's msgid = the kernel raw id) instead of
-    // persisted as a kstate map.
+    // it through the replay. (#9332: row.ts is the LEDGER clock — flow
+    // ordering and spine inheritance only. tsStamps is NOT derived from it;
+    // the kernel's stamp node re-fills stamps from each message's own frozen
+    // bytes.ts on the first compress pass, so the two clocks never meet.)
     for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = nowMs;
     // #9275 (restores the 2026-11-25 renumber's contract): the system row
     // carries TWO texts — `bytes` = the assembled outbound (client system +

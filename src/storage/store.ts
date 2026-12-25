@@ -3171,6 +3171,7 @@ export class UnifiedStore {
         return egressPointFork(this.db, parentId, childId, wm) > 0;
     }
 
+<<<<<<< HEAD
     /** #7577 (b): tsStamps for an egress-on session is NOT persisted (the
      *  write path trims it — see ingest.ts KSTATE_TRIM_FIELDS); it is DERIVED
      *  from the live egress view, where each row's msgid IS the kernel raw
@@ -3194,6 +3195,8 @@ export class UnifiedStore {
         }
     }
 
+=======
+>>>>>>> origin/master
     /** Delete the session's block op-log rows (state AND flow). Runs inside
      *  the caller's sweep transaction. */
     deleteEgressBlockOps(sessionId: string): void {

@@ -168,10 +168,22 @@ record(
   // Resolve against the FLOW (rows may legitimately be D'd after the fold —
   // they must have EXISTED in the flow at the fold's moment).
   const flowParts = new Set();
+  const addFlowPart = (r, id) => {
+    if (typeof id !== "string" || id === "") return;
+    flowParts.add(id);
+    if (r.part_num !== null && r.part_num !== undefined) flowParts.add(`${id}#p${r.part_num}`);
+  };
   for (const r of flowRows) {
-    if (r.msgid === null) continue;
-    flowParts.add(r.msgid);
-    if (r.part_num !== null && r.part_num !== undefined) flowParts.add(`${r.msgid}#p${r.part_num}`);
+    addFlowPart(r, r.msgid);
+    // #9013: server-rid rows carry msgid="" — the element id ("r<rid>", or
+    // "h_…" for orphans) lives in bytes.id. Resolve the row's element id from
+    // bytes.id too, so coverage references to server row numbers resolve.
+    if (typeof r.bytes === "string" && r.bytes !== "") {
+      try {
+        const b = JSON.parse(r.bytes);
+        if (b && typeof b.id === "string") addFlowPart(r, b.id);
+      } catch { /* bytes is not JSON (e.g. the system carrier row) */ }
+    }
   }
   let checked = 0, bad = 0, badIds = [];
   for (const r of blockFlow) {

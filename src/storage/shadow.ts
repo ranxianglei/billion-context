@@ -968,12 +968,16 @@ export class UnifiedShadow {
                 // The builder preserves every MERGE_STATE_FIELDS key; its
                 // generic state declaration only needs widening here.
                 const view = builder.finish();
-                // #7577 (b): egress-on sessions do not persist tsStamps (it is
-                // trimmed on write — see ingest.ts KSTATE_TRIM_FIELDS); re-derive
-                // it from the live egress view (row.msgid IS the kernel raw id,
-                // row.ts the first-observed wall clock) so the kernel's <acp
-                // time=> stamps survive restarts. The async (MySQL) leg has no
-                // egress tables — the egress plane is the SQLite lane only.
+                // #9332: egress-on sessions restore their runtime state
+                // DIRECTLY from the frozen tables (egress_state rows,
+                // egress_block_state snapshots, session_ext constants) — the
+                // load IS the rebuild point, no incremental re-derivation.
+                // tsStamps is deliberately NOT rebuilt from the ledger clock
+                // (row.ts): the kernel's stamp node re-fills every stamp from
+                // the message's own frozen bytes.ts on the first compress
+                // pass (carried branch — byte-identical), so live rows keep
+                // their exact bytes across restarts. The async (MySQL) leg has
+                // no egress tables — the egress plane is the SQLite lane only.
                 const egressOn =
                     view.metadata["egressAuthority"] === true
                     // The skeleton row a fork materializes for an egress-on
@@ -1018,10 +1022,6 @@ export class UnifiedShadow {
                         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
                         if (err instanceof EgressFullTableLoadError) throw err;
                         loggerLog("warn", `[storage] egress kstate rebuild failed for ${id} (${String(err)}) — stored kstate kept`);
-                    }
-                    if (view.state.tsStamps === undefined) {
-                        const derived = store.egressTsStamps(id);
-                        if (derived !== null) view.state.tsStamps = derived;
                     }
                     // #8378: the block CONTENTS ride the block ledger
                     // (egress_block_state payload one/full — #8312 carries the
