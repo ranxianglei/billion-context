@@ -24,8 +24,9 @@
  *      multi-interval coverage proof (coveredRanges, recorded at fold time —
  *      #9120), so the D-retirement of its covered rows in the same turn
  *      changes nothing about its coverage;
- *   4. after restart: the view is byte-equal, tsStamps derive, and the
- *      MATERIALIZED block table reads to the live block set (#9143);
+ *   4. after restart: the view is byte-equal, no tsStamps derived (#9332 —
+ *      the kernel re-fills them from the frozen bytes on the first pass), and
+ *      the MATERIALIZED block table reads to the live block set (#9143);
  *   5. fork-to-now copies all four tables (row counts + byte-equal views);
  *      the flow is append-only (7773: no compaction base rows — the fold's
  *      D batch is the only record of the fold), so a point fork BELOW the
@@ -54,7 +55,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { createSession } from "../src/session.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
-import { egressStateView } from "../src/storage/egress-state.ts";
+import { egressStateView, EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";
 import { egressBlockView } from "../src/storage/egress-block.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
@@ -149,8 +150,20 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.equal(activeBlocks.length, 1, "one block landed");
         const blk = activeBlocks[0]!;
 
-        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000 });
+        // The fold turn: recordEgressTurn with fold:true is the view-path fold
+        // writer (#8970/#9176) — it diffs prev/next and emits the D-run retiring
+        // the 31 folded originals + a fresh summary I. The plain per-row upsert
+        // path (#8908) never writes D, so the retired rows would stay live.
+        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, fold: true, systemText: "sys", nowMs: 1_005_000 });
         assert.equal(row2.length, 51, "system row + 50 folded messages");
+        // Re-stamp the persisted summary's rid onto the kernel summary, mirroring
+        // the production stamping path (the ingress leg stamps the booked rid onto
+        // the carrier). Without it the upsert's rid-only bind (egress-state.ts:800,
+        // #9013) cannot bind the summary and re-mints it EVERY turn — a duplicate.
+        const summaryRow = row2.find((r) => r.msgid === "acp_summary_b1");
+        const foldedStamped = folded.map((m) =>
+            m.id.startsWith("acp_summary") && summaryRow !== undefined ? { ...m, ledgerSeq: summaryRow.rid } : m,
+        );
         // SAVE after the fold — the production interleaving: the block I row
         // lands in egress_block_flow AFTER this turn's message ops.
         await store.writeNow(persistable(ctx.session, folded));
@@ -183,7 +196,7 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         // (under the old shared clock, THIS append started two op_seqs past
         // the last flow row and every read from here on threw.)
         const mNext: CoreMessage = { id: "raw80", role: "user", text: "and one more turn" } as CoreMessage;
-        ctx.messages = [...folded, mNext];
+        ctx.messages = [...foldedStamped, mNext];
         const row3 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row2, conversation: ctx.messages, systemText: "sys", nowMs: 1_010_000 });
         assert.equal(row3.length, 52);
         await store.writeNow(persistable(ctx.session, ctx.messages));
@@ -216,8 +229,10 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.ok(reloaded, "session loads after restart");
         const view4 = egressStateView(dbv, sid);
         assert.deepEqual(VIEW_KEY(view4), VIEW_KEY(row3), "post-restart view is byte-equal (replay works over the interleaved log)");
-        const tsStamps = db2.egressTsStamps(sid);
-        assert.ok(tsStamps && Object.keys(tsStamps).length >= 52, "tsStamps derive from the log after the trim");
+        // #9332: the load derives NO tsStamps from the ledger clock — the
+        // kernel re-fills them from each message's frozen bytes.ts on the
+        // first compress pass (issue9332-cold-restart-compress.test.ts).
+        assert.equal(reloaded.state.tsStamps, undefined, "the load derives no tsStamps (#9332)");
         // #9143: the live set is a DIRECT read of the materialized table.
         const live = egressBlockView(dbv, sid);
         assert.equal(live.size, 1, "the materialized table reads to the live set");
@@ -244,26 +259,44 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         // (The admin endpoint still refuses these points with 400 — a
         // conservative gate on the public surface, not a data constraint.)
         assert.ok(ptrRow.flow_op_seq > wm1, "the block row's pointer is past turn 1 (save ran after the fold's own flow ops — 7773 has no compaction base; the pointer is the flow watermark at save time)");
-        const floorId = "child-belowbase";
+        // #9302: a point fork takes a MEMBERSHIP of live rids (a conversation
+        // prefix), NOT an op_seq/pos watermark. The child reconstructs the prefix
+        // from the live state by replay (write-order). The watermark/past-view
+        // model is gone — the public surface never exposed historical forks anyway.
+        const liveView = egressStateView(dbv, sid);
+        const liveOrig = liveView.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+        const prefixLen = 40;
+        const prefixRids = liveOrig.slice(0, prefixLen).map((r) => r.rid!);
+        const floorId = "child-prefix";
         const floorSession = createSession(floorId);
         floorSession.metadata["egressAuthority"] = true;
-        assert.ok(store.flushSync(floorSession), "below-base child session row persisted");
-        assert.ok(db2.egressPointForkSession(sid, floorId, wm1), "a point below the newest base is copyable again — the flow keeps its rows (#7439)");
+        assert.ok(store.flushSync(floorSession), "prefix child session row persisted");
+        assert.ok(db2.egressPointForkSession(sid, floorId, prefixRids), "membership point fork of a 40-message prefix");
         const floorView = egressStateView(dbv, floorId);
-        assert.deepEqual(VIEW_KEY(floorView), VIEW_KEY(row1), "the below-base child rebuilt turn 1's EXACT pre-fold view (81 originals, no summary) from the retained rows");
+        assert.deepEqual(
+            floorView.map((r) => r.msgid),
+            [liveView[0]!.msgid, ...liveOrig.slice(0, prefixLen).map((r) => r.msgid)],
+            "the membership child rebuilt the exact 40-message prefix (+ system row) by write-order replay",
+        );
 
         // ---------------- point fork: AT the base watermark ----------------
         const foldId = "child-fold";
         const foldSession = createSession(foldId);
         foldSession.metadata["egressAuthority"] = true;
         assert.ok(store.flushSync(foldSession), "fold child session row persisted");
-        const foldWm = ptrRow.flow_op_seq; // = baseSeq: the flow point the block row points at
-        assert.ok(db2.egressPointForkSession(sid, foldId, foldWm), "point fork at the fold watermark");
-        const foldView = egressStateView(dbv, foldId);
+        // #9302: the point fork takes a MEMBERSHIP of the folded view's live rids
+        // (the summary + the 49 live originals; the 31 retired originals are not
+        // in the live state, so they are correctly absent from the child).
+        const foldView = egressStateView(dbv, sid).filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+        const foldRids = foldView.map((r) => r.rid!);
+        assert.ok(db2.egressPointForkSession(sid, foldId, foldRids), "point fork at the folded view");
+        const foldChildView = egressStateView(dbv, foldId);
+        // The membership cut includes the system sentinel (rid 0) automatically,
+        // so the child reproduces the FULL live view (system + folded originals).
         assert.deepEqual(
-            foldView.map((r) => r.msgid),
-            row2.map((r) => r.msgid),
-            "fold child has the FOLDED view (summary in, 31 originals out) — while the fork-to-now child above has 52 rows: the point is real within the retained range",
+            foldChildView.map((r) => r.msgid),
+            egressStateView(dbv, sid).map((r) => r.msgid),
+            "fold child has the FOLDED view (summary in, 31 retired originals out) — the membership cut reproduces the live view exactly",
         );
         const foldBlocks = db2.egressBlockView(foldId);
         assert.equal(foldBlocks.size, 1, "the fold's block IS in scope at its own pointer");

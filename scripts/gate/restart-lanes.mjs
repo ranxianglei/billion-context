@@ -64,7 +64,8 @@
 //
 // Env: TGZ, REPO, WORKDIR, MODEL1_BASE_URL, MODEL1_MODEL, MODEL1_API_KEY,
 //      GATE_AGENTS (default "dsh,pi"), GATE_SKIP=r, GATE_TURN_TIMEOUT_MS,
-//      GATE_R_CORPUS_TOKENS (default 80000), GATE_R_WINDOW (default 16384),
+//      GATE_R_CORPUS_TOKENS (default 80000), GATE_R_WINDOW (default 16384 —
+//      the base window; dsh/claude are widened to 32768 by restart-window.mjs, #9328),
 //      GATE_R_CAP_RATIO (default 0.4)
 
 import { spawn, spawnSync } from "node:child_process";
@@ -73,6 +74,7 @@ import net from "node:net";
 import path from "node:path";
 import { buildCorpus, CODEWORDS, gateRolloutCfg } from "./plugin-lanes.mjs";
 import { logFirstMatch, logMatches, logUnknownTools, readJsonl } from "./bounded-read.mjs";
+import { smallWindowForAgent } from "./restart-window.mjs";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const WORK = process.env.RESTART_LANES_WORK || path.join(process.env.WORKDIR || process.cwd(), "restart-lanes");
@@ -101,7 +103,12 @@ const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
 //      saving (~6.5–11.8k tokens) below required reduction (~13.4–19.4k)”.
 //      Feasibility requires eff-window ≥ payload − maxFoldable ≈ 9.1k
 //      tokens ⇒ wall ≥ ~12.1k (4096 reserved); 16384 is the smallest
-//      safe value and matches the local gate convention (#2383 regime).
+//      safe value and matches the local gate convention (#2383 regime) —
+//      PROVIDED the agent's unfloorable payload (fixed scaffolding: system
+//      prompt + tool defs) fits under the wall. dsh and claude's do not
+//      (#9328: dsh's post-fold floor measured 17583 tok at the 16384 wall;
+//      Lane P lesson for claude), so restart-window.mjs widens those two;
+//      16384 remains the default for the rest (pi).
 //   2. TRIGGER — still far below the raw corpus fiber (~35k tokens), so
 //      every small-window turn folds before forwarding instead of
 //      overflowing upstream.
@@ -526,11 +533,15 @@ async function runLane(agent) {
     fs.writeFileSync(path.join(laneDir, "turn-t2.txt"), t2.out || "");
     record(agent, "S07 recalled pre-fold (fixture alive)", MARK_RE(6).test(t2.out), `"${t2.out.trim().slice(0, 80)}"`);
 
-    await setHostWindow(agent === "claude" ? 32768 : R_WINDOW);
-    // claude uses a wider small window: its unfoldable floor sits near the
-    // wall (Lane P lesson — a knife-edge window deterministically hits
-    // “maximum possible saving below required reduction”); 32768 still
-    // forces the fold on the ~35k-token raw fiber.
+    await setHostWindow(smallWindowForAgent(agent, R_WINDOW));
+    // dsh + claude use the wide small window (policy: restart-window.mjs):
+    // their unfoldable floors sit at/above the 16384 wall — dsh's post-fold
+    // floor measured 17583 tok while every upstream response was a 200
+    // (#9328: the dsh client then classified the restart-continuation turn
+    // CONTEXT_WINDOW_EXCEEDED on a healthy restart), and claude's
+    // knife-edge window deterministically hits “maximum possible saving
+    // below required reduction” (Lane P lesson). 32768 still forces the
+    // fold on the ~35k-token raw fiber.
     let mark3 = lineCount();
     let t3 = await turn("Reply with the single word DONE.", "t3", { expectContent: false });
     // The client's proactive overflow fold is estimated-tokens based and can

@@ -158,8 +158,8 @@ for (const fail of [false, true]) {
                 assert.equal(store.getSessionRow("child")!.kstateJson, initial.session.kstateJson);
                 assert.equal(store.getSessionRow("child")!.metadataJson, initial.session.metadataJson);
                 assert.equal(store.getSessionRow("child")!.parentSessionId, "parent");
-                assert.equal(store.getMessages("child").length, 0, "initial empty snapshot retires cloned rows outside its prefix");
-                assert.ok((raw.prepare("SELECT retired_at FROM messages WHERE session_id = 'child'").get() as { retired_at: number }).retired_at !== null, "historical row remains but is not live");
+                assert.equal(store.getMessages("child").length, 1, "#9302: the cloned parent row stays live — the completeLog sweep that retired rows outside the fork prefix is gone");
+                assert.equal((raw.prepare("SELECT retired_at FROM messages WHERE session_id = 'child'").get() as { retired_at: number | null }).retired_at, null, "#9302: the cloned row is not retired");
                 assert.throws(() => store.cloneSessionRows("parent", "child", 0, initial), /child already exists/);
                 assert.throws(() => store.cloneSessionRows("unmirrored", "child", 0, initial), /child already exists/);
                 assert.equal(store.getSessionRow("child")!.parentSessionId, "parent");
