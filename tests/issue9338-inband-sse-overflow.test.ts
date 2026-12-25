@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import test from "node:test";
+import { randomUUID } from "node:crypto";
+import test, { type TestContext } from "node:test";
 
 process.env.NODE_ENV = "test";
 // #9338 exercises the proxy-side preflight fold (the one-shot gate) and the
@@ -10,8 +11,10 @@ process.env.NODE_ENV = "test";
 // here (the same pin every legacy preflight suite uses).
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
-import { defaultConfig } from "acp-kernel";
+import { createCore, defaultConfig, type CoreMessage } from "acp-kernel";
 import { startServer } from "../src/server.ts";
+import type { Prepared } from "../src/server.ts";
+import { forward } from "../src/server/relay.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
@@ -111,6 +114,28 @@ function inbandOverflowSse(window: number, requested: number): string {
 function inbandNonOverflowErrorSse(): string {
     return `data: ${JSON.stringify({ error: { message: "rate limit exceeded for this deployment; try again later", type: "rate_limit_error" } })}\n\n` +
         "data: [DONE]\n\n";
+}
+
+/** #9338 review F7: an explicit overflow verdict with NO window/count numbers
+ *  (the DeepSeek/Magpie-style "context_length_exceeded: Your input exceeds the
+ *  context window of this model"). The arm then derives its ceiling from the
+ *  local estimate and the declared window. */
+function windowlessOverflowSse(): string {
+    return `data: ${JSON.stringify({ error: { message: "context_length_exceeded: Your input exceeds the context window of this model.", type: "invalid_request_error", code: "context_length_exceeded" } })}\n\n` +
+        "data: [DONE]\n\n";
+}
+
+/** #9338 review F6: the retry's own rejection (a distinct 4xx body). */
+function retryRejectionJson(): string {
+    return JSON.stringify({ error: { type: "invalid_request_error", message: "refold retry rejected: 9300 tokens > 9000 maximum (retry-after-refold)" } });
+}
+
+function anthropicToolUseThenOverflowSse(window: number, requested: number): string {
+    return (
+        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", role: "assistant", usage: { input_tokens: 100 } } })}\n\n` +
+        `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "get_weather", input: {} } })}\n\n` +
+        inbandOverflowSse(window, requested)
+    );
 }
 
 function summaryJson(text: string): string {
@@ -490,4 +515,269 @@ test("#9338 E: a non-overflow in-band error does not take the overflow recovery 
     for (const call of gateway.calls) {
         assert.ok(!call.body.includes("SUMMARY"), "no folded body was built");
     }
+});
+
+// G (review F6): the refolded retry is rejected with a non-2xx verdict of its
+// own. The client must receive the RETRY's status + body (not the stale
+// in-band frame), and the recovery must not refold a second time.
+test("#9338 G: a non-2xx retry verdict reaches the client with no second refold", async (t) => {
+    const WINDOW = 10_000;
+    let summarySeq = 0;
+    const gateway = await startGateway(
+        (index, res) => {
+            if (index === 1) {
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                res.end(inbandOverflowSse(WINDOW, 14_000));
+                return;
+            }
+            if (index === 2) {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(retryRejectionJson());
+                return;
+            }
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(okChatSse("shot-one", 800));
+        },
+        () => {
+            summarySeq += 1;
+            return summaryJson(`SUMMARY#${summarySeq}: folded older turns stay retrievable by block id (search_context / decompress) and the recent tail rides verbatim.`);
+        },
+    );
+    const harness = await startProxy(proxyOptions(gateway.port, WINDOW));
+    t.after(async () => { await closeAll(gateway, harness); });
+
+    const r1 = await postChat(harness.proxyPort, gateway.port, "inband-g", bigHistory("G1"));
+    assert.equal(r1.status, 200, r1.text.slice(0, 200));
+    assert.ok((getSession("inband-g").state.stats?.compressionCount ?? 0) > 0, "precondition: compression-managed");
+
+    const forwardsBefore = gateway.streaming().length;
+    const summariesBefore = summarySeq;
+    const regrown = [
+        ...bigHistory("G1"),
+        { role: "assistant", content: "R2_1_content_".repeat(1_500) },
+        { role: "user", content: "R2_2_content_".repeat(1_500) },
+    ];
+    const r2 = await postChat(harness.proxyPort, gateway.port, "inband-g", regrown);
+    const forwards = gateway.streaming().slice(forwardsBefore);
+    assert.equal(r2.status, 400, "the retry's own verdict status reaches the client");
+    assert.ok(r2.text.includes("retry-after-refold"), `the retry's body is what the client sees: ${r2.text.slice(0, 200)}`);
+    assert.ok(!r2.text.includes("context_length_exceeded"), "the stale in-band frame is not re-served");
+    assert.equal(forwards.length, 2, `rejected forward + ONE refolded retry, no third forward (got ${forwards.length})`);
+    assert.ok(summarySeq > summariesBefore, "the refold ran");
+});
+
+// H (review F7): windowless in-band context_length_exceeded — no window number,
+// no token counts. The arm derives its ceiling locally (overflow-arm) and the
+// gate-spent session still recovers.
+test("#9338 H: windowless in-band context_length_exceeded still refolds on a gate-spent session", async (t) => {
+    const WINDOW = 10_000;
+    let summarySeq = 0;
+    const gateway = await startGateway(
+        (index, res) => {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            if (index === 1) {
+                res.end(windowlessOverflowSse());
+                return;
+            }
+            res.end(okChatSse(index === 0 ? "shot-one" : "recovered2", 800));
+        },
+        () => {
+            summarySeq += 1;
+            return summaryJson(`SUMMARY#${summarySeq}: folded older turns stay retrievable by block id.`);
+        },
+    );
+    const harness = await startProxy(proxyOptions(gateway.port, WINDOW));
+    t.after(async () => { await closeAll(gateway, harness); });
+
+    const r1 = await postChat(harness.proxyPort, gateway.port, "inband-h", bigHistory("W1"));
+    assert.equal(r1.status, 200, r1.text.slice(0, 200));
+    assert.ok(r1.text.includes("shot-one"));
+    assert.ok((getSession("inband-h").state.stats?.compressionCount ?? 0) > 0, "precondition: compression-managed (gate spent)");
+    const summaryAfterShot1 = summarySeq;
+
+    const forwardsBefore = gateway.streaming().length;
+    const regrown = [
+        ...bigHistory("W1"),
+        { role: "assistant", content: "R2_1_content_".repeat(1_500) },
+        { role: "user", content: "R2_2_content_".repeat(1_500) },
+    ];
+    const r2 = await postChat(harness.proxyPort, gateway.port, "inband-h", regrown);
+    assert.equal(r2.status, 200, r2.text.slice(0, 300));
+    assert.ok(r2.text.includes("recovered2"), `windowless overflow still recovered: ${r2.text.slice(0, 300)}`);
+    assert.ok(!r2.text.includes("context_length_exceeded"), "the overflow frame never reaches the client");
+    const forwards = gateway.streaming().slice(forwardsBefore);
+    assert.equal(forwards.length, 2, `rejected forward + refolded retry (got ${forwards.length})`);
+    assert.ok(forwards[1].body.length < forwards[0].body.length, "the retry body shrank");
+    assert.ok(summarySeq > summaryAfterShot1, "the refold summarized despite the spent gate (windowless arm worked)");
+});
+
+// --- direct-relay cases (review F2 / F5): they need fetch-level control over
+// the upstream Response objects (cancel observation, Anthropic start frames).
+
+interface DirectReply {
+    response: () => Response;
+}
+
+async function runDirectForward(
+    t: TestContext,
+    spec: {
+        protocol: "openai" | "anthropic";
+        requestBody: string;
+        replies: DirectReply[];
+        /** Returns the refolded body, or null for "unchanged / nothing foldable". */
+        refold: (prepared: Prepared) => Promise<string | null>;
+    },
+): Promise<{ status: number; text: string; fetchCount: number; clientUrl: string }> {
+    const url = `http://t5-9338.test/${spec.protocol === "openai" ? "v1/chat/completions" : "v1/messages"}`;
+    const session = getSession(`t5-9338-${randomUUID()}`);
+    const core = createCore();
+    const config = defaultConfig(200_000);
+    const messages: CoreMessage[] = [{ id: "m1", role: "user", contentType: "text", text: "Continue." }];
+    const prepared: Prepared = {
+        body: spec.requestBody,
+        session,
+        processedMessages: messages,
+        originalMessages: messages,
+        protocol: spec.protocol,
+        stream: true,
+        compressInjected: false,
+    };
+    const po: ProxyOptions = {
+        host: "127.0.0.1", port: 0, upstream: url, routes: {},
+        proxy: "", proxyMode: "direct", proxySource: "direct",
+        modelContextLimit: 200_000, kernelConfig: config,
+        compress: { injectTool: false, injectNudge: false },
+        promptCache: { routing: "auto" }, compat: { roles: {} },
+        streamErrorShape: "protocol", sessionHeader: "x-acp-session",
+        log: false, debug: false, passthrough: false, passthroughSource: null,
+        autoUpdate: false, autoRestartOnUpdate: false, updateTag: "latest",
+        advisoryCheck: false, releaseNotesCheck: false, mitm: { enabled: false, domains: [] },
+    };
+    const nativeFetch = globalThis.fetch;
+    let fetchCount = 0;
+    t.mock.method(globalThis, "fetch", async (_input: unknown, _init?: RequestInit) => {
+        fetchCount += 1;
+        const reply = spec.replies[Math.min(fetchCount - 1, spec.replies.length - 1)]!;
+        return reply.response();
+    });
+    const server = http.createServer((req, res) => {
+        req.resume();
+        req.url = url;
+        void forward(req, res, po, spec.requestBody, prepared, core, config, () => {}, undefined, "t5-9338",
+            undefined,
+            async () => {
+                const nextBody = await spec.refold(prepared);
+                if (nextBody === null) return null;
+                return { body: nextBody, prepared: { ...prepared, body: nextBody } };
+            },
+            undefined, undefined, undefined,
+            () => { /* release boundary */ },
+        ).catch(() => { /* surfaced to the client */ });
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const clientUrl = `http://127.0.0.1:${address.port}`;
+    t.after(async () => {
+        const closed = once(server, "close");
+        server.close();
+        server.closeAllConnections?.();
+        await closed;
+        globalThis.fetch = nativeFetch;
+    });
+    const r = await nativeFetch(clientUrl, { method: "POST", body: spec.requestBody });
+    const text = await r.text();
+    return { status: r.status, text, fetchCount, clientUrl };
+}
+
+const enc5 = new TextEncoder();
+
+// F2 (review): the rejected upstream stream must be cancelled/released when the
+// refold retry replaces it — dropping the Response would leave the reader
+// locked until GC/abort (one leaked connection per recovery).
+test("#9338 I (F2): the rejected in-band-overflow stream is cancelled when the retry replaces it", async (t) => {
+    let cancelledOverflow = false;
+    let cancelledRetry = false;
+    const overflowFrame = inbandOverflowSse(10_000, 14_000);
+    const body = JSON.stringify({ model: "test-model", stream: true, messages: [{ role: "user", content: "Continue." }] });
+    const res = await runDirectForward(t, {
+        protocol: "openai",
+        requestBody: body,
+        replies: [
+            {
+                response: () => new Response(new ReadableStream<Uint8Array>({
+                    start(controller) { controller.enqueue(enc5.encode(overflowFrame)); /* stays open: a lingering rejected stream */ },
+                    cancel() { cancelledOverflow = true; },
+                }), { status: 200, headers: { "content-type": "text/event-stream" } }),
+            },
+            {
+                response: () => new Response(new ReadableStream<Uint8Array>({
+                    start(controller) { controller.enqueue(enc5.encode(okChatSse("recovered"))); controller.close(); },
+                    cancel() { cancelledRetry = true; },
+                }), { status: 200, headers: { "content-type": "text/event-stream" } }),
+            },
+        ],
+        refold: async () => `${body} `,
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.text.includes("recovered"), "the retry's stream reaches the client");
+    assert.equal(res.fetchCount, 2, "rejected forward + one refold retry");
+    assert.equal(cancelledOverflow, true, "the rejected stream was cancelled/released");
+    assert.equal(cancelledRetry, false, "the accepted retry stream is consumed, not cancelled");
+});
+
+// F2 (review, second shape): a non-convergent recovery (the refolded retry is
+// rejected with in-band overflow too) still cancels the FIRST rejected stream
+// and forwards the SECOND one's error frames verbatim.
+test("#9338 J (F2): a non-convergent recovery cancels the first rejected stream and forwards the second", async (t) => {
+    let cancelledFirst = false;
+    let cancelledSecond = false;
+    const overflowFrame = inbandOverflowSse(10_000, 14_000);
+    const body = JSON.stringify({ model: "test-model", stream: true, messages: [{ role: "user", content: "Continue." }] });
+    const streamOf = (onCancel: () => void, closeAfterFrame: boolean): Response => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+            controller.enqueue(enc5.encode(overflowFrame));
+            // The FIRST rejected stream stays open (the shape a real gateway
+            // leaves behind); the SECOND is the one the client ends up reading.
+            if (closeAfterFrame) controller.close();
+        },
+        cancel() { onCancel(); },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    const res = await runDirectForward(t, {
+        protocol: "openai",
+        requestBody: body,
+        replies: [
+            { response: () => streamOf(() => { cancelledFirst = true; }, false) },
+            { response: () => streamOf(() => { cancelledSecond = true; }, true) },
+        ],
+        refold: async () => `${body} `,
+    });
+    assert.equal(res.fetchCount, 2, "one rejected forward + one refolded retry, no loop");
+    assert.equal(cancelledFirst, true, "the first rejected stream was cancelled");
+    assert.equal(cancelledSecond, false, "the second stream is forwarded to the client, not cancelled");
+    assert.equal(res.status, 200);
+    assert.ok(res.text.includes("context_length_exceeded"), "the upstream's own error frames reach the client");
+});
+
+// F5 (review): an Anthropic `content_block_start` that already carries tool
+// identity (tool_use id + name) is real output — an in-band overflow after it
+// must NOT be replayed.
+test("#9338 K (F5): an Anthropic content_block_start with tool_use counts as output (no replay)", async (t) => {
+    let refoldCalls = 0;
+    const body = JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: true, messages: [{ role: "user", content: "Continue." }] });
+    const res = await runDirectForward(t, {
+        protocol: "anthropic",
+        requestBody: body,
+        replies: [
+            {
+                response: () => new Response(new ReadableStream<Uint8Array>({
+                    start(controller) { controller.enqueue(enc5.encode(anthropicToolUseThenOverflowSse(10_000, 14_000))); controller.close(); },
+                }), { status: 200, headers: { "content-type": "text/event-stream" } }),
+            },
+        ],
+        refold: async () => { refoldCalls += 1; return `${body} `; },
+    });
+    assert.equal(refoldCalls, 0, "no overflow refold after the tool_use start reached the client");
+    assert.ok(res.text.includes("get_weather"), "the tool_use block start reached the client");
 });

@@ -2039,19 +2039,33 @@ async function forwardCapturedInner(
         const s = prepared.session;
         let refoldUsed = false;
         let passThrough = false;
+        // #9338 review F2: a peeked stream the recovery REPLACES must be released
+        // explicitly — dropping the Response would leave the rejected attempt's
+        // reader locked until GC/abort (one leaked upstream connection per
+        // recovery). `owned` is the peeked stream we currently hold; it is
+        // cancelled on every path that does NOT hand the stream to the client.
+        let owned: ReadableStream<Uint8Array> | null = null;
+        const releaseOwned = async (): Promise<void> => {
+            const stream = owned;
+            owned = null;
+            if (stream !== null) await stream.cancel().catch(() => { /* already closed */ });
+        };
         for (;;) {
             const currentBody = upstream.body;
             if (currentBody === null) break;
             let peek: { stream: ReadableStream<Uint8Array>; overflow: ContextOverflowInfo | null };
             try {
-                peek = await peekInbandSseOverflow(currentBody, INBAND_OVERFLOW_PEEK_BYTES);
+                peek = await peekInbandSseOverflow(currentBody, INBAND_OVERFLOW_PEEK_BYTES, INBAND_OVERFLOW_PEEK_BUDGET_MS);
             } catch {
                 break; // head unreadable — the normal pipes report the stream failure
             }
             // Rebuild the response around the replayed head so nothing is lost
-            // when the stream is NOT ours to recover.
+            // when the stream is NOT ours to recover. The previous peeked stream
+            // (if any) is replaced for good — release it before adopting this one.
+            await releaseOwned();
             upstream = new Response(peek.stream, { status: upstream.status, statusText: upstream.statusText, headers: new Headers(upstream.headers) });
             if (peek.overflow === null) break;
+            owned = peek.stream;
             armOverflowShrink(peek.overflow);
             const inbandWindow = peek.overflow.window ?? (s.stats.lastInputTokensSource === "overflow-arm" ? Math.floor(s.stats.lastInputTokens * 0.9) : undefined);
             // The rejected attempt is over either way (refold or verbatim
@@ -2064,9 +2078,21 @@ async function forwardCapturedInner(
             }
             log("warn", `[${s.id}] upstream 200 SSE stream carried an in-band context overflow before any content (${peek.overflow.message.replace(/\s+/g, " ").slice(0, 200)}) — arming the shrink and refolding within this request (#9338)`);
             refoldUsed = true;
-            const refolded = await overflowRefold(inbandWindow).catch(() => null);
-            if (!refolded) {
-                log("warn", `[${s.id}] in-band context overflow: no foldable range shrank the payload (the payload is unchanged) — forwarding the upstream's error frames verbatim; compress older ranges with the compress tool or lower compress.modelContextLimit, then retry (#9338)`);
+            let refolded: { body: string | Buffer; prepared: Prepared | null } | null;
+            try {
+                refolded = await overflowRefold(inbandWindow);
+            } catch (err) {
+                // owner 2026-12-22 rule 0: a typed hard fault is NOT degraded
+                // into an in-band passthrough — it propagates to the error funnel.
+                if (err instanceof EgressInvariantFaultError) throw err;
+                if (err instanceof EgressFullTableLoadError) throw err;
+                if (egressPlaneGateOn() && isEgressRecordingFault(err)) throw err;
+                log("error", `[${s.id}] in-band context overflow: the in-flight refold failed (${err instanceof Error ? err.message : String(err)}) — forwarding the upstream's error frames verbatim (#9338)`);
+                passThrough = true;
+                break;
+            }
+            if (refolded === null) {
+                log("warn", `[${s.id}] in-band context overflow: the refold produced an unchanged body (nothing foldable shrank the payload) — forwarding the upstream's error frames verbatim; compress older ranges with the compress tool or lower compress.modelContextLimit, then retry (#9338)`);
                 passThrough = true;
                 break;
             }
@@ -2079,6 +2105,8 @@ async function forwardCapturedInner(
                 passThrough = true;
                 break;
             }
+            // The retry replaces the rejected stream: release the rejected one.
+            await releaseOwned();
             if (!retried.response.ok) {
                 // Hand the retry's own rejection to the non-2xx path below.
                 upstreamResult = retried;
@@ -2113,12 +2141,19 @@ async function forwardCapturedInner(
                 }
                 res.writeHead(upstream.status, respHeaders);
             }
-            if (upstream.body !== null) await pipeThrough(upstream.body, res);
+            // `upstream.body` wraps `owned`; piping it transfers ownership, so
+            // releaseOwned() must not run after this.
+            const toClient = upstream.body;
+            owned = null;
+            if (toClient !== null) await pipeThrough(toClient, res);
             else res.end();
             markDirty(s);
             clearUpstreamTimer();
             return;
         }
+        // Safety net for every other exit of the loop above (content frame found,
+        // head error, retry adopted): never leave a rejected stream locked.
+        await releaseOwned();
     }
     releaseRequestInput?.();
     releaseRequestInput = undefined;
@@ -3232,6 +3267,16 @@ async function forwardCapturedInner(
 // content frame, so a healthy stream pays one chunk of latency at most; the cap
 // only bounds a stream that keeps sending non-content frames.
 const INBAND_OVERFLOW_PEEK_BYTES = 64 * 1024;
+// #9338 (review F1/F3): the peek HOLDS the inbound request state (the #4753
+// release fires only after the recovery decision), so its wait is bounded in
+// wall-clock time as well as bytes. The bound is deliberately far below any
+// client idle timeout (undici 300 s, SSE keep-alive 15 s+) and covers the shape
+// it exists for: an over-window gateway answers an error frame with (or right
+// after) the response headers. A provider that sends only role/ping frames and
+// then thinks past the budget pays a ≤2 s header delay and keeps every existing
+// behaviour (headers, then the normal keep-alive arming), never a held MB body
+// for the whole TTFT. Bounded waits never become an inbound-state leak.
+const INBAND_OVERFLOW_PEEK_BUDGET_MS = 2_000;
 
 /** #9338: classify ONE SSE `data:` payload for the in-band overflow peek.
  *  Deliberately conservative: only frames positively recognised as carrying no
@@ -3272,8 +3317,25 @@ function classifySseDataPayload(payload: string): { substantive: boolean; errorT
         }
         return { substantive: false, errorText: null };
     }
+    // Anthropic framing frames carry no visible content — EXCEPT a block start
+    // that already names what the client is about to track. A `tool_use` /
+    // `server_tool_use` start carries the tool id + name, and a start that ships
+    // initial text is content: both are output, not framing (review F5).
+    if (obj.type === "content_block_start") {
+        const block = obj.content_block;
+        if (block !== null && typeof block === "object") {
+            const b = block as Record<string, unknown>;
+            const blockType = typeof b.type === "string" ? b.type : undefined;
+            if (blockType !== undefined && blockType !== "text" && blockType !== "thinking" && blockType !== "redacted_thinking") {
+                return { substantive: true, errorText: null };
+            }
+            if (typeof b.text === "string" && b.text.length > 0) return { substantive: true, errorText: null };
+            if (typeof b.thinking === "string" && b.thinking.length > 0) return { substantive: true, errorText: null };
+        }
+        return { substantive: false, errorText: null };
+    }
     // Anthropic framing frames (no visible content yet).
-    if (obj.type === "message_start" || obj.type === "ping" || obj.type === "message_delta" || obj.type === "message_stop" || obj.type === "content_block_start" || obj.type === "content_block_stop") {
+    if (obj.type === "message_start" || obj.type === "ping" || obj.type === "message_delta" || obj.type === "message_stop" || obj.type === "content_block_stop") {
         return { substantive: false, errorText: null };
     }
     return { substantive: true, errorText: null };
@@ -3283,19 +3345,31 @@ function classifySseDataPayload(payload: string): { substantive: boolean; errorT
  *  error that arrives before any substantive output. Returns the verdict plus a
  *  stream that replays every peeked byte followed by the untouched remainder,
  *  so the caller can either hand it to the normal pipes (no recovery) or cancel
- *  it (recovery). Never consumed past the first content frame. */
+ *  it (recovery). Never consumed past the first content frame.
+ *
+ *  `budgetMs` bounds the WALL-CLOCK wait (review F1/F3): the caller holds the
+ *  inbound request state until this returns, so a provider that stays silent
+ *  after the response headers must not hold it for the whole TTFT. On expiry the
+ *  peek simply reports "no overflow" and the stream continues with whatever is
+ *  still pending — one in-flight read is preserved and reused by the replay
+ *  stream, so no byte can be lost across the cut. */
 async function peekInbandSseOverflow(
     stream: ReadableStream<Uint8Array>,
     budgetBytes: number,
+    budgetMs: number,
 ): Promise<{ stream: ReadableStream<Uint8Array>; overflow: ContextOverflowInfo | null }> {
     const reader = stream.getReader();
     const chunks: Buffer[] = [];
     const decoder = new TextDecoder();
+    const deadline = Date.now() + budgetMs;
     let kept = 0;
     let pendingText = "";
     let finished = false;
     let headError: unknown = null;
     let overflow: ContextOverflowInfo | null = null;
+    // One in-flight read at most: a budget expiry leaves it pending and the
+    // replay stream picks it up, which keeps every byte accounted for.
+    let pendingRead: ReturnType<typeof reader.read> | null = null;
 
     const inspectLine = (line: string): "content" | "overflow" | "inert" => {
         const trimmed = line.trim();
@@ -3314,9 +3388,27 @@ async function peekInbandSseOverflow(
         return "inert";
     };
 
+    const readOrExpire = (): Promise<{ kind: "timeout" } | { kind: "read"; result: Awaited<ReturnType<typeof reader.read>> }> => {
+        const readPromise = pendingRead ?? reader.read();
+        pendingRead = readPromise;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return Promise.resolve({ kind: "timeout" });
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => resolve({ kind: "timeout" }), remaining);
+            timer.unref?.();
+            readPromise.then(
+                (result) => { clearTimeout(timer); resolve({ kind: "read", result }); },
+                (error) => { clearTimeout(timer); reject(error); },
+            );
+        });
+    };
+
     try {
         scan: for (;;) {
-            const next = await reader.read();
+            const outcome = await readOrExpire();
+            if (outcome.kind === "timeout") break;
+            pendingRead = null;
+            const next = outcome.result;
             if (next.done) {
                 finished = true;
                 break;
@@ -3359,7 +3451,8 @@ async function peekInbandSseOverflow(
                 return;
             }
             try {
-                const next = await reader.read();
+                const next = pendingRead !== null ? await pendingRead : await reader.read();
+                pendingRead = null;
                 if (next.done) {
                     finished = true;
                     try { reader.releaseLock(); } catch { /* already released */ }
@@ -3369,12 +3462,14 @@ async function peekInbandSseOverflow(
                 controller.enqueue(next.value);
             } catch (error) {
                 finished = true;
+                pendingRead = null;
                 try { reader.releaseLock(); } catch { /* already released */ }
                 controller.error(error);
             }
         },
         async cancel(reason) {
             finished = true;
+            pendingRead = null;
             try { await reader.cancel(reason); } catch { /* already closed */ }
             finally { try { reader.releaseLock(); } catch { /* already released */ } }
         },
