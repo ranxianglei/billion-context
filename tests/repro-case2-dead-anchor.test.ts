@@ -124,7 +124,7 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         const folded = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" }).messages;
         console.log("[fold] folded messages =", folded.length);
 
-        // ---- record the fold (fold:true => diffEgressView retires covered rows) ----
+        // ---- record the fold (fold:true => buildFoldOps retires covered rows) ----
         const row2 = recordEgressTurn({ store: ustore(), sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
         const view2 = ustore().egressStateView(sid);
         console.log("[fold] recorded rows =", row2.length, "view after =", view2.length);

@@ -28,7 +28,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { diffEgressView, upsertEgressRows, egressAppendTurn, egressStateRead, egressStateView, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { buildFoldOps, upsertEgressRows, egressAppendTurn, egressStateRead, egressStateView, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
 import {
     recordEgressTurnDelta,
     EgressInvariantFaultError,
@@ -52,7 +52,7 @@ test("#9013 diff: the fork case — a re-rendered row whose msgid changed still 
     // under a different msgid (the fork's own id space) — the tag survives.
     const prev = [row("host-u1", "v1", { rid: 4 })];
     const next = [row("child-u1", "v2", { declaredRid: 4 })];
-    const ops = diffEgressView(prev, next, 4);
+    const ops = buildFoldOps(prev, next, 4);
     assert.equal(ops.length, 1, `the bound row produced exactly one op (got ${JSON.stringify(ops.map((o) => o.type))})`);
     assert.equal(ops[0].type, "U");
     assert.equal((ops[0] as { rid: number }).rid, 4, "the U addresses rid 4 — the sole identity");
@@ -60,14 +60,14 @@ test("#9013 diff: the fork case — a re-rendered row whose msgid changed still 
     assert.equal((ops[0] as { msgid?: string }).msgid, undefined, "the U op carries NO msgid field (#9013)");
     // The idless variant: a client that never had msgids of its own binds the
     // same way (the issue's second failure mode: "有的客户端无msgid，也失效").
-    const ops2 = diffEgressView(prev, [row("", "v2", { declaredRid: 4 })], 4);
+    const ops2 = buildFoldOps(prev, [row("", "v2", { declaredRid: 4 })], 4);
     assert.equal(ops2.length, 1);
     assert.equal(ops2[0].type, "U");
 });
 
 test("#9013 diff: a rid that names no live row still enters fresh — rid-only binding does not fabricate binds", () => {
     const prev = [row("host-u1", "v1", { rid: 4 })];
-    const ops = diffEgressView(prev, [row("x", "vx", { declaredRid: 99 })], 4);
+    const ops = buildFoldOps(prev, [row("x", "vx", { declaredRid: 99 })], 4);
     assert.equal(ops.length, 2, "the old row retires (D) and the unknown rid enters fresh (I)");
     assert.deepEqual(ops.map((o) => o.type).sort(), ["D", "I"]);
     assert.equal((ops.find((o) => o.type === "I") as { rid: number }).rid, 5, "the fresh row takes the next number");
@@ -85,7 +85,7 @@ test("#9013 upsert: the fork case binds by rid alone — one +U on the bound row
 
 test("#9013 diff: the #8841 guards survive the retirement — a direction change still never binds", () => {
     const prev = [row("host-u1", "v1", { rid: 4, direction: "res" })];
-    const ops = diffEgressView(prev, [row("child-u1", "v2", { declaredRid: 4, direction: "req" })], 4);
+    const ops = buildFoldOps(prev, [row("child-u1", "v2", { declaredRid: 4, direction: "req" })], 4);
     assert.deepEqual(ops.map((o) => o.type).sort(), ["D", "I"], "the direction guard still rejects the bind");
 });
 

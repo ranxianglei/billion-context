@@ -177,6 +177,14 @@ const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
     // and tests/issue7574-deferred-body-materialize.test.ts sends it on the
     // plugin lane and expects 200 — the guard 400'd it (x-bili-pf-count rejected).
     "x-bili-pf-",
+    // Incremental-lane turn correlation id (#5658, src/agent/incremental-client.ts
+    // INCREMENTAL_TURN_ID_HEADER): the native plugins (opencode-native / dsh / omp)
+    // stamp it on the diverted [anchor+delta] request alongside x-bili-plugin-turn
+    // for in-process read-back ("the lane ignores it" — pure host↔bili bookkeeping,
+    // stripped at egress by src/server/headers.ts). The guard 400'd it on the plugin
+    // lane, hanging e2e-native-opencode's one-shot + compress lanes on the 400
+    // (envelope FAULT). Proven to belong, re-added here.
+    "x-bili-turn-id",
     // zcode memory-attribution family (src/session-id.ts zcodeMemoryConversation):
     // -query-source, -session-type. tests/zcode-memory-isolation.test.ts sends
     // them on the plugin lane; the guard 400'd x-zcode-session-type.
