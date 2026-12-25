@@ -46,6 +46,7 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // proxy→client measured total. Pure billing-plane bookkeeping; the A/B
     // golden (tests/issue5403-watermark-fastpath.test.ts) pins that neither
     // ever reaches a model endpoint.
+    "x-bili-folded",
     "x-bili-pf-count",
     "x-bili-pf-seq",
     "x-bili-pf-tail-ids",
@@ -85,7 +86,7 @@ export const UPSTREAM_HOP_HEADERS = new Set([
 // unknown paths) MUST keep it so upstream applies its own decode; forwarding
 // encoded request bytes without the marker made upstream reject undeclared
 // binary bodies (#677).
-export const RESPONSE_ONLY_STRIP_HEADERS = new Set(["content-encoding"]);
+export const RESPONSE_ONLY_STRIP_HEADERS = new Set(["content-encoding", "x-bili-folded"]);
 
 // RFC 7230 §6.1: the Connection header names additional hop-by-hop headers
 // that must be stripped per-message. Returns their lowercased names.

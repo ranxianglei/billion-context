@@ -23,6 +23,12 @@
       name: billion-context
     - id: bili-compaction-gate
       name: billion-context/dsh-compaction-gate
+# Only the ACP bridge gets a display meter. Preserve its stock startup dependency.
+- id: acp
+  name: '@deepseek-ai/dsh-acp'
+  inject: [acpAppStartup, biliBasicCompactionPolicy]
+  isolate:
+    tokenMeter: true
 - id: compaction-basic
   config:
     auto: false

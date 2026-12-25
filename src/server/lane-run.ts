@@ -11,7 +11,7 @@
 // outbound protocol without touching this spine.
 
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { renderNudgeText } from "acp-kernel";
+import { baseIdOf, renderNudgeText, summaryBlockIdOf } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
@@ -117,6 +117,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
     let contents: unknown[] = inboundConversation(parsed);
     let egressRecordOk = false;
+    let foldedForDsh = false;
     let egressArmed = false;
     let toolsOut: unknown = parsed.tools;
     let nudgeText: string | undefined;
@@ -307,6 +308,24 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         }
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
         if (egIncremental && serveSource !== null) processedMessages = serveSource;
+        // Reconciliation can retire a kernel block once the authoritative
+        // flow has replaced its inputs. Match the booked summary in the
+        // actual outgoing view, not a session-wide compression counter.
+        if (pluginMode && !isTitleGen && pluginAgentHeader(req.headers) === "dsh" && session.state.blocks.length) {
+            const live = new Set(recorded?.filter(row => row.type === "acp_summary").map(row => row.rid));
+            const visible = new Set(processedMessages.map(m => baseIdOf(m.id)));
+            const summaries = new Set<string>();
+            const calls = new Set<string>();
+            for (const block of session.state.blocks) {
+                if (block.retired || !block.effectiveMessageIds.length) continue;
+                if (block.active || (block.carrierRid !== undefined && live.has(block.carrierRid))) summaries.add(block.blockId);
+                if (block.active && block.compressCallId && !block.effectiveMessageIds.some(id => visible.has(baseIdOf(id)))) {
+                    calls.add(block.compressCallId);
+                }
+            }
+            foldedForDsh = processedMessages.some(m => summaries.has(summaryBlockIdOf(m.id) ?? "")
+                || (m.contentType === "tool-call" && calls.has(m.toolCallId ?? "")));
+        }
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
 
         // Tools — outbound-protocol-specific construction.
@@ -444,6 +463,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
+    if (foldedForDsh && processedMessages.length > 0) (responseHeaders ??= {})["x-bili-folded"] = "1";
     const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks };
     return {
         body: JSON.stringify(rebuilt),
