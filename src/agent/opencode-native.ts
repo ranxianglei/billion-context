@@ -82,6 +82,7 @@ import { clearIncrementalProbe, createPrepareDirectSend, incrementalCacheRetouch
 import * as pfChannel from "./pf-channel.js";
 import { createOpencodeV2Setup, type V2HttpRequestEvent, type V2State } from "./opencode-v2.js";
 import { alignedMsgIdsForWire, alignedMsgIdsForWireAuto, harvestOpencodeMsgIds } from "./opencode-msgids.js";
+import { detectWireFormat } from "acp-kernel/wire";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { asciiHeaderValue, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, waitForProxyVersion, type ForwardedToolResult } from "./shared.js";
 import { callLegacyAcpConfig, isLegacyAcpSession, loadLegacyAcp, type LegacyAcpModule } from "./opencode-legacy.js";
@@ -306,14 +307,15 @@ const V1_ENVELOPE_MSG_IDS_HEADER = "x-bili-msg-ids"; // == the server's header c
 const V1_ENVELOPE_MAX_IDS = 4096;      // == server parser budget (msgid-pin.ts)
 const V1_ENVELOPE_MAX_BYTES = 16 * 1024; // == stampedMsgIdsHeaderFromMessages budget
 
-// #8187 follow-up (owner 2026-12-05): the Envelope (x_bili_env) client for
-// the V1 lane — the wire-level id protocol for egress-plane sessions (same
-// SDK instance-per-lane as pi/dsh/opencode-V2). #8464: it started out
-// anthropic-wire-only (alignedMsgIdsForWire was the only prover this lane had);
+// #8187 follow-up (owner 2026-12-05): the incremental turn client (#8994 —
+// the x_bili_env envelope is retired) for the V1 lane — the wire-level id
+// protocol for egress-plane sessions (same SDK instance-per-lane as
+// pi/dsh/opencode-V2). #8464: it started out anthropic-wire-only
+// (alignedMsgIdsForWire was the only prover this lane had);
 // alignedMsgIdsForWireAuto now also lowers the openai-compatible wire, so V1
 // covers both natively instead of leaning on a V2 twin. IC/IR/GA V1 turns keep
-// the legacy header lane (their V2 twins stamp the envelope — every wire is
-// covered per mode).
+// the legacy header lane (their V2 twins ride the incremental client — every
+// wire is covered per mode).
 const v1Envelope = createEnvelopeAttach();
 const v1EnvelopeStampedSids = new Set<string>();
 const v1EnvelopeBailLogged = new Set<string>();
@@ -329,14 +331,19 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
         if (headers.has(INCREMENTAL_TURN_MARKER_HEADER) || headers.has(V1_ENVELOPE_MSG_IDS_HEADER)) return;
         const parsed: unknown = JSON.parse(init.body);
         if (parsed === null || typeof parsed !== "object") return;
-        const b = parsed as { model?: unknown; messages?: unknown };
-        if (typeof b.model !== "string" || !Array.isArray(b.messages)) return;
-        // #8187 was anthropic-wire-only because alignedMsgIdsForWire was the
-        // only prover this lane had; the openai lowering (alignedMsgIdsForOpenAiWire,
-        // reached via alignedMsgIdsForWireAuto) now exists too, so V1 covers the
-        // openai-compatible wire on its own instead of relying on a V2 twin.
-        // google (`contents`) / responses (`input`) bodies never reach here —
-        // the messages-array guard above already excludes them.
+        const b = parsed as Record<string, unknown>;
+        // #9114: wire-shape guard, not vendor-shape. detectWireFormat names the
+        // conversation key per wire (google `contents` / responses `input` /
+        // anthropic+openai `messages`); a body it cannot name is not a
+        // conversation body this lane may rewrite. The old `model`+`messages`
+        // guard excluded the google/responses wires entirely — every google/
+        // responses V1 turn full-resent, and the server re-stamped the resent
+        // old messages onto frozen ledger rows (egress_invariant_fault).
+        // The model requirement stays for the messages wire only: a google
+        // body carries no `model` field (the model rides the URL path).
+        const wire = detectWireFormat(parsed);
+        if (wire === undefined) return;
+        if (wire !== "google" && typeof b.model !== "string") return;
         const sid = headers.get("x-bili-plugin-conversation");
         if (typeof sid !== "string" || sid.trim().length === 0) return;
         const ids = alignedMsgIdsForWireAuto(sid.trim(), b);
@@ -346,22 +353,19 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
         // (This replaces the dead host-shaped pfCaptureIds call that sat in
         // harvestMsgIdsTransform and could only ever clear the slot.)
         pfChannel.pfCaptureIds(sid.trim(), ids);
-        // #8187 follow-up (owner 2026-12-05): Envelope (x_bili_env) — the
-        // wire-level id protocol for egress-plane sessions. The SAME proven
-        // list feeds the SDK zip (length + role hard checks; the server
-        // re-proves before pinning). Success ⇒ the minimal envelope body
-        // replaces the vendor body and the legacy header stamp below is
-        // skipped for this turn (dsh precedent: "legacy msg-id stamp
-        // disabled"); any doubt ⇒ whole-turn bail and the legacy header lane
-        // continues unchanged (it stays the pin fallback; gate-off installs
-        // are silent + byte-identical by SDK design). #3304 safety: the
-        // minimal body is lane-only (the proxy owns the conversation), so the
-        // swap stashes the original under a turn id stamped ATOMICALLY with
-        // it — a degraded direct-send fall-back restores or refuses instead
-        // of shipping lane-only bytes upstream. The turn id is pure
-        // host↔bili bookkeeping (stripped at egress, server/headers.ts);
-        // opencodeIncrementalOnResponse ignores unknown turn ids, so the
-        // incremental collector is unaffected.
+        // #8187 follow-up (owner 2026-12-05): incremental turn (#8994 — the
+        // x_bili_env envelope is retired). On success the shared SDK has
+        // truncated the conversation to [anchor + delta]; that ordinary body
+        // replaces the vendor body and the legacy x-bili-msg-ids stamp below is
+        // skipped for this turn (dsh precedent: "legacy msg-id stamp disabled").
+        // A bail (gate ON, no usable shape) proceeds with the original body and
+        // NO id channel — the server decides identity (AGENTS.md principle 0:
+        // no fallback); gate OFF stamps the legacy x-bili-msg-ids header as the
+        // id channel. #3304 safety: the swap is restored-or-refused, not shipped
+        // half-mutated — the original body is stashed under a turn id stamped
+        // ATOMICALLY with it. The turn id is pure host↔bili bookkeeping
+        // (stripped at egress, server/headers.ts); opencodeIncrementalOnResponse
+        // ignores unknown turn ids, so the incremental collector is unaffected.
         const env = v1Envelope.attach(b as Record<string, unknown>, sid.trim(), () => envelopeWireEntries(b as Record<string, unknown>, ids));
         if (env !== undefined) {
             const turnId = newIncrementalTurnId();
@@ -371,7 +375,7 @@ export async function opencodeV1EnvelopeBeforeSend(_url: string, init: RequestIn
             init.body = JSON.stringify(env);
             if (!v1EnvelopeStampedSids.has(sid)) {
                 v1EnvelopeStampedSids.add(sid);
-                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (anthropic/openai wire) — legacy x-bili-msg-ids stamp disabled for this conversation`);
+                logHostEvent("info", "[native-client]", `[bili-opencode] incremental: forwarding [anchor+delta] (all wires) — legacy x-bili-msg-ids stamp disabled for this conversation`);
             }
             return;
         }

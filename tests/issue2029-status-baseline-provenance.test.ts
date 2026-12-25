@@ -82,7 +82,7 @@ function makeAcpCtx(stats: Session["stats"]) {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
     session.state.messageRefs = refs.map;
     const core = createCore();

@@ -38,7 +38,7 @@ import type { CompressLoopAdapter } from "../src/loop/index.ts";
 
 const LT = "\x3c";
 const GT = "\x3e";
-const TAG = `${LT}acp tokens="247" type="text"${GT}m00001${LT}/acp${GT}`;
+const TAG = `${LT}acp dir="req" tokens="247" type="text"${GT}m00001${LT}/acp${GT}`;
 const CLOSE_MARK = `${LT}/acp${GT}`;
 
 const TOOL = "bash";

@@ -421,7 +421,7 @@ const RESIDUE_MID = "done m00491\x3c/acp   **resolved** next.";
 const RESIDUE_MID_EXPECT = "done    **resolved** next.";
 
 test("#2862 streaming: attested pair + mid-text dead ref-close strips the unit, keeps prose", () => {
-    const whole = `\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e ${RESIDUE_MID}`;
+    const whole = `\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e ${RESIDUE_MID}`;
     const out = streamThrough([whole]);
     assert.ok(!out.includes("m00491"), "dead ref must not leak");
     assert.ok(!out.includes("\x3c/acp"), "dead close head must not leak");
@@ -431,7 +431,7 @@ test("#2862 streaming: attested pair + mid-text dead ref-close strips the unit, 
 test("#2862 streaming: release path (markup after the head) strips the unit mid-stream", () => {
     // The \x3cb\x3e after the head defeats every PARTIAL_TAIL hold, so the
     // span reaches the plain release branch in one frame.
-    const whole = `\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e done m00491\x3c/acp see \x3cb\x3e bold`;
+    const whole = `\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e done m00491\x3c/acp see \x3cb\x3e bold`;
     const out = streamThrough([whole]);
     assert.ok(!out.includes("m00491"), "dead ref must not leak");
     assert.ok(!out.includes("\x3c/acp"), "dead close head must not leak");
@@ -439,13 +439,13 @@ test("#2862 streaming: release path (markup after the head) strips the unit mid-
 });
 
 test("#2862 streaming: character-sharded production shape (tokenizer fragments)", () => {
-    const whole = `\x3cacp tokens="23" type="text"\x3em05712\x3c/acp\x3e ${RESIDUE_MID}`;
+    const whole = `\x3cacp dir="req" tokens="23" type="text"\x3em05712\x3c/acp\x3e ${RESIDUE_MID}`;
     const out = streamThrough([...whole]);
     assert.equal(out, ` ${RESIDUE_MID_EXPECT}`, "sharded stream reassembles to the cleaned text");
 });
 
 test("#2862 streaming: EOF dead unit (TRUNC_CLOSE shadow) dies whole, not as a bare ref", () => {
-    const whole = `\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e tail m01233\x3c/acp`;
+    const whole = `\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e tail m01233\x3c/acp`;
     const out = streamThrough([whole]);
     assert.ok(!out.includes("m01233"), "ref must not survive as bare prose");
     assert.ok(!out.includes("\x3c/acp"), "close head must not leak");
@@ -453,7 +453,7 @@ test("#2862 streaming: EOF dead unit (TRUNC_CLOSE shadow) dies whole, not as a b
 });
 
 test("#2862 streaming: live orphan close still goes through the close rules, not the dead-unit strip", () => {
-    const whole = `\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e ref m01233\x3c/acp x\x3e tail`;
+    const whole = `\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e ref m01233\x3c/acp x\x3e tail`;
     const out = streamThrough([whole]);
     // Exact equality: a dead-rule misfire on this LIVE close would strip only
     // through the name and leave ` x>` behind — the weak includes/endsWith
@@ -468,15 +468,15 @@ test("#2862 streaming: no attested echo — close-only shape stays verbatim (#17
 });
 
 test("#2862 streaming: word-adjacent run (xm01233) is not a dead unit", () => {
-    const whole = `\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e xm01233\x3c/acp and \x3ci\x3e ok`;
+    const whole = `\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e xm01233\x3c/acp and \x3ci\x3e ok`;
     const out = streamThrough([whole]);
     assert.ok(out.includes("xm01233"), "word-adjacent run survives (lookbehind guard)");
     assert.ok(out.includes("\x3ci\x3e ok"), "prose survives");
 });
 
 test("#2862 stripAcpTags: dead units die whole-text, unattested stays verbatim", () => {
-    assert.equal(stripAcpTags(`\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e ${RESIDUE_MID}`), ` ${RESIDUE_MID_EXPECT}`, "attested: unit dies, prose survives");
-    assert.equal(stripAcpTags(`\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e tail m01233\x3c/acp`), " tail ", "attested EOF: unit dies whole, not as a bare ref");
+    assert.equal(stripAcpTags(`\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e ${RESIDUE_MID}`), ` ${RESIDUE_MID_EXPECT}`, "attested: unit dies, prose survives");
+    assert.equal(stripAcpTags(`\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e tail m01233\x3c/acp`), " tail ", "attested EOF: unit dies whole, not as a bare ref");
     const unattested = "see m00491\x3c/acp and \x3ci\x3e it";
     assert.equal(stripAcpTags(unattested), unattested, "close-only shape with no attestation stays byte-identical");
 });
@@ -486,7 +486,7 @@ test("#2862 responses pipe: residue frame after an attested pair never reaches t
     const res = makeRes(out);
     const session = makeSession();
     const events = [
-        sse({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, delta: `\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e ` }),
+        sse({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, delta: `\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e ` }),
         sse({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, delta: RESIDUE_MID }),
         sse({ type: "response.completed", response: { usage: { input_tokens: 7, output_tokens: 3 } } }),
     ];
@@ -507,7 +507,7 @@ test("#2862 responses pipe: residue frame after an attested pair never reaches t
 // that no test could break.
 
 test("#2862 r2 whole-text: unclosed-open attestation strips the dead unit", () => {
-    const input = `\x3cacp tokens="1" type="text"\x3em00491\x3c/acp   **done** rest.`;
+    const input = `\x3cacp dir="req" tokens="1" type="text"\x3em00491\x3c/acp   **done** rest.`;
     assert.equal(stripAcpTags(input), `   **done** rest.`, "open is attestation; un-glued ref dies with its close head");
 });
 
@@ -517,7 +517,7 @@ test("#2862 r2 whole-text: degen-pair attestation strips a later dead unit", () 
 });
 
 test("#2862 r2 streaming: dead unit before the first echo dies when the echo lands later", () => {
-    const out = streamThrough([`m00491\x3c/acp `, `\x3cacp tokens="1"\x3em05712\x3c/acp\x3e rest`]);
+    const out = streamThrough([`m00491\x3c/acp `, `\x3cacp dir="req" tokens="1"\x3em05712\x3c/acp\x3e rest`]);
     // The dead unit dies whole; its trailing space and the pair's leading
     // space both survive byte-exact.
     assert.equal(out, `  rest`, "prefix released ahead of the attesting pair is cleaned, not raw");
@@ -528,7 +528,7 @@ test("#2862 r2 streaming: settled dead unit in a hold-prefix releases clean", ()
     // fresh partial close tail holds — the prefix between them must not leak
     // the settled unit verbatim.
     const out = streamThrough([
-        `\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e x`,
+        `\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e x`,
         ` m00491\x3c/acp see \x3cb\x3e bold m00500\x3c/ac`,
     ]);
     assert.equal(out, ` x  see \x3cb\x3e bold `, "settled unit dies on prefix release; live markup and prose survive");
@@ -540,12 +540,12 @@ test("#2862 r2: live NON-acplike close survives the dead-unit rule (liveness loo
     // and skips; a broken one would strip through the name and leave ` x>`.
     const tail = `ref m01233\x3c/ap x\x3e tail`;
     assert.equal(
-        stripAcpTags(`\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e ${tail}`),
+        stripAcpTags(`\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e ${tail}`),
         ` ${tail}`,
         "whole-text: live non-acplike close byte-identical",
     );
     assert.equal(
-        streamThrough([`\x3cacp tokens="1" type="text"\x3em05712\x3c/acp\x3e ${tail}`]),
+        streamThrough([`\x3cacp dir="req" tokens="1" type="text"\x3em05712\x3c/acp\x3e ${tail}`]),
         ` ${tail}`,
         "streaming: live non-acplike close byte-identical",
     );

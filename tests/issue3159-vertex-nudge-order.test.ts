@@ -22,9 +22,9 @@ import { insertCheckpointCarrier } from "../src/chain-checkpoint.ts";
 //
 // Triggers are chosen to be deterministic with the shared fake (its
 // usageMetadata hardcodes promptTokenCount:10, so kernel-nudge growth arming
-// can never fire here); the sysNotes drift below drives the SAME
-// appendGoogleNudge call site the nudge uses, so the host boundary is covered
-// either way.
+// can never fire here). The head-system-drift test below pins the #9229
+// replacement for the retired anchor's diff-note producer: a changed system
+// passes through verbatim and appends NOTHING to the trailing user turn.
 
 interface Harness {
     proxyUrl: string;
@@ -42,9 +42,6 @@ async function startHarness(fakeUrl: string): Promise<Harness> {
         modelContextLimit: 1_000_000,
         kernelConfig: defaultConfig(1_000_000),
         compress: { injectTool: true, injectNudge: true },
-        // Explicit: ProxyOptions does not inherit the file-config default, and
-        // the sysNotes trigger below requires the anchor reconciler to run.
-        stableSystemAnchor: true,
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
         log: false,
@@ -70,9 +67,8 @@ async function startHarness(fakeUrl: string): Promise<Harness> {
 }
 
 const TURN_1_CONTENTS = [{ role: "user", parts: [{ text: "What is 37 plus 29?" }] }];
-// Multi-line heads: a 1→2 line change scores 0.5 on the anchor's shared-line
-// ratio (DIFF_MIN_SHARED 0.7) and is treated as structural (no note); 10→11
-// lines scores 10/11 and stays a localized edit worth annotating.
+// A multi-line head system: the #9229 pass-through pin below changes one line
+// between turns and asserts the forwarded head is the client's own text.
 const BASE_SYSTEM = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n");
 const MODEL_TURN = { role: "model", parts: [{ functionCall: { name: "add", args: { a: 37, b: 29 }, id: "call_1" } }] };
 const TOOL_RESPONSE_PART = { functionResponse: { name: "add", response: { result: 66 }, id: "call_1" } };
@@ -87,39 +83,43 @@ async function sendTurn(h: Harness, sessionId: string, contents: unknown[], syst
     return res.status;
 }
 
-test("#3159 vertex: trailing note appended after a tool response forwards with text BEFORE functionResponse", async () => {
+test("#3159 vertex: a changed head system forwards verbatim — no sticky anchor, no diff note after functionResponse", async () => {
     const fake = await startFakeUpstream("google");
     let h: Harness | undefined;
     try {
         h = await startHarness(fake.url);
-        // Turn 1 captures the system anchor silently; turn 2's localized
-        // head-system change makes reconcileSystemAnchor emit a diff note,
-        // which appendGoogleNudge appends to the trailing user content — the
-        // exact #3159 shape (plain text after the functionResponse part).
+        // #9229: the head-system anchor is retired — the client's own
+        // systemInstruction is the head; turn 2 changes it and the forwarded
+        // body carries the new text as-is. Nothing is appended to the trailing
+        // user turn (the old diff-note producer created this test's WC-018
+        // trigger shape; the pass-through pin covers the same host boundary).
         assert.equal(await sendTurn(h, "issue3159-note", TURN_1_CONTENTS, { parts: [{ text: BASE_SYSTEM }] }), 200, "turn 1 baseline completes");
+        const UPDATED_SYSTEM = `${BASE_SYSTEM}\nUPDATED LINE`;
         const turn2Status = await sendTurn(
             h,
             "issue3159-note",
             [...TURN_1_CONTENTS, MODEL_TURN, { role: "user", parts: [TOOL_RESPONSE_PART] }],
-            { parts: [{ text: `${BASE_SYSTEM}\nUPDATED LINE` }] },
+            { parts: [{ text: UPDATED_SYSTEM }] },
         );
         assert.equal(turn2Status, 200, "turn 2 must complete — a WC-018 violation would relay the fake's 400");
         assert.equal(fake.violations.length, 0, `fake upstream violations:\n${fake.violations.join("\n")}`);
 
         const capturedBody = fake.requests[1]?.body as
-            | { contents?: Array<{ role?: string; parts?: Array<Record<string, unknown>> }> }
+            | { contents?: Array<{ role?: string; parts?: Array<Record<string, unknown>> }>; systemInstruction?: { parts?: Array<{ text?: string }> } }
             | undefined;
         assert.ok(capturedBody?.contents, "upstream saw the turn-2 request with contents");
         const last = capturedBody.contents[capturedBody.contents.length - 1]!;
         assert.equal(last.role, "user");
         const parts = last.parts ?? [];
-        assert.ok(parts.length >= 2, `expected note text + functionResponse part, got ${JSON.stringify(parts)}`);
-        assert.equal(typeof parts[0]?.text, "string", "forwarded user content leads with the NOTE TEXT part");
-        assert.ok(String(parts[0]?.text).includes("UPDATED"), "the appended text is the system-drift diff note");
-        assert.equal((parts[1]?.functionResponse as { id?: string } | undefined)?.id, "call_1", "the functionResponse trails the note text");
+        assert.equal((parts[0]?.functionResponse as { id?: string } | undefined)?.id, "call_1", "the trailing user turn leads with the functionResponse — no appended note text");
 
         const wc017 = VALIDATORS.google(capturedBody).filter((v) => v.startsWith("WC-018"));
         assert.deepEqual(wc017, [], `no WC-018 violations in the forwarded turn-2 body:\n${wc017.join("\n")}`);
+        // The changed head system rides as the client sent it — byte-exact, no
+        // anchor diff-note marker anywhere.
+        const head = capturedBody.systemInstruction?.parts?.[0]?.text ?? "";
+        assert.equal(head, UPDATED_SYSTEM, "the forwarded head is the client's updated system text");
+        assert.ok(!JSON.stringify(capturedBody).includes("System context update"), "no anchor diff-note marker in the forwarded body");
     } finally {
         if (h) await h.close();
         await fake.close();
@@ -132,7 +132,7 @@ test("#3159 vertex: defective client order (functionResponse before text) is nor
     try {
         h = await startHarness(fake.url);
         assert.equal(await sendTurn(h, "issue3159-reorder", TURN_1_CONTENTS), 200, "turn 1 baseline completes");
-        // No system instruction ⇒ no anchor notes; tiny session with flat
+        // No system instruction ⇒ empty head; tiny session with flat
         // reported usage ⇒ nudge idle. Nothing appends — the forwarded shape
         // is the pure rebuild of the client's own defective order.
         assert.equal(

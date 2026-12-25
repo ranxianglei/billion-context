@@ -45,7 +45,7 @@ const mkSession = (id: string, msgs: CoreMsg[], lastSeen = 2_000): LegacySession
     lastMessages: msgs as unknown as LegacySessionLike["lastMessages"],
     lastMessagesFolded: false,
     pluginSnapshot: undefined,
-    contentStore: undefined,
+
 } as unknown as LegacySessionLike);
 
 const sha256Hex = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");

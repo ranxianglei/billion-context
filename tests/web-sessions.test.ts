@@ -36,8 +36,8 @@ process.env.BILI_CONFIG_FILE = path.join(
     "no-config.json",
 );
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
-// this suite needs the explicit legacy baseline — per-test legs override it.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+// this suite needs the explicit shadow (JSON-reading) baseline — per-test legs override it.
+process.env.BILI_STORAGE_UNIFIED = "shadow";
 // Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
 // any self-generated h_ id fails the egress_flow write). This suite exercises
 // web session list/detail parity (#2960 R2.2), not the egress plane — pin it OFF.
@@ -56,19 +56,12 @@ interface Stats {
     cacheSamples: number;
     lastInputTokens: number;
     contextTokens: number;
-    retrieveCalls: number;
-    retrieveHits: number;
-    retrieveMisses: number;
-    storedBytes: number;
-    storeBytesSaved: number;
     compressCreditTokens: number;
-    rangeRestores: number;
     wholeBlockRestores?: number;
-    wholeBlockRestoresPreciseAvailable?: number;
 }
 
 function zeroStats(): Stats {
-    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, compressCreditTokens: 0, rangeRestores: 0, wholeBlockRestores: 0, wholeBlockRestoresPreciseAvailable: 0 };
+    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, wholeBlockRestores: 0};
 }
 
 function makeSession(id: string, meta: Session["meta"] = {}, patch: Partial<Stats> = {}, lastSeen = Date.now()): Session {
@@ -83,7 +76,7 @@ function makeSession(id: string, meta: Session["meta"] = {}, patch: Partial<Stat
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 
@@ -162,6 +155,7 @@ withSessionsDir("buildSessionList merges the live pool with the disk store", asy
     live.lastSeen = Date.now();
 
     _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
     const list = await buildSessionList();
     assert.equal(list.length, 3);
     assert.deepEqual(list.map((s) => s.id), ["live-1", "disk-a", "disk-b"], "newest activity first");
@@ -314,7 +308,7 @@ withSessionsDir("tokensSaved derives from active blocks when the stat is dead (#
 
 withSessionsDir("session detail exposes decompress usage counters (#3671 direction 4)", async (dir) => {
     const store = new SessionStore({ dir, debounceMs: 0, enabled: true });
-    const s = makeSession("det-dec", { protocol: "openai", title: "Dec" }, { requests: 5, wholeBlockRestores: 26, wholeBlockRestoresPreciseAvailable: 9, rangeRestores: 3 });
+    const s = makeSession("det-dec", { protocol: "openai", title: "Dec" }, { requests: 5, wholeBlockRestores: 26 });
     await store.writeNow(s);
     const z = makeSession("det-dec-zero", { protocol: "openai" });
     await store.writeNow(z);
@@ -324,20 +318,15 @@ withSessionsDir("session detail exposes decompress usage counters (#3671 directi
     const d = await buildSessionDetail("det-dec");
     assert.ok(d);
     assert.equal(d.wholeBlockRestores, 26);
-    assert.equal(d.wholeBlockRestoresPreciseAvailable, 9);
-    assert.equal(d.rangeRestores, 3);
     const dz = await buildSessionDetail("det-dec-zero");
     assert.ok(dz);
     assert.equal(dz.wholeBlockRestores, 0, "no restores → explicit zero, not absent");
-    assert.equal(dz.wholeBlockRestoresPreciseAvailable, 0);
-    assert.equal(dz.rangeRestores, 0);
 });
 
 withSessionsDir("session detail surfaces the per-file storage-mode stamp (#2671)", async (dir) => {
-    const saved: Array<string | undefined> = [process.env.BILI_STORAGE_UNIFIED, process.env.BILI_ENCRYPTION_KEY];
-    const setEnv = (unified: string | undefined, key: string | undefined) => {
+    const saved = process.env.BILI_STORAGE_UNIFIED;
+    const setEnv = (unified: string | undefined) => {
         if (unified === undefined) delete process.env.BILI_STORAGE_UNIFIED; else process.env.BILI_STORAGE_UNIFIED = unified;
-        if (key === undefined) delete process.env.BILI_ENCRYPTION_KEY; else process.env.BILI_ENCRYPTION_KEY = key;
     };
     // #3818/#3135-3: the stamp reflects what the STORE INSTANCE actually
     // managed to open (liveStorageStamp), not the knob value at write time —
@@ -345,45 +334,30 @@ withSessionsDir("session detail surfaces the per-file storage-mode stamp (#2671)
     // stamp-plumbing leg pins shadow explicitly (absent everywhere now
     // defaults to FULL and is asserted in tests/storage-full-flip.test.ts ①).
     try {
-        setEnv("shadow", undefined);
+        setEnv("shadow");
         let leg = new SessionStore({ dir, debounceMs: 0, enabled: true });
         await leg.writeNow(makeSession("sm-default", { protocol: "openai" }));
         leg.closeQuietly();
         // full → full stamp
-        setEnv("full", undefined);
+        setEnv("full");
         leg = new SessionStore({ dir, debounceMs: 0, enabled: true });
         await leg.writeNow(makeSession("sm-full", { protocol: "openai" }));
         leg.closeQuietly();
-        // full requested but encryption blocks the sidecar → honest legacy stamp
-        setEnv("full", "00".repeat(32));
-        leg = new SessionStore({ dir, debounceMs: 0, enabled: true });
-        await leg.writeNow(makeSession("sm-blocked", { protocol: "openai" }));
-        leg.closeQuietly();
     } finally {
-        setEnv(saved[0], saved[1]);
+        setEnv(saved);
     }
 
     _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
     assert.equal((await buildSessionDetail("sm-default"))?.storageMode, "shadow", "explicit shadow stamps shadow");
     assert.equal((await buildSessionDetail("sm-full"))?.storageMode, "full");
-    // #3818: per-leg stores mean the blocked leg's file is genuinely
-    // ENCRYPTED (full + key at write time) — read it back with the key.
-    // Reset the disk cache: the keyless reads above may have cached the
-    // unreadable encrypted file as a miss.
-    process.env.BILI_ENCRYPTION_KEY = "00".repeat(32);
-    try {
-        _resetDiskCacheForTest();
-        assert.equal((await buildSessionDetail("sm-blocked"))?.storageMode, "legacy", "blocked-by-encryption writes no db copy → stamps legacy");
-    } finally {
-        if (saved[1] === undefined) delete process.env.BILI_ENCRYPTION_KEY; else process.env.BILI_ENCRYPTION_KEY = saved[1]!;
-    }
 });
 
 withSessionsDir("#3093: live (never-persisted) sessions carry the provenance stamps", async (_dir) => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
-    // Suite baseline pins BILI_STORAGE_UNIFIED=legacy against an empty config file.
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    // The disabled store (enabled:false) has no live sidecar, so the live
+    // session stamps the "legacy" posture (no unified index).
     const live = getSession("live-stamp", { protocol: "openai" });
     assert.equal(live.metadata["storageMode"], "legacy");
     assert.equal(live.metadata["biliVersion"], VERSION);
@@ -598,17 +572,13 @@ test("/__bili/stats rows carry decompress usage counters (#3671 direction 4)", a
     try {
         const s = getSession("dec-live", { protocol: "openai" });
         s.stats.wholeBlockRestores = 26;
-        s.stats.wholeBlockRestoresPreciseAvailable = 9;
-        s.stats.rangeRestores = 3;
         s.state.blocks.push({ blockId: "b1", runId: "r1", tier: 1, topic: "T", summary: "S", directMessageIds: [], effectiveMessageIds: [], directBlockIds: [], compressedTokens: 100, createdAt: Date.now(), survivedCount: 1, generation: "young", active: true });
         const res = await fetch(`http://127.0.0.1:${port}/__bili/stats`);
         assert.equal(res.status, 200);
-        const body = (await res.json()) as { sessions: Array<{ id: string; wholeBlockRestores?: number; wholeBlockRestoresPreciseAvailable?: number; rangeRestores?: number; blocks?: number }> };
+        const body = (await res.json()) as { sessions: Array<{ id: string; wholeBlockRestores?: number; blocks?: number }> };
         const row = body.sessions.find((x) => x.id === "dec-live");
         assert.ok(row, "live session row present");
         assert.equal(row!.wholeBlockRestores, 26);
-        assert.equal(row!.wholeBlockRestoresPreciseAvailable, 9);
-        assert.equal(row!.rangeRestores, 3);
         assert.equal(row!.blocks, 1, "fold-count denominator rides the same row");
     } finally {
         if (prevConfig === undefined) delete process.env.BILI_CONFIG_FILE; else process.env.BILI_CONFIG_FILE = prevConfig;
@@ -882,8 +852,8 @@ withSessionsDir("#1937: warm scans decode zero files; detail decodes only its ow
     for (let i = 0; i < 5; i++) {
         await store.writeNow(bloat(makeSession(`bulk-${i}`, { protocol: "openai" }, { requests: 2, inputTokens: 100, cachedTokens: 40, contextTokens: 50 })));
     }
-    _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
 
     const first = await buildSessionList();
     assert.equal(first.length, 5);
@@ -982,8 +952,8 @@ withSessionsDir("#1937: corrupt and content-store files never block or poison th
     writeFileSync(path.join(dir, path.dirname(okFile), "junk.json"), "{not json at all", "utf8");
     writeFileSync(path.join(dir, path.dirname(okFile), "twin.content-store.json"), JSON.stringify({ version: 1, payload: { env: { blob: "x".repeat(64 * 1024) } } }), "utf8");
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
     const list = await buildSessionList();
     assert.deepEqual(list.map((s) => s.id), ["ok-1"], "valid session still served next to garbage");
     const st = _diskScanStatsForTest();
@@ -1008,8 +978,8 @@ withSessionsDir("#1937 review: .tmp- mid-name (host label) stays indexed — ker
 withSessionsDir("#1937/#2180: vanished dir serves stale snapshot; explicit missing dir rejects loudly", async (dir) => {
     const store = new SessionStore({ dir, debounceMs: 0, enabled: true });
     await store.writeNow(makeSession("seed-1", { protocol: "openai" }, { requests: 2, inputTokens: 10, contextTokens: 9 }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
     assert.equal((await buildSessionList()).length, 1);
 
     rmrf(dir);
@@ -1018,6 +988,7 @@ withSessionsDir("#1937/#2180: vanished dir serves stale snapshot; explicit missi
 
     process.env.BILI_SESSIONS_DIR = path.join(dir, "gone-subdir");
     _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
     await assert.rejects(buildSessionList(), "no prior snapshot → reject (→ HTTP 500), never silent empty");
 });
 
@@ -1065,8 +1036,8 @@ withPristineEnv("#2180: fresh install (data root never created) serves empty dat
 withPristineEnv("#2180/#1937: data root holding FOREIGN content stays loud", async (xdg) => {
     mkdirSync(dataDir(), { recursive: true });
     writeFileSync(path.join(dataDir(), "stray-file.json"), "{}");
-    _setStoreForTest(new SessionStore({ enabled: false }));
     _resetDiskCacheForTest();
+    _setStoreForTest(new SessionStore({ enabled: false }));
     await assert.rejects(buildSessionList(), "non-infra content under the data root must reject loudly (#1937)");
 });
 
@@ -1481,7 +1452,7 @@ withSessionsDir("R2.2 parity: full-mode list from the unified index matches the 
         assert.equal(row.firstBlockHint, legacyRow.firstBlockHint, "first block lead parity");
         assert.equal(row.lastSeen, legacyRow.lastSeen, "lastSeen = updated_at vs savedAt parity");
     } finally {
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
     }
 });
 

@@ -89,9 +89,19 @@ export function googleSystemText(body: GoogleRequestBody): string {
  *  user core — the client appends a second functionResponse to the previous
  *  user content instead of opening a new one, so those parts belong to the
  *  tool pair, not to the user text they sit next to. */
-export function googleToCore(body: GoogleRequestBody): GoogleFlat {
+export function googleToCore(body: GoogleRequestBody, opts: { egressPlaneOn?: boolean } = {}): GoogleFlat {
   const msgs: BiliMessage[] = [];
   const clusters = new ClusterCounter();
+  // #8949: on the egress plane the codec mints NO id — row identity is the
+  // flow rid. `cid` threads egressPlaneOn in so an id-less message gets the
+  // "" (no-identity-yet) marker; the host's ingress leg stamps every row
+  // r<rid> before the kernel sees it.
+  const cid = (
+    role: string,
+    contentType: string,
+    text: string,
+    o: { toolName?: string; mediaFingerprint?: string } = {},
+  ) => deriveCanonicalMessageId(role, contentType, text, { ...o, egressPlaneOn: opts.egressPlaneOn });
   // name -> toolCallIds of calls not yet answered, in wire order. A
   // functionResponse without an id pairs with the EARLIEST unmatched call of
   // the same name; calls always precede their responses on the wire, so one
@@ -138,7 +148,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
       // #3642: canonical result identity = toolName + text. The wire id /
       // pairing id stays on the toolCallId FIELD (pairing is untouched) but
       // is out of the seed — it is transport plumbing, not content.
-      const base = deriveCanonicalMessageId("tool", "tool-result", text, {
+      const base = cid("tool", "tool-result", text, {
         toolName: fr.name,
       });
       const id = clusters.next(base);
@@ -158,7 +168,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
     // 2. Thinking parts.
     for (const part of parts) {
       if (part.thought !== true || typeof part.text !== "string") continue;
-      const base = deriveCanonicalMessageId(
+      const base = cid(
         "assistant",
         "reasoning",
         part.text,
@@ -188,7 +198,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
     let leftover: GooglePart[] = [];
     for (const part of rest) {
       if (typeof part.text === "string" && part.thought !== true) {
-        const base = deriveCanonicalMessageId(
+        const base = cid(
           isModel ? "assistant" : "user",
           "text",
           part.text,
@@ -213,7 +223,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
         typeof inline.mimeType === "string" &&
         typeof inline.data === "string"
       ) {
-        const base = deriveCanonicalMessageId(
+        const base = cid(
           isModel ? "assistant" : "user",
           "text",
           CANONICAL_IMAGE_TEXT,
@@ -252,7 +262,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
       const text = textPartsOf(leftover)
         .map((p) => p.text ?? "")
         .join("\n");
-      const base = deriveCanonicalMessageId(
+      const base = cid(
         isModel ? "assistant" : "user",
         "text",
         text,
@@ -279,7 +289,7 @@ export function googleToCore(body: GoogleRequestBody): GoogleFlat {
       // normalization openai/anthropic/responses apply, so an identical
       // logical call yields the same id in every protocol); the wire id
       // stays on the toolCallId FIELD only.
-      const base = deriveCanonicalMessageId(
+      const base = cid(
         "assistant",
         "tool-call",
         canonicalToolArgs(text),

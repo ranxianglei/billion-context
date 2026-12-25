@@ -26,7 +26,7 @@ function seed(dir: string): void {
             },
             blockContents: new Map(),
             lastMessages: [{ id: "own-message", role: "user", contentType: "text", text: "parent history" }],
-            lastMessagesFolded: false, pluginSnapshot: undefined, contentStore: undefined,
+            lastMessagesFolded: false, pluginSnapshot: undefined,
         } as unknown as LegacySessionLike));
     } finally { store.close(); }
 }

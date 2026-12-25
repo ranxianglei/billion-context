@@ -27,7 +27,7 @@ import { UnifiedStore } from "../src/storage/store.ts";
 import { identitySigForTest } from "../src/server/snapshot-render.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_CONFIG_FILE = join(mkdtempSync(join(tmpdir(), "p2s-")), "missing.json");
 
 /** CoreMessage-shaped fixture; wireIndex simulates the positional metadata the
@@ -80,7 +80,6 @@ test("S1+S2: head truncation keeps identities/seqs stable; sweep retires (not de
             { id: "id-d", text: "delta", wireIndex: 3 },
             { id: "id-e", text: "echo", wireIndex: 4 },
         ];
-        store.ingestSession(planIngest(histLike("s12", 10, msgs)), undefined, { completeLog: true });
         const seq1 = new Map(rowsOf(store, "s12").map((r) => [r.msg_id, r.seq]));
         assert.equal(seq1.size, 5);
 
@@ -220,7 +219,6 @@ test("S7: loadLegacyView reports tail pointer gaps instead of silently shrinking
             metadataJson: "{}",
             kstateJson: JSON.stringify(createInitialState()),
             tailJson: JSON.stringify({ pluginSnapshotSeqs: null, tailSeqs: [0, 7, 8], tailFolded: false }),
-            ccrJson: null,
             orphansJson: null,
         },
         messages: [

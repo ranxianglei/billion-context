@@ -177,7 +177,7 @@ async function runLane() {
   // the env tier never reaches the lane proxies (cleanEnv strips BILI_* by
   // design, 2026-11-16 gate run 3) — so the lane keeps measuring what it
   // exists for: folded-steady-state cache stability. The egress-gated features
-  // gateRolloutCfg() may have forced on (envelope, msgid plane) go inert with
+  // gateRolloutCfg() may have forced on (msgid plane) go inert with
   // the plane off; snapshotRender/msgid rollouts stay as the gate set them.
   const rc = gateRolloutCfg();
   const laneCfg = () => ({

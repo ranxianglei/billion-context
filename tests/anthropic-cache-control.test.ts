@@ -174,11 +174,11 @@ test("#1637: armed anthropic request carries cache_control on the system block a
 test("#1637: incremental cadence — turn 2 keeps turn 1's marker for one extra turn and marks the new last message", async () => {
     const rig = await startRig();
     try {
-        const h1: Msg[] = [{ role: "user", content: "u1" }, { role: "assistant", content: "a1" }];
+        const h1: Msg[] = [{ role: "user", content: "u1" }];
         await postModel(rig, "sess-1637-b", h1);
         await waitFor(() => rig.upstreamBodies.length >= 1, "turn 1 forward");
 
-        const h2: Msg[] = [...h1, { role: "user", content: "u2" }, { role: "assistant", content: "a2" }, { role: "user", content: "u3" }];
+        const h2: Msg[] = [{ role: "user", content: "u1" }, { role: "assistant", content: "ok" }, { role: "user", content: "u2" }];
         await postModel(rig, "sess-1637-b", h2);
         await waitFor(() => rig.upstreamBodies.length >= 2, "turn 2 forward");
 

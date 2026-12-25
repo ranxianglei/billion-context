@@ -36,7 +36,7 @@ process.env.BILI_PERSIST_ZSTD = "0";
 // storage.unified in its real config must not leak a tier into these tests.
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-5677-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 type Captured = { level: string; msg: string };
 

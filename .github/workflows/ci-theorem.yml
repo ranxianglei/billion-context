@@ -29,7 +29,6 @@ on:
       - "kernel/src/refs.ts"
       - "kernel/src/segment.ts"
       - "kernel/src/block-map.ts"
-      - "kernel/src/ccr.ts"
       - ".github/workflows/ci-theorem.yml"
   # three-layer CI: master signal comes from ci.yml core runs + gated scheduled full runs
   schedule:

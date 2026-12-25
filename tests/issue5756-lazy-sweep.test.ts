@@ -61,7 +61,7 @@ const mkSession = (id: string, msgs: CoreMsg[]): LegacySessionLike => ({
     lastMessages: msgs as unknown as LegacySessionLike["lastMessages"],
     lastMessagesFolded: false,
     pluginSnapshot: undefined,
-    contentStore: undefined,
+
 } as unknown as LegacySessionLike);
 
 interface RawStmt { run(...a: unknown[]): unknown; all(...a: unknown[]): { n?: number | null }[] }
