@@ -94,6 +94,56 @@ function opensSystemReminderFrame(text: string): boolean {
     return text.trimStart().startsWith(SYSTEM_REMINDER_FRAME);
 }
 
+/** #9335: strip well-formed LEADING render-citation tags (ACP `<acp …>ref</acp>`
+ *  and `<dcp-message-id>…</dcp-message-id>`) plus surrounding whitespace from
+ *  the front of a message body. The fold/compress replay paths (rebuildCoreFromLog
+ *  raw JSON.parse, the plugin mem window) hand the kernel the RECORDED text, and
+ *  on the egress plane the recorder stamps the citation tag at the FRONT of every
+ *  addressable flow row (#8856 "flow 表是啥渲染啥", no durable/BLOCKED exemption —
+ *  src/storage/egress-record.ts stampEgressOpCitations) — so a carrier that opens
+ *  the system-reminder frame (or the time-context marker) arrives here prefixed
+ *  by its own citation and every PREFIX-gated detector below misses it,
+ *  de-blocking the carrier mid-history (#9335: the AGENTS.md hard-constraint
+ *  baseline loses its BLOCKED stamp and the next fold retires it). The wire
+ *  path's kernel input is rendered by the kernel itself and BLOCKED rows are
+ *  never tagged (kernel/src/render-refs.ts), so this is a no-op there; it only
+ *  ever skips a tag the recorder itself stamped. Only a WELL-FORMED leading tag
+ *  whose body carries no `<` is skipped — a quote of the frame mid-text still
+ *  fails the frame gate (#7153 discipline intact). */
+function stripLeadingCitationTags(text: string): string {
+    const ACP_OPEN = "<acp ";
+    const ACP_CLOSE = "</acp>";
+    const DCP_OPEN = "<dcp-message-id";
+    const DCP_CLOSE = "</dcp-message-id>";
+    let rest = text.replace(/^\s+/, "");
+    for (;;) {
+        let open: string | undefined;
+        let close: string;
+        if (rest.startsWith(ACP_OPEN)) {
+            open = ACP_OPEN;
+            close = ACP_CLOSE;
+        } else if (rest.startsWith(DCP_OPEN)) {
+            open = DCP_OPEN;
+            close = DCP_CLOSE;
+        } else {
+            break;
+        }
+        const end = rest.indexOf(close);
+        if (end < 0) break;
+        const body = rest.slice(open.length, end);
+        if (body.includes("<")) break; // not a well-formed citation tag — leave untouched
+        rest = rest.slice(end + close.length).replace(/^\s+/, "");
+    }
+    return rest;
+}
+
+/** #9335: classify on the SEMANTIC body. The recorded/replayed text carries the
+ *  recorder's leading citation tag; the detectors below key on the frame/marker
+ *  that FOLLOWS it, so present them the citation-free body. */
+function semanticText(msg: CoreMessage): CoreMessage {
+    return typeof msg.text === "string" ? { ...msg, text: stripLeadingCitationTags(msg.text) } : msg;
+}
+
 /** dsh skill-catalog identity (#2419): the durable catalog message injected
  *  by dsh-tool-skill (a \x3csystem-reminder\x3e carrying the
  *  \x3cavailable_skills\x3e block; source: asar dsh-tool-skill/lib/index.js,
@@ -459,19 +509,23 @@ function startsWithAsciiCI(hay: string, needle: string): boolean {
  *  the oneshot/ families ride here purely so an injection can never displace
  *  the newest human request from the protected zone. */
 function dshDurableToolPath(msg: CoreMessage): string | undefined {
+    // #9335: classify on the citation-free semantic body (on the egress plane the
+    // recorded/replayed text carries the recorder's leading <acp> citation tag in
+    // front of the frame/marker every prefix-gated detector below keys on).
+    const view = semanticText(msg);
     return (
-        dshSkillCatalogPath(msg) ??
-        dshWorkspaceInstructionsPath(msg) ??
-        dshRuntimeContextPath(msg) ??
-        dshMcpCatalogPath(msg) ??
-        dshTimeContextPath(msg) ??
-        dshPastedImagePath(msg) ??
-        dshToolJobNoticePath(msg) ??
-        dshMnemonPath(msg) ??
-        dshSubagentSettledPath(msg) ??
-        dshAgentRelayPath(msg) ??
-        dshImageHandlePath(msg) ??
-        dshImageOffloadPlaceholderPath(msg)
+        dshSkillCatalogPath(view) ??
+        dshWorkspaceInstructionsPath(view) ??
+        dshRuntimeContextPath(view) ??
+        dshMcpCatalogPath(view) ??
+        dshTimeContextPath(view) ??
+        dshPastedImagePath(view) ??
+        dshToolJobNoticePath(view) ??
+        dshMnemonPath(view) ??
+        dshSubagentSettledPath(view) ??
+        dshAgentRelayPath(view) ??
+        dshImageHandlePath(view) ??
+        dshImageOffloadPlaceholderPath(view)
     );
 }
 
@@ -518,19 +572,27 @@ export function withDurableProtection(config: Config, classifier: DurableMessage
  *  later resends is expected host behavior, accounted out of drift, NEVER
  *  pinned. Same KDD #9 discipline: per-host entries with traffic evidence. */
 export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
-    dsh: (msg) =>
-        dshSkillCatalogPath(msg) ??
-        dshWorkspaceInstructionsPath(msg) ??
-        dshRuntimeContextPath(msg) ??
-        dshMcpCatalogPath(msg) ??
-        dshTimeContextPath(msg) ??
-        dshPastedImagePath(msg) ??
-        dshToolJobNoticePath(msg) ??
-        dshMnemonPath(msg) ??
-        dshSubagentSettledPath(msg) ??
-        dshAgentRelayPath(msg) ??
-        dshImageHandlePath(msg) ??
-        dshImageOffloadPlaceholderPath(msg),
+    // #9335: classify on the citation-free semantic body — symmetry with
+    // dshDurableToolPath. A carrier reaching fold-reconcile's drift accounting
+    // with the recorder's leading <acp> tag must still be recognized (else it
+    // lands in "missing" and drags an O(full-history) alignment tax, #5139 class).
+    dsh: (msg) => {
+        const view = semanticText(msg);
+        return (
+            dshSkillCatalogPath(view) ??
+            dshWorkspaceInstructionsPath(view) ??
+            dshRuntimeContextPath(view) ??
+            dshMcpCatalogPath(view) ??
+            dshTimeContextPath(view) ??
+            dshPastedImagePath(view) ??
+            dshToolJobNoticePath(view) ??
+            dshMnemonPath(view) ??
+            dshSubagentSettledPath(view) ??
+            dshAgentRelayPath(view) ??
+            dshImageHandlePath(view) ??
+            dshImageOffloadPlaceholderPath(view)
+        );
+    },
 };
 
 /** #5142: raw-content pre-filter markers for the stored-row backfill — the
