@@ -76,6 +76,11 @@ export interface FoldHarnessOptions {
     protocol?: FoldProtocol;
     model?: string;
     summaryText?: string;
+    // Per-call summary text control (for multi-range walk tests): idx is the
+    // 1-based summarization-call number. Return "" to make that call's summary
+    // UNUSABLE (empty text + a size-driven stop_reason, which #2832 keeps on
+    // the halving path rather than the deterministic-empty class).
+    summaryTextFor?: (idx: number) => string;
     windowFactor?: number;
     fitsFactor?: number;
     fixedWindow?: number;
@@ -99,16 +104,22 @@ export interface FoldHarness {
 }
 
 function summaryResponse(protocol: FoldProtocol, text: string): unknown {
+    // Empty text = an UNUSABLE summary. Use a size-driven stop_reason (not
+    // end_turn) so #2832's deterministic-empty classifier does not turn it into
+    // a dead-probe verdict that stops the walk after three strikes.
+    const unusable = text === "";
     if (protocol === "responses") {
-        return { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }] };
+        return unusable
+            ? { output: [], incomplete_details: { reason: "max_output_tokens" } }
+            : { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }] };
     }
     if (protocol === "openai") {
-        return { choices: [{ message: { role: "assistant", content: text }, finish_reason: "stop" }] };
+        return { choices: [{ message: { role: "assistant", content: text }, finish_reason: unusable ? "length" : "stop" }] };
     }
     if (protocol === "anthropic") {
-        return { content: [{ type: "text", text }], stop_reason: "end_turn" };
+        return { content: [{ type: "text", text }], stop_reason: unusable ? "max_tokens" : "end_turn" };
     }
-    return { candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }] };
+    return { candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: unusable ? "MAX_TOKENS" : "STOP" }] };
 }
 
 function buildRequestBody(protocol: FoldProtocol, model: string, messages: CoreMessage[]): string {
@@ -152,7 +163,13 @@ export async function makeFoldHarness(options: FoldHarnessOptions): Promise<Fold
             const raw = Buffer.concat(chunks).toString("utf8");
             let parsed: { stream?: boolean } = {};
             try { parsed = JSON.parse(raw); } catch { /* keep {} */ }
-            if (!parsed.stream) summaryRequests.push(raw);
+            if (!parsed.stream) {
+                summaryRequests.push(raw);
+                const text = options.summaryTextFor ? options.summaryTextFor(summaryRequests.length) : summaryText;
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify(summaryResponse(protocol, text)));
+                return;
+            }
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify(summaryResponse(protocol, summaryText)));
         });
