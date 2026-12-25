@@ -1597,14 +1597,14 @@ export class MysqlBackend implements StorageBackend {
             await conn.query(
                 `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
                  SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
-                 WHERE session_id = ? AND seq <= ?`,
-                [childId, parentId, throughSeq],
+                 WHERE session_id = ?`,
+                [childId, parentId],
             );
             await conn.query(
                 `INSERT INTO message_media (session_id, seq, media_hash)
                  SELECT ?, seq, media_hash FROM message_media
-                 WHERE session_id = ? AND seq <= ?`,
-                [childId, parentId, throughSeq],
+                 WHERE session_id = ?`,
+                [childId, parentId],
             );
             // Per COPIED ROW, not DISTINCT — same under-count fix as the
             // SQLite twin: two mapping rows sharing one media_hash must bump
@@ -1632,7 +1632,7 @@ export class MysqlBackend implements StorageBackend {
                  ON DUPLICATE KEY UPDATE parent_session_id = VALUES(parent_session_id), fork_point_seq = VALUES(fork_point_seq), fork_egress_watermark = VALUES(fork_egress_watermark)`,
                 [childId, Date.now(), Date.now(), parentId, throughSeq],
             );
-            if (initial && !await this.ingestSessionOn(initial, undefined, { completeLog: true }, conn)) throw new Error("cloneSessionRows: initial child ingest failed");
+            if (initial && !await this.ingestSessionOn(initial, undefined, {}, conn)) throw new Error("cloneSessionRows: initial child ingest failed");
             await conn.commit();
             return true;
         } catch (err) {

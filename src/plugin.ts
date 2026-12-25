@@ -8,7 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressFoldDelta, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressInvariantFaultError, recordEgressFoldDelta, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
 import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, reasoningBlankRidsFromRefs } from "./server/egress-lane-io.js";
@@ -2072,45 +2072,6 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
             await publishForkSession(child, parent.id);
-            // #8841: the child's envelope base is the FORK POINT, not the end of
-            // the copied parent flow. publishForkSession replicates the parent's
-            // WHOLE flow verbatim (ruling 7439), so without this the child's
-            // sessions.egress_base_rid stays NULL and its first `base` handshake
-            // falls back to currentBaseRid = the last copied row = the parent's
-            // TAIL. A mid-history fork's branch (fork prefix + new) is then
-            // shorter than the rebuilt prefix -> 400 envelope_base_mismatch
-            // ("prefix has N element(s) but branch has only M id-run(s)"). Seed
-            // the child's stored base at the last forked row so the handshake
-            // rebuilds exactly the fork prefix (the 'req' rows up to
-            // it) and the child's first turn retires the dropped
-            // tail — the self-heal the fork e2e describes. The fork point rid is
-            // read off the aligned source id (r<rid>, the kernel-numbered flow rid);
-            // a non-aligned fallback source (h_/host id) simply does not match and
-            // the base stays NULL (non-egress sessions never read it).
-            if (prefix.length > 0) {
-                const forkPointRawId = prefix[prefix.length - 1]!.rawId;
-                const ridMatch = typeof forkPointRawId === "string" ? /^r(\d+)$/.exec(forkPointRawId) : null;
-                if (ridMatch) {
-                    try {
-                        // The egress op-log store is keyed by CONVERSATION id
-                        // (the x-bili-plugin-conversation header / the id the
-                        // envelope handshake and egressStateView read), NOT the
-                        // child Session's internal UUID (child.id). recordPluginSession
-                        // maps childConversationId -> child.id; the sessions table
-                        // row (and its egress_base_rid) lives under the conversation
-                        // id. Seeding child.id would UPDATE 0 rows and the handshake
-                        // would fall back to currentBaseRid (the parent tail).
-                        getStore()?.egressOpLogStore()?.setEgressBaseRid(request.childConversationId, Number(ridMatch[1]));
-                    } catch (err) {
-                        loggerLog("warn", `fork ${request.childConversationId}: seeding child egress_base_rid at the fork point failed: ${err instanceof Error ? err.message : String(err)} — the child's first envelope handshake will fall back to the live view walk`);
-                    }
-                    // #8908: mark the child so its FIRST record leg re-anchors
-                    // (force-retires the copied parent tail). Self-limiting: the
-                    // record leg honours it only while egress_base_rid still equals
-                    // this fork point (the first ack moves it on).
-                    markForkReanchorPending(request.childConversationId, Number(ridMatch[1]));
-                }
-            }
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the

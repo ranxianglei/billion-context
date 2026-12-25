@@ -5319,16 +5319,16 @@ export class UnifiedStore {
                     .prepare(
                         `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
                          SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
-                         WHERE session_id = ? AND seq <= ?`,
+                         WHERE session_id = ?`,
                     )
-                    .run(childId, parentId, throughSeq);
+                    .run(childId, parentId);
                 this.db
                     .prepare(
                         `INSERT INTO message_media (session_id, seq, media_hash)
                          SELECT ?, seq, media_hash FROM message_media
-                         WHERE session_id = ? AND seq <= ?`,
+                         WHERE session_id = ?`,
                     )
-                    .run(childId, parentId, throughSeq);
+                    .run(childId, parentId);
                 // One refcount bump per COPIED ROW — the same discipline as the
                 // insert path (putContent per landed row) and every release path
                 // (deleteSession/gc/retire release per row). DISTINCT here
@@ -5383,7 +5383,7 @@ export class UnifiedStore {
                     throughSeq,
                     egressWatermark,
                 );
-            if (initial && !this.ingestSession(initial, undefined, { completeLog: true })) throw new Error("cloneSessionRows: initial child ingest failed");
+            if (initial && !this.ingestSession(initial, undefined, {})) throw new Error("cloneSessionRows: initial child ingest failed");
             return true;
         });
     }

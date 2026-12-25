@@ -275,18 +275,19 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         // its first turn instead of being served from its own copied flow.
         assert.equal(peekSession("c2")!.metadata.egressAuthority, true, "child inherits the egressAuthority latch");
 
-        // #8841 behavioral contract: what the client observes is the child's
-        // conversation, not the internal flow layout (msgid/rid/D-run are
-        // internal mechanics left to the kernel unit tests). The child's
-        // first turn carries the fork prefix plus its new message; the
-        // dropped parent tail self-heals away.
-        const childMsgs = [...HISTORY.slice(0, 3), m("user", 6)];
-        const childIds = ["p2-id-0", "p2-id-1", "p2-id-2", "c2-new-0"];
-        await turn(h.base, "c2", childMsgs, childIds);
+        // #9302 fork standardization: fork = full clone. The child's ledger
+        // is the WHOLE parent flow copied verbatim (no fork-point truncation,
+        // no historian sweep), and the child is served from its own copied
+        // flow through the ordinary load path — zero fork special handling.
+        // So the host's conversation after the fork is the FULL history plus
+        // its new message, and the served view is that same full copy.
+        const childMsgs = [...HISTORY, m("user", 6)];
+        await turn(h.base, "c2", childMsgs);
+        await settle(h.store, "c2");
         const childTexts = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts, [
-            HISTORY[0]!.content, HISTORY[1]!.content, HISTORY[2]!.content, m("user", 6).content,
-        ], "the child's conversation is the fork prefix plus its new message");
+            ...HISTORY.map((msg) => msg.content), m("user", 6).content,
+        ], "the child serves the full copied parent history plus its new message");
 
         // Parent isolation: the child's turns must not touch the parent.
         const parentTexts = (await snapshotFull(h.origin, "p2")).messages.map((msg) => bareText(msg.text));
@@ -295,10 +296,10 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         // Second turn: the child is served from its own flow (no legacy
         // downgrade — a probe failure would leave the conversation exactly as
         // the first turn left it) and grows by one cell.
-        await turn(h.base, "c2", [...childMsgs, m("assistant", 7)], [...childIds, "c2-new-1"]);
+        await turn(h.base, "c2", [...childMsgs, m("assistant", 7)]);
         const childTexts2 = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts2, [
-            HISTORY[0]!.content, HISTORY[1]!.content, HISTORY[2]!.content, m("user", 6).content, m("assistant", 7).content,
+            ...HISTORY.map((msg) => msg.content), m("user", 6).content, m("assistant", 7).content,
         ], "the child's second turn adds one cell");
     } finally {
         await h.close(h.store);
