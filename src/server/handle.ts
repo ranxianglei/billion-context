@@ -3026,6 +3026,20 @@ async function handleRequest(
         }
         // Memory workers retain the parent's host-side tool binding, not the internal child id.
         const pluginMode = zcodeMemory === undefined && pluginAgent !== undefined && !pluginLaneDegraded(session) && !subagentFallback.present && !compressionProxy;
+        // #9373: record the compression channel the model lane just decided, on the
+        // session itself (persisted in sessions.metadata_json). The fold-booking path
+        // (handlePluginTool) runs in its own request context and sees NONE of the
+        // per-request signals above (no headers, no subagent fallback); it reads this
+        // stamp to choose where the summary's wire carrier lives — the client's
+        // compress tool-call pair when the plugin lane owns compression (the pair is
+        // re-sent every turn and carries the summary in its arguments), or the
+        // acp_summary ledger row when the proxy owns it (the tool call is ephemeral
+        // there, so the carrier row is the summary's only landing spot).
+        const compressChannel: "plugin" | "proxy" = pluginMode ? "plugin" : "proxy";
+        if (session.metadata.compressChannel !== compressChannel) {
+            session.metadata.compressChannel = compressChannel;
+            markDirty(session);
+        }
         // internalFallback = lanes whose payload is NOT the session's echoed conversation
         // (#9006). They stay UNARMED (#8854 review P0-2/P1-1): pairing a non-echo payload
         // against the session's ledger would feed the model wrong bytes. The verdict is
