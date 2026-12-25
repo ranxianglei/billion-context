@@ -70,7 +70,7 @@ import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, 
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
-import { DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
+import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
@@ -813,8 +813,19 @@ async function handleRequest(
         // direction — relay verbatim, today's behavior). The check decodes only
         // a COPY: the relay still forwards the original bytes with content-
         // encoding intact.
-        if (protocol !== null && req.method === "POST" && bodyBuffer.length > 0
-            && await detectPassthroughDshCompactionCall(protocol, bodyBuffer, headerValue(req, "content-encoding"), async (enc, buf) => (await decodeRequestBody(enc, buf, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) })).body)) {
+        // Declared-field first (dsh 0.3.0+ fix): dsh's OWN adapter header
+        // (x-deepseek-harness-compact: 1 — stamped OUTSIDE bili's reach, so the
+        // client-side x-bili-* strip never touches it) or the post-#6880
+        // purpose declaration identifies the call WITHOUT reading the body.
+        // The INSTRUCTION text is now only the fallback: dsh rewrote it in
+        // 0.3.0 and a wording-only guard goes silently blind (the #2193
+        // lesson, re-armed by the 0.3.0 reword on every un-upgraded reader).
+        const passthroughDeclaredCompact = dshCompactHeaderDeclared(req.headers);
+        const passthroughDeclaredPurpose = pluginPurposeHeader(req.headers) === "compaction";
+        if (protocol !== null && req.method === "POST"
+            && (passthroughDeclaredCompact || passthroughDeclaredPurpose
+                || (bodyBuffer.length > 0
+                    && await detectPassthroughDshCompactionCall(protocol, bodyBuffer, headerValue(req, "content-encoding"), async (enc, buf) => (await decodeRequestBody(enc, buf, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) })).body)))) {
             dshPassthroughGuardStats.refusals += 1;
             // #3013/#3022 (A3): first refusal warns; then every
             // DSH_REFUSAL_STORM_LOG_EVERY-th refusal logs an info so an
@@ -823,7 +834,7 @@ async function handleRequest(
             // would have written thousands of lines). This log line, not the
             // #2490 ledger, is the only record on this lane.
             if (dshPassthroughGuardStats.refusals === 1 || dshPassthroughGuardStats.refusals % DSH_REFUSAL_STORM_LOG_EVERY === 0) {
-                log(dshPassthroughGuardStats.refusals === 1 ? "warn" : "info", `[passthrough] dsh native compaction call identified on the unattributed passthrough lane (#1117/#2709) — REFUSED, not forwarded: bili owns compression on this lane; a landed dsh checkpoint would durably shadow the raw history (#1729, cf. #1772/#1206). No session exists on this lane, so this log line (not the #2490 ledger) is the record; passthrough refusals so far: ${dshPassthroughGuardStats.refusals}` + (dshPassthroughGuardStats.refusals === 1 ? "" : ` — retrying will keep failing (terminal, bili_final; #3013): disable dsh auto-compaction (#2474)`));
+                log(dshPassthroughGuardStats.refusals === 1 ? "warn" : "info", `[passthrough] dsh native compaction call identified on the unattributed passthrough lane (#1117/#2709, basis: ${passthroughDeclaredCompact ? `declared ${DSH_COMPACT_HEADER} header` : passthroughDeclaredPurpose ? "declared purpose=compaction (#6880)" : "final user message = COMPACTION_INSTRUCTION"}) — REFUSED, not forwarded: bili owns compression on this lane; a landed dsh checkpoint would durably shadow the raw history (#1729, cf. #1772/#1206). No session exists on this lane, so this log line (not the #2490 ledger) is the record; passthrough refusals so far: ${dshPassthroughGuardStats.refusals}` + (dshPassthroughGuardStats.refusals === 1 ? "" : ` — retrying will keep failing (terminal, bili_final; #3013): disable dsh auto-compaction (#2474)`));
             }
             const refusal = dshCompactionRefusal(protocol);
             if (!res.headersSent && !res.writableEnded && !res.destroyed) {
@@ -3172,7 +3183,13 @@ async function handleRequest(
         // installs; dsh-only, like the text path's trust domain.
         const declaredDshCompaction = pluginAgentHeader(req.headers) === "dsh"
             && declaredPurpose === "compaction";
-        if (protocol !== null && (isDshCompactionCall(protocol, parsed) || declaredDshCompaction)) {
+        // Declared-field identification (dsh 0.3.0+): dsh's OWN adapter header
+        // covers installs that stamp no purpose (pre-#6880) and calls the
+        // plugin never annotated; the INSTRUCTION text stays the last-resort
+        // fallback (#2193 lesson — 0.3.0 rewrote the wording and a text-only
+        // guard is silently blind on every newer dsh).
+        const declaredCompactHeader = dshCompactHeaderDeclared(req.headers);
+        if (protocol !== null && (isDshCompactionCall(protocol, parsed) || declaredDshCompaction || declaredCompactHeader)) {
             // #6880: the log must state the ACTUAL identification basis — a
             // declared compaction is recognized by declaration even when the
             // INSTRUCTION text has drifted (the exact case this declaration
@@ -3180,7 +3197,9 @@ async function handleRequest(
             // operator reading the lane.
             const identifiedAs = declaredDshCompaction
                 ? "declared purpose=compaction (#6880)"
-                : "final user message = COMPACTION_INSTRUCTION";
+                : declaredCompactHeader
+                    ? `declared ${DSH_COMPACT_HEADER} header`
+                    : "final user message = COMPACTION_INSTRUCTION";
             // #3733: AUTHORED compaction — when the knob is on and the session
             // holds active fold blocks, answer the call LOCALLY with our folded
             // snapshot instead of refusing: zero egress (autoModeForge #2740

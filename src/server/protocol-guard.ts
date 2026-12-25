@@ -57,6 +57,23 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "x-bili-plugin-instructions-mutable",
     "x-bili-plugin-agent",
     "x-bili-plugin-purpose",
+    // --- dsh llm-adapter declaration headers (llm-deepseek adapter.ts) ---
+    // dsh's llm-deepseek adapter stamps these on the wire request itself:
+    // x-deepseek-harness-session-id on EVERY call (the dispatch's session id)
+    // and x-deepseek-harness-compact: 1 on purpose=compaction dispatches.
+    // Both ride bili's native relay untouched (RELAY_REQUEST_DROP does not
+    // cover them) and cannot be dropped from a third-party client. bili
+    // CONSUMES x-deepseek-harness-compact as the declared-compaction signal on
+    // every guard lane (src/server/dsh-compaction-guard.ts dshCompactHeaderDeclared
+    // — identification that no longer depends on instruction wording, the #2193
+    // lesson); x-deepseek-harness-session-id is deliberately NOT consumed for
+    // identity (audit #8310: a per-process counter would merge conversations
+    // across dsh restarts) but must still pass the surface, or every dsh
+    // request 400s under egress-on (the dsh e2e lanes run with egress OFF, so
+    // nothing else covers this interaction). Proven by
+    // tests/protocol-guard.test.ts + the issue2709/6880/5686 declared lanes.
+    "x-deepseek-harness-compact",
+    "x-deepseek-harness-session-id",
     // --- client-provided conversation identity ladder (src/session-id.ts) ---
     "x-session-id",
     "x-session-affinity",

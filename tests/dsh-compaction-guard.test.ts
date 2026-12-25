@@ -2,7 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
     DSH_COMPACTION_INSTRUCTION_PREFIX,
+    DSH_COMPACTION_INSTRUCTION_PREFIXES,
+    DSH_COMPACTION_MARKER_SNIFF,
+    DSH_COMPACTION_MARKER_SNIFFS,
     DSH_COMPACTION_SHAPE_MSGS,
+    dshCompactHeaderDeclared,
     dshCompactionRefusal,
     isDshCompactionCall,
 } from "../src/server/dsh-compaction-guard.ts";
@@ -214,4 +218,77 @@ test("refusal status is neither auth-class nor transient-class on any lane", () 
 
 test("the versioned marker prefix matches the live dsh template", () => {
     assert.ok(INSTRUCTION.startsWith(DSH_COMPACTION_INSTRUCTION_PREFIX));
+});
+
+// ---- dsh 0.3.0+ wording rewrite + declared-field identification ------------
+//
+// dsh rewrote the compaction INSTRUCTION in 0.3.0 ("CONTEXT CHECKPOINT
+// COMPACTION", verbatim from @deepseek-ai/dsh-compaction-basic summarizer.ts,
+// unchanged through 0.4.0). A single tracked prefix went permanently silent on
+// every 0.3.0+ install — the #2193 failure mode re-armed by an upstream reword.
+// The prefix list tracks every known wording; the DECLARED fields (dsh's own
+// x-deepseek-harness-compact adapter header, the post-#6880 purpose stamp) lead
+// identification on every lane and this text list is the fallback.
+
+const INSTRUCTION_030 =
+    "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\n" +
+    "Include:\n- Current progress and key decisions made\n\n" +
+    "Be concise, structured, and focused on helping the next LLM seamlessly continue the work.\n\n" +
+    "- Output only the checkpoint text: do not call any tool.";
+
+test("0.3.0+ rewritten instruction is matched on the openai wire (the reword that blinded a text-only guard)", () => {
+    const body = openaiBody([
+        { role: "system", content: "you are dsh" },
+        { role: "user", content: giantPrefix },
+        { role: "user", content: INSTRUCTION_030 },
+    ]);
+    assert.equal(isDshCompactionCall("openai", body), true);
+});
+
+test("0.3.0+ rewritten instruction is matched on the anthropic wire", () => {
+    const body = {
+        model: "deepseek-chat",
+        max_tokens: 8192,
+        messages: [
+            { role: "user", content: [{ type: "text", text: INSTRUCTION_030 }] },
+        ],
+    };
+    assert.equal(isDshCompactionCall("anthropic", body), true);
+});
+
+test("0.3.0+ rewritten instruction is matched on the responses wire", () => {
+    const body = responsesBody([
+        { type: "message", role: "user", content: INSTRUCTION_030 },
+    ]);
+    assert.equal(isDshCompactionCall("responses", body), true);
+});
+
+test("0.3.0+ wording quoted mid-message is NOT decisive (head rule holds per wording)", () => {
+    const body = openaiBody([
+        { role: "user", content: "What is a checkpoint?\n\n" + INSTRUCTION_030 },
+    ]);
+    assert.equal(isDshCompactionCall("openai", body), false);
+});
+
+test("every tracked wording has its 48-byte marker sniff; singular constants alias the first", () => {
+    assert.equal(DSH_COMPACTION_MARKER_SNIFFS.length, DSH_COMPACTION_INSTRUCTION_PREFIXES.length);
+    DSH_COMPACTION_INSTRUCTION_PREFIXES.forEach((prefix, i) => {
+        assert.ok(prefix.length > 48);
+        assert.equal(DSH_COMPACTION_MARKER_SNIFFS[i], prefix.slice(0, 48));
+    });
+    // the client-side fetch patch (#2763) and back-compat imports key off the
+    // singular constants — they must stay the FIRST wording's bytes
+    assert.equal(DSH_COMPACTION_MARKER_SNIFF, DSH_COMPACTION_MARKER_SNIFFS[0]);
+    assert.equal(DSH_COMPACTION_INSTRUCTION_PREFIX, DSH_COMPACTION_INSTRUCTION_PREFIXES[0]);
+});
+
+test("dshCompactHeaderDeclared: exactly the adapter's '1' declares, nothing else", () => {
+    assert.equal(dshCompactHeaderDeclared({ "x-deepseek-harness-compact": "1" }), true);
+    assert.equal(dshCompactHeaderDeclared({ "x-deepseek-harness-compact": ["1", "junk"] }), true, "first value wins");
+    assert.equal(dshCompactHeaderDeclared({ "x-deepseek-harness-compact": " 1 " }), true, "trimmed");
+    assert.equal(dshCompactHeaderDeclared({ "x-deepseek-harness-compact": "true" }), false);
+    assert.equal(dshCompactHeaderDeclared({ "x-deepseek-harness-compact": "0" }), false);
+    assert.equal(dshCompactHeaderDeclared({ "x-deepseek-harness-compact": "" }), false);
+    assert.equal(dshCompactHeaderDeclared({ "x-deepseek-harness-compact": undefined }), false);
+    assert.equal(dshCompactHeaderDeclared({}), false);
 });
