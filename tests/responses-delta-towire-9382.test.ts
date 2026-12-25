@@ -175,3 +175,28 @@ test("nudge is appended after the delta on a continue", () => {
     assert.equal(input[input.length - 1]?.role, "user");
     assert.equal(input[input.length - 1]?.content, "continue please");
 });
+
+// --- egress plane forces store=true so delta-lane chaining persists (#9404) --
+
+test("egress plane forces store=true so upstream persists responses for delta-lane chaining", () => {
+    // #9404: the delta lane chains on previous_response_id, which requires the
+    // upstream to persist the referenced response. codex sends store=false;
+    // sglang does not persist under store=false, so the next CONTINUE 404s with
+    // "Response with id '...' not found". The responses adapter forces store=true
+    // under the egress plane (also the Responses API default). Pin both directions.
+    const prev = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    try {
+        // gate ON: store forced true regardless of the client's value
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+        const on = adapter.toWire(baseArgs({ core: CORE as never, parsed: { model: "gpt-test", store: false } }));
+        assert.equal(on.store, true, "gate on forces store=true even when the client asked for false");
+
+        // gate OFF: store untouched — the client's value is preserved (old full protocol)
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+        const off = adapter.toWire(baseArgs({ core: CORE as never, parsed: { model: "gpt-test", store: false } }));
+        assert.equal(off.store, false, "gate off leaves the client's store untouched");
+    } finally {
+        if (prev === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prev;
+    }
+});
