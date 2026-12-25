@@ -3181,7 +3181,10 @@ export class UnifiedStore {
             const view = egressStateView(this.db, sessionId);
             const out: Record<string, number> = {};
             for (const row of view) {
-                if (row.ts !== undefined) out[row.msgid] = row.ts;
+                if (row.ts !== undefined && row.rid !== undefined) {
+                    // Use r<rid> as the key to match snapshot rawId space
+                    out[`r${row.rid}`] = row.ts;
+                }
             }
             return Object.keys(out).length > 0 ? out : null;
         } catch (err) {
