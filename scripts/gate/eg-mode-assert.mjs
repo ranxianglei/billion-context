@@ -265,7 +265,7 @@ const folds = usageF.length;
     if (!bid) { missingBidF++; continue; }
     if (!realBlocks.has(bid)) danglingF++;
   }
-  if (missingBidF) problems.push("usage F rows with missing/blank bid=" + missingBidF + " (the writer always records a block id)");
+  if (missingBidF) problems.push("usage F rows with missing/blank/unparseable bid=" + missingBidF + " (the writer always records a block id)");
   if (danglingF) problems.push("usage F rows pointing at non-existent blocks=" + danglingF);
   record(
     "other reconciliation (no h_ msgids; bytes self-contained; D well-formed; usage F -> real block)",

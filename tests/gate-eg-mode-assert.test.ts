@@ -239,6 +239,25 @@ test("usage F row with a missing/blank bid FAILs reconciliation (the writer alwa
   assert.equal(recon.pass, false, "reconciliation should FAIL on a missing-bid F row: " + recon.detail);
 });
 
+test("usage F row with a malformed (non-JSON) payload FAILs reconciliation (not silently skipped)", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-malformedf-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, (db) => {
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    insFlow(db, 2, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+    insState(db, 1, "m1", 1, 2, "text", "req", "user", JSON.stringify({ id: "m1", role: "user" }));
+    insBlockFlow(db, 3, "I", "b1", JSON.stringify({ coveredRanges: [{ start: 1, end: 1 }], summaryText: "s", full: JSON.stringify({ text: "f" }), active: true }));
+    // Malformed (non-JSON) F payload — safeJson returns null, so no readable bid.
+    insUsage(db, 4, "F", "THIS-IS-NOT-JSON");
+  });
+  const { status, json, output } = runScript(dbPath);
+  assert.equal(status, 1, "malformed F payload must FAIL: " + output);
+  const recon = json?.checks.find((c) => c.name.includes("other reconciliation"));
+  assert.ok(recon, "reconciliation check missing: " + output);
+  assert.equal(recon.pass, false, "reconciliation should FAIL on a malformed F payload: " + recon.detail);
+});
+
 test("system-sentinel U (rid 0) with 0 folds does NOT fail the U audit (designed cache-anchor refresh)", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-sysu-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
