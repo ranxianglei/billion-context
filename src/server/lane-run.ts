@@ -58,6 +58,42 @@ import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
 import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
 
+// #9376: the two decisions of the system-head seam, extracted as pure
+// functions so the contract is directly pinnable without a full lane run
+// (tests/issue9376-system-head.test.ts). runLane is the only caller; the
+// behavior is identical to the inline logic this replaced.
+export function shouldBookSystemHead(input: {
+    readonly clientProvidedSystem: boolean;
+    readonly egressArmed: boolean;
+    readonly establishedHead: boolean;
+}): boolean {
+    // A payload-declared system is always booked (the pre-#9376
+    // client-provided clause). The ESTABLISH clause is armed-gated: an
+    // internal/unarmed lane never puts a lane-local head into the session's
+    // table when the table holds no head yet.
+    return input.clientProvidedSystem || (input.egressArmed && !input.establishedHead);
+}
+
+export function resolveFlowSystemFromTable(input: {
+    readonly fromTable: string | undefined;
+    readonly systemToBook: string;
+    readonly egressArmed: boolean;
+    readonly assembledHead: string;
+    readonly sessionId: string;
+}): string {
+    if (input.fromTable !== undefined) return input.fromTable;
+    if (input.systemToBook.length > 0) {
+        // The turn booked a head; the table MUST carry it (rid 0 is never
+        // retired — fold/reanchor/reconcile all carry it positionally). A
+        // missing row is an invariant fault, loud per rule 0 — never a
+        // re-rendered dynamic head beside the ledger.
+        throw new EgressInvariantFaultError(`egress-system: session ${input.sessionId} — this turn booked a system head but the flow table came back without one; refusing to re-render a dynamic head beside the ledger (#9376)`);
+    }
+    if (!input.egressArmed) return input.assembledHead;
+    // Armed and nothing booked and no row: the table's truth is "no system".
+    return "";
+}
+
 /** The single lane spine. `inbound` selects the wire->core conversion +
  *  conversation metadata; `outbound` selects the core->wire conversion +
  *  tools/budget/decision injection. Everything else is protocol-agnostic and
@@ -280,10 +316,14 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // head IS the session's system. On an omission turn with an established
         // head the write is skipped — the table persists the head (the diff
         // never retires rid 0) and the read serves it (#9275). Internal
-        // fallback lanes (#8991/#9006, non-echo payload) never establish: a
-        // lane-specific head must not poison the session's.
+        // fallback lanes (#8991/#9006) never ESTABLISH — the establish clause
+        // is armed-gated. A lane whose payload DECLARES a system still books
+        // that declaration under the pre-#9376 client-provided clause: for the
+        // zombie and compression-proxy lanes that declaration IS the session's
+        // own host system, and the zcode-memory lane keys to its own per-query
+        // lane session — so no foreign head enters the session's table.
         const establishedHead = egressAuth !== null && egressAuth.base.some((r) => r.rid === 0);
-        systemToBook = clientProvidedSystem || (egressArmed && !establishedHead) ? bookedSystem : "";
+        systemToBook = shouldBookSystemHead({ clientProvidedSystem, egressArmed, establishedHead }) ? bookedSystem : "";
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
@@ -371,22 +411,21 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     //    gets the table's truth: "" (no system). Internal fallback lanes on a
     //    never-established session (non-echo payload, #8991/#9006) render
     //    their own assembled head — the pre-#9376 bytes for that corner;
-    //    they never book, so they never poison the session's head.
+    //    they never ESTABLISH, and a payload-declared system is the session's
+    //    own host system (or keys to the lane's own session), so the session's
+    //    head stays the session's.
     //  * no table this turn (title-gen / egress off / store absent / flow
     //    latched-unreadable → recordCore null; an ARMED turn in that state
     //    never gets here — resolveEgressAuthority already threw): the turn's
     //    own assembled head, exactly the bytes the record leg would book.
     if (recorded !== null) {
-        const fromTable = readFlowSystem(recorded);
-        if (fromTable !== undefined) {
-            flowSystem = fromTable;
-        } else if (systemToBook.length > 0) {
-            throw new EgressInvariantFaultError(`egress-system: session ${sessionId} — this turn booked a system head but the flow table came back without one; refusing to re-render a dynamic head beside the ledger (#9376)`);
-        } else if (!egressArmed) {
-            flowSystem = outboundSystem ?? clientSystem;
-        } else {
-            flowSystem = "";
-        }
+        flowSystem = resolveFlowSystemFromTable({
+            fromTable: readFlowSystem(recorded),
+            systemToBook,
+            egressArmed,
+            assembledHead: outboundSystem ?? clientSystem,
+            sessionId,
+        });
     } else {
         flowSystem = outboundSystem ?? clientSystem;
     }

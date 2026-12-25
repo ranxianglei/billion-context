@@ -54,7 +54,10 @@ export type GoogleSystemInstruction = { parts?: GooglePart[]; role?: string };
 
 export type GoogleRequestBody = {
   contents: GoogleContent[];
-  systemInstruction?: GoogleSystemInstruction;
+  // #9376: the Gemini wire carries a bare string instruction as well as the
+  // {parts} object — googleSystemText lifts both, so a string-form client's
+  // system reaches the flow table instead of escaping empty.
+  systemInstruction?: GoogleSystemInstruction | string;
   tools?: GoogleTool[];
   toolConfig?: unknown;
   generationConfig?: Record<string, unknown>;

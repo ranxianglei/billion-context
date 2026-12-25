@@ -8,7 +8,8 @@
  * flowSystem is ALWAYS defined at the seam (the table row when the table
  * served the turn, else the turn's own assembled head), and the degenerate
  * "" (the table's truth: this session has no system) renders no system at
- * all — the request's own system passthrough, never a re-stitched head.
+ * all — never a re-stitched head, never the request's own system passed
+ * through.
  *
  * Pinned here:
  *   1. readFlowSystem picks the booked system row out of the recorded view;
@@ -19,8 +20,9 @@
  *      system message; google single-part systemInstruction; responses single
  *      head developer message.
  *   3. degenerate "" (the table's truth: no system): every wire renders NO
- *      system — the request's own system passthrough (anthropic/google), no
- *      injection (openai/responses). No legacy re-stitch exists any more.
+ *      system — anthropic system "" (even when the client sent one), google
+ *      systemInstruction absent, no injection (openai/responses). No legacy
+ *      re-stitch or request passthrough exists any more.
  *   4. recordEgressTurn integration: the table carries the CURRENT outbound
  *      system across turns — SYS-A then a changed SYS-B overwrites rid 0 and
  *      readFlowSystem follows the table (the authority, not the client head).
