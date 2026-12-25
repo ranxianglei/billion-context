@@ -196,10 +196,13 @@ const FLOW_M3: FlowSpec[] = [
 // Block plane: b1 born at flow op 4 (the fold's D batch retires it at the
 // same op), then periodic survivedCount U rows (payload identical to the
 // previous row — block events but NOT coverage changes), then the refold at
-// flow op 11 (a REAL coverage change with no D batch of its own: the rids
-// were retired by the flanking D batches at ops 9 and 12), then one more
-// periodic row. Pre-fix, D@9's claim landed on periodic row 10 and D@12's
-// on periodic row 13, leaving group 11 unclaimed → false red.
+// flow op 11 (a REAL coverage change with no D batch of its own — the rids
+// it newly covers were retired by the D batch at op 12, which [5] part1
+// checks against the block set live at each D; part2's claim loop only asks
+// whether SOME D's forward search lands on the group, not which rids it
+// retired), then one more periodic row. Pre-fix, D@9's claim landed on
+// periodic row 10 and D@12's on periodic row 13, leaving group 11
+// unclaimed → false red.
 const BLOCKS_M3: BlockSpec[] = [
   { op: 1, flowOp: 4, rowType: "I", blockId: "b1", payload: foldPayload([iv(1, 3)], ["m1", "m2", "m3"], "b1") },
   { op: 2, flowOp: 7, rowType: "U", blockId: "b1", payload: foldPayload([iv(1, 3)], ["m1", "m2", "m3"], "b1", { survivedCount: 2 }) },

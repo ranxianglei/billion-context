@@ -448,12 +448,16 @@ record(
   // D@1772 flank it). The claimed set is a SUPERSET of the old rule's:
   // whenever the old rule claimed group G, its first block event WAS G, so
   // G is also the first coverage group >= that D's op — this only removes
-  // theft-victim reds, it never adds one. Deliberately NOT the issue's
-  // option-B interval form ("all group points between two D batches", last
-  // D unbounded): an unbounded last-D interval would absorb post-last-D
-  // block births, deciding frozen #9362 (the assertion must not move before
-  // the birth-without-D verdict) and breaking the merged control test in
-  // tests/gate-egress-db-assert-9327.test.ts.
+  // theft-victim reds, it never adds one. Absorption boundary (pre-existing
+  // semantics, unchanged in kind): the FIRST coverage group after the last
+  // D stays claimable by that last D — master did the same whenever that
+  // group was the first block event >= the last D; this rule only extends
+  // the same absorption to the case where a periodic row intervenes. What
+  // the issue's option-B interval form ("all group points between two D
+  // batches", last D unbounded) would have added is absorption of EVERY
+  // group after the last D — deciding frozen #9362 (the assertion must not
+  // move before the birth-without-D verdict) and breaking the merged
+  // control test in tests/gate-egress-db-assert-9327.test.ts.
   const coverageGroupSeqs = [...coverageGroups].sort((a, b) => a - b);
   for (const seq of coverageGroups) {
     if (!dRows.some((r) => {
