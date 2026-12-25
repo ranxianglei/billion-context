@@ -138,21 +138,9 @@ export function recordEgressLaneTurn(args: {
      *  `bytes`. Required: the lane always holds the split. */
     systemInput: string;
     chainDeclared?: boolean;
-    /** #9298 follow-up — the envelope-create → reanchor wire. True when this turn
-     *  is a re-prepare round (runPrepare(true): the #5974 corrective probe / fold
-     *  rebuild, or the #8784 overflow-refold re-run — both carry isReprepare=true)
-     *  and the client re-injects its create envelope. recordEgressTurnCore then
-     *  dispatches the explicit create re-anchor: an UNTAGGED resend retires
-     *  round-1's rows with one D+range (buildCreateReanchorOps) and re-books
-     *  fresh; a rid-TAGGED resend keeps cited identity (buildFoldOps). Round 1 of
-     *  a re-prepare turn was never served, so retiring its rows cannot break the
-     *  client's chain view. Without this wire the untagged-create force-retire is
-     *  unreachable in production (the old forkFirstTurn trigger went with the diff
-     *  engine, #9298). */
-    reanchor?: boolean;
     deferTo: EgressDeferHandler;
 }): EgressViewRow[] | null {
-    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, conversation, systemText, systemInput, chainDeclared, reanchor, deferTo } = args;
+    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
@@ -165,7 +153,6 @@ export function recordEgressLaneTurn(args: {
         blockLedger: egressBlockLedgerFor(session),
         armed: egressArmed,
         chainDeclared,
-        reanchor,
         truncatedRids: egressTruncationRids(session.state),
         deferTo,
     });
