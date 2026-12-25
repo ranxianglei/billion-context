@@ -190,6 +190,60 @@ test("tryForkAdoption adopts a full prefix and reuses the snapshot orderHash", a
     assert.equal(payload.idempotencyKey, "fork:child");
 });
 
+// ---------------------------------------------------------------------------
+// #9355: rid+timestamp fork-point anchor. An egress snapshot carries
+// orderedRids (ledgerSeq, parallel to orderedMessages) + timestamps (rawId →
+// first-observed wall clock). tryForkAdoption must send forkPoint {rid,
+// timestamp} for the last prefix message and forkPointPrevious for the one
+// before it, so the server can resolve the cut by IDENTITY across a compaction
+// fold (the byte-identity path's failure mode). A non-egress snapshot (no
+// orderedRids/timestamps) sends no anchor — the byte-identity path is unchanged.
+// ---------------------------------------------------------------------------
+
+function snapshotFixtureWithAnchors(core: CoreMessage[], rids: number[], timestamps: Record<string, number>, parentRevision = "rev-1"): unknown {
+    const orderedMessages = identitiesOf(core);
+    return { ok: true, protocolVersion: 2, status: "exact", sessionId: "parent-session", parentRevision, orderHash: hash(orderedMessages), orderedMessages, orderedRids: rids, timestamps };
+}
+
+test("tryForkAdoption sends the rid+timestamp anchor when the snapshot carries orderedRids+timestamps (#9355)", async () => {
+    const calls: Recorded[] = [];
+    // seedCore = [a (user), b (assistant), c (user)]; parentBody matches all 3.
+    const snapshot = snapshotFixtureWithAnchors(seedCore, [101, 102, 103], { a: 1000, b: 2000, c: 3000 });
+    const fetchImpl = routerFetch({ snapshot: () => jsonRes(snapshot), fork: () => jsonRes({ ok: true, childConversationId: "child" }, 201) }, calls);
+    const result = await tryForkAdoption({ base: "http://proxy", parentConversationId: "parent", childConversationId: "child", body: parentBody, fetchImpl });
+    assert.deepEqual(result, { outcome: "adopted", branchPoint: 3, replayed: false });
+    const payload = calls.find((c) => c.url.includes("/__bili/plugin/fork"))!.body as { forkPoint?: { rid: number; timestamp: number }; forkPointPrevious?: { rid: number; timestamp: number } };
+    // Last prefix message = index 2 (rawId "c", rid 103, ts 3000); previous = index 1 (rawId "b", rid 102, ts 2000).
+    assert.deepEqual(payload.forkPoint, { rid: 103, timestamp: 3000 });
+    assert.deepEqual(payload.forkPointPrevious, { rid: 102, timestamp: 2000 });
+});
+
+test("tryForkAdoption sends only forkPoint (no previous) at a 1-message prefix (#9355)", async () => {
+    const calls: Recorded[] = [];
+    const snapshot = snapshotFixtureWithAnchors(seedCore, [101, 102, 103], { a: 1000, b: 2000, c: 3000 });
+    const fetchImpl = routerFetch({ snapshot: () => jsonRes(snapshot), fork: () => jsonRes({ ok: true }, 201) }, calls);
+    // Body shares only the first message with the snapshot → a 1-message prefix.
+    const result = await tryForkAdoption({ base: "http://proxy", parentConversationId: "parent", childConversationId: "child", body: bodyFor([
+        { role: "user", content: "question one" },
+        { role: "assistant", content: "a different answer" },
+    ]), fetchImpl });
+    assert.equal((result as { branchPoint: number }).branchPoint, 1);
+    const payload = calls.find((c) => c.url.includes("/__bili/plugin/fork"))!.body as { forkPoint?: { rid: number; timestamp: number }; forkPointPrevious?: { rid: number; timestamp: number } };
+    assert.deepEqual(payload.forkPoint, { rid: 101, timestamp: 1000 });
+    assert.equal(payload.forkPointPrevious, undefined, "no previous anchor at a 1-message prefix");
+});
+
+test("tryForkAdoption sends no anchor when the snapshot omits orderedRids/timestamps (#9355 non-egress)", async () => {
+    const calls: Recorded[] = [];
+    const snapshot = snapshotFixture(seedCore); // no orderedRids/timestamps (non-egress plane)
+    const fetchImpl = routerFetch({ snapshot: () => jsonRes(snapshot), fork: () => jsonRes({ ok: true }, 201) }, calls);
+    const result = await tryForkAdoption({ base: "http://proxy", parentConversationId: "parent", childConversationId: "child", body: parentBody, fetchImpl });
+    assert.equal((result as { outcome: string }).outcome, "adopted");
+    const payload = calls.find((c) => c.url.includes("/__bili/plugin/fork"))!.body as { forkPoint?: unknown; forkPointPrevious?: unknown };
+    assert.equal(payload.forkPoint, undefined, "non-egress snapshot sends no anchor — byte-identity path");
+    assert.equal(payload.forkPointPrevious, undefined);
+});
+
 test("tryForkAdoption hashes a partial prefix locally", async () => {
     const core: CoreMessage[] = [seedCore[0]!, seedCore[1]!];
     const snapshot = snapshotFixture(seedCore);

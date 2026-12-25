@@ -78,6 +78,12 @@ type SnapshotResponse = {
     orderHash?: string;
     orderedMessages?: ForkIdentity[];
     messages?: unknown;
+    // #9355: egress-plane precise fork-point anchors. orderedRids[i] is the
+    // ledgerSeq of orderedMessages[i]; timestamps maps each rawId to its
+    // first-observed wall clock. Both are egress-plane only — a non-egress
+    // snapshot omits them and the client falls back to the byte-identity path.
+    orderedRids?: number[];
+    timestamps?: Record<string, number>;
 };
 
 type ForkAdoptionResult =
@@ -398,7 +404,7 @@ export function resolveForkBranchPoint(
     return { count, via, cappedByBoundary };
 }
 
-function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; orderedMessages: ForkIdentity[]; messages?: SnapshotMessageRow[] } | null {
+function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; orderedMessages: ForkIdentity[]; messages?: SnapshotMessageRow[]; orderedRids?: number[]; timestamps?: Record<string, number> } | null {
     if (raw === null || typeof raw !== "object") return null;
     const snap = raw as SnapshotResponse;
     if (typeof snap.parentRevision !== "string" || typeof snap.orderHash !== "string" || !Array.isArray(snap.orderedMessages)) return null;
@@ -423,7 +429,40 @@ function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; 
         }
         if (valid) messages = rows;
     }
-    return { parentRevision: snap.parentRevision, orderHash: snap.orderHash, orderedMessages: snap.orderedMessages, messages };
+    // #9355: egress-plane anchors. orderedRids must line up 1:1 with the
+    // identity array and be all-safe-integer ledgerSeqs; timestamps must be a
+    // plain object of safe-integer epoch-ms values. Anything else (non-egress
+    // snapshot, malformed proxy response) leaves them undefined and the client
+    // uses the byte-identity path — the anchor is additive, never a fallback.
+    let orderedRids: number[] | undefined;
+    if (
+        Array.isArray(snap.orderedRids) &&
+        snap.orderedRids.length === snap.orderedMessages.length &&
+        snap.orderedRids.every((r) => Number.isSafeInteger(r))
+    ) {
+        orderedRids = snap.orderedRids;
+    }
+    let timestamps: Record<string, number> | undefined;
+    if (snap.timestamps !== undefined && snap.timestamps !== null && typeof snap.timestamps === "object" && !Array.isArray(snap.timestamps)) {
+        const tsMap: Record<string, number> = {};
+        let tsValid = true;
+        for (const [k, v] of Object.entries(snap.timestamps)) {
+            if (typeof v !== "number" || !Number.isSafeInteger(v)) {
+                tsValid = false;
+                break;
+            }
+            tsMap[k] = v;
+        }
+        if (tsValid) timestamps = tsMap;
+    }
+    return {
+        parentRevision: snap.parentRevision,
+        orderHash: snap.orderHash,
+        orderedMessages: snap.orderedMessages,
+        messages,
+        ...(orderedRids !== undefined ? { orderedRids } : {}),
+        ...(timestamps !== undefined ? { timestamps } : {}),
+    };
 }
 
 // #2469: error bodies are read BOUNDED — a hostile or misconfigured upstream
@@ -584,6 +623,32 @@ export async function tryForkAdoption(opts: {
         if (msgIds !== undefined && nId >= branchPoint) {
             payload.prefixMsgIds = msgIds.slice(0, branchPoint);
             if (driftFrom !== undefined) payload.driftFrom = driftFrom;
+        }
+        // #9355: rid+timestamp anchor for precise fork-point positioning. The
+        // snapshot's orderedRids[branchPoint-1] is the ledgerSeq of the last
+        // prefix message; timestamps[rawId] is its first-observed wall clock.
+        // Sending both lets the server resolve the fork point by identity across
+        // a compaction that retagged messages between snapshot and fork — the
+        // byte-identity path cannot survive that. The fallback anchor (the
+        // message before) covers the case where the primary anchor itself was
+        // compacted away. Additive: a server that ignores these fields still
+        // gets the byte-identity fork. Both anchors are egress-plane only; a
+        // non-egress snapshot omits orderedRids/timestamps and sends nothing.
+        if (snapshot.orderedRids !== undefined && snapshot.timestamps !== undefined) {
+            const anchorRid = snapshot.orderedRids[branchPoint - 1];
+            const anchorRawId = snapshot.orderedMessages[branchPoint - 1]?.rawId;
+            const anchorTs = anchorRawId !== undefined ? snapshot.timestamps[anchorRawId] : undefined;
+            if (typeof anchorRid === "number" && typeof anchorTs === "number") {
+                payload.forkPoint = { rid: anchorRid, timestamp: anchorTs };
+            }
+            if (branchPoint >= 2) {
+                const prevRid = snapshot.orderedRids[branchPoint - 2];
+                const prevRawId = snapshot.orderedMessages[branchPoint - 2]?.rawId;
+                const prevTs = prevRawId !== undefined ? snapshot.timestamps[prevRawId] : undefined;
+                if (typeof prevRid === "number" && typeof prevTs === "number") {
+                    payload.forkPointPrevious = { rid: prevRid, timestamp: prevTs };
+                }
+            }
         }
         let res: Response;
         try {
