@@ -148,26 +148,28 @@ const folds = usageF.length;
   const totalBytes = flowBytes + blockBytes;
   // >=4x chars ≈ one nudge worth of material: a session that recorded this much
   // text without ever folding is suspicious (nudge/compress should have fired).
-  const nudgesExpected = totalBytes > 0 ? Math.floor(totalBytes / 4) : 0;
+  // bytes/4 ≈ tokens (4 chars/token) — a rough size yardstick, NOT a nudge count.
+  const approxTokens = totalBytes > 0 ? Math.floor(totalBytes / 4) : 0;
   // The compression kernel only folds once the context crosses its token
   // threshold; a short session (or a record-only / never-armed lane) legitimately
   // has 0 folds and no nudge state. The "should have folded but did not" check is
   // a FAILURE only on a FOLD WORKLOAD (marathon / turn-aligned) where folding is
   // expected - the caller passes --fold-workload for those. Record-only / review
-  // lanes never fold by design, so for them this stays informational and never
-  // false-fails (a record-only lane with 20+ msgs and a large payload but no
-  // compression is legitimate). nudge-state presence is always informational.
+  // lanes are not deterministically expected to fold (they CAN fold, e.g. a long
+  // review), so for them this stays informational and never false-fails (a
+  // record-only lane with 20+ msgs and a large payload but no compression is
+  // legitimate). nudge-state presence is always informational.
   const substantial = flowI.length >= 20;
   const problems = [];
-  if (FOLD_WORKLOAD && substantial && totalBytes > 16384 && folds === 0 && nudgesExpected > 4) {
-    problems.push("substantial session (" + flowI.length + " msgs, " + totalBytes + " B => ~" + nudgesExpected + " nudge-units) but 0 folds — nudge/compress never fired");
+  if (FOLD_WORKLOAD && substantial && totalBytes > 16384 && folds === 0) {
+    problems.push("substantial session (" + flowI.length + " msgs, ~" + approxTokens + " tokens) but 0 folds — nudge/compress never fired");
   }
   record(
     "nudge sanity (state persisted + size heuristic vs folds)",
     problems.length === 0,
-    "eg payload=" + totalBytes + " B (flow " + flowBytes + " + block " + blockBytes + "); 4x heuristic => ~" + nudgesExpected + " nudge-units; folds=" + folds +
+    "eg payload=" + totalBytes + " B (flow " + flowBytes + " + block " + blockBytes + "); ~" + approxTokens + " tokens (size yardstick); folds=" + folds +
       "; msgs=" + flowI.length + (substantial ? " [substantial]" : " [short/record-only — 0 folds expected]") +
-      "; nudge state=" + (nudge ? "persisted(lastNudgeShownTokens=" + (nudge.lastNudgeShownTokens ?? "?") + ", absorbCount=" + (nudge.absorbCount ?? "?") + ")" : "ABSENT(no kstate:constants.nudge)") +
+      "; nudge state=" + (nudge ? "persisted(lastNudgeShownTokens=" + (nudge.lastNudgeShownTokens ?? "?") + ", absorbCount=" + (nudge.absorbCount ?? "?") + ")" : "ABSENT(no kstate:constants.nudge)") + " (nudge activity itself not asserted — non-deterministic by design)" +
       (problems.length ? " | " + problems.join(" ; ") : ""),
     { skip: totalBytes === 0 },
   );
@@ -175,12 +177,13 @@ const folds = usageF.length;
 
 // ---- 4. egress_flow ids dense autoincrement --------------------------------
 {
+  const nullRidI = flowI.filter((r) => r.rid === null || r.rid === undefined).length;
   const iRids = flowI.map((r) => r.rid).filter((x) => x !== null && x !== undefined);
   const uniq = [...new Set(iRids)].sort((a, b) => a - b);
   const dupRids = iRids.filter((x, i) => iRids.indexOf(x) !== i);
   const holes = [];
   for (let i = 0; i < uniq.length; i++) if (uniq[i] !== i) { holes.push("expected " + i + " got " + uniq[i]); if (holes.length > 3) break; }
-  const ridOk = uniq.length > 0 && uniq[0] === 0 && holes.length === 0 && dupRids.length === 0;
+  const ridOk = uniq.length > 0 && uniq[0] === 0 && holes.length === 0 && dupRids.length === 0 && nullRidI === 0;
   let opGap = -1;
   flow.forEach((r, i) => { if (i > 0 && r.op_seq !== flow[i - 1].op_seq + 1 && opGap < 0) opGap = r.op_seq; });
   const opOk = flow.length > 0 && flow[0].op_seq === 1 && opGap < 0;
@@ -189,16 +192,18 @@ const folds = usageF.length;
     ridOk && opOk,
     "rows=" + flow.length + " I rids=" + uniq.length + " range=[" + (uniq[0] ?? "-") + ".." + (uniq[uniq.length - 1] ?? "-") + "]" +
       (holes.length ? " HOLES: " + holes.join(", ") : "") + (dupRids.length ? " DUP I rids: " + [...new Set(dupRids)].slice(0, 6).join(",") : "") +
-      (opGap >= 0 ? " op_seq gap before " + opGap : "") + (flow.length === 0 ? " NOTHING RECORDED" : ""),
+      (opGap >= 0 ? " op_seq gap before " + opGap : "") + (nullRidI > 0 ? " NULL-rid I rows=" + nullRidI : "") + (flow.length === 0 ? " NOTHING RECORDED" : ""),
   );
 }
 
 // ---- 6. U-message audit (U = cache miss) -----------------------------------
 {
-  // Classify each U row into an exemption category. The kernel fail-closes on
-  // non-exempt U (EgressInvariantFaultError), so in a valid DB every U is
-  // exempt; this check proves the categories are sane + scarce, and that U
-  // does not appear when nothing was ever compressed.
+  // Classify each U row into an exemption category (a SHAPE approximation of the
+  // kernel's exemption predicates — system rid 0 / id-migration / reasoning-blank;
+  // kernel-truncation U whose bytes.id lacks an r/h_ prefix lands in `other`, which
+  // is reported separately). The kernel fail-closes on non-exempt U, so in a valid
+  // DB every U is exempt; this check proves the categories are sane + scarce, and
+  // that non-system U does not appear when nothing was ever compressed.
   let sysSentinel = 0, idBearing = 0, reasoningBlank = 0, other = 0;
   const otherSamples = [];
   for (const u of flowU) {
@@ -212,7 +217,12 @@ const folds = usageF.length;
     if (otherSamples.length < 4) otherSamples.push("rid=" + u.rid + " type=" + u.type + " bytes=" + String(u.bytes || "").slice(0, 60));
   }
   const problems = [];
-  if (folds === 0 && flowU.length > 0) problems.push("U rows=" + flowU.length + " but folds=0 (no compression => theoretically no U)");
+  // The system sentinel (rid 0) is the designed cache-anchor refresh, legitimate
+  // regardless of compression (egress-record.ts: "the only legitimate U is the
+  // system row (rid 0)"), so it does NOT count toward the "no U without
+  // compression" rule — matching review-db-assert R7 (system U reported, not failed).
+  const nonSysU = flowU.filter((u) => u.rid !== 0).length;
+  if (folds === 0 && nonSysU > 0) problems.push("non-system U rows=" + nonSysU + " but folds=0 (no compression => theoretically no U)");
   if (flowU.length > MAX_U) problems.push("exempt U rows=" + flowU.length + " exceeds --max-u " + MAX_U + " (U = cache miss; should stay scarce)");
   if (other > 0) problems.push("U rows in UNKNOWN exemption category=" + other + " (should be system/id-migration/reasoning-blank/kernel-trunc only)");
   record(
@@ -245,7 +255,7 @@ const folds = usageF.length;
   // d) usage F rows point at real fold blocks
   const realBlocks = new Set(blockFlow.filter((r) => r.row_type === "I").map((r) => r.block_id));
   let danglingF = 0;
-  for (const r of usageF) { const p = safeJson(r.payload); const bid = p && (p.blockId || p.block_id); if (bid && !realBlocks.has(bid)) danglingF++; }
+  for (const r of usageF) { const p = safeJson(r.payload); const bid = p && p.bid; if (bid && !realBlocks.has(bid)) danglingF++; }
   if (danglingF) problems.push("usage F rows pointing at non-existent blocks=" + danglingF);
   record(
     "other reconciliation (no h_ msgids; bytes self-contained; D well-formed; usage F -> real block)",

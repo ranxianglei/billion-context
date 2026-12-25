@@ -69,7 +69,7 @@ function validSession(db: DatabaseSync) {
   insState(db, 3, "m3", 3, 4, "text", "req", "user", JSON.stringify({ id: "m3", role: "user" }));
   insBlockFlow(db, 5, "I", "b1", JSON.stringify({ coveredRanges: [{ start: 1, end: 2 }], summaryText: "fold 1 compressed 2 refs", full: JSON.stringify({ text: "full transcript b1" }), active: true }));
   insUsage(db, 1, "S", JSON.stringify({ s: { at: T0, input: 100, cached: 0, output: 10 } }));
-  insUsage(db, 2, "F", JSON.stringify({ blockId: "b1", at: T0 + 2 }));
+  insUsage(db, 2, "F", JSON.stringify({ bid: "b1", at: T0 + 2 }));
   insExt(db, "kstate:constants", JSON.stringify({ nudge: { lastPerMessageNudgeTokens: 0, absorbCount: 0 } }));
 }
 
@@ -195,4 +195,66 @@ test("scopes to a single session and does not mix rid spaces across sessions", (
   const beta = runScript(dbPath, ["--session", "beta"]);
   assert.equal(beta.status, 1, "beta has a rid gap -> FAIL: " + beta.output);
   assert.equal(beta.json?.session, "beta");
+});
+
+test("usage F row pointing at a non-existent block FAILs reconciliation (real payload key is bid)", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-danglingf-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, (db) => {
+    // The real usage-F payload key is `bid` (src/cache-ledger.ts UsageForkRow);
+    // reading blockId/block_id would miss it and vacuously pass (the MAJOR-1 bug).
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    insFlow(db, 2, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+    insFlow(db, 3, "I", 2, "m2", "text", "res", JSON.stringify({ after: 1 }), JSON.stringify({ id: "m2", role: "assistant" }));
+    insState(db, 1, "m1", 1, 2, "text", "req", "user", JSON.stringify({ id: "m1", role: "user" }));
+    insState(db, 2, "m2", 2, 3, "text", "res", "assistant", JSON.stringify({ id: "m2", role: "assistant" }));
+    insBlockFlow(db, 4, "I", "b1", JSON.stringify({ coveredRanges: [{ start: 1, end: 1 }], summaryText: "s", full: JSON.stringify({ text: "f" }), active: true }));
+    insUsage(db, 5, "F", JSON.stringify({ bid: "does-not-exist", at: T0 + 5 }));
+  });
+  const { status, json, output } = runScript(dbPath);
+  assert.equal(status, 1, "dangling usage F must FAIL: " + output);
+  const recon = json?.checks.find((c) => c.name.includes("other reconciliation"));
+  assert.ok(recon, "reconciliation check missing: " + output);
+  assert.equal(recon.pass, false, "reconciliation should FAIL on a dangling F row: " + recon.detail);
+});
+
+test("system-sentinel U (rid 0) with 0 folds does NOT fail the U audit (designed cache-anchor refresh)", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-sysu-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, (db) => {
+    // The system row (rid 0) is the designed cache-anchor refresh — legitimate
+    // regardless of compression (egress-record.ts), reported not failed (R7). A
+    // short native review lane with a system-prompt change and 0 folds must not be
+    // red-lined by the "no U without compression" heuristic.
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    insFlow(db, 2, "U", 0, null, "system", "req", "{}", "Compression Philosophy v2 (refresh)");
+    insFlow(db, 3, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+    insFlow(db, 4, "I", 2, "m2", "text", "res", JSON.stringify({ after: 1 }), JSON.stringify({ id: "m2", role: "assistant" }));
+    insState(db, 1, "m1", 1, 3, "text", "req", "user", JSON.stringify({ id: "m1", role: "user" }));
+    insState(db, 2, "m2", 2, 4, "text", "res", "assistant", JSON.stringify({ id: "m2", role: "assistant" }));
+    insExt(db, "kstate:constants", JSON.stringify({ nudge: { lastPerMessageNudgeTokens: 0, absorbCount: 0 } }));
+  });
+  const { status, json, output } = runScript(dbPath);
+  assert.equal(status, 0, "system-U + 0 folds must PASS (system sentinel exempt): " + output);
+  const uAudit = json?.checks.find((c) => c.name.includes("U-message audit"));
+  assert.ok(uAudit, "U audit check missing: " + output);
+  assert.equal(uAudit.pass, true, "U audit must PASS on an exempt system-U with 0 folds: " + uAudit.detail);
+});
+
+test("NULL-rid I row FAILs the density assertion (corruption, not silently filtered)", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-nullrid-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, (db) => {
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    insFlow(db, 2, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+    insFlow(db, 3, "I", null, "m2", "text", "res", JSON.stringify({ after: 1 }), JSON.stringify({ id: "m2", role: "assistant" }));
+  });
+  const { status, json, output } = runScript(dbPath);
+  assert.equal(status, 1, "NULL-rid I row must FAIL density: " + output);
+  const density = json?.checks.find((c) => c.name.includes("dense"));
+  assert.ok(density, "density check missing: " + output);
+  assert.equal(density.pass, false, "density should FAIL on a NULL-rid I row: " + density.detail);
 });
