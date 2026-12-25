@@ -10,6 +10,7 @@ import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressFoldDelta, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
 import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
+import { RESPONSES_REANCHOR_KEY } from "./server/responses-delta-lane.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, foldReasoningReclaimRids } from "./server/egress-lane-io.js";
 import { renderAnchorTag } from "./server/egress-anchor.js";
@@ -2967,8 +2968,13 @@ export async function handlePluginTool(
                     // die on it. Loud log, never silent (rule 0).
                     try {
                         getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+                        // #9382: the responses delta lane re-anchors the same way —
+                        // a fold retires the ledger base, so the next responses delta
+                        // turn must re-CREATE (re-upload the folded view) instead of
+                        // CONTINUEing a stale upstream chain.
+                        getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, true);
                     } catch (reanchorErr) {
-                        deps.log("error", `[${session.id}] [plugin] threads re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next threads-continue decides from the recorded tail instead of a forced re-CREATE`);
+                        deps.log("error", `[${session.id}] [plugin] threads/responses re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE`);
                     }
                     // #9076: the compress fold retires the ledger row the client's
                     // incremental anchor points at, and the receipt below is the next

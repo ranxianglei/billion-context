@@ -28,6 +28,7 @@ import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.
 import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
 import { executeReadOriginalImage } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
+import { recordResponsesWireTail } from "../server/responses-delta-lane.js";
 import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
@@ -2025,6 +2026,17 @@ export async function* runCompressLoop(
         if (threadKind === "create" || threadKind === "continue") {
             for (const id of adapter.threadResponseIds?.() ?? []) {
                 recordThreadTail(ctx.session, id);
+            }
+        }
+        // #9382: responses delta lane — persist the wire response id(s) observed
+        // this turn so the next client turn's CONTINUE can reference the last one
+        // via previous_response_id. Mirrors the anthropic recording above; gated on
+        // protocol (the responses adapter exposes threadResponseIds only when it
+        // observed real upstream response ids). Harmless when the delta lane is
+        // inactive (eg OFF): the recorded tail is simply never read.
+        if (ctx.protocol === "responses") {
+            for (const id of adapter.threadResponseIds?.() ?? []) {
+                recordResponsesWireTail(ctx.session, id);
             }
         }
         if (activeClearTimer) {

@@ -51,6 +51,7 @@ import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSw
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
+import { resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-lane.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { readFlowSystem } from "../storage/egress-serve.js";
@@ -139,6 +140,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // is try-block-scoped). threadsReanchor gates the fold-flag clear.
     let threadsToWire: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number } | undefined;
     let threadsReanchor = false;
+    // #9382: responses delta relay outbound state (mirror of the threads relay).
+    // Set inside the try where incrView is in scope; consumed by the toWire call
+    // after the try-catch. responsesReanchor gates the fold-flag clear.
+    let responsesToWire: { mode: "create" | "continue"; previousResponseId?: string; tailFrom?: number } | undefined;
+    let responsesReanchor = false;
     let egressPendingMaxRid: number | undefined;
     ++session.stats.requests;
 
@@ -188,6 +194,22 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 threadsToWire = { mode: relay.mode, previousMessageId: relay.previousMessageId, tailFrom: relay.mode === "continue" ? incrView.seedCount : undefined };
                 threadsReanchor = relay.reanchored;
             }
+        }
+        // #9382: responses delta lane — when the inbound assembled an anchored
+        // delta view for the responses protocol (ACP resend arm; eg-plane gated
+        // inbound detection means incrView is only non-undefined under egress),
+        // decide the outbound create/continue now. The content cut point is the
+        // ledger seedCount; the wire reference (previous_response_id) is the
+        // observed response id resolved inside the relay. Mirror of the threads
+        // relay above. The fold-flag clear is deferred to the res-done commit.
+        if (incrView !== undefined && incrView.threads === undefined && outbound === "responses") {
+            const relay = resolveResponsesRelay(session);
+            // #9382 review C1: a reconcile turn (#9301) forces CREATE — the full
+            // rebuild re-anchors the upstream chain root to the ledger, because the
+            // wire tail was recorded at generation time and may reference a reply
+            // the ledger has retired. See resolveResponsesDelta for the rationale.
+            responsesToWire = resolveResponsesDelta(incrView.reconcile, relay, incrView.seedCount);
+            responsesReanchor = relay.reanchored;
         }
         // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
         const coreOut = incrView !== undefined
@@ -340,8 +362,26 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (threadsReanchor && preparedEgressHandle !== undefined) {
             preparedEgressHandle.threadsReanchorClear = true;
         }
+        // #9382: same deferral for the responses delta lane's fold re-anchor —
+        // the pending handle carries the intent so a failed forward leaves
+        // RESPONSES_REANCHOR_KEY set and the retry re-CREATEs.
+        if (responsesReanchor && preparedEgressHandle !== undefined) {
+            preparedEgressHandle.responsesReanchorClear = true;
+        }
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
         if (egIncremental && serveSource !== null) processedMessages = serveSource;
+        // #9382 review M1: the responses delta lane cuts processedMessages at the
+        // ledger seedCount, which is only valid when the ledger view was actually
+        // served (processedMessages = serveSource = the full seed+tail). If the
+        // ledger could NOT serve it (recorded===null / swap not applied),
+        // processedMessages is the kernel's tail-only output — slicing that at
+        // seedCount yields an empty delta (a silently dropped turn) or a
+        // tail-only "full" upload. Clear the delta intent in that case so the turn
+        // renders through the full path instead. The tail-only degradation when the
+        // ledger cannot serve is pre-existing (the threads lane shares the exact
+        // same serveSource gate); this guard only stops the delta lane from making
+        // it worse with an empty-input CONTINUE.
+        if (incrView !== undefined && serveSource === null) responsesToWire = undefined;
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
 
         // Tools — outbound-protocol-specific construction.
@@ -433,7 +473,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
     // #2218/#2645/#5079/#3813: prompt_cache_key policy is PER-LANE. #9174
     // item-4 collapsed the four prepare-* lanes into this spine and reduced
     // the gate to one unconditional strip — which silently dropped genuine

@@ -51,6 +51,7 @@ billion-context/
 │   │   ├── lane-runtime.ts       #   Shared request-pipeline contract for the four wire lanes: what a lane adapter is and must satisfy (#9174)
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
 │   │   ├── snapshot-render.ts    #   Snapshot render: outbound prefix from server transcript (#3756) + egress stable-prefix cache splice/cut (#5874 v2)
+│   │   ├── responses-delta-lane.ts #   Responses incremental continuation lane: ledger-rid content seam + observed response-id wire reference + fold re-anchor guard — the egress-mode delta protocol beside the full-replay default (#9382)
 │   │   ├── thread-tracking.ts    #   Anthropic Threads previous_message_id repair (#2701)
 │   │   ├── threads-lane.ts       #   Anthropic Threads lane: ledger-as-seed incremental assembly, relay thread-field rendering, fold re-anchor guard (#2926/#9214)
 │   │   ├── thinking-posture.ts   #   Signature-less thinking posture: 400-wording detector + wire strip + session memory (#5998)

@@ -498,11 +498,23 @@ const responsesAdapter: WireLaneAdapter = {
         const laneState = a.laneState as ResponsesLaneState | undefined;
         const projection = laneState?.projection;
         const src = a.parsed as Record<string, unknown>;
+        // #9382: responses delta lane — on CONTINUE, render only the
+        // ledger-derived delta (the new items past the seed) and reference the
+        // observed upstream response id (previous_response_id). The conversation
+        // is chained upstream, so the system context (developer message) was
+        // established at CREATE and is NOT re-injected per delta (it would
+        // accumulate in the chain). The ordering repair is a full-view concern;
+        // the delta is appended verbatim. Undefined responsesDelta = the existing
+        // full protocol (untouched).
+        const delta = a.responsesDelta;
+        const isContinue = delta?.mode === "continue" && delta.tailFrom !== undefined;
         // #9121 ordering repair: re-mint the OUTBOUND-ONLY turn separators
         // against the original wire core (the record leg booked the pre-repair
         // core, so the separators live only on the wire view).
         let core = a.core;
-        if (laneState?.originalMessages) {
+        if (isContinue) {
+            core = (a.core as BiliMessage[]).slice(delta!.tailFrom);
+        } else if (laneState?.originalMessages) {
             core = repairResponsesAssistantOrdering(a.core, laneState.originalMessages).messages;
         }
         // core -> responses wire input (projection rebuild, or the bare form).
@@ -516,7 +528,14 @@ const responsesAdapter: WireLaneAdapter = {
         // developer message: the system head injected at the head role.
         // #9229/#9376: the flow-table system row renders as-is when the table
         // served the turn. "" (the table's truth: no system) injects nothing.
-        if (a.flowSystem.length > 0) {
+        // #9382: skip on a delta CONTINUE — the chained conversation already
+        // carries the system context from CREATE; re-injecting it per delta
+        // would accumulate. (Anthropic's threads lane strips BOTH `system` and
+        // `tools` on continue because the threads API fixes them at create
+        // time; here only the system/developer context is skipped — `tools`
+        // declarations are stateless in the responses API with no
+        // thread_unsupported_request equivalent, so they are kept.)
+        if (a.flowSystem.length > 0 && !isContinue) {
             rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], a.flowSystem, projection?.headRole ?? "developer");
         }
         // nudge (decided by runLane, appended to the wire as a user turn).
@@ -525,7 +544,22 @@ const responsesAdapter: WireLaneAdapter = {
         }
         const body: Record<string, unknown> = { ...src, input: rebuiltInput };
         if (a.tools !== undefined) body.tools = a.tools;
-        if (!keepResponseId()) {
+        // #9382: on a delta CONTINUE the wire reference is the observed upstream
+        // response id (the relay's recorded tail), overriding whatever the client
+        // sent. When the delta lane is ACTIVE the relay owns previous_response_id
+        // outright: CONTINUE carries the observed tail, CREATE means a fresh chain
+        // and must never carry one — the client's stale id (which survives the wire
+        // under ACP_KEEP_RESPONSE_ID) would nullify the relay's CREATE decision and
+        // chain onto a response the proxy just decided to abandon. So the
+        // ACP_KEEP_RESPONSE_ID knob does NOT apply to delta-lane turns; it only
+        // governs the full protocol (delta lane inactive).
+        if (delta !== undefined) {
+            if (isContinue && delta.previousResponseId !== undefined) {
+                body.previous_response_id = delta.previousResponseId;
+            } else {
+                delete body.previous_response_id;
+            }
+        } else if (!keepResponseId()) {
             const chainWarn = strippedResponseIdWarning(body.previous_response_id);
             if (chainWarn) a.log("warn", `[${a.session.id}] ${chainWarn}`);
             delete body.previous_response_id;

@@ -116,6 +116,15 @@ export interface ToWireArgs {
      * if any, rides through `...parsed` untouched).
      */
     threads?: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number };
+    /**
+     * #9382: the outbound responses delta-lane decision for THIS turn
+     * (responses adapter only). When present the adapter renders the
+     * `previous_response_id` wire reference: a `continue` references the
+     * observed upstream response id and sends only the ledger-derived delta
+     * (core.slice(tailFrom)); a `create` re-uploads the full view. Undefined
+     * for every non-delta turn (the existing full protocol is untouched).
+     */
+    responsesDelta?: { mode: "create" | "continue"; previousResponseId?: string; tailFrom?: number };
 }
 
 /** Protocol-specific tool construction (the tool OBJECTS differ per wire). */
