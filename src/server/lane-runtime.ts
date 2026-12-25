@@ -165,6 +165,9 @@ interface KernelOptionsArgs {
     session: Session;
     upstreamOrigin: string;
     isTitleGen: boolean;
+    /** isCodexHost(req.headers) — responses growth-folding health window. */
+    codexHost: boolean;
+    modelContextLimit: number;
 }
 interface KernelOptions {
     detectRewrite?: { shouldRun: boolean; dshWitness: boolean };
@@ -174,6 +177,8 @@ interface KernelOptions {
     compactionTrigger?: boolean;
     foldWarnSuppressed?: boolean;
     reasoningBlank?: { enabled: boolean; threshold: number; tail: boolean };
+    /** codex-intercept growth-folding health window (old prepare-responses.ts:682). */
+    growthFoldingHealthTarget?: number | undefined;
 }
 
 /** Extra Prepared fields a lane contributes (relay.ts reads these per wire). */
@@ -194,6 +199,11 @@ export interface LanePreparedExtra {
     /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
      *  round-2 compress-loop rebuild (anthropic only). */
     cacheMarks?: CacheMarksOutcome;
+    /** #321 PR-C: a compaction-trigger turn — relay observes the terminal
+     *  stream state and, when it completed, marks the native-compaction
+     *  boundary so the NEXT turn rebases (old prepare-responses.ts:1160
+     *  `resetAfterSuccess: isCompactionTrigger`; dropped with the shell). */
+    isCompactionTrigger: boolean;
 }
 
 /** The wire adapter: TWO conversions (toCore in, toWire out) + minimal metadata.
@@ -210,6 +220,9 @@ export interface WireLaneAdapter {
     renderStrategy(a: { isCompactionTrigger: boolean }): RenderStrategy;
     /** responses-only: whether this request is a compaction trigger. */
     compactionTrigger?(parsed: unknown): boolean;
+    /** #2867: canonical INCOMING system/developer value for the ledger's
+     *  mode-independent fingerprint twin (responses only; others omit). */
+    canonicalSystem?(parsed: unknown): unknown;
     /** title-gen detection (defaults to max_tokens<=200 when omitted). */
     isTitleGen?(parsed: unknown): boolean;
     /** whether tool injection gates on !isTitleGen (defaults true). */

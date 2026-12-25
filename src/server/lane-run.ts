@@ -19,14 +19,15 @@ import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
-import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { reconcileFoldCoverage, noteSystemPromptFingerprint, noteCanonicalSystemFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
+import { isCodexHost, nativeCompactionKey } from "../codex-compact.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
-import { coveredRealHistoryIds, markDirty, type Session } from "../session.js";
+import { coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
-import { ABSORB_TOOL_NAME, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
+import { ABSORB_TOOL_NAME, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName } from "../absorb.js";
 import { buildBlockOpsSystemPrompt } from "acp-kernel";
 import { imageRescaleToolArmed } from "../store.js";
@@ -34,7 +35,9 @@ import { rulesEnabled } from "../rules-feature.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
-import { egressPlaneGateOn } from "../knobs.js";
+import { egressPlaneGateOn, noCompressPrompt as knobNoCompressPrompt } from "../knobs.js";
+import { FORCE_TEXT_PROTOCOL } from "./inject.js";
+import { resolveCompressProtocol } from "../config.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
 import { currentCalibrationFactor } from "../util.js";
 import type { WireProtocol } from "../util.js";
@@ -127,6 +130,15 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let inboundMessageCount = (() => { const c = parsed[convField]; return Array.isArray(c) ? c.length : 1; })();
     const renderStrategy = inA.renderStrategy({ isCompactionTrigger: inA.compactionTrigger?.(parsed) ?? false });
 
+    // #286/old prepare-responses.ts:259: a marker-protocol responses lane serves
+    // compression as text markers — the hybrid prompt replaces the tool prompt and
+    // the absorb/rules system prompts stay off (route half of the gate; the knob
+    // half lives in lane-converters buildTools). The #9174 lane unification dropped
+    // the route half with the shell. Responses-only by construction: the other
+    // lanes never had this seam.
+    const responsesTextProtocol = inbound === "responses"
+        && (FORCE_TEXT_PROTOCOL || resolveCompressProtocol(opts.routes, upstreamOrigin) === "marker");
+
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
     let markerCounts = stripRawStage(parsed, inbound);
     logRawStripCounts(markerCounts, log, sessionId);
@@ -147,6 +159,18 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let responsesReanchor = false;
     let egressPendingMaxRid: number | undefined;
     ++session.stats.requests;
+
+    // Native-compaction boundary consumption — restored on the shared spine.
+    // The lane unification (#9174) dropped the per-lane top-of-turn consumers
+    // (prepare-responses.ts; prepare-anthropic.ts's #6061 generation-boundary
+    // leg) without a replacement, so a boundary armed by an EARLIER request —
+    // the /responses/compact endpoint (relay.ts) or the generation-boundary
+    // detector — was never consumed: the next turn kept pre-compaction state
+    // (block ids, ref ledger, fold coverage) instead of rebasing onto the
+    // generation the client is minting (resetSessionCompression + ref pin).
+    if (reconcileNativeCompactionBoundary(session)) {
+        log("info", `[${sessionId}] reconciled ACP state after native compaction boundary armed by an earlier request`);
+    }
 
     let clientSystem = "";
     let flowSystem: string;
@@ -169,7 +193,19 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let cacheMarks: CacheMarksOutcome | undefined;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    // #2155/#3477: the compaction-trigger detector — declared before the try
+    // because the LanePreparedExtra assembly after the catch reads it too.
+    let isCompactionTrigger = false;
     try {
+        // Computed FIRST, before the incremental-resend arm below rewrites
+        // `parsed` into the tail-only view — the old prepare-responses.ts:244
+        // read the trigger off the ORIGINAL body, and the egress seam + every
+        // gate downstream keys off this value (old :496 `egressSide =
+        // isCompactionTrigger || egressTinyBudget(parsed)`; the tiny-budget
+        // half is already covered by the isTitleGen gate on every wire, the
+        // trigger half was responses-only and dropped with the shell — a
+        // trigger turn booked into the flow table corrupts it).
+        isCompactionTrigger = inA.compactionTrigger?.(parsed) ?? false;
         // #8966 egress-plane incremental-resend arm (rid-anchored).
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
@@ -232,6 +268,33 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // other lanes leave it undefined.
         laneState = (coreOut as { laneState?: unknown }).laneState;
         originalMessages = msgs;
+        // #2372: an opaque native checkpoint explicitly announces a replacement
+        // history even after old blocks were reaped (old prepare-responses.ts:372-389;
+        // dropped with the shell by the #9174 lane unification — re-wired here).
+        // Persist its identity so replay/restart cannot reset newer folds; only
+        // rebase when coverage is missing or the substrate is empty. Placed BEFORE
+        // the msgid pin and the egress authority seam so foldCoverage sees the
+        // client's actual resent history — the old block ran on the raw projection
+        // (projection.msgs), pre-pin (:436) and pre-swap (:496); review finding #1.
+        const codexHost = isCodexHost(req.headers);
+        if (inbound === "responses") {
+            const checkpoint = codexHost && !isCompactionTrigger ? nativeCompactionKey(parsed.input) : undefined;
+            if (checkpoint !== undefined && checkpoint !== session.metadata.codexNativeCompactionKey) {
+                const covered = coveredRealHistoryIds(session.state.blocks);
+                const gap = foldCoverage(covered, msgs.map((message) => message.id));
+                // A checkpoint may predate this process's first observation (for
+                // example after an upgrade). Keep folds whose entire source still
+                // exists; only missing coverage or an empty substrate needs rebasing.
+                const rebase = covered.size === 0 || gap !== null;
+                if (rebase) {
+                    markNativeCompactionBoundary(session);
+                    reconcileNativeCompactionBoundary(session);
+                }
+                session.metadata.codexNativeCompactionKey = checkpoint;
+                markDirty(session);
+                log("info", `[${sessionId}] native opaque Responses checkpoint observed; ACP state ${rebase ? "rebased" : "retained (coverage intact)"}`);
+            }
+        }
         // #6525/#4491/#8804: msgid pin — egress-off plugin lanes only (shared).
         if (!egressPlaneGateOn() && pluginMode && incomingMsgIds !== undefined && featureEnabled("pluginLaneServerHistory")) {
             const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
@@ -248,7 +311,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
         let egTailFrom = -1;
-        if (!isTitleGen && egressPlaneGateOn()) {
+        if (!isTitleGen && !(inbound === "responses" && isCompactionTrigger) && egressPlaneGateOn()) {
             egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback });
             const st = getStore().egressOpLogStore();
             if (st) {
@@ -268,18 +331,32 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const egMode = session.metadata["egressAuthority"] === true;
-        const isCompactionTrigger = inA.compactionTrigger?.(parsed) ?? false;
-        const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !egMode;
+        const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !responsesTextProtocol && !egMode;
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
-        const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
+        const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !responsesTextProtocol && !egMode;
         const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() };
-        const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: false, codexHost: false });
-        if (pluginMode && !isTitleGen && !isCompactionTrigger) reconcilePluginFoldCallIds(session, msgs);
+        // #2372/#4521: the codex local-compaction detector is responses-only
+        // (the old prepare-responses inline block, :593-624); the #9174 lane
+        // unification dropped it with the shell — re-wired here. The #2621
+        // novelty gate (pre-turn ref map) rides the same responses-only path;
+        // the other lanes keep the undefined (no-novelty) shared behavior.
+        const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: inbound === "responses" ? knownRefsBefore : undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: inbound === "responses" && !isCompactionTrigger, codexHost });
+        const kopts = inA.kernelOptions?.({ dshRebased, isCompactionTrigger, model, resolvedModel: a.resolvedModel, parsed, reasoning: a.reasoning, renderMsgs, session, upstreamOrigin, isTitleGen, codexHost, modelContextLimit: config.modelContextLimit });
+        // #3587: keep native Pi compress carrier identity — plugin lanes re-send
+        // their own compress call pairs; reconcile their ids before the re-anchor.
+        // A codex local-compaction PROMPT turn re-sends its own template pair —
+        // reconciling there would mis-anchor (old prepare-responses.ts:631 gate).
+        if (pluginMode && !isTitleGen && !isCompactionTrigger && kopts?.compactForm !== "prompt") reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
-        if (!isTitleGen) noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
+        if (!isTitleGen && !isCompactionTrigger) {
+            noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
+            // #2867: the mode-independent twin — lets the ledger classify a
+            // forwarded-system flip as host-side vs proxy-projection-side.
+            // Responses-only source (canonicalResponsesSystem); other lanes omit.
+            if (inA.canonicalSystem) noteCanonicalSystemFingerprint(session, inA.canonicalSystem(parsed));
+        }
         const foldCoveredBefore = session.stats.pendingFoldUsage === true ? coveredRealHistoryIds(session.state.blocks) : null;
-        const kopts = inA.kernelOptions?.({ dshRebased, isCompactionTrigger, model, resolvedModel: a.resolvedModel, parsed, reasoning: a.reasoning, renderMsgs, session, upstreamOrigin, isTitleGen });
         // #9176 reasoning blanking — protocol-agnostic (config-gated kernel twin of host #651).
         const reasoningBlank = a.reasoning ? computeReasoningBlankConfig(renderMsgs, a.reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed))) : undefined;
         // #9176: stash the resolved config on the session so the fold booking
@@ -295,6 +372,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
             decide, modelForDiag: kopts?.modelForDiag ?? model, pluginMode,
             compactForm: kopts?.compactForm, compactionTrigger: kopts?.compactionTrigger,
+            growthFoldingHealthTarget: kopts?.growthFoldingHealthTarget,
             detectRewrite: kopts?.detectRewrite ?? { shouldRun: true, dshWitness: false },
             retrievals: kopts?.retrievals,
             foldWarnSuppressed: kopts?.foldWarnSuppressed ?? isTitleGen,
@@ -319,8 +397,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         sysParts = [];
         if (clientSystem) sysParts.push(clientSystem);
         let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
-        else if (!isTitleGen && renderStrategy !== "none") {
+        // #3477: never on a compaction-trigger passthrough — the trigger IS the
+        // compression mechanism (old prepare-responses.ts:786 also gated
+        // ACP_NO_COMPRESS_PROMPT); marker-protocol lanes get the hybrid variant.
+        if (laneDecisions.compressSurfaceOn && !isCompactionTrigger && !knobNoCompressPrompt()) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(responsesTextProtocol ? buildCompressHybridSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)), "hybrid")) : buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
+        else if (!isTitleGen && renderStrategy !== "none" && !knobNoCompressPrompt()) {
             const tagsOnly = buildAcpTagsOnlyPrompt(outA.dialect, prompts, messageTimestampSections(surface?.promptSections));
             if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
         }
@@ -384,8 +465,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (incrView !== undefined && serveSource === null) responsesToWire = undefined;
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
 
-        // Tools — outbound-protocol-specific construction.
-        if (injectTools) {
+        // Tools — outbound-protocol-specific construction. A compaction-trigger
+        // turn carries NO injected tools (old prepare-responses.ts:796 — injection
+        // lived inside the compressSurfaceOn && !isCompactionTrigger branch; the
+        // trigger request must reach upstream exactly as the client shaped it,
+        // minus bili summary items — codex 400s an unsupported tool on the
+        // compaction_trigger item, #3270).
+        if (injectTools && !isCompactionTrigger) {
             toolsOut = outA.buildTools({ tools: parsed.tools, session, absorbBlock: absorbBlock as { toolName?: string } | undefined, absorbActive, rulesActive, imageRescaleArmed: imageRescaleToolArmed(session), blockOpsActive, toolPrompts: surface?.toolPrompts, externalOn: externalSummaryEnabled(config) });
         }
 
@@ -553,7 +639,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks };
+    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools && !isCompactionTrigger, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks, isCompactionTrigger };
     return {
         body: JSON.stringify(rebuilt),
         parsedBody: rebuilt,
@@ -566,7 +652,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         flowSystem,
         responseExtraHeaders: responseHeaders,
         stream,
-        compressInjected: injectTools,
+        // #321 PR-C: the trigger turn must not enter the compress-loop
+        // rewriter branch (old prepare-responses.ts:1150) — relay's
+        // resetAfterSuccess branch lives behind !useRewriter.
+        compressInjected: injectTools && !isCompactionTrigger,
         pluginMode,
         mcpDialectNote: laneDecisions.mcpDialect,
         nudge,
