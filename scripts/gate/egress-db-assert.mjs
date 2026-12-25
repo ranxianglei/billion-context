@@ -452,7 +452,8 @@ record(
   // semantics, unchanged in kind): the FIRST coverage group after the last
   // D stays claimable by that last D — master did the same whenever that
   // group was the first block event >= the last D; this rule only extends
-  // the same absorption to the case where a periodic row intervenes. What
+  // the same absorption to the case where a fingerprint-neutral block event
+  // (e.g., a periodic row) intervenes. What
   // the issue's option-B interval form ("all group points between two D
   // batches", last D unbounded) would have added is absorption of EVERY
   // group after the last D — deciding frozen #9362 (the assertion must not
