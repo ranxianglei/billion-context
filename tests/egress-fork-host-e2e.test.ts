@@ -931,7 +931,14 @@ test("#9355 time-anchor: fork with only time (no rid) resolves to op_seq <= time
         });
         assert.equal(status, 201, JSON.stringify(body));
         assert.ok(body.forkOpSeq, "forkOpSeq should be set");
-        assert.ok((body.forkOpSeq as number) <= midTime, "forkOpSeq should be <= midTime");
+        
+        // Verify the child got only the first turn (3 messages) at midTime, not all 5
+        const childSnap = await snapshotFull(h.origin, "child-time");
+        assert.deepEqual(
+            childSnap.messages.map(m => bareText(m.text)),
+            HISTORY.slice(0, 3).map(m => m.content),
+            "child must serve only the prefix at midTime (first turn), not the full history"
+        );
     } finally {
         await h.close(h.store);
     }
