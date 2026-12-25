@@ -10,10 +10,16 @@
  * is already authoritative ledger bytes) while still recording the tail.
  *
  * These tests pin both halves:
- *   1. the swap WOULD corrupt the incremental core (the latent bug that makes
- *      the bypass necessary), and
+ *   1. the swap's behavior on the incremental core, and
  *   2. using the incremental core directly + the record leg yields the correct
  *      ledger (the fix's outcome).
+ *
+ * #9359 UPDATE: biliStructKeys is now role-aware, so the swap no longer
+ * misaligns on interleaved res rows — it no longer drops assistant replies or
+ * duplicates user turns. Test 1 now asserts the swap is CORRECT (the #8966
+ * latent corruption is fixed). The incremental lane still bypasses the swap
+ * (its seed is authoritative ledger bytes), so its production behavior is
+ * unchanged; only the latent-bug justification for the bypass is retired.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -75,7 +81,7 @@ function buildIncrementalCore(view: ReturnType<EgressOpLogStore["egressStateView
 
 import assert from "node:assert/strict";
 
-test("incremental core: the armed swap WOULD corrupt it (latent bug, justifies bypass)", () => {
+test("incremental core: the armed swap no longer corrupts it (#9359 role-aware pairing fixed the #8966 latent misalignment)", () => {
     const H = open();
     const sessionId = "incr-swap-corrupt";
     const session = { metadata: {} } as unknown as Session;
@@ -89,9 +95,14 @@ test("incremental core: the armed swap WOULD corrupt it (latent bug, justifies b
         // leading tag to compare message bodies.
         const stripLead = (t: string): string => t.replace(/^<acp\b[^>]*>[^<]*<\/acp>\n/, "");
         const texts = swapped.map((m) => stripLead(m.text ?? ""));
-        // The misalignment drops the assistant reply a1 and duplicates u2.
-        assert.ok(!texts.includes("a1"), `swap drops assistant reply a1 (got ${JSON.stringify(texts)})`);
-        assert.equal(texts.filter((t) => t === "u2").length, 2, `swap duplicates user turn u2 (got ${JSON.stringify(texts)})`);
+        // #9359: biliStructKeys is now role-aware, so the assistant replies (a1,
+        // a2) pair into their own group instead of stealing a user row's slot —
+        // the swap no longer drops a1 or duplicates u2 (the #8966 latent
+        // misalignment is fixed). The incremental lane still bypasses the swap
+        // (its seed is authoritative ledger bytes); this now asserts the swap is
+        // correct rather than corrupting.
+        assert.ok(texts.includes("a1"), `swap retains assistant reply a1 (got ${JSON.stringify(texts)})`);
+        assert.equal(texts.filter((t) => t === "u2").length, 1, `swap does not duplicate user turn u2 (got ${JSON.stringify(texts)})`);
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
