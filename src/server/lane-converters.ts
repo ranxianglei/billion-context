@@ -553,8 +553,13 @@ const responsesAdapter: WireLaneAdapter = {
         // declarations are stateless in the responses API with no
         // thread_unsupported_request equivalent, so they are kept.)
         // #2372 echo: the captured summary sections render INSIDE the head
-        // developer message, after the flow-table row — base prepare-responses
-        // joinResponsesSystemSections order (systemParts, forged summaries).
+        // developer message, right after the flow-table row. Order differs from
+        // aa89b88^:prepare-responses.ts deliberately: there the digest sat
+        // BEFORE the bili prompts ([systemParts, summaries, compress prompt]),
+        // here it trails them — the flow-table row is the stable head (#9376)
+        // and a per-turn digest cannot be booked into it; outboundSystem already
+        // carries the prompts. Round 2 of the compress loop rebuilds the same
+        // bytes through the shared join.
         // One head item, never a second developer message, and the divider comes
         // from the shared module (#6922). A delta CONTINUE carries no head, so
         // runLane forces CREATE whenever fresh summaries must travel — the chain

@@ -415,7 +415,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // #9382: same deferral for the responses delta lane's fold re-anchor —
         // the pending handle carries the intent so a failed forward leaves
         // RESPONSES_REANCHOR_KEY set and the retry re-CREATEs.
-        if (responsesReanchor && preparedEgressHandle !== undefined) {
+        // #9389: a forge turn re-stamps the flag inside prepare (buildCodexForge).
+        // Letting this turn's res-done commit clear it would drop exactly the
+        // re-anchor that forge just asked for, and the next turn would CONTINUE
+        // onto the pre-compaction chain.
+        if (responsesReanchor && preparedEgressHandle !== undefined && codexForge === undefined) {
             preparedEgressHandle.responsesReanchorClear = true;
         }
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);

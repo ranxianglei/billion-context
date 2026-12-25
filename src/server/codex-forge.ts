@@ -99,15 +99,23 @@ export function filterAbsentSummaries(sections: string[], messages: readonly unk
  *  so the delta lane would still CONTINUE onto the pre-compaction upstream
  *  chain — the compression would be silently ineffective (the host believes it
  *  compacted while upstream keeps the full context). Force the next turn to
- *  re-CREATE, exactly like a fold does (same RESPONSES_REANCHOR_KEY). */
+ *  re-CREATE, exactly like a fold does (same RESPONSES_REANCHOR_KEY).
+ *  Caveat: codex replays its whole history today, so it never enters the delta
+ *  arm that reads this flag — the stamp costs nothing and keeps the guard in
+ *  place the day a codex turn does reach it. */
 export function markCodexForgeReanchor(session: Session, log: (level: string, msg: string) => void): void {
     // #9270 precedent: on an instance with no unified sidecar (persistence
     // disabled, the sidecar closed, or a proven-corrupt boot) setSessionExt
     // throws through liveShadow() — a forge must never die on the stamp. A
     // failed stamp costs the next turn its forced re-CREATE (it decides from
     // the recorded tail instead); loud log, never silent (rule 0).
+    const store = getStore();
+    if (store === undefined) {
+        log("warn", `[${session.id}] codex forge re-anchor stamp skipped: no session store — nothing to persist it in; the next delta turn decides from the recorded wire tail instead of a forced re-CREATE`);
+        return;
+    }
     try {
-        getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, true);
+        store.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, true);
     } catch (err) {
         log("error", `[${session.id}] codex forge re-anchor stamp FAILED (${String(err)}) — forge stands; the next delta turn decides from the recorded tail instead of a forced re-CREATE`);
     }
