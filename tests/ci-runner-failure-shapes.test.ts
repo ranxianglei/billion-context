@@ -15,6 +15,7 @@ import {
     extractDrainCancelledTests,
     extractSwallowedFiles,
     extractTapCounts,
+    extractTimeoutFailures,
     shouldDrainPass,
 } from "../scripts/ci-failure-shapes.mjs";
 
@@ -530,4 +531,82 @@ test("describeDrainPass: counts both attempts, names the lost tests, never claim
     assert.match(msg, /pull_request/);
     assert.match(msg, /fresh runners and stay strict/);
     assert.doesNotMatch(msg, /genuine failure/);
+});
+
+// #7819: the per-test bound (--test-timeout) fired. node 24 cancels at TEST
+// granularity (the not-ok entry is a test NAME), node 22 at FILE granularity
+// (the entry is the FILE). Both tails can carry fail=0/cancelled>0 — the #3665
+// drain signature — which is exactly why test-timeout must classify FIRST and
+// never drain (#4212's DRAIN-PASS must not pass a hung test on a merge gate).
+const TIMEOUT_TAP_TEST_LEVEL = [
+    "TAP version 13",
+    "    # Subtest: hangs with a leaked handle",
+    "    not ok 1 - hangs with a leaked handle",
+    "      ---",
+    "      duration_ms: 900012.5",
+    "      failureType: 'testTimeoutFailure'",
+    "      error: 'test timed out after 900000ms'",
+    "      ...",
+    "# tests 12",
+    "# pass 11",
+    "# fail 0",
+    "# cancelled 1",
+].join("\n");
+
+const TIMEOUT_TAP_FILE_LEVEL = [
+    "TAP version 13",
+    "not ok 3 - tests/incremental-lane.test.ts",
+    "  ---",
+    "  duration_ms: 900005.2",
+    "  failureType: 'testTimeoutFailure'",
+    "  error: 'test timed out after 900000ms'",
+    "  ...",
+    "# tests 529",
+    "# pass 528",
+    "# fail 0",
+    "# cancelled 1",
+].join("\n");
+
+test("classifyPhaseFailure: test-level testTimeoutFailure -> test-timeout, names the test", () => {
+    const v = classifyPhaseFailure(TIMEOUT_TAP_TEST_LEVEL, baseToFile);
+    assert.equal(v.kind, "test-timeout");
+    if (v.kind !== "test-timeout") return;
+    assert.deepEqual(v.names, ["hangs with a leaked handle"]);
+    assert.equal(v.count, 1);
+});
+
+test("classifyPhaseFailure: file-level testTimeoutFailure (node 22 shape) -> test-timeout", () => {
+    const v = classifyPhaseFailure(TIMEOUT_TAP_FILE_LEVEL, baseToFile);
+    assert.equal(v.kind, "test-timeout");
+    if (v.kind !== "test-timeout") return;
+    assert.deepEqual(v.names, ["tests/incremental-lane.test.ts"]);
+});
+
+test("classifyPhaseFailure: a timeout tail is NEVER the drain shape (anti-masking)", () => {
+    for (const tap of [TIMEOUT_TAP_TEST_LEVEL, TIMEOUT_TAP_FILE_LEVEL]) {
+        const v = classifyPhaseFailure(tap, baseToFile);
+        assert.notEqual(v.kind, "cancelled-drain");
+        assert.equal(v.kind, "test-timeout");
+        const counts = extractTapCounts(tap);
+        assert.ok(counts !== null && counts.fail === 0 && counts.cancelled > 0, "the drain-signature tail is real");
+        assert.equal(shouldDrainPass(v, v, "pull_request"), false);
+    }
+    const pure = classifyPhaseFailure(DRAIN_TAP, baseToFile);
+    assert.equal(pure.kind, "cancelled-drain");
+    assert.equal(shouldDrainPass(pure, pure, "pull_request"), true);
+});
+
+test("extractTimeoutFailures: empty on clean TAP, finds both granularities", () => {
+    assert.deepEqual(extractTimeoutFailures(CONCRETE_TAP), []);
+    assert.deepEqual(extractTimeoutFailures(DRAIN_TAP), []);
+    assert.deepEqual(extractTimeoutFailures(TIMEOUT_TAP_TEST_LEVEL), ["hangs with a leaked handle"]);
+    assert.deepEqual(extractTimeoutFailures(TIMEOUT_TAP_FILE_LEVEL), ["tests/incremental-lane.test.ts"]);
+});
+
+test("describeRetryOutcome: test-timeout verdict says deterministic hang, not runner flake", () => {
+    const v = classifyPhaseFailure(TIMEOUT_TAP_FILE_LEVEL, baseToFile);
+    const msg = describeRetryOutcome(v);
+    assert.match(msg, /DETERMINISTIC/);
+    assert.match(msg, /#7819/);
+    assert.doesNotMatch(msg, /fresh runner/);
 });

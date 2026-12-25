@@ -314,7 +314,16 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.testMatrix) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # #7819 stopgap: was 90. A hung shard (TAP silent 3-6min in) burned the
+    # full 90min on EVERY PR and master run — 1.5h per hung leg. The silence
+    # watchdog in scripts/run-ci-tests.mjs (15min zero-output => process-tree
+    # snapshot + name the stuck shard file + kill, hard fail, no retry) is the
+    # main bound; 40min is the backstop for alive-but-crawling phases (heaviest
+    # measured shard slice ~20min serial / ~7min at c=4 on linux; windows
+    # cache-miss worst case install+build ~10min + shard ~20min ~= 30min, +10
+    # margin). Both knobs are env-overridable: CI_TEST_WATCHDOG_MS,
+    # CI_TEST_TIMEOUT_MS.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
