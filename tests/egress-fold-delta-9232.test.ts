@@ -402,3 +402,43 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
         assert.deepEqual(ops, [{ type: "D", start: 1, end: 2 }], "empty foldSrc retires the whole flow in one D-run");
     }
 });
+
+test("#9362: the fold declares EVERY reasoning rid it carries — a reasoning U the blank declaration missed still lands (the birth-without-D leak closed)", { timeout: 60_000 }, () => {
+    const { st, sid, SYSTEM, config, foldSrc, foldState } = setup("reasoning");
+    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState) as never, config, tokenCount: 800, renderTags: "none" });
+    // The reasoning row survives the fold in `updated` with changed (blanked) bytes.
+    const reasoningUpdated = delta.updated.filter((u) => u.message.contentType === "reasoning");
+    assert.ok(reasoningUpdated.length > 0, "the fold delta carries the reasoning row");
+    // Simulate the #9362 production gap: the kernel's blank declaration MISSES the
+    // reasoning rid (reasoningBlankRefs empty — as when the row is below the blank
+    // threshold but its bytes still change on the fold re-render; production rid 154).
+    const gapDelta = { ...delta, reasoningBlankRefs: [] };
+    const blankRidsOnly = reasoningBlankRidsFromRefs(gapDelta.reasoningBlankRefs);
+    assert.equal(blankRidsOnly.size, 0, "the blank declaration missed the reasoning rid");
+    // Without the fix's declaration the armed U-gate faults — the #9362 leak: the whole
+    // booking aborts atomically, so neither the D-retirement nor the carrier lands and
+    // the block is left born-but-never-retired (gate [5] "块出生没有退休批次").
+    assert.throws(
+        () => recordEgressFoldDelta({ store: st, sessionId: sid, foldSrc, deletedIds: gapDelta.deletedIds, inserted: gapDelta.inserted, updated: gapDelta.updated, systemText: SYSTEM, nowMs: 2_000, reasoningBlankRids: blankRidsOnly }),
+        EgressInvariantFaultError,
+        "a reasoning U the blank declaration missed faults without the complete declaration",
+    );
+    assert.equal(uRows(st, sid).length, 0, "the fault is atomic — nothing was written");
+    // The fix: declare every reasoning rid the delta carries (from `updated`), not just
+    // the ones the kernel's blank node happened to zero.
+    const reasoningReclaimRids = new Set(blankRidsOnly);
+    for (const u of gapDelta.updated) {
+        if (u.message.contentType !== "reasoning") continue;
+        const rid = typeof u.message.ledgerSeq === "number" ? u.message.ledgerSeq : Number(/^r(\d+)$/.exec(u.id)?.[1]);
+        if (Number.isInteger(rid)) reasoningReclaimRids.add(rid);
+    }
+    assert.ok(reasoningReclaimRids.size > 0, "the fix's declaration covers the reasoning rid");
+    // With it the booking lands: the carrier is live and the covered rows retire — the
+    // D-retirement + carrier #9362 lost, now written.
+    const postView = recordEgressFoldDelta({ store: st, sessionId: sid, foldSrc, deletedIds: gapDelta.deletedIds, inserted: gapDelta.inserted, updated: gapDelta.updated, systemText: SYSTEM, nowMs: 2_000, reasoningBlankRids: reasoningReclaimRids, truncatedRids: egressTruncationRids(foldState) });
+    assert.ok(postView.some((r) => r.type === "acp_summary"), "the carrier lands");
+    for (const deletedId of gapDelta.deletedIds) {
+        const serverRid = /^r(\d+)$/.exec(deletedId)?.[1];
+        if (serverRid) assert.ok(!postView.some((r) => r.rid === Number(serverRid)), `rid ${serverRid} retired (the D-retirement #9362 lost)`);
+    }
+});

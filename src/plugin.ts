@@ -2863,6 +2863,28 @@ export async function handlePluginTool(
                     });
                     session.state = foldDelta.state;
                     const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
+                    // #9362: complete the fold's reasoning-reclaim declaration.
+                    // reasoningBlankRidsFromRefs covers only the reasoning rows the
+                    // kernel's blank node zeroed (over threshold); the fold re-render
+                    // can also change OTHER reasoning rows' bytes (a re-stamped ts, a
+                    // companion prune), and every such U is reclaim by provenance, not
+                    // client drift. Declare every reasoning rid the delta carries so the
+                    // armed U-gate exempts them and the D-retirement + carrier land
+                    // instead of faulting the whole booking (the #9362 leak). Scoped to
+                    // reasoning rows on the fold path — the gate stays armed for
+                    // everything else, and for callers that omit the declaration
+                    // (#9232-2). NOT a blanket exemption.
+                    const reasoningReclaimRids = new Set(
+                        reasoningBlankRidsFromRefs(foldDelta.reasoningBlankRefs),
+                    );
+                    for (const u of foldDelta.updated) {
+                        if (u.message.contentType !== "reasoning") continue;
+                        const rid =
+                            typeof u.message.ledgerSeq === "number"
+                                ? u.message.ledgerSeq
+                                : Number(/^r(\d+)$/.exec(u.id)?.[1]);
+                        if (Number.isInteger(rid)) reasoningReclaimRids.add(rid);
+                    }
                     // #9232: the booking lands the delta through the gated
                     // append — the armed U-gate (accepted bytes frozen except
                     // provenance-exempt U) runs UNCHANGED; the view-level
@@ -2893,13 +2915,14 @@ export async function handlePluginTool(
                         // exemption machinery stays for the latch's provenance
                         // contract.)
                         truncatedRids: egressTruncationRids(session.state),
-                        // #9176: the kernel's reasoning-blank node declared
-                        // which reasoning rows it blanked at fold time
-                        // (refs -> rids); the armed U-gate exempts exactly
-                        // those rows' U (fold reclaim provenance), so the
-                        // reclaimed reasoning's bytes change doesn't trip the
-                        // freeze.
-                        reasoningBlankRids: reasoningBlankRidsFromRefs(foldDelta.reasoningBlankRefs),
+                        // #9176 + #9362: the kernel's reasoning-blank node
+                        // declared which reasoning rows it blanked at fold time,
+                        // PLUS every reasoning rid the delta carries (the fold
+                        // re-render's reclaim). The armed U-gate exempts exactly
+                        // those rows' U (fold reclaim provenance), so a reclaimed
+                        // reasoning's bytes change doesn't trip the freeze — and
+                        // the D-retirement + carrier land instead of leaking.
+                        reasoningBlankRids: reasoningReclaimRids,
                     });
                     // #9004: persist the booked carrier rid onto the block so the
                     // kernel stamps it as ledgerSeq on every re-render — the record
