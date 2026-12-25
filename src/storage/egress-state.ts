@@ -1339,6 +1339,94 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
     }
 }
 
+
+/** #9302 fork standardization: convert a stored egress_flow row back into the
+ *  op that produced it (the inverse of writeFlowOps). I: the payload carries
+ *  {after,tokens,type,role,ts,sysIn?} and the row columns carry rid/msgid/
+ *  part_num/type/direction/bytes. U: the payload carries {role,sysIn?} and
+ *  bytes is the new content (no msgid — #9013, the rid is the sole address).
+ *  D: the payload carries {start,end} (the retired rid range). */
+function flowRowToOp(row: {
+    row_type: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    part_num: number | null;
+    type: string | null;
+    direction: string | null;
+    payload: string;
+    bytes: string | null;
+}): EgressOp {
+    const payload = JSON.parse(row.payload) as Record<string, unknown>;
+    if (row.row_type === "I") {
+        return {
+            type: "I",
+            msgid: row.msgid as string,
+            rid: row.rid as number,
+            after: (payload["after"] as number | null) ?? null,
+            tokens: Number(payload["tokens"]) || 0,
+            typeTag: row.type as string,
+            bytes: row.bytes as string,
+            role: payload["role"] as string | undefined,
+            partNum: row.part_num ?? undefined,
+            ts: payload["ts"] as number | undefined,
+            sysIn: payload["sysIn"] as string | undefined,
+            direction: row.direction === "res" ? "res" : "req",
+        };
+    }
+    if (row.row_type === "U") {
+        return {
+            type: "U",
+            rid: row.rid as number,
+            bytes: row.bytes as string,
+            role: payload["role"] as string | undefined,
+            sysIn: payload["sysIn"] as string | undefined,
+        };
+    }
+    return { type: "D", start: Number(payload["start"]), end: Number(payload["end"]) };
+}
+
+/** #9302 fork standardization: regenerate a session's materialized egress_state
+ *  by replaying its egress_flow from empty. The state table is a LIVE SNAPSHOT
+ *  of the flow (single source of truth, 7773) — it is never copied or cut
+ *  independently of the flow. A fork's point-cut copies the parent's flow
+ *  prefix (a contiguous op_seq range, so every I anchor resolves) and then
+ *  calls this to rebuild the child's state by I/U/D replay, so the child's
+ *  state is by construction a faithful projection of the child's flow: the
+ *  serving read (egressStateView) and the twin invariant (state.op_seq ==
+ *  MAX(flow I/U op_seq per rid)) both hold without any special-casing.
+ *
+ *  For a fork the caller has REBUILT the child's flow first (one fresh I op per
+ *  prefix row in view order, op_seq reissued dense 1..N via ROW_NUMBER), so the
+ *  flow it replays here is already a clean, contiguous, view-ordered log — every
+ *  I anchor resolves (each row's `after` is the previous row's rid, re-anchored
+ *  by the fork's LAG). Applying the ops with firstOpSeq=1 lands each state row
+ *  the op_seq of the I/U op that last wrote it. The caller must have cleared the
+ *  child's egress_state first (the fork DELETEs it); this builds it from nothing. */
+export function rebuildEgressStateFromFlow(db: SqliteDatabase, sessionId: string, nowMs: number): void {
+    const rows = db
+        .prepare(
+            `SELECT op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes
+               FROM egress_flow
+              WHERE session_id = ?
+              ORDER BY op_seq ASC`,
+        )
+        .all(sessionId) as {
+        row_type: "I" | "D" | "U";
+        rid: number | null;
+        msgid: string | null;
+        part_num: number | null;
+        type: string | null;
+        direction: string | null;
+        payload: string;
+        bytes: string | null;
+    }[];
+    if (rows.length === 0) return;
+    const ops: EgressOp[] = rows.map(flowRowToOp);
+    // applyOpsToState applies the ops straight to egress_state (its `stamped`
+    // argument is unused by the function — it applies, it does not read back).
+    applyOpsToState(db, sessionId, ops, [], 1, nowMs);
+}
+
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that
  *   1. reads the log's cursors,
  *   2. refuses the batch when the log moved since the caller read its

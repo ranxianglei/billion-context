@@ -1539,10 +1539,10 @@ export class MysqlBackend implements StorageBackend {
     }
 
     /** #4316 PR3/3 — MySQL twin of UnifiedStore.cloneSessionRows.
-     *  #9302: `_forkCount` is accepted for interface symmetry but IGNORED — the
+     *  #9302: `_forkPrefixRids` is accepted for interface symmetry but IGNORED — the
      *  egress tables are SQLite-only, so the MySQL backend has no egress ledger
      *  to cut at the fork point; the unified leg is a full copy on both backends. */
-    async cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, _forkCount?: number | null): Promise<boolean> {
+    async cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, _forkPrefixRids?: number[] | null): Promise<boolean> {
         if (initial && initial.session.sessionId !== childId) throw new Error("cloneSessionRows: initial session does not match child");
         if (parentId === childId) throw new Error("cloneSessionRows: conflicting fork lineage (child equals parent)");
         const conn = await this.pool.getConnection();
