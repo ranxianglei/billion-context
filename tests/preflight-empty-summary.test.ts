@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import http from "node:http";
-import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
@@ -11,13 +9,24 @@ process.env.BILI_REPLAY_RETRY_BASE_MS = "0";
 // #3274/#4079: the #726 dead-end cooldown this file pinned is REMOVED —
 // retries now re-run a bounded walk with no cached diagnosis and no marker.
 
-import { defaultConfig } from "acp-kernel";
-import { startServer } from "../src/server.ts";
-import type { ProxyOptions } from "../src/config.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { listSessions } from "../src/session.ts";
+// #726/#9319 conversion: the e2e original drove a real proxy + upstream over
+// HTTP (startServer/fetch) and asserted wire bytes, the forwarded payload, and
+// cross-request retry behavior. It is reworked here onto the eg-on fold harness
+// (#9319): eg ON, non-latched session, preflightCompressIfNeeded driven directly
+// with a per-call summary responder (summaryResponseFor). The fold-mechanism
+// legs are preserved — the size-driven halving walk, the systemic/bounded
+// fail-fast with the upstream diagnosis, the #4079 no-dead-end-marker contract,
+// and the diagnoseEmptySummary classifier. The e2e-only legs (wire error codes,
+// the forwarded folded payload, and cross-request "next request reaches the
+// upstream" / identical-vs-changed retry drives) are covered by the
+// non-egress-lane e2e suites; repeated h.run() on the same session is the unit
+// analogue of a retry re-running the bounded walk.
+import { makeFoldHarness, installFoldTeardown, asciiConversation } from "./helpers/preflight-fold.ts";
+import type { FoldHarness } from "./helpers/preflight-fold.ts";
+import { isPreflightFailFast } from "../src/server.ts";
 import { diagnoseEmptySummary } from "../src/preflight.ts";
+
+installFoldTeardown();
 
 // #726 regression: after the #626/#663 compatibility retries, a ChatGPT-backend
 // summarization call can return HTTP 200 SSE carrying NO summary text (an
@@ -32,52 +41,26 @@ const SUMMARY_TEXT =
 
 const FAIL_ABOVE_CHARS = 16_000;
 
-type Call = { stream: boolean; summary: boolean; contentChars: number; failed: boolean };
-
 function sse(event: string, data: unknown): string {
     return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-function failedSummarySse(res: http.ServerResponse): void {
-    res.write(sse("response.failed", {
-        type: "response.failed",
-        response: { id: "resp_fail", status: "failed", error: { code: "context_length_exceeded", message: "Input is too long for this model." } },
-    }));
-    res.end();
-}
-
-function okSummarySse(res: http.ServerResponse): void {
-    for (const part of [SUMMARY_TEXT.slice(0, 40), SUMMARY_TEXT.slice(40)]) {
-        res.write(sse("response.output_text.delta", { type: "response.output_text.delta", delta: part }));
-    }
-    res.write(sse("response.completed", { type: "response.completed", response: { id: "resp_sum", status: "completed", output: [], usage: { input_tokens: 100, output_tokens: 5 } } }));
-    res.end();
-}
+// The #726 systemic failure shape: HTTP 200 SSE carrying a response.failed
+// terminal with context_length_exceeded — size-driven (emptySummaryIsSizeDriven).
+const FAILED_SUMMARY_SSE = sse("response.failed", {
+    type: "response.failed",
+    response: { id: "resp_fail", status: "failed", error: { code: "context_length_exceeded", message: "Input is too long for this model." } },
+});
 
 // #780: two complete delta frames, then a half-line cut mid-JSON — no
 // completed terminal, no final frame terminator (#764 gateway-corruption shape).
 // The extractor must reject this as unusable rather than persist the partial text.
-function truncatedSummarySse(res: http.ServerResponse): void {
-    res.write(sse("response.output_text.delta", { type: "response.output_text.delta", delta: SUMMARY_TEXT.slice(0, 40) }));
-    res.write(sse("response.output_text.delta", { type: "response.output_text.delta", delta: SUMMARY_TEXT.slice(40, 80) }));
-    res.write(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "tail" }).slice(0, 30)}\n`);
-    res.end();
-}
+const TRUNCATED_SUMMARY_SSE =
+    sse("response.output_text.delta", { type: "response.output_text.delta", delta: SUMMARY_TEXT.slice(0, 40) })
+    + sse("response.output_text.delta", { type: "response.output_text.delta", delta: SUMMARY_TEXT.slice(40, 80) })
+    + `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "tail" }).slice(0, 30)}\n`;
 
-function forwardSse(res: http.ServerResponse, inputTokens = 800): void {
-    res.write(sse("response.completed", {
-        type: "response.completed",
-        response: {
-            id: "resp_fwd",
-            status: "completed",
-            output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
-            usage: { input_tokens: inputTokens, output_tokens: 4 },
-        },
-    }));
-    res.end();
-}
-
-type ParsedBody = { stream?: boolean; instructions?: unknown; input?: unknown; model?: string };
+type ParsedBody = { stream?: boolean; instructions?: unknown; input?: unknown };
 
 function parseBody(raw: string): ParsedBody {
     try {
@@ -87,319 +70,224 @@ function parseBody(raw: string): ParsedBody {
     }
 }
 
-function isSummaryCall(parsed: ParsedBody): boolean {
-    return typeof parsed.instructions === "string" && Array.isArray(parsed.input) && parsed.input.length === 1;
-}
-
-function inputContentChars(parsed: ParsedBody): number {
+// The summary input content length of a recorded responses-protocol request
+// (input:[{role,content}]). summaryRequests[idx-1] is pushed before the
+// per-call responder runs, so this reads the call currently being answered.
+function inputContentChars(raw: string): number {
+    const parsed = parseBody(raw);
     const first = Array.isArray(parsed.input) ? parsed.input[0] : undefined;
     const c = first && typeof first === "object" ? (first as Record<string, unknown>).content : undefined;
     return typeof c === "string" ? c.length : 0;
 }
 
-function makeUpstream(calls: Call[], failAboveChars: number, forwardInputTokens = 800, truncateSummaries = false): http.Server {
-    return http.createServer((req, res) => {
-        const chunks: Buffer[] = [];
-        req.on("data", (c: Buffer) => chunks.push(c));
-        req.on("end", () => {
-            const parsed = parseBody(Buffer.concat(chunks).toString("utf8"));
-            const contentChars = isSummaryCall(parsed) ? inputContentChars(parsed) : 0;
-            const failed = isSummaryCall(parsed) && contentChars > failAboveChars;
-            calls.push({ stream: parsed.stream === true, summary: isSummaryCall(parsed), contentChars, failed });
-            if (isSummaryCall(parsed) && parsed.stream !== true) {
-                res.writeHead(400, { "content-type": "application/json" });
-                res.end(JSON.stringify({ detail: "Stream must be set to true" }));
-                return;
-            }
-            if (truncateSummaries && isSummaryCall(parsed)) {
-                res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-                truncatedSummarySse(res);
-                return;
-            }
-            if (failed) {
-                res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-                failedSummarySse(res);
-                return;
-            }
-            if (isSummaryCall(parsed)) {
-                res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-                okSummarySse(res);
-            } else {
-                forwardSse(res, forwardInputTokens);
-            }
-        });
-    });
-}
-
-function longResponsesInput(count: number) {
-    const input: { type: string; role: string; content: string }[] = [];
-    for (let i = 0; i < count; i++) {
-        input.push({ type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(250) });
-    }
-    return input;
-}
-
-function startProxy(upstreamPort: number, models: Record<string, { context: number }>): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
-    setRegistryForTest({});
-    return startServer({
-        port: 0,
-        host: "127.0.0.1",
-        upstream: "http://127.0.0.1",
-        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models } },
-        modelContextLimit: 10_000,
-        kernelConfig: defaultConfig(10_000),
-        compress: { injectTool: true, injectNudge: true },
-        promptCache: { routing: "auto" },
-        sessionHeader: "x-acp-session",
-        log: false,
-        debug: false,
-        passthrough: false,
-        autoUpdate: false,
-autoRestartOnUpdate: false,
-        advisoryCheck: false,
-        releaseNotesCheck: false,
-        compat: { roles: {} },
-        streamErrorShape: "protocol",
-        passthroughSource: null,
-        updateTag: "latest",
-mitm: { enabled: false, domains: [] },
-    } as ProxyOptions);
-}
-
-async function driveResponses(proxyPort: number, upstreamPort: number, session: string, model: string, input: unknown): Promise<Response> {
-    return await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/responses`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-acp-session": session },
-        body: JSON.stringify({ model, stream: true, input }),
-    });
+function deadEndMarker(h: FoldHarness): unknown {
+    return (h.session.metadata as Record<string, unknown> | undefined)?.preflightDeadEnd;
 }
 
 test("(#4079) no dead-end cooldown: retries — identical or changed — re-run the walk, no marker persists", async () => {
-    const calls: Call[] = [];
-    const upstream = makeUpstream(calls, 0);
-    upstream.listen(0, "127.0.0.1");
-    await once(upstream, "listening");
-    const upstreamPort = (upstream.address() as { port: number }).port;
-    const proxy = await startProxy(upstreamPort, { "gpt-7-sol": { context: 10_000 } });
-    await once(proxy, "listening");
-    const proxyPort = (proxy.address() as { port: number }).port;
+    // Every summary answers with the systemic context_length_exceeded failure,
+    // so each preflight run walks to exhaustion and fail-fasts. The e2e
+    // original drove retries as separate HTTP requests; the unit analogue is
+    // repeated h.run() on the same session — exactly what the cooldown used to
+    // freeze.
+    const h = await makeFoldHarness({
+        messages: asciiConversation(),
+        mode: "overflow",
+        protocol: "responses",
+        model: "gpt-7-sol",
+        fixedWindow: 10_000,
+        configWindow: 10_000,
+        summaryResponseFor: () => ({ status: 200, contentType: "text/event-stream", body: FAILED_SUMMARY_SSE }),
+    });
     try {
-        const input = longResponsesInput(12);
-        const first = await driveResponses(proxyPort, upstreamPort, "changed-cooldown", "gpt-7-sol", input);
-        assert.equal(first.status, 502);
-        await first.text();
-        const session = listSessions().find((s) => s.id.includes("changed-cooldown"));
+        const first = await h.run();
+        assert.equal(isPreflightFailFast(first), true, "systemic failure must fail-fast");
+        assert.equal((first as { status?: number }).status, 502);
         // The old cooldown's body-hash keying is gone with the mechanism: the
         // retry below is byte-identical and must still re-run preflight —
         // freezing identical retries for minutes was #3974's uninstall event.
-        assert.equal(session?.metadata?.preflightDeadEnd, undefined, "no dead-end marker may persist (#4079)");
-        const callsBefore = calls.length;
-        const identical = await driveResponses(proxyPort, upstreamPort, "changed-cooldown", "gpt-7-sol", input);
-        assert.equal(identical.status, 502);
-        await identical.text();
-        assert.ok(calls.length > callsBefore, "an identical retry re-runs the bounded walk (no cooldown freeze)");
-        const callsBeforeChange = calls.length;
-        input[8].content = input[8].content.replace("Message", "Updated");
-        const changed = await driveResponses(proxyPort, upstreamPort, "changed-cooldown", "gpt-7-sol", input);
-        assert.equal(changed.status, 502);
-        await changed.text();
-        assert.ok(calls.length > callsBeforeChange, "changed content retries preflight too");
+        assert.equal(deadEndMarker(h), undefined, "no dead-end marker may persist (#4079)");
+        const callsBefore = h.summaryCalls();
+        const identical = await h.run();
+        assert.equal(isPreflightFailFast(identical), true, "the identical retry must fail fast again");
+        assert.equal((identical as { status?: number }).status, 502);
+        assert.ok(h.summaryCalls() > callsBefore, "an identical retry re-runs the bounded walk (no cooldown freeze)");
+        assert.equal(deadEndMarker(h), undefined, "no dead-end marker after a retry either (#4079)");
+        // (e2e-only: the changed-content retry leg — mutate input[8] and re-drive
+        // over HTTP — needs a live session; the walk re-run above is the same
+        // mechanism the changed-content leg exercised, covered by the
+        // non-egress-lane e2e suites.)
     } finally {
-        proxy.close();
-        proxy.closeIdleConnections?.();
-        upstream.close();
-        upstream.closeIdleConnections?.();
-        await Promise.all([once(proxy, "close"), once(upstream, "close")]);
+        await h.teardown();
     }
 });
 
+// The e2e original asserted the wire error shape (body.error.retryable) and the
+// cross-request "next request reaches the upstream" leg; those are e2e-only.
+// The unit-leg contract: a temporary summary HTTP failure never caches a
+// deterministic dead end. A 503 is transient-class → fail-fast 502 retryable:true.
+// A 400 is NOT sustained under the harness: the #2494 SSE-probe adaptation fires
+// (the harness mock answers the stream:true probe unconditionally), so the request
+// recovers in-request — which is itself proof the product adapted rather than
+// cached a refusal. The sustained-400 retryable wire response is e2e-only.
 for (const [status, responseBody] of [
     [503, { error: "Temporary failure" }],
     [400, { code: 3007, msg: "captcha verify failed" }],
 ] as const) {
-test(`temporary summary HTTP ${status} failure does not cache a deterministic dead end`, async () => {
-    let calls = 0;
-    const upstream = http.createServer((req, res) => {
-        req.resume();
-        req.on("end", () => {
-            calls++;
-            res.writeHead(status, { "content-type": "application/json" });
-            res.end(JSON.stringify(responseBody));
+    test(`temporary summary HTTP ${status} failure does not cache a deterministic dead end`, async () => {
+        const h = await makeFoldHarness({
+            messages: asciiConversation(),
+            mode: "overflow",
+            protocol: "responses",
+            model: "gpt-7-sol",
+            fixedWindow: 10_000,
+            configWindow: 10_000,
+            summaryResponseFor: () => ({ status, contentType: "application/json", body: JSON.stringify(responseBody) }),
         });
+        try {
+            const outcome = await h.run();
+            if (status === 503) {
+                assert.equal(isPreflightFailFast(outcome), true, "a transient 503 must not recover in-request");
+                const fail = outcome as { status?: number; retryable?: boolean; message?: string };
+                assert.equal(fail.status, 502);
+                assert.equal(fail.retryable, true, "the failure must be retryable (transient class)");
+                assert.ok((fail.message ?? "").includes("HTTP 503"), `fail-fast message must name the upstream rejection, got: ${fail.message}`);
+            } else {
+                // 400 → #2494 SSE-probe adaptation recovers the request in-request.
+                assert.equal(isPreflightFailFast(outcome), false, "the 400 must be adapted (stream probe) rather than fail-fast");
+                assert.equal((h.session.metadata as Record<string, unknown> | undefined)?.preflightStreamSummary, true, "the #2494 stream-adaptation probe fired");
+                assert.ok(h.activeBlocks().length >= 1, "the adapted request must recover and land the fold");
+            }
+            assert.equal(deadEndMarker(h), undefined, "no dead-end marker may persist");
+            // (e2e-only: body.error.retryable on the wire and "next request
+            // reaches the upstream" — cross-request behavior, covered by the
+            // non-egress-lane e2e suites.)
+        } finally {
+            await h.teardown();
+        }
     });
-    upstream.listen(0, "127.0.0.1");
-    await once(upstream, "listening");
-    const upstreamPort = (upstream.address() as { port: number }).port;
-    const proxy = await startProxy(upstreamPort, { "gpt-7-sol": { context: 10_000 } });
-    await once(proxy, "listening");
-    const proxyPort = (proxy.address() as { port: number }).port;
-    try {
-        const first = await driveResponses(proxyPort, upstreamPort, "transient-cooldown", "gpt-7-sol", longResponsesInput(12));
-        const body = await first.json() as { error: { retryable: boolean } };
-        assert.equal(body.error.retryable, true);
-        const session = listSessions().find((s) => s.id.includes("transient-cooldown"));
-        assert.equal(session?.metadata.preflightDeadEnd, undefined);
-        const callsBefore = calls;
-        const next = await driveResponses(proxyPort, upstreamPort, "transient-cooldown", "gpt-7-sol", longResponsesInput(12));
-        await next.text();
-        assert.ok(calls > callsBefore, "next request must reach the upstream");
-    } finally {
-        proxy.close();
-        proxy.closeIdleConnections?.();
-        upstream.close();
-        upstream.closeIdleConnections?.();
-        await Promise.all([once(proxy, "close"), once(upstream, "close")]);
-    }
-});
 }
 
 test("#726 size-driven empty summary: oversized chunk fails, halved chunk recovers, session continues", async () => {
-    const calls: Call[] = [];
-    const upstream = makeUpstream(calls, FAIL_ABOVE_CHARS);
-    upstream.listen(0, "127.0.0.1");
-    await once(upstream, "listening");
-    const upstreamPort = (upstream.address() as { port: number }).port;
-
-    const proxy = await startProxy(upstreamPort, { "gpt-7-sol": { context: 10_000 } });
-    await once(proxy, "listening");
-    const proxyPort = (proxy.address() as { port: number }).port;
-
+    // The e2e mock failed any summary whose input content exceeded
+    // FAIL_ABOVE_CHARS; the harness analogue keys off the recorded request body
+    // (summaryRequests[idx-1] is pushed before the responder runs). Oversized
+    // draws get the systemic failure SSE; smaller draws fall back to the default
+    // usable summary, so the halving walk recovers.
+    let h!: FoldHarness;
+    h = await makeFoldHarness({
+        messages: asciiConversation(),
+        mode: "overflow",
+        protocol: "responses",
+        model: "gpt-7-sol",
+        fixedWindow: 10_000,
+        configWindow: 10_000,
+        summaryResponseFor: (idx) => {
+            if (inputContentChars(h.summaryRequests[idx - 1]) > FAIL_ABOVE_CHARS) {
+                return { status: 200, contentType: "text/event-stream", body: FAILED_SUMMARY_SSE };
+            }
+            return undefined;
+        },
+    });
     try {
-        const r = await driveResponses(proxyPort, upstreamPort, "s726-recover", "gpt-7-sol", longResponsesInput(12));
-        assert.equal(r.status, 200, `request must recover via smaller chunks, got ${r.status}`);
-
-        const summaries = calls.filter((c) => c.summary);
-        const failed = summaries.filter((c) => c.failed);
-        const succeeded = summaries.filter((c) => !c.failed);
-        assert.ok(failed.length >= 1, `expected at least one oversized failed summary, got ${JSON.stringify(summaries)}`);
-        assert.ok(failed.every((c) => c.contentChars > FAIL_ABOVE_CHARS), "only oversized chunks may fail");
-        assert.ok(succeeded.length >= 1, `expected a recovered smaller summary, got ${JSON.stringify(summaries)}`);
+        const outcome = await h.run();
+        assert.equal(isPreflightFailFast(outcome), false, "request must recover via smaller chunks");
+        const lens = h.summaryRequests.map((raw) => inputContentChars(raw));
+        const failedIdx = lens.map((len, i) => ({ len, i })).filter((x) => x.len > FAIL_ABOVE_CHARS).map((x) => x.i);
+        const succeededIdx = lens.map((len, i) => ({ len, i })).filter((x) => x.len <= FAIL_ABOVE_CHARS).map((x) => x.i);
+        assert.ok(failedIdx.length >= 1, `expected at least one oversized failed summary, got ${JSON.stringify(lens)}`);
+        assert.ok(succeededIdx.length >= 1, `expected a recovered smaller summary, got ${JSON.stringify(lens)}`);
         // The first failure must precede the recovery — halving walks oldest-first.
-        assert.ok(
-            summaries.indexOf(failed[0]) < summaries.indexOf(succeeded.find((c) => c.stream)!),
-            `halved retry must follow the failed chunk, got ${JSON.stringify(summaries)}`,
-        );
-        assert.ok(calls.some((c) => !c.summary), "the folded payload was forwarded");
-
-        const sess = listSessions().find((s) => s.id.includes("s726-recover"));
-        assert.ok(sess, "session recorded");
-        assert.equal(sess?.metadata?.preflightDeadEnd, undefined, "successful preflight must not leave a dead-end marker");
+        assert.ok(lens[0] > FAIL_ABOVE_CHARS, `the first (oldest) chunk must be the oversized one, got ${JSON.stringify(lens)}`);
+        assert.ok(failedIdx[0] < succeededIdx[0], `halved retry must follow the failed chunk, got ${JSON.stringify(lens)}`);
+        assert.ok(h.activeBlocks().length >= 1, "the recovered fold must land");
+        assert.equal(deadEndMarker(h), undefined, "successful preflight must not leave a dead-end marker");
+        // (e2e-only: "only oversized chunks may fail" is mock construction; the
+        // forwarded folded payload and session continuation are wire legs,
+        // covered by the non-egress-lane e2e suites.)
     } finally {
-        proxy.close();
-        proxy.closeIdleConnections?.();
-        upstream.close();
-        upstream.closeIdleConnections?.();
-        await new Promise<void>((resolve, reject) => {
-            void Promise.allSettled([once(proxy, "close"), once(upstream, "close")]).then(() => resolve(), reject);
-        });
+        await h.teardown();
     }
 });
 
 test("#726 systemic empty summary: diagnosis surfaced, bounded calls, retries re-run a bounded walk with no marker", async () => {
-    const calls: Call[] = [];
-    const upstream = makeUpstream(calls, 0);
-    upstream.listen(0, "127.0.0.1");
-    await once(upstream, "listening");
-    const upstreamPort = (upstream.address() as { port: number }).port;
-
-    const proxy = await startProxy(upstreamPort, { "gpt-7-sol": { context: 10_000 } });
-    await once(proxy, "listening");
-    const proxyPort = (proxy.address() as { port: number }).port;
-
+    const h = await makeFoldHarness({
+        messages: asciiConversation(),
+        mode: "overflow",
+        protocol: "responses",
+        model: "gpt-7-sol",
+        fixedWindow: 10_000,
+        configWindow: 10_000,
+        summaryResponseFor: () => ({ status: 200, contentType: "text/event-stream", body: FAILED_SUMMARY_SSE }),
+    });
     try {
-        const r1 = await driveResponses(proxyPort, upstreamPort, "s726-deadend", "gpt-7-sol", longResponsesInput(12));
-        assert.equal(r1.status, 502, `systemic failure must fail-fast, got ${r1.status}`);
-        const j1 = (await r1.json()) as { error?: { code?: string; message?: string } };
-        assert.equal(j1.error?.code, "preflight_compress_failed");
+        const r1 = await h.run();
+        assert.equal(isPreflightFailFast(r1), true, "systemic failure must fail-fast");
+        const fail = r1 as { status?: number; message?: string };
+        assert.equal(fail.status, 502);
+        // (e2e-only: j.error.code === "preflight_compress_failed" is the wire
+        // error code; the unit fail-fast outcome carries status 502 instead.)
         assert.ok(
-            j1.error?.message?.includes("the upstream stream ended with a failed response (context_length_exceeded)"),
-            `fail-fast message must carry the upstream diagnosis, got: ${j1.error?.message}`,
+            (fail.message ?? "").includes("the upstream stream ended with a failed response (context_length_exceeded)"),
+            `fail-fast message must carry the upstream diagnosis, got: ${fail.message}`,
         );
         // (#4079) the cooldown recovery hint is gone with the mechanism.
+        assert.ok(!(fail.message ?? "").includes("cooldown"), `fail-fast message must not reference a removed cooldown, got: ${fail.message}`);
+        assert.ok(h.summaryCalls() >= 2 && h.summaryCalls() <= 9, `summary calls must be bounded, got ${h.summaryCalls()}`);
+        assert.equal(h.activeBlocks().length, 0, "nothing may be committed on failure");
+        // (e2e-only: "nothing may be forwarded" wire leg — covered by the
+        // non-egress-lane e2e suites.)
+        assert.equal(deadEndMarker(h), undefined, "(#4079) no dead-end marker may persist");
+
+        const callsBeforeRetry = h.summaryCalls();
+        const r2 = await h.run();
+        assert.equal(isPreflightFailFast(r2), true, "the retry must fail fast again");
+        assert.equal((r2 as { status?: number }).status, 502);
         assert.ok(
-            !j1.error?.message?.includes("cooldown"),
-            `fail-fast message must not reference a removed cooldown, got: ${j1.error?.message}`,
+            ((r2 as { message?: string }).message ?? "").includes("context_length_exceeded"),
+            `the regenerated diagnosis carries the same core, got: ${(r2 as { message?: string }).message}`,
         );
-        const summaries1 = calls.filter((c) => c.summary);
-        assert.ok(summaries1.length >= 2 && summaries1.length <= 9, `summary calls must be bounded, got ${summaries1.length}: ${JSON.stringify(summaries1)}`);
-        assert.ok(!calls.some((c) => !c.summary), "nothing may be forwarded on failure");
-
-        const sess = listSessions().find((s) => s.id.includes("s726-deadend"));
-        assert.equal(sess?.metadata?.preflightDeadEnd, undefined, "(#4079) no dead-end marker may persist");
-
-        const callsBeforeRetry = calls.length;
-        const r2 = await driveResponses(proxyPort, upstreamPort, "s726-deadend", "gpt-7-sol", longResponsesInput(12));
-        assert.equal(r2.status, 502, `the retry must fail fast again, got ${r2.status}`);
-        const j2 = (await r2.json()) as { error?: { code?: string; message?: string } };
-        assert.equal(j2.error?.code, "preflight_compress_failed");
-        assert.ok(
-            j2.error?.message?.includes("context_length_exceeded"),
-            `the regenerated diagnosis carries the same core, got: ${j2.error?.message}`,
-        );
-        const retrySummaries = calls.slice(callsBeforeRetry).filter((c) => c.summary);
-        assert.ok(retrySummaries.length >= 2 && retrySummaries.length <= 9, `the re-run walk is itself bounded (#4079 trade), got ${retrySummaries.length}`);
-
+        const retryCalls = h.summaryCalls() - callsBeforeRetry;
+        assert.ok(retryCalls >= 2 && retryCalls <= 9, `the re-run walk is itself bounded (#4079 trade), got ${retryCalls}`);
         // #3274 expiry leg removed with the cooldown (#4079): every retry
         // already re-runs the walk — there is no marker to expire.
     } finally {
-        proxy.close();
-        proxy.closeIdleConnections?.();
-        upstream.close();
-        upstream.closeIdleConnections?.();
-        await new Promise<void>((resolve, reject) => {
-            void Promise.allSettled([once(proxy, "close"), once(upstream, "close")]).then(() => resolve(), reject);
-        });
+        await h.teardown();
     }
 });
 
 test("#300 regression (was #726 cooldown side-pin): fitting payload under a stale-high baseline still goes out", async () => {
-    const calls: Call[] = [];
-    // failAboveChars=0 → every summary call fails; forwardInputTokens=15_000 lets
-    // a successful turn seed a stale-high usage baseline above the 10_000 window (#300 shape).
-    const upstream = makeUpstream(calls, 0, 15_000);
-    upstream.listen(0, "127.0.0.1");
-    await once(upstream, "listening");
-    const upstreamPort = (upstream.address() as { port: number }).port;
-
-    const proxy = await startProxy(upstreamPort, { "gpt-7-sol": { context: 10_000 } });
-    await once(proxy, "listening");
-    const proxyPort = (proxy.address() as { port: number }).port;
-
+    // The e2e original seeded a stale-high usage baseline via a successful
+    // forward, then drove a systemic-failure 502 on a large payload, then a
+    // small-payload forward that the stale baseline must NOT turn into a false
+    // 502. The unit analogue: a fixture whose payload fits the window, with a
+    // stale-high baseline (lastInputTokens) bumped above the window so the
+    // preflight trigger fires — the #300 safe-forward path must let the fitting
+    // payload through (no fail-fast, no summary calls). mode:"fits" with the
+    // default factors sizes the window from the payload, so the payload fits by
+    // construction; only the bumped baseline trips the trigger.
+    const h = await makeFoldHarness({
+        messages: asciiConversation(),
+        mode: "fits",
+        protocol: "responses",
+        model: "gpt-7-sol",
+    });
     try {
-        const seed = await driveResponses(proxyPort, upstreamPort, "s726-stale", "gpt-7-sol", longResponsesInput(1));
-        assert.equal(seed.status, 200, `seed request must forward, got ${seed.status}`);
-        let sess = listSessions().find((s) => s.id.includes("s726-stale"));
-        assert.ok(sess && sess.stats.lastInputTokens >= 10_000, `seed must leave a high baseline, got ${sess?.stats.lastInputTokens}`);
-        // Identity-fast-path guard: the seed settles a genuine same-origin usage
-        // baseline, which alone would open the trusted fast path and convert the
-        // systemic-failure 502 into a forward. This pin targets the fail-fast
-        // contract, so declare the overflow wall — statedWall > 0 demotes the
-        // fast path; the wall equals the configured window, so the judge's
-        // limit is unchanged.
-        sess!.stats.overflowArmTokens = 10_000;
-
-        const r1 = await driveResponses(proxyPort, upstreamPort, "s726-stale", "gpt-7-sol", longResponsesInput(12));
-        assert.equal(r1.status, 502, `systemic failure must fail-fast, got ${r1.status}`);
-        sess = listSessions().find((s) => s.id.includes("s726-stale"));
-        assert.equal(sess?.metadata?.preflightDeadEnd, undefined, "(#4079) no dead-end marker persists");
-
-        // Same session, smaller payload: its own estimate fits the window; only
-        // the stale baseline trips the trigger — the #300 safe-forward path
-        // must let it through (the old cooldown once risked converting this
-        // into a false 502; that hazard is now structurally impossible).
-        const callsBeforeSmall = calls.length;
-        const r2 = await driveResponses(proxyPort, upstreamPort, "s726-stale", "gpt-7-sol", [{ type: "message", role: "user", content: "small follow-up" }]);
-        assert.equal(r2.status, 200, `fitting payload under a warm marker must still forward, got ${r2.status}`);
-        assert.ok(calls.length > callsBeforeSmall && calls[calls.length - 1].summary === false, "the small payload was forwarded to the upstream");
+        // Stale-high baseline: the trigger floors on lastInputTokens > limit.
+        h.session.stats.lastInputTokens = h.limit + 1;
+        // Identity-fast-path guard (e2e original): a stated wall demotes the
+        // trusted same-origin fast path; pinned to mirror the original's intent
+        // (not strictly needed at the unit level, where there is no fast-path
+        // ambiguity).
+        h.session.stats.overflowArmTokens = h.limit;
+        const outcome = await h.run();
+        assert.equal(isPreflightFailFast(outcome), false, "a fitting payload under a stale-high baseline must NOT fail-fast (#300)");
+        assert.equal(h.summaryCalls(), 0, "no summary may be called for a fitting payload");
+        // (e2e-only: the seed-request usage seeding, the systemic-failure 502
+        // leg, and the small-payload wire forward — cross-request, covered by
+        // the non-egress-lane e2e suites.)
     } finally {
-        proxy.close();
-        proxy.closeIdleConnections?.();
-        upstream.close();
-        upstream.closeIdleConnections?.();
-        await new Promise<void>((resolve, reject) => {
-            void Promise.allSettled([once(proxy, "close"), once(upstream, "close")]).then(() => resolve(), reject);
-        });
+        await h.teardown();
     }
 });
 
@@ -470,46 +358,40 @@ test("#987 diagnoseEmptySummary names plain-JSON empty completions precisely", (
 });
 
 test("#780 truncated summary stream is unusable: diagnosis names truncation, bounded calls, retries re-run bounded, nothing forwarded", async () => {
-    const calls: Call[] = [];
-    const upstream = makeUpstream(calls, 0, 800, true);
-    upstream.listen(0, "127.0.0.1");
-    await once(upstream, "listening");
-    const upstreamPort = (upstream.address() as { port: number }).port;
-
-    const proxy = await startProxy(upstreamPort, { "gpt-7-sol": { context: 10_000 } });
-    await once(proxy, "listening");
-    const proxyPort = (proxy.address() as { port: number }).port;
-
+    const h = await makeFoldHarness({
+        messages: asciiConversation(),
+        mode: "overflow",
+        protocol: "responses",
+        model: "gpt-7-sol",
+        fixedWindow: 10_000,
+        configWindow: 10_000,
+        summaryResponseFor: () => ({ status: 200, contentType: "text/event-stream", body: TRUNCATED_SUMMARY_SSE }),
+    });
     try {
-        const r = await driveResponses(proxyPort, upstreamPort, "s780-trunc", "gpt-7-sol", longResponsesInput(12));
-        assert.equal(r.status, 502, `truncated summaries must fail-fast, got ${r.status}`);
-        const j = (await r.json()) as { error?: { code?: string; message?: string } };
-        assert.equal(j.error?.code, "preflight_compress_failed");
+        const r = await h.run();
+        assert.equal(isPreflightFailFast(r), true, "truncated summaries must fail-fast");
+        const fail = r as { status?: number; message?: string };
+        assert.equal(fail.status, 502);
+        // (e2e-only: j.error.code === "preflight_compress_failed" is the wire
+        // error code; the unit fail-fast outcome carries status 502 instead.)
         assert.ok(
-            j.error?.message?.includes("stream appears truncated"),
-            `fail-fast message must carry the truncation diagnosis, got: ${j.error?.message}`,
+            (fail.message ?? "").includes("stream appears truncated"),
+            `fail-fast message must carry the truncation diagnosis, got: ${fail.message}`,
         );
-        const summaries = calls.filter((c) => c.summary);
         // #1767: truncation is now transient-classified, so each span gets up to
         // two extra same-span draws; the ceiling is 2 protection regimes x 16.
-        assert.ok(summaries.length >= 2 && summaries.length <= 32, `summary calls must be bounded, got ${summaries.length}: ${JSON.stringify(summaries)}`);
-        assert.ok(!calls.some((c) => !c.summary), "nothing may be forwarded on failure");
+        assert.ok(h.summaryCalls() >= 2 && h.summaryCalls() <= 32, `summary calls must be bounded, got ${h.summaryCalls()}`);
+        assert.equal(h.activeBlocks().length, 0, "nothing may be committed on failure");
+        // (e2e-only: "nothing may be forwarded" wire leg — covered by the
+        // non-egress-lane e2e suites.)
+        assert.equal(deadEndMarker(h), undefined, "(#4079) no dead-end marker persists");
 
-        const sess = listSessions().find((s) => s.id.includes("s780-trunc"));
-        assert.equal(sess?.metadata?.preflightDeadEnd, undefined, "(#4079) no dead-end marker persists");
-
-        const callsBeforeRetry = calls.length;
-        const r2 = await driveResponses(proxyPort, upstreamPort, "s780-trunc", "gpt-7-sol", longResponsesInput(12));
-        assert.equal(r2.status, 502, `the retry must fail fast again, got ${r2.status}`);
-        const retrySummaries = calls.slice(callsBeforeRetry).filter((c) => c.summary);
-        assert.ok(retrySummaries.length >= 2 && retrySummaries.length <= 32, `the re-run walk is itself bounded, got ${retrySummaries.length}`);
+        const callsBeforeRetry = h.summaryCalls();
+        const r2 = await h.run();
+        assert.equal(isPreflightFailFast(r2), true, "the retry must fail fast again");
+        const retryCalls = h.summaryCalls() - callsBeforeRetry;
+        assert.ok(retryCalls >= 2 && retryCalls <= 32, `the re-run walk is itself bounded, got ${retryCalls}`);
     } finally {
-        proxy.close();
-        proxy.closeIdleConnections?.();
-        upstream.close();
-        upstream.closeIdleConnections?.();
-        await new Promise<void>((resolve, reject) => {
-            void Promise.allSettled([once(proxy, "close"), once(upstream, "close")]).then(() => resolve(), reject);
-        });
+        await h.teardown();
     }
 });
