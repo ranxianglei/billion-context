@@ -632,8 +632,9 @@ export async function tryForkAdoption(opts: {
         // byte-identity path cannot survive that. The fallback anchor (the
         // message before) covers the case where the primary anchor itself was
         // compacted away. Additive: a server that ignores these fields still
-        // gets the byte-identity fork. Both anchors are egress-plane only; a
-        // non-egress snapshot omits orderedRids/timestamps and sends nothing.
+        // gets the byte-identity fork. Both anchors are egress-plane only — on
+        // a non-egress snapshot orderedRids carries null holes (no ledgerSeq)
+        // that snapshotOf rejects, so no anchor is sent and the byte path runs.
         if (snapshot.orderedRids !== undefined && snapshot.timestamps !== undefined) {
             const anchorRid = snapshot.orderedRids[branchPoint - 1];
             const anchorRawId = snapshot.orderedMessages[branchPoint - 1]?.rawId;
@@ -641,7 +642,9 @@ export async function tryForkAdoption(opts: {
             if (typeof anchorRid === "number" && typeof anchorTs === "number") {
                 payload.forkPoint = { rid: anchorRid, timestamp: anchorTs };
             }
-            if (branchPoint >= 2) {
+            // The fallback anchor rides ONLY with a sent primary (the server
+            // drops an orphan forkPointPrevious); never emit previous alone.
+            if (payload.forkPoint !== undefined && branchPoint >= 2) {
                 const prevRid = snapshot.orderedRids[branchPoint - 2];
                 const prevRawId = snapshot.orderedMessages[branchPoint - 2]?.rawId;
                 const prevTs = prevRawId !== undefined ? snapshot.timestamps[prevRawId] : undefined;
@@ -663,14 +666,23 @@ export async function tryForkAdoption(opts: {
         }
         if (res.status === 201 || res.status === 200) {
             let replayed = false;
+            // #9355: the server's response carries the ACTUAL cut
+            // (branchPoint.messageCount = forkCount). When the fallback anchor
+            // was used the server cuts one message earlier than the client
+            // claimed; report the server's truth, not the claim, so the caller's
+            // branch point is exact.
+            let serverBranchPoint = branchPoint;
             try {
-                const parsed = await res.json() as { replayed?: unknown };
+                const parsed = await res.json() as { replayed?: unknown; branchPoint?: { messageCount?: unknown } };
                 replayed = parsed.replayed === true;
+                const sc = parsed.branchPoint?.messageCount;
+                if (typeof sc === "number" && sc >= 0) serverBranchPoint = sc;
             } catch {
                 replayed = false;
             }
-            opts.log?.(`fork child ${opts.childConversationId} adopted parent ${opts.parentConversationId} at branch point ${branchPoint} (${resolved.via}${resolved.cappedByBoundary ? ", boundary-capped" : ""})${replayed ? " (replayed)" : ""} (#2399/#5509)`);
-            return { outcome: "adopted", branchPoint, replayed };
+            if (serverBranchPoint !== branchPoint) opts.log?.(`fork child ${opts.childConversationId}: server cut at ${serverBranchPoint}, client claimed ${branchPoint} (fallback anchor, #9355)`);
+            opts.log?.(`fork child ${opts.childConversationId} adopted parent ${opts.parentConversationId} at branch point ${serverBranchPoint} (${resolved.via}${resolved.cappedByBoundary ? ", boundary-capped" : ""})${replayed ? " (replayed)" : ""} (#2399/#5509)`);
+            return { outcome: "adopted", branchPoint: serverBranchPoint, replayed };
         }
         const code = (await readBoundedErrorBody(res)).code;
         if (res.status === 409 && code === "PARENT_REVISION_CONFLICT" && attempt === 0) {

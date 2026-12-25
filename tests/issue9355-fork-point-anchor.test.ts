@@ -105,7 +105,7 @@ async function harness(logs: string[]) {
 const m = (role: "user" | "assistant", i: number) => ({ role, content: `message-${i} ${"x".repeat(32)}-${i}` });
 const HISTORY = [m("user", 1), m("assistant", 2), m("user", 3), m("assistant", 4), m("user", 5)];
 
-const bareText = (t: string | null): string => (t ?? "").replace(/^<acp[^>]*>m\d+<\/acp>\n?/, "");
+const bareText = (t: string | null): string => (t ?? "").replace(/\x3cacp[^>]*\x3em\d+\x3c\/acp>\n?/, "");
 
 async function settle(store: SessionStore, sid: string): Promise<void> {
     const race = (p: Promise<unknown>, ms: number) => Promise.race([p, new Promise((r) => setTimeout(() => r(false), ms))]);
@@ -134,6 +134,24 @@ async function snapshotFull(origin: string, convId: string): Promise<FullSnap> {
 async function postFork(origin: string, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
     const res = await fetch(`${origin}/__bili/plugin/fork`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     return { status: res.status, body: (await res.json().catch(() => ({}))) as Record<string, unknown> };
+}
+
+// Real client tool channel (POST /__bili/plugin/tool — what pi/ekko/dsh do):
+// fold a range of a session's own cells into a summary carrier. This is the
+// REAL compaction path: it retires the covered messages (a D-run in the egress
+// flow) and inserts a fresh summary row, shrinking the snapshot and shifting
+// every later message's position. #9355's anchor must survive exactly this.
+async function compressTool(origin: string, convId: string, startRef: string, endRef: string, summary: string): Promise<string> {
+    const res = await fetch(`${origin}/__bili/plugin/tool`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: convId, tool: "compress", args: { content: [{ startId: startRef, endId: endRef, summary }] } }),
+    });
+    const text = await res.text();
+    assert.equal(res.status, 200, `compress ${convId}: ${res.status} ${text.slice(0, 300)}`);
+    const body = JSON.parse(text) as { result?: string };
+    assert(typeof body.result === "string" && body.result.startsWith("[Compressed "), `compress receipt shape (${text.slice(0, 300)})`);
+    return body.result;
 }
 
 async function seedParent(base: string, convId: string): Promise<void> {
@@ -285,6 +303,109 @@ test("#9355-T5: legacy regression — no anchor, the byte-identity path still fo
         await settle(h.store, "c5");
         const childTexts = (await snapshotFull(h.origin, "c5")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts, [...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content], "the legacy child serves the prefix plus its new message");
+    } finally {
+        await h.close(h.store);
+        if (SAVED_PLANE === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = SAVED_PLANE;
+    }
+});
+
+test("#9355-T6: cross-compaction — a REAL fold between snapshot and fork shifts the view; the anchor still cuts at the rid's new position while the legacy byte path 409s", async () => {
+    const logs: string[] = [];
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "p6");
+        await settle(h.store, "p6");
+        const snap1 = await snapshotFull(h.origin, "p6");
+        assert.equal(snap1.orderedMessages.length, 5, "five-message parent");
+
+        // The client snapshots and picks a fork point at m4 (index 3): the
+        // prefix is [m1..m4] and the anchor is m4's rid + first-observed ts.
+        const prefix = snap1.orderedMessages.slice(0, 4);
+        const anchor = anchorAt(snap1, 3);
+        const startRef = snap1.orderedMessages[0]!.ref;
+        const endRef = snap1.orderedMessages[2]!.ref;
+        assert(startRef !== null && endRef !== null, "the parent's messages carry refs to fold");
+
+        // A REAL compaction fold retires m1..m3 (a D-run) and inserts a summary
+        // carrier, AFTER the client's snapshot but BEFORE the fork POST lands.
+        // The anchor's rid (m4) is never renumbered, so it SURVIVES — but its
+        // POSITION in the view shifts. This is the exact window #9355 closes.
+        await compressTool(h.origin, "p6", startRef, endRef,
+            "T6 cross-compaction fold: the earliest messages m1 through m3 are retired into this summary so the fork point must be re-resolved against the shifted view rather than a byte run or an op_seq watermark.");
+        await settle(h.store, "p6");
+        const snap2 = await snapshotFull(h.origin, "p6");
+
+        // The fold really changed the parent's view: the revision moved and the
+        // view shrank (three messages retired, one summary inserted).
+        assert.notEqual(snap2.parentRevision, snap1.parentRevision, "the fold changed the parent revision — a real compaction happened");
+        assert(snap2.orderedMessages.length < snap1.orderedMessages.length, `the fold shrank the view (${snap1.orderedMessages.length} -> ${snap2.orderedMessages.length})`);
+        // The anchor's rid SURVIVED the fold by identity (not position).
+        assert(snap2.orderedRids!.includes(anchor.rid), `the anchor rid ${anchor.rid} survives the fold`);
+        const shiftedPos = snap2.orderedRids!.indexOf(anchor.rid);
+        assert(shiftedPos >= 0, "the anchor rid resolves in the fresh view");
+
+        // #9355 key-space requirement 1: the fold's summary carrier
+        // (acp_summary_bN, role "system") is a first-class member with its OWN
+        // rid + first-observed ts. Its rawId is NOT r<rid>, yet `timestamps` is
+        // keyed by rawId on BOTH sides — so a carrier anchor resolves through the
+        // same single key space (no r<rid> vs rawId mismatch). Assert the carrier
+        // carries both, proving key-space parity for the most interesting case.
+        const carrierIdx = snap2.orderedMessages.findIndex((msg) => msg.rawId.startsWith("acp_summary_b"));
+        assert(carrierIdx >= 0, "the fold inserted a summary carrier into the fresh view");
+        assert(typeof snap2.orderedRids![carrierIdx] === "number", "the carrier carries its own ledger rid");
+        assert(typeof snap2.timestamps![snap2.orderedMessages[carrierIdx]!.rawId] === "number", "the carrier carries a first-observed ts keyed by its rawId (key-space parity)");
+
+        // The anchor fork cuts at the rid's SHIFTED position and SUCCEEDS — the
+        // anchor path keys on the stable rid, not the byte run the fold broke.
+        const { status, body } = await postFork(h.origin, {
+            protocolVersion: 2, parentConversationId: "p6", childConversationId: "c6", parentRevision: snap1.parentRevision,
+            branchPoint: { messageCount: 4, orderHash: forkOrderHashOf(prefix) }, orderedMessages: prefix, idempotencyKey: "fork:c6",
+            forkPoint: anchor,
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+        assert.equal((body.branchPoint as { messageCount: number }).messageCount, shiftedPos + 1, "the anchor cut lands at the rid's new (shifted) position");
+        assert.equal(peekSession("c6")!.metadata.egressAuthority, true, "the child inherits the egressAuthority latch");
+
+        // The legacy byte path could NOT survive the fold: even with a FRESH
+        // revision, the client's pre-fold prefix no longer matches the parent's
+        // view, so the byte-identity gate rejects it. This is precisely the
+        // failure the anchor closes.
+        const legacy = await postFork(h.origin, {
+            protocolVersion: 2, parentConversationId: "p6", childConversationId: "c6l", parentRevision: snap2.parentRevision,
+            branchPoint: { messageCount: 4, orderHash: forkOrderHashOf(prefix) }, orderedMessages: prefix, idempotencyKey: "fork:c6l",
+        });
+        assert.equal(legacy.status, 409, JSON.stringify(legacy.body));
+        assert.equal(legacy.body.code, "BRANCH_POINT_CONFLICT", "the byte-identity path rejects the pre-fold prefix against the fresh view");
+    } finally {
+        await h.close(h.store);
+        if (SAVED_PLANE === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = SAVED_PLANE;
+    }
+});
+
+test("#9355-T7: both anchors stale — primary AND fallback rid absent from the fresh view → 409 FORK_POINT_STALE naming both rids", async () => {
+    const logs: string[] = [];
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "p7");
+        await settle(h.store, "p7");
+        const snap = await snapshotFull(h.origin, "p7");
+        const prefix = snap.orderedMessages.slice(0, 3);
+        // Both the primary and the fallback anchor are fabricated rids that were
+        // never in the parent's ledger. The server must refuse loudly, naming
+        // BOTH rids (the fallback suffix), and never silently reposition or fall
+        // through to the byte path.
+        const { status, body } = await postFork(h.origin, {
+            protocolVersion: 2, parentConversationId: "p7", childConversationId: "c7", parentRevision: snap.parentRevision,
+            branchPoint: { messageCount: 3, orderHash: forkOrderHashOf(prefix) }, orderedMessages: prefix, idempotencyKey: "fork:c7",
+            forkPoint: { rid: 987654, timestamp: 1 },
+            forkPointPrevious: { rid: 987655, timestamp: 2 },
+        });
+        assert.equal(status, 409, JSON.stringify(body));
+        assert.equal(body.code, "FORK_POINT_STALE", "two absent rids are refused, not guessed");
+        const errText = String(body.error);
+        assert.match(errText, /987654/, "the error names the primary rid");
+        assert.match(errText, /987655/, "the error names the fallback rid");
+        assert.match(errText, /and fallback/, "the error surfaces the fallback-anchor suffix");
     } finally {
         await h.close(h.store);
         if (SAVED_PLANE === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = SAVED_PLANE;

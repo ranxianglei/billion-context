@@ -1708,8 +1708,11 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // here — fork-specific, the shared source stays byte-clean — and key by
     // rawId (the SAME key orderedMessages uses) so client and server share one
     // key space; orderedRids stays parallel for rid resolution. A message whose
-    // ts is unknown (non-egress, or view unreadable) is omitted: an anchor on it
-    // is refused loudly downstream (FORK_POINT_STALE), never guessed.
+    // ts is unknown (non-egress, or view unreadable) is omitted from this map:
+    // the client then has no timestamp for it and sends NO anchor for that
+    // position (the byte path runs), or — if it anchors a neighbor — the server
+    // resolves the rid but finds no recorded ts and refuses loudly with
+    // FORK_POINT_TIMESTAMP_MISMATCH. Either way the position is never guessed.
     const timestamps: Record<string, number> = {};
     const tsByRid = new Map<number, number>();
     if (session.metadata.egressAuthority === true) {
@@ -1719,13 +1722,26 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
                 for (const row of tsStore.egressStateView(session.id)) {
                     if (typeof row.rid === "number" && typeof row.ts === "number") tsByRid.set(row.rid, row.ts);
                 }
-            } catch {
-                // The view was readable a moment ago for the fork source; if it
-                // became unreadable, leave tsByRid empty and fall through to the
-                // message-own-ts path — the anchor is then refused, not guessed.
+            } catch (err) {
+                // #9130 ruling: the full-table-load assertion is a hard fault —
+                // propagate (handlePluginFork turns it into a loud 409
+                // SNAPSHOT_UNAVAILABLE), never silently degrade.
+                if (err instanceof EgressFullTableLoadError) throw err;
+                // Rule 0: never swallow a transient view-read failure. Log it;
+                // tsByRid stays empty so the anchor falls back to the message-own
+                // ts (or is omitted and the client sends no anchor — the byte path
+                // runs), but the anomaly is on the record.
+                loggerLog("warn", `[plugin] forkSnapshot anchor-ts view unreadable for ${session.id} — anchor timestamps fall back to message-own ts: ${String(err)}`);
             }
         }
     }
+    // Two ts sources, in preference order (#9355): (1) the egress_state ts
+    // column (tsByRid), stamped nowMs at ledger-append — authoritative on the
+    // egress plane; (2) the message's OWN ts (kernel Date.now() at intake), the
+    // fallback for non-egress or column-unavailable. The two differ by the
+    // intake→append gap, so if the column is unreadable at client-snapshot time
+    // but readable at fork time the anchor can fail loudly (409
+    // FORK_POINT_TIMESTAMP_MISMATCH → degrade) — never a wrong cut.
     for (const m of messages) {
         const ts = (typeof m.ledgerSeq === "number" ? tsByRid.get(m.ledgerSeq) : undefined)
             ?? (typeof m.ts === "number" ? m.ts : undefined);
@@ -1951,6 +1967,10 @@ function parseForkRequest(payload: string): ForkRequest {
         return { rid: a.rid as number, timestamp: a.timestamp as number };
     };
     const forkPoint = parseAnchor(b.forkPoint);
+    // forkPointPrevious rides ONLY with a present forkPoint (it is the fallback
+    // anchor for the message before the primary). An orphan previous is dropped
+    // defensively — the client only ever sends previous under a primary
+    // (fork-adopt.ts), so this never discards a meaningful field.
     const forkPointPrevious = forkPoint === undefined ? undefined : parseAnchor(b.forkPointPrevious);
     return { protocolVersion: b.protocolVersion, parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}), ...(forkPoint !== undefined ? { forkPoint } : {}), ...(forkPointPrevious !== undefined ? { forkPointPrevious } : {}) };
 }
@@ -2027,8 +2047,15 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 if (pos === -1) return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_STALE", error: `fork point rid ${request.forkPoint.rid}${request.forkPointPrevious !== undefined ? ` (and fallback ${request.forkPointPrevious.rid})` : ""} is not in the parent's current view — compacted away or never present; re-snapshot and reposition` });
                 const anchorRawId = snapshot.orderedMessages[pos]!.rawId;
                 const anchorTs = snapshot.timestamps[anchorRawId];
+                if (anchorTs === undefined) return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_TIMESTAMP_MISMATCH", error: `fork point rid ${anchor.rid} resolved to a message with no first-observed timestamp recorded (pre-feature message or unreadable view); re-snapshot and reposition` });
                 if (anchorTs !== anchor.timestamp) return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_TIMESTAMP_MISMATCH", error: `fork point rid ${anchor.rid} resolved to a message whose first-observed timestamp does not match the anchor (client view stale); re-snapshot and reposition` });
                 forkCount = pos + 1;
+                // The #6262 msgid/drift track does NOT apply here: the server
+                // positions the fork by the anchor rid against ITS OWN fresh
+                // snapshot prefix (authoritative, byte-clean), so there is no
+                // client-claimed prefix to drift against. forkDriftFrom stays
+                // undefined and the response status is exact/expanded (never
+                // "drifted") — the anchor supersedes the byte+drift gates.
             } else {
                 // Legacy path (no anchor): the parentRevision + byte-comparison
                 // gates, unchanged.
