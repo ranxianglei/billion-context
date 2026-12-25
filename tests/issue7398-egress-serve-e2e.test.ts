@@ -91,12 +91,15 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const logs: string[] = [];
     setLogCapture((_lvl, m) => { logs.push(m); });
+    let store: SessionStore | undefined;
+    let upstream: http.Server | undefined;
+    let srv: http.Server | undefined;
     try {
         setRegistryForTest({});
-        const store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
+        store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
         _setStoreForTest(store);
         const seenBodies: string[] = [];
-        const upstream = http.createServer((req, res) => {
+        upstream = http.createServer((req, res) => {
             const chunks: Buffer[] = [];
             req.on("data", (c) => chunks.push(c));
             req.on("end", () => {
@@ -123,7 +126,7 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
             autoRestartOnUpdate: false, updateTag: "latest", advisoryCheck: false, releaseNotesCheck: false,
             mitm: { enabled: false, domains: [] },
         };
-        const srv = await startServer(opts);
+        srv = await startServer(opts);
         await listen(srv);
         const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
 
@@ -173,13 +176,13 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
         // Both directions (#3617): the tool session IS served now (the CAS
         // body carries the toolCallId/toolName sidecars) and byte-identical.
         assert.ok(logs.some((l) => l.includes("egress-serve: served") && l.includes("serve-e2e-tool-B")), "tool session B must be served from the op-log too");
-
-        srv.closeAllConnections?.();
-        await new Promise((r) => srv.close(() => r(undefined)));
-        upstream.closeAllConnections?.();
-        await new Promise((r) => upstream.close(() => r(undefined)));
-        store.closeQuietly();
     } finally {
+        // Always tear the servers/store down — even when an assertion above
+        // threw — or their listening sockets keep the event loop alive and this
+        // file hangs instead of reporting the failure.
+        if (srv) { srv.closeAllConnections?.(); await new Promise((r) => srv.close(() => r(undefined))); }
+        if (upstream) { upstream.closeAllConnections?.(); await new Promise((r) => upstream.close(() => r(undefined))); }
+        store?.closeQuietly();
         if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
         setLogCapture(null);
