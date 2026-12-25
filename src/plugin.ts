@@ -5698,7 +5698,8 @@ export async function pipePluginResponsesWithStrip(
                     if (typeof ev["type"] === "string") diagPushType(ev["type"] as string);
                     const sample = usageFromSseEvent(ev);
                     if (sample) mergeUsageSample(acc, sample);
-                    const type = ev["type"];
+                    // #9320: event-line wins, data JSON type is the fallback (#549).
+                    const type = sseEventLine(rawEvent) ?? ev["type"];
                     // #9054: track the highest output_index seen so the synthesized
                     // anchor message item lands AFTER every upstream item (next slot).
                     const outputIndexMeta = ev["output_index"];
@@ -6049,6 +6050,24 @@ export async function pipePluginResponsesWithStrip(
         reader.releaseLock();
         res.end();
     }
+}
+
+// #9320: the Responses SSE frame parser must read the `event:` line. The
+// OpenAI Responses wire signals every frame (including the terminal) via the
+// SSE `event:` field, and the data JSON on those frames carries NO `type`
+// field. Reading only `data:` (the old behavior) made every event-line-only
+// upstream invisible: response.completed was never recognized, reply.save()
+// never fired, the deferred req batch was discarded by finalizeStream(false),
+// and the egress flow stayed empty — so the next turn's compress window fell
+// back to the raw pre-record (id="") rows and every range "cannot be anchored".
+// Mirrors the kernel loop's precedence (adapter-responses.ts extractEventType):
+// the explicit `event:` line wins; the data JSON `type` is the fallback for
+// pure-data frames (#549).
+function sseEventLine(rawEvent: string): string | null {
+    for (const l of rawEvent.split("\n")) {
+        if (l.startsWith("event:")) return l.slice(6).trim();
+    }
+    return null;
 }
 
 // The pipes can release a batch of synthetic tails, held snapshots and raw
