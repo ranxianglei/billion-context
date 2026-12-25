@@ -959,6 +959,9 @@ export function fileStorageUnified(): string | undefined {
     return typeof v === "string" ? v : undefined;
 }
 
+/** Which tier decided the egress plane's gate. */
+export type EgressPlaneGateSource = "env" | "config" | "default";
+
 /** KDD #25 (discussions/7735) + the single-gate unification (discussions/7773
  *  follow-up, PR #7738): THE one "egressPlane on?" read for the whole plane —
  *  store creation (which tables a fresh DB gets), kv256, affinity retirement
@@ -976,15 +979,22 @@ export function fileStorageUnified(): string | undefined {
  *  only an explicit off (env "0"/"false" or config `false` / `enabled:
  *  false`) turns the plane off. The rollout percent field for egressPlane
  *  remains intentionally inert — staged GA goes through `enabled: true` /
- *  the env var, not bucketing. */
-export function egressPlaneGateOn(): boolean {
+ *  the env var, not bucketing. egressPlaneGateOn() is the boolean read;
+ *  egressPlaneGateInfo() additionally reports the deciding tier so the
+ *  startup [rollout] install line prints the plane's EFFECTIVE state (the
+ *  registry bucket decision is meaningless for this feature). */
+export function egressPlaneGateInfo(): { on: boolean; source: EgressPlaneGateSource } {
     const envRaw = process.env.BILI_ROLLOUT_EGRESS_PLANE;
-    if (envRaw !== undefined) return envRaw !== "0" && envRaw !== "false";
+    if (envRaw !== undefined) return { on: envRaw !== "0" && envRaw !== "false", source: "env" };
     const raw = loadConfigFile().rollout?.features?.egressPlane;
-    if (raw === false) return false;
-    if (raw === true) return true;
-    if (typeof raw === "object" && raw !== null) return raw.enabled !== false;
-    return true;
+    if (raw === false) return { on: false, source: "config" };
+    if (raw === true) return { on: true, source: "config" };
+    if (typeof raw === "object" && raw !== null) return { on: raw.enabled !== false, source: "config" };
+    return { on: true, source: "default" };
+}
+
+export function egressPlaneGateOn(): boolean {
+    return egressPlaneGateInfo().on;
 }
 
 export function fileStorageJsonWriter(): string | undefined {
