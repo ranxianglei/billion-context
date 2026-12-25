@@ -84,7 +84,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 ## 6. Fork 与回退
 
 - **Fork-to-now**（默认）：四张表逐字拷贝 + `sessions`；子会话两时钟各自独立继续。
-- **中历史点位 fork**（`POST /__bili/plugin/fork`，客户端 fork 端点）：fork 点不是父会话当前末尾时，egress 账本在 **fork 点的消息号（`rid`）处切断**——纯 `INSERT…SELECT`，无 JS 内重放：`egress_state` 行 `rid <= forkRid`；`egress_flow` 行 `rid <= forkRid`（外加退役区间末端 <= fork 点的 D 行，按 `json_extract(payload,'$.end')` 归属）；块行 `flow_op_seq <= <前缀 I 行的 op_seq>`（用指针而不是块自己的编号——这正是双时钟存在的意义）；块 state 由纯 SQL 从已拷块 flow 重放重建（每块取最后一个 I/U）。fork 请求对父会话**当前**状态逐字校验前缀，所以 `rid <= forkRid` 恰好是客户的前缀。无法把 fork 点归属到 `rid` 的中历史 egress fork（宿主固定 id、position-0）以 409 `FORK_POINT_UNATTRIBUTABLE` 拒绝，而不是静默拷贝父会话尾巴。（#9302 取代 #9133「点位 fork 必须抛错」的裁定——切断是纯 SQL，不需要物化器。）
+- **中历史点位 fork**（`POST /__bili/plugin/fork`，客户端 fork 端点）：fork 点不是父会话当前末尾时，egress 账本按**前缀成员（membership）**切断——前缀是客户发送、且 fork 请求对父会话**当前**状态逐字校验的一组**账本 rid**（#9013：rid 就是消息号；msgid/rawId 不是身份），即系统哨兵行 rid 0 加前缀 rid。状态表（`egress_state`、`egress_block_state`）是 `egress_flow` 的**实时快照**（裁定 7773），**绝不直接切断**：子会话的 `egress_flow` 按**视图顺序重建**（每个前缀行一个新 I op，经 `LAG` 重锚，`op_seq` 经 `ROW_NUMBER` 重排致密），随后 `egress_state` 由**重放该 flow 重新生成**，`egress_block_state` 由已拷块 flow 重放。块行按 `flow_op_seq <= <前缀 I 行的 op_seq>` 切断（用指针而不是块自己的编号——这正是双时钟存在的意义）。用成员集而不是 rid 区间、pos 计数或 op_seq 水位线，正是 fork 在 U 编辑、压缩折叠（折叠的 summary 载体是高 rid、低视图位置）、以及交错 res 行（在 state 但不在会话里）下仍正确的原因。前缀未带盖印 rid（op-log 源不可用）的中历史 egress fork 以 409 `FORK_POINT_RIDS_MISSING` 拒绝，而不是静默拷贝父会话尾巴。（#9302 取代 #9133「点位 fork 必须抛错」的裁定——fork 就是一次 clone：新 session id + 复制账本 + 重新加载。）
 - **回滚/降级**（关掉平面开关，或跑旧二进制）：messages 表的**惰性投影从 flow 一次性 O(n) 重建**；legacy 读者（messages + 信封）看到的会话字节完整。egress 行保留；重新开启零迁移（日志仍在最前）。
 - **降级安全性**：egress-on 会话 bootstrap 后**没有信封行**——旧二进制读不了它；所以升级只能向前，回滚走投影重建这条路，而不是「读旧文件」。
 
@@ -109,7 +109,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 - **on/off 在哪读（解析序）**：env `BILI_ROLLOUT_EGRESS_PLANE`（`"0"`/`"false"` = 关，其他值 = 开）→ 配置文件 `$XDG_CONFIG_HOME/billion-context/billion-context.json`（默认 `~/.config/billion-context/billion-context.json`）键 `rollout.features.egressPlane`（`true`/`false` 或 `{"enabled": true}`——裸 `percent` 不起作用，启动时会告警）→ 代码默认：**0（关）**。开启除旗标外不需要别的（`storage.unified` 标准安装已设）。
 - **整体退出**：`BILI_ROLLOUT_EGRESS_PLANE=0`（env 优先于 config）或 `"rollout": {"features": {"egressPlane": false}}`。新轮走 legacy；已有行保留（投影重建仍读它们）。
 - **降级（无需动作）**：任何不可建行 / 损坏点 / 探针失败 ⇒ **该轮**降级 legacy。完全没有健康点 ⇒ 响亮硬失败。
-- **Fork 端点**：`POST /__bili/plugin/fork`（客户端 fork）——fork-to-now 四表逐字拷贝；中历史 fork 点在 fork 点的 `rid` 处**切断** egress 账本（§6，#9302）。`POST /__bili/replicas`（admin 副本）——egress-on 会话上为 fork-to-now（`forkEgressSnapshot`）；低于当前高水的点位 fork 以 400 拒绝（kernel-state 行只存在于当前点——更早的点位需要点位重建物化器）。
+- **Fork 端点**：`POST /__bili/plugin/fork`（客户端 fork）——fork-to-now 四表逐字拷贝；中历史 fork 点按**前缀 rid 成员**切断 egress 账本、并由 flow 重放重新生成状态（§6，#9302）。`POST /__bili/replicas`（admin 副本）——egress-on 会话上为 fork-to-now（`forkEgressSnapshot`）；低于当前高水的点位 fork 以 400 拒绝（kernel-state 行只存在于当前点——更早的点位需要点位重建物化器）。
 - **R3 latch 卡住**：`SELECT r3_latched_at FROM sessions WHERE session_id = ?`（旧二进制另查 `l1_world`）；清除**两个载体都清**。
 - **GC / 归档**：egress-on 会话**完全排除在按龄 GC 之外**，手动归档（`bili sessions archive`）**被拒绝**——归档格式尚未承载 op log（遗留项）。
 - **诊断**：`/__bili/status`；恢复事件（回退截断、降级轮）在代理日志里响。

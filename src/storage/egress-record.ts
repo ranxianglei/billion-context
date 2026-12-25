@@ -700,12 +700,14 @@ export interface EgressOpLogStore {
      *  one transaction). */
     ensureEgressIdentity?(input: EgressIdentityInput): void;
     /** #8841: the STORED egress base rid (sessions.egress_base_rid), written on
-     *  every envelope ack by buildAck. The fork path seeds a mid-history child's
-     *  base at its fork point so the child's first append-protocol turn re-anchors
-     *  there instead of falling back to the inherited flow's last rid; resolveEgressAuthority
-     *  then caps its swap base at that rid (a diverged child must not pair its fresh
-     *  tail onto a parent row past the fork). Optional: a shim without it keeps
-     *  running (the cap no-ops); the production UnifiedStore implements it. */
+     *  every envelope ack by buildAck; resolveEgressAuthority caps its swap base
+     *  at that rid (a diverged child must not pair its fresh tail onto a parent
+     *  row past the fork). #9302: the fork path NO LONGER seeds this — the child's
+     *  ledger is physically cut at the fork point (view-prefix membership copy),
+     *  so there is no inherited tail for the child's first turn to re-anchor away
+     *  from; the child's base stays null until its own first ack. Optional: a shim
+     *  without it keeps running (the cap no-ops); the production UnifiedStore
+     *  implements it. */
     getEgressBaseRid?(sessionId: string): number | null;
 }
 

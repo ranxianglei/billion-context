@@ -269,7 +269,7 @@ test("#8351 every flow fork path preserves the type column", () => {
         assert.deepEqual(readFlow(H.db, wholeChild).map((row) => row.type), parentFlow.map((row) => row.type));
 
         const nowChild = "issue8351-fork-now";
-        // #9302: fork-to-now is forkCount=null (whole-table copy).
+        // #9302: fork-to-now is prefixRids=null (whole-table copy).
         egressPointFork(H.db, parent, nowChild, null);
         assert.deepEqual(readFlow(H.db, nowChild).map((row) => row.type), parentFlow.map((row) => row.type));
 

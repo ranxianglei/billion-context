@@ -52,7 +52,7 @@
 对 egress-on 会话：
 - `maybeCutForkBaseAsync` / `createReplica` 跳过（不建 fork_base/replica/auto 行）。
 - Admin `POST /__bili/replicas` 对 egress-on 父会话走点 fork：`201 {ok, pointFork, sessionId, opSeq, restoredFrom}` —— 生成一个全新的独立子会话（父会话永不被改，子会话是快照而非活别名）。egress-off 父保留 checkpoint 行为；低于高水位的 `opSeq` 被拒绝（400），因为它需要点位重构物化器（后续项）。
-- `persistForkSession` / `cloneSessionRows` 使用 `egressPointFork`（四张表 `egress_state`、`egress_flow`、`egress_block_state`、`egress_block_flow`）。水位是 **flow 时钟**（`egressStateMaxSeq`——双时钟下的参考时钟）。fork-to-now（`wm` >= flow 高水位）直接拷贝全部四表（SQL `INSERT…SELECT`）；真点位 fork（`wm` < flow 高水位）按 `op_seq <= wm` 拷 flow 行、按 `flow_op_seq <= wm` 拷块行，再回放重建状态副本（直接按块表自己的 op_seq 过滤会把两个无关时钟对齐）。
+- `persistForkSession` / `cloneSessionRows` 使用 `egressPointFork`（四张表 `egress_state`、`egress_flow`、`egress_block_state`、`egress_block_flow`）。fork-to-now 直接拷贝全部四表（SQL `INSERT…SELECT`）。真点位 fork（#9302）按**前缀 rid 成员**切断消息账本——子会话的 `egress_flow` 按视图顺序重建（每个前缀行一个新 I op，经 `LAG` 重锚，`op_seq` 经 `ROW_NUMBER` 致密），`egress_state` 由重放该 flow 重新生成；块行按 `flow_op_seq <= <前缀 I 行的 op_seq>` 切断（指向 flow 时钟的指针，**而非**块表自己的 `op_seq`——按块表时钟过滤会把两个无关时钟对齐），随后 `egress_block_state` 由已拷块 flow 重放。
 
 ## kstate 裁剪（D4）
 

@@ -622,3 +622,41 @@ test("#9302 review A/B2d: a reaped-then-reborn block across the cut lands at its
         assert.deepEqual([...pv.keys()], ["blkY", "blkX"], "same order as parent");
     } finally { close(H); }
 });
+
+test("#9302 review C/gen-2: a block copied into a point-forked child keeps its liveness across a SECOND (gen-2) fork — the child's block flow_op_seq pointer must be renumbered into the child's DENSE op space, never left in the parent's", () => {
+    const H = open();
+    try {
+        const P = "gen2-parent";
+        // turn1: sys(rid0) + m1..m4(rid1..4). flow ops 1..5.
+        egressAppendTurn(H.db, P, [sysI(0, "sys"), sysI(1, "m1"), sysI(2, "m2"), sysI(3, "m3"), sysI(4, "m4")], 1_000, { baseSeq: 0 });
+        // A compression fold: retire m1,m2 (rid1-2), insert the summary carrier with a FRESH
+        // high rid (5) at the FRONT (after:0). view (pos order) = [sys(0), summary(5), m3(3),
+        // m4(4)] — op order has diverged from view order. flow ops 6..7.
+        egressAppendTurn(H.db, P, [
+            { type: "D", start: 1, end: 2 },
+            { type: "I", rid: 5, msgid: "acp_summary_b0", after: 0, tokens: 9, typeTag: "acp_summary", bytes: "SUMMARY" },
+        ], 2_000, { baseSeq: 5 });
+        // A block born right AFTER the fold — its flow_op_seq pointer = the parent flow
+        // watermark at write time = 7 (the summary's op). flow ops (block pool) 1.
+        egressBlockAppendBody(H.db, P, [
+            { type: "I", blockId: "blkA", snapshot: snap({ full: JSON.stringify({ v: "A" }) }) },
+        ], null, 2_100);
+        // two more messages AFTER the block (they extend the view past the gen-2 fork point).
+        egressAppendTurn(H.db, P, [
+            { type: "I", rid: 6, msgid: "m5", after: 4, tokens: 2, typeTag: "text", bytes: "m5" },
+            { type: "I", rid: 7, msgid: "m6", after: 6, tokens: 2, typeTag: "text", bytes: "m6" },
+        ], 3_000, { baseSeq: 7 });
+        // gen-1 fork: the WHOLE current view [sys, summary, m3, m4, m5, m6].
+        egressPointFork(H.db, P, "gen2-c1", [5, 3, 4, 6, 7]);
+        const c1 = egressBlockView(H.db, "gen2-c1");
+        assert.deepEqual([...c1.keys()], ["blkA"], "the block is live in the gen-1 child");
+        // gen-2 fork: a SHORTER prefix [sys, summary, m3, m4]. The block was born right after
+        // the fold (before m5,m6), so it is live at this fork point too. But the gen-1 child's
+        // flow is DENSE (1..6), so the gen-2 cut is 4 — while the block's flow_op_seq pointer
+        // is still the PARENT's 7. A naive flow_op_seq <= cut would silently drop it (review C).
+        egressPointFork(H.db, "gen2-c1", "gen2-c2", [5, 3, 4]);
+        const c2 = egressBlockView(H.db, "gen2-c2");
+        assert.deepEqual([...c2.keys()], ["blkA"], "the block SURVIVES the gen-2 fork — its liveness pointer is renumbered into the child's dense op space, not dropped by a parent-space pointer");
+        assert.equal(JSON.parse(c2.get("blkA")!.full).v, "A", "the block content survives the gen-2 fork");
+    } finally { close(H); }
+});
