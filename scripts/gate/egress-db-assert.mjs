@@ -275,10 +275,11 @@ record(
     }
     blockGroups.set(flowOp, target);
     // Bounded sha256 fingerprint (scripts/gate/coverage-fingerprint.mjs) —
-    // retirement proof only: coveredRanges/coords + active (#9327 dropped
+    // retirement proof only: coveredRanges/coords (#9327 dropped
     // effectiveMessageIds from the hash — distill U rows grow ids without
-    // changing coverage and must NOT open a coverage group here), 64 chars
-    // per block.
+    // changing coverage and must NOT open a coverage group here; #9361
+    // dropped active — decompress (#5765) and syncBlocks (#3844/#3845)
+    // flip it out-of-band with no fold and no D batch). 64 chars per block.
     const coverage = coverageFingerprint(liveBlocks.entries());
     if (coverage !== previousCoverage) coverageGroups.add(flowOp);
     previousCoverage = coverage;
@@ -439,9 +440,29 @@ record(
       }
     }
   }
+  // #9361: a D batch claims the first COVERAGE GROUP at/after its op — not
+  // the first block event. Periodic survivedCount U rows are block events
+  // but never coverage groups, so they can no longer absorb a D's claim and
+  // leave the group unclaimed (wide-gate dsh: D@1758 claimed periodic row
+  // 1760, coverage group 1766 stayed unclaimed even though D@1758 and
+  // D@1772 flank it). The claimed set is a SUPERSET of the old rule's:
+  // whenever the old rule claimed group G, its first block event WAS G, so
+  // G is also the first coverage group >= that D's op — this only removes
+  // theft-victim reds, it never adds one. Absorption boundary (pre-existing
+  // semantics, unchanged in kind): the FIRST coverage group after the last
+  // D stays claimable by that last D — master did the same whenever that
+  // group was the first block event >= the last D; this rule only extends
+  // the same absorption to the case where a fingerprint-neutral block event
+  // (e.g., a periodic row) intervenes. What
+  // the issue's option-B interval form ("all group points between two D
+  // batches", last D unbounded) would have added is absorption of EVERY
+  // group after the last D — deciding frozen #9362 (the assertion must not
+  // move before the birth-without-D verdict) and breaking the merged
+  // control test in tests/gate-egress-db-assert-9327.test.ts.
+  const coverageGroupSeqs = [...coverageGroups].sort((a, b) => a - b);
   for (const seq of coverageGroups) {
     if (!dRows.some((r) => {
-      const groupSeq = groupSeqs.find((s) => s >= r.op_seq);
+      const groupSeq = coverageGroupSeqs.find((s) => s >= r.op_seq);
       return groupSeq === seq;
     })) {
       bad++;

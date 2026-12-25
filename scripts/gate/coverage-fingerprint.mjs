@@ -4,7 +4,7 @@
 //
 // #9327: the hash covers ONLY the retirement proof — a block's
 // coveredRanges (the sorted interval list; or the retired startSeq/endSeq
-// pair for legacy payloads, #9120) plus its active flag. The old shape also
+// pair for legacy payloads, #9120). The old shape also
 // hashed effectiveMessageIds, which made every distill/recompress U row look
 // like a coverage change: summary references GROW as blocks get distilled
 // (carried blocks keep coveredRanges frozen at birth, #8242), so [5] part 2
@@ -14,13 +14,25 @@
 // fold TARGET inside egress-db-assert.mjs part 1 (what a D batch may
 // retire); only the change-detection component dropped.
 //
+// #9361: the active flag is OUT too — same criterion, applied literally.
+// Host-side out-of-band ops flip active without any fold: decompress (#5765)
+// re-activates a block, syncBlocks (#3844/#3845) flips it either way. active
+// is not a retirement proof, so hashing it opened a coverage group per flip
+// and [5] part 2 demanded a D batch no fold had created — the false red of
+// issue #9361 category 1 (wide-gate 1225: opencode op 288 b1+b2 active→false
+// together, pi b1 off@45/on@88 + b2 off@76/on@106, dsh op 1766 b3+b5
+// active→false). A real fold still opens its group through coveredRanges
+// (a newborn block adds a fingerprint entry; a refold changes the coord),
+// so the assertion keeps its teeth on 换折叠不给 D.
+//
 // Bounded: sha256 per entry (64 chars per block regardless of corpus size),
 // digests sorted and joined with "\u0000" — equality-exact up to the ~2^-256
 // collision probability the hardening accepted. Entry bytes: `${id}:invalid`
-// when the payload does not parse, otherwise `${id}:${coord}:${active}` with
+// when the payload does not parse, otherwise `${id}:${coord}` with
 // coord = the coveredRanges list sorted and joined "s-e,..." (join()'s
 // null/undefined → "" rule via joinPart) or `${startSeq}:${endSeq}` for
-// legacy payloads — the pre-#9120 entry string minus its ids component.
+// legacy payloads — the pre-#9120 entry string minus its ids component and
+// (since #9361) minus its active component.
 // ---------------------------------------------------------------------------
 import { createHash } from "node:crypto";
 
@@ -58,8 +70,9 @@ export function coverageEntryHash(id, payload) {
   // grow with every distill/recompress while coveredRanges stays the birth
   // fact (#8242 carried blocks); hashing ids opened a coverage group per
   // distill and made [5] part 2 demand a D batch no fold had created.
-  h.update(":");
-  h.update(String(p.active !== false));
+  // #9361: active deliberately NOT hashed either — decompress (#5765) and
+  // syncBlocks (#3844/#3845) flip it out-of-band with no fold and no D
+  // batch; active is not a retirement proof.
   return h.digest("hex");
 }
 
