@@ -178,12 +178,14 @@ test("#7346 full-path: a watermark-HIT window save keeps the verified prefix in 
     const roots: string[] = [];
     const sid = "7346-fullpath-sid";
     let h0: Harness | undefined;
+    let servers: http.Server[] = [];
     try {
         process.env[ROLLOUT_ENV] = "1";
         process.env[UNIFIED_ENV] = "shadow";
         h0 = makeHarness("fullpath");
         roots.push(h0.root);
         const h = await bringUp(h0);
+        servers = [h.proxy, h0.upstream];
         const stamps = await runClient(h.origin, h.upstreamUrl, sid, scriptTurns());
         // Turn 0 is the sidecar (unstamped); turn 1 must stamp the watermark.
         assert.equal(stamps[0], null, "turn 0: side lane must not stamp");
@@ -209,12 +211,15 @@ test("#7346 full-path: a watermark-HIT window save keeps the verified prefix in 
         } finally {
             db.close();
         }
-        await closeServers([h.proxy, h0.upstream], "7346 fullpath");
     } finally {
         if (savedRollout === undefined) delete process.env[ROLLOUT_ENV];
         else process.env[ROLLOUT_ENV] = savedRollout;
         if (savedUnified === undefined) delete process.env[UNIFIED_ENV];
         else process.env[UNIFIED_ENV] = savedUnified;
+        // Always tear the servers down — even when an assertion above threw —
+        // or their listening sockets keep the event loop alive and this file
+        // hangs instead of reporting the failure.
+        await closeServers(servers, "7346 fullpath");
         // Release the shadow's index.db handle before cleanup — Windows cannot
         // unlink a directory while the SQLite file is locked (#3397 class).
         h0?.store.closeQuietly();

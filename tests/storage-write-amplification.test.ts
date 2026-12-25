@@ -42,7 +42,7 @@ process.env.BILI_PERSIST_ZSTD = "0";
 // so every leg controls its own mode explicitly (absent defaults to full, #3818).
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-wa-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 const DELTAS = 16;
@@ -140,7 +140,7 @@ const PAD_MESSAGES = 16;
 // yield a 10-token budget and silently truncate every padded message).
 const PAD_TAIL_TOKENS = "10000000";
 
-async function runLeg(mode: "legacy" | "shadow" | "full-off", pad = false): Promise<LegResult> {
+async function runLeg(mode: "shadow" | "full-off", pad = false): Promise<LegResult> {
     const prevUnified = process.env.BILI_STORAGE_UNIFIED;
     const prevWriter = process.env.BILI_STORAGE_JSON_WRITER;
     const prevTail = process.env.BILI_PERSIST_TAIL_TOKENS;
@@ -206,8 +206,8 @@ async function runLeg(mode: "legacy" | "shadow" | "full-off", pad = false): Prom
     }
 }
 
-test("legacy shape: every save rewrites the whole envelope (O(session size), not O(delta))", async () => {
-    const r = await runLeg("legacy");
+test("JSON envelope shape: every save rewrites the whole envelope (O(session size), not O(delta))", async () => {
+    const r = await runLeg("shadow");
     assert.equal(r.jsonFileCount, 1, "exactly one envelope file");
     assert.ok(r.deltaBytes > 0, "deltas must actually grow the file");
     // Per-save fullness: total written sits near K x final file size — one
@@ -222,19 +222,17 @@ test("legacy shape: every save rewrites the whole envelope (O(session size), not
     // incremental persistence collapses it toward 1 and MUST flip this assertion.
     const amp = (r.jsonWritten - r.firstSize) / r.deltaBytes;
     assert.ok(amp >= 10 && amp <= 100_000, `amplification factor ${amp.toFixed(1)}x outside the pinned whole-rewrite band [10, 100000]`);
-    console.log(`[wa] legacy: ${r.jsonWritten - r.firstSize}B rewritten for ${r.deltaBytes}B changed (${amp.toFixed(0)}x)`);
+    console.log(`[wa] shadow: ${r.jsonWritten - r.firstSize}B rewritten for ${r.deltaBytes}B changed (${amp.toFixed(0)}x)`);
 });
 
-test("mode ordering: index-only < legacy < shadow (composite envelope + index bytes)", async () => {
+test("mode ordering: index-only < shadow (composite envelope + index bytes)", async () => {
     if (!engineAvailable()) {
         console.log("[wa] SKIP mode ordering: no SQLite engine available in this environment");
         return;
     }
-    const legacy = await runLeg("legacy", true);
     const off = await runLeg("full-off", true);
     const shadow = await runLeg("shadow", true);
 
-    assert.ok(legacy.lastSize > 500_000, `padded session must be production-scale, saw ${legacy.lastSize}B`);
     assert.equal(off.jsonFileCount, 0, "jsonWriter=off must not write any envelope file");
     assert.ok(off.indexPeak > 0, "index-only leg must still maintain the index");
     assert.ok(
@@ -244,23 +242,13 @@ test("mode ordering: index-only < legacy < shadow (composite envelope + index by
     assert.ok(shadow.ingests >= DELTAS, `shadow leg lost ingests: ${shadow.ingests} < ${DELTAS}`);
     assert.ok(shadow.indexPeak > 0, "shadow leg must maintain the index mirror");
     assert.equal(shadow.jsonFileCount, 1, "shadow mode keeps writing the envelope");
-    // Shadow must pay EXACTLY the legacy envelope cost — same builder, same
-    // sizes; any drift means the sidecar changed what the file path persists.
-    assert.ok(
-        Math.abs(shadow.jsonWritten - legacy.jsonWritten) <= 0.05 * legacy.jsonWritten,
-        `shadow envelope writes (${shadow.jsonWritten}B) drifted from legacy (${legacy.jsonWritten}B)`,
-    );
 
     const composite = (r: LegResult): number => r.jsonWritten + r.indexPeak;
     assert.ok(
-        composite(off) < composite(legacy),
-        `index-only (${composite(off)}B) must cost less than legacy (${composite(legacy)}B)`,
-    );
-    assert.ok(
-        composite(shadow) > composite(legacy),
-        `shadow (${composite(shadow)}B) must cost MORE than legacy (${composite(legacy)}B) — it pays the envelope PLUS the mirror`,
+        composite(off) < composite(shadow),
+        `index-only (${composite(off)}B) must cost less than shadow (${composite(shadow)}B) — shadow pays the envelope PLUS the mirror`,
     );
     console.log(
-        `[wa] composites: index-only=${composite(off)}B legacy=${composite(legacy)}B shadow=${composite(shadow)}B`,
+        `[wa] composites: index-only=${composite(off)}B shadow=${composite(shadow)}B`,
     );
 });

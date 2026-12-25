@@ -182,7 +182,7 @@ async function drive(sc: Scenario, sessionId: string): Promise<string[]> {
                 injectTool: true,
                 injectNudge: true,
                 absorb: { enabled: true, contextThresholdPct: sc.absorbPct },
-                ...(sc.ccr ? { ccr: { enabled: true, minToolTokens: 50 } } : {}),
+                ...(sc.ccr ? { } : {}),
             },
             promptCache: { routing: "auto" },
             sessionHeader: "x-acp-session",

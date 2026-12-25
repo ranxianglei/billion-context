@@ -25,7 +25,7 @@ import { UnifiedStore } from "../src/storage/store.ts";
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-kstate-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 function openStore() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-kstate-"));

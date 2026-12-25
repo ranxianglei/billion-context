@@ -38,8 +38,8 @@ function stateDirFor(env: NodeJS.ProcessEnv): string {
     return v && v.length > 0 ? path.join(path.resolve(v), "billion-context") : stateDir();
 }
 
-/** Legacy-file read: the pre-hydration fallback AND the carrier for
- *  legacy-only instances. */
+/** Legacy-file read: the pre-hydration fallback AND the carrier for instances
+ *  without a unified store. */
 function fileDismissedKeys(env: NodeJS.ProcessEnv): ReadonlySet<string> {
     try {
         const raw = fs.readFileSync(path.join(stateDirFor(env), DISMISS_FILE), "utf8");

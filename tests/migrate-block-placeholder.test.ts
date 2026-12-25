@@ -11,7 +11,6 @@ process.env.BILI_PERSIST = "0";
 
 import { createCore, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
 import { applyCompressSettings } from "../src/compress-settings.ts";
-import { storeEffectiveCcr } from "../src/store.ts";
 import { getSession, blockContentSnapshot } from "../src/session.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges } from "../src/stream.ts";
@@ -22,16 +21,15 @@ const pad = (n: number): string => String(n).padStart(5, "0");
 
 function fold() {
     const core = createCore();
-    const config = applyCompressSettings(defaultConfig(200_000), 200_000, { ccr: { enabled: true, minToolTokens: 50 } }) as Config;
+    const config = applyCompressSettings(defaultConfig(200_000), 200_000, { }) as Config;
     const session = getSession(`mig-ph-${Math.random().toString(36).slice(2)}`);
-    storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
     const raw: CoreMessage[] = [];
     for (let i = 0; i < 20; i++) {
         raw.push({
             id: `h_${i}`,
             role: i % 2 === 0 ? "user" : "assistant",
             contentType: "text",
-            text: `\x3cacp tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(1000)}`,
+            text: `\x3cacp dir="req" tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(1000)}`,
         });
     }
     const turn = core.processTurn({ messages: raw, state: session.state, config, tokenCount: 9999, renderTags: "text-only" });

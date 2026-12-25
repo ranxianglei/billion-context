@@ -193,7 +193,7 @@ function openaiCachedTokens(u: Record<string, unknown>): number | null {
     return null;
 }
 
-export function createOpenaiAdapter(requestBody: Record<string, unknown>, clientSystem?: string, absorbName?: string, notes?: string[], errorShape: "protocol" | "completion" = "protocol"): CompressLoopAdapter {
+export function createOpenaiAdapter(requestBody: Record<string, unknown>, clientSystem?: string, absorbName?: string, errorShape: "protocol" | "completion" = "protocol", flowSystem?: string): CompressLoopAdapter {
     const model = (requestBody.model as string) ?? "unknown";
     // OpenAI clients opt into the trailing usage frame with
     // stream_options.include_usage. bili forces the upstream option on for its
@@ -288,11 +288,13 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
             // mid system/developer cores re-emit verbatim (rawOpenaiMessage
             // sidecar) and must match the prepare lane byte-for-byte.
             const messages = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(coreMessages, (m) => isRenderedSummaryMessage(m))));
-            const withSys = injectOpenaiSystem(messages, [clientSystem, systemPrompt].filter((p): p is string => typeof p === "string" && p.length > 0));
-            const withNotes = notes && notes.length > 0
-                ? [...withSys, ...notes.map((text) => ({ role: "user" as const, content: text }))]
-                : withSys;
-            return { ...body, messages: withNotes };
+            // #9229: flow-table authority — when the lane booked a system row,
+            // round-2 renders that exact text (byte-identical to the steady
+            // wire's head — #6922 seam parity); legacy assembly otherwise.
+            const withSys = injectOpenaiSystem(messages, flowSystem !== undefined
+                ? [flowSystem]
+                : [clientSystem, systemPrompt].filter((p): p is string => typeof p === "string" && p.length > 0));
+            return { ...body, messages: withSys };
         },
 
         async *parseStream(upstream, round, opts) {
@@ -511,12 +513,15 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                         continue;
                     }
                     yield* settleToolCalls();
+                    maybeWarnDegenerate("stop");
+                    maybeSummarizeStrips();
+                    // #9036: done BEFORE the [DONE] frame — the core holds the
+                    // terminal bytes until save() has run and the anchor frame is
+                    // minted (see the finish-chunk branch above).
+                    yield { kind: "done", finishReason: "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                     if (sawRealToolCall) {
                         yield { kind: "meta", chunk: Buffer.from(eventStr + "\n\n", "utf8") } as ParsedStreamEvent;
                     }
-                    maybeWarnDegenerate("stop");
-                    maybeSummarizeStrips();
-                    yield { kind: "done", finishReason: "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                     continue;
                 }
                 let parsed: Record<string, unknown>;
@@ -627,10 +632,15 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
                         // (suppressCompletion); write it once and never fall through
                         // to the text/reasoning branches (which would re-emit the same
                         // bytes after the finish reason).
-                        yield { kind: "meta", chunk } as ParsedStreamEvent;
+                        // #9036: done BEFORE the finish chunk — the core holds
+                        // post-done meta frames until save() has run and the anchor
+                        // frame is minted, so the anchor lands between the reply body
+                        // and the upstream's terminal bytes (a frame after [DONE]
+                        // would never be echoed by the client).
                         maybeWarnDegenerate(finishReason);
                         maybeSummarizeStrips();
                         yield { kind: "done", finishReason, suppressCompletion: true, thinking: sawReasoning } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk } as ParsedStreamEvent;
                         continue;
                     } else {
                         maybeWarnDegenerate(finishReason);

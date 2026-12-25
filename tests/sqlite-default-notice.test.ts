@@ -58,8 +58,8 @@ test("explicit unified=sqlite ⇒ same pure-sqlite posture, notice shows", () =>
     assert.equal(sqliteDefaultNoticeActive({ ...process.env, BILI_STORAGE_UNIFIED: "sqlite" }), true);
 });
 
-test("encryption key set ⇒ unified sidecar blocked, notice silent", () => {
-    assert.equal(sqliteDefaultNoticeActive({ ...process.env, BILI_ENCRYPTION_KEY: "k" }), false);
+test("encryption key is retired ⇒ it cannot silence a pure-sqlite notice (#9272)", () => {
+    assert.equal(sqliteDefaultNoticeActive({ ...process.env, BILI_STORAGE_UNIFIED: "sqlite", BILI_ENCRYPTION_KEY: "k" }), true);
 });
 
 test("non-sqlite backend (mysql) ⇒ envelopes kept, notice silent", () => {

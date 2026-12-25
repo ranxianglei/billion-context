@@ -1,5 +1,5 @@
 // #8732 opencode2 native review lane — the id-seam fix, end to end at the
-// unit/integration level. Three mechanisms are under test here:
+// unit/integration level. Two mechanisms are under test here:
 //
 // 1. RUN semantics (src/msgid-pin.ts + src/server/envelope.ts): one opencode
 //    assistant message fans out across several responses-wire items
@@ -12,13 +12,7 @@
 //    the host msgid with partNum 0..k (the Path A split-element model the
 //    ledger, the structural-key diff and the freeze all already speak).
 //
-// 2. tryEgressPin MERGE MODE (src/snapshot/stage0.ts): the append path's tail
-//    list carries runs; item-space matching cannot express that (every repeat
-//    reads as a fresh element, the offset never stays uniform). Merge mode
-//    run-merges the tail, merges consecutive view positions declaring the
-//    same element, and matches/pins in element space.
-//
-// 3. REPLY-TIME recording (src/server/egress-lane-io.ts): host sessions skip
+// 2. REPLY-TIME recording (src/server/egress-lane-io.ts): host sessions skip
 //    recordEgressReply (a "" reply row would collide with the idless
 //    sentinel), so the reply used to enter the flow only on the NEXT
 //    request's resend — after the lane's 1.5s reply check and after R6's
@@ -29,31 +23,22 @@
 //    next request's resend re-pins identically (structural-key convergence).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 
 import type { BiliMessage } from "acp-kernel/wire";
-import { UnifiedStore } from "../src/storage/store.ts";
-import { _setStoreForTest } from "../src/persist.ts";
-import type { DbLike } from "../src/storage/snap.ts";
-import { tryIncrementalPin } from "../src/snapshot/stage0.ts";
-import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import {
     runsOfIds, hasIdRuns, validateRunIds, validateWireMsgIds,
     wirePinGroups, applyWireMsgIdPin, renderCoreId,
 } from "../src/msgid-pin.ts";
-import { parseEnvelopeForLane } from "../src/server/envelope.ts";
-import {
-    stampEgressCitations,
-} from "../src/server/egress-lane-io.ts";
+// #8856: the citation stamper tests moved — stampEgressCitations (the
+// serve-time stamper) is retired; the record-time stamper
+// (stampEgressOpCitations / assertEgressCitationInvariant) is pinned by
+// tests/egress-acp-tag-8856.test.ts.
 
 process.env.BILI_PERSIST_ZSTD = "0";
 // KDD #25: force the full table set so UnifiedStore.open creates the egress
 // tables regardless of the host's rollout.
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 
-const quietLog = (_level: string, _msg: string): void => { /* capture nothing */ };
 
 // ── 1. run semantics: pure units ────────────────────────────────────────────
 
@@ -144,184 +129,11 @@ test("applyWireMsgIdPin: a run's part ordinals run continuously across its group
     assert.deepEqual(applyWireMsgIdPin(msgs, g, v3.ids).map((m) => m.id), ["U", "A", "A#p1", ""]);
 });
 
-test("parseEnvelopeForLane: responses lane accepts run ids; every other lane keeps strict duplicate rejection", () => {
-    const mk = (ids: string[]) => ({
-        v: 1, cmd: "create",
-        entries: ids.map((id, i) => ({
-            id,
-            msg: { type: "message", role: i % 2 === 0 ? "user" : "assistant", content: `m${i}` },
-        })),
-    });
-    // responses: adjacent repeats = one element per host message
-    const env = parseEnvelopeForLane(mk(["U", "A", "A", "A"]), "responses", "ses_run_1");
-    assert.deepEqual(env.ids, ["U", "A", "A", "A"]);
-    // responses: "" entries ride (idless per-entry sentinel)
-    const envEmpty = parseEnvelopeForLane(mk(["U", "", ""]), "responses", "ses_run_2");
-    assert.deepEqual(envEmpty.ids, ["U", "", ""]);
-    // responses: non-adjacent repeats are still duplicates
-    assert.throws(() => parseEnvelopeForLane(mk(["A", "B", "A"]), "responses", "ses_run_3"),
-        /envelope_malformed/);
-    // anthropic: ANY duplicate rejected (the strict rule is untouched)
-    assert.throws(() => parseEnvelopeForLane(mk(["U", "A", "A"]), "anthropic", "ses_run_4"),
-        /envelope_malformed/);
-    // responses: reserved prefix still rejected
-    assert.throws(() => parseEnvelopeForLane(mk(["U", "acp_summary_x"]), "responses", "ses_run_5"),
-        /envelope_malformed/);
-});
+// ── 2. legacy positional pin (the non-eg mechanism, #8804 item 3) ────────────
 
-// ── 2. tryEgressPin MERGE MODE (element-space append pinning) ───────────────
 
-function harness(t: test.TestContext) {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "bili-8732-seam-"));
-    const prevEnv: Record<string, string | undefined> = {};
-    for (const k of ["BILI_STORAGE_UNIFIED", "BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY", "BILI_ROLLOUT_EGRESS_PLANE", "BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) {
-        prevEnv[k] = process.env[k];
-        process.env[k] = k.startsWith("XDG") ? dir : "1";
-    }
-    process.env.BILI_STORAGE_UNIFIED = "full";
-    const store = UnifiedStore.open(path.join(dir, "index.db"));
-    _setStoreForTest({
-        setSessionCommitListener() { /* the seam only needs the snap delegates */ },
-        snapStage0: (sid: string, ids: string[], opts?: { seqs?: number[] | null }) => store.snapStage0(sid, ids, opts),
-        snapConvBound: (sid: string) => store.snapConvBound(sid),
-        snapMsgIdLiveIds: (sid: string) => store.snapMsgIdLiveIds(sid),
-        snapPinLiveIds: (sid: string) => store.snapPinLiveIds(sid),
-        snapR3Latched: (sid: string) => store.snapR3Latched(sid),
-        egressOpLogStore: () => store,
-    } as unknown as Parameters<typeof _setStoreForTest>[0]);
-    t.after(() => {
-        for (const [k, vv] of Object.entries(prevEnv)) {
-            if (vv === undefined) delete process.env[k];
-            else process.env[k] = vv;
-        }
-    });
-    return { dir, store };
-}
-
-/** Seed a consistent egress ledger (state + flow I-twins) for `sid` from
- *  [msgid, partNum|null, role] rows in pos order. partNum null/0 = head row. */
-function seedEgress(db: DbLike, sid: string, rows: [string, number | null, string?][]): void {
-    const now = Date.now();
-    const coreId = (msgid: string, partNum: number | null): string =>
-        partNum === null || partNum === 0 ? msgid : `${msgid}#p${partNum}`;
-    rows.forEach(([msgid, partNum, role], i) => {
-        const r = role ?? "user";
-        const rid = i + 1;
-        const pos = i;
-        const opSeq = i + 1;
-        const id = coreId(msgid, partNum);
-        const bytes = JSON.stringify({ id, role: r, content: `c-${id}` });
-        db.prepare(
-            "INSERT OR IGNORE INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, 10, 'message', 'req', ?, 0, NULL, ?, ?)",
-        ).run(sid, rid, msgid, partNum, pos, opSeq, r, bytes, now);
-        db.prepare(
-            "INSERT OR IGNORE INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, direction, payload, bytes, created_at) VALUES (?, ?, 'I', ?, ?, ?, 'req', ?, ?, ?)",
-        ).run(sid, opSeq, rid, msgid, partNum, bytes, bytes, now);
-    });
-}
-
-function w(id: string, wireIndex: number, role: string = "user"): BiliMessage {
-    return { id, role, contentType: role === "user" ? "text" : "text", text: `t-${id}`, wireIndex } as unknown as BiliMessage;
-}
-
-test("#8732 merge mode turn 2: a run-declared tail pins to the ledger's element with CONTINUING part ordinals", (t: test.TestContext) => {
-    const { store } = harness(t);
-    const db = (store as unknown as { db: DbLike }).db;
-    const sid = "seam-t2";
-    // Ledger after turn 1 + reply-time recording: U, then the assistant step's
-    // three reply rows (message, fc, fc) as part rows of element A1.
-    seedEgress(db, sid, [
-        ["U", null, "user"],
-        ["A1", 0, "assistant"],
-        ["A1", 1, "assistant"],
-        ["A1", 2, "assistant"],
-    ]);
-    // Turn-2 view: prefix = U (the anchor), tail = the resent step (msg, fc, fc,
-    // fo, fo) — five items, ALL declaring A1 (the run). Contiguous wireIndex,
-    // exactly what the append path restamps.
-    const msgs = [
-        w("U", 0),
-        w("v1", 1, "assistant"), w("v2", 2, "assistant"), w("v3", 3, "assistant"),
-        w("v4", 4, "tool"), w("v5", 5, "tool"),
-    ];
-    const r = tryIncrementalPin(sid, "responses", msgs, ["U", "A1", "A1", "A1", "A1", "A1"], quietLog);
-    assert.notEqual(r, null, "the egress pin never returns null");
-    // U keeps its ledger id; the whole A1 run merges into ONE element whose
-    // part ordinals continue the reply-time rows (p3, p4 are the fresh fo rows).
-    assert.deepEqual(r!.map((m) => m.id), ["U", "A1", "A1#p1", "A1#p2", "A1#p3", "A1#p4"],
-        "item-space matching would misread every repeat as a fresh element; element-space merge pins one element with continuing ordinals");
-    // R1 shape: the flow rows of this turn dedup to [U, A1] — one row set per
-    // opencode message, "" free.
-    const flowMsgids = [...new Set(r!.map((m) => m.id).map((id) => id.split("#p")[0]!))];
-    assert.deepEqual(flowMsgids, ["U", "A1"]);
-});
-
-test("#8732 merge mode turn 3: prefix elements keep ledger ids across a merged tail; the fresh run pins itself", (t: test.TestContext) => {
-    const { store } = harness(t);
-    const db = (store as unknown as { db: DbLike }).db;
-    const sid = "seam-t3";
-    // Ledger after turn 2: U + A1×5 part rows (p0 head + p1..p4).
-    seedEgress(db, sid, [
-        ["U", null, "user"],
-        ["A1", 0, "assistant"], ["A1", 1, "assistant"], ["A1", 2, "assistant"],
-        ["A1", 3, "assistant"], ["A1", 4, "assistant"],
-    ]);
-    // Turn-3 view: prefix rebuilt from the log (6 cores carrying ledger ids),
-    // tail = the new assistant step A2's 7 items.
-    const msgs = [
-        w("U", 0),
-        w("A1", 1, "assistant"), w("A1#p1", 2, "assistant"), w("A1#p2", 3, "assistant"),
-        w("A1#p3", 4, "assistant"), w("A1#p4", 5, "assistant"),
-        w("v1", 6, "assistant"), w("v2", 7, "assistant"), w("v3", 8, "assistant"),
-        w("v4", 9, "assistant"), w("v5", 10, "tool"), w("v6", 11, "tool"), w("v7", 12, "tool"),
-    ];
-    const r = tryIncrementalPin(sid, "responses", msgs, ["A1", "A2", "A2", "A2", "A2", "A2", "A2", "A2"], quietLog);
-    assert.notEqual(r, null);
-    assert.deepEqual(r!.map((m) => m.id), [
-        "U", "A1", "A1#p1", "A1#p2", "A1#p3", "A1#p4",
-        "A2", "A2#p1", "A2#p2", "A2#p3", "A2#p4", "A2#p5", "A2#p6",
-    ], "prefix elements keep their ledger ids (identity-at-rank), the fresh run pins as one element");
-});
-
-test("#8732 merge mode is opt-in by runs: a run-free tail takes the byte-identical legacy path", (t: test.TestContext) => {
-    const { store } = harness(t);
-    const db = (store as unknown as { db: DbLike }).db;
-    const sid = "seam-ctrl";
-    seedEgress(db, sid, [["U", null, "user"], ["A1", null, "assistant"]]);
-    const msgs = [w("U", 0), w("A1", 1, "assistant"), w("B1", 2, "assistant")];
-    const r = tryIncrementalPin(sid, "responses", msgs, ["A1", "B1"], quietLog);
-    assert.notEqual(r, null);
-    assert.deepEqual(r!.map((m) => m.id), ["U", "A1", "B1"], "no runs → legacy item-space pin, unchanged");
-});
-
-// ── 3. citation stamper (R5) ────────────────────────────────────────────────
-
-test("stampEgressCitations: tags reasoning/tool-call cores the kernel strategies skip; idless rows stay byte-identical", () => {
-    const reasoning = { id: "A1", role: "assistant", contentType: "reasoning", text: "hmm…", ledgerSeq: 5 } as unknown as BiliMessage;
-    const call = { id: "A1#p2", role: "assistant", contentType: "tool-call", text: '{"x":1}', toolCallId: "tc1", toolName: "read", ledgerSeq: 7 } as unknown as BiliMessage;
-    const tagged = { id: "A1#p1", role: "assistant", contentType: "text", text: '<acp tokens="3" type="text">m00006</acp>\nanswer', ledgerSeq: 6 } as unknown as BiliMessage;
-    const idless = { id: "", role: "tool", contentType: "tool-result", text: "out", ledgerSeq: 8 } as unknown as BiliMessage;
-    const minted = { id: "h_0123456789abcdef", role: "assistant", contentType: "text", text: "x", ledgerSeq: 9 } as unknown as BiliMessage;
-    const noSeq = { id: "A2", role: "assistant", contentType: "text", text: "y" } as unknown as BiliMessage;
-    const out = stampEgressCitations([reasoning, call, tagged, idless, minted, noSeq]);
-    // reasoning core: ref = m00005 (indexToRef(ledgerSeq)), type = contentType
-    assert.match(out[0]!.text!, /^<acp tokens="\d+" type="reasoning">m00005<\/acp>\nhmm…$/);
-    // tool-call core: type = toolName, ordinal-aware element keeps its own seq
-    assert.match(out[1]!.text!, /^<acp tokens="\d+" type="read">m00007<\/acp>\n/);
-    // already tagged with this row's ref → untouched (same object)
-    assert.equal(out[2], tagged);
-    // "" and h_ elements → untouched (idless/proxy lanes golden-pin bytes)
-    assert.equal(out[3], idless);
-    assert.equal(out[4], minted);
-    // no ledgerSeq → untouched
-    assert.equal(out[5], noSeq);
-    // all-untouched input returns the SAME array (identity discipline)
-    const untouched = [idless, noSeq];
-    assert.equal(stampEgressCitations(untouched), untouched);
-});
-
-test("stampEgressCitations: a foreign leading tag does not hide the row's own ref (R5 takes the FIRST match)", () => {
-    const core = { id: "A1", role: "assistant", contentType: "text", text: '<acp tokens="1" type="text">m00099</acp>\nhi', ledgerSeq: 2 } as unknown as BiliMessage;
-    const out = stampEgressCitations([core])[0]!;
-    assert.match(out.text!, /^<acp tokens="\d+" type="text">m00002<\/acp>\n<acp tokens="1" type="text">m00099<\/acp>\nhi$/);
-});
+// ── 3. citation stamper (R5) — MOVED ─────────────────────────────────────────
+// #8856: stampEgressCitations (the serve-time stamper these two tests pinned)
+// is retired — the tag is minted at record time (stampEgressOpCitations) and
+// pinned by tests/egress-acp-tag-8856.test.ts (req/res rows tagged with their
+// own rid, idempotency, foreign-tag survival, the owner's two assertions).

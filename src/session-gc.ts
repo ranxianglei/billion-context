@@ -230,8 +230,8 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
     } catch {
         return result;
     }
-    // #1180: split sessions from CCR companions (#1097); companion path is the
-    // deterministic sibling per contentStoreRelPathFor — no decode to pair them.
+    // #1180: split sessions from their legacy content-store companions (#1097,
+    // pre-#9228); the companion is the deterministic sibling file — no decode to pair them.
     const companionSuffix = ".content-store.json";
     const sessionFiles: string[] = [];
     const companions: string[] = [];
@@ -344,14 +344,14 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
             // Cross-namespace exception: meta fill-once can migrate a session
             // _unknown/<h>.json -> ns/host_<h>.json without cleaning the old
             // path (kernel writes never delete the previous relPath), and
-            // saveContentStore only rewrites when dirty — so a moved session
-            // whose store was not re-saved since the move still reads its LIVE
-            // store from this stale duplicate's sibling (loadContentStore
-            // probes _unknown/ when the namespaced store is absent, and stops
-            // at the first EXISTING candidate). Co-deleting it here would lose
-            // retrievable originals. Skip when a surviving twin shares the
-            // hash stem and has no store of its own; the bytes stay referenced
-            // until the twin is swept, then the orphan pass collects them.
+            // the legacy content-store writer only rewrote when dirty — so a moved
+            // session whose companion was not re-saved since the move still kept its
+            // LIVE companion bytes in this stale duplicate's sibling (the legacy
+            // content-store reader probed _unknown/ when the namespaced companion was
+            // absent, stopping at the first EXISTING candidate). Co-deleting it here
+            // would orphan bytes a twin still points at. Skip when a surviving twin
+            // shares the hash stem and has no companion of its own; the bytes stay
+            // referenced until the twin is swept, then the orphan pass collects them.
             const stem = path.basename(file, ".json");
             let keepCompanion = false;
             for (const sf of matchingSessions(stem)) {
@@ -359,8 +359,8 @@ export async function gcSessionFiles(opts?: { dir?: string; store?: SessionStore
                 let twinHasOwnStore = false;
                 try {
                     const s2 = await stat(sf.slice(0, -".json".length) + companionSuffix);
-                    // Existence alone is not adoption: loadContentStore falls
-                    // through to _unknown/ when the namespaced store exists but
+                    // Existence alone is not adoption: the legacy content-store reader fell
+                    // through to _unknown/ when the namespaced companion exists but
                     // is UNREADABLE — the stale sibling stays the twin's live
                     // store. Probe the shape, not the inode.
                     twinHasOwnStore = s2.isFile() && contentStoreTokens(await store.readRawFile(sf.slice(0, -".json".length) + companionSuffix)) !== null;

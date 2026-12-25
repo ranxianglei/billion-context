@@ -23,7 +23,7 @@ import { getUpdateVisibility, updateBannerPayload } from "../update-notes.js";
 import { clearPinAction, installVersionAction, pinCurrentAction, triggerManualCheck, updateActionsAvailable, updateStateSnapshot } from "./update-actions.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
-import { r3FaultTracker } from "../snapshot/plane.js";
+import { readSessionGateFlag, validGateSessionId, writeSessionGateFlag } from "./dsh-session-gate-store.js";
 import { BodyTooLargeError, headerValue, readBody } from "../server.js";
 import { dismissHostPlugin, visibleHostPluginNotices } from "../host-plugin-notice.js";
 import { dismissUpgradeNotice } from "../pck-notice.js";
@@ -522,9 +522,9 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && req.url === "/__bili/plugin/manifest") {
         // [#1271/#1278] kernelConfig carries no file/global compress settings; resolve the
         // GLOBAL view exactly like the request path does (applyCompressSettings) so every
-        // opt-in tool — acp_retrieve (#1271), absorb (#1278) — is advertised exactly when the
+        // opt-in tool — absorb (#1278) — is advertised exactly when the
         // operator enabled it at the global level. Unset fields floor to kernel defaults
-        // (DEFAULT_CCR_CONFIG et al. inside applyCompressSettings); per-request/route overrides
+        // inside applyCompressSettings; per-request/route overrides
         // are still enforced at execution time, so the manifest stays conservative as #1192
         // requires. Do not "simplify" this back to `config`.
         // #3243: pass the pack surface's tool descriptions too — resolved from the SAME
@@ -744,20 +744,11 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 res.end(JSON.stringify({ ok: false, error: "requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full" }));
                 return;
             }
-            // Clear BOTH latch planes: the persisted row (by raw id) and the
-            // in-memory breaker — for every sid the row can resolve to. The
-            // latch row's ledger_id can still be the sessRaw placeholder
-            // (first fault before any stage-0 run) while the breaker is
-            // keyed by the real sid, so clear both resolvable keys (plus the
-            // raw id itself, which is the sid in the common no-conversation
-            // case). clearLatched on a non-latched key is a no-op.
+            // Clear the persisted latch row (by raw id). The in-memory R3
+            // breaker went away with stage-0 (runStage0); nothing latches in
+            // memory anymore, so there is no second plane to clear here.
             const ledgerId = store.snapR3LatchClear(parsed.sessRaw);
-            const keys = new Set<string>([parsed.sessRaw]);
-            if (ledgerId !== null) keys.add(ledgerId);
-            const convSid = store.snapSidOfRaw(parsed.sessRaw);
-            if (convSid !== null) keys.add(convSid);
-            for (const k of keys) r3FaultTracker.clearLatched(k);
-            log("info", `[admin] POST /__bili/snapshot/r3-unlatch sessRaw=${parsed.sessRaw.slice(0, 12)}… ledgerId=${ledgerId ?? "no-row"} in-memory-keys=[${[...keys].join(", ")}]`);
+            log("info", `[admin] POST /__bili/snapshot/r3-unlatch sessRaw=${parsed.sessRaw.slice(0, 12)}… ledgerId=${ledgerId ?? "no-row"}`);
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: true, persistedRowCleared: ledgerId !== null, ledgerId: ledgerId ?? undefined }));
             return;
@@ -1068,6 +1059,64 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             return;
         }
     }
+    // #9180: per-session million-context gate (DSH host plugin). Per-session
+    // rows in session_ext ("mc:enabled"); an absent row means compression is
+    // allowed — the historical default, never flipped by this feature. The
+    // plugin relays the DSH host UI here through the engine's own HTTP
+    // surface (register.base), so every lane (inline/spawn/attach) reaches
+    // the same store. 503 on a store error: the plugin fails open, which IS
+    // the historical behavior.
+    // The plugin GETs with ?sessionId=... always attached, so match on the
+    // path only (req.url carries the query) — same discipline as the snapshot
+    // route above (split("?")[0]). A bare === match would 404 every real read.
+    if (req.url?.split("?")[0] === "/__bili/plugin/session-gate" && req.method === "GET") {
+        const sessionId = new URL(req.url, "http://127.0.0.1").searchParams.get("sessionId") ?? "";
+        if (!validGateSessionId(sessionId)) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "sessionId is required" }));
+            return;
+        }
+        const result = readSessionGateFlag(sessionId);
+        res.writeHead(result.ok ? 200 : 503, { "content-type": "application/json" });
+        res.end(JSON.stringify(result.ok
+            ? { ok: true, sessionId: sessionId.trim(), enabled: result.enabled }
+            : { ok: false, error: result.error }));
+        return;
+    }
+    if (req.url?.split("?")[0] === "/__bili/plugin/session-gate" && req.method === "POST") {
+        try {
+            const body = await readBody(req);
+            let payload: unknown;
+            try {
+                payload = JSON.parse(body.toString("utf8"));
+            } catch {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "invalid JSON body" }));
+                return;
+            }
+            const rec = payload !== null && typeof payload === "object" ? (payload as { sessionId?: unknown; enabled?: unknown }) : undefined;
+            const sessionId = rec !== undefined && typeof rec.sessionId === "string" ? rec.sessionId.trim() : "";
+            if (!validGateSessionId(sessionId)) {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "sessionId is required" }));
+                return;
+            }
+            if (rec === undefined || typeof rec.enabled !== "boolean") {
+                res.writeHead(400, { "content-type": "application/json" });
+                res.end(JSON.stringify({ ok: false, error: "enabled must be a boolean" }));
+                return;
+            }
+            const result = writeSessionGateFlag(sessionId, rec.enabled);
+            res.writeHead(result.ok ? 200 : 503, { "content-type": "application/json" });
+            res.end(JSON.stringify(result.ok
+                ? { ok: true, sessionId, enabled: result.enabled }
+                : { ok: false, error: result.error }));
+        } catch (err) {
+            res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: String(err) }));
+            return;
+        }
+    }
     // Unknown /__bili/ or /__acp/ path → 404 locally. These are bili's own
     // management prefixes; forwarding would leak the internal path to the
     // upstream (which 403s it) — #346. #3100: a frozen pre-update process 404s
@@ -1350,7 +1399,7 @@ function replicaIdFromUrl(url: string, suffix = ""): string | null {
 
 /** GET /__bili/memory — resident-pool diagnostics (#R3): process numbers plus
  * the per-session resident breakdown (lastMessages / pluginSnapshot /
- * blockContents / contentStore / state / other). Read-only, loopback-gated
+ * blockContents / state / other). Read-only, loopback-gated
  * with the rest of /__bili. Top 25 sessions by bytes. */
 async function sendMemoryReport(res: http.ServerResponse): Promise<void> {
     let peakRssBytes: number | null = null;
@@ -1450,8 +1499,6 @@ function sendStats(res: http.ServerResponse): void {
             // `blocks` (same definition as the web list) is the fold-count
             // denominator so the restore:fold ratio is computable from one endpoint.
             wholeBlockRestores: s.stats.wholeBlockRestores ?? 0,
-            wholeBlockRestoresPreciseAvailable: s.stats.wholeBlockRestoresPreciseAvailable ?? 0,
-            rangeRestores: s.stats.rangeRestores,
             blocks: s.state.blocks.length,
             // #901: window credibility — trusted (configured/registry) window vs the
             // largest input recent successful turns actually got through. A wide gap

@@ -51,9 +51,27 @@
  * ("step compaction failed: <message>; continuing the turn").
  */
 
-/** Stable opening sentence of dsh's COMPACTION_INSTRUCTION template
- * (verbatim from @deepseek-ai/dsh-compaction-basic, tracked per dsh release
- * like MAIN_SYSTEM_PREFIXES tracks Claude Code's system prompts, #970). */
+/** Stable opening sentences of dsh's COMPACTION_INSTRUCTION template, tracked
+ * per dsh release like MAIN_SYSTEM_PREFIXES tracks Claude Code's system
+ * prompts (#970). dsh REWROTE the instruction in 0.3.0 ("CONTEXT CHECKPOINT
+ * COMPACTION", verbatim from @deepseek-ai/dsh-compaction-basic summarizer.ts,
+ * unchanged through 0.4.0) — a single tracked prefix then goes permanently
+ * silent on every 0.3.0+ install: the #2193 failure mode (a reworded template
+ * blinds a text-only guard) re-armed by an upstream reword. The list tracks
+ * EVERY known wording; declared fields (dshCompactHeaderDeclared / the
+ * post-#6880 purpose stamp) lead identification on every lane and this text
+ * list is the fallback for installs that stamp nothing. */
+export const DSH_COMPACTION_INSTRUCTION_PREFIXES: readonly string[] = [
+    // 0.2.x wording (verified byte-exact through 0.2.3-alpha.3, the last 0.2.x)
+    "You are now acting as a compaction engine for this AI coding assistant",
+    // 0.3.0+ wording (rewritten in 0.3.0; unchanged through 0.4.0)
+    "You are performing a CONTEXT CHECKPOINT COMPACTION",
+];
+
+/** Back-compat alias: the FIRST tracked wording (0.2.x), kept ONLY for the
+ * existing test imports (#970 pin, the guard suite) — every src/ lane uses
+ * DSH_COMPACTION_INSTRUCTION_PREFIXES / DSH_COMPACTION_MARKER_SNIFFS; new
+ * code must never key off this. */
 export const DSH_COMPACTION_INSTRUCTION_PREFIX =
     "You are now acting as a compaction engine for this AI coding assistant";
 
@@ -128,7 +146,8 @@ export function isDshCompactionCall(protocol: string | null, parsed: unknown): b
     if (protocol === "responses") finalUser = lastResponsesInputUserText(parsed);
     else if (protocol === "openai" || protocol === "anthropic") finalUser = lastUserMessageText(protocol, parsed);
     if (finalUser === undefined) return false;
-    return finalUser.trimStart().startsWith(DSH_COMPACTION_INSTRUCTION_PREFIX);
+    const trimmed = finalUser.trimStart();
+    return DSH_COMPACTION_INSTRUCTION_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
 }
 
 /** #2709: raw-ASCII sniff of the instruction marker — the first 48 bytes of
@@ -137,10 +156,44 @@ export function isDshCompactionCall(protocol: string | null, parsed: unknown): b
  * never pays a JSON.parse; a hit still goes through the full marker-decisive
  * check below, so a conversation that merely MENTIONS the instruction string
  * in ordinary text does not false-positive (the real check requires the final
- * user message to START with the prefix). Exported so the client-side fetch
- * patch (#2763) mirrors the EXACT same bytes instead of re-deriving the
- * length. */
+ * user message to START with the prefix). Back-compat alias with NO src/
+ * consumers left (every lane sniffs DSH_COMPACTION_MARKER_SNIFFS below);
+ * kept for the existing test imports (#2763/#2709 suites). */
 export const DSH_COMPACTION_MARKER_SNIFF = DSH_COMPACTION_INSTRUCTION_PREFIX.slice(0, 48);
+
+/** EVERY tracked wording's 48-byte sniff (#2709 prefilter, list form). All
+ * src/ lanes sniff against THIS list so a 0.3.0+ instruction (rewritten
+ * wording) still passes the prefilter; the singular alias above has no
+ * src/ consumers left — test imports only. */
+export const DSH_COMPACTION_MARKER_SNIFFS: readonly string[] =
+    DSH_COMPACTION_INSTRUCTION_PREFIXES.map((prefix) => prefix.slice(0, 48));
+
+/** Declared-field identification (dsh 0.3.0+): dsh's OWN llm adapter stamps
+ * `x-deepseek-harness-compact: 1` on every auxiliary call whose
+ * GenerateOptions.purpose is "compaction" (@deepseek-ai/dsh llm-deepseek
+ * adapter; stamped since 0.2.x, unchanged through 0.4.0, and OUTSIDE bili's
+ * reach — the client-side x-bili-* strip never touches it). The header is a
+ * documented reserved name for dsh compaction calls (see
+ * docs/client-session-id-survey.md). Post-#6880 plugin installs additionally
+ * carry `x-bili-plugin-purpose: compaction` (trust-gated behind x-bili-plugin
+ * by pluginPurposeHeader). Both are DECLARATIONS from dsh itself: checking
+ * them FIRST makes the guard independent of the INSTRUCTION wording — the
+ * #2193 lesson is that a reworded template goes silently blind and
+ * permanently loses the substrate. The text list above remains the fallback
+ * for installs that stamp no header at all. */
+export const DSH_COMPACT_HEADER = "x-deepseek-harness-compact";
+
+/** True when the request declares itself a dsh compaction call via dsh's own
+ * adapter header. Mirrors plugin.ts headerValue semantics (multi-value: first
+ * wins; trimmed; empty = absent) — the value must be exactly "1", the only
+ * value the adapter stamps. */
+export function dshCompactHeaderDeclared(
+    headers: Record<string, string | string[] | undefined>,
+): boolean {
+    const v = headers[DSH_COMPACT_HEADER];
+    const s = typeof v === "string" ? v : Array.isArray(v) ? v[0] : undefined;
+    return s !== undefined && s.trim() === "1";
+}
 
 /** #2709 process-level count of passthrough-lane refusals (no session exists
  * on that lane, so the per-session #2490 ledger cannot record them). Exported
@@ -166,7 +219,7 @@ export async function detectPassthroughDshCompactionCall(
 ): Promise<boolean> {
     if (protocol === null) return false;
     let candidate: Buffer | undefined;
-    if (bodyBuffer.includes(DSH_COMPACTION_MARKER_SNIFF)) {
+    if (DSH_COMPACTION_MARKER_SNIFFS.some((sniff) => bodyBuffer.includes(sniff))) {
         candidate = bodyBuffer;
     } else {
         // A declared content-encoding hides the marker from the raw sniff —
@@ -179,7 +232,7 @@ export async function detectPassthroughDshCompactionCall(
         } catch {
             return false;
         }
-        if (!decoded.includes(DSH_COMPACTION_MARKER_SNIFF)) return false;
+        if (!DSH_COMPACTION_MARKER_SNIFFS.some((sniff) => decoded.includes(sniff))) return false;
         candidate = decoded;
     }
     let parsed: unknown;

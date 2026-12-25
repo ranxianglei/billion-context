@@ -1,6 +1,10 @@
 // #4491 S1-S3 stakes: the id-set algebra that classifies every row of the
 // issue's full-resend alignment table — new id = append, vanished cohort =
 // tombstone(reason), same id new bytes = edit, mass refresh = epoch flip.
+// retired-module pin: msgid-algebra — src/msgid-algebra.ts lost its
+// production callers in the #9174 lane-spine refactors (e0bf471, 1578d3f,
+// 15f8d54). This file pins the id-set algebra (#4491 S1-S3 stakes) so the
+// classification rules stay pinned if the lane is ever re-wired.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { alignIdSet, looksLikeSummaryCarrier, EPOCH_MIN_LEN, EPOCH_OVERLAP_THRESHOLD, SUMMARY_BATCH_MIN } from "../src/msgid-algebra.js";

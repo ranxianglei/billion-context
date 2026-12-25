@@ -15,7 +15,6 @@ const { executeSearchContext, extractPlanState } = await import(
 const core = createCore();
 const config = applyCompressSettings(defaultConfig(200_000), 200_000, {
     absorb: { enabled: true, minToolTokens: 50 },
-    ccr: { enabled: true, minToolTokens: 50 },
 }) as Config;
 const session = createSession("plan-normalization-benchmark");
 const messages: CoreMessage[] = Array.from({ length: 40 }, (_, i) => ({

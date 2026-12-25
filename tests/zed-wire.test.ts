@@ -217,7 +217,7 @@ test("zed lane: envelope unwrapped upstream, passthrough back down, session keye
         const inner = up.provider_request;
         assert.ok(inner && typeof inner === "object", "rewrapped envelope must carry the provider wire in provider_request");
         assert.ok(Array.isArray(inner.messages) && inner.messages.length === 1);
-        assert.ok(fwd.raw.includes("<acp tokens="), "request-side ACP processing must run inside the envelope (proxy mode)");
+        assert.ok(fwd.raw.includes("<acp dir=\"req\" tokens="), "request-side ACP processing must run inside the envelope (proxy mode)");
         // response: NDJSON bytes must pass through untouched
         assert.equal(out.text, NDJSON_RESPONSE, "NDJSON response must be byte-for-byte passthrough");
         assert.equal(fwd.raw.includes("x-bili-zed-lane"), false, "the zed marker header must not leak upstream");

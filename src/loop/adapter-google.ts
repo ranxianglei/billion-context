@@ -20,7 +20,7 @@ const PROXY_TOOL_SET = new Set([
     // here or their chunks raw-replay to the client as "real" calls. acp_cache
     // had the same gap before this change.
     "acp_retire", "acp_restore", "acp_rewrite", "acp_cache",
-    "acp_retrieve", "acp_rule", "acp_read_original_image",
+    "acp_rule", "acp_read_original_image",
     "bili_compress", "bili_decompress", "bili_search_context", "bili_status",
 ]);
 
@@ -467,7 +467,7 @@ export function createGoogleAdapter(
     clientSystem?: string,
     absorbName?: string,
     model?: string,
-    notes?: string[],
+    flowSystem?: string,
 ): CompressLoopAdapter {
     // Gemini carries the model in the URL path, not the body, so the server
     // hands it in; the body lookup only covers hand-built requests.
@@ -497,9 +497,6 @@ export function createGoogleAdapter(
     return {
         buildRequest(coreMessages, systemPrompt, body) {
             const contents = coreToGoogle(coreMessages, { model: modelVersion });
-            if (notes && notes.length > 0) {
-                for (const text of notes) contents.push({ role: "user", parts: [{ text }] });
-            }
             const rebuilt: Record<string, unknown> = { ...body, contents };
             // The model lives in the URL path, `alt=sse` in the query, and the
             // output cap in generationConfig.maxOutputTokens — a body carrying
@@ -507,9 +504,14 @@ export function createGoogleAdapter(
             delete rebuilt.model;
             delete rebuilt.stream;
             delete rebuilt.max_tokens;
-            const parts = [clientSystem, systemPrompt]
-                .filter((p): p is string => typeof p === "string" && p.length > 0)
-                .map((text) => ({ text }));
+            // #9229: flow-table authority — a booked system row renders as the
+            // single systemInstruction part the steady wire sent (byte-identical
+            // head across main and fold round, #6922 seam parity).
+            const parts = flowSystem !== undefined
+                ? [{ text: flowSystem }]
+                : [clientSystem, systemPrompt]
+                    .filter((p): p is string => typeof p === "string" && p.length > 0)
+                    .map((text) => ({ text }));
             if (parts.length > 0) rebuilt.systemInstruction = { parts };
             return rebuilt;
         },
@@ -938,8 +940,11 @@ export function createGoogleAdapter(
                         // so the stub carries NO parts — resending them duplicates
                         // the prose on the wire.
                         const finishChunk = parts.length > 0 ? sseFrame(cloneChunk(parsed, { parts: [] })) : rawBuf;
-                        yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
+                        // #9036: done BEFORE the finish stub — the core holds
+                        // post-done meta frames until save() has run and the
+                        // anchor frame is minted (see adapter-openai).
                         yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
                     } else {
                         yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
                     }

@@ -76,6 +76,7 @@ Usage:
   bili pi-test [opts --] [args]    like bili pi but injects --no-extensions (clean test)
   bili pi-inline [opts --] [args]  launch pi on the in-process engine — no proxy at all (BILI_PI_INLINE)
   bili opencode-inline [opts --] [args]  launch opencode on the in-process engine — no proxy at all (BILI_OPENCODE_INLINE)
+  bili dsh-inline [opts --] [args]   launch dsh on the in-process engine — no proxy at all (BILI_DSH_INLINE)
   bili codex [opts --] [args]      start a proxy + launch codex against it (cert-MITM)
   bili claude [opts --] [args]     start a proxy + launch claude against it (cert-MITM)
   bili omp [opts --] [args]        start a proxy + launch omp against it (cert-MITM)
@@ -232,10 +233,10 @@ Launcher (bili pi / bili codex / bili claude / bili omp / bili opencode / bili h
     bili -F http://127.0.0.1:7897 codex   # route bili's upstream through a proxy (gost-style -F)
 
 Options (override config file / env):
-  -i, --inline                     run the client's compression IN-PROCESS (pi/opencode;
-                                   same as "bili pi-inline"; must precede the client name)
+  -i, --inline                     run the client's compression IN-PROCESS (pi/opencode/dsh;
+                                   same as "bili <client>-inline"; must precede the client name)
   -s, --server                     force the proxy posture — spawn/attach, never inline
-                                   (pi/opencode; overrides an inherited BILI_PI_INLINE=1)
+                                   (pi/opencode/dsh; overrides an inherited BILI_*_INLINE=1)
   -F <url>                         upstream proxy to forward through (gost-style;
                                    http://host:port; must precede the client name)
   --port <N>                       listen port (start: 8787; launcher default: random free port)
@@ -760,19 +761,20 @@ export function parseArgs(argv: string[]): Parsed {
             console.error(`bili: ${posture === "inline" ? "-i/--inline" : "-s/--server"} needs a client lane — e.g. \`bili -${posture === "inline" ? "i" : "s"} pi\``);
             process.exit(2);
         }
-        const inlineVariant = client === "pi" || client === "pi-inline" ? "pi-inline" : client === "opencode" || client === "opencode-inline" ? "opencode-inline" : undefined;
+        const inlineVariant = client === "pi" || client === "pi-inline" ? "pi-inline" : client === "opencode" || client === "opencode-inline" ? "opencode-inline" : client === "dsh" || client === "dsh-inline" ? "dsh-inline" : undefined;
         if (inlineVariant === undefined) {
-            console.error(`bili: -i/-s only apply to the pi and opencode lanes (got "${client}")`);
+            console.error(`bili: -i/-s only apply to the pi, opencode and dsh lanes (got "${client}")`);
             process.exit(2);
         }
         if (posture === "inline") {
             client = inlineVariant;
         } else if (client === inlineVariant) {
-            console.error(`bili: ${client} IS the inline lane — use \`bili -s ${inlineVariant === "pi-inline" ? "pi" : "opencode"}\``);
+            console.error(`bili: ${client} IS the inline lane — use \`bili -s ${inlineVariant === "pi-inline" ? "pi" : inlineVariant === "opencode-inline" ? "opencode" : "dsh"}\``);
             process.exit(2);
         } else {
             if (inlineVariant === "pi-inline") overrides.BILI_PI_INLINE = "0";
-            else overrides.BILI_OPENCODE_INLINE = "0";
+            else if (inlineVariant === "opencode-inline") overrides.BILI_OPENCODE_INLINE = "0";
+            else overrides.BILI_DSH_INLINE = "0";
         }
     }
 
@@ -1312,7 +1314,7 @@ export async function main(): Promise<void> {
     void hydrateNoticeReceipts();
     // #5753: the same carrier rules now cover host-plugin dismissals, the
     // apig-resign pending queue, the rollout install id, and the
-    // prefix-affinity snapshot. All no-op on legacy-only instances and
+    // prefix-affinity snapshot. All no-op on instances without a unified store and
     // before anything created the storage singleton.
     void hydrateHostPluginDismissals();
     void hydrateResignPending();
