@@ -42,6 +42,16 @@ import { rmrf } from "./tmp-rm.ts";
 import { buildAbsorbSystemPrompt, ABSORB_TOOL_NAME } from "../src/compress-tool.ts";
 import { GENERATION_BOUNDARY_NOTE } from "../src/generation-boundary.ts";
 
+// This suite asserts the NON-egress cache lifecycle: host-rendered <acp>
+// refs drive the fold trigger over a proxy-mode harness that disables
+// persistence. The egress plane is ON by default since 3da8707ea, and with
+// the SessionStore disabled the egress oplog cannot stamp message ids, the
+// kernel ref allocator skips id-less rows, no refs ever render, and folds
+// never fire (#9319) — every cache assertion then collapses. Pin
+// BILI_ROLLOUT_EGRESS_PLANE=0 to keep the suite testing what it asserts.
+// Dedicated egress coverage lives in tests/egress-*.test.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 type Item = Record<string, unknown>;
 type Wire = "responses" | "chat" | "anthropic" | "google";
 

@@ -99,6 +99,16 @@ import { getSession } from "../src/session.ts";
 import { DSH_CHECKPOINT_OPEN_TAG, DSH_CHECKPOINT_PREAMBLE_PREFIX } from "../src/server/dsh-compaction-guard.ts";
 import { rmrf } from "./tmp-rm.ts";
 
+// This suite asserts the NON-egress cache lifecycle: host-rendered <acp>
+// refs drive the fold trigger over a proxy-mode harness that disables
+// persistence. The egress plane is ON by default since 3da8707ea, and with
+// the SessionStore disabled the egress oplog cannot stamp message ids, the
+// kernel ref allocator skips id-less rows, no refs ever render, and folds
+// never fire (#9319) — every cache assertion then collapses. Pin
+// BILI_ROLLOUT_EGRESS_PLANE=0 to keep the suite testing what it asserts.
+// Dedicated egress coverage lives in tests/egress-*.test.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const LT = "\x3c";
 const GT = "\x3e";
 const OPEN_TAG = LT + "acp ";
@@ -192,7 +202,7 @@ function toolsOf(entry: Record<string, unknown>, wire: Wire): Unit[] {
             }
             if (part.functionResponse) {
                 const fr = part.functionResponse as Record<string, unknown>;
-                out.push({ k: "tr", id: "", content: norm((fr.response as Record<string, unknown>)?.result ?? fr.response) });
+                out.push({ k: "tr", id: "", content: norm((fr.response as Record<string, unknown>)?.output ?? fr.response) });
             }
         }
     }
@@ -225,7 +235,7 @@ function orderedUnits(entry: Record<string, unknown>, wire: Wire): Unit[] {
             out.push({ k: "tu", id: "", name: String(fc.name), input: norm(fc.args) });
         } else if (part.functionResponse) {
             const fr = part.functionResponse as Record<string, unknown>;
-            out.push({ k: "tr", id: "", content: norm((fr.response as Record<string, unknown>)?.result ?? fr.response) });
+            out.push({ k: "tr", id: "", content: norm((fr.response as Record<string, unknown>)?.output ?? fr.response) });
         }
     }
     return out;
@@ -459,7 +469,13 @@ const adapters: Record<Wire, { model: string; path: string; buildBody: (items: C
             contents: items.flatMap((it): Record<string, unknown>[] => "pair" in it
                 ? [
                     { role: "model", parts: [{ functionCall: { name: "compress", args: it.pair.args } }] },
-                    { role: "user", parts: [{ functionResponse: { name: "compress", response: { result: it.pair.result } } }] },
+                    // The canonical result encoding is the single-key {output}
+                    // wrapper (kernel jsonValue / #9076 envelope-client contract):
+                    // googleToCore unwraps it to the plain receipt text, which is
+                    // what reconcilePluginFoldCallIds matches against. A foreign
+                    // wrapper key leaves the receipt JSON-wrapped, the fold never
+                    // reconciles, and the kernel anchor leaks onto the wire (#9321).
+                    { role: "user", parts: [{ functionResponse: { name: "compress", response: { output: it.pair.result } } }] },
                 ]
                 : [{ role: it.role === "user" ? "user" : "model", parts: [{ text: it.text }] }]),
             systemInstruction: { parts: [{ text: SYS }] },
