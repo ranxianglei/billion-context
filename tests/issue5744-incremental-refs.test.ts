@@ -28,6 +28,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { UnifiedStore } from "../src/storage/store.ts";
+import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
 import type { LegacySessionLike } from "../src/storage/ingest.ts";
 import type { CoreMessage } from "acp-kernel";
@@ -101,7 +102,7 @@ interface StatementMeter {
 
 /** Counts statement executions whose SQL touches the refs table. \brefs\b
  *  matches the refs table only (never dead_refs — no word boundary before it). */
-function instrument(store: UnifiedStore): StatementMeter {
+function instrument(store: UnifiedStore, table = /\brefs\b/): StatementMeter {
     const db = (store as unknown as {
         db: { prepare(q: string): unknown } & Record<string, unknown>;
     }).db;
@@ -109,7 +110,7 @@ function instrument(store: UnifiedStore): StatementMeter {
     let touching = 0;
     db.prepare = ((q: string) => {
         const stmt = orig(q);
-        const isRefs = /\brefs\b/.test(q);
+        const isRefs = table.test(q);
         return {
             run: (...args: unknown[]) => {
                 if (isRefs) touching += 1;
@@ -135,6 +136,75 @@ function instrument(store: UnifiedStore): StatementMeter {
         },
     };
 }
+
+test("#8637: dead refs retain timestamps across saves and moves, and lifted refs disappear", (t) => {
+    const dir = tmpdir("bili-8637-");
+    const file = path.join(dir, "index.db");
+    const { shadow, store } = openPair(dir);
+    const db = openSqliteDatabase(file, "node:sqlite").db;
+    const meter = instrument((shadow as unknown as { sync: UnifiedStore }).sync, /\bdead_refs\b/);
+    let closed = false;
+    const close = () => {
+        if (closed) return;
+        meter.dispose();
+        db.close();
+        shadow.close();
+        store.close();
+        closed = true;
+    };
+    t.after(() => {
+        close();
+        rmBestEffort(dir);
+    });
+    const save = (refs: string[], lastSeen: number) => {
+        const legacy = mkLegacy("tombstones", 2);
+        legacy.state.deadRefs = refs;
+        legacy.lastSeen = lastSeen;
+        meter.reset();
+        shadow.record(legacy);
+    };
+    const refs = Array.from({ length: 1000 }, (_, i) => refToken(i + 10));
+    save(refs, 2000);
+    assert.ok(meter.refsTouching() <= 10);
+    const first = store.getDeadRefs("tombstones");
+    assert.equal(first.length, refs.length);
+    db.exec("CREATE TABLE writes(op TEXT)");
+    for (const op of ["UPDATE", "INSERT", "DELETE"]) {
+        db.exec(`CREATE TRIGGER count_${op} AFTER ${op} ON dead_refs BEGIN INSERT INTO writes VALUES ('${op}'); END`);
+    }
+    const writes = () => db.prepare("SELECT op FROM writes ORDER BY rowid").all().map((row) => (row as { op: string }).op);
+    save(refs, 3000);
+    assert.equal(writes().length, 0);
+    assert.equal(meter.refsTouching(), 1);
+    assert.deepEqual(store.getDeadRefs("tombstones"), first);
+
+    const extra = refToken(2000);
+    save([...refs, extra], 4000);
+    assert.deepEqual(writes(), ["INSERT"]);
+    assert.ok(meter.refsTouching() <= 3);
+    const appended = store.getDeadRefs("tombstones")[refs.length];
+    assert.equal(appended.recordedAt, 4000);
+    save([extra, ...refs.slice(2)], 5000);
+    assert.ok(meter.refsTouching() <= 12);
+    assert.deepEqual(store.getDeadRefs("tombstones"), [
+        { ...appended, ord: 0 },
+        ...first.slice(2).map((row) => ({ ...row, ord: row.ord - 1 })),
+    ]);
+    save([], 6000);
+    assert.deepEqual(store.getDeadRefs("tombstones"), []);
+    save([extra, "legacy-a", "legacy-b"], 7000);
+    save(["legacy-b", extra], 8000);
+    close();
+    const reopened = UnifiedStore.open(file);
+    try {
+        assert.deepEqual(reopened.getDeadRefs("tombstones"), [
+            { ord: 0, ref: "legacy-b", refNum: Number.MAX_SAFE_INTEGER, recordedAt: 7000 },
+            { ...appended, ord: 1, recordedAt: 7000 },
+        ]);
+    } finally {
+        reopened.close();
+    }
+});
 
 test("#5744: steady-state saves touch O(new) refs rows, never the full history", () => {
     const dir = tmpdir("bili-5744-steady-");

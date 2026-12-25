@@ -435,6 +435,39 @@ export interface IngestSessionInput {
     stateFields?: Record<string, string>;
 }
 
+/** #8637: the planner supplies lastSeen on every save. Keep recorded_at
+ *  with a surviving tombstone, including when lifting a neighbour shifts it. */
+export function* deadRefBatches(
+    sessionId: string,
+    stored: IngestSessionInput["deadRefs"],
+    incoming: IngestSessionInput["deadRefs"],
+): Generator<{ sql: string; params: (string | number)[] }> {
+    const columns = 5;
+    const batchSize = Math.floor(REF_STMT_MAX_PARAMS / columns);
+    const insert = "INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES ";
+    const batchSql = (count: number) => insert + Array(count).fill("(?, ?, ?, ?, ?)").join(", ");
+    const lastStoredOrd = stored.at(-1)?.ord ?? -1;
+    let previousByRef: Map<string, number> | undefined;
+    let params: (string | number)[] = [];
+    for (const row of incoming) {
+        const old = stored[row.ord];
+        if (old?.ord === row.ord && old.ref === row.ref && old.refNum === row.refNum) continue;
+        if (!previousByRef && row.ord <= lastStoredOrd) {
+            previousByRef = new Map();
+            for (const d of stored) previousByRef.set(d.ref, d.recordedAt);
+        }
+        const recordedAt = previousByRef?.get(row.ref) ?? row.recordedAt;
+        params.push(sessionId, row.ord, row.ref, row.refNum, recordedAt);
+        if (params.length === batchSize * columns) {
+            yield { sql: batchSql(batchSize), params };
+            params = [];
+        }
+    }
+    if (params.length) {
+        yield { sql: batchSql(params.length / columns), params };
+    }
+}
+
 /** Extension-namespace guards (#3069): keys/namespaces are non-empty
  *  printable ASCII-range strings up to 256 chars — loose by design (callers
  *  namespace by convention like "r3:" / "web:" / "lane:"), hostile by
@@ -2387,13 +2420,20 @@ export class UnifiedStore {
             // dead_refs: tombstones can be LIFTED (backing message
             // reappears) — the array is authoritative, so rows at ords the
             // incoming set no longer covers are stale and must go.
-            this.db.prepare("DELETE FROM dead_refs WHERE session_id = ? AND ord >= ?").run(s.sessionId, input.deadRefs.length);
-            for (const d of input.deadRefs) {
-                this.db
-                    .prepare(
-                        "INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id, ord) DO UPDATE SET ref = excluded.ref, ref_num = excluded.ref_num, recorded_at = excluded.recorded_at",
-                    )
-                    .run(s.sessionId, d.ord, d.ref, d.refNum, d.recordedAt);
+            const storedDead = input.deadRefs.length ? this.getDeadRefs(s.sessionId) : [];
+            if (!input.deadRefs.length || (storedDead.at(-1)?.ord ?? -1) >= input.deadRefs.length) {
+                this.db.prepare("DELETE FROM dead_refs WHERE session_id = ? AND ord >= ?").run(s.sessionId, input.deadRefs.length);
+            }
+            let deadStatement: ReturnType<SqliteDatabase["prepare"]> | undefined;
+            let deadParamCount = 0;
+            for (const { sql, params } of deadRefBatches(s.sessionId, storedDead, input.deadRefs)) {
+                if (!deadStatement || deadParamCount !== params.length) {
+                    deadStatement = this.db.prepare(
+                        sql + " ON CONFLICT(session_id, ord) DO UPDATE SET ref = excluded.ref, ref_num = excluded.ref_num, recorded_at = excluded.recorded_at",
+                    );
+                    deadParamCount = params.length;
+                }
+                deadStatement.run(...params);
             }
 
             // refs: the incoming array is AUTHORITATIVE — native compaction
