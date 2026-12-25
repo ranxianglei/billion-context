@@ -1541,7 +1541,21 @@ const assignRefsNode: PipelineNode = {
             : isMessageProtected(m, ctx.config, failedCompressCallIds)) ||
           (latest ? isMessageLatestProtected(m, latest) : false)
         : false);
-    const refResult = assignRefs(io.messages, {
+    // #9310: the ref map MUST cover the same array the recommendation engine
+    // scans. In the incremental pass that array is ctx.ledgerView (the FULL
+    // ledger), not io.messages (the fresh tail). Assigning refs to the tail only
+    // left every seed message — above all the server-recorded res rows (assistant
+    // reasoning / tool-call / text), which are recorded after the kernel pass and
+    // re-enter as seed on the next turn — permanently ref-less. buildCompressibleRanges
+    // then skipped every one of them ("no ref" gate) and the session reported
+    // "nothing compressible" even at 500%+ usage (issue #9310). Off the incremental
+    // pass ctx.ledgerView is undefined, so this falls back to io.messages and the
+    // full pass is byte-identical. assignRefs is idempotent — an id that already
+    // holds a ref is skipped (refs.ts `if (prev) ... continue`) — so rescanning the
+    // ledger never churns existing refs; seed rows carry ledgerSeq=rid and take the
+    // #4316 ledgerSeq channel, reproducing m<rid> byte-for-byte (== the flow table
+    // and the #9151 cold-rebuild overlay).
+    const refResult = assignRefs(ctx.ledgerView ?? io.messages, {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
       egressPlaneOn: ctx.config.egressPlaneOn,
@@ -1777,8 +1791,21 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     // (ctx.ledgerView) — the tail-only input is never foldable on its own.
     // undefined = judge on the input (the full pass, byte-identical).
     const scan = ctx.ledgerView ?? io.messages;
+    // #9316: when the host hands us an applyView (the advisory / status
+    // recompute lanes), BUILD on it too — not only screen on it. Building on
+    // the larger `scan` produced units whose boundary refs fall OUTSIDE the
+    // applyView → BoundaryNotFoundError at the screen → silently dropped. The
+    // #9316 incident: scan=40, applyView=15, every unit died at the screen and
+    // the session never folded (usage overflowed to 510%). With no applyView set
+    // — today's incremental #9160 pass and the plain full pass both leave it
+    // unset — build falls back to `scan` exactly as before, byte-identical,
+    // including the #2663 pre-prune integritySource split (screenArray may still
+    // be the pre-prune original; build stays on the post-prune view, a superset
+    // relationship that never strands a ref). An incremental caller that does set
+    // applyView builds on it too — the #3236-consistent behavior, not a new path.
+    const buildArray = io.effects.applyView ?? scan;
     const protectedRefs = computeProtectedRefs(
-      scan,
+      buildArray,
       io.state,
       ctx.config,
       ctx.countTokens,
@@ -1789,7 +1816,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     const screenArray =
       io.effects.applyView ?? io.effects.originalMessages ?? scan;
     const contextRanges = buildCompressibleRanges(
-      scan,
+      buildArray,
       io.state,
       ctx.config,
       protectedRefs,

@@ -440,19 +440,20 @@ export function resolveEgressAuthority(args: {
     // record diff's `prev`) stays the full view so capture rows are still retired
     // / preserved by the diff.
     //
-    // #8841 (mid-history fork): also cap the swap base at the fork point
-    // (egress_base_rid). A fork child inherits the parent's WHOLE flow, but its
-    // branch diverges at the fork point — rows beyond it are the PARENT's
-    // continuation, never the child's lineage. Without the cap, arrival-order
-    // pairing over-pairs the child's fresh tail onto a parent row past the fork
-    // (the child's new message was replaced by the parent's: T2 child conv showed
-    // the parent's u5 where the child's message-6 belonged). For a normal session
-    // egress_base_rid == the last recorded row (buildAck sets it to currentBaseRid
-    // each turn), so the cap is a no-op; it only bites a diverged child whose
-    // seeded base rid sits behind the inherited flow's max rid. The returned
-    // `base` (the record diff's prev) stays the FULL view so the parent rows past
-    // the fork are still retired by the diff (one D-run), never copied into the
-    // child's swap identity.
+    // #8841 / #9302 (swap base cap): cap the swap base at the fork point /
+    // client ack base (egress_base_rid). The cap's original rationale (#8841) was
+    // mid-history fork children that inherited the parent's WHOLE flow — rows past
+    // the fork were the PARENT's continuation, and arrival-order pairing
+    // over-paired the child's fresh tail onto them (T2: the child's conv showed the
+    // parent's u5 where the child's message-6 belonged). #9302 CUTS the egress
+    // ledger at the fork point, so a fork child's flow no longer holds the parent's
+    // post-fork rows and the cap is no longer load-bearing for that case. It stays
+    // as the general incremental-lane guard: for a normal session egress_base_rid
+    // == the last recorded row (buildAck sets it to currentBaseRid each turn), so
+    // the cap is a no-op; it only bites a diverged session whose base rid sits
+    // behind the flow's max rid (e.g. a client echo reordered past the ack base).
+    // The returned `base` (the record diff's prev) stays the FULL view so rows past
+    // the base are still retired by the diff, never copied into the swap identity.
     const forkPointRid = st.getEgressBaseRid?.(sessionId) ?? null;
     const swapBaseView = base0.view.filter((r) => {
         if (r.direction === "res") return false;
@@ -720,10 +721,11 @@ export function recordEgressTurnSafely(
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
         /** #8349 review (Finding A): envelope cmd=create is the client's fresh
-          *  truth — forward it so recordEgressTurn keeps diffEgressView's
-          *  force-retire (the create re-anchors the session). #8908: the D gate
-          *  is retired, but the reanchor path still emits its D-run; the openai
-          *  lane passes the same. */
+          *  truth — forward it so recordEgressTurn re-anchors the session. #9298:
+          *  the reanchor retirement is now explicit — an UNTAGGED create emits ONE
+          *  D+range over the non-system prev rows (buildCreateReanchorOps); a
+          *  rid-TAGGED create keeps cited rows' identity (buildFoldOps). The old
+          *  diffEgressView force-retire is gone; the openai lane passes the same. */
         reanchor?: boolean;
         /** 2026-12-10 (owner ruling — previous_response_id as identity anchor): the
           *  caller's chain declaration (the responses lane passes it when the body
@@ -741,6 +743,13 @@ export function recordEgressTurnSafely(
           *  cutoff does not reject them (which re-mints each seed row every
           *  turn and bloats the ledger). */
         incrementalResend?: boolean;
+        /** #9301: the client's anchor rid this turn reconciles FROM — set iff the
+          * turn is a RECONCILE (the client's anchor was BEHIND the last anchor the
+          * server issued and the reply's delivery was lost). Forwarded to
+          * recordEgressTurn so the record leg retires ONLY the orphan rows booked
+          * after it (buildReconcileOps) and keeps the prefix the client still
+          * holds — instead of a whole-round re-anchor that would drop the prefix. */
+        reconcileAnchorRid?: number;
         /** #8970: passed straight to recordEgressTurn — when present, the
           * append is DEFERRED (the batch is buffered as the turn's pending;
           * save() flushes it at res-done). */
@@ -768,6 +777,7 @@ export function recordEgressTurnSafely(
             chainDeclared: args.chainDeclared,
             truncatedRids: args.truncatedRids,
             incrementalResend: args.incrementalResend,
+            reconcileAnchorRid: args.reconcileAnchorRid,
             deferTo: args.deferTo,
         });
     } catch (err) {

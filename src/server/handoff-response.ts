@@ -492,7 +492,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             foldEarlyIntoRow();
         },
         save() {
-            if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            // #9320: an empty reply must not skip a deferred turn's pending req-batch
+            // flush — the request was sent and must be recorded even when the model
+            // returned no output. Res-row booking is a no-op on empty messages.
+            if (discarded || (!messages.size && !deferred) || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
             // #8936 (review fix): skip ONLY a no-change re-save (see `dirty`
             // above). A re-save after further deltas must still run — it
             // refreshes metadata.handoffResponse/handoffReply and folds or

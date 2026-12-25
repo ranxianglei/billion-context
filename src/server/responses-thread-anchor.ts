@@ -48,6 +48,9 @@ export function readResponseAnchor(sessionId: string): ResponseAnchor | undefine
         // Ledger rows always carry a rid — diffEgressView allocates it at insert
         // (EgressViewRow.rid is optional only for client-built diff inputs). A res
         // row without one cannot be the delta-cut boundary, so skip it.
+        // A res row without a ledger rid is not addressable, so it cannot be
+        // the delta-cut anchor; EgressViewRow.rid is typed optional only for
+        // client-built diff inputs — live-ledger rows always carry one.
         if (typeof r.rid !== "number") continue;
         return { resid: r.msgid, anchorRid: r.rid };
     }

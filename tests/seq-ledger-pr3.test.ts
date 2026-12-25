@@ -105,14 +105,14 @@ test("S12a: cloneSessionRows copies parent rows with identical seqs, lineage col
     st.close(); // release the handle before test.after's rmSync — Windows cannot unlink an open index.db
 });
 
-test("S12b: partial branch (throughSeq) clones only the prefix", async () => {
+test("S12b: fork clones the whole ledger (#9302 full copy — throughSeq no longer truncates)", async () => {
     const st = store();
     const parent = legacyLike("pr3-parent-2", [msg("a"), msg("b"), msg("c"), msg("d")]);
     st.ingestSession(planIngest(parent));
     st.cloneSessionRows("pr3-parent-2", "pr3-child-2", 2);
     const rows = st.getMessages("pr3-child-2");
-    assert.equal(rows.length, 3);
-    assert.deepEqual(rows.map((r) => r.msgId), ["a", "b", "c"]);
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map((r) => r.msgId), ["a", "b", "c", "d"]);
     st.close(); // release the handle before test.after's rmSync — Windows cannot unlink an open index.db
 });
 

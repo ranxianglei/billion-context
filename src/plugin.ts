@@ -8,7 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressFoldDelta, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressInvariantFaultError, recordEgressFoldDelta, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
 import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, reasoningBlankRidsFromRefs } from "./server/egress-lane-io.js";
@@ -37,7 +37,7 @@ import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
-import { prependAcpTagToWire, prependResponsesTextTag, shiftResponsesCitation } from "./server/acp-tag-wire.js";
+import { appendAnchorToWire, prependAcpTagToWire, prependResponsesTextTag, shiftResponsesCitation } from "./server/acp-tag-wire.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -1682,7 +1682,7 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // the revision is only the cheap early-exit token.
     const activeBlockSet = session.state.blocks.filter((b) => b.active).map((b) => b.blockId).sort();
     const parentRevision = forkHash({ sessionId: session.id, seq: orderedMessages.length, blockSet: activeBlockSet });
-    return { protocolVersion: 2, status: "exact", sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
+    return { protocolVersion: 2, status: "exact", sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, orderedRids: messages.map((m) => m.ledgerSeq), messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
 }
 
 /** #2671 Phase 2b transition digest: fork protocol v1 hashed the ENTIRE
@@ -1980,8 +1980,55 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 child.state.blocks.push({ ...structuredClone(b), ...(expandedChildren.has(b.blockId) ? { active: false, expanded: true } : {}) });
                 child.blockContents.set(b.blockId, structuredClone(parent.blockContents.get(b.blockId)!));
             }
-            // Keep the issued ref namespace reserved, including dead refs, to prevent reuse.
-            child.state.messageRefs = structuredClone(parent.state.messageRefs);
+            // #9302: forkToNow = the fork point is the parent's current end (the
+            // child inherits the whole conversation). forkPrefixRids = the rid (ledgerSeq)
+            // of the conversation prefix the child inherits — the egress ledger's cut
+            // boundary, selected MEMBERSHIP-wise by exact rid. rid IS the message identity
+            // (#9013: msgid retired; rawId is NOT identity — parsing "r<rid>" back out is a
+            // rule-0 fallback that silently degrades host/summary ids, and a summary's id
+            // carries no rid at all). ledgerSeq is the row's structured rid, stamped at
+            // source by stampFlowNumbers for EVERY conversation row (kernel + summary
+            // alike). Non-null only for an EGRESS-plane mid-history cut (a fork-to-now has
+            // no cut; an egress-off parent has no egress ledger to cut, and its served
+            // conversation is rebuilt from kernel state regardless). The membership
+            // identifies the prefix rows exactly, so host-pinned parents and folded
+            // prefixes cut correctly (review B) and interleaved res/system rows are never
+            // counted as conversation rows. Computed here because the ref namespace below
+            // depends on it.
+            const forkToNow = prefix.length === snapshot.orderedMessages.length;
+            let forkPrefixRids: number[] | null = null;
+            if (!forkToNow && parent.metadata.egressAuthority === true) {
+                // A point cut needs the prefix's exact rids. orderedRids is parallel to
+                // orderedMessages (both derived from the same stamped source); an undefined
+                // rid means the source was not rid-stamped (op-log unavailable) — refuse
+                // loudly rather than cut on a guessed boundary (no-fallback).
+                const rids = snapshot.orderedRids.slice(0, request.branchPoint.messageCount);
+                if (rids.some((r) => typeof r !== "number")) {
+                    return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_RIDS_MISSING", error: "mid-history egress fork: the prefix carries no stamped rid (ledgerSeq) — the op-log source is unavailable, cannot cut the ledger membership-wise" });
+                }
+                forkPrefixRids = rids as number[];
+            }
+            // #9302: a position-0 mid-history EGRESS fork (empty prefix) has no messages
+            // to cut the ledger to — refuse loudly rather than silently whole-copying the
+            // parent tail (no-fallback). (Host-pinned parents and folded prefixes are NOT
+            // refused: the membership cut attributes them correctly.) Egress-OFF forks
+            // are untouched: they have no egress ledger to cut, and the child's served
+            // conversation is rebuilt from its kernel state (the prefix) regardless.
+            if (!forkToNow && parent.metadata.egressAuthority === true && prefix.length === 0) {
+                return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_EMPTY_PREFIX", error: "mid-history egress fork with an empty prefix (position-0) has no messages to cut the ledger to" });
+            }
+            // A cut (mid-history) EGRESS fork inherits only the prefix, so the
+            // parent's post-prefix refs would be stale: they collide with the child's
+            // divergent rid space and make the egress view filter retain the child's
+            // own response rows (the child's first response re-issues a rid the
+            // parent had spent on a message the child never received). Prune the ref
+            // namespace to the prefix for egress cuts (forkPrefixRids != null). Everything
+            // else — egress-off forks and fork-to-now — keeps the parent's full
+            // namespace reserved: the child must never reuse a parent ref (#2620
+            // dead-ref reservation).
+            child.state.messageRefs = forkPrefixRids !== null
+                ? { byRaw: {}, byRef: {} }
+                : structuredClone(parent.state.messageRefs);
             for (const { rawId, ref } of prefix) {
                 // #2620: ref null = intentionally unaddressable; keep the raw id reserved under
                 // the kernel sentinel exactly as the parent holds it. byRef/tokenSnapshot are
@@ -2071,46 +2118,14 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.stats.localInputEstimate = child.stats.contextTokens;
             const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
-            await publishForkSession(child, parent.id);
-            // #8841: the child's envelope base is the FORK POINT, not the end of
-            // the copied parent flow. publishForkSession replicates the parent's
-            // WHOLE flow verbatim (ruling 7439), so without this the child's
-            // sessions.egress_base_rid stays NULL and its first `base` handshake
-            // falls back to currentBaseRid = the last copied row = the parent's
-            // TAIL. A mid-history fork's branch (fork prefix + new) is then
-            // shorter than the rebuilt prefix -> 400 envelope_base_mismatch
-            // ("prefix has N element(s) but branch has only M id-run(s)"). Seed
-            // the child's stored base at the last forked row so the handshake
-            // rebuilds exactly the fork prefix (the 'req' rows up to
-            // it) and the child's first turn retires the dropped
-            // tail — the self-heal the fork e2e describes. The fork point rid is
-            // read off the aligned source id (r<rid>, the kernel-numbered flow rid);
-            // a non-aligned fallback source (h_/host id) simply does not match and
-            // the base stays NULL (non-egress sessions never read it).
-            if (prefix.length > 0) {
-                const forkPointRawId = prefix[prefix.length - 1]!.rawId;
-                const ridMatch = typeof forkPointRawId === "string" ? /^r(\d+)$/.exec(forkPointRawId) : null;
-                if (ridMatch) {
-                    try {
-                        // The egress op-log store is keyed by CONVERSATION id
-                        // (the x-bili-plugin-conversation header / the id the
-                        // envelope handshake and egressStateView read), NOT the
-                        // child Session's internal UUID (child.id). recordPluginSession
-                        // maps childConversationId -> child.id; the sessions table
-                        // row (and its egress_base_rid) lives under the conversation
-                        // id. Seeding child.id would UPDATE 0 rows and the handshake
-                        // would fall back to currentBaseRid (the parent tail).
-                        getStore()?.egressOpLogStore()?.setEgressBaseRid(request.childConversationId, Number(ridMatch[1]));
-                    } catch (err) {
-                        loggerLog("warn", `fork ${request.childConversationId}: seeding child egress_base_rid at the fork point failed: ${err instanceof Error ? err.message : String(err)} — the child's first envelope handshake will fall back to the live view walk`);
-                    }
-                    // #8908: mark the child so its FIRST record leg re-anchors
-                    // (force-retires the copied parent tail). Self-limiting: the
-                    // record leg honours it only while egress_base_rid still equals
-                    // this fork point (the first ack moves it on).
-                    markForkReanchorPending(request.childConversationId, Number(ridMatch[1]));
-                }
-            }
+            // #9302: forkPrefixRids (computed above beside the ref namespace) —
+            // cloneSessionRows cuts the egress ledger at this prefix (membership-wise)
+            // instead of copying the parent's post-branch tail (which would mis-pair
+            // with the child's divergent first turn — the data-loss shape). The #8841
+            // egress_base_rid seeding this replaces is gone: the cut ledger has no
+            // post-branch tail to hide, so the child's first envelope handshake rebuilds
+            // the prefix from its own flow.
+            await publishForkSession(child, parent.id, forkPrefixRids);
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the
@@ -5691,7 +5706,8 @@ export async function pipePluginResponsesWithStrip(
                     if (typeof ev["type"] === "string") diagPushType(ev["type"] as string);
                     const sample = usageFromSseEvent(ev);
                     if (sample) mergeUsageSample(acc, sample);
-                    const type = ev["type"];
+                    // #9320: event-line wins, data JSON type is the fallback (#549).
+                    const type = sseEventLine(rawEvent) ?? ev["type"];
                     // #9054: track the highest output_index seen so the synthesized
                     // anchor message item lands AFTER every upstream item (next slot).
                     const outputIndexMeta = ev["output_index"];
@@ -6044,6 +6060,24 @@ export async function pipePluginResponsesWithStrip(
     }
 }
 
+// #9320: the Responses SSE frame parser must read the `event:` line. The
+// OpenAI Responses wire signals every frame (including the terminal) via the
+// SSE `event:` field, and the data JSON on those frames carries NO `type`
+// field. Reading only `data:` (the old behavior) made every event-line-only
+// upstream invisible: response.completed was never recognized, reply.save()
+// never fired, the deferred req batch was discarded by finalizeStream(false),
+// and the egress flow stayed empty — so the next turn's compress window fell
+// back to the raw pre-record (id="") rows and every range "cannot be anchored".
+// Mirrors the kernel loop's precedence (adapter-responses.ts extractEventType):
+// the explicit `event:` line wins; the data JSON `type` is the fallback for
+// pure-data frames (#549).
+function sseEventLine(rawEvent: string): string | null {
+    for (const l of rawEvent.split("\n")) {
+        if (l.startsWith("event:")) return l.slice(6).trim();
+    }
+    return null;
+}
+
 // The pipes can release a batch of synthetic tails, held snapshots and raw
 // events at once. Splice only at the final write, after filtering and retry
 // reframing, without changing the captured text or counting the tag as prose.
@@ -6251,6 +6285,14 @@ export async function pipePluginJson(
         reply?.save();
         const tag = reply?.citation();
         if (tag && prependAcpTagToWire(json, protocol, tag)) mutated = true;
+        // #9336: the non-streaming twin of the streaming pipe's terminal write
+        // (and of relay.ts's non-streaming branch) must append the wire anchor too.
+        // Without it a non-streaming plugin-lane client never gets a fork point:
+        // its warm resend has nothing to echo, so it can never take the
+        // incremental path — on affected server versions this 500s and wedges
+        // the session (on master it falls back to full parse instead).
+        const anchor = reply?.anchorTag();
+        if (anchor != null && appendAnchorToWire(json, protocol, anchor)) mutated = true;
     }
     if (mutated && json) {
         res.end(Buffer.from(JSON.stringify(json), "utf8"));
