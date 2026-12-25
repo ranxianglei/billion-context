@@ -1449,13 +1449,15 @@ function flowRowToOp(row: {
  *  serving read (egressStateView) and the twin invariant (state.op_seq ==
  *  MAX(flow I/U op_seq per rid)) both hold without any special-casing.
  *
- *  For a fork the caller has REBUILT the child's flow first (one fresh I op per
- *  prefix row in view order, op_seq reissued dense 1..N via ROW_NUMBER), so the
- *  flow it replays here is already a clean, contiguous, view-ordered log — every
- *  I anchor resolves (each row's `after` is the previous row's rid, re-anchored
- *  by the fork's LAG). Applying the ops with firstOpSeq=1 lands each state row
- *  the op_seq of the I/U op that last wrote it. The caller must have cleared the
- *  child's egress_state first (the fork DELETEs it); this builds it from nothing. */
+ *  For a fork the caller has copied the parent's flow prefix VERBATIM (the
+ *  parent's op_seq values preserved, no renumbering). The density invariant
+ *  (#7574: no gaps, no single-row deletes - the only DELETE FROM egress_flow is
+ *  whole-session cleanup) guarantees the prefix is contiguous 1..W, so applying
+ *  the ops with firstOpSeq=1 lands each state row back on the parent's op_seq of
+ *  the I/U op that last wrote it. If the prefix ever had a gap, the child's twin
+ *  check (assertStateTwinOfFlow) throws loudly on the next serving read - never
+ *  silent (rule 0). The caller must have cleared the child's egress_state first
+ *  (the fork DELETEs it); this builds it from nothing. */
 export function rebuildEgressStateFromFlow(db: SqliteDatabase, sessionId: string, nowMs: number): void {
     const rows = db
         .prepare(

@@ -1,4 +1,4 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type ToolPrompts, applyAcpToolOverrides, countMessageTokens, isRenderedSummaryMessage, prune } from "acp-kernel";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type ToolPrompts, applyAcpToolOverrides, countMessageTokens, indexToRef, isRenderedSummaryMessage, prune } from "acp-kernel";
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
@@ -1251,7 +1251,10 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
         // #2652: maxToolDurationMs = the budget's totalTimeoutMs ceiling, so agent-side
         // bridges size their compress-call HTTP wait to the real server bound instead of a
         // fixed constant. Absent when the chain is off (classic summaries commit locally).
-        capabilities: { ...(externalSummary ? { externalSummary: { enabled: true, summaryOptional: true, submittedSummary: "hint", maxToolDurationMs: externalSummaryMaxToolDurationMs(config) } } : {}), fork: { protocolVersion: 2, acceptsProtocolVersions: [1, 2], endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" } },
+        // #9355: fork protocol v3 anchors by forkPoint{rid,time}; the endpoint
+        // rejects any payload without a forkPoint regardless of version, so the
+        // manifest must not claim to accept the pre-#9355 v1/v2 shapes.
+        capabilities: { ...(externalSummary ? { externalSummary: { enabled: true, summaryOptional: true, submittedSummary: "hint", maxToolDurationMs: externalSummaryMaxToolDurationMs(config) } } : {}), fork: { protocolVersion: 3, endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" } },
     }));
 }
 
@@ -1974,14 +1977,23 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             if (!st) return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_UNAVAILABLE", error: "parent has no egress ledger to fork (egress plane off)" });
             const forkOpSeq = st.egressResolveForkOpSeq(parent.id, request.forkPoint);
             if (forkOpSeq === null) {
-                // A null resolve is EITHER a genuinely stale anchor (healthy
-                // ledger, the anchor message was never in it) OR a damaged
-                // ledger (the anchor's own I row was corrupted away, so the
-                // SELECT finds nothing). Distinguish by replaying the flow: a
-                // damaged ledger throws here (EgressStateCorruptError) and
-                // degrades to the structured 409 (#7658 T11 - a raw corruption
-                // error must never escape as a 503 FORK_FAILED); a healthy
-                // ledger means the anchor is truly stale.
+                // #9355 review-A #3: an EMPTY ledger (a parent that never had
+                // one - egress plane enabled after the session started, or a
+                // legacy-only session) is NOT a stale anchor; re-snapshotting
+                // can never help. Report the real precondition failure with a
+                // self-explanatory code instead of the misleading
+                // FORK_POINT_STALE ("re-snapshot and reposition").
+                if (st.egressStateMaxSeq(parent.id) === 0) {
+                    return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_UNSUPPORTED", error: "parent has no egress ledger; fork requires the egress plane (the parent never accumulated an op log)" });
+                }
+                // A null resolve on a NON-EMPTY ledger is EITHER a genuinely
+                // stale anchor (healthy ledger, the anchor message was never in
+                // it) OR a damaged ledger (the anchor's own I row was corrupted
+                // away, so the SELECT finds nothing). Distinguish by replaying
+                // the flow: a damaged ledger throws here (EgressStateCorruptError)
+                // and degrades to the structured 409 (#7658 T11 - a raw corruption
+                // error must never escape as a 503 FORK_FAILED); a healthy ledger
+                // means the anchor is truly stale.
                 try {
                     st.egressConversationAtOpSeq(parent.id, st.egressStateMaxSeq(parent.id));
                 } catch (err) {
@@ -1994,7 +2006,21 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_STALE", error: "fork point anchor matches nothing in the parent ledger (stale) - re-snapshot and reposition" });
             }
             const byRawAtW = parent.state.messageRefs.byRaw;
-            const byRefAtW = parent.state.messageRefs.byRef;
+            // #9355 B1: byRaw is a PRUNABLE cache. Native compaction
+            // (applyCompactionArchive -> pruneRefsToLiveIds) drops the byRaw
+            // entries of folded rows and tombstones their refs into deadRefs.
+            // A historical fork replays the flow at W where those rows were
+            // live, so a row counts as a conversation row iff the kernel ever
+            // issued it a ref: live (byRaw) OR folded-then-tombstoned
+            // (deadRefs). Un-echoed captures never got a ref (their rid number
+            // is skipped in the ref space, e.g. a res row at rid 4 leaves
+            // m00004 unissued), so they stay out and the #8841 dense-conversation
+            // property holds.
+            const deadRefAtW = new Set(parent.state.deadRefs ?? []);
+            const isCitedRow = (rid: unknown): boolean => {
+                if (typeof rid !== "number" || !Number.isInteger(rid) || rid < 1 || rid > 9_999_999) return false;
+                return byRawAtW[`r${rid}`] !== undefined || deadRefAtW.has(indexToRef(rid));
+            };
             // #9355 / #7658 T11: a damaged ledger makes the flow replay throw
             // (EgressStateCorruptError - a missing anchor / update target /
             // duplicate rid). Degrade to the structured 409 (logged) instead of
@@ -2003,7 +2029,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             let conversationAtW;
             try {
                 conversationAtW = st.egressConversationAtOpSeq(parent.id, forkOpSeq)
-                    .filter((r) => r.type !== "system" && (byRawAtW[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
+                    .filter((r) => r.type !== "system" && (r.type === "acp_summary" || isCitedRow(r.rid)) && !isResponsesTurnSeparatorId(r.msgid));
             } catch (err) {
                 if (err instanceof EgressStateCorruptError) {
                     loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id} at op_seq ${forkOpSeq}: ${String(err)}`);
@@ -2014,19 +2040,33 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             if (conversationAtW.length === 0) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "no conversation messages at the fork point" });
             const rebuiltAtW = rebuildCoreFromLog(conversationAtW);
             if (!rebuiltAtW) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "raw snapshot unavailable at the fork point" });
-            const source = stampFlowNumbers(rebuiltAtW, conversationAtW);
-            // Derive the fork identity prefix (rawId/ref) from the source at the
-            // watermark - the same derivation forkSnapshot uses, so the block /
-            // ref / latch logic below keys off the conversation exactly as it
-            // stood at the fork point.
+            let source = stampFlowNumbers(rebuiltAtW, conversationAtW);
+            // #9355: derive the fork identity prefix (rawId/ref) from a
+            // conversation source. The ref comes from each row's OWN rid - the
+            // egress-plane invariant ref = indexToRef(ledgerSeq), the same
+            // derivation rebuildEgressKstateOverlay applies when it rebuilds
+            // byRaw FROM the flow. The parent's byRaw is a prunable cache
+            // (compaction drops folded rids), so keying off it truncated the
+            // child (B1). A live BLOCKED binding (protected message) still maps
+            // to a null ref; everything else takes its rid-derived ref. Factored
+            // out so the fork-to-now rebuild below (review-A #2) derives the
+            // prefix identically.
+            const deriveForkPrefix = (src: typeof source): ForkIdentity[] =>
+                src.map((m): ForkIdentity => {
+                    if (isRenderedSummaryMessage(m)) return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
+                    const live = byRawAtW[m.id];
+                    if (live === BLOCKED_REF) return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
+                    const ref = typeof m.ledgerSeq === "number" && Number.isInteger(m.ledgerSeq) && m.ledgerSeq >= 1 ? indexToRef(m.ledgerSeq) : live;
+                    if (!ref) throw new Error(`cannot derive fork ref for msg ${m.id} (no ledgerSeq stamp, no live byRaw entry)`);
+                    return { rawId: m.id, ref, identityHash: forkMessageIdentityHash(m) };
+                });
+            // Derive the fork identity prefix from the source at the watermark -
+            // the same derivation forkSnapshot uses, so the block / ref / latch
+            // logic below keys off the conversation exactly as it stood at the
+            // fork point.
             let prefix: ForkIdentity[];
             try {
-                prefix = source.map((m): ForkIdentity => {
-                    if (isRenderedSummaryMessage(m)) return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
-                    const ref = byRawAtW[m.id];
-                    if (!ref || (ref !== BLOCKED_REF && byRefAtW[ref] !== m.id)) throw new Error(`raw/ref mapping inconsistent (msg ${m.id})`);
-                    return { rawId: m.id, ref: ref === BLOCKED_REF ? null : ref, identityHash: forkMessageIdentityHash(m) };
-                });
+                prefix = deriveForkPrefix(source);
             } catch (err) {
                 return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) });
             }
@@ -2047,7 +2087,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 let convAtMax;
                 try {
                     convAtMax = st.egressConversationAtOpSeq(parent.id, flowMax)
-                        .filter((r) => r.type !== "system" && (byRawAtW[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
+                        .filter((r) => r.type !== "system" && (r.type === "acp_summary" || isCitedRow(r.rid)) && !isResponsesTurnSeparatorId(r.msgid));
                 } catch (err) {
                     if (err instanceof EgressStateCorruptError) {
                         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id} at high-water ${flowMax}: ${String(err)}`);
@@ -2058,6 +2098,26 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 let lastConvRid = 0;
                 for (const r of convAtMax) if (typeof r.rid === "number" && r.rid > lastConvRid) lastConvRid = r.rid;
                 forkToNow = request.forkPoint.rid >= lastConvRid;
+                // #9355 review-A #2: the anchor is the LAST conversation
+                // message, so the child inherits the whole CURRENT conversation
+                // and publishForkSession copies the ledger VERBATIM (tail
+                // included). The source/prefix above are at the anchor's BIRTH
+                // op_seq, excluding ops that landed after it (echoed responses,
+                // U edits, folds). Copying a tail ledger under a pre-tail
+                // snapshot desyncs the child's two truth sources - first request
+                // serves the snapshot, restart rebuilds from the ledger - so the
+                // context would jump on restart. Rebuild source + prefix at the
+                // high-water mark so the snapshot and the verbatim ledger agree.
+                if (forkToNow) {
+                    const rebuiltAtMax = rebuildCoreFromLog(convAtMax);
+                    if (!rebuiltAtMax) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "raw snapshot unavailable at the high-water mark" });
+                    source = stampFlowNumbers(rebuiltAtMax, convAtMax);
+                    try {
+                        prefix = deriveForkPrefix(source);
+                    } catch (err) {
+                        return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) });
+                    }
+                }
             }
             const rawIds = new Set(prefix.map((m) => m.rawId));
             const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
@@ -2179,7 +2239,21 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // verbatim for fork-to-now (null). The watermark cut copies the flow
             // prefix and replays it into the child's state, so the child's ledger
             // is exactly the conversation as it stood at the fork point.
-            await publishForkSession(child, parent.id, forkToNow ? null : forkOpSeq);
+            // A point cut rebuilds the child's state from the copied flow, which
+            // surfaces a damaged ledger as EgressStateCorruptError. The child is
+            // unpublished and no receipt is written yet, so degrade to the
+            // structured 409 rather than let a raw corruption error escape the
+            // lock scope as a 503 FORK_FAILED whose body leaks it to the client.
+            try {
+                await publishForkSession(child, parent.id, forkToNow ? null : forkOpSeq);
+            } catch (err) {
+                if (err instanceof EgressStateCorruptError) {
+                    loggerLog("warn", `[plugin] fork ${request.childConversationId}: child ledger rebuild hit a corrupt op log at the fork point: ${String(err)}`);
+                    forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "egress op log is corrupt at the fork point" });
+                    return;
+                }
+                throw err;
+            }
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the

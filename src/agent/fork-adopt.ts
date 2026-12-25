@@ -624,11 +624,13 @@ export async function manifestForkCapable(base: string, fetchImpl?: typeof fetch
         const res = await doFetch(`${base}/__bili/plugin/manifest`, { signal: AbortSignal.timeout(5000) });
         if (!res.ok) return false;
         const manifest = await res.json() as { capabilities?: { fork?: { protocolVersion?: unknown } } };
-        // #2671 Phase 2b: fork protocol v2 proxies advertise protocolVersion 2;
-        // v1 proxies advertise 1. The adoption payload stays v1 during the
-        // transition (the server accepts both), so accept either major here.
+        // #9355: the fork endpoint anchors by forkPoint{rid,time} and rejects any
+        // payload without it regardless of version, so a proxy advertising v1/v2
+        // (pre-#9355) would 400 the payload this client sends. Only an explicit
+        // v3 - the forkPoint protocol - counts as fork-capable; older proxies are
+        // cleanly skipped instead of producing 400 noise.
         const version = manifest.capabilities?.fork?.protocolVersion;
-        const capable = version === 1 || version === 2;
+        const capable = version === 3;
         forkCapabilityCache.set(base, capable);
         return capable;
     } catch {

@@ -804,3 +804,101 @@ test("#8994 incremental [anchor+delta] — the echoed anchor is absorbed, the de
         await h.close(h.store);
     }
 });
+
+test("#9355 B1: fork a pre-fold rid on a COMPACTED parent — child must get the full pre-fold prefix, never a silently truncated one", async () => {
+    const logs: string[] = [];
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "pb1");
+        await settle(h.store, "pb1");
+
+        const snapBefore = await snapshotFull(h.origin, "pb1");
+        assert.equal(snapBefore.orderedMessages.length, 5, "seeded parent holds 5 cells");
+        // Fold the head (rid 1-2) through the real tool channel — this is the
+        // compaction that prunes the parent's byRaw to live ids (r3..r5 + summary).
+        const foldStart = snapBefore.orderedMessages[0]!.ref!;
+        const foldEnd = snapBefore.orderedMessages[1]!.ref!;
+        await compressTool(h.origin, "pb1", foldStart, foldEnd, "B1 folded the head cells. " + "b".repeat(64), "call-pb1-fold");
+        await settle(h.store, "pb1");
+
+        // Informational: does the compress-tool fold prune the folded head ref
+        // from the parent's byRaw? (Empirically NO — the kernel compress tool
+        // keeps folded refs citable; only NATIVE compaction's pruneRefsToLiveIds
+        // drops them. So the fork byRaw filter still sees the folded rid.)
+        const parentAfter = peekSession("pb1")!;
+        const headRid = snapBefore.orderedRids![0]!;
+        const headRefAfterFold = parentAfter.state.messageRefs.byRaw[`r${headRid}`];
+        logs.push(`B1-PROBE head rid ${headRid} byRaw after fold = ${String(headRefAfterFold)}`);
+
+        // Fork at rid 4 — a tail message whose PREFIX (rid 1-4) spans the fold.
+        // The resolver finds rid 4's birth I-op; the at-W view is the pre-fold
+        // conversation [m1..m4]. The child must inherit ALL of it.
+        const forkRid = snapBefore.orderedRids![3]!; // rid 4
+        const anchorRawId = snapBefore.orderedMessages![3]!.rawId;
+        const forkTime = snapBefore.timestamps?.[anchorRawId];
+        const { status, body } = await postFork(h.origin, {
+            parentConversationId: "pb1", childConversationId: "cb1", idempotencyKey: "fork:cb1",
+            forkPoint: forkTime === undefined ? { rid: forkRid } : { rid: forkRid, time: forkTime },
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+
+        // The child's served conversation must be the FULL pre-fold prefix
+        // [m1..m4], not a silent truncation to the still-live tail [m3, m4].
+        const childSnap = await snapshotFull(h.origin, "cb1");
+        const childTexts = childSnap.messages.map((msg) => bareText(msg.text));
+        assert.deepEqual(childTexts, HISTORY.slice(0, 4).map((msg) => msg.content),
+            "child must serve the full pre-fold prefix [m1..m4]; a truncated prefix is the B1 silent-data-loss bug");
+    } finally {
+        await h.close(h.store);
+    }
+});
+
+
+// #9355 B1 (deadRefs path): native compaction prunes folded rows from byRaw and
+// tombstones their refs into deadRefs (pruneRefsToLiveIds). Real native
+// compaction needs >=20 known refs plus an active block (REWRITE_MIN_KNOWN_REFS
+// = 20), so it cannot be driven through this 5-cell harness. Instead we
+// hand-build the EXACT post-compaction state - drop the byRaw/byRef entry of the
+// head row and tombstone its ref into deadRefs - and assert the fork still
+// carries it. This pins the deadRefs branch of isCitedRow: without it the head
+// row is silently truncated out of the child (the B1 data-loss bug).
+test("#9355 B1 (deadRefs): a compaction-pruned ref tombstoned in deadRefs must still fork into the child prefix", async () => {
+    const logs: string[] = [];
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "pb1");
+        await settle(h.store, "pb1");
+
+        const snapBefore = await snapshotFull(h.origin, "pb1");
+        assert.equal(snapBefore.orderedMessages.length, 5, "seeded parent holds 5 cells");
+
+        // Hand-build the post-native-compaction state for the head row.
+        const parent = peekSession("pb1")!;
+        const head = snapBefore.orderedMessages[0]!;
+        const headRawId = head.rawId;
+        const headRef = head.ref!;
+        assert.equal(parent.state.messageRefs.byRaw[headRawId], headRef, "precondition: head row is cited before the simulated prune");
+        delete parent.state.messageRefs.byRaw[headRawId];
+        delete parent.state.messageRefs.byRef[headRef];
+        parent.state.deadRefs = [...(parent.state.deadRefs ?? []), headRef];
+        assert.equal(parent.state.messageRefs.byRaw[headRawId], undefined, "the simulated prune dropped the head row from byRaw");
+
+        // Fork at the same point as the compress-tool B1 test - the prefix spans
+        // the pruned head row. The child must still serve the FULL prefix.
+        const forkRid = snapBefore.orderedRids![3]!;
+        const anchorRawId = snapBefore.orderedMessages![3]!.rawId;
+        const forkTime = snapBefore.timestamps?.[anchorRawId];
+        const { status, body } = await postFork(h.origin, {
+            parentConversationId: "pb1", childConversationId: "cb1", idempotencyKey: "fork:cb1",
+            forkPoint: forkTime === undefined ? { rid: forkRid } : { rid: forkRid, time: forkTime },
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+
+        const childSnap = await snapshotFull(h.origin, "cb1");
+        const childTexts = childSnap.messages.map((msg) => bareText(msg.text));
+        assert.deepEqual(childTexts, HISTORY.slice(0, 4).map((msg) => msg.content),
+            "child must serve the full prefix [m1..m4] even though the head ref lives only in deadRefs");
+    } finally {
+        await h.close(h.store);
+    }
+});
