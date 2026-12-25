@@ -74,7 +74,7 @@ import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import { stampEgressRids } from "./egress-lane-io.js";
-import { stripBiliCompactionItems } from "../codex-compact.js";
+import { CODEX_COMPACT_HEALTH_RATIO, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, stripBiliCompactionItems } from "../codex-compact.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import type { ConversationIdentity } from "../session-id.js";
@@ -471,7 +471,9 @@ const responsesAdapter: WireLaneAdapter = {
     dialect: "function",
     imageReserveWire: "responses",
     conversationField: "input",
-    renderStrategy: () => (knobRenderNone() ? "none" : "text-plus-tool-result"),
+    // #3477: a compaction TRIGGER turn renders bare — the trigger item IS the
+    // compression mechanism; tagging it would corrupt the forge.
+    renderStrategy: ({ isCompactionTrigger }) => (knobRenderNone() || isCompactionTrigger ? "none" : "text-plus-tool-result"),
     // codex/responses sends NO max_output_tokens on a normal turn. isTitleGen must default to
     // FALSE (egressTinyBudget semantics: absent or 0 → not title-gen, src/server/egress-lane-io.ts:259),
     // else every codex turn is misread as title-gen and tool-injection + egress + stats all get skipped.
@@ -484,6 +486,34 @@ const responsesAdapter: WireLaneAdapter = {
         return typeof v === "number" && v > 0 && v <= 200;
     },
     clampPath: (parsed) => ((parsed as Record<string, unknown>).max_output_tokens !== undefined ? "max_output_tokens" : undefined),
+
+    // #2155/#3477: codex's native compaction trigger rides the LAST input item
+    // ({type:"compaction_trigger"}). The nudge gate (lane-decisions computeNudgeDecision),
+    // the post-turn archive gate (core-pipeline compactForm) and the fold-warn
+    // suppression all hang off this detector. The #9174 lane unification dropped
+    // it with the prepare-responses shell — every responses turn then looked
+    // like an ordinary turn (compress prompt injected into trigger turns,
+    // archive consumed boundaries that were never announced).
+    compactionTrigger: (parsed) => hasCompactionTrigger((parsed as ResponsesRequestBody).input),
+    kernelOptions: ({ isCompactionTrigger, codexHost, modelContextLimit, parsed }) => ({
+        // #3477: codex compaction FORM — "trigger" (compaction_trigger item),
+        // "prompt" (the built-in auto-compact SUMMARIZATION_PROMPT template),
+        // or undefined (ordinary turn). compactForm !== undefined suppresses
+        // the post-turn compaction archive: a compaction-generation request IS
+        // the compression mechanism and must not consume an announced boundary.
+        compactForm: isCompactionTrigger
+            ? ("trigger" as const)
+            : hasCompactionPrompt((parsed as ResponsesRequestBody).input) ? ("prompt" as const) : undefined,
+        compactionTrigger: isCompactionTrigger,
+        foldWarnSuppressed: isCompactionTrigger,
+        // codex-intercept growth-folding health window (old prepare-responses.ts:682:
+        // codexLane && codexCompactMode() === "intercept").
+        growthFoldingHealthTarget: !isCompactionTrigger && codexHost && codexCompactMode() === "intercept"
+            ? modelContextLimit * CODEX_COMPACT_HEALTH_RATIO
+            : undefined,
+    }),
+    // #2867: canonical incoming system/developer fingerprint source.
+    canonicalSystem: (parsed) => canonicalResponsesSystem(parsed as ResponsesRequestBody),
 
     toCore(parsed: unknown, opts: { egressPlaneOn: boolean }) {
         const projection = responsesToCore(parsed as ResponsesRequestBody, { egressPlaneOn: opts.egressPlaneOn });
@@ -563,6 +593,10 @@ const responsesAdapter: WireLaneAdapter = {
         return {
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
+            // #321 PR-C: the trigger turn schedules the rebase — relay's
+            // resetAfterSuccess branch observes the terminal state and marks
+            // the boundary on "completed" (old prepare-responses.ts:1160).
+            resetAfterSuccess: a.isCompactionTrigger,
         };
     },
 };
