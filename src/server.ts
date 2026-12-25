@@ -4215,6 +4215,10 @@ export async function preflightCompressIfNeeded(
     log: (level: string, msg: string) => void,
     instanceId: string,
     v1Meta?: Record<string, unknown>,
+    // #9338: this pass IS the same-request overflow refold (a server-side
+    // re-prepare driving a re-send after the upstream proved the payload does
+    // not fit). It may fold even when the one-shot gate below is spent.
+    isOverflowRefold = false,
 ): Promise<Prepared | PreflightFailFast> {
     const session = prepared.session;
     // #9103: an egress-ledger session skips the preflight fold gate entirely.
@@ -4529,7 +4533,19 @@ export async function preflightCompressIfNeeded(
     const epochReplaced = epochConfirmPending(session);
     const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
-    if (compressionCommitted || preflightSpent) {
+    // #9338: the same-request overflow refold may fold again despite the spent
+    // one-shot shot — the UPSTREAM just proved this payload does not fit (an
+    // in-band context-overflow frame on a 200 SSE stream, or the #1195 400/413
+    // refold), so forwarding it unchanged only re-burns the identical rejection.
+    // Bounded twice: the relay runs at most ONE refold per request, and a refold
+    // whose fold cannot shrink the body returns an unchanged Prepared (handle.ts
+    // → no re-send). Gated on proven upstream overflow evidence so an ordinary
+    // growth trigger can never use it.
+    const overflowRefoldBypass = isOverflowRefold && (statedWall > 0 || session.stats.lastInputTokensSource === "overflow-arm");
+    if (overflowRefoldBypass) {
+        log("warn", `[${session.id}] preflight one-shot fold gate bypassed for the in-request overflow refold (#9338): the upstream proved the wall (${statedWall > 0 ? `stated ${statedWall} tok` : `armed baseline ~${session.stats.lastInputTokens} tok`}) — folding below it before the refolded re-send`);
+    }
+    if ((compressionCommitted || preflightSpent) && !overflowRefoldBypass) {
         // dsh restart continuation (kill→respawn): the one-shot gate must not strand a
         // session whose payload provably overflows the effective window. A
         // kill→respawn restart can leave compressionCount>0 (the fold shot
