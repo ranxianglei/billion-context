@@ -2,21 +2,11 @@
 // same as the streaming pipe (#9036) and the relay.ts twin do. Rig: dsh lane,
 // egress plane, mock upstream returning a fixed JSON chat completion.
 //
-// The bug (symptom A, over-visible): a stateless client resends its FULL history
-// after a fold; the rows the fold retired have no live view row to pair against, so
-// they used to pass through the egress "swap" as fresh and re-enter the outbound
-// wire with NEW refs (the folded content leaks back, the preserved tail is
-// duplicated). The fix REMOVED the pairing/passthrough path entirely
-// (resolveEgressAuthority): the incremental arm — the client echoes the server-issued
-// rid anchor — is the only warm-turn reconciliation, cold start boots from the client
-// core, and a warm turn whose resend carries NO rid anchor against a non-empty ledger
-// now FAILS LOUD (IncrementalResendError -> 500, x-bili-egress: incremental) per rule
-// 0. The silent re-record leak path is gone.
-//
-// Symptom B (under-visible) is fixed separately in the durable classifiers
-// (durable-message-guards semanticText: they classify the citation-free body, so a
-// mid-history durable baseline keeps its BLOCKED stamp through the fold-replay path,
-// where the row carries the recorder's leading citation tag).
+// The bug: this path prepended the citation tag but never appended the
+// <bili-anchor> wire tag — the streaming pipe (#9036) and the relay.ts twin both
+// emit it, this one didn't. A non-streaming plugin-lane client therefore never
+// gets a fork point: its warm resends carry no anchor to echo and can never take
+// the incremental path (on current master they fall back to full parse).
 //
 // The issue2481/issue2447 rigs run WITHOUT an op-log (BILI_PERSIST=0,
 // SessionStore({enabled:false})) — the egress authority seam is skipped entirely.
@@ -31,6 +21,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
+import { probeIncrResend } from "../src/server/egress-incremental.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -42,30 +33,7 @@ process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST_ZSTD = "0";
 
 const MODEL = "gpt-test";
-const LOGS: Array<{ level: string; msg: string }> = [];
 const MAIN_SYSTEM = "You are DeepSeek Harness, the main coding agent.";
-
-// #2481 runtime-context snapshot (verbatim from the report):
-const RT_MSG = `Current runtime context. This snapshot supersedes earlier runtime-context snapshots.
-
-Current DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations.
-
-Approval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set \`sandbox_permissions\`). `;
-
-// #2447 workspace-instructions baseline:
-const RULE_MARKER = "$HOME/.agents/rules/web-access-rules/web-access-rules.md";
-const INSTR_MSG = `<system-reminder>
-Instructions from: ~/.dsh/AGENTS.md
-
-## 规则
-- 每次访问网页前必须先读取 ${RULE_MARKER}
-- always run lint before committing
-
-Instructions from: AGENTS.md
-
-## 项目约定
-- 提交信息使用中文
-</system-reminder> `;
 
 function filler(tag: string): string {
     return `${tag}-` + "z".repeat(900);
@@ -81,7 +49,7 @@ async function startRig(tag: string): Promise<Rig> {
     process.env.BILI_TEST_FORCE_FULL_DDL = "1";
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
     process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY = "1";
-    setLogCapture((level, msg) => LOGS.push({ level, msg }));
+    setLogCapture(() => {});
 
     setRegistryForTest({});
     const store = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
@@ -156,10 +124,10 @@ async function closeRig(rig: Rig): Promise<void> {
 
 // ===================== #9336 regression =====================
 // Before the fix this path prepended the citation tag but never appended the
-// anchor, so a non-streaming client never got a fork point and its warm resend
-// had nothing to echo (the session wedged at turn 2).
+// anchor, so a non-streaming client never got a fork point: its warm resends
+// carry no anchor to echo and can never take the incremental path.
 
-test("#9336: the non-streaming plugin-lane reply carries the wire anchor; an echoing client continues (200)", { timeout: 120_000 }, async () => {
+test("#9336: the non-streaming plugin-lane reply carries the wire anchor; an echoing warm turn hits the incremental probe", { timeout: 120_000 }, async () => {
     const rig = await startRig("9336-nonstream-anchor");
     try {
         const conv = "i9336-nonstream-anchor";
@@ -175,19 +143,30 @@ test("#9336: the non-streaming plugin-lane reply carries the wire anchor; an ech
         const json1 = JSON.parse(body1) as { choices?: Array<{ message?: { content?: unknown } }> };
         const content1 = (json1.choices?.[0]?.message?.content as string) ?? "";
         const anchorMatch = content1.match(/<bili-anchor rid="(\d+)"><\/bili-anchor>/);
-        console.error("[9336] T1 content =", JSON.stringify(content1));
         assert.ok(anchorMatch, `the non-streaming plugin-lane reply must carry the wire anchor (#9336). content=${JSON.stringify(content1)}`);
 
         // Turn 2: warm resend echoing the reply verbatim (anchor included) — the
-        // client now has a fork point, so the turn continues on the incremental path.
-        const r2 = await post([
-            { role: "user", content: filler("F1") },
-            { role: "assistant", content: content1 },
-            { role: "user", content: filler("F2") },
-        ]);
+        // client now has a fork point, so the turn must continue on the incremental
+        // path. A bare 200 cannot prove that (a full-parse fallback also returns 200),
+        // so assert the probe hit directly, with the gate shape src/server/handle.ts
+        // uses for the same request.
+        const t2Body = JSON.stringify({
+            model: MODEL, max_tokens: 64_000,
+            messages: [{ role: "system", content: MAIN_SYSTEM },
+                { role: "user", content: filler("F1") },
+                { role: "assistant", content: content1 },
+                { role: "user", content: filler("F2") }],
+        });
+        const r2 = await fetch(url, { method: "POST", headers, body: t2Body });
         const body2 = await r2.text();
-        console.error("[9336] T2 status =", r2.status);
         assert.equal(r2.status, 200, `the anchor-echoing warm turn must continue, got ${r2.status}: ${body2.slice(0, 300)}`);
+        const probe = probeIncrResend({
+            gate: { protocol: "openai", hasIdentity: true, pfOwned: false, responsesCompact: false },
+            bodyText: t2Body,
+            gateOn: true,
+        });
+        assert.ok(probe !== null, "T2's body must hit the incremental probe — otherwise the 200 proves nothing about the path");
+        assert.equal(probe.hit.anchorRid, Number(anchorMatch?.[1]), "the probe must fork at the anchor T1 booked");
     } finally {
         await closeRig(rig);
     }
