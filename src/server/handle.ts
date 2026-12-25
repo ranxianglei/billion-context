@@ -4113,6 +4113,10 @@ async function handleRequest(
                         log,
                         instanceId,
                         v1Meta,
+                        // #9338: an overflow refold (isReprepare) is the only
+                        // caller that re-prepares with the upstream-stated wall;
+                        // it may fold despite the spent one-shot preflight gate.
+                        isReprepare === true,
                     );
                     if (isPreflightFailFast(outcome)) {
                         // #301: the payload still overflows the window and
