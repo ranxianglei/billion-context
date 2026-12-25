@@ -42,6 +42,7 @@ import { recordEngineBootstrap } from "./storage/runtime-status.js";
 import { configFile as defaultConfigFile, checkNamedConfigRef } from "./paths.js";
 import { log as loggerLog } from "./logger.js";
 import { createAutoRestartHandler } from "./restart.js";
+import { RESTART_PREDECESSOR_ENV, restartProxy, takeOverPort } from "./hot-restart.js";
 import { checkForUpdate, forceInstallVersion, findInstallDir, readDiskVersion, startAutoUpdate } from "./update.js";
 import { clearPin, formatPinUntil, parsePinDuration, readPin, resolvePinState, writePin } from "./update-pin.js";
 import { childEnv, DEFAULT_INSTALL_PIN_DURATION, installFromRef, installStatus, resolveInstallRef } from "./install-ref.js";
@@ -72,6 +73,9 @@ const HELP = `bili ${VERSION} — billion-context proxy
 
 Usage:
   bili [start] [options]           start the proxy (default: reads ${defaultConfigFile()})
+  bili restart [--port N]          move the running background proxy onto this build, on
+                                   the same port: running requests finish, new ones wait
+                                   instead of failing (--port picks one when several run)
   bili pi [opts --] [args]         start a proxy + launch pi against it (cert-MITM)
   bili pi-test [opts --] [args]    like bili pi but injects --no-extensions (clean test)
   bili pi-inline [opts --] [args]  launch pi on the in-process engine — no proxy at all (BILI_PI_INLINE)
@@ -260,7 +264,7 @@ Docs: https://github.com/ranxianglei/billion-context
 `;
 
 type Parsed = {
-    command: "start" | "update" | "pin" | "unpin" | "install" | "doctor" | "help" | "version" | "launch" | "test" | "export" | "plugin-register" | "mcp" | "plugin" | "acp-cache" | "sessions" | "storage" | "pack";
+    command: "start" | "restart" | "update" | "pin" | "unpin" | "install" | "doctor" | "help" | "version" | "launch" | "test" | "export" | "plugin-register" | "mcp" | "plugin" | "acp-cache" | "sessions" | "storage" | "pack";
     client?: ClientName;
     clientArgs: string[];
     mitmDomains: string[];
@@ -607,6 +611,8 @@ export function parseArgs(argv: string[]): Parsed {
         const cmd = positional[0]!;
         if (cmd === "start") {
             command = "start";
+        } else if (cmd === "restart") {
+            command = "restart";
         } else if (cmd === "update") {
             command = "update";
             if (commandForce) updateForce = true;
@@ -1193,6 +1199,16 @@ export async function main(): Promise<void> {
         if (v !== undefined) process.env[k] = v;
     }
 
+    if (command === "restart") {
+        try {
+            await restartProxy(overrides.ACP_PORT === undefined ? undefined : Number(overrides.ACP_PORT));
+        } catch (error) {
+            console.error(`bili restart: ${error instanceof Error ? error.message : String(error)}`);
+            process.exit(1);
+        }
+        return;
+    }
+
     // CLI flags override env (which overrides the config file inside
     // loadOptions). Merge into process.env so loadOptions picks them up.
     // First run: seed a template config so the user has a file to edit rather
@@ -1207,14 +1223,21 @@ export async function main(): Promise<void> {
         resolveProxy: (url) => resolveProxy(opts.routes, opts.proxy, url, opts.proxyFallback),
     });
     recordEngineBootstrap(bootstrapOutcome);
+    // Everything that can fail without the port or the store has succeeded by
+    // now, so the old proxy is only asked to stop for a build that starts.
+    const predecessor = process.env[RESTART_PREDECESSOR_ENV];
+    delete process.env[RESTART_PREDECESSOR_ENV];
+    const takeover = predecessor ? await takeOverPort(predecessor, opts.host, opts.port) : undefined;
     let server: Awaited<ReturnType<typeof startServer>>;
     try {
-        server = await startServer(opts);
+        server = await startServer(opts, takeover?.listener);
+        takeover?.release(server);
     } catch (err) {
         // #5096: a launcher-spawned child that dies pre-listen holds the
         // port with a failure page instead of leaving the web UI unreachable;
         // resolves immediately (rethrow, normal exit-1 path) when manual.
-        await serveStartupFailurePage(opts, err);
+        // Under `bili restart` the waiting command reports the failure.
+        if (takeover === undefined) await serveStartupFailurePage(opts, err);
         throw err;
     }
 

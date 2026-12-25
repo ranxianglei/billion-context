@@ -191,6 +191,11 @@ export const LIVE_FILES = [
     // and SIGKILL their own tree — registered for the SPAWN_RE tripwire alone,
     // no zone band needed (nothing listens; kill targets only own children).
     "tests/ci-watchdog.test.ts",
+    // `bili restart`: real proxy children and their detached replacements on
+    // freePort() picks with an explicit --port, per-test mkdtemp homes, every
+    // registered pid SIGKILL'd in t.after — no zone band is needed, the entry
+    // is for the SPAWN_RE tripwire.
+    "tests/hot-restart.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

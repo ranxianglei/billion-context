@@ -298,6 +298,7 @@ test("A5: the identity row's metadata_json is sanitized to identity keys — the
         derivedFromSessionId: "parent-1",
         egressFlowUnreadable: true,
         lastModel: "qwen3.8-27b",
+        reportedWindow: 1_000_000,
         handoffReply: { request: "r1", rows: [{ id: "h_1", role: "assistant", contentType: "text", text: "x".repeat(200_000) }] },
         handoffResponse: { messages: [{ content: "y".repeat(200_000) }] },
         effectiveConfig: { model: "m", params: { a: 1, b: 2, c: "z".repeat(5000) } },

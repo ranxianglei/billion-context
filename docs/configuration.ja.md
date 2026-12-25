@@ -424,9 +424,10 @@
 | `BILI_SILENT_DIRECT_MAX_MB` | number | (built-in) | — | サイレントダイレクトの過大ガード上限（MiB）。 |
 | `BILI_PROVIDER_REWRITES` | string | unset | — | ルーティング前に適用されるプロバイダーURL書き換えルール。 |
 | `BILI_MCP_PROXY` | string | unset | — | 生成チャネル：プラグインホスト型ツールのMCPプロキシターゲット。 |
-| `BILI_PARENT_PID` | number | unset | — | 生成チャネル：ライフサイクル監視用の親プロセスID。 |
+| `BILI_PARENT_PID` | string | unset | — | 生成チャネル：ライフサイクル監視用の所有者プロセスID（カンマ区切りで複数可）。 |
 | `BILI_STRICT_PORT` | number | unset | — | 生成チャネル：正確なポート要件（スキャッターはホッピングせず、明確に拒否される）。 |
 | `BILI_UPGRADE_REPLACEMENT` | boolean-ish | unset | — | 生成チャネル：自己再起動による置換をマークする — 解放されたポートを正確に所有するか、ホッピングせずに終了しなければならない（#3044）。 |
+| `BILI_RESTART_PREDECESSOR` | string | unset | — | 生成チャネル：`bili restart` の置換プロセスが引き継ぐ旧プロキシの origin。 |
 | `BILI_OPENCODE_ACP_SPEC` | string | unset | — | 生成チャネル：opencodeネイティブレーン用のACP仕様マーカー。 |
 | `BILI_LAUNCHER_MODEL_WINDOWS` | string | unset | — | ランチャーチャネル：生成されたクライアントに渡されるモデルウィンドウのオーバーライド。 |
 | `BILI_LAUNCHER_LANE` | string | unset | — | ランチャーチャネル：生成元のbiliプロセスのレーンID。 |

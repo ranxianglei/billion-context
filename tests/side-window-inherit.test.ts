@@ -11,6 +11,9 @@
 // Fix: pluginRuntimeInfoForConversation strips a client-minted child suffix and
 // resolves the nearest reporting ancestor, keeping the model-equality gate at
 // whichever level answers.
+//
+// A proxy restart misses the report the same way: the client does not repeat it
+// to the same address. The session's own record stands in for it.
 
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -24,7 +27,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { listSessions } from "../src/session.ts";
+import { _resetSessionsForTest, listSessions } from "../src/session.ts";
 import { _resetPluginStateForTest, recordPluginRuntimeInfo } from "../src/plugin.ts";
 
 const MODEL = "claude-opus-5-5"; // 200K standard; models.dev advertises 1M
@@ -49,7 +52,7 @@ interface Rig {
     upstream: http.Server;
 }
 
-async function startRig(): Promise<Rig> {
+async function startRig(modelContextLimit?: string): Promise<Rig> {
     const upstream = http.createServer((req, res) => {
         req.resume();
         req.on("end", () => {
@@ -62,6 +65,7 @@ async function startRig(): Promise<Rig> {
     const upstreamPort = (upstream.address() as { port: number }).port;
 
     _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetSessionsForTest();
     _resetPluginStateForTest();
     // models.dev advertises the MAX tier — the same shape that gets capped at
     // the built-in standard window when no tier evidence rides the request.
@@ -73,7 +77,7 @@ async function startRig(): Promise<Rig> {
         routes: { [`http://127.0.0.1:${upstreamPort}`]: {} },
         modelContextLimit: 200_000,
         kernelConfig: defaultConfig(200_000),
-        compress: { injectTool: true, injectNudge: true },
+        compress: { injectTool: true, injectNudge: true, ...(modelContextLimit !== undefined ? { modelContextLimit } : {}) },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
         log: false,
@@ -109,10 +113,10 @@ async function closeRig(rig: Rig): Promise<void> {
 
 /** Sends one request under `sessionId` and returns the effective window the
  *  proxy budgeted for that session. */
-async function effectiveWindow(rig: Rig, sessionId: string, model = MODEL): Promise<number | undefined> {
+async function effectiveWindow(rig: Rig, sessionId: string, model = MODEL, headers: Record<string, string> = {}): Promise<number | undefined> {
     const r = await fetch(url(rig), {
         method: "POST",
-        headers: { "content-type": "application/json", "x-acp-session": sessionId },
+        headers: { "content-type": "application/json", "x-acp-session": sessionId, ...headers },
         body: JSON.stringify({ model, max_tokens: 1024, stream: true, messages: [{ role: "user", content: "hi" }] }),
     });
     assert.equal(r.status, 200);
@@ -172,6 +176,69 @@ test("e2e: an unknown parent still falls back to the capped registry window", as
         reportParent();
         assert.equal(await effectiveWindow(rig, "no-such-parent:side:abc"), 200_000);
         assert.equal(await effectiveWindow(rig, `${PARENT}2:side:abc`), 200_000, "no accidental prefix match");
+    } finally {
+        await closeRig(rig);
+    }
+});
+
+/** What a restart leaves of the reports; the sessions reload with their record. */
+const restartForgetsReports = _resetPluginStateForTest;
+
+test("e2e: after a restart the session goes on with the window it was reported, and so do its children", async () => {
+    const rig = await startRig();
+    try {
+        reportParent();
+        assert.equal(await effectiveWindow(rig, PARENT), ONE_M);
+        restartForgetsReports();
+        assert.equal(await effectiveWindow(rig, PARENT), ONE_M, "pre-fix: 200_000 via the registry/#1321 cap");
+        assert.equal(await effectiveWindow(rig, `${PARENT}:side:15b3f37086a59857`), ONE_M);
+        restartForgetsReports();
+        assert.equal(await effectiveWindow(rig, PARENT), ONE_M, "a remembered report is remembered again");
+    } finally {
+        await closeRig(rig);
+    }
+});
+
+test("e2e: a plugin that reports per agent keeps its window over a restart too", async () => {
+    const rig = await startRig();
+    const kimi = { "x-bili-plugin": "kimi" };
+    try {
+        recordPluginRuntimeInfo({ agent: "kimi", model: MODEL, contextWindow: ONE_M, source: "client-config", ts: 1 });
+        assert.equal(await effectiveWindow(rig, PARENT, MODEL, kimi), ONE_M);
+        restartForgetsReports();
+        assert.equal(await effectiveWindow(rig, PARENT, MODEL, kimi), ONE_M);
+        assert.equal(await effectiveWindow(rig, "another-kimi-session", MODEL, kimi), ONE_M, "restored under the agent, as it was reported");
+    } finally {
+        await closeRig(rig);
+    }
+});
+
+test("e2e: the remembered window sizes only its own model, and a new report replaces it", async () => {
+    const rig = await startRig();
+    try {
+        reportParent();
+        assert.equal(await effectiveWindow(rig, PARENT), ONE_M);
+        restartForgetsReports();
+        assert.equal(await effectiveWindow(rig, PARENT, "claude-sonnet-4-5"), 200_000, "another model is not sized by it");
+        reportParent();
+        assert.equal(await effectiveWindow(rig, PARENT), ONE_M);
+        restartForgetsReports();
+        recordPluginRuntimeInfo({ agent: "omp", model: MODEL, contextWindow: 400_000, conversationId: PARENT, source: "client-config", ts: 2 });
+        assert.equal(await effectiveWindow(rig, PARENT), 400_000);
+    } finally {
+        await closeRig(rig);
+    }
+});
+
+test("e2e: a percentage limit is taken from the reported window at every restart", async () => {
+    const rig = await startRig("80%");
+    try {
+        reportParent();
+        assert.equal(await effectiveWindow(rig, PARENT), 800_000);
+        for (const restart of ["first", "second"]) {
+            restartForgetsReports();
+            assert.equal(await effectiveWindow(rig, PARENT), 800_000, `${restart} restart`);
+        }
     } finally {
         await closeRig(rig);
     }

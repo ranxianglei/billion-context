@@ -529,6 +529,15 @@ export function isPidAlive(pid: number): boolean {
     }
 }
 
+/** The owner pids handed to a spawned proxy through BILI_PARENT_PID: one from a
+ *  launcher, the lane's whole set from `bili restart`. */
+export function ownerPidsFromEnv(env: NodeJS.ProcessEnv = process.env): number[] {
+    return (env.BILI_PARENT_PID ?? "")
+        .split(",")
+        .map((value) => Number.parseInt(value, 10))
+        .filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid);
+}
+
 export interface PidProbe {
     alive: boolean;
     /** Errno code of the failed kill-0 (e.g. "ESRCH"); undefined when the
