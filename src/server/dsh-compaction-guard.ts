@@ -62,15 +62,16 @@
  * post-#6880 purpose stamp) lead identification on every lane and this text
  * list is the fallback for installs that stamp nothing. */
 export const DSH_COMPACTION_INSTRUCTION_PREFIXES: readonly string[] = [
-    // 0.2.x wording (@deepseek-ai/dsh-compaction-basic <= 0.2.0-rc.5)
+    // 0.2.x wording (verified byte-exact through 0.2.3-alpha.3, the last 0.2.x)
     "You are now acting as a compaction engine for this AI coding assistant",
     // 0.3.0+ wording (rewritten in 0.3.0; unchanged through 0.4.0)
     "You are performing a CONTEXT CHECKPOINT COMPACTION",
 ];
 
-/** Back-compat alias: the FIRST tracked wording (0.2.x). The authored-
- * compaction forge, the #970 template pin tests and the client-side marker
- * mirror key off this constant — new code must use the list, never this. */
+/** Back-compat alias: the FIRST tracked wording (0.2.x), kept ONLY for the
+ * existing test imports (#970 pin, the guard suite) — every src/ lane uses
+ * DSH_COMPACTION_INSTRUCTION_PREFIXES / DSH_COMPACTION_MARKER_SNIFFS; new
+ * code must never key off this. */
 export const DSH_COMPACTION_INSTRUCTION_PREFIX =
     "You are now acting as a compaction engine for this AI coding assistant";
 
@@ -155,15 +156,15 @@ export function isDshCompactionCall(protocol: string | null, parsed: unknown): b
  * never pays a JSON.parse; a hit still goes through the full marker-decisive
  * check below, so a conversation that merely MENTIONS the instruction string
  * in ordinary text does not false-positive (the real check requires the final
- * user message to START with the prefix). Exported so the client-side fetch
- * patch (#2763) mirrors the EXACT same bytes instead of re-deriving the
- * length. */
+ * user message to START with the prefix). Back-compat alias with NO src/
+ * consumers left (every lane sniffs DSH_COMPACTION_MARKER_SNIFFS below);
+ * kept for the existing test imports (#2763/#2709 suites). */
 export const DSH_COMPACTION_MARKER_SNIFF = DSH_COMPACTION_INSTRUCTION_PREFIX.slice(0, 48);
 
-/** EVERY tracked wording's 48-byte sniff (#2709 prefilter, list form). The
- * singular DSH_COMPACTION_MARKER_SNIFF above stays for the client-side fetch
- * patch (#2763) and back-compat imports; lane code sniffs against THIS list
- * so a 0.3.0+ instruction (rewritten wording) still passes the prefilter. */
+/** EVERY tracked wording's 48-byte sniff (#2709 prefilter, list form). All
+ * src/ lanes sniff against THIS list so a 0.3.0+ instruction (rewritten
+ * wording) still passes the prefilter; the singular alias above has no
+ * src/ consumers left — test imports only. */
 export const DSH_COMPACTION_MARKER_SNIFFS: readonly string[] =
     DSH_COMPACTION_INSTRUCTION_PREFIXES.map((prefix) => prefix.slice(0, 48));
 

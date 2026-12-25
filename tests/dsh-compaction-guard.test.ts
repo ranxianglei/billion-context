@@ -216,8 +216,14 @@ test("refusal status is neither auth-class nor transient-class on any lane", () 
     }
 });
 
-test("the versioned marker prefix matches the live dsh template", () => {
-    assert.ok(INSTRUCTION.startsWith(DSH_COMPACTION_INSTRUCTION_PREFIX));
+test("the tracked marker prefixes match the known dsh templates (0.2.x + 0.3.0+)", () => {
+    // #970 pin, dual: the FIRST tracked wording is the 0.2.x template verbatim
+    // (the back-compat alias equals it), and the 0.3.0+ rewrite — the drift
+    // that blinded a single-prefix guard — is tracked as the SECOND prefix.
+    // Both must stay byte-exact against the live @deepseek-ai/dsh-compaction-basic.
+    assert.ok(INSTRUCTION.startsWith(DSH_COMPACTION_INSTRUCTION_PREFIXES[0]));
+    assert.ok(DSH_COMPACTION_INSTRUCTION_PREFIX === DSH_COMPACTION_INSTRUCTION_PREFIXES[0], "the alias still equals the first tracked wording");
+    assert.ok(INSTRUCTION_030.startsWith(DSH_COMPACTION_INSTRUCTION_PREFIXES[1]));
 });
 
 // ---- dsh 0.3.0+ wording rewrite + declared-field identification ------------

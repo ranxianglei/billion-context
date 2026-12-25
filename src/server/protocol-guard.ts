@@ -69,7 +69,8 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     // lesson); x-deepseek-harness-session-id is deliberately NOT consumed for
     // identity (audit #8310: a per-process counter would merge conversations
     // across dsh restarts) but must still pass the surface, or every dsh
-    // request 400s under egress-on (the dsh e2e lanes run with egress OFF, so
+    // request 400s under egress-on (the dsh e2e lanes pin
+    // BILI_ROLLOUT_EGRESS_PLANE=0 — tests/e2e/e2e-native-dsh.test.ts:230 — so
     // nothing else covers this interaction). Proven by
     // tests/protocol-guard.test.ts + the issue2709/6880/5686 declared lanes.
     "x-deepseek-harness-compact",

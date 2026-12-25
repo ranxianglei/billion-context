@@ -119,7 +119,7 @@ test("#5686: the dsh adapter's declared header refuses LOCALLY even with a strea
         const res = await fetch("https://api.deepseek.com/chat/completions", {
             method: "POST",
             headers: { "content-type": "application/json", "x-deepseek-harness-compact": "1" },
-            body: stream as unknown as BodyInit,
+            body: stream,
         });
         assert.equal(res.status, 422);
         assert.equal(res.headers.get("x-bili-gate"), "dsh-compaction-refused");
@@ -128,6 +128,31 @@ test("#5686: the dsh adapter's declared header refuses LOCALLY even with a strea
         return res;
     });
     assert.equal(calls.length, 0, "the declared call never reaches the fake upstream");
+});
+
+test("#5686: a DECLARED compaction with a live proxy diverts even with a stream body (no bytes to sniff)", async () => {
+    // The divert branch takes the declared header alone — closing the hole
+    // where a stream body hid the instruction text from the marker prefilter
+    // (#2592/#2709 residual-leak shape: an agentless dsh compaction call on a
+    // raw provider URL rode the divert path direct and landed).
+    const state: NativeInterceptState = { origin: "http://127.0.0.1:40101", ready: Promise.resolve("http://127.0.0.1:40101"), takeoverGate: () => false, onDispatch: () => {} };
+    const { calls } = await withPatch(state, async (fetch) => {
+        const stream = new ReadableStream({ start(c) { c.close(); } });
+        const res = await fetch("https://api.deepseek.com/chat/completions", {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-deepseek-harness-compact": "1" },
+            body: stream,
+        });
+        assert.equal(res.status, 200);
+    });
+    assert.deepEqual(calls.map((c) => c.url), ["http://127.0.0.1:40101/bili/https://api.deepseek.com/chat/completions"]);
+    const raw = calls[0]?.init?.headers;
+    const passthrough = raw instanceof Headers
+        ? raw.get("x-bili-passthrough")
+        : Array.isArray(raw)
+            ? (raw as [string, string][]).find(([k]) => k === "x-bili-passthrough")?.[1]
+            : (raw as Record<string, string> | undefined)?.["x-bili-passthrough"];
+    assert.equal(passthrough, "1", "the divert carries the passthrough stamp so the server-side guard runs the decisive check");
 });
 
 test("#5686: declared header + untracked body text refuses (text is no longer required)", async () => {

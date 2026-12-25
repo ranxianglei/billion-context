@@ -1888,7 +1888,10 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 // marker-decisive text path stays as the fallback for installs
                 // that stamp nothing (#2193 lesson).
                 const declaredCompact = dshCompactionDeclaredInDispatch(defaultInput, init);
-                const bodyText = prep.outcome === "restored" ? prep.body : await readableModelBodyText(defaultInput, init);
+                // A declared call refuses WITHOUT reading the body — skip the
+                // read entirely (a stream body is unreadable anyway: the text
+                // path's fail-open case).
+                const bodyText = declaredCompact ? undefined : (prep.outcome === "restored" ? prep.body : await readableModelBodyText(defaultInput, init));
                 const markerHit = bodyText !== undefined && DSH_COMPACTION_MARKER_SNIFFS.some((sniff) => bodyText.includes(sniff));
                 if (declaredCompact || markerHit) {
                     const hint = modelProtocolHintFromUrl(dispatchUrl);
