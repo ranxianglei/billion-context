@@ -33,11 +33,13 @@ export function pickAdapter(
     anthropicClientCacheControls?: Map<string, unknown>,
     absorbArmed?: boolean,
     flowSystem: string = "",
+    /** #9389: forged summary sections appended INSIDE the responses head. */
+    responsesExtraDeveloperSections?: readonly string[],
 ): CompressLoopAdapter {
     // #1455: how upstream stream failures are presented to the client —
     // protocol-native error frames (default) or legacy synthesized completion.
     const shape = streamErrorShape ?? "protocol";
-    if (protocol === "responses") return createResponsesAdapter(textProtocol, responsesProjection, absorbName, flowSystem);
+    if (protocol === "responses") return createResponsesAdapter(textProtocol, responsesProjection, absorbName, flowSystem, responsesExtraDeveloperSections);
     if (protocol === "openai") return createOpenaiAdapter(requestBody, absorbName, shape, flowSystem);
     if (protocol === "anthropic") return createAnthropicAdapter(requestBody, anthropicSystem, shape, anthropicCacheMarks, anthropicClientCacheControls, absorbArmed, flowSystem);
     if (protocol === "google") return createGoogleAdapter(requestBody, absorbName, google?.model, flowSystem);

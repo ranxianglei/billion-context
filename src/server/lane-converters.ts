@@ -75,7 +75,8 @@ import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import { stampEgressRids } from "./egress-lane-io.js";
 import { codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, stripBiliCompactionItems } from "../codex-compact.js";
-import { codexCompactForm } from "./codex-forge.js";
+import { codexCompactForm, markCodexForgeReanchor } from "./codex-forge.js";
+import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { applyAbsorbView } from "../absorb.js";
 import { markDirty, snapshotMessages, type Session } from "../session.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
@@ -554,11 +555,13 @@ const responsesAdapter: WireLaneAdapter = {
         // #2372 echo: the captured summary sections render INSIDE the head
         // developer message, after the flow-table row — base prepare-responses
         // joinResponsesSystemSections order (systemParts, forged summaries).
-        // One head item, never a second developer message. On a delta CONTINUE
-        // the chain already holds them upstream, so nothing is injected there.
+        // One head item, never a second developer message, and the divider comes
+        // from the shared module (#6922). A delta CONTINUE carries no head, so
+        // runLane forces CREATE whenever fresh summaries must travel — the chain
+        // cannot be assumed to hold a digest it has never seen.
         const headSections = [a.flowSystem, ...(a.extraDeveloperSections ?? [])].filter((s) => s.length > 0);
         if (headSections.length > 0 && !isContinue) {
-            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], headSections.join("\n\n"), projection?.headRole ?? "developer");
+            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], joinResponsesSystemSections(headSections), projection?.headRole ?? "developer");
         }
         // nudge (decided by runLane, appended to the wire as a user turn).
         if (a.nudgeText) {
@@ -714,6 +717,9 @@ export function prepareResponsesCompact(
         snapshotMessages(session, projection.msgs);
         markDirty(session);
         log("info", `[${session.id}] codex compact intercepted (endpoint); forged history with ${output.length} item(s), upstream not contacted`);
+        // #9389 review: the endpoint answer also rewrites the client's history
+        // without touching the upstream wire tail — force the next turn CREATE.
+        markCodexForgeReanchor(session, log);
         return { ...base, codexForge: { kind: "endpoint", body: JSON.stringify({ output }), contentType: "application/json" } };
     } catch (err) {
         session.state = prevState;

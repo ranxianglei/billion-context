@@ -55,7 +55,7 @@ import { resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { isCodexHost } from "../codex-compact.js";
-import { buildCodexForge, codexCompactForm, codexForgedSummarySections, normalizeCodexEcho } from "./codex-forge.js";
+import { buildCodexForge, codexCompactForm, codexForgedSummarySections, filterAbsentSummaries, normalizeCodexEcho } from "./codex-forge.js";
 import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
@@ -132,6 +132,26 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
     let markerCounts = stripRawStage(parsed, inbound);
     logRawStripCounts(markerCounts, log, sessionId);
+    // #9389: the codex echo normalization runs BEFORE the dedupe key — the old
+    // producer normalized at the top of prepare for exactly this reason
+    // (#8970 review MEDIUM-2): the same history in two wire spellings (raw
+    // sentinel blob vs a bare fc_bili_ prefix) must hash to ONE in-flight key,
+    // otherwise the deferred-booking resend check misses and re-books.
+    let codexEchoReplaced = 0;
+    let codexForm: "trigger" | "prompt" | undefined;
+    if (inbound === "responses") {
+        // #2372: a previous turn's forged compaction item comes back from the
+        // upstream (it carries our sentinel blob) — rewrite it in place into
+        // the summary handoff message (or drop a summary-less legacy record)
+        // BEFORE the core conversion, so the kernel and the wire rebuild both
+        // see the normalized history.
+        const echo = normalizeCodexEcho(parsed as ResponsesRequestBody);
+        codexEchoReplaced = echo.replaced;
+        if (echo.replaced + echo.dropped > 0) {
+            log("info", `[${sessionId}] codex echo: replaced ${echo.replaced} echoed bili compaction item(s) with summary handoff message(s)${echo.dropped > 0 ? `, dropped ${echo.dropped} summary-less item(s)` : ""}`);
+        }
+        codexForm = codexCompactForm((parsed as { input?: unknown }).input);
+    }
     const egressTailKey = JSON.stringify(parsed[convField] ?? null);
     if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
@@ -170,11 +190,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let laneState: unknown;
     let cacheMarks: CacheMarksOutcome | undefined;
     // #2372 codex native compaction (restored after #9174 dropped the producer):
-    // the turn's compact form, the echoed-item count, the forged success body
-    // (relay serves it without upstream), and the captured summary sections the
-    // responses adapter re-injects as a developer item.
-    let codexForm: "trigger" | "prompt" | undefined;
-    let codexEchoReplaced = 0;
+    // the forged success body (relay serves it without upstream — the turn's
+    // compact form and echoed-item count are derived before the dedupe key, see
+    // the codex echo block above) and the captured summary sections the
+    // responses adapter re-injects inside the head developer item.
     let codexForge: Prepared["codexForge"];
     let extraDeveloperSections: string[] | undefined;
 
@@ -220,19 +239,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             // the ledger has retired. See resolveResponsesDelta for the rationale.
             responsesToWire = resolveResponsesDelta(incrView.reconcile, relay, incrView.seedCount);
             responsesReanchor = relay.reanchored;
-        }
-        // #2372 echo: a replayed bili-forged compaction item never goes
-        // upstream (it carries our sentinel blob) — rewrite it in place into
-        // the summary handoff message (or drop a summary-less legacy record)
-        // BEFORE the core conversion, so the kernel and the wire rebuild both
-        // see the normalized history.
-        if (inbound === "responses") {
-            const echo = normalizeCodexEcho(parsed as ResponsesRequestBody);
-            codexEchoReplaced = echo.replaced;
-            if (echo.replaced + echo.dropped > 0) {
-                log("info", `[${sessionId}] codex echo: replaced ${echo.replaced} echoed bili compaction item(s) with summary handoff message(s)${echo.dropped > 0 ? `, dropped ${echo.dropped} summary-less item(s)` : ""}`);
-            }
-            codexForm = codexCompactForm((parsed as { input?: unknown }).input);
         }
         // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
         const coreOut = incrView !== undefined
@@ -297,7 +303,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
         const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() };
         const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: false, codexHost: false });
-        if (pluginMode && !isTitleGen && !isCompactionTrigger) reconcilePluginFoldCallIds(session, msgs);
+        // #9389 review: the old producer also skipped the fold-call reconcile on
+        // the PROMPT form (aa89b88^ prepare-responses.ts:631 gated it with
+        // !isCompactionTrigger && !hasCompactionPrompt) — a checkpoint turn must
+        // not also fold plugin output into the history it is about to replace.
+        if (pluginMode && !isTitleGen && !isCompactionTrigger && codexForm === undefined) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
         if (!isTitleGen) noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
@@ -332,13 +342,14 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // forward. transformOk is true by construction here — a failed kernel
         // pass never reaches this point (the catch below forwards unchanged).
         if (codexForm !== undefined) {
+            if (process.env.BILI_DEBUG_9389) console.error("DBG9389 call", { codexForm, isCompactionTrigger });
             codexForge = buildCodexForge({ session, config, parsed: parsed as ResponsesRequestBody, stream, form: codexForm, headers: req.headers, transformOk: true, log });
         }
         // #2372 echo: on a codex turn whose history no longer echoes the forged
         // handoff, the captured summaries ride an extra developer item. The echo
         // turn itself is suppressed — the handoff message already carries them.
         if (inbound === "responses" && isCodexHost(req.headers)) {
-            extraDeveloperSections = codexForgedSummarySections(session, codexEchoReplaced);
+            extraDeveloperSections = filterAbsentSummaries(codexForgedSummarySections(session, codexEchoReplaced), processedMessages);
         }
         // #1637/#6861: cache-control marks — protocol-specific (anthropic only).
         // Computed against the FULL stamped inbound view (renderMsgs): the
@@ -355,12 +366,16 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         sysParts = [];
         if (clientSystem) sysParts.push(clientSystem);
         let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
-        else if (!isTitleGen && renderStrategy !== "none") {
+        // #9389 review: the old prepare-responses skipped EVERY bili standing
+        // prompt on a compaction trigger turn (aa89b88^ prepare-responses.ts:780/786/806)
+        // — the host is asking for its OWN checkpoint, not for our compression
+        // instructions, and injecting them made upstream see two templates.
+        if (laneDecisions.compressSurfaceOn && !isCompactionTrigger) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
+        else if (!isTitleGen && !isCompactionTrigger && renderStrategy !== "none") {
             const tagsOnly = buildAcpTagsOnlyPrompt(outA.dialect, prompts, messageTimestampSections(surface?.promptSections));
             if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
         }
-        if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
+        if (!isCompactionTrigger && acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
         if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
         if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt(outA.dialect));
         outboundSystem = sysParts.join("\n\n");
@@ -509,7 +524,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, extraDeveloperSections, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
+    // #9389 review: fresh forged summaries MUST reach the wire, and the delta
+    // lane can only splice them into a CREATE head (a CONTINUE body carries no
+    // head at all — the upstream chain holds the pre-compaction prefix). So a
+    // turn that re-injects summaries forces CREATE instead of a delta tail.
+    const responsesDeltaForWire = (extraDeveloperSections?.length ?? 0) > 0 ? undefined : responsesToWire;
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, extraDeveloperSections, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire, responsesDelta: responsesDeltaForWire });
     // #2218/#2645/#5079/#3813: prompt_cache_key policy is PER-LANE. #9174
     // item-4 collapsed the four prepare-* lanes into this spine and reduced
     // the gate to one unconditional strip — which silently dropped genuine
@@ -611,6 +631,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // #2372/#332: the forged success body (served by relay without upstream)
         // and the trigger turn's post-compact state reset.
         codexForge,
+        // #9389 review: the compress-loop round-2 rebuild must show the SAME
+        // head (flowSystem + forged summaries) — a fold on this very turn would
+        // otherwise re-summarize a context that no longer mentions the digest.
+        codexDeveloperSections: extraDeveloperSections,
         resetAfterSuccess: codexForm === "trigger",
         prompts,
         surface,

@@ -3205,19 +3205,16 @@ async function handleRequest(
         const declaredCompactHeader = dshCompactHeaderDeclared(req.headers);
         // #9389: dsh's 0.3.0 instruction wording ("You are performing a CONTEXT
         // CHECKPOINT COMPACTION") is BYTE-IDENTICAL to codex's built-in
-        // auto-compact template (that is where dsh copied it from), and the text
-        // match is host-blind. Two consequences on the Responses wire:
-        //   • a codex host sending the template was answered with the dsh 422
-        //     refusal instead of reaching the codex forge (#2372) or forwarding
-        //     — hence the codex exemption;
-        //   • for any other Responses client the wording alone is not decisive
-        //     (isDshCompactionCallDecisive) — a real dsh >= 0.2.x always declares
-        //     with its adapter header, so nothing is lost, while a plain client
-        //     echoing that sentence is an ordinary turn.
-        // The declaration headers and the dsh UA are untouched: a real dsh host
-        // never claims the codex identity (isCodexHost honors the plugin marker).
-        const codexClaimsCompaction = protocol === "responses" && isCodexHost(req.headers);
-        if (protocol !== null && !codexClaimsCompaction && (isDshCompactionCallDecisive(protocol, parsed) || declaredDshCompaction || declaredCompactHeader)) {
+        // auto-compact template (that is where dsh copied it from), so on the
+        // Responses wire the text match alone convicted every codex prompt-form
+        // compaction — answered with the dsh 422 instead of reaching the codex
+        // forge (#2372) or forwarding. The wording is therefore not decisive
+        // there (isDshCompactionCallDecisive); a real dsh >= 0.2.x declares the
+        // call with its adapter header, and BOTH declaration branches below stay
+        // armed for every host — identity-by-declaration outranks UA guessing, so
+        // a codex-shaped UA that declares a dsh compaction is still refused.
+        if (process.env.BILI_DEBUG_9389) console.error("DBG9389 guard", { protocol, decisive: protocol !== null ? isDshCompactionCallDecisive(protocol, parsed) : null, declaredDshCompaction, declaredCompactHeader, ua: req.headers["user-agent"] });
+        if (protocol !== null && (isDshCompactionCallDecisive(protocol, parsed) || declaredDshCompaction || declaredCompactHeader)) {
             // #6880: the log must state the ACTUAL identification basis — a
             // declared compaction is recognized by declaration even when the
             // INSTRUCTION text has drifted (the exact case this declaration

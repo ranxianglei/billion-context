@@ -1866,7 +1866,9 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // own x-deepseek-harness-compact: 1 adapter header) refuses with no
             // body read at all; otherwise only a MARKER-DECISIVE call refuses
             // (final user message starts with a tracked COMPACTION_INSTRUCTION
-            // via isDshCompactionCall — quoting the directive mid-body,
+            // via isDshCompactionCallDecisive — the codex-shared 0.3.0 wording
+            // is not decisive on the Responses wire, #9389 — quoting the
+            // directive mid-body,
             // Google/custom wires, and UNdeclared unreadable/stream bodies keep
             // today's direct semantics exactly; fail-open per #2496/#4912).
             // Routed /bili/ dispatches are excluded — they still reach a bili

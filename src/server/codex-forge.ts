@@ -30,6 +30,8 @@ import {
     mergeForgedSummaries,
     replaceBiliCompactionItems,
 } from "../codex-compact.js";
+import { getStore } from "../persist.js";
+import { RESPONSES_REANCHOR_KEY } from "./responses-delta-lane.js";
 import { markDirty } from "../session.js";
 import type { Session } from "../session.js";
 
@@ -81,6 +83,36 @@ export function codexForgedSummarySections(session: Session, echoReplaced: numbe
     return (session.metadata.codexForgedSummaries as string[] | undefined) ?? [];
 }
 
+/** #9389 review: echo detection only recognizes the fc_bili_/sentinel blob, but
+ *  the PROMPT form replies with a plain assistant message whose text IS the
+ *  summary — that echo comes back as replaced=0, so the same text would ride
+ *  the history AND the developer head for consecutive turns. Drop any section
+ *  the outbound messages already carry. */
+export function filterAbsentSummaries(sections: string[], messages: readonly unknown[]): string[] {
+    if (sections.length === 0) return [];
+    const haystack = JSON.stringify(messages ?? []);
+    return sections.filter((s) => s.length > 0 && !haystack.includes(s));
+}
+
+/** #9389 review: a locally forged compaction answers the host and replaces its
+ *  history, but the forged resp_bili_* id never reaches recordResponsesWireTail,
+ *  so the delta lane would still CONTINUE onto the pre-compaction upstream
+ *  chain — the compression would be silently ineffective (the host believes it
+ *  compacted while upstream keeps the full context). Force the next turn to
+ *  re-CREATE, exactly like a fold does (same RESPONSES_REANCHOR_KEY). */
+export function markCodexForgeReanchor(session: Session, log: (level: string, msg: string) => void): void {
+    // #9270 precedent: on an instance with no unified sidecar (persistence
+    // disabled, the sidecar closed, or a proven-corrupt boot) setSessionExt
+    // throws through liveShadow() — a forge must never die on the stamp. A
+    // failed stamp costs the next turn its forced re-CREATE (it decides from
+    // the recorded tail instead); loud log, never silent (rule 0).
+    try {
+        getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, true);
+    } catch (err) {
+        log("error", `[${session.id}] codex forge re-anchor stamp FAILED (${String(err)}) — forge stands; the next delta turn decides from the recorded tail instead of a forced re-CREATE`);
+    }
+}
+
 export interface CodexForgeInput {
     session: Session;
     config: Config;
@@ -111,6 +143,7 @@ export function buildCodexForge(
     const usage = { inputTokens: total, outputTokens: 0, totalTokens: total };
     const summaryText = summaries.join("\n\n");
     const forged = form === "trigger" ? buildTriggerForgeBody(summaryText, usage, stream) : buildPromptForgeBody(summaryText, usage, stream);
+    markCodexForgeReanchor(session, log);
     log("info", `[${session.id}] codex compact intercepted (${form} form); forged ${stream ? "SSE" : "JSON"} with ${summaries.length} block summary(s), upstream not contacted`);
     return { kind: form, ...forged };
 }
