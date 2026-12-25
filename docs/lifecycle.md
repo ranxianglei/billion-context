@@ -168,7 +168,7 @@
 
 | 变量 | 一句话用途 |
 |------|-----------|
-| `BILI_ENCRYPTION_KEY` | sidecar 加密密钥（hex/base64 恰好 32 字节，#708；设置期间 sidecar 拒绝打开明文） |
+| `BILI_ENCRYPTION_KEY` | 已退役（#9272）：设置会让 store 启动时抛错（信封加密随 legacy 存储模式移除）；详见 docs/deprecations.md |
 | `BILI_CONFIG_FILE` | `--config` 等价物 |
 | `BILI_CLIENT_BIN` | native 可执行文件覆盖（probe 契约同 launcher） |
 | `BILI_CONVERSATION_ID` | codex spawn 期会话注册（CLAUDE_CODE_SESSION_ID 优先） |

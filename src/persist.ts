@@ -30,7 +30,7 @@ import {
 import { log as loggerLog } from "./logger.js";
 import { recordRequestedMode } from "./storage/runtime-status.js";
 import { VERSION } from "./version.js";
-import { createStorageCodec, parseEncryptionKey } from "./encrypt.js";
+import { createStorageCodec } from "./encrypt.js";
 import { PersistEpermAlert } from "./persist-eperm.js";
 import { createInitialState, defaultCountTokens, prune, type CompressionState, type CoreMessage } from "acp-kernel";
 import { markDirty } from "./session.js";
@@ -74,14 +74,11 @@ import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATI
  *  - Disable with BILI_PERSIST=0 for ephemeral/test runs.
  *  - Storage encoding at rest: via the kernel store's codec hook, every file
  *    is optionally zstd-compressed when BILI_PERSIST_ZSTD=1/true (default
- *    off — plain JSON; #1080, BILIZSTD1 envelope) and, independently,
- *    AES-256-GCM-encrypted when
- *    BILI_ENCRYPTION_KEY (hex/base64, exactly 32 bytes) is set (#708,
- *    BILIENC1 envelope) — the body-mode byte records compression even inside
- *    BILIENC1, so the two stay separately configurable. Legacy plaintext
- *    files are NEVER rewritten at boot (downgrade safety — see
- *    sweepStaleTemps); they convert organically on their next save. Key
- *    material never touches disk or logs.
+ *    off — plain JSON; #1080, BILIZSTD1 envelope). Legacy plaintext files are
+ *    NEVER rewritten at boot (downgrade safety — see sweepStaleTemps); they
+ *    convert organically on their next save. (Envelope encryption retired
+ *    with the legacy storage mode, #9272 — BILI_ENCRYPTION_KEY now refuses
+ *    the store.)
  *
  * MECHANISM lives in `acp-kernel/persist` (StateStore: atomic write, rename
  * retries, debounce, per-id serialization, corrupt-tolerant load, recursive
@@ -608,20 +605,17 @@ export class SessionStore {
         this.sessionsDir = opts?.dir ?? defaultDir();
         const baseLog = opts?.log ?? defaultLogger;
         this.log = baseLog;
-        // #708/#1080: env-only storage policy (a key file next to the data
-        // sits on the same untrusted filesystem). Compression is OPT-IN
-        // (owner decision, #1080): BILI_PERSIST_ZSTD=1/true enables it, the
-        // default stays plain JSON. Invalid key values throw here — fail
-        // fast at startup instead of running silently unencrypted.
-        const keyEnv = process.env.BILI_ENCRYPTION_KEY;
-        let key: Buffer | null = null;
-        if (keyEnv) key = parseEncryptionKey(keyEnv);
-        this.codec = createStorageCodec({ key, compress: persistZstdEnabled() });
+        // #1080: compression is OPT-IN: BILI_PERSIST_ZSTD=1/true enables it,
+        // the default stays plain JSON. Envelope encryption is RETIRED with
+        // the legacy storage mode (#9272): a key in the environment refuses
+        // the store instead of silently forcing the JSON-only posture.
+        if ((process.env.BILI_ENCRYPTION_KEY ?? "").trim() !== "") {
+            throw new Error("[storage] BILI_ENCRYPTION_KEY is set, but envelope encryption was retired together with the legacy storage mode (#9272) — unset the variable to start on the unified store. Session files written with encryption (BILIENC1) must be decrypted or exported with an older billion-context release first");
+        }
+        this.codec = createStorageCodec({ compress: persistZstdEnabled() });
         // Read historical compression without changing the opt-in write policy.
         this.readCodec = this.codec ?? createStorageCodec({ compress: true })!;
-        if (key) {
-            baseLog("info", "[persist] session-file encryption enabled (AES-256-GCM)");
-        } else if (this.codec) {
+        if (this.codec) {
             baseLog("info", "[persist] session-file compression enabled (zstd, BILIZSTD1)");
         }
         const epermAlert = new PersistEpermAlert({
@@ -635,37 +629,30 @@ export class SessionStore {
         // digest-reconciled against the legacy load view; with full, reads
         // additionally go unified-first with organic import and legacy
         // fallback (drop-in replacement; rollback = unset the knob).
-        // Encryption is a hard opt-out: index.db holds the ingest payload in
-        // cleartext, so the sidecar refuses to open while BILI_ENCRYPTION_KEY
-        // is active and the store stays legacy-only.
-        const storageMode = resolveStorageModeSafe();
-        const unifiedBlockedByEncryption = storageMode !== "legacy" && key !== null;
-        if (unifiedBlockedByEncryption) {
-            baseLog("warn", "[storage] unified sidecar DISABLED: BILI_ENCRYPTION_KEY is active and index.db would hold cleartext ingest payloads — staying legacy-only");
-        }
+        const storageMode = resolveStorageModeForProcess();
         this.storageMode = storageMode;
         // #3135 ②/#3818: persistence turned off (BILI_PERSIST=0 / enabled:false)
         // is an intentional opt-out — the runtime banner must say so instead of
         // fabricating a "no SQLite engine" degrade for a sidecar that was never
         // supposed to open.
-        recordRequestedMode(storageMode, unifiedBlockedByEncryption, !this.enabled);
+        recordRequestedMode(storageMode, !this.enabled);
         // Phase 3 (#2960) + pure-sqlite default: the JSON envelope writer is
         // OFF by default for pure-sqlite selections (storage.unified absent or
         // "sqlite") — the SQLite index is the only persistent copy. Explicit
         // "full" keeps the historical dual-write default. Ignored (warned
-        // once, and only when explicitly REQUESTED) under shadow/legacy/
-        // encryption — there the JSON file is the sole source of truth.
+        // once, and only when explicitly REQUESTED) under shadow — there the
+        // JSON file is the sole source of truth.
         const jsonWriterOffChoice = resolveJsonWriterChoice(process.env, fileStorageJsonWriter());
         // The backend check honors a seam-injected sidecar (#4942 test seam):
         // an async (network) shadow keeps the envelope as its sync read path
         // even when the env spells sqlite — writerOff stays sqlite-only.
         const writerBackendIsSqlite = opts?.shadow !== undefined ? !opts.shadow.isAsyncBackend : resolveBackendName(process.env, fileStorageBackend()) === "sqlite";
-        this.jsonWriterOff = knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified()) && storageMode === "full" && !unifiedBlockedByEncryption && writerBackendIsSqlite;
+        this.jsonWriterOff = knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified()) && storageMode === "full" && writerBackendIsSqlite;
         if (this.jsonWriterOff && jsonWriterOffChoice === "unset") {
             baseLog("info", "[storage] json envelope writer off (pure-sqlite default — index.db is the only persistent copy; restore dual-write with storage.jsonWriter=on)");
         }
         if (knobJsonWriterOffRequested(process.env, fileStorageJsonWriter()) && !this.jsonWriterOff) {
-            baseLog("warn", "[storage] storage.jsonWriter=off ignored — requires the unified full/sqlite posture on the sqlite backend (shadow/legacy keep the JSON envelope as sole source of truth; network backends keep it as the sync read path)");
+            baseLog("warn", "[storage] storage.jsonWriter=off ignored — requires the unified full/sqlite posture on the sqlite backend (shadow keeps the JSON envelope as sole source of truth; network backends keep it as the sync read path)");
         }
         const legacyLoad = recordToLegacyView;
         // #3931 step 3: network backends (mysql) can only open asynchronously
@@ -678,7 +665,7 @@ export class SessionStore {
             // #4942 test seam: a pre-built sidecar skips the env-driven open.
             this.shadow = opts.shadow;
             this.networkFullExpected = !!(opts.shadow.readsUnified && opts.shadow.isAsyncBackend);
-        } else if (this.enabled && !unifiedBlockedByEncryption && backendName === "mysql") {
+        } else if (this.enabled && backendName === "mysql") {
             this.mysqlReady = UnifiedShadow.openAsync(
                 this.sessionsDir,
                 process.env,
@@ -700,7 +687,7 @@ export class SessionStore {
             this.shadow = undefined;
             this.networkFullExpected = storageMode === "full";
         } else {
-            if (this.enabled && !unifiedBlockedByEncryption) {
+            if (this.enabled) {
                 // #5188: remember the open args when this sync attempt actually
                 // runs, so a failure here can be retried. Deliberately NO
                 // cooldown stamp at construction: the first RETRY must be
@@ -928,8 +915,9 @@ export class SessionStore {
             this.remainderScan = this.scanRemainderInBackground(parsedFiles, canonical);
             void this.remainderScan;
         } else {
-            // legacy mode: keep the synchronous full parse exactly as before —
-            // there is no index to lean on, so nothing can be deferred.
+            // no unified index (persistence disabled or sidecar closed): keep
+            // the synchronous full parse exactly as before — there is no index
+            // to lean on, so nothing can be deferred.
             for (const root of [this.sessionsDir, `${this.sessionsDir}-cold`]) {
                 for (const file of filesByRoot.get(root) ?? []) {
                     const parsed = await this.readRawFileWithBytes(file);
@@ -2168,10 +2156,10 @@ export class SessionStore {
      *  the shadow sidecar ingests the raw tail on every save (#3007 rawTail +
      *  #3166 watermark), so the table is a faithful canonical log even while
      *  the JSON envelope stays the truth base. Null when the unified store is
-     *  unavailable (legacy-only lanes) — callers must not guess. */
+     *  unavailable (no unified index) — callers must not guess. */
     /** #3901/#3463: run the unified-store GC (age-sweep archive + zero-ref
      *  collection + optional vacuum) through the live sidecar. Returns null
-     *  when the unified store is unavailable (legacy-only lanes). The
+     *  when the unified store is unavailable (no unified index). The
      *  archive dir defaults to <sessions>/archive next to the envelopes. */
     unifiedGc(opts: { archiveAfterDays?: number; vacuum?: "full" | "incremental"; archiveDir?: string } = {}): { archived: number; contentRowsDeleted: number } | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
@@ -2202,7 +2190,7 @@ export class SessionStore {
     }
 
     /** #3928: read-only prediction of unifiedGc for `bili storage gc --dry-run`.
-     *  Same mode gate as unifiedGc (null on legacy-only); DB-driven by design —
+     *  Same mode gate as unifiedGc (null without a unified store); DB-driven by design —
      *  the plan must predict what the real run does, and the real run sees only
      *  index.db. */
     unifiedGcPlan(archiveAfterDays?: number, now?: number): import("./storage/store.js").GcPlan | null {
@@ -2251,7 +2239,7 @@ export class SessionStore {
     }
 
     /** #5312: foreign-block sweep data access. Null when the unified store is
-     *  unavailable (legacy-only lanes) — the sweep then reports "unavailable"
+     *  unavailable (no unified index) — the sweep then reports "unavailable"
      *  rather than guessing over an empty set. */
     unifiedAllMessageIds(sessionId: string): string[] | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
@@ -2384,7 +2372,7 @@ export class SessionStore {
     }
 
     /** #3928: per-session index.db footprint for `bili sessions ls`. Null when
-     *  the unified store is unavailable (legacy-only lanes) — sizes then
+     *  the unified store is unavailable (no unified index) — sizes then
      *  degrade to the JSON-tree view. */
     unifiedSessionStorageStats(sessionId: string): import("./storage/store.js").SessionStorageStats | null {
         if (!this.replicasAvailable()) return null;
@@ -2481,7 +2469,7 @@ export class SessionStore {
 
     /** #3928: physical index.db shrink after deletions (`bili sessions rm`).
      *  Throws on failure — the deletion itself is already committed, callers
-     *  report the shrink as partial. Throws in legacy-only lanes — check
+     *  report the shrink as partial. Throws without a unified store — check
      *  replicasAvailable() first. */
     unifiedVacuum(mode: "full" | "incremental" = "full"): void {
         this.liveShadow().vacuum(mode);
@@ -2638,7 +2626,7 @@ export class SessionStore {
 
     // ------------------------------------------------------------------
     // Extension namespaces (#3069 v4). Available in shadow AND full (like
-    // checkpoints); legacy-only instances fail fast with the same 501-able
+    // checkpoints); instances without a unified store fail fast with the same 501-able
     // message the replica routes use. These are HOST/PLUGIN/UI state — the
     // kernel session state stays in kstate_json and never flows here.
     // ------------------------------------------------------------------
@@ -2695,7 +2683,7 @@ export class SessionStore {
     }
 
     private liveShadow(): UnifiedShadow {
-        if (!this.replicasAvailable()) throw new Error("[storage] replicas require the unified store (storage.unified=shadow|full or BILI_STORAGE_UNIFIED); this instance runs legacy-only");
+        if (!this.replicasAvailable()) throw new Error("[storage] this unified-store operation requires the unified store (storage.unified=shadow|full or BILI_STORAGE_UNIFIED); this instance runs without one (persistence disabled or the sidecar is closed)");
         return this.shadow as UnifiedShadow;
     }
 
@@ -2940,8 +2928,9 @@ export class SessionStore {
         try {
             const raw = await readFile(file);
             // Format-agnostic (GC #1082 review): try plain JSON first, then any
-            // codec framing (BILIENC1 encryption, plus opt-in zstd body per
-            // #1083). Enumerating magic bytes here would re-create the cross-PR
+            // codec framing (opt-in zstd body per #1083; BILIENC1 is rejected on
+            // read since the #9272 encryption retirement, never a valid frame).
+            // Enumerating magic bytes here would re-create the cross-PR
             // drift this method exists to avoid — every new on-disk frame would
             // silently no-op the sweep. Framed files fail the utf8 parse on
             // the magic prefix, so the fallback order is exact.
@@ -3311,7 +3300,7 @@ export class SessionStore {
      *  (stale-disk guard + rawTail + noteOwnCommit), minus the envelope write
      *  and its landing stamp. */
     ingestRowsNow(session: Session): void {
-        if (!this.shadow) return; // legacy-only (no unified index) — nothing to back
+        if (!this.shadow) return; // no unified index (persistence disabled or sidecar closed) — nothing to back
         if (this.egressProjectionFrozen(session)) return; // #7474 P2: op log is the authority
         try {
             const stamp = this.liveStorageStamp;
@@ -4075,8 +4064,9 @@ export class SessionStore {
     /** #3135 ③/#3818: the honest per-instance mode stamp — the mode that is
      *  actually holding data RIGHT NOW. The knob resolution says what was
      *  REQUESTED; this says what a record built at this instant will survive
-     *  on (legacy = the JSON envelope is the only durable copy: persistence
-     *  disabled, sidecar never opened, or the sidecar 3-strike-disabled). */
+     *  on ("legacy" = the JSON envelope is the only durable copy: persistence
+     *  disabled, sidecar never opened, or the sidecar 3-strike-disabled — a
+     *  posture label, not a mode; the legacy mode itself is retired, #9272). */
     get liveStorageStamp(): "legacy" | "shadow" | "full" {
         if (!this.enabled) return "legacy";
         if (!this.shadow || this.shadow.stats.disabled) return "legacy";
@@ -4145,14 +4135,13 @@ export class SessionStore {
 }
 
 /** Effective storage mode under which a session file is being written (#2671).
- *  Mirrors the SessionStore constructor's resolution: encryption hard-blocks
- *  the unified sidecar, so from the file's perspective there is no db copy
- *  and the stamp is "legacy". Stamped into metadata on every save so the web
- *  UI can show, per session, whether an index.db copy exists — lanes with
- *  different BILI_STORAGE_UNIFIED settings share one sessions dir. Also the
- *  stamp source for live (never-persisted) sessions at creation time (#3093)
- *  so the detail panel never falls back to a bogus legacy dash while a
- *  session is still running. */
+ *  Mirrors the SessionStore constructor's resolution: with no live sidecar
+ *  there is no db copy and the stamp is "legacy". Stamped into metadata on
+ *  every save so the web UI can show, per session, whether an index.db copy
+ *  exists — lanes with different BILI_STORAGE_UNIFIED settings share one
+ *  sessions dir. Also the stamp source for live (never-persisted) sessions at
+ *  creation time (#3093) so the detail panel never falls back to a bogus
+ *  legacy dash while a session is still running. */
 export function effectiveFileStorageMode(): "legacy" | "shadow" | "full" {
     // #3135 ③/#3818: a live store instance is the authority — the knob tier
     // below cannot see a dead sidecar (missing engine, 3-strike disable,
@@ -4162,10 +4151,7 @@ export function effectiveFileStorageMode(): "legacy" | "shadow" | "full" {
     // effects; pre-store callers keep the pure knob resolution).
     const live = peekStoreForStamp();
     if (live) return live.liveStorageStamp;
-    const mode = resolveStorageModeForProcess();
-    if (mode === "legacy") return "legacy";
-    const keyEnv = process.env.BILI_ENCRYPTION_KEY;
-    return keyEnv !== undefined && keyEnv !== "" ? "legacy" : mode;
+    return resolveStorageModeForProcess();
 }
 
 function buildRecord(session: Session, storageMode: "legacy" | "shadow" | "full" = effectiveFileStorageMode()): PersistedSession {
@@ -4424,35 +4410,22 @@ function viewToRecord(view: LegacySessionLike): PersistedSession {
     return record;
 }
 
-/** resolveStorageMode guarded for the constructor: env parsing cannot throw
- *  (resolveStorageMode is total), so this only exists to keep the call site
- *  honest about the default when the knob is absent. */
-function resolveStorageModeSafe(): StorageMode {
-    return resolveStorageModeForProcess();
-}
-
 /** Mode resolution as the running lane sees it: env tier first, then the
- *  config-file tier, then legacy (#2671). One seam so the constructor, the
- *  per-file stamp, and the status label can never disagree. */
+ *  config-file tier, defaulting to full when both are absent (#2671; the
+ *  legacy mode is retired, #9272 — a retired or garbage spelling throws).
+ *  One seam so the constructor, the per-file stamp, and the status label can
+ *  never disagree. */
 function resolveStorageModeForProcess(): StorageMode {
     return resolveStorageMode(process.env, fileStorageUnified());
 }
 
 /** One-line effective-storage label for status panels (#2671). Mirrors the
  *  constructor's mode resolution so a panel can never claim a mode the store
- *  didn't take: encryption blocks the unified sidecar even when
- *  BILI_STORAGE_UNIFIED asks for it, and that must be visible. Uses the raw
- *  env presence for the encryption check — an unparseable key never gets this
- *  far (the constructor throws first). */
+ *  didn't take. */
 export function storageStatusLabel(): string {
     const mode = resolveStorageModeForProcess();
-    if (mode === "legacy") return "storage: legacy (json only)";
-    const encrypted = process.env.BILI_ENCRYPTION_KEY !== undefined && process.env.BILI_ENCRYPTION_KEY !== "";
-    if (encrypted) {
-        return `storage: ${mode} requested — blocked by BILI_ENCRYPTION_KEY, running legacy-only`;
-    }
     if (mode !== "full") return "storage: shadow (dual-write dry-run → index.db)";
-    return knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified()) && !encrypted
+    return knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified())
         ? "storage: sqlite (unified-only, json envelope off)"
         : "storage: full (unified-first reads, dual-write)";
 }
@@ -4687,8 +4660,8 @@ export function _resetStoreForTest(): void {
 
 /** #5548: advisory probe for the notice-receipt surface — does the EXISTING
  *  singleton (if any) offer a usable unified KV (shadow/full sidecar)?
- *  Never creates the store, never throws: false ⇒ callers keep the legacy
- *  file path (a legacy-only instance has no KV rows to read or write). */
+ *  Never creates the store, never throws: false ⇒ callers keep the JSON
+ *  file path (an instance without a unified store has no KV rows to read or write). */
 export function unifiedKvActive(): boolean {
     try {
         if (_store === null) return false;

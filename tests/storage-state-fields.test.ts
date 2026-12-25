@@ -14,7 +14,7 @@ import { planIngest, loadLegacyView, type LegacySessionLike } from "../src/stora
 import { UnifiedStore } from "../src/storage/store.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_CONFIG_FILE = join(mkdtempSync(join(tmpdir(), "statefields-")), "missing.json");
 
 test("#4192: sweptOrphanCallIds / pendingOrphanSweepMinRef survive the unified round-trip", () => {

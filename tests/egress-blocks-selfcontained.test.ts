@@ -32,7 +32,7 @@ import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-r
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-blocks-selfcontained-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 // msgid coordinates are taken from the op log only while the plane is on (#7574)
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 

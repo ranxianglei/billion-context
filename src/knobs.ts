@@ -1020,10 +1020,10 @@ export function fileStorageWalJournalSizeLimit(): number | undefined {
 }
 
 
-/** Tiered storage-migration switch (#2671): legacy | shadow | full | sqlite.
+/** Tiered storage-migration switch (#2671): shadow | full | sqlite.
  *  Lives here per the env-var discipline — env tier BILI_STORAGE_UNIFIED
- *  (1/true = shadow, full/unified = full, sqlite = pure-sqlite, 0/false/legacy/
- *  garbage = legacy) wins over the config-file `storage.unified` value (strict
+ *  (1/true = shadow, full/unified = full, sqlite = pure-sqlite; 0/false/
+ *  legacy/garbage THROW per #9272) wins over the config-file `storage.unified` value (strict
  *  spellings). "sqlite" is a first-class spelling that behaves exactly like
  *  "full" for the store machinery (index is the load path, unified-first reads)
  *  but flips the `storage.jsonWriter` DEFAULT to off — the SQLite index becomes
@@ -1031,14 +1031,32 @@ export function fileStorageWalJournalSizeLimit(): number | undefined {
  *  absent default is pure-sqlite: after the dual-write fleet ran since #3818
  *  with digest reconciliation holding, JSON envelopes stop being written by
  *  default; explicit "full" keeps the historical #3818 semantics (dual-write
- *  by default), and "legacy" remains the one-line escape hatch. Future
- *  spellings follow the same shape (mysql = network backend mode, json =
- *  envelope-only alias for legacy). */
-export type StorageMode = "legacy" | "shadow" | "full";
+ *  by default). "legacy" (the pure-JSON lane) is RETIRED (#9272): there is no
+ *  JSON-only mode anymore, so a legacy or garbage spelling refuses the lane
+ *  instead of silently degrading onto one. Future spellings follow the same
+ *  shape (mysql = network backend mode). */
+export type StorageMode = "shadow" | "full";
 
-/** Resolve the unified-storage level. Pure: env + file tier value in, mode out
- *  (total function — never throws; an explicit legacy or a garbage spelling
- *  degrades to legacy, only full absence lands on the default). */
+/** #9272: the retired-spelling refusal. "legacy" (and the old boolean
+ *  spellings that used to land on it via the garbage bucket) names a storage
+ *  mode that no longer exists; a garbage spelling must not silently pick one
+ *  either. Both refuse the lane with the valid options spelled out. */
+function retiredStorageModeError(value: string, tier: string): Error {
+    const retired = value === "legacy" || value === "0" || value === "false";
+    const quoted = JSON.stringify(value);
+    const what = retired
+        ? `${quoted} named the retired legacy (pure-JSON) storage mode — it is gone (#9272); there is no JSON-only lane anymore`
+        : `unknown ${tier} spelling ${quoted} — the retired legacy mode is not an option (#9272)`;
+    return new Error(
+        `[storage] ${what}. Valid choices: "shadow" (double-write dry-run), "full" (unified-first reads, dual-write), "sqlite" (pure-SQLite, no JSON envelope). Unset means the pure-SQLite default.`,
+    );
+}
+
+/** Resolve the unified-storage level. Pure: env + file tier value in, mode
+ *  out. NOT total since #9272: a retired spelling ("legacy", and the old
+ *  0/false boolean legacy meaning) and a garbage spelling both THROW — the
+ *  lane refuses instead of silently degrading onto a mode that no longer
+ *  exists. Only full absence lands on the default. */
 /** #3901/#3463: session retention window in days. Sessions whose
  *  updated_at is older than the cutoff are archived by gc() (export +
  *  tombstone + CAS release). 0 disables the age sweep entirely. env
@@ -1059,21 +1077,22 @@ export function resolveStorageMode(env: NodeJS.ProcessEnv = process.env, fileUni
     if (raw) {
         if (raw === "full" || raw === "unified" || raw === "sqlite") return "full";
         if (raw === "1" || raw === "true" || raw === "shadow") return "shadow";
-        return "legacy";
+        throw retiredStorageModeError(raw, "BILI_STORAGE_UNIFIED");
     }
     const file = fileUnified?.trim().toLowerCase();
     if (file === "full" || file === "sqlite") return "full";
     if (file === "shadow") return "shadow";
-    if (file) return "legacy";
+    if (file) throw retiredStorageModeError(file, "storage.unified");
     return "full";
 }
 
 /** Whether the RAW unified selection is the pure-sqlite posture: the spelling
  *  is "sqlite" (either tier) or absent everywhere (the default flipped to
- *  pure-sqlite). Explicit "full"/"shadow"/"legacy" (and garbage, which degrades
- *  to legacy) are not. This — not the resolved machine mode — decides the
- *  jsonWriter default, so `full` and `sqlite` stay distinct knobs even though
- *  both resolve to the same store machinery. */
+ *  pure-sqlite). Explicit "full"/"shadow" are not. This — not the resolved
+ *  machine mode — decides the jsonWriter default, so `full` and `sqlite` stay
+ *  distinct knobs even though both resolve to the same store machinery.
+ *  (#9272: garbage and retired legacy spellings never reach a resolved lane —
+ *  resolveStorageMode throws on them first.) */
 export function unifiedSelectionIsSqlite(env: NodeJS.ProcessEnv = process.env, fileUnified?: string): boolean {
     const raw = env.BILI_STORAGE_UNIFIED?.trim().toLowerCase();
     if (raw) return raw === "sqlite";
@@ -1102,7 +1121,7 @@ export function resolveJsonWriterChoice(env: NodeJS.ProcessEnv = process.env, fi
  *  enumerates the index union since #2992). Explicit "full" keeps the
  *  historical #3818 dual-write default. An explicit on/off at either tier
  *  overrides the default. Only honored when the effective mode is full on the
- *  sqlite backend — under shadow/legacy the JSON file remains the sole source
+ *  sqlite backend — under shadow the JSON file remains the sole source
  *  of truth, and the persist constructor ignores a requested off with a
  *  one-time warning. Rollback: storage.jsonWriter=on or
  *  BILI_STORAGE_JSON_WRITER=1 (index-only sessions keep loading via the boot
@@ -1115,7 +1134,7 @@ export function effectiveJsonWriterOff(env: NodeJS.ProcessEnv = process.env, fil
 
 /** Was off REQUESTED explicitly (env spelling or file "off")? Used by the
  *  persist constructor to warn once when the request cannot take effect
- *  (shadow/legacy/encryption/network backend), distinguishing it from the
+ *  (shadow/network backend), distinguishing it from the
  *  pure-sqlite default being in effect. */
 export function jsonWriterOffRequested(env: NodeJS.ProcessEnv = process.env, fileValue?: string): boolean {
     return resolveJsonWriterChoice(env, fileValue) === "off";

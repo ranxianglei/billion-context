@@ -41,7 +41,7 @@ process.env.BILI_PERSIST_ZSTD = "0";
 // machine's real storage config must not leak a tier into these tests.
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-env-import-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const T0 = 1_700_000_000_000;
 
