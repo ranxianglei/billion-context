@@ -252,10 +252,20 @@ const folds = usageF.length;
   let badD = 0;
   for (const r of flowD) { const p = safeJson(r.payload); if (!p || typeof p.start !== "number" || typeof p.end !== "number") badD++; }
   if (badD) problems.push("malformed D batch payloads=" + badD);
-  // d) usage F rows point at real fold blocks
+  // d) usage F rows point at real fold blocks. The writer always records a
+  // non-empty block id (`bid`, src/cache-ledger.ts UsageForkRow), so an F row with a
+  // missing/blank bid is malformed, not "nothing to verify" — fail on BOTH missing-bid
+  // and dangling-bid (a vacuous pass would silently swallow the corruption this
+  // reconciliation exists to catch).
   const realBlocks = new Set(blockFlow.filter((r) => r.row_type === "I").map((r) => r.block_id));
-  let danglingF = 0;
-  for (const r of usageF) { const p = safeJson(r.payload); const bid = p && p.bid; if (bid && !realBlocks.has(bid)) danglingF++; }
+  let danglingF = 0, missingBidF = 0;
+  for (const r of usageF) {
+    const p = safeJson(r.payload);
+    const bid = p && typeof p.bid === "string" ? p.bid.trim() : "";
+    if (!bid) { missingBidF++; continue; }
+    if (!realBlocks.has(bid)) danglingF++;
+  }
+  if (missingBidF) problems.push("usage F rows with missing/blank bid=" + missingBidF + " (the writer always records a block id)");
   if (danglingF) problems.push("usage F rows pointing at non-existent blocks=" + danglingF);
   record(
     "other reconciliation (no h_ msgids; bytes self-contained; D well-formed; usage F -> real block)",
