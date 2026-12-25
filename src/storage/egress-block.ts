@@ -958,18 +958,25 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
             // `role` re-stamped from the typed role column WHEN that column is set: a U edit
             // can change a row's role, and the payload column preserves the BIRTH role while
             // the typed column tracks CURRENT (#8949) — so the rebuilt I op must carry the
-            // current role, not the birth one. role is NULLABLE: when it is NULL we leave the
-            // birth payload untouched (no `.role` key to clobber), so this is a no-op for the
-            // common case and only fires where a role edit actually happened.
+            // current role, not the birth one. sys_in gets the same treatment: a U edit on the
+            // system row (rid 0) changes the typed sys_in column while the payload keeps the
+            // BIRTH sysIn (#9302 review), so the rebuilt I op re-stamps $.sysIn from the typed
+            // column — else the child would serve the stale birth system prompt. Both are
+            // NULLABLE: when NULL we leave the birth payload untouched (no key to clobber), so
+            // this is a no-op for the common case (non-system rows, no edits).
             db.prepare(
                 `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
                  SELECT t.sid, t.rn, 'I', t.rid, t.msgid, t.part_num, t.type, t.direction,
-                        CASE WHEN t.role IS NOT NULL
+                        CASE WHEN t.role IS NOT NULL AND t.sys_in IS NOT NULL
+                             THEN json_set(t.payload, '$.after', t.prev_rid, '$.role', t.role, '$.sysIn', t.sys_in)
+                             WHEN t.role IS NOT NULL
                              THEN json_set(t.payload, '$.after', t.prev_rid, '$.role', t.role)
+                             WHEN t.sys_in IS NOT NULL
+                             THEN json_set(t.payload, '$.after', t.prev_rid, '$.sysIn', t.sys_in)
                              ELSE json_set(t.payload, '$.after', t.prev_rid) END,
                         t.bytes, t.created_at
                  FROM (
-                     SELECT ? AS sid, rid, msgid, part_num, type, direction, role, payload, bytes, created_at,
+                     SELECT ? AS sid, rid, msgid, part_num, type, direction, role, sys_in, payload, bytes, created_at,
                             ROW_NUMBER() OVER (ORDER BY pos) AS rn,
                             LAG(rid) OVER (ORDER BY pos) AS prev_rid
                      FROM egress_state
