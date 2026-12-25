@@ -112,7 +112,7 @@ function snapbaseOn() {
   return !!snap && snap !== "0" && snap.toLowerCase() !== "off";
 }
 const MODEL_MAIN = MODEL_IDS[0];
-const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
+const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude,compress-health")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 if (AGENTS.includes("opencode2"))
   console.log("[opencode2] NOTE env-blocked on some upstreams: transport websocket passes Responses-WS straight through (HTTP-only upstreams fail the WS handshake); transport http needs a real /v1/responses endpoint (some self-hosted servers have a Responses->chat mapping bug or 404). Lane asserts tools/claim/traffic; turn completion may fail against such upstreams — see #3461.");
@@ -132,6 +132,8 @@ if (AGENTS.includes("dsh-google"))
   console.log("[dsh-google] NOTE bili does NOT translate google->chat on egress — the recorder sees the google wire (:streamGenerateContent + contents/parts) exactly as dsh sent it. The lane is env-blocked unless the upstream exposes a /v1beta/models/<id>:generateContent door; the observed egress shape is recorded as the round-trip evidence (#3475 acceptance 2).");
 if (AGENTS.includes("dsh-proxy"))
   console.log("[dsh-proxy] NOTE proxy-mode contrast lane (#3475): same dsh host WITHOUT the billion-context bundle, driving the /bili/ prefix door (proxy mode, acp_summary carrier) — contrasts the native plugin lane in one script.");
+if (AGENTS.includes("compress-health"))
+  console.log("[compress-health] NOTE long-context compression canary: the reliable opencode v1 host with a longer marathon (default 48 chunks, GATE_COMPRESS_CHUNKS to tune) drives the session well past the window so the egress plane must keep booking folds. Verdicts are the shared ones — egress-db-assert.mjs (>= MARATHON_MIN_FOLDS folds, row-for-row) plus the generic eg-mode calibration. This is the focused 'does compression work on a long context' signal; it goes red on the dsh-class 'context grows unbounded, 0 folds' regression.");
 const TMO = Number(process.env.GATE_TURN_TIMEOUT_MS || 300_000);
 const DSH_VERSION = process.env.GATE_DSH_VERSION || "latest";
 const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
@@ -2255,6 +2257,21 @@ RECIPES.claudereview = {
 };
 
 // ---------------------------------------------------------------------------
+// compress-health — a dedicated long-context compression canary. It reuses the
+// reliable opencode v1 host (the chat wire folds reliably on this upstream; the
+// opencode2 responses wire is env-blocked here, #3461) but runs a LONGER
+// marathon (default 48 chunks vs 36; GATE_COMPRESS_CHUNKS to tune) so the
+// session is driven well past the window and the egress plane must keep booking
+// folds under sustained pressure. Verdicts are the shared ones — egress-db-assert
+// .mjs (>= MARATHON_MIN_FOLDS folds, row-for-row) plus the generic eg-mode
+// calibration — so this is the focused "does compression actually work on a long
+// context" signal, and the lane that goes red on the dsh-class regression where
+// the context grows unbounded while 0 folds are booked (nudge never fires).
+RECIPES["compress-health"] = {
+  ...RECIPES.opencode,
+  marathon: Number(process.env.GATE_COMPRESS_CHUNKS || 48),
+};
+
 async function main() {
   if (process.env.GATE_SKIP && process.env.GATE_SKIP.split(",").map((s) => s.trim()).includes("p")) {
     console.log("plugin-lanes: skipped (GATE_SKIP=p)");
