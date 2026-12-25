@@ -191,6 +191,15 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // because the LanePreparedExtra assembly after the catch reads it too.
     let isCompactionTrigger = false;
     try {
+        // Computed FIRST, before the incremental-resend arm below rewrites
+        // `parsed` into the tail-only view — the old prepare-responses.ts:244
+        // read the trigger off the ORIGINAL body, and the egress seam + every
+        // gate downstream keys off this value (old :496 `egressSide =
+        // isCompactionTrigger || egressTinyBudget(parsed)`; the tiny-budget
+        // half is already covered by the isTitleGen gate on every wire, the
+        // trigger half was responses-only and dropped with the shell — a
+        // trigger turn booked into the flow table corrupts it).
+        isCompactionTrigger = inA.compactionTrigger?.(parsed) ?? false;
         // #8966 egress-plane incremental-resend arm (rid-anchored).
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
@@ -249,13 +258,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 log("warn", "[" + sessionId + "] [msgid] " + inbound + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
             }
         }
-        // Computed early because the egress seam below exempts trigger turns
-        // from record/swap (old prepare-responses.ts:496 `egressSide =
-        // isCompactionTrigger || egressTinyBudget(parsed)`; the tiny-budget half
-        // is already covered by the isTitleGen gate on every wire, the trigger
-        // half was responses-only and dropped with the shell — a trigger turn
-        // booked into the flow table corrupts it).
-        isCompactionTrigger = inA.compactionTrigger?.(parsed) ?? false;
         // #8312 PRE-KERNEL AUTHORITY SEAM: resolve + swap BEFORE the kernel pass.
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
