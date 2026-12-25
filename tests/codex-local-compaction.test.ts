@@ -8,6 +8,13 @@ import { join } from "node:path";
 import { rmrf } from "./tmp-rm.ts";
 
 process.env.NODE_ENV = "test";
+// #9388: this suite exercises the ACP fold-rebase path (session.state.blocks),
+// which is the egress-OFF fold mechanism. It never stands up an egress op-log
+// ledger, so under the default-ON egress gate the seed turn's refs are never
+// allocated (the codec emits "" ids that the kernel ref allocator skips) and
+// every test dies at "seed session has an active fold". Pin the egress plane
+// OFF — the issue author reproduced and verified with egress off.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import { createCore, defaultConfig } from "acp-kernel";
 import { responsesToCoreWithToolImages as responsesToCore } from "../src/responses-tool-output.js";

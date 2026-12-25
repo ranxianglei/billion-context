@@ -23,7 +23,8 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
-import { coveredRealHistoryIds, markDirty, type Session } from "../session.js";
+import { coveredRealHistoryIds, foldCoverage, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, type Session } from "../session.js";
+import { hasCompactionTrigger, isCodexHost, nativeCompactionKey } from "../codex-compact.js";
 import { getStore } from "../persist.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 import { ABSORB_TOOL_NAME, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
@@ -251,7 +252,33 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
         const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() };
-        const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: false, codexHost: false });
+        // #9388 sub-mechanism A: codex native opaque compaction checkpoints
+        // (responses wire {type:"compaction", encrypted_content}) are explicit epoch
+        // boundaries. Persist the last checkpoint's key; a NEW key whose folds are
+        // empty or coverage-gapped rebases the ACP substrate onto the compacted
+        // view. A checkpoint may predate this process's first observation (e.g.
+        // post-upgrade), so fully-covered folds are preserved. Restored from
+        // prepare-responses.ts, which the runLane consolidation (aa89b88) dropped.
+        const codexCheckpoint = isCodexHost(req.headers) && !hasCompactionTrigger(parsed.input)
+            ? nativeCompactionKey(parsed.input)
+            : undefined;
+        if (codexCheckpoint && codexCheckpoint !== session.metadata.codexNativeCompactionKey) {
+            const covered = coveredRealHistoryIds(session.state.blocks);
+            const gap = foldCoverage(covered, msgs.map((m) => m.id));
+            const rebase = covered.size === 0 || gap !== null;
+            if (rebase) {
+                markNativeCompactionBoundary(session);
+                reconcileNativeCompactionBoundary(session);
+            }
+            session.metadata.codexNativeCompactionKey = codexCheckpoint;
+            markDirty(session);
+            log("info", `[${sessionId}] native opaque Responses checkpoint observed; ACP state ${rebase ? "rebased" : "retained (coverage intact)"}`);
+        }
+        // #9388 sub-mechanism B: re-arm the codex local-compaction rebase (#2372/#4521).
+        // The runLane consolidation hard-coded checkCodex:false, killing the codex branch
+        // of detectAndRebaseNativeCompaction; the old prepare-responses.ts gated it on
+        // isCodexHost(req.headers). Restore that gating.
+        const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: true, codexHost: isCodexHost(req.headers) });
         if (pluginMode && !isTitleGen && !isCompactionTrigger) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
