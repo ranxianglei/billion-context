@@ -88,13 +88,39 @@ test("unread completed run is delivered at the settle boundary", async () => {
   assert.equal(run.injected, true);
 });
 
+test("one settle clears repeated low-level starts before a delegate finishes", async () => {
+  const { pi, sent, emit } = mockPi();
+  makeDelegateTool(pi);
+  emit("agent_start");
+  emit("agent_start");
+  emit("agent_settled");
+  const run = mkRun("del_after_retry", "completed");
+  scheduleRunNotification(pi, run);
+  await waitFor(() => sent.length === 1, "idle wake after repeated starts");
+  assert.ok(sent[0]!.includes("`del_after_retry`"));
+  assert.equal(run.injected, true);
+});
+
+test("an armed idle flush defers delivery if the host starts working", async () => {
+  const { pi, sent, emit } = mockPi();
+  makeDelegateTool(pi);
+  const run = mkRun("del_idle_race", "completed");
+  scheduleRunNotification(pi, run);
+  emit("agent_start");
+  await sleep(30);
+  assert.equal(sent.length, 0, "the idle timer must not send while the host is busy");
+  emit("agent_settled");
+  await waitFor(() => sent.length === 1, "delivery after the new run settles");
+  assert.ok(sent[0]!.includes("`del_idle_race`"));
+});
+
 // ─── proactivity preserved: an idle host is still woken promptly ────────────
 
 test("finish while the host is idle delivers without waiting for a settle", async () => {
   const { pi, sent } = mockPi();
   makeDelegateTool(pi);
   const run = mkRun("del_idle", "completed");
-  scheduleRunNotification(pi, run); // activeRuns === 0 -> immediate deferred flush
+  scheduleRunNotification(pi, run);
   await waitFor(() => sent.length === 1, "idle wake");
   assert.ok(sent[0]!.includes("`del_idle`"));
 });
