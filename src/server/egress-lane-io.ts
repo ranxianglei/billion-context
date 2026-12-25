@@ -249,7 +249,17 @@ export function biliStructKeys(msgs: readonly BiliMessage[]): string[] {
         if (toolCallId !== null) return `${element}\u0000${message.role === "tool" ? "tool-result" : "tool-call"}\u0000tc:${toolCallId}`;
         const contentType = message.contentType ?? "text";
         const shape = shapeByElement.get(element) ?? "single";
-        return `${element}\u0000${shape}\u0000ct:${contentType}`;
+        // #9359: carry the role so an echoed assistant reply cannot consume a
+        // user row's pairing occurrence. The text shape was role-blind, so on an
+        // anchor-less full resend the echoed assistant row (role=assistant)
+        // shared the text key with the user rows and, by arrival order, stole the
+        // next user row's slot — that user row then fell to the tail and was
+        // re-booked (duplicate ledger entry + I1 mid-insertion). The role is part
+        // of BOTH sides (rebuildCoreFromLog validates it against CORE_ROLES), so
+        // user<->user pairing is unchanged; assistant echoes now key apart and
+        // fall to the tail, where reconcileEchoedOrphans absorbs them. Tools
+        // already key by toolCallId+role, so they are untouched.
+        return `${element}\u0000${shape}\u0000ct:${contentType}\u0000role:${message.role}`;
     });
 }
 
@@ -432,10 +442,11 @@ export function resolveEgressAuthority(args: {
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core };
     }
     // #8841: the swap base must NOT contain capture-time reply rows (direction
-    // "res"). They are server-generated, never echoed by the client, and share
-    // the text structural key with real conversation rows (role is not part of
-    // biliStructKeys) — so arrival-order pairing stole a fresh client row onto a
-    // capture occurrence and the client message vanished from the flow. Filter
+    // "res"). They are server-captured. biliStructKeys is role-aware (#9359), so
+    // a res row carries role:assistant and would share the assistant
+    // structural-key group with a client's echoed reply — arrival-order pairing
+    // would then consume the echo's occurrence onto a capture row instead of
+    // letting the echo fall to the tail, where the record leg absorbs it. Filter
     // them out of the REBUILD source only; the returned `base` (auth.base = the
     // record diff's `prev`) stays the full view so capture rows are still retired
     // / preserved by the diff.
