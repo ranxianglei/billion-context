@@ -415,9 +415,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     //    own host system (or keys to the lane's own session), so the session's
     //    head stays the session's.
     //  * no table this turn (title-gen / egress off / store absent / flow
-    //    latched-unreadable → recordCore null; an ARMED turn in that state
-    //    never gets here — resolveEgressAuthority already threw): the turn's
-    //    own assembled head, exactly the bytes the record leg would book.
+    //    latched-unreadable → recordCore null): the turn's own assembled
+    //    head, exactly the bytes the record leg would book. An ARMED turn on
+    //    a latched-unreadable flow never gets here — resolveEgressAuthority
+    //    already threw; a store-absent turn (legacy/network backend) records
+    //    nothing and renders the assembled head, the only head available.
     if (recorded !== null) {
         flowSystem = resolveFlowSystemFromTable({
             fromTable: readFlowSystem(recorded),
